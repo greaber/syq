@@ -287,6 +287,7 @@ impl FsOps {
                 stream.stale = true;
                 return Err(error);
             }
+            reuses_own_end(patch, old.metadata()?.len())?;
             stream.old = Some(old);
         }
         let reused = patch.len - stream.data_len;
@@ -494,12 +495,7 @@ impl FsOps {
                 .as_ref()
                 .context("streamed patch has no stage")?;
             if stream.seeded {
-                // Old bytes lie under these blocks: zeros must replace them.
-                if self.sparse {
-                    crate::sparse::write_at(&stage.file, bytes, off, true)
-                } else {
-                    stage.file.write_all_at(bytes, off)
-                }
+                write_over(&stage.file, bytes, off, self.sparse)
             } else {
                 stream.prefix.write(&stage.file, bytes, off, self.sparse)
             }
@@ -554,10 +550,13 @@ impl FsOps {
                 .stage
                 .as_ref()
                 .context("streamed patch has no stage")?;
+            let length = self.stage_length(stage)?;
+            let taking = length.as_ref().map(|length| length.alone());
             stream
                 .prefix
                 .write(&stage.file, bytes, off, self.sparse)
                 .with_context(|| format!("write {} @{off}", stage.label.display()))?;
+            drop(taking);
             #[cfg(target_os = "linux")]
             if let Some(plan) = &mut stream.writeback {
                 plan.piece(&stage.file, len as u64, off + len as u64 == patch.len)?;

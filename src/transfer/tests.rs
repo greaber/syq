@@ -685,6 +685,8 @@ fn pipeline_worker(
         source_removals: None,
         moving: false,
         numbered_devices: Default::default(),
+        cards: Default::default(),
+        numbered_destination: Default::default(),
         local_devices: Default::default(),
         doubtful: Default::default(),
         inplace_update: false,
@@ -819,6 +821,114 @@ fn a_move_tells_two_local_filesystems_apart() {
     }
 }
 
+/// A file for which something was at its destination already can be that itself.
+/// Otherwise, only a file on a memory card is also known by its looks, and only if
+/// what is there is not on the same card.
+#[test]
+fn a_move_judges_what_can_be_its_own_destination() {
+    use super::source_removal::{Doubtful, Verdict};
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let source = Entry {
+        dev: 7,
+        ino: 42,
+        ctime: 1_700_000_001,
+        mtime: 1_600_000_000,
+        mtime_nsec: 5,
+        ..pipeline_job(b"source", 4096).entry.to_entry()
+    };
+    let looks = Some((source.size, (source.mtime, source.mtime_nsec)));
+    let another = Entry {
+        dev: 8,
+        ctime: source.ctime + 1,
+        ..source.clone()
+    };
+    let same_device = Entry {
+        dev: 7,
+        ino: 9,
+        ..another.clone()
+    };
+    // As exFAT does it.
+    let renumbered = Entry {
+        ino: 43,
+        ctime: source.mtime,
+        ctime_nsec: source.mtime_nsec,
+        ..source.clone()
+    };
+    let changed = Entry {
+        size: source.size + 1,
+        ..source.clone()
+    };
+    let on_another_device = |entry: &Entry| Entry {
+        dev: 8,
+        ..entry.clone()
+    };
+    for card in [true, false] {
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.moving, opts.same_host) = (true, false);
+        let cards = card.then_some(7).into_iter();
+        opts.cards = cards.collect::<std::collections::HashSet<_>>().into();
+        // Nothing is certain yet of what has the number of what was there, nor of
+        // anything on a card.
+        let from = pipeline_job(b"source", 4096).data.source();
+        for (found, doubtful) in [
+            (None, false),
+            (Some((8, 42)), true),
+            (Some((8, 9)), card),
+            (Some((7, 9)), card),
+        ] {
+            let ends = || (from.clone(), b"there".to_vec());
+            let identity = ScannedFile::identity(&source);
+            opts.moved_file(
+                &worker.progress,
+                b"source".to_vec(),
+                ends,
+                identity,
+                looks,
+                found,
+            );
+            let files = std::mem::take(&mut *opts.doubtful.lock().unwrap());
+            assert_eq!(files.len(), usize::from(doubtful), "{card} {found:?}");
+        }
+        let file = Doubtful {
+            path: b"source".to_vec(),
+            source: from.clone(),
+            destination: b"there".to_vec(),
+            copied: ScannedFile::identity(&source),
+            looks,
+        };
+        let known = Verdict::Another(looks.filter(|_| card));
+        let by_number = Verdict::Another(None);
+        for (now, there, verdict) in [
+            (&source, &on_another_device(&source), &Verdict::Itself),
+            (&source, &another, &known),
+            (&source, &same_device, &by_number),
+            (&changed, &another, &Verdict::Changed),
+            (
+                &renumbered,
+                &on_another_device(&renumbered),
+                &Verdict::Itself,
+            ),
+            (
+                &renumbered,
+                &another,
+                if card { &known } else { &Verdict::Changed },
+            ),
+        ] {
+            assert_eq!(
+                opts.judge(&file, now, there),
+                *verdict,
+                "{card} {now:?} {there:?}"
+            );
+        }
+        // A server can have a disk with the number of the card.
+        opts.numbered_destination.set(7).unwrap();
+        assert_eq!(opts.judge(&file, &source, &same_device), known, "{card}");
+        opts.numbered_destination = Default::default();
+    }
+}
+
 /// A move removes the file that it has read. If that was renamed in the
 /// meantime, another file may have been read in its place.
 #[test]
@@ -833,22 +943,41 @@ fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
         ctime_nsec: 9,
         ..pipeline_job(b"source", 4096).entry.to_entry()
     };
-    for (moving, numbered) in [(false, false), (true, false), (true, true)] {
+    for (moving, numbered, card) in [
+        (false, false, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         opts.moving = moving;
-        // Some filesystems, such as exFAT, can number a file anew.
+        // Some filesystems can number a file anew, such as exFAT and SSHFS.
+        opts.cards = card
+            .then_some(7)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .into();
         opts.numbered_devices = [if numbered { 7 } else { 6 }]
             .into_iter()
             .collect::<std::collections::HashSet<_>>()
             .into();
         type Change = fn(&mut Entry);
-        let changes: [(Change, bool); 9] = [
+        let changes: [(Change, bool); 11] = [
             (|_| {}, false),
             (|e| e.size += 1, true),
             (|e| e.mtime += 1, true),
             (|e| e.ctime += 1, moving),
             (|e| e.ctime_nsec += 1, moving),
             (|e| e.ino += 1, numbered),
+            // As exFAT does it, which keeps no change time.
+            (
+                |e| (e.ino, e.ctime, e.ctime_nsec) = (e.ino + 1, e.mtime, e.mtime_nsec),
+                moving && !card,
+            ),
+            (
+                |e| (e.ctime, e.ctime_nsec) = (e.mtime, e.mtime_nsec),
+                moving,
+            ),
             // Another link of the file was made elsewhere, or removed.
             (|e| (e.ctime, e.nlink) = (e.ctime + 1, e.nlink + 1), false),
             (|e| (e.nlink, e.mtime) = (e.nlink + 1, e.mtime + 1), true),
@@ -12022,6 +12151,203 @@ fn small_files_are_updated_in_place_with_a_request_per_stage_for_all_of_them() {
     }
 }
 
+/// Copy one file over an older version of it that differs in one byte and is
+/// `change` bytes longer, with a real receiver, and return the kinds of request
+/// that took part. `leftover` puts an earlier copy's partial beside it.
+fn copy_over_an_older_version(
+    (size, change): (usize, i64),
+    block: u64,
+    request_size: Option<u64>,
+    (leftover, in_place, restricted): (bool, bool, bool),
+) -> std::collections::BTreeSet<&'static str> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let case = format!(
+        "{size} {change} block={block} request={request_size:?} leftover={leftover} \
+         in_place={in_place} restricted={restricted}"
+    );
+    // Shown if the copy fails.
+    eprintln!("{case}");
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path();
+    for directory in ["source", "target"] {
+        std::fs::create_dir(root.join(directory)).unwrap();
+    }
+    let new: Vec<u8> = (0..size).map(|at| (at % 251 + 1) as u8).collect();
+    let mut old: Vec<u8> = (0..(size as i64 + change) as usize)
+        .map(|at| (at % 251 + 1) as u8)
+        .collect();
+    old[2 * block as usize + 9] ^= 1;
+    let (source, target) = (root.join("source/file"), root.join("target/file"));
+    std::fs::write(&source, &new).unwrap();
+    std::fs::write(&target, &old).unwrap();
+    if leftover {
+        let partial = root.join("target/.file.syq-tmp.abcdefghijklmnop");
+        std::fs::write(&partial, &old).unwrap();
+        std::fs::set_permissions(&partial, PermissionsExt::from_mode(0o600)).unwrap();
+    }
+    let mut reads = crate::fsops::FsOps::new();
+    let Response::SourceRootsRegistered(roots) = reads.handle(&Request::RegisterSourceRoots {
+        base: crate::proto::SourceRootBase::default(),
+        selections: vec![crate::proto::SourceRootSelection {
+            path: source.as_os_str().as_bytes().to_vec(),
+            follow_root: false,
+        }],
+        symlink_policy: crate::proto::OperatorSymlinkPolicy::Refuse,
+        shared_workers: 0,
+        independent_handoff_workers: 0,
+    }) else {
+        panic!("{case}: the source was not registered");
+    };
+    let mut job = pipeline_job(b"file", size as u64);
+    job.edit_paths(|paths| {
+        paths.src = source.as_os_str().as_bytes().to_vec();
+        paths.source = roots[0].selection.clone();
+        paths.dst = target.as_os_str().as_bytes().to_vec();
+    });
+    let metadata = std::fs::metadata(&source).unwrap();
+    job.entry.size = size as u64;
+    job.entry.mtime = metadata.mtime();
+    job.entry.mtime_nsec = metadata.mtime_nsec() as u32;
+    job.inplace = in_place;
+    let existing = std::fs::metadata(&target).unwrap();
+    job.dst_entry = Some(Entry {
+        size: existing.len(),
+        mtime: 0,
+        dev: existing.dev(),
+        ino: existing.ino(),
+        nlink: existing.nlink(),
+        ..job.entry.to_entry()
+    });
+    let sched = Arc::new(Sched::new(block, 2 * block));
+    sched.push_file(job);
+    sched.scan_done();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    worker.src = Box::new(AnsweringConn {
+        answer: move |request: Request| reads.handle(&request),
+        replies: Default::default(),
+    });
+    worker.dst = if restricted {
+        let mut authority = if in_place {
+            crate::restricted::tests::in_place_update_test_authority_for(root, 8)
+        } else {
+            crate::restricted::tests::time_preserving_test_authority(root)
+        };
+        crate::restricted::tests::set_hash_block(&mut authority, block);
+        restricted_destination(Arc::new(authority), requests.clone(), || {})
+    } else {
+        let mut ops = crate::fsops::FsOps::test_destination(&root.join("target"));
+        let requests = requests.clone();
+        Box::new(AnsweringConn {
+            answer: move |request: Request| {
+                let response = ops.handle(&request);
+                requests.lock().unwrap().push(request);
+                response
+            },
+            replies: Default::default(),
+        })
+    };
+    worker.fast_batch_files = 8;
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.restricted_receiver = restricted;
+    opts.inplace = in_place;
+    opts.inplace_update = in_place;
+    opts.block = block;
+    opts.block_explicit = true;
+    opts.tuning.request_size = request_size;
+    // Small files are compared in groups, unless settings or a file to
+    // resume from ask for ranges.
+    opts.tuning.copy_path =
+        (leftover || request_size.is_some()).then_some(crate::transfer_tuning::CopyPath::Ranges);
+    opts.flags = flags::TIMES;
+    opts.matching_flags = flags::TIMES;
+    run_workers(&sched, vec![worker]);
+    let copied = std::fs::read(&target).unwrap();
+    let wrong = copied
+        .iter()
+        .zip(&new)
+        .position(|(copied, new)| copied != new);
+    assert!(
+        copied.len() == new.len() && wrong.is_none(),
+        "{case}: {} bytes, first wrong at {wrong:?}",
+        copied.len()
+    );
+    let requests = requests.lock().unwrap();
+    requests
+        .iter()
+        .map(|request| match request {
+            Request::HashExistingBatch { .. } => "group",
+            Request::PatchSmallBatch(_) | Request::PatchBegin { .. } => "patch",
+            Request::StageBasis { .. } | Request::SeedBasis { .. } => "seed",
+            Request::HashAndHold { .. } | Request::HashBlocks { .. } => "blocks",
+            Request::HashWindow { .. } => "window",
+            Request::WriteRange { .. } => "write",
+            _ => "other",
+        })
+        .collect()
+}
+
+/// Every way to reuse old contents took part.
+fn assert_all_reused(kinds: &std::collections::BTreeSet<&'static str>) {
+    for kind in ["group", "patch", "seed", "window", "write"] {
+        assert!(kinds.contains(kind), "{kind} missing from {kinds:?}");
+    }
+}
+
+/// A restricted receiver hashes and reuses old contents, and takes writes, in
+/// whole 64 KiB units only. An honest copy keeps to that whatever sizes it is
+/// configured with, and whether its files get shorter or longer.
+#[test]
+fn copies_through_a_restricted_receiver_keep_to_whole_units() {
+    const UNIT: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+    let mut kinds = std::collections::BTreeSet::new();
+    for size in [5 * UNIT + 777, 5 * UNIT] {
+        for change in [-500, 0, 500, 3 * UNIT as i64 + 5] {
+            for request in [None, Some(512), Some(100_000)] {
+                for (leftover, in_place) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    kinds.extend(copy_over_an_older_version(
+                        (size, change),
+                        UNIT as u64,
+                        request,
+                        (leftover, in_place, true),
+                    ));
+                }
+            }
+        }
+    }
+    assert_all_reused(&kinds);
+}
+
+/// An ordinary receiver takes comparison blocks of any size, also where they
+/// end inside the units of a restricted one.
+#[test]
+fn ordinary_copies_reuse_blocks_of_any_size() {
+    let mut kinds = std::collections::BTreeSet::new();
+    let block = 100_000;
+    // A whole number of blocks, and a few bytes more, with the last block's
+    // end on either side of the start of the last 64 KiB.
+    for size in [2_200_000, 2_200_010, 2_170_000] {
+        for change in [-500, 0, 500, 300_005] {
+            for request in [None, Some(70_000)] {
+                for (leftover, in_place) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    kinds.extend(copy_over_an_older_version(
+                        (size, change),
+                        block,
+                        request,
+                        (leftover, in_place, false),
+                    ));
+                }
+            }
+        }
+    }
+    assert_all_reused(&kinds);
+}
+
 /// Each of `names` below `root/target` holds its contents and modification
 /// time, in a file of its own: a destination file's other names never
 /// share the change a name makes (`fsops::vouch`).
@@ -13113,9 +13439,10 @@ fn adaptive_comparison(
 
 #[test]
 fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
-    // At 512 bytes per request a fixed 4 MiB window would ask for
-    // 8192 hashes and could overrun both endpoints' reply queues.
-    let size = 1025 * 512;
+    // The limit asks for less than the smallest comparison block, and leaves
+    // that one. The windows still hold few enough blocks for both endpoints'
+    // reply queues.
+    let size = 40 * crate::proto::MIN_HASH_BLOCK_BYTES + 512;
     let (mut worker, handle, job, src, dst) = adaptive_comparison(
         size,
         true,
@@ -13146,10 +13473,68 @@ fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
             off, len, block, ..
         } = request
         {
-            assert_eq!((*off, *block), (total, 512));
+            assert_eq!((*off, *block), (total, crate::proto::MIN_HASH_BLOCK_BYTES));
             assert!(crate::proto::hash_window_fits(*off, *len, *block));
             assert!(u64::from(*len).div_ceil(*block) <= 16);
             total += u64::from(*len);
+        }
+    }
+    assert_eq!(total, size);
+}
+
+/// No other machine sees the hashes of a local copy, so a slow one may compare in
+/// blocks as small as its requests.
+#[test]
+fn only_copies_between_machines_have_a_smallest_comparison_block() {
+    for (same_host, block) in [(true, 512), (false, crate::proto::MIN_HASH_BLOCK_BYTES)] {
+        let (mut worker, ..) = adaptive_comparison(
+            1 << 20,
+            !same_host,
+            false,
+            std::time::Duration::ZERO,
+            |_| true,
+            Default::default(),
+        );
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.block = 4 << 20;
+        opts.same_host = same_host;
+        opts.tuning = Default::default();
+        worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
+        assert_eq!(worker.largest_comparison_block(), block);
+    }
+}
+
+/// A window never ends inside a block, whatever the configured sizes: what is
+/// left of the block there would have no hash, and be sent for nothing.
+#[test]
+fn comparison_windows_hold_whole_blocks_of_any_size() {
+    let (block, size) = (1_000_000, 70_000_123);
+    let (mut worker, handle, _, _, dst) = adaptive_comparison(
+        size,
+        true,
+        true,
+        std::time::Duration::ZERO,
+        |_| true,
+        Default::default(),
+    );
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = block;
+    opts.tuning = crate::transfer_tuning::TransferTuning {
+        comparison_block_size: Some(block),
+        pipeline_depth: Some(64),
+        ..Default::default()
+    };
+    let mut credited = 0;
+    worker.transfer_range(&handle, &mut credited).unwrap();
+    let mut total = 0;
+    for request in &dst.lock().unwrap().requests {
+        if let Request::HashWindow { off, len, .. } = request {
+            assert_eq!(*off, total);
+            total += u64::from(*len);
+            assert!(
+                total == size || u64::from(*len).is_multiple_of(block),
+                "{len}"
+            );
         }
     }
     assert_eq!(total, size);

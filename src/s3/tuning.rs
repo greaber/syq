@@ -65,8 +65,8 @@ use super::{Options, Route};
 use apart::Apart;
 use early::Early;
 use opening::Opening;
-pub(super) use overdue::Attempt;
 use overdue::Overdue;
+pub(super) use overdue::{is_second_try, Attempt};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use std::{

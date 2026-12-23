@@ -1281,3 +1281,49 @@ fn comparison_scan_and_file_hash_share_a_connection() {
         Request::FileHash { path, source: None } if path == b"tree/file"
     ));
 }
+
+#[test]
+fn extents_grow_to_whole_units_and_leave_whole_gaps() {
+    const UNIT: usize = MIN_HASH_BLOCK_BYTES as usize;
+    let extent = |off: usize, byte: u8, len: usize| SparseExtent {
+        off: off as u32,
+        data: vec![byte; len],
+    };
+    let units = |len: usize, extents: &[SparseExtent]| {
+        let grown = whole_unit_extents(len as u64, extents);
+        validate_sparse_extents(len as u32, &grown).unwrap();
+        let flat = |extents: &[SparseExtent]| {
+            let mut bytes = vec![0; len];
+            for extent in extents {
+                let start = extent.off as usize;
+                bytes[start..start + extent.data.len()].copy_from_slice(&extent.data);
+            }
+            bytes
+        };
+        assert!(flat(&grown) == flat(extents));
+        grown
+            .iter()
+            .map(|extent| (extent.off as usize, extent.off as usize + extent.data.len()))
+            .collect::<Vec<_>>()
+    };
+    // Extents that share a unit are written with it once. The unit that the
+    // range ends in is always written.
+    let len = 6 * UNIT + 100;
+    let given = [
+        extent(1, 1, 10),
+        extent(12, 2, 4000),
+        extent(UNIT - 1, 3, 2),
+        extent(3 * UNIT, 4, UNIT),
+    ];
+    assert_eq!(
+        units(len, &given),
+        [(0, 2 * UNIT), (3 * UNIT, 4 * UNIT), (6 * UNIT, len)]
+    );
+    assert_eq!(
+        units(len, &[extent(5 * UNIT, 5, UNIT + 50)]),
+        [(5 * UNIT, len)]
+    );
+    assert_eq!(units(6 * UNIT, &given[3..]), [(3 * UNIT, 4 * UNIT)]);
+    assert_eq!(units(6 * UNIT, &[]), []);
+    assert_eq!(units(100, &[]), [(0, 100)]);
+}
