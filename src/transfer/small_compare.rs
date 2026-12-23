@@ -960,10 +960,11 @@ impl Worker {
                 // behind the hash replies of the groups issued before it,
                 // then counts its files at once rather than after a source
                 // reply whose patch may first wait for the bandwidth limit.
-                // Next comes a source reply that has arrived, as an
-                // in-process source's has, so that the data it holds moves
-                // on at once; otherwise wait for the reply whose request went
-                // out first.
+                // After it go hashes that are known without a request, for
+                // which there is nothing to wait. Next comes a source reply
+                // that has arrived, as an in-process source's has, so that
+                // the data it holds moves on at once; otherwise wait for the
+                // reply whose request went out first.
                 let arrived = if destination.is_empty() {
                     None
                 } else {

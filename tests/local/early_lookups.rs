@@ -1202,10 +1202,13 @@ fn differing_files_are_hashed_as_the_destination_is_prepared() {
     // It holds the same, so it stays, with its own time: it is compared again.
     assert_eq!(fs::metadata(t.path("dst/f00004")).unwrap().ino(), kept);
     assert_eq!(run(&[], &[]), (1, 1));
-    // Next to it one that is large here, which waits for the request of a
-    // worker: still, each is hashed once.
+    // In one group with it one that is large here, for which the worker asks:
+    // still, each is hashed once.
     fs::write(t.path("dst/sub/moved"), &large[..1 << 20]).unwrap();
-    assert_eq!(run(&[], &[]), (1, 2));
+    let one_worker = "--performance-tuning=workers=1";
+    assert_eq!(run(&[one_worker], &[]), (1, 2));
+    let log = fs::read_to_string(t.path("foreseen")).unwrap();
+    assert!(log.contains("hashed 1 of 2"), "{log}");
 
     // A large one is compared as before, and so are copies that compare in
     // another way.
@@ -1217,18 +1220,25 @@ fn differing_files_are_hashed_as_the_destination_is_prepared() {
     fs::copy(t.path("src/f00004"), t.path("dst/f00004")).unwrap();
     set_mtime(&t.path("dst/f00004"), 1_500_000_001);
     assert_eq!(run(&[], &[]).0, 0);
-    for options in [
-        ["--compare=hash"],
-        ["--in-place=update"],
-        ["--transfer-strategy=whole-file"],
-        ["--performance-tuning=copy-path=ranges"],
+    for (option, asks) in [
+        ("--compare=hash", true),
+        ("--in-place=update", true),
+        ("--transfer-strategy=whole-file", false),
+        ("--performance-tuning=copy-path=ranges", false),
     ] {
-        change(options[0].len() as u64);
-        assert_eq!(run(&options, &[]).0, 0, "{options:?}");
+        change(option.len() as u64);
+        let (groups, hashed) = run(&[option], &[]);
+        assert_eq!((groups, hashed > 0), (0, asks), "{option}");
     }
+    // It keeps what is newer.
+    change(100);
+    set_mtime(&t.path("dst/f00004"), 1_600_000_000);
+    let (groups, hashed) = run(&["--if-exists=update-if-older"], &[]);
+    assert!(groups > 0);
+    assert_eq!(hashed, 1);
 
     // A block that is reused, and was changed after it was hashed.
-    change(100);
+    change(101);
     let (ready, resume) = (t.s("ready"), t.s("continue"));
     let interfere = std::thread::scope(|scope| {
         scope.spawn(|| {

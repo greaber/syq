@@ -42,9 +42,11 @@ const STAMP_BYTES: usize = 12;
 const WAIT: std::time::Duration = std::time::Duration::from_millis(4);
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_micros(250);
 
-/// The most time that the receiver spends on hashing. It is no more than half
-/// of the round trip that this saves, if that is known.
+/// The most time that the receiver spends on hashing, apart from finishing a
+/// file. It is no more than half of the round trip that this saves. That is
+/// often not known yet, and may then be short as well as long.
 const HASHING: std::time::Duration = std::time::Duration::from_millis(25);
+const HASHING_AT_FIRST: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The part of a source that a copy takes, and how it tells the receiver.
 pub(super) struct Telling<'a> {
@@ -129,7 +131,7 @@ fn time_for_hashing(round_trip: Option<std::time::Duration>) -> std::time::Durat
     if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
         return std::time::Duration::from_secs(60);
     }
-    round_trip.map_or(HASHING, |time| HASHING.min(time / 2))
+    round_trip.map_or(HASHING_AT_FIRST, |time| HASHING.min(time / 2))
 }
 
 /// Whether the round trip that can be saved may still take longer than this has.
@@ -239,7 +241,7 @@ mod tests {
             assert!(!is_worth_waiting(most, round_trip), "{round_trip:?}");
         }
         for (round_trip, most) in [
-            (None, HASHING),
+            (None, HASHING_AT_FIRST),
             (Some(Duration::from_millis(100)), HASHING),
             (Some(Duration::from_millis(1)), Duration::from_micros(500)),
         ] {

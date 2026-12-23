@@ -1500,7 +1500,8 @@ impl FsOps {
             // Several workers read slow storage faster than this. Give up
             // soon if it will take too long at this pace.
             let spent = began.elapsed();
-            let slow = spent * reads.len() as u32 > hashing.most * done as u32;
+            let slow =
+                spent.saturating_mul(reads.len() as u32) > hashing.most.saturating_mul(done as u32);
             if spent > hashing.most || spent > hashing.most / 4 && slow {
                 break;
             }

@@ -5143,7 +5143,7 @@ fn run_transfer(
             && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
             && matches!(
                 args.copy_policy.if_exists,
-                None | Some(crate::cli::IfExists::Update)
+                None | Some(crate::cli::IfExists::Update | crate::cli::IfExists::UpdateIfOlder)
             );
         let mut names = foreseen::scan_ahead(
             src_ctl,
