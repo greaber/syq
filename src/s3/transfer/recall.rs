@@ -12,14 +12,13 @@
 use super::super::{
     admission::{parallel, Concurrency},
     client,
-    client::Metadata,
     listing::{
         self,
         engine::{Page, Store},
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
-    seen::{Listed, Seen, FEW},
+    seen::{Listed, Seen, COMPARED, FEW},
     Route,
 };
 use super::{discovery, discovery::predecessor, Download, Engine, Object, ObjectKind};
@@ -31,7 +30,7 @@ use md5::Digest as _;
 use std::{
     fs::File,
     io::Read as _,
-    os::fd::AsRawFd as _,
+    os::{fd::AsRawFd as _, unix::fs::MetadataExt as _},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
@@ -49,6 +48,13 @@ const ROOM: usize = 20;
 /// The part of a page's keys that must be expected ones for the page after it
 /// to be worth waiting for: one in so many. The copy starts only when these pages have been read.
 const DENSE: usize = 8;
+/// Files to compare before listing where the others would be.
+const TRIED: usize = 8;
+/// Keys to look for before deciding whether to go on: about what full pages
+/// sent at once show.
+const STAGE: usize = client::LISTING_REQUESTS * (PAGE - PAGE / ROOM);
+/// Bytes in the target of a symlink, with a NUL, at the most on any system.
+const LONGEST_TARGET: usize = 4096;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -104,9 +110,7 @@ impl Engine {
         let seen = self
             .seen
             .get_or_init(|| self.open_seen(prefix, Some(plan.len())));
-        if !self.matches_metadata(None) {
-            seen.compare();
-        }
+        self.compare(seen);
         // Pruning lists the whole destination, which shows them too.
         if seen.is_empty() || self.args.delete {
             return Ok(false);
@@ -229,28 +233,31 @@ impl Engine {
     /// its key, though nothing is remembered of that object. A copy that only
     /// needs the contents to match leaves such an object as it is.
     pub(super) fn listed_upload(&self, source: &Source) -> Option<Outcome> {
-        let seen = self.seen.get()?;
-        let listed = seen.unknown(&source.key)?;
-        let compares = source.object_size() == listed.size
+        let listed = self.seen.get()?.unknown(&source.key)?;
+        let compares = source.object_size() == listed.size()
             && source.expected_hash.is_none()
             && !self.matches_metadata(source.metadata);
         if !compares {
             return None;
         }
         let basis = match source.kind() {
-            ObjectKind::File if has_contents(&source.open().ok()?, &listed)? => MatchBasis::Hash,
+            ObjectKind::File => {
+                let file = source.open().ok()?;
+                let same = has_contents(&file, &listed)?;
+                source.check(&file).ok()?;
+                same.then_some(MatchBasis::Hash)?
+            }
             // An empty object with a directory's name is its marker, whatever
             // is stored with it.
-            ObjectKind::Dir if listed.size == 0 => {
+            ObjectKind::Dir if listed.size() == 0 => {
                 source.bytes().ok()?;
                 MatchBasis::quick(ObjectKind::Dir, self.args.copy_policy.compare)
             }
             _ => return None,
         };
-        seen.matched(&source.key, listed, &source.metadata(None));
         self.progress
             .bytes_unchanged
-            .fetch_add(listed.size, Relaxed);
+            .fetch_add(listed.size(), Relaxed);
         Some(Outcome::Matched(basis))
     }
     /// The same for a download to the file at `path`.
@@ -261,52 +268,61 @@ impl Engine {
         path: &RelativePath,
         existing: Option<crate::rooted::RootMetadata>,
     ) -> Option<Outcome> {
-        let seen = self.seen.get()?;
-        let listed = seen.unknown(&job.key)?;
+        let listed = self.seen.get()?.unknown(&job.key)?;
         let existing = existing.filter(|m| m.is_file() && job.mapping.is_none())?;
         let sizes = (existing.len, job.size);
-        if sizes != (listed.size, listed.size) || self.matches_metadata(None) {
+        if sizes != (listed.size(), listed.size()) || self.matches_metadata(None) {
             return None;
         }
         let file = root.open_regular_read(path).ok()?;
         if !has_contents(&file, &listed)? {
             return None;
         }
-        let metadata = Metadata {
-            kind: ObjectKind::File,
-            mode: existing.mode,
-            uid: existing.uid,
-            gid: existing.gid,
-            mtime: existing.mtime,
-            nsec: existing.mtime_nsec,
-            hash: None,
-            hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
-        };
-        seen.matched(&job.key, listed, &metadata);
         let nothing = local::MetadataChange::None;
-        Some(self.kept(listed.size, nothing, MatchBasis::Hash))
+        Some(self.kept(listed.size(), nothing, MatchBasis::Hash))
     }
-    /// List where the objects of `plan` would be, if the first few that the
-    /// destination showed are those of its files: then most of the others are
-    /// probably there and the same.
+    /// List where the objects of `plan`, which is in key order, would be, if
+    /// the first few that the destination showed are its files with the same
+    /// contents: then most of the others are probably there and the same. The
+    /// listing that shows which are absent goes on if many are left.
     pub(super) async fn compare_plan(&self, plan: &[Source]) -> Result<()> {
-        let Some(seen) = self.seen.get().filter(|_| !self.args.delete) else {
+        let (Some(discovery), Some(seen)) = (self.discovery.get(), self.seen.get()) else {
             return Ok(());
         };
-        let shown = seen.unknowns();
-        if plan.len() < discovery::BACKGROUND_KEYS || shown == 0 || shown > PAGE {
+        let Some(sample) = discovery.sample() else {
             return Ok(());
-        }
-        let same = |source: &&Source| {
-            let listed = seen.unknown(&source.key);
-            listed.is_some_and(|listed| listed.size == source.object_size())
         };
-        if plan.iter().filter(same).count() * 2 < shown {
-            return Ok(());
+        let left = match looks_copied(seen, plan, sample) {
+            true => self.compare_pages(plan, seen).await?,
+            false => plan.len(),
+        };
+        discovery.follow(left >= discovery::BACKGROUND_KEYS);
+        Ok(())
+    }
+    /// Returns how many files of `plan` are left that no page has shown an
+    /// object for that can be compared.
+    async fn compare_pages(&self, plan: &[Source], seen: &Seen) -> Result<usize> {
+        let small: Vec<&str> = plan
+            .iter()
+            .filter(|source| source.object_size() <= COMPARED)
+            .map(|source| source.key.as_str())
+            .collect();
+        let mut left = plan.len();
+        // The first keys say little about the rest of a large plan.
+        for keys in small.chunks(STAGE) {
+            if !self.read_pages(keys, seen).await? {
+                break;
+            }
+            let found = keys
+                .iter()
+                .filter(|key| seen.unknown(key).is_some())
+                .count();
+            left -= found;
+            if found * 2 < keys.len() {
+                break;
+            }
         }
-        let mut keys: Vec<&str> = plan.iter().map(|source| source.key.as_str()).collect();
-        keys.sort_unstable();
-        self.read_pages(&keys, seen).await.map(|_| ())
+        Ok(left)
     }
     /// Whether the marker of an existing directory has nothing for it.
     pub(super) fn keeps_directory(&self, job: &Download) -> bool {
@@ -373,9 +389,10 @@ impl Engine {
             && self.tuning.request_limit() > 1
             && self.seen.get().is_some_and(|seen| here || !seen.is_empty())
     }
-    /// Keep what listings show of objects to compare with the files here.
-    pub(super) fn compare_downloads(&self) {
-        if let Some(seen) = self.seen.get().filter(|_| !self.matches_metadata(None)) {
+    /// Keep what listings show of objects to compare with the files here, if
+    /// that is all that has to match.
+    pub(super) fn compare(&self, seen: &Seen) {
+        if !self.matches_metadata(None) && self.args.copy_policy.compare != CopyCompare::Size {
             seen.compare();
         }
     }
@@ -405,30 +422,53 @@ impl Engine {
     }
 }
 
+/// Whether the first few objects of the destination are copies of files in
+/// `plan`: of so many that a page showed, these positions.
+fn looks_copied(seen: &Seen, plan: &[Source], (shown, planned): (usize, &[usize])) -> bool {
+    let same = |source: &Source| {
+        let listed = seen.unknown(&source.key)?;
+        has_contents(&source.open().ok()?, &listed)
+    };
+    // Some services have ETags of this form that are no MD5, and some files
+    // are not in memory. A few of them show that.
+    let tried = planned.iter().step_by(planned.len().div_ceil(TRIED).max(1));
+    let tried: Vec<_> = tried
+        .map(|at| &plan[*at])
+        .filter(|source| source.kind() == ObjectKind::File && source.object_size() <= COMPARED)
+        .map(|source| same(source) == Some(true))
+        .collect();
+    let copied = tried.iter().filter(|same| **same).count();
+    planned.len() * 2 >= shown && copied > 0 && copied * 2 >= tried.len()
+}
+
 /// Whether `file` has the contents of a listed object, going by its ETag.
 /// `None` where only the object itself can tell, or where telling would take
 /// reading from a disk: a request can be sooner than that.
 fn has_contents(file: &File, listed: &Listed) -> Option<bool> {
-    let size = usize::try_from(listed.size).ok()?;
-    if file.metadata().ok()?.len() != listed.size {
+    let size = usize::try_from(listed.size()).ok()?;
+    let found = file.metadata().ok()?;
+    if found.len() != listed.size() {
         return Some(false);
     }
-    if !in_memory(file, size) {
+    // The kernel says that all is in memory if a file is someone else's.
+    let user = unsafe { libc::geteuid() };
+    if (user != 0 && user != found.uid()) || !in_memory(file, size) {
         return None;
     }
     let mut bytes = Vec::with_capacity(size + 1);
-    let mut rest = file.take(listed.size + 1);
+    let mut rest = file.take(listed.size() + 1);
     rest.read_to_end(&mut bytes).ok()?;
-    // A symlink is stored as its target. These could be the contents of one.
-    let target = size < libc::PATH_MAX as usize && !bytes.contains(&0) && !bytes.contains(&b'\n');
+    // A symlink is stored as its target. These could be the contents of one,
+    // but no target ends in a line break, though one could.
+    let target =
+        (1..LONGEST_TARGET).contains(&size) && !bytes.contains(&0) && !bytes.ends_with(b"\n");
     if target {
         return None;
     }
     Some(bytes.len() == size && md5::Md5::digest(&bytes)[..] == listed.md5)
 }
 
-/// Whether the first `size` bytes of `file` are in the page cache. Linux says
-/// that they are if this user neither owns nor may write the file.
+/// Whether the first `size` bytes of `file` are in the page cache.
 fn in_memory(file: &File, size: usize) -> bool {
     if size == 0 {
         return true;
@@ -439,7 +479,7 @@ fn in_memory(file: &File, size: usize) -> bool {
         return true;
     }
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    let mut resident = vec![0; size.div_ceil(page)];
+    let mut resident = vec![0u8; size.div_ceil(page)];
     // The mapping is never accessed, so a concurrent truncation cannot fault.
     unsafe {
         let start = libc::mmap(
@@ -547,8 +587,9 @@ async fn walk(
         let page = store.page(prefix, false, token.as_deref(), start).await?;
         let mut found = 0;
         for entry in &page.entries {
+            let same = seen.listed(entry);
             let expected = keys.binary_search(&entry.key.as_str()).is_ok();
-            found += usize::from(seen.listed(entry) && expected);
+            found += usize::from(expected && (same || seen.unknown(&entry.key).is_some()));
         }
         missing = missing.saturating_sub(found);
         // Where a listing starts after a key, it goes on in some order.

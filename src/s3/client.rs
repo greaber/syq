@@ -1746,7 +1746,8 @@ pub(super) async fn list_limited(
     let mut plan = places
         .and_then(|seen| seen.expected(prefix))
         .and_then(|expected| expected.plan(&store, requests));
-    let mut ahead = again && places.is_some() && plan.is_none();
+    let mut ahead =
+        again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, requests);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {

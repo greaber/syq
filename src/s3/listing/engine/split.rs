@@ -611,6 +611,13 @@ pub(in crate::s3) async fn list_expected(
     list_rest(store, levels, (groups, pages), most, concurrency, emit).await
 }
 
+/// Whether [`list_ahead`] is of use. Where keys come in byte order, the
+/// ordinary listing divides large directories better, and which are large only
+/// shows afterwards.
+pub(in crate::s3) fn goes_ahead(store: &impl Store, concurrency: usize) -> bool {
+    concurrency > 3 && !store.slash_only() && !store.divides()
+}
+
 /// List everything under `prefix`, which probably holds several directories,
 /// in fewer rounds than an ordinary listing, but with more requests: ask what
 /// is in it beside its first page, and then for each directory's first page.
@@ -625,7 +632,6 @@ pub(in crate::s3) async fn list_ahead(
     use futures_util::future::{select, Either};
     use std::pin::pin;
     let most = concurrency.min(LISTINGS).saturating_sub(2);
-    ensure!(most > 1 && !store.slash_only(), "too few listings");
     let store = &Decided(store);
     let apart = async {
         let level = probe(store, prefix).await?;
@@ -641,10 +647,6 @@ pub(in crate::s3) async fn list_ahead(
             return Ok(None);
         };
         let pages = first_pages(store, &groups).await?;
-        // As in `list_expected`.
-        if store.divides() && pages.iter().any(|page| page.next.is_some()) {
-            return Ok(None);
-        }
         Ok(Some((level, (groups, pages))))
     };
     let whole = read(store, prefix, false, None);
@@ -652,14 +654,15 @@ pub(in crate::s3) async fn list_ahead(
         // The one page may be all there is.
         Either::Left((page, apart)) => match page? {
             page if page.next.is_none() => return Ok(Some(page)),
-            page => match apart.await? {
-                Some(found) => found,
-                None => return Ok(Some(page)),
+            // A shortcut that fails is no reason for the copy to.
+            page => match apart.await {
+                Ok(Some(found)) => found,
+                _ => return Ok(Some(page)),
             },
         },
-        Either::Right((found, whole)) => match found? {
-            Some(found) => found,
-            None => return whole.await.map(Some),
+        Either::Right((found, whole)) => match found {
+            Ok(Some(found)) => found,
+            _ => return whole.await.map(Some),
         },
     };
     list_rest(

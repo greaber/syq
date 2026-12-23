@@ -358,6 +358,10 @@ impl Store {
             set_time(&path, 1_700_000_000 + i as i64);
         }
     }
+    /// As on a machine that has not copied anything yet.
+    fn forget(&self) {
+        let _ = std::fs::remove_dir_all(self.path("cache"));
+    }
     fn wait(&self, seconds: i64) {
         self.state.clock.fetch_add(seconds, Ordering::Relaxed);
     }
@@ -643,7 +647,7 @@ fn another_machine_recognizes_small_files_by_their_contents() {
     store.wait(10);
     store.download();
     let elsewhere = || {
-        std::fs::remove_dir_all(store.path("cache")).unwrap();
+        store.forget();
         for tree in ["tree", "out"] {
             for i in 0..1000 {
                 set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
@@ -653,15 +657,74 @@ fn another_machine_recognizes_small_files_by_their_contents() {
     elsewhere();
     let again = store.download();
     assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
-    // An upload asks about the files it comes to before the listing answers.
     elsewhere();
-    let again = store.upload(&["--performance-tuning", "s3-requests=8"]);
-    assert_eq!(asked(&again, "PUT"), 0, "{again:?}");
-    assert!(asked(&again, "HEAD") < 900, "{again:?}");
-    // Contents that differ do, and what matched is remembered.
+    only_lists(&store.upload(&[]));
+    // Another time, too, and files whose contents differ are copied.
+    only_lists(&store.upload(&[]));
     std::fs::write(store.path("out/00007"), "LINE 7\n").unwrap();
     let again = store.download();
     assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (2, 1));
+}
+
+/// What matched says nothing about other files of the same times and sizes.
+#[test]
+fn a_match_by_contents_is_not_remembered_for_other_files() {
+    let store = Store::new();
+    std::fs::create_dir(store.path("tree")).unwrap();
+    for tree in ["tree", "other"] {
+        std::fs::create_dir_all(store.path(tree)).unwrap();
+        for i in 0..100 {
+            let path = store.path(&format!("{tree}/{i:05}"));
+            std::fs::write(&path, format!("line {i:03}\n")).unwrap();
+        }
+    }
+    store.upload(&[]);
+    store.wait(10);
+    std::fs::write(store.path("other/00042"), "LINE 042\n").unwrap();
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    for tree in ["tree", "other"] {
+        for i in 0..100 {
+            set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+        }
+    }
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
+    let args = [
+        "--srcs-in",
+        "other",
+        "--to",
+        "s3://bucket",
+        "--into",
+        "backup/tree",
+    ];
+    assert_eq!(asked(&store.cp(&args), "PUT"), 1);
+}
+
+/// A later page shows an object that has grown too large to compare.
+#[test]
+fn a_later_page_counts_also_if_there_is_nothing_to_compare() {
+    let store = Store::new();
+    std::fs::create_dir(store.path("tree")).unwrap();
+    for i in 0..100 {
+        std::fs::write(
+            store.path(&format!("tree/{i:05}")),
+            format!("line {i:03}\n"),
+        )
+        .unwrap();
+    }
+    store.upload(&[]);
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    for i in 0..100 {
+        set_time(&store.path(&format!("tree/{i:05}")), 1_500_000_000);
+    }
+    *store.state.then.lock().unwrap() = Some(|_, objects| {
+        let object = objects.get_mut("backup/tree/00001").unwrap();
+        object.bytes = vec![b'x'; 300_000];
+    });
+    store.state.slow.store(5, Ordering::Relaxed);
+    store.state.most.store(0, Ordering::Relaxed);
+    let again = store.upload(&["--resource-limits", "s3-requests=1"]);
+    assert_eq!(asked(&again, "PUT"), 1, "{again:?}");
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 1);
 }
 
 /// The same with directories and their markers.
@@ -677,13 +740,9 @@ fn another_machine_asks_about_no_directory() {
     store.cp(&upload);
     store.wait(10);
     store.download();
-    let elsewhere = || std::fs::remove_dir_all(store.path("cache")).unwrap();
-    elsewhere();
-    let again = store.cp(&[&upload[..], &["--performance-tuning", "s3-requests=8"]].concat());
-    assert_eq!(asked(&again, "PUT"), 0, "{again:?}");
-    let heads = asked(&again, "HEAD");
-    assert!(heads < 100, "{again:?}");
-    elsewhere();
+    store.forget();
+    only_lists(&store.cp(&upload));
+    store.forget();
     std::fs::create_dir(store.path("out/private")).unwrap();
     std::fs::write(store.path("out/private/file"), "mine").unwrap();
     let again = store.download();
@@ -700,14 +759,19 @@ fn another_machine_asks_about_no_directory() {
 fn a_file_that_could_be_a_symlinks_target_is_asked_about() {
     let store = Store::new();
     store.files(20);
-    std::os::unix::fs::symlink("00001", store.path("tree/link")).unwrap();
-    store.upload(&[]);
     std::fs::create_dir(store.path("out")).unwrap();
-    std::fs::write(store.path("out/link"), "00001").unwrap();
+    let targets = ["00001", "two\nlines"];
+    for (i, target) in targets.iter().enumerate() {
+        std::os::unix::fs::symlink(target, store.path(&format!("tree/link{i}"))).unwrap();
+        std::fs::write(store.path(&format!("out/link{i}")), target).unwrap();
+    }
+    store.upload(&[]);
     std::fs::remove_dir_all(store.path("cache")).unwrap();
     store.download();
-    let link = std::fs::read_link(store.path("out/link")).unwrap();
-    assert_eq!(link.to_str(), Some("00001"));
+    for (i, target) in targets.iter().enumerate() {
+        let link = std::fs::read_link(store.path(&format!("out/link{i}"))).unwrap();
+        assert_eq!(link.to_str(), Some(*target));
+    }
 }
 
 /// Bytes that match can still be another kind of object than the one uploaded.

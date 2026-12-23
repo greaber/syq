@@ -1902,7 +1902,12 @@ impl Engine {
                 Listed::Present(size) => size == object.size,
             });
         if remembered.is_none() && listed != Listed::Absent {
-            if let Some(outcome) = self.listed_upload(&source) {
+            let size = match listed {
+                Listed::Present(size) => size,
+                _ => source.object_size(),
+            };
+            let outcome = (size == source.object_size()).then(|| self.listed_upload(&source));
+            if let Some(outcome) = outcome.flatten() {
                 return Ok(UploadPreparation::Finished(outcome));
             }
         }
@@ -3087,8 +3092,8 @@ impl Engine {
         let list = async |prefix: &str, path: &str, first: Option<_>| {
             self.recall_downloads(&base, locations);
             let here = recall::holds_files(destination, path);
-            if here {
-                self.compare_downloads();
+            if let Some(seen) = self.seen.get().filter(|_| here) {
+                self.compare(seen);
             }
             // Without a first page, a request about the name itself runs beside
             // the listing.
@@ -3107,8 +3112,11 @@ impl Engine {
                     slots: None,
                     first,
                     seen: self.seen.get().map(Arc::as_ref),
-                    // With records but no note, there were not several.
-                    again: here && self.seen.get().is_some_and(|seen| seen.is_empty()),
+                    // With records but no note, there were not several. What
+                    // decides about deletions takes no shortcut without one.
+                    again: here
+                        && !self.args.delete
+                        && self.seen.get().is_some_and(|seen| seen.is_empty()),
                 },
             )
             .await
@@ -3703,7 +3711,8 @@ impl Engine {
             .then(|| self.unchanged_download(job, existing))
             .flatten();
         let directory = job.kind == ObjectKind::Dir && existing.is_some_and(|m| m.is_dir());
-        if directory && marker.is_none() && self.keeps_directory(job) {
+        let wanted = selected == Some(true) && permitted == Some(true);
+        if directory && marker.is_none() && wanted && self.keeps_directory(job) {
             return Ok(Outcome::ExistingDirectory);
         }
         if let Some(object) = marker.take_if(|object| object.kind() == ObjectKind::File) {
@@ -3722,7 +3731,7 @@ impl Engine {
                 return Ok(self.kept(object.size, change, basis));
             }
         }
-        if marker.is_none() && selected == Some(true) && permitted == Some(true) {
+        if marker.is_none() && wanted {
             if let Some(outcome) = self.listed_download(job, root, &path, existing) {
                 return Ok(outcome);
             }

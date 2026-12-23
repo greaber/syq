@@ -1537,6 +1537,11 @@ async fn a_listing_ahead_is_complete_or_leaves_the_first_page() {
         .unwrap()
         .is_none());
     assert_eq!((count, started.elapsed().as_millis()), (keys.len(), 2));
+    // Where its own requests fail, the first page is still good.
+    let mut store = Fake::new(tree(4, 500), Order::R2);
+    store.only = Some(String::new());
+    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    assert_eq!(page.unwrap().unwrap().entries.len(), PAGE);
     // A few keys are on the page that comes with it.
     let store = Fake::new(keys[..400].iter().cloned(), Order::R2);
     let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;

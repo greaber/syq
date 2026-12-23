@@ -51,9 +51,9 @@ const KEEP_DAYS: u16 = 90;
 pub(super) const FEW: usize = 12;
 /// The largest file whose contents are compared with an ETag. Hashing it takes
 /// less time than a request about it takes this machine and the service.
-const COMPARED: u64 = 256 << 10;
-/// Listed objects to keep for that at the most, which take up to 100 MB.
-const UNKNOWN: usize = 1 << 20;
+pub(super) const COMPARED: u64 = 256 << 10;
+/// Listed objects to keep for that at the most, which take up to 35 MB.
+const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
 const MAGIC: &[u8; 16] = b"syq s3 seen v2\n\0";
@@ -368,7 +368,9 @@ pub(super) struct Seen {
     current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
     /// Listed objects without a record that shows them, where
-    /// [`Self::compare`] asked for them.
+    /// [`Self::compare`] asked for them. What comes of comparing them is not
+    /// recorded: their stored times stay unknown, and another copy can have
+    /// other files of the same times.
     unknown: Mutex<HashMap<KeyId, Listed>>,
     compares: AtomicBool,
 }
@@ -377,9 +379,8 @@ pub(super) struct Seen {
 /// be the MD5 of its contents.
 #[derive(Clone, Copy)]
 pub(super) struct Listed {
-    pub size: u64,
+    size: u32,
     pub md5: [u8; 16],
-    modified: i64,
 }
 impl Listed {
     /// An ETag of any other form, as of a multipart upload, is no MD5. One of
@@ -390,13 +391,12 @@ impl Listed {
         let hex = etag.len() == 32 && etag.bytes().all(|digit| digit.is_ascii_hexdigit());
         let md5 = hex.then(|| u128::from_str_radix(etag, 16).ok())??;
         Some(Self {
-            size: entry.size,
+            size: entry.size.try_into().ok()?,
             md5: md5.to_be_bytes(),
-            modified: entry.last_modified?.0,
         })
     }
-    fn etag(&self) -> String {
-        format!("{:032x}", u128::from_be_bytes(self.md5))
+    pub fn size(&self) -> u64 {
+        self.size.into()
     }
 }
 impl Seen {
@@ -495,13 +495,19 @@ impl Seen {
             // Of two pages that show different objects, one is out of date.
             self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
         }
-        if !same && entry.size <= COMPARED && self.compares.load(Relaxed) {
-            if let Some(listed) = Listed::new(entry) {
-                let mut unknown = self.unknown.lock().unwrap();
-                let id = key_id(&entry.key);
-                if unknown.len() < UNKNOWN || unknown.contains_key(&id) {
+        if self.compares() {
+            // What is remembered of an object that another tool stored can only
+            // recognize a file by its time.
+            let hashed = same && known.is_some_and(|at| Record::decode(self.at(at)).hash.is_some());
+            let listed = (!hashed && entry.size <= COMPARED).then(|| Listed::new(entry));
+            let mut unknown = self.unknown.lock().unwrap();
+            let id = key_id(&entry.key);
+            // A later page counts, also if there is nothing to compare now.
+            match listed.flatten() {
+                Some(listed) if unknown.len() < UNKNOWN || unknown.contains_key(&id) => {
                     unknown.insert(id, listed);
                 }
+                _ => drop(unknown.remove(&id)),
             }
         }
         same
@@ -510,23 +516,14 @@ impl Seen {
     pub fn compare(&self) {
         self.compares.store(true, Relaxed);
     }
-    /// How many objects listings have shown that are not remembered.
-    pub fn unknowns(&self) -> usize {
-        self.unknown.lock().unwrap().len()
+    pub fn compares(&self) -> bool {
+        self.compares.load(Relaxed)
     }
     pub fn unknown(&self, key: &str) -> Option<Listed> {
         if !self.compares.load(Relaxed) {
             return None;
         }
         self.unknown.lock().unwrap().get(&key_id(key)).copied()
-    }
-    /// Remember that a listed object has the contents of a file of this time.
-    pub fn matched(&self, key: &str, listed: Listed, file: &Metadata) {
-        // Its own metadata is still unknown, as after an upload.
-        let etag = listed.etag();
-        let what = (listed.size, etag.as_str());
-        let record = Record::new(key, what, (listed.modified, 1), Some(file));
-        self.add(&etag, record);
     }
     /// Take back that listings have shown objects to be as they were: one of
     /// them did not hold, and another one follows.
@@ -620,7 +617,7 @@ impl Seen {
         let known = |place: &Expected| self.places.iter().any(|old| old.agrees(place));
         let moved = places.len() != self.places.len() || !places.iter().all(known);
         // A copy this small asks about each object anyway.
-        let few = self.is_empty() && learned.len() < FEW;
+        let few = self.is_empty() && learned.len() < FEW && places.is_empty();
         let nothing = few || (learned.is_empty() && !fading && !moved);
         let Some(place) = self.place.as_ref().filter(|_| !nothing) else {
             return;
