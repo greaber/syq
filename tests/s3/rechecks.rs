@@ -3,6 +3,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::{atomic::AtomicI64, Mutex};
 
+#[path = "rechecks/early_start.rs"]
+mod early_start;
+
 #[derive(Clone)]
 struct Stored {
     bytes: Vec<u8>,
@@ -35,8 +38,12 @@ struct State {
     most: AtomicUsize,
     /// List keys in the opposite of byte order.
     reversed: bool,
-    /// Milliseconds before an answer to a question.
+    /// List these keys first, in this order.
+    order: Mutex<Vec<&'static str>>,
+    /// Milliseconds before an answer to a question, and before the second half of
+    /// an object.
     slow: AtomicUsize,
+    pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
     /// Refuse every listing, or those of less than a directory, with this
@@ -53,7 +60,20 @@ struct State {
     unlisted_key: Mutex<Option<&'static str>>,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
+    /// The keys on a page, unless it is 0. It names all directories.
+    page: AtomicUsize,
+    /// When the answer to a request may come, and after how many keys pages are
+    /// refused then.
+    held: Mutex<Option<Arc<Held>>>,
+    refused: AtomicUsize,
+    /// Refuse to list a narrower prefix than this, but not to name what is
+    /// directly in it.
+    only: Mutex<Option<&'static str>>,
 }
+
+/// Told what is requested, as in the log, and for a later page how many keys come
+/// before it.
+type Held = dyn Fn(&State, &str, Option<usize>) -> bool + Send + Sync;
 
 /// A small service that stores what it is sent.
 struct Store {
@@ -88,13 +108,9 @@ fn answer(mut socket: TcpStream, state: &State) {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut head = Vec::new();
-    let mut byte = [0];
-    while !head.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        head.push(byte[0]);
+    let head = read_head(&mut socket);
+    if !head.ends_with(b"\r\n\r\n") {
+        return;
     }
     let head = String::from_utf8(head).unwrap();
     let mut lines = head.lines();
@@ -161,7 +177,6 @@ fn respond(
         i64::MIN => (START, ("X-No-Date".to_owned(), String::new())),
         now => (now, ("Date".to_owned(), http_date(now))),
     };
-    let mut objects = state.objects.lock().unwrap();
     let list = query.contains_key("list-type");
     let copied = headers.get("x-amz-copy-source");
     let operation = match (method, list, copied) {
@@ -177,11 +192,25 @@ fn respond(
         ),
         false => key.clone(),
     };
-    state
-        .log
-        .lock()
-        .unwrap()
-        .push(format!("{operation} {about}"));
+    let request = format!("{operation} {about}");
+    let held = state.held.lock().unwrap().clone();
+    if let Some(held) = held {
+        let from = query.get("continuation-token").map(|n| n.parse().unwrap());
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+        state.most.fetch_max(active, Ordering::Relaxed);
+        while !held(state, &request, from) && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        state.active.fetch_sub(1, Ordering::Relaxed);
+        let refused = from.is_some_and(|from| from >= state.refused.load(Ordering::Relaxed));
+        if refused || !held(state, &request, from) {
+            let text = b"<Error><Code>AccessDenied</Code></Error>";
+            return reply(socket, 403, &[date], text, method == "HEAD");
+        }
+    }
+    let mut objects = state.objects.lock().unwrap();
+    state.log.lock().unwrap().push(request);
     let metadata = || {
         let given = headers.iter();
         given
@@ -203,11 +232,17 @@ fn respond(
         "LIST" => {
             let text = |name: &str| query.get(name).cloned().unwrap_or_default();
             let (prefix, delimiter) = (text("prefix"), text("delimiter"));
-            let most: usize = match delimiter.is_empty() {
-                true => text("max-keys").parse().unwrap_or(1000),
+            let most: usize = match (delimiter.is_empty(), state.page.load(Ordering::Relaxed)) {
+                (true, 0) => text("max-keys").parse().unwrap_or(1000),
+                (true, page) => page,
                 // No test has a thousand directories.
-                false => 100_000,
+                (false, _) => 100_000,
             };
+            let only = *state.only.lock().unwrap();
+            if only.is_some_and(|only| only != prefix) {
+                let text = b"<Error><Code>AccessDenied</Code></Error>";
+                return reply(socket, 403, &[date], text, false);
+            }
             let hidden = *state.unlisted_key.lock().unwrap();
             let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
             let mut keys: Vec<_> = objects.keys().filter(listed).collect();
@@ -230,6 +265,11 @@ fn respond(
             } else {
                 keys.retain(|key| **key > after);
             }
+            let order = state.order.lock().unwrap().clone();
+            keys.sort_by_key(|key| {
+                let at = order.iter().position(|first| first == key);
+                at.unwrap_or(order.len())
+            });
             let from: usize = text("continuation-token").parse().unwrap_or(0);
             after.clear();
             let page = keys.iter().skip(from).take(most);
@@ -329,6 +369,16 @@ fn respond(
             }
             let status = if range.is_some() { 206 } else { 200 };
             let body = &object.bytes[range.unwrap_or(0..size)];
+            let pause = state.pauses.load(Ordering::Relaxed);
+            if pause > 0 && method == "GET" {
+                drop(objects);
+                fields.push(("Content-Length".into(), body.len().to_string()));
+                let (first, second) = body.split_at(body.len() / 2);
+                reply(socket, status, &fields, first, false);
+                thread::sleep(Duration::from_millis(pause as u64));
+                let _ = socket.write_all(second);
+                return;
+            }
             reply(socket, status, &fields, body, method == "HEAD");
         }
         _ => panic!("unexpected {method} {target}"),
@@ -349,7 +399,9 @@ impl Store {
             active: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             reversed,
+            order: Mutex::default(),
             slow: AtomicUsize::new(0),
+            pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
@@ -358,6 +410,10 @@ impl Store {
             empty_token: AtomicBool::new(false),
             unlisted_key: Mutex::default(),
             then: Mutex::default(),
+            page: AtomicUsize::new(0),
+            held: Mutex::default(),
+            refused: AtomicUsize::new(usize::MAX),
+            only: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -411,7 +467,11 @@ impl Store {
         self.state.clock.fetch_add(seconds, Ordering::Relaxed);
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_syq"))
+        self.command(args).capture_output().unwrap()
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
             .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
             .args(["--s3-endpoint", &self.address])
             .args(args)
@@ -427,9 +487,8 @@ impl Store {
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
             .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
-            .current_dir(self.temp.path())
-            .capture_output()
-            .unwrap()
+            .current_dir(self.temp.path());
+        command
     }
     /// Run a copy that must succeed, and count its requests by kind.
     fn cp(&self, args: &[&str]) -> BTreeMap<String, usize> {
@@ -537,6 +596,41 @@ fn replace_two(store: &Store) {
         object.metadata.insert("syq-mtime".into(), "6".into());
         object.metadata.remove("syq-blake3");
     });
+}
+
+/// A download from a distant service starts with many requests. Each needs a
+/// connection and a file, so where few can be open, it starts with fewer.
+#[test]
+fn a_download_from_far_away_starts_with_no_more_than_can_be_open() {
+    use std::os::unix::process::CommandExt as _;
+    let store = Store::new();
+    let object = Stored {
+        bytes: vec![1; 1 << 20],
+        modified: START,
+        parts: false,
+        metadata: BTreeMap::new(),
+    };
+    for i in 0..72 {
+        let mut objects = store.state.objects.lock().unwrap();
+        objects.insert(format!("d/{i:02}"), object.clone());
+    }
+    store.state.slow.store(30, Ordering::Relaxed);
+    store.state.pauses.store(300, Ordering::Relaxed);
+    let mut command = store.command(&["--from", "s3://bucket", "d", "--as", "out"]);
+    unsafe {
+        command.pre_exec(|| {
+            let (rlim_cur, rlim_max) = (112, 112);
+            let limit = libc::rlimit { rlim_cur, rlim_max };
+            match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let output = command.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let copied = std::fs::read_dir(store.path("out")).unwrap();
+    assert_eq!(copied.count(), 72);
 }
 
 #[test]

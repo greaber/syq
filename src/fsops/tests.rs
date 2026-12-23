@@ -504,6 +504,46 @@ fn selected_hash_is_independent_of_payload_integrity() {
     }
 }
 
+/// A file that is shorter than it was listed is left out, and a request for it
+/// finds the one that has replaced it meanwhile.
+#[test]
+fn a_file_whose_early_read_failed_is_opened_again() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let selected = directory.path().join("source");
+    fs::create_dir(&selected).unwrap();
+    let path = |name: &str| selected.join(name);
+    fs::write(path("whole"), b"whole").unwrap();
+    fs::write(path("short"), b"shor").unwrap();
+    let (mut worker, selections, _control) = registered_source_worker(&[&selected]);
+    let listed: Vec<_> = ["whole", "short"]
+        .into_iter()
+        .map(|name| Entry {
+            size: 5,
+            ..lstat_entry(name.as_bytes().to_vec(), &path(name)).unwrap()
+        })
+        .collect();
+    let files = worker.read_listed(&selections[0], &listed, 100).unwrap();
+    let names: Vec<_> = files.iter().map(|(path, _)| path.as_slice()).collect();
+    assert_eq!(names, [b"whole"]);
+    assert_eq!(files[0].1.data, b"whole");
+    assert!(worker
+        .read_listed(&selections[0], &listed, 9)
+        .unwrap()
+        .is_empty());
+    fs::write(path("new"), b"newer").unwrap();
+    fs::rename(path("new"), path("short")).unwrap();
+    let response = worker.handle(&Request::ReadSmallBatch(vec![SmallRead {
+        path: b"short".to_vec(),
+        source: Some(selections[0].join(b"short").unwrap()),
+        attempt: 0,
+        len: 5,
+    }]));
+    let Response::SmallBlocks(blocks) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(blocks[0].as_ref().unwrap().data, b"newer");
+}
+
 #[test]
 fn small_batch_reads_sparse_sources_without_seeking_extents() {
     use std::io::Seek;
@@ -3245,7 +3285,9 @@ fn acl_and_xattr_writes_follow_held_file_and_directory_handles_after_rename() {
             xattrs: true,
             ..Default::default()
         };
-        capture(&File::open(path).unwrap(), selection, Default::default())
+        let file = File::open(path).unwrap();
+        let mode = file.metadata().unwrap().mode();
+        capture(&file, mode, selection, Default::default())
             .unwrap()
             .unwrap()
     };
@@ -3336,6 +3378,63 @@ fn the_mode_is_set_where_setting_an_acl_leaves_it_alone() {
         }
     }
     assert!(wrong.is_empty(), "the requested 640 was not set: {wrong:?}");
+}
+
+/// The attributes of a file count only if it is still the one that was scanned,
+/// and has not changed since: a copy could keep those of another otherwise.
+#[test]
+fn attributes_of_a_file_that_changed_since_the_scan_are_refused() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| temporary.path().join(name);
+    let (file, other, link) = (path("file"), path("other"), path("link"));
+    let (mut source, selections, _control) = registered_source_worker(&[temporary.path()]);
+    source.inode_preservation = crate::inode_metadata::Selection {
+        xattrs: true,
+        ..Default::default()
+    };
+    let capture =
+        |entry: Entry| source.capture_scan_metadata(b"", Some(&selections[0]), false, &mut [entry]);
+    // Change times come from a clock that ticks: go on until one has changed.
+    let changed_mode = {
+        let file = file.clone();
+        move || {
+            let time = || fs::metadata(&file).map(|now| (now.ctime(), now.ctime_nsec()));
+            let before = time().unwrap();
+            while time().unwrap() == before {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    };
+    let rename = |from: &Path| {
+        let (from, to) = (from.to_path_buf(), file.clone());
+        move || fs::rename(from, to).unwrap()
+    };
+    type Change = Box<dyn FnOnce()>;
+    let changes: [(&str, bool, Change); 4] = [
+        ("replaced", false, Box::new(rename(&other))),
+        ("replaced by a link", false, Box::new(rename(&link))),
+        ("changed", false, Box::new(changed_mode.clone())),
+        ("changed after the reading", true, Box::new(changed_mode)),
+    ];
+    for (what, late, change) in changes {
+        let _ = fs::remove_file(&file);
+        fs::write(&file, b"contents").unwrap();
+        fs::write(&other, b"contents").unwrap();
+        let _ = fs::remove_file(&link);
+        symlink("other", &link).unwrap();
+        let entry = lstat_entry(b"file".to_vec(), &file).unwrap();
+        capture(entry.clone()).unwrap();
+        if late {
+            entry::AFTER_READING.set(Some(change));
+        } else {
+            change();
+        }
+        let error = format!("{:#}", capture(entry).unwrap_err());
+        assert!(
+            error.contains("changed before or while reading inode metadata"),
+            "{what}: {error}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

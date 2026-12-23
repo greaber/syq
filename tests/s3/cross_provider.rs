@@ -384,13 +384,9 @@ fn serve_store(
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut raw = Vec::new();
-    let mut byte = [0];
-    while !raw.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        raw.push(byte[0]);
+    let raw = read_head(&mut socket);
+    if !raw.ends_with(b"\r\n\r\n") {
+        return;
     }
     let text = String::from_utf8(raw).unwrap();
     let mut first = text.lines().next().unwrap().split_whitespace();

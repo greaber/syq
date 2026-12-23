@@ -297,6 +297,75 @@ fn assert_unchecked_upload(headers: &std::collections::HashMap<String, String>) 
     assert_eq!(headers["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
 }
 
+/// What a client sent up to the end of its headers, and nothing of the body
+/// after them. It is cut short if the connection ends or fails first. Taking
+/// them byte by byte would need a system call for each, which was most of what
+/// these tests cost.
+fn read_head(socket: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    // Not on the stack: some servers keep those of all their threads to the end.
+    let mut chunk = vec![0; 4096];
+    while let Ok(ready @ 1..) = socket.peek(&mut chunk) {
+        let before = head.len();
+        head.extend_from_slice(&chunk[..ready]);
+        // The end can have begun in what came before.
+        let from = before.saturating_sub(3);
+        let end = head[from..].windows(4).position(|four| four == b"\r\n\r\n");
+        if let Some(at) = end {
+            head.truncate(from + at + 4);
+        }
+        let taken = head.len() - before;
+        if socket.read_exact(&mut chunk[..taken]).is_err() {
+            head.truncate(before);
+            break;
+        }
+        if end.is_some() {
+            break;
+        }
+    }
+    head
+}
+
+#[test]
+fn read_head_takes_the_headers_and_leaves_the_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The pieces that arrive one after another, and the headers to expect. A
+    // look at the socket shows 4 KiB, so longer headers take several.
+    let mut cases = Vec::new();
+    let body = b"\r\n\r\n\0\xffbody\r\n\r\n";
+    for filler in [0, 4070, 4096, 70_000] {
+        let head = format!("PUT /k HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(filler)).into_bytes();
+        for cut in head.len() - 4..=head.len() {
+            let sent = [&head[..], body].concat();
+            cases.push((
+                vec![sent[..cut].to_vec(), sent[cut..].to_vec()],
+                head.clone(),
+            ));
+        }
+        cases.push((vec![[&head[..], body].concat()], head.clone()));
+        // The connection ends in the middle of the headers.
+        let part = head[..head.len() - 1].to_vec();
+        cases.push((vec![part.clone()], part));
+    }
+    for (pieces, expected) in cases {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nodelay(true).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        let whole = expected.ends_with(b"\r\n\r\n");
+        let sending = thread::spawn(move || {
+            for piece in pieces {
+                client.write_all(&piece).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert!(read_head(&mut server) == expected);
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, if whole { &body[..] } else { b"" });
+        sending.join().unwrap();
+    }
+}
+
 /// An AWS bucket with an Object Lock default retention period rejects
 /// uploads without Content-MD5 or a checksum.
 fn reply_checksum_required(socket: &mut TcpStream) {
@@ -307,6 +376,52 @@ fn reply_checksum_required(socket: &mut TcpStream) {
         b"<Error><Code>InvalidRequest</Code><Message>Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters</Message></Error>",
         false,
     );
+}
+
+/// The next request on a connection and its headers, unless the client is done
+/// or sends too much.
+fn next_request(
+    socket: &mut TcpStream,
+    requests: &AtomicUsize,
+) -> Option<(String, std::collections::HashMap<String, String>)> {
+    let raw = read_head(socket);
+    if !raw.ends_with(b"\r\n\r\n") || raw.len() > 65536 {
+        return None;
+    }
+    requests.fetch_add(1, Ordering::Relaxed);
+    let text = String::from_utf8(raw).unwrap();
+    let headers = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    Some((text, headers))
+}
+
+/// What holds for every request that these tests make of storage.
+fn check_request(
+    first: &str,
+    headers: &std::collections::HashMap<String, String>,
+    probes: &AtomicUsize,
+) {
+    let authorization = headers.get("authorization").unwrap();
+    assert!(
+        authorization.contains("x-tigris-consistent"),
+        "custom header was not signed"
+    );
+    assert_eq!(
+        headers.get("x-tigris-consistent").map(String::as_str),
+        Some("true")
+    );
+    if headers.contains_key(WRITE_PROBE) {
+        let mut words = first.split_whitespace();
+        assert!(
+            writes_object(words.next().unwrap(), words.next().unwrap()),
+            "object-writing header on {first}"
+        );
+        probes.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn serve(
@@ -326,27 +441,11 @@ fn serve(
     socket
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut raw = Vec::new();
-    let mut byte = [0];
-    while !raw.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        raw.push(byte[0]);
-        if raw.len() > 65536 {
-            return;
-        }
-    }
-    requests.fetch_add(1, Ordering::Relaxed);
-    let text = String::from_utf8(raw).unwrap();
+    let Some((text, headers)) = next_request(&mut socket, &requests) else {
+        return;
+    };
     let first = text.lines().next().unwrap();
     let method = first.split_whitespace().next().unwrap();
-    let headers = text
-        .lines()
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
-        .collect::<std::collections::HashMap<_, _>>();
     if fault.starts_with("from-server") {
         server_copies::serve(
             &mut socket,
@@ -358,23 +457,7 @@ fn serve(
         );
         return;
     }
-    let authorization = headers.get("authorization").unwrap();
-    assert!(
-        authorization.contains("x-tigris-consistent"),
-        "custom header was not signed"
-    );
-    assert_eq!(
-        headers.get("x-tigris-consistent").map(String::as_str),
-        Some("true")
-    );
-    if headers.contains_key(WRITE_PROBE) {
-        let target = first.split_whitespace().nth(1).unwrap();
-        assert!(
-            writes_object(method, target),
-            "object-writing header on {first}"
-        );
-        probes.fetch_add(1, Ordering::Relaxed);
-    }
+    check_request(first, &headers, &probes);
     if fault.starts_with("compare") {
         compare::serve(
             &mut socket,
@@ -1589,7 +1672,18 @@ fn serve(
         return;
     }
     if fault == "parts-unordered" || fault == "parts-prefix-policy" {
+        // A preview asks about each of 12,000 objects. On a busy machine, not all
+        // of as many connections would be made in time.
+        // Setting these can fail on macOS once the client has gone.
+        let _ = socket.set_nodelay(true);
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(60)));
         serve_unordered_parts(&mut socket, method, first, &probes, fault);
+        while let Some((text, headers)) = next_request(&mut socket, &requests) {
+            let first = text.lines().next().unwrap();
+            check_request(first, &headers, &probes);
+            let method = first.split_whitespace().next().unwrap();
+            serve_unordered_parts(&mut socket, method, first, &probes, fault);
+        }
         return;
     }
     if fault.starts_with("parallel-") {
@@ -2620,7 +2714,18 @@ fn reply(
     body: &[u8],
     head: bool,
 ) {
-    let mut response = format!("HTTP/1.1 {status} Fixture\r\nConnection: close\r\n");
+    let closing = [("Connection".to_owned(), "close".to_owned())];
+    reply_and_stay(socket, status, &[&closing, fields].concat(), body, head);
+}
+/// Like `reply`, but the client can use the connection for its next request.
+fn reply_and_stay(
+    socket: &mut TcpStream,
+    status: u16,
+    fields: &[(String, String)],
+    body: &[u8],
+    head: bool,
+) {
+    let mut response = format!("HTTP/1.1 {status} Fixture\r\n");
     for (k, v) in fields {
         response.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -9040,6 +9145,8 @@ fn parallel_listing_failure_stops_copy_and_removal_before_mutation() {
         let mut process = server.command_for(temp.path(), command);
         process.args(["--s3-endpoint", &server.address]);
         if command == "cp" {
+            // A download to a new directory begins before everything is listed.
+            std::fs::create_dir(temp.path().join("out")).unwrap();
             process.args([
                 "--from",
                 "s3://bucket",
@@ -9075,13 +9182,13 @@ fn serve_unordered_parts(
 ) {
     if method == "HEAD" {
         if first.starts_with("HEAD /bucket/tree ") {
-            reply(socket, 404, &[], b"", true);
+            reply_and_stay(socket, 404, &[], b"", true);
         } else {
             let fields = [
                 ("Content-Length".into(), "1".into()),
                 ("ETag".into(), "\"source\"".into()),
             ];
-            reply(socket, 200, &fields, b"", true);
+            reply_and_stay(socket, 200, &fields, b"", true);
         }
         return;
     }
@@ -9092,7 +9199,7 @@ fn serve_unordered_parts(
     let prefix = query["prefix"].as_ref();
     let delimiter = query.contains_key("delimiter");
     if fault == "parts-prefix-policy" && prefix != "tree/" {
-        reply(
+        reply_and_stay(
             socket,
             403,
             &[],
@@ -9138,7 +9245,7 @@ fn serve_unordered_parts(
         next.map(|token| format!("<NextContinuationToken>{token}</NextContinuationToken>"))
             .unwrap_or_default()
     );
-    reply(socket, 200, &[], body.as_bytes(), false);
+    reply_and_stay(socket, 200, &[], body.as_bytes(), false);
 }
 
 // Release builds cannot divide a listing at a loopback endpoint.

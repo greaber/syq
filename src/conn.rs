@@ -287,12 +287,15 @@ pub trait Conn: Send {
     /// registers, unless it is a directory and the caller `refuses_directory`.
     /// Once it is registered the caller says which source it is
     /// (`registered_scan_is_of`) and scans it next, or abandons the
-    /// connection. A connection that cannot does nothing.
+    /// connection. The scan puts the contents of the files, if they take no
+    /// more bytes than this, where it is told. A connection that cannot does
+    /// nothing.
     fn scan_registered(
         &mut self,
         _root: &[u8],
         _follow_root: bool,
         _refuses_directory: bool,
+        _contents: Option<(u32, ListedContents)>,
     ) -> Result<()> {
         Ok(())
     }
@@ -573,6 +576,12 @@ enum Deferred {
     },
 }
 
+/// The contents of small files that came along with the listing of a source,
+/// by their paths in its registered root (`Request::ScanRegistered`).
+pub(crate) type ListedContents = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<PathBytes, crate::proto::SmallBlock>>,
+>;
+
 /// A scan requested before the caller asks for it.
 struct QueuedScan {
     root: PathBytes,
@@ -582,6 +591,8 @@ struct QueuedScan {
     /// The registration of its source, which it was sent along with, has not
     /// succeeded yet.
     registering: bool,
+    /// Where to put the contents of its files that were asked for.
+    contents: Option<(u32, ListedContents)>,
 }
 
 impl From<ScanRoot> for QueuedScan {
@@ -591,6 +602,7 @@ impl From<ScanRoot> for QueuedScan {
             source,
             follow_root: false,
             registering: false,
+            contents: None,
         }
     }
 }
@@ -2009,17 +2021,20 @@ impl Conn for RemoteConn {
         root: &[u8],
         follow_root: bool,
         refuses_directory: bool,
+        contents: Option<(u32, ListedContents)>,
     ) -> Result<()> {
         self.send(Request::ScanRegistered {
             root: root.to_vec(),
             follow_root,
             refuses_directory,
+            contents: contents.as_ref().map_or(0, |(bytes, _)| *bytes),
         })?;
         self.deferred.scans.push_back(QueuedScan {
             root: root.to_vec(),
             source: None,
             follow_root,
             registering: true,
+            contents,
         });
         self.deferred.scans_ignore = Default::default();
         #[cfg(debug_assertions)]
@@ -2107,6 +2122,7 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
+        let mut contents = None;
         if let Some(scan) = self.deferred.scans.front() {
             let (patterns, reported) = &self.deferred.scans_ignore;
             anyhow::ensure!(
@@ -2118,7 +2134,7 @@ impl Conn for RemoteConn {
                     && report_ignored == *reported,
                 "scan does not match the queued selection"
             );
-            self.deferred.scans.pop_front();
+            contents = self.deferred.scans.pop_front().unwrap().contents;
         } else {
             self.send(Request::Scan {
                 root: root.to_vec(),
@@ -2195,6 +2211,21 @@ impl Conn for RemoteConn {
                 Response::ScanIgnored(v) => ignored(v)?,
                 Response::ScanIgnoredCount(count) => ignored_count = count,
                 Response::ScanWarnAt(w) => warn(w),
+                Response::ScanContents(files) if contents.is_some() && !saw_root => {
+                    let source = source.context("contents of an unregistered source")?;
+                    let (most, contents) = contents.take().unwrap();
+                    let bytes = files.iter().map(|(_, block)| block.bytes_with_attributes());
+                    anyhow::ensure!(
+                        bytes.sum::<u64>() <= u64::from(most),
+                        "{}: remote scan sent more contents than it was asked for",
+                        self.label
+                    );
+                    let files: Vec<_> = files
+                        .into_iter()
+                        .map(|(path, block)| Ok((source.join(&path)?.relative().to_vec(), block)))
+                        .collect::<Result<_>>()?;
+                    contents.lock().unwrap().extend(files);
+                }
                 Response::ScanDone if saw_root => return Ok(ignored_count),
                 Response::ScanDone => bail!("{}: remote scan returned no root entry", self.label),
                 Response::Err(e) => {

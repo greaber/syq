@@ -223,6 +223,18 @@ impl Pressure {
     pub fn goal(&self) -> usize {
         self.goal
     }
+    /// Have at most `goal` requests in flight from now on, if that is fewer than
+    /// were allowed before.
+    pub fn lower(&mut self, goal: usize, now: Instant) -> Change {
+        let goal = self.goal.min(goal);
+        self.goal = goal;
+        self.before = self.before.take().filter(|round| round.size <= goal);
+        if self.round.size <= goal {
+            return Change::None;
+        }
+        self.added = 0;
+        self.begin(self.limit.min(goal), now)
+    }
     /// Whether a request refused at `refused` may go again without waiting
     /// for its own backoff: the service has accepted another since, and the
     /// limit has been judged. While it still falls, the request would only be
