@@ -6,8 +6,8 @@
 //! table scans, `SO_PEERCRED`, and extra open descriptors. When auto-tuning
 //! later queries congestion, a single reusable `NETLINK_SOCK_DIAG` socket
 //! queries only that exact `(4-tuple, cookie)` pair (no `NLM_F_DUMP`).
-//! Non-Linux hosts, `ProxyCommand` sessions, and kernels without preloaded
-//! `tcp_diag` degrade silently to `None`.
+//! Non-Linux hosts, `ProxyCommand` sessions, and kernels without
+//! `NETLINK_SOCK_DIAG` / `tcp_diag` degrade silently to `None`.
 
 use crate::proto::TcpSocketStats;
 use std::net::{SocketAddr, TcpStream};
@@ -86,10 +86,16 @@ mod linux {
         })
     }
 
-    /// Even nonblocking netlink can synchronously ask the kernel to load a
-    /// diagnostic module (`request_module`). Allow netlink only when `tcp_diag`
-    /// is already loaded, built into the kernel, or module loading is disabled.
-    fn tcp_diag_available() -> bool {
+    /// Whether `tcp_diag` is currently loaded or built into the kernel.
+    ///
+    /// Unlike `src/resources/ssh_window.rs` (which runs synchronously during
+    /// SSH startup), `NetlinkDiag` is opened lazily on the background
+    /// auto-tuner thread only after a transfer is already running. Allowing the
+    /// first query lets Linux auto-load `CONFIG_INET_TCP_DIAG=m` once per boot
+    /// on freshly booted servers without delaying startup. If that first query
+    /// still returns `ENOENT` and `tcp_diag` is not present, we disable future
+    /// queries so kernels lacking `tcp_diag` do not repeat `request_module`.
+    fn tcp_diag_present() -> bool {
         if Path::new("/sys/module/tcp_diag").is_dir() {
             return true;
         }
@@ -120,13 +126,11 @@ mod linux {
     pub(crate) struct NetlinkDiag {
         socket: Socket,
         seq: u32,
+        verified: bool,
     }
 
     impl NetlinkDiag {
         pub(crate) fn open() -> Result<Self, DiagError> {
-            if !tcp_diag_available() {
-                return Err(DiagError::Unsupported);
-            }
             let socket = crate::process::with_inheritance_guard(|| {
                 Socket::new(
                     Domain::from(libc::AF_NETLINK),
@@ -138,7 +142,11 @@ mod linux {
             socket
                 .set_nonblocking(true)
                 .map_err(|_| DiagError::Unsupported)?;
-            Ok(Self { socket, seq: 0 })
+            Ok(Self {
+                socket,
+                seq: 0,
+                verified: false,
+            })
         }
 
         fn next_seq(&mut self) -> u32 {
@@ -190,14 +198,16 @@ mod linux {
                         let code = i32::from_ne_bytes(
                             reply[NLMSG_HEADER..NLMSG_HEADER + 4].try_into().unwrap(),
                         );
+                        let errno = code.wrapping_neg();
                         if matches!(
-                            code.wrapping_neg(),
+                            errno,
                             libc::EPROTONOSUPPORT
                                 | libc::EAFNOSUPPORT
                                 | libc::EOPNOTSUPP
                                 | libc::EPERM
                                 | libc::EACCES
-                        ) {
+                        ) || (errno == libc::ENOENT && !self.verified && !tcp_diag_present())
+                        {
                             return Err(DiagError::Unsupported);
                         }
                     }
@@ -206,6 +216,7 @@ mod linux {
                 let Some((cookie, stats)) = parse_reply(&request, &reply[..len]) else {
                     return Ok(None);
                 };
+                self.verified = true;
                 if cookie != socket.cookie {
                     return Ok(None);
                 }
@@ -405,8 +416,10 @@ mod tests {
         let Ok(mut diag) = NetlinkDiag::open() else {
             return;
         };
-        let Some(queried) = diag.query(&tracked).unwrap() else {
-            return;
+        let queried = match diag.query(&tracked) {
+            Ok(Some(stats)) => stats,
+            Err(DiagError::Unsupported) => return,
+            Ok(None) => panic!("live established loopback socket returned None with tcp_diag"),
         };
         let direct = super::super::tcp_socket::tcp_socket_info(&client).unwrap();
         assert_eq!(queried.segments_sent, direct.segments_sent);
