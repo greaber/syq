@@ -1610,7 +1610,9 @@ pub enum WireRequest<Data> {
     NativeMap(crate::native_map::Options),
     /// List entries for `syq find` and `syq ls`.
     NativeFind(crate::native_find::Options),
-    /// Configure and select a bounded small push without reading its payloads.
+    /// Configure and select a bounded small push. A sender reads payloads only
+    /// once it hears which are needed, unless they are small enough to come
+    /// with the offer, which then publishes them.
     PrepareSmallFiles(SmallCopyRequest),
     /// Stage a private basis without reading source data or hashing the whole file.
     StageBasis {
@@ -1996,7 +1998,7 @@ pub enum SmallCopyOutcome {
     /// Nothing was written and the session is untouched; the engine repeats
     /// the preflight and reports the shortage itself.
     CapacityShort,
-    /// Staging failed before any final file was published. Sidecars may
+    /// The offer or its staging failed before any final file was published. Sidecars may
     /// remain for resume, and the session now holds the destination root,
     /// so the engine needs a fresh control session to continue.
     StagingFailed(WireError),

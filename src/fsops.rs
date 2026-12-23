@@ -1293,6 +1293,11 @@ impl FsOps {
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
     ) -> Result<PreparedDestination> {
+        // Later requests name paths beneath the destination, not the
+        // operator's path that this looks up.
+        if self.destination_root.is_some() {
+            bail!("this connection already has a destination");
+        }
         let entry = self
             .prune_lookup(std::slice::from_ref(root))?
             .pop()
@@ -1559,12 +1564,39 @@ impl FsOps {
             let directory = self.descriptor_session.acquire(&ticket)?;
             self.install_destination(directory, &request.request_prefix)?;
         }
+        let offered =
+            self.answer_small_offer(request, anchor.clone(), destinations, permitted, unchanged);
+        match offered {
+            // The session now holds the destination, which a plain error
+            // would not tell the sender. A restricted one is as it was.
+            Err(error) if !restricted => Ok(Response::SmallFilesCopied(SmallCopyResponse {
+                anchor,
+                outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
+            })),
+            offered => offered,
+        }
+    }
 
+    /// Say which offered files are needed, or publish them at once if their
+    /// contents came with the offer or none is needed.
+    fn answer_small_offer(
+        &mut self,
+        request: &SmallCopyRequest,
+        anchor: DirectoryAnchor,
+        destinations: Vec<Option<RootMetadata>>,
+        permitted: Vec<bool>,
+        mut unchanged: Vec<bool>,
+    ) -> Result<Response> {
+        #[cfg(debug_assertions)]
+        test_race_barrier(
+            "SYQ_TEST_SMALL_OFFER_READY_FILE",
+            "SYQ_TEST_SMALL_OFFER_CONTINUE_FILE",
+            "small-offer-ready",
+        )?;
         // An unchanged file whose metadata the receiver cannot change in
         // place is replaced from its payload, as a changed file is, and
         // only that file. The check reads the file itself, through a
         // descriptor: its own filesystem, its owner and its names.
-        let mut unchanged = unchanged;
         let mut replace = vec![false; request.files.len()];
         for (i, file) in request.files.iter().enumerate() {
             let Some(stat) = destinations[i]
@@ -1612,7 +1644,7 @@ impl FsOps {
         };
         self.prepared_small_copy = Some(PreparedSmallCopy {
             request: offer,
-            anchor: anchor.clone(),
+            anchor,
             root: self.destination_root.as_ref().unwrap().clone(),
             destinations,
             permitted,
@@ -1631,14 +1663,7 @@ impl FsOps {
                 .filter(|payload| needed.get(payload.index as usize) == Some(&true))
                 .cloned()
                 .collect();
-            // The session now holds the destination, which an error alone
-            // would not tell the sender.
-            self.copy_small_files(&payloads).or_else(|error| {
-                Ok(Response::SmallFilesCopied(SmallCopyResponse {
-                    anchor,
-                    outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
-                }))
-            })
+            self.copy_small_files(&payloads)
         }
     }
 

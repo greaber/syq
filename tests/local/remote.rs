@@ -195,35 +195,45 @@ fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
     assert!(!t.path("dst").exists());
 }
 
-/// With a single source nothing holds back the destination directory, but what
-/// took the source's name is not copied into it.
+/// What took the source's name is not copied, and a directory that must be
+/// new does not get in the way of running the copy again.
 #[cfg(debug_assertions)]
 #[test]
 fn a_named_file_pull_refuses_its_only_source_once_replaced() {
-    let t = Tmp::new();
-    write(&t.path("src/file"), b"original");
-    let ready = t.path("registered");
-    let release = t.path("continue");
-    let mut child = named_file_pull(&t)
-        .arg(t.path("src/file"))
-        .args(["--into", &t.s("dst")])
-        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
-        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "remote source registration");
-    fs::rename(t.path("src/file"), t.path("src/saved")).unwrap();
-    write(&t.path("src/file"), b"substitute");
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(
-        stderr_of(&out).contains("registered source leaf changed identity"),
-        "{out:?}"
-    );
-    assert!(!t.path("dst/file").exists());
+    for into in ["--into", "--into-new"] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"original");
+        let ready = t.path("registered");
+        let release = t.path("continue");
+        let pull = || {
+            let mut command = named_file_pull(&t);
+            command
+                .arg(t.path("src/file"))
+                .args([into, &t.s("dst")])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+        let mut child = pull()
+            .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "remote source registration");
+        fs::rename(t.path("src/file"), t.path("src/saved")).unwrap();
+        write(&t.path("src/file"), b"substitute");
+        release_confinement_barrier(&release);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(
+            stderr_of(&out).contains("registered source leaf changed identity"),
+            "{out:?}"
+        );
+        assert!(!t.path("dst/file").exists());
+
+        assert_output_ok(&pull().run().unwrap());
+        assert_eq!(read(&t.path("dst/file")), b"substitute");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -6622,6 +6632,59 @@ fn named_file_push(t: &Tmp, names: &[String]) -> Command {
     command
 }
 
+/// The receiver has settled on the destination by the time it checks a
+/// matching file's metadata, so a failure there starts over on a new session.
+#[cfg(debug_assertions)]
+#[test]
+fn an_offered_file_that_vanishes_while_it_is_checked_is_copied() {
+    let t = Tmp::new();
+    for (side, mode) in [("src", 0o600), ("dst", 0o644)] {
+        let file = t.path(&format!("{side}/file"));
+        write(&file, b"contents");
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        set_mtime(&file, 1_600_000_000);
+    }
+    let (ready, release) = (t.path("ready"), t.path("continue"));
+    let mut child = named_file_push(&t, &["file".into()])
+        .arg("--copy-metadata=permissions")
+        .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the offered file's check");
+    fs::remove_file(t.path("dst/file")).unwrap();
+    release_confinement_barrier(&release);
+    let out = child.wait_with_output().unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file")), b"contents");
+}
+
+/// Contents that came with a failed offer are neither lost nor counted twice.
+#[cfg(debug_assertions)]
+#[test]
+fn files_sent_with_an_offer_that_fails_are_copied_again() {
+    let t = Tmp::new();
+    let names = ["one", "two", "three"].map(String::from);
+    for name in &names {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    fs::create_dir(t.path("dst")).unwrap();
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_OFFERED_CONTENTS", t.path("offered"))
+        .env("SYQ_TEST_FAIL_PUT_SMALL_BEFORE_RENAME", "/two")
+        .run()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert_eq!(fs::read_to_string(t.path("offered")).unwrap(), "3\n");
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("transferred 2 files (8 B)"), "{report}");
+    assert_eq!(read(&t.path("dst/one")), b"one");
+    assert_eq!(read(&t.path("dst/three")), b"three");
+    assert!(!t.path("dst/two").exists());
+}
+
 /// Contents that fit with the offer save the round trip that asks which
 /// files are needed. What `--copy-if` excludes at the receiver is never sent.
 #[cfg(debug_assertions)]
@@ -6629,7 +6692,7 @@ fn named_file_push(t: &Tmp, names: &[String]) -> Command {
 fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
     for (size, condition, with_offer, copied) in [
         (6 << 10, None, true, true),
-        ((6 << 10) + 1, None, false, true),
+        (13 << 9, None, false, true),
         (10, Some("not dst.exists"), false, true),
         (10, Some("dst.exists"), false, false),
     ] {

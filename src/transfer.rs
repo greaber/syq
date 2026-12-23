@@ -1853,10 +1853,13 @@ fn small_blocks(
     }
 }
 
-/// The most file data sent along with an offered small copy. It fits, with
-/// the offer, in what TCP sends before it waits for the first reply, so an
-/// offer whose files turn out not to be needed takes no longer.
-const OFFERED_CONTENT_BYTES: u64 = 12 << 10;
+/// The most that an offered small copy sends with its files' contents. It
+/// fits in the ten packets that TCP sends before it waits for a first reply,
+/// so an offer whose files turn out not to be needed takes no more round trips.
+const OFFER_WITH_CONTENTS_BYTES: u64 = 13 << 10;
+
+/// About what the offer says of each file besides its path.
+const OFFERED_FILE_BYTES: u64 = 128;
 
 /// Offer source metadata during receiver configuration, then read and send
 /// only requested payloads, or offer very small files with their contents.
@@ -2102,7 +2105,12 @@ fn attempt_small_copy(
     // can still exclude a file at the receiver, and what it excludes is not
     // to be sent. A restricted receiver and a bandwidth cap both settle first
     // what is to be sent, and `--stats` observes the two ends in between.
-    if total <= OFFERED_CONTENT_BYTES
+    let described: u64 = request
+        .files
+        .iter()
+        .map(|file| file.path.len() as u64 + OFFERED_FILE_BYTES)
+        .sum();
+    if total + described <= OFFER_WITH_CONTENTS_BYTES
         && args.selection.copy_if.is_none()
         && pacing.is_none()
         && native_actor.is_none()
@@ -5004,6 +5012,26 @@ fn run_transfer(
         }
         if !links.is_empty() {
             return Err(named_symlink_sources_error(&links, srcs.len()));
+        }
+        // Once a directory that must be new exists, the same command fails.
+        // So confirm the source before creating it, unless that waits for
+        // the scan anyway.
+        if args.native.placement == Placement::Into
+            && args.native.target_existence == Existence::New
+            && !defer_destination_mutations
+        {
+            stat_registered_sources(
+                &mut *src_ctl,
+                srcs,
+                source_roots.get().expect("source roots registered"),
+                &args,
+                |source, entry| {
+                    entry?.with_context(|| {
+                        format!("source {} does not exist", display(&source.path))
+                    })?;
+                    Ok(())
+                },
+            )?;
         }
     }
     hold_after_target_precondition_for_test(&args)?;
