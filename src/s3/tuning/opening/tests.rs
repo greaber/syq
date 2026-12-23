@@ -367,8 +367,8 @@ async fn long_copies_adapt_to_what_changes() {
         };
         slow.extend(lags(20_000, service, seems, 1.6).await);
     }
-    // The first checks wait behind uploads that the service takes long for. That is not how
-    // long a usual one takes.
+    // The first checks wait behind uploads that the service takes long for. So checks seem to
+    // take longer than they do, and too many are sent for a while.
     let service = Service {
         answer: 0.9,
         needs: First(2000),
@@ -377,7 +377,7 @@ async fn long_copies_adapt_to_what_changes() {
         queue: 0.1,
         ..FREE
     };
-    slow.extend(lags(30_000, service, 2.0 * service.cost, 1.2).await);
+    slow.extend(lags(30_000, service, 2.0 * service.cost, 1.5).await);
     assert!(slow.is_empty(), "{slow:#?}");
 }
 
@@ -877,6 +877,7 @@ fn a_step_back_tells_whether_the_path_is_full() {
     let mut right = vec![longer, longer, sooner];
     right.extend([longer; 4]);
     assert_eq!(limits(200, &right)[2..], [200, 200, 200, 200, 160]);
+    assert_eq!(limits(300, &right[..3]), [300, 240, 300]);
 }
 
 /// If the path is full, requests cost more than they seemed to, of whatever kind.
@@ -934,65 +935,35 @@ fn a_step_back_waits_for_the_requests_after_it() {
     let limits = [1.2, 1.0, 1.2, 1.2].map(|times| copy.after(&(times, 5000.0)));
     assert_eq!(limits, [200, 200, 200, 160]);
     // Not while most of the first ones wait, which may take as long.
-    let mut copy = Copy::new(200, 200);
-    let limits = [(); 3].map(|()| {
-        let sent = copy.now + Duration::from_millis(950);
-        let first = &mut copy.opening.uploads.first;
-        *first = Group::new(LEAST, 0);
-        (0..LEAST).for_each(|_| _ = first.send(sent, 0));
-        copy.after(&(5.0, 5000.0))
-    });
-    assert_eq!(limits, [200; 3]);
+    for checks in [false, true] {
+        let mut copy = Copy::new(200, 200);
+        copy.opening.part = f64::from(u8::from(!checks));
+        copy.goes_on(0.0);
+        let limits = [(); 3].map(|()| {
+            let sent = copy.now + Duration::from_millis(950);
+            let first = &mut copy.opening.kind(checks).first;
+            *first = Group::new(LEAST, 0);
+            (0..LEAST).for_each(|_| _ = first.send(sent, 0));
+            copy.after(&(5.0, 5000.0))
+        });
+        assert_eq!(limits, [200; 3]);
+    }
     // One is always allowed.
     let mut copy = Copy::new(1, 1);
     assert_eq!([longer; 5].map(|longer| copy.after(&longer)), [1; 5]);
 }
 
-/// If others come, nothing counts until those before have been answered.
+/// Answers have to take longer twice in a row for requests of the same kind.
 #[test]
-fn others_count_once_those_before_are_answered() {
-    // 1,500 uploads fit, half of which take 300 ms at most. Then only checks come.
+fn other_requests_begin_anew() {
     let mut copy = Copy::new(200, 4096);
-    took(&mut copy.opening.uploads.first, copy.now, &[0.3001]);
-    assert_eq!(copy.goes_on(1.0), 1500);
-    let now = copy.now;
-    (0..2000).for_each(|_| _ = copy.opening.sent(now, true));
-    copy.goes_on(0.0);
-    let counts = [(0.3, true), (0.001, false), (0.001, true)].map(|(later, some)| {
-        if some {
-            took(&mut copy.opening.checks.last, copy.now, &[0.04]);
-        }
-        copy.goes_on(later)
-    });
-    // Only those that are sent from then on do.
-    assert_eq!(counts, [1500, 1500, 1875]);
-    // After those, it takes no longer than they do.
-    let now = copy.now + Duration::from_secs(1);
-    copy.goes_on(1.0);
-    (0..2000).for_each(|_| _ = copy.opening.sent(now, false));
-    copy.goes_on(0.0);
-    let counts = [0.04, 0.001].map(|later| {
-        took(&mut copy.opening.uploads.last, copy.now, &[0.3001]);
-        copy.goes_on(later)
-    });
-    assert_eq!(counts, [1875, 2343]);
-}
-
-/// Most files are only checked if few of the last requests upload something, until clearly
-/// more do. Answers that take longer do so twice in a row of the same kind.
-#[test]
-fn the_kind_of_most_requests_does_not_change_all_the_time() {
-    let mut copy = Copy::new(200, 4096);
-    let turns = [0.21, 0.19, 0.29, 0.29, 0.31, 0.21].map(|part| {
+    let turns = [0.21, 0.19, 0.19, 0.21, 0.21].map(|part| {
         copy.opening.part = part;
-        let limit = copy.after(&(1.2, 5000.0));
-        (copy.opening.checking, limit)
+        // Others come within the second, so those that are answered then do not count.
+        (copy.after(&(1.2, 5000.0)), copy.opening.checking)
     });
-    let uploads = [(false, 200), (false, 200)];
-    let checks = [(true, 200), (true, 200), (true, 160)];
-    assert_eq!(turns[0], uploads[0]);
-    assert_eq!(turns[1..4], checks);
-    assert_eq!(turns[4..], uploads);
+    let checking = [false, true, true, false, false];
+    assert_eq!(turns, checking.map(|checking| (200, checking)));
 }
 
 /// It is known how long half of a group take at most once no other one can take less.

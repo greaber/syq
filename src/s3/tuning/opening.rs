@@ -25,8 +25,8 @@
 //!   not wait in line. A usual one takes as long as half of them do at most, or longer if
 //!   fewer are answered yet. Some services answer a few of them much sooner than most. How
 //!   many of each kind were sent last tells what a usual request is.
-//! - Those that come after many of the other kind may wait behind them. So nothing counts
-//!   until the others have been answered, and later ones tell more if they take less.
+//! - The first ones may have waited behind many of the other kind, or for a service that was
+//!   not awake. So later ones tell if they take less.
 //! - A service may refuse too many. So the limit stops at `MOST` for as long as an
 //!   answer usually takes, and goes on if none has been refused.
 //! - If as many as fit are in flight, and half of those that are sent then still take no
@@ -78,8 +78,7 @@ const CERTIFICATES: f64 = 4500.0;
 const SURE: (f64, f64) = (0.0006, 0.0003);
 /// A service or this machine is slow with TLS if it takes so many times what the path does.
 const SLOW: f64 = 3.0;
-/// If fewer of the requests upload something, most files are only checked. That is over once
-/// half as many more do.
+/// If fewer of the requests upload something, most files are only checked.
 const FEW: f64 = 0.2;
 /// How many requests show what those are like that are sent now, and how long they take,
 /// compared to the first ones. They take longer if half of them take this much longer at
@@ -105,11 +104,10 @@ pub(super) struct Opening {
     costs: Option<(f64, f64)>,
     checks: Kind,
     uploads: Kind,
-    /// The part of the last requests that upload something, whether most files are only
-    /// checked now, and since when that is so or not.
+    /// The part of the last requests that upload something, and whether most files are only
+    /// checked now.
     part: f64,
     checking: bool,
-    turned: Instant,
     /// The most requests in flight for which answers have shown that there is room.
     shown: f64,
     /// How many times in a row answers have taken longer than the first ones, and after how
@@ -152,7 +150,7 @@ impl Kind {
     fn usual(&mut self, now: Instant) -> (f64, Option<f64>) {
         let (first, last) = (self.first.half(now), self.last.half(now));
         let less = last.0 < (1.0 - VARIES) * first.0;
-        if less && first.1.and(last.1).is_some() {
+        if less && last.1.is_some() {
             self.first = self.last.clone();
             return last;
         }
@@ -241,7 +239,6 @@ impl Opening {
             uploads: Kind::default(),
             part: 1.0,
             checking: false,
-            turned: now,
             shown: 0.0,
             longer: 0,
             patience: PATIENT,
@@ -270,8 +267,7 @@ impl Opening {
         let part = self.part;
         let usual = |(check, upload): (f64, f64)| check + part * (upload - check);
         let firsts = (self.checks.usual(now), self.uploads.usual(now));
-        let waits = (firsts.0 .0.max(self.round), firsts.1 .0.max(self.round));
-        let wait = usual(waits);
+        let wait = usual((firsts.0 .0.max(self.round), firsts.1 .0.max(self.round)));
         let Some(costs) = self.costs else {
             let Some(Cost { path, spaced, all }) = cost else {
                 return before;
@@ -294,17 +290,16 @@ impl Opening {
             self.look_anew();
             return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
         };
-        let few = if self.checking { 1.5 * FEW } else { FEW };
-        if self.checking != (part < few) {
+        if self.checking != (part < FEW) {
             // Others come now. What was seen until then says nothing about them.
-            (self.checking, self.turned, self.longer) = (!self.checking, now, 0);
+            (self.checking, self.longer) = (!self.checking, 0);
             let back = self.back.take().map_or(0, |back| back.limit);
             self.shown = self.shown.max(back as f64);
         }
         let checks = self.checking;
-        let (ends, first, others) = match checks {
-            true => (&self.checks, firsts.0, waits.1),
-            false => (&self.uploads, firsts.1, waits.0),
+        let (ends, first) = match checks {
+            true => (&self.checks, firsts.0),
+            false => (&self.uploads, firsts.1),
         };
         let request = usual(costs);
         let (fit, limit) = (wait / request, before as f64);
@@ -362,12 +357,6 @@ impl Opening {
         }
         // A service that refuses some does so before it usually answers.
         if since <= wait {
-            return before;
-        }
-        // Requests of the other kind that are still in flight may hold these up, or leave
-        // them more room than others would.
-        if (now - self.turned).as_secs_f64() <= others {
-            self.look_anew();
             return before;
         }
         self.shown = self.shown.max(fit);
