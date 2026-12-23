@@ -307,21 +307,24 @@ impl Engine {
         let average = bytes / count;
         let tiny = average < 1024 * 1024;
         let route = &self.options.route;
-        // More objects in progress take more open files and memory. A nearby
-        // endpoint needs no more to keep a few large downloads busy, which
-        // reserve disk space from the start.
-        let more_objects = match route {
-            Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
-            Route::Download => !self.tuning.local(),
-            Route::ServerCopy { .. } | Route::Relay { .. } => false,
-        } && tuning::small_object_capacity_reserving(0, reserve)
-            .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
         let single_request = largest
             <= if route.is_server_copy() {
                 self.copy_request_limit(largest)
             } else {
                 self.part_size(largest)
             };
+        // More objects in progress take more open files and memory. A nearby
+        // endpoint needs no more to keep a few large downloads busy, which
+        // reserve disk space from the start.
+        let more_objects = !single_request
+            && !tiny
+            && match route {
+                Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
+                Route::Download => !self.tuning.local(),
+                Route::ServerCopy { .. } | Route::Relay { .. } => false,
+            }
+            && tuning::small_object_capacity_reserving(0, reserve)
+                .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
         let fixed_workers = self
             .args
             .transfer

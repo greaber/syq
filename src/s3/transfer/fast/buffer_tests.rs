@@ -166,10 +166,13 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&download, &[100 * MIB; 1000]).2, 32);
 }
 
-/// Copies between buckets are not planned by that, nor those for which memory
-/// or open files are scarce.
+/// Where memory or open files are scarce, objects of few parts are in progress
+/// in the same number as those of many.
 #[test]
 fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
+    if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
+        return;
+    }
     let sizes = || std::iter::repeat_n(17u64 << 20, 1000);
     let objects = |engine: &Engine| engine.object_workers(sizes()).unwrap().objects;
     crate::raise_nofile();
@@ -416,26 +419,34 @@ fn only_files_the_upload_buffers_hold_wait_for_room_in_them() {
     assert_eq!(in_progress(12 << 20), 128);
 }
 
+/// Runs a test of this file again in its own process, where it may lower the
+/// open-file limit without affecting other tests. Returns whether this is that
+/// process.
+fn in_own_process(test: &str) -> bool {
+    const CHILD: &str = "SYQ_TEST_LOW_NOFILE_OBJECT_WORKERS";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let name = format!("s3::transfer::fast::buffer_tests::{test}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    false
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
 /// sockets and opens, only small uploads fail; other copies keep the usual
 /// ceiling.
 #[test]
 fn a_low_open_file_limit_fails_only_small_uploads() {
-    const CHILD: &str = "SYQ_TEST_LOW_NOFILE_OBJECT_WORKERS";
-    if std::env::var_os(CHILD).is_none() {
-        // Only the child lowers its limit; other tests are unaffected.
-        let name =
-            "s3::transfer::fast::buffer_tests::a_low_open_file_limit_fails_only_small_uploads";
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
+    if !in_own_process("a_low_open_file_limit_fails_only_small_uploads") {
         return;
     }
     let mut limits = crate::fsops::nofile_limits().unwrap();
