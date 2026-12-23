@@ -4514,7 +4514,8 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
     let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
-    let look_up = || blocked_port::BlockedPort::look_up(&spec.rsh, "example", None, (1, 2));
+    let look_up =
+        || blocked_port::BlockedPort::look_up("example", None, (1, 2), ["127.0.0.1"].into_iter());
     let finish = |answers: bool| {
         let candidate = TcpCandidate {
             address: "127.0.0.1".into(),

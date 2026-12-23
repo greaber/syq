@@ -3746,13 +3746,6 @@ impl RemoteSpec {
             TcpListenReply::Pending(reply) => reply,
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
-        let round_trip = Some(arrived.saturating_duration_since(sent));
-        let blocked = if self.local_process {
-            Default::default()
-        } else {
-            blocked_port::BlockedPort::look_up(&self.rsh, &self.host, self.port, ports)
-        };
-        let wait = blocked.wait(round_trip, self.route_probe_wait(round_trip));
         let (port, advertised, remote_congestion_control) = match reply {
             Response::TcpCongestionRejected(error) => return Err(TcpCongestionError(error).into()),
             response => match ok(response, "tcp listen")? {
@@ -3765,6 +3758,14 @@ impl RemoteSpec {
             },
         };
         validate_advertised_tcp_port(port, ports)?;
+        let round_trip = Some(arrived.saturating_duration_since(sent));
+        let blocked = if self.local_process {
+            Default::default()
+        } else {
+            let addresses = advertised.iter().map(|(address, _)| address.as_str());
+            blocked_port::BlockedPort::look_up(&self.host, self.port, ports, addresses)
+        };
+        let wait = blocked.wait(round_trip, self.route_probe_wait(round_trip));
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -4284,16 +4285,19 @@ fn probe_candidates(
 /// whether an address only answers later than that, as one behind a relay may,
 /// so that the next copy waits for it.
 fn await_late_answer(blocked: blocked_port::BlockedPort, candidates: Vec<TcpCandidate>, port: u16) {
-    // It leaves nothing behind if the copy ends first.
-    let _ = std::thread::Builder::new()
-        .name("syq-late-answer".into())
-        .spawn(move || {
-            let answered = probe_candidates(candidates, port, TCP_PROBE_CEILING)
-                .is_ok_and(|routes| routes.candidates.iter().any(|c| c.reachable == Some(true)));
-            if answered {
-                blocked.answered();
-            }
-        });
+    // Each on its own, since the copy may end before the last one. That leaves
+    // nothing behind.
+    for candidate in candidates {
+        let blocked = blocked.clone();
+        let _ = std::thread::Builder::new()
+            .name("syq-late-answer".into())
+            .spawn(move || {
+                let answers = probe_candidates(vec![candidate], port, TCP_PROBE_CEILING);
+                if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
+                    blocked.answered();
+                }
+            });
+    }
 }
 
 /// Whether this machine dials an address the remote host advertised for its

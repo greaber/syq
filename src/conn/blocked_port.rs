@@ -11,8 +11,10 @@
 //! works without it.
 
 use crate::state_file::{open_private_dir, DirRule, Durability, Publish};
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs::File;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,7 +25,7 @@ const REMEMBERED: Duration = Duration::from_secs(24 * 60 * 60);
 const MARGIN: Duration = Duration::from_millis(20);
 
 /// One server's data ports.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BlockedPort {
     /// Exists while they are remembered. None without a cache directory.
     mark: Option<PathBuf>,
@@ -31,27 +33,30 @@ pub(crate) struct BlockedPort {
 }
 
 impl BlockedPort {
-    /// The data `ports` of the server that `rsh` reaches as `host` at `port`.
-    pub(super) fn look_up(
-        rsh: &[String],
+    /// The data `ports` of the server that SSH reaches as `host` at `port`, at
+    /// the `addresses` it says it has.
+    pub(super) fn look_up<'a>(
         host: &str,
         port: Option<u16>,
         ports: (u16, u16),
+        addresses: impl Iterator<Item = &'a str>,
     ) -> Self {
         crate::user_dirs::cache_dir()
-            .map(|cache| Self::look_up_in(&cache, rsh, host, port, ports))
+            .map(|cache| Self::look_up_in(&cache, host, port, ports, addresses))
             .unwrap_or_default()
     }
 
-    fn look_up_in(
+    fn look_up_in<'a>(
         cache: &Path,
-        rsh: &[String],
         host: &str,
         port: Option<u16>,
         ports: (u16, u16),
+        addresses: impl Iterator<Item = &'a str>,
     ) -> Self {
         use sha2::{Digest, Sha256};
-        let server = format!("{rsh:?}\n{host}\n{port:?}\n{ports:?}");
+        let mut addresses: Vec<_> = addresses.collect();
+        addresses.sort_unstable();
+        let server = format!("{host}\n{port:?}\n{ports:?}\n{addresses:?}");
         let name: String = Sha256::digest(server.as_bytes())[..16]
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -78,16 +83,27 @@ impl BlockedPort {
         }
     }
 
+    fn mark_and_name(&self) -> Option<(&Path, &OsStr)> {
+        let mark = self.mark.as_deref()?;
+        Some((mark, mark.file_name()?))
+    }
+
     /// An address accepted a connection.
     pub(super) fn answered(&self) {
-        if let Some(mark) = &self.mark {
-            let _ = std::fs::remove_file(mark);
+        let Some((mark, name)) = self.mark_and_name() else {
+            return;
+        };
+        if let (Some(directory), Ok(name)) =
+            (open_directory(mark, false), CString::new(name.as_bytes()))
+        {
+            // SAFETY: a valid descriptor and a terminated name for the call.
+            unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
         }
     }
 
     /// No address accepted a connection in the usual time.
     pub(super) fn did_not_answer(&self) {
-        let Some((mark, name)) = self.mark.as_ref().and_then(|m| Some((m, m.file_name()?))) else {
+        let Some((mark, name)) = self.mark_and_name() else {
             return;
         };
         if let Some(directory) = open_directory(mark, true) {
@@ -128,9 +144,10 @@ mod tests {
     use super::*;
 
     const PORTS: (u16, u16) = (47600, 47699);
+    const ADDRESSES: [&str; 2] = ["10.0.0.7", "2001:db8::7"];
 
     fn look_up(cache: &Path, host: &str) -> BlockedPort {
-        BlockedPort::look_up_in(cache, &["ssh".into()], host, None, PORTS)
+        BlockedPort::look_up_in(cache, host, None, PORTS, ADDRESSES.into_iter())
     }
 
     #[test]
@@ -143,14 +160,14 @@ mod tests {
         first.did_not_answer();
         assert!(look_up("box").remembered);
         assert!(!look_up("other").remembered);
-        let ssh = ["ssh".to_owned()];
-        for (rsh, port, ports) in [
-            (&ssh[..], Some(22), PORTS),
-            (&ssh[..], None, (50000, 50010)),
-            (&["ssh".to_owned(), "-4".to_owned()][..], None, PORTS),
-        ] {
-            assert!(!BlockedPort::look_up_in(&cache, rsh, "box", port, ports).remembered);
-        }
+        let remembers = |port, ports, addresses: &[&str]| {
+            BlockedPort::look_up_in(&cache, "box", port, ports, addresses.iter().copied())
+                .remembered
+        };
+        assert!(remembers(None, PORTS, &["2001:db8::7", "10.0.0.7"]));
+        assert!(!remembers(None, PORTS, &["10.0.0.8"]));
+        assert!(!remembers(Some(22), PORTS, &ADDRESSES));
+        assert!(!remembers(None, (50000, 50010), &ADDRESSES));
         look_up("box").answered();
         assert!(!look_up("box").remembered);
         // One that always answered makes no file.
@@ -214,7 +231,9 @@ mod tests {
         // Someone else's files, behind a link where the marks would be.
         std::fs::create_dir_all(path("linked/syq")).unwrap();
         std::fs::create_dir(path("theirs")).unwrap();
-        std::fs::write(path("theirs/old"), "kept").unwrap();
+        let name = look_up(&path("linked"), "box").mark.unwrap();
+        let name = name.file_name().unwrap();
+        std::fs::write(path("theirs").join(name), "kept").unwrap();
         symlink(path("theirs"), path("linked/syq/no-tcp")).unwrap();
         for port in [
             BlockedPort::default(),
