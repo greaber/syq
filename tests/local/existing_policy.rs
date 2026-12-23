@@ -610,6 +610,68 @@ fn grouped_error_if_different_never_replaces_a_file_that_changes_after_its_compa
     }
 }
 
+/// A source edited while the receiver keeps its match is noticed before the
+/// file counts as copied: it is compared again and reported, and a move
+/// does not remove it.
+#[cfg(debug_assertions)]
+#[test]
+fn grouped_error_if_different_notices_a_source_edited_while_its_match_is_kept() {
+    for (verb, push) in [("cp", true), ("cp", false), ("mv", true), ("mv", false)] {
+        let case = format!("{verb} push={push}");
+        let t = Tmp::new();
+        for name in ["same", "edited"] {
+            write(&t.path(&format!("src/{name}")), b"contents");
+            write(&t.path(&format!("dst/{name}")), b"contents");
+            set_mtime(&t.path(&format!("src/{name}")), 1_700_000_000);
+            set_mtime(&t.path(&format!("dst/{name}")), 1_600_000_000);
+        }
+        // Removing sources on a server takes no `--rsh`.
+        let ssh = fake_ssh(&t);
+        fs::create_dir_all(t.path("remote-home")).unwrap();
+        let (ready, continuation) = (t.path("compared"), t.path("continue"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args([verb, "--no-progress", "--performance-tuning=workers=1"]);
+        command.args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq")]);
+        command.arg("--if-exists=error-if-different");
+        if !push {
+            command.args(["--from", "fake"]);
+        }
+        command.args(["--srcs-in", &t.s("src")]);
+        if push {
+            command.args(["--to", "fake"]);
+        }
+        let mut child = command
+            .args(["--into", &t.s("dst")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("HOME", t.path("remote-home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", ssh.parent().unwrap().display()),
+            )
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
+            .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "small-file comparison");
+        write(&t.path("src/edited"), b"edited since");
+        release_confinement_barrier(&continuation);
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{case}: {output:?}");
+        assert!(
+            stderr_of(&output).contains("edited: destination contents differ"),
+            "{case}: {output:?}"
+        );
+        assert_eq!(read(&t.path("src/edited")), b"edited since", "{case}");
+        assert_eq!(read(&t.path("dst/edited")), b"contents", "{case}");
+        assert_eq!(read(&t.path("dst/same")), b"contents", "{case}");
+    }
+}
+
 /// Under `--if-exists=error` or `error-if-different`, a new `--inplace` file
 /// is staged and published without replacing anything: a worker connection
 /// lost right after the file's preparation is retried through a new
