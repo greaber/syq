@@ -1154,12 +1154,12 @@ mod tests {
         let mut apart = waiting(100, now);
         first_tries(&mut apart, 100, 3, now);
         tells_apart(&mut apart, 10, 10);
-        let before: Vec<_> = (0..20).map(|_| apart.send_first()).collect();
-        for refused in 1..=8 {
+        let before: Vec<_> = (0..8).map(|_| apart.send_first()).collect();
+        for before in before {
             assert!(apart.selective(Kind::Put) && !apart.by_chance());
             let first = apart.send_first();
             apart.first_try(Kind::Put, true, first);
-            apart.first_try(Kind::Put, false, before[refused]);
+            apart.first_try(Kind::Put, false, before);
         }
         assert!(!apart.selective(Kind::Put) && apart.by_chance());
         // Another one is sent. The service may accept it.

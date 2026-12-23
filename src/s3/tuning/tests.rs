@@ -1130,9 +1130,6 @@ async fn copy_retrying(
         most_attempts = most_attempts.max(retries + 1);
     }
     let seconds = start.elapsed().as_secs_f64();
-    let state = budget.state.lock().unwrap();
-    assert_eq!((state.active, state.refused), (0, 0));
-    times.sort_by(f64::total_cmp);
     let lost = match stops.is_finished() {
         true => {
             let stopped = stops.await.unwrap();
@@ -1140,6 +1137,9 @@ async fn copy_retrying(
         }
         false => 0,
     };
+    let state = budget.state.lock().unwrap();
+    assert_eq!((state.active, state.refused), (0, 0));
+    times.sort_by(f64::total_cmp);
     let copied = Copied {
         seconds,
         most: times[files - 1 - files / 50],
