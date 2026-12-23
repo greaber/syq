@@ -1101,6 +1101,13 @@ impl Engine {
                             }
                             error
                         });
+                        let result = match result {
+                            // Nor can any other object be written.
+                            Err(error) if dst.root.destination_lost() => {
+                                return Err(error.context(format!("S3 {}", job.path)))
+                            }
+                            result => result,
+                        };
                         if job.kind == ObjectKind::Dir && result.is_ok() {
                             dirs.settle_marker(&job.path)?;
                         }

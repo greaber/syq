@@ -3694,26 +3694,58 @@ fn a_new_destination_stays_the_directory_that_was_created() {
     root.create_directory(&path("a/newer"), 0o755).unwrap();
     assert!(at("moved/newer").is_dir());
 
-    // One that another program creates first is taken, unless it must be new.
+    // One that another program creates first is taken, unless it must be
+    // new. Then it is as if nothing were there, and later it stays refused.
+    let kind = |error: anyhow::Error| {
+        let mut causes = error.chain();
+        causes.find_map(|cause| Some(cause.downcast_ref::<io::Error>()?.kind()))
+    };
     for (new, name) in [(false, "one"), (true, "two")] {
         let nearest = File::open(directory.path()).unwrap();
         let root = Root::from_nearest_directory(nearest, &path(name), new).unwrap();
         fs::create_dir(at(name)).unwrap();
-        let created = root.create_missing_parents(&path(&format!("{name}/file")), 0o755);
+        let file = path(&format!("{name}/file"));
+        fs::write(at(name).join("file"), b"theirs").unwrap();
+        for path in [&path(name), &file] {
+            let found = root.metadata_optional(path);
+            assert_eq!(found.is_ok_and(|found| found.is_some()), !new, "{name}");
+        }
+        assert_eq!(root.read_directory(&path(name)).is_err(), new, "{name}");
+        assert_eq!(root.open_regular_read(&file).is_err(), new, "{name}");
+        assert!(!root.destination_lost());
+        let created = root.create_missing_parents(&file, 0o755);
         assert_eq!(created.is_err(), new, "{name}");
-        assert_eq!(root.opened_at(&path(name)).is_some(), !new);
+        assert_eq!(root.destination_lost(), new);
+        fs::rename(at(name), at("other")).unwrap();
+        fs::remove_file(at("other/file")).unwrap();
+        fs::rename(at("other"), at(name)).unwrap();
         let again = root.create_directory(&path(name), 0o755).unwrap_err();
-        assert!(again
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<io::Error>())
-            .any(|error| error.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(kind(again), Some(io::ErrorKind::AlreadyExists), "{name}");
+        assert_eq!(root.metadata(&path(name)).is_err(), new, "{name}");
+        assert_eq!(root.create_file(&file, 0o644).is_err(), new, "{name}");
     }
-    // It can be created by itself, and only once.
+    // It can be created by itself, and only once. Its parents are not
+    // created with it.
     let nearest = File::open(directory.path()).unwrap();
-    let root = Root::from_nearest_directory(nearest, &path("three"), true).unwrap();
-    root.create_directory(&path("three"), 0o700).unwrap();
-    assert!(root.opened_at(&path("three")).is_some());
-    assert!(root.create_directory(&path("three"), 0o700).is_err());
+    let root = Root::from_nearest_directory(nearest, &path("b/three"), true).unwrap();
+    let orphan = root.create_directory(&path("b/three"), 0o700).unwrap_err();
+    assert_eq!(kind(orphan), Some(io::ErrorKind::NotFound));
+    assert!(!at("b").exists() && !root.destination_lost());
+    root.create_missing_parents(&path("b/three"), 0o755)
+        .unwrap();
+    root.create_directory(&path("b/three"), 0o700).unwrap();
+    assert!(root.opened_at(&path("b/three")).unwrap().is_some());
+    assert!(root.create_directory(&path("b/three"), 0o700).is_err());
+    assert!(!root.destination_lost());
+    // A directory in the way of its parents leaves it possible.
+    let nearest = File::open(directory.path()).unwrap();
+    let root = Root::from_nearest_directory(nearest, &path("c/four"), true).unwrap();
+    fs::write(at("c"), b"").unwrap();
+    root.create_missing_parents(&path("c/four/file"), 0o755)
+        .unwrap_err();
+    fs::remove_file(at("c")).unwrap();
+    root.create_missing_parents(&path("c/four/file"), 0o755)
+        .unwrap();
 }
 
 /// A matched replacement whose target is gone or another file before the

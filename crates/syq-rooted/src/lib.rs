@@ -258,6 +258,33 @@ pub fn record_test_event(variable: &str, event: Arguments<'_>) -> io::Result<()>
     Ok(())
 }
 
+/// Pause when a directory whose path ends with `SYQ_TEST_CREATED_PARENT_SUFFIX`
+/// was created and is not open yet.
+#[cfg(debug_assertions)]
+pub(crate) fn hold_created_directory_for_test(path: &[u8]) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let variable = |name| std::env::var_os(format!("SYQ_TEST_CREATED_PARENT_{name}"));
+    let (Some(suffix), Some(ready), Some(continuation)) = (
+        variable("SUFFIX"),
+        variable("READY_FILE"),
+        variable("CONTINUE_FILE"),
+    ) else {
+        return Ok(());
+    };
+    if !path.ends_with(suffix.as_bytes()) {
+        return Ok(());
+    }
+    fs::write(ready, b"ready")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !std::path::Path::new(&continuation).exists() {
+        if std::time::Instant::now() > deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 pub type AccessObserver = Box<dyn FnMut(&File)>;
 
