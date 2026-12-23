@@ -48,9 +48,9 @@ pub(super) struct Planner<'a> {
     /// The destination was missing or empty at preflight. Its root may
     /// still have metadata to preserve; only descendants are known absent.
     pub(super) destination_children_known_missing: bool,
-    /// Whether the file system there is known to give each file and directory
-    /// a number of its own, and always the same.
-    pub(super) inode_numbers_trusted: bool,
+    /// The device of the file system there, if it is known to give each file
+    /// and directory a number of its own, and always the same.
+    pub(super) numbered_device: Option<u64>,
     /// The destination root itself was missing at preflight. Until this copy
     /// creates it, planning treats it as absent without another lookup.
     pub(super) destination_root_known_missing: bool,
@@ -1295,6 +1295,19 @@ impl Planner<'_> {
                     }
                 }
                 pl.progress.scanned.fetch_add(batch.len() as u64, Relaxed);
+                if let Some(results) = pl.progress.results_writer() {
+                    // What the scan has seen of these is what is copied. A file is
+                    // told of once that has been read (`Opts::settled_source_job`).
+                    // A source whose contents are copied stays where it is, unless
+                    // another source holds it, and that one has to find it.
+                    let copied = |entry: &&Entry| {
+                        entry.kind != Kind::File && !(contents && entry.path.is_empty())
+                    };
+                    results.emit_sources(batch.iter().filter(copied).map(|entry| {
+                        let identity = (entry.dev, entry.ino, entry.mode);
+                        crate::native_rm::source_key(src_root, &entry.path, identity)
+                    }));
+                }
                 pl.handle_scanned_batch(batch, src_root, &sub, dst_root, shown)
             },
         )?;
@@ -2793,7 +2806,7 @@ impl Planner<'_> {
             });
         }
         // Rather than remove a source because of a wrong number, go by names.
-        let numbers = self.inode_numbers_trusted && self.opts.source_removals.is_none();
+        let numbers = self.numbered_device.is_some() && self.opts.source_removals.is_none();
         let mut buffered = buffered.into_iter();
         let mut into = None;
         // How many of those that are left have been looked up, and how many to
@@ -4247,7 +4260,7 @@ impl Planner<'_> {
         self.destination_root_known_missing = false;
         self.destination_children_known_missing = false;
         // The file system was looked up without it.
-        self.inode_numbers_trusted = false;
+        self.numbered_device = None;
         // The root was missing, so the copy creates what goes into it.
         self.container_access =
             selected_container_access(self.widen_container, root, selection, 0o300);
@@ -7027,6 +7040,7 @@ impl Planner<'_> {
         if !changes && !representative {
             return false;
         }
+        self.ask_about_receiver(dst);
         // Without the receiving account the receiver decides alone.
         let Ok(uid) = self.receiver_uid() else {
             return false;
@@ -7167,6 +7181,7 @@ impl Planner<'_> {
         // or -g, those a new file would get (`vouch::owner_vouches`). Its
         // owner could read what is written. Without the receiving account,
         // or whom its files show, the receiver decides alone.
+        self.ask_about_receiver(dst);
         let receiver = self.receiver_uid().ok();
         if let Some(uid) = receiver {
             let dry_run = self.opts.dry_run;
@@ -7266,24 +7281,48 @@ impl Planner<'_> {
     /// asked once, of the directory `dst` is in. A preview asks without
     /// letting the receiver create anything anyone could see.
     fn new_file_owner(&mut self, dst: &[u8]) -> Option<crate::proto::NewFileOwner> {
+        if self.new_file_owner.is_none() {
+            let request = self.new_file_owner_request(dst)?;
+            self.announce_before_asking(true);
+            let response = self.dst.call(request).ok()?;
+            self.new_file_owner = new_file_owner_reply(response);
+        }
+        self.new_file_owner
+    }
+
+    fn new_file_owner_request(&self, dst: &[u8]) -> Option<Request> {
         if self.opts.restricted_receiver && dst == self.dst_root {
             // The grant for an exact file excludes observations of its parent.
             return None;
         }
-        if self.new_file_owner.is_none() {
-            self.announce_before_asking(true);
-            let request = Request::NewFileOwner {
-                // Exact placement retains the parent, including "." for a bare name.
-                path: parent_path(dst),
-                probe: !self.opts.dry_run,
-                check_link_counts: self.opts.dry_run && dst == self.dst_root,
-            };
-            self.new_file_owner = match ok(self.dst.call(request).ok()?, "new file owner").ok()? {
-                Response::NewFileOwner(owner) => Some(owner),
-                _ => None,
-            };
+        Some(Request::NewFileOwner {
+            // Exact placement retains the parent, including "." for a bare name.
+            path: parent_path(dst),
+            probe: !self.opts.dry_run,
+            check_link_counts: self.opts.dry_run && dst == self.dst_root,
+        })
+    }
+
+    /// Ask for the receiving account and for `new_file_owner` in one round
+    /// trip, if neither is known yet. What this does not learn is asked again.
+    fn ask_about_receiver(&mut self, dst: &[u8]) {
+        if self.receiver_uid.is_some() || self.new_file_owner.is_some() {
+            return;
         }
-        self.new_file_owner
+        let Some(request) = self.new_file_owner_request(dst) else {
+            return;
+        };
+        self.announce_before_asking(true);
+        let Ok(account) = self.dst.send_pending(Request::ReceiverUser) else {
+            return;
+        };
+        let owner = self.dst.send_pending(request);
+        if let Ok(Response::ReceiverUser(uid)) = self.dst.take_reply(account) {
+            self.receiver_uid = Some(uid);
+        }
+        if let Ok(response) = owner.and_then(|owner| self.dst.take_reply(owner)) {
+            self.new_file_owner = new_file_owner_reply(response);
+        }
     }
 
     /// Whether a file a root receiver creates at `dst` might get a group
@@ -7939,6 +7978,13 @@ fn request_sized(mut ops: Vec<Op>) -> Vec<Vec<Op>> {
         return parts;
     }
     vec![ops]
+}
+
+fn new_file_owner_reply(response: Response) -> Option<crate::proto::NewFileOwner> {
+    match ok(response, "new file owner").ok()? {
+        Response::NewFileOwner(owner) => Some(owner),
+        _ => None,
+    }
 }
 
 /// Metadata or link operations of a kind that each used to go in a request

@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
 #[cfg(test)]
 pub(super) use transport::http_client;
+use transport::http_client_for;
+pub(super) use transport::{Ahead, Cost};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -808,14 +810,14 @@ async fn connect_with(
     // Pre-warm system TLS roots before the first request on HTTPS endpoints so
     // root loading neither blocks a Tokio worker nor inflates ControlLatency,
     // while plain-HTTP endpoints avoid loading system roots altogether.
-    let transport = if is_plain_http_endpoint(endpoint.as_deref()) {
-        transport::http_client_for(options.short_of_memory)
-    } else {
-        let tls = tokio::task::spawn_blocking(crate::tls::client_config)
-            .await
-            .context("load system TLS roots")?;
-        transport::http_client_with_tls(tls, options.short_of_memory)
+    let tls = match is_plain_http_endpoint(endpoint.as_deref()) {
+        true => None,
+        false => {
+            let tls = tokio::task::spawn_blocking(crate::tls::client_config);
+            Some(tls.await.context("load system TLS roots")?)
+        }
     };
+    let transport = http_client_for(control.ahead.clone(), tls, options.short_of_memory);
     let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),

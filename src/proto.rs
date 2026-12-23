@@ -1016,6 +1016,9 @@ pub(crate) struct RegisteredSourceRoot {
     /// coordinator that creates a destination for its contents needs no
     /// lookup of its own. None for an exact leaf.
     pub directory_mode: Option<u32>,
+    /// The device and inode of the symlink that the source path named, if that
+    /// was followed. A move removes it, and not what it leads to.
+    pub followed_link: Option<(u64, u64)>,
 }
 
 impl RegisteredSourceRoot {

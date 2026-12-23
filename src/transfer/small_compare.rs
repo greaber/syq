@@ -696,7 +696,7 @@ impl Worker {
         entries: Vec<Option<Entry>>,
     ) -> Result<()> {
         for ((i, job, file), now) in group.into_iter().zip(entries) {
-            if !source_changed(&job.entry, now.as_ref()) {
+            if !self.opts.source_changed(&job.entry, now.as_ref()) {
                 self.complete_compared(i, Compared::Kept(file))?;
                 continue;
             }
@@ -1460,7 +1460,9 @@ impl Worker {
                     // too.
                     match now {
                         Some(now)
-                            if source_changed(&jobs[streams[index].file].entry, now.as_ref()) =>
+                            if self
+                                .opts
+                                .source_changed(&jobs[streams[index].file].entry, now.as_ref()) =>
                         {
                             state.changed = Some(now);
                         }
@@ -1823,7 +1825,7 @@ impl Worker {
                     else {
                         continue;
                     };
-                    if source_changed(&job.entry, source.as_ref()) {
+                    if self.opts.source_changed(&job.entry, source.as_ref()) {
                         outcomes[i] = Some(Compared::SourceChanged(source));
                         continue;
                     }

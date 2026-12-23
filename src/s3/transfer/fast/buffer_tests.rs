@@ -514,6 +514,39 @@ fn in_own_process(test: &str) -> bool {
     false
 }
 
+/// With a low open-file limit, an upload has no connections opened ahead, as its files
+/// may need the descriptors.
+#[test]
+fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
+    if !in_own_process("connections_are_opened_ahead_only_with_descriptors_to_spare") {
+        return;
+    }
+    crate::raise_nofile();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let temp = crate::test_support::tempdir().unwrap();
+    for name in 0..100 {
+        std::fs::write(temp.path().join(name.to_string()), b"1").unwrap();
+    }
+    let source = temp.path().to_str().unwrap();
+    let expected = |files: u64, extra: &[&str]| {
+        let mut limits = crate::fsops::nofile_limits().unwrap();
+        limits.rlim_cur = files;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        let to = ["--to", "s3://bucket", "--into", "tree"];
+        let argv = [&["cp", "--srcs-in", source][..], &to, extra].concat();
+        let engine = super::super::tests::engine(&argv);
+        let plan = local::upload_plan(&engine.args).unwrap().sources;
+        assert!(!runtime.block_on(engine.recall_uploads(&plan)).unwrap());
+        engine.tuning.ahead().expected()
+    };
+    // There are four descriptors for each file, and some to spare.
+    assert_eq!(expected(1024, &[]), 0);
+    assert_eq!(expected(3072, &[]), 100);
+    let fixed = |files| ["--performance-tuning", files];
+    assert_eq!(expected(3072, &fixed("s3-objects=100")), 100);
+    assert_eq!(expected(3072, &fixed("s3-objects=300")), 0);
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
 /// sockets and opens, only small uploads fail; other copies keep the usual
 /// ceiling.
@@ -1035,6 +1068,40 @@ async fn pending_read_exact_keeps_consumed_bytes_across_observations() {
     writer.await.unwrap();
     assert!(observations >= 1);
     assert_eq!(&bytes, b"abcd");
+}
+
+/// Without connections that were opened ahead, or for larger files, uploads to a distant
+/// service start with all requests that their memory and descriptors allow.
+#[tokio::test(start_paused = true)]
+async fn tiny_uploads_start_by_what_their_connections_cost() {
+    // So that uploads' descriptor budget allows this many objects.
+    crate::raise_nofile();
+    let limits = |size, connections, ms, extra: &[&str]| {
+        let (engine, _temp) = route_engine("upload", extra);
+        let round = Duration::from_millis(ms);
+        engine.tuning.observe_control(round);
+        let ahead = engine.tuning.ahead();
+        ahead.opened(connections, round, Duration::from_micros(750));
+        let files = std::iter::repeat_n(size, 10_000);
+        engine.object_workers(files).unwrap();
+        async move {
+            let first = engine.tuning.request_limit();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            (first, engine.tuning.request_limit())
+        }
+    };
+    // 133 connections take a round trip, and fewer requests.
+    let (first, then) = limits(6000, 256, 100, &[]).await;
+    assert_eq!((first, then), (80, 80));
+    for (size, connections, ms) in [(6000, 31, 100), (15_000, 256, 100), (6000, 256, 10)] {
+        let (first, then) = limits(size, connections, ms, &[]).await;
+        let start = if ms < 20 { 64 } else { 4096 };
+        assert_eq!((first, then), (start, start), "{size} {connections} {ms}");
+    }
+    // The user knows how many objects are to be in progress.
+    let fixed = ["--performance-tuning", "s3-objects=500"];
+    let (first, _) = limits(6000, 256, 100, &fixed).await;
+    assert_eq!(first, 4096);
 }
 
 #[test]

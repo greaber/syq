@@ -118,10 +118,14 @@ With the default of 10, one request can keep retrying for several minutes if
 the service stops answering. A request other than an upload counts as failed,
 and is retried, when the service sends nothing for 60 seconds; a copy inside
 the service, or the request that completes a multipart upload, may take 10
-minutes to answer. A transfer that keeps making progress has no time limit.
-If 8 requests in a row still fail, syq stops; rerun the command once the
-service is back. In an upload or a download, one object that the service can't
-store or read doesn't stop the others by itself, however many parts it has.
+minutes to answer. The service may take any time to answer an upload, but the
+upload is retried if its connection is dead, for example because your computer
+changed networks. That can take a quarter of an hour to notice; if you don't
+want to wait, interrupt the copy and rerun the command. A transfer that keeps
+making progress has no time limit. If 8 requests in a row still fail, syq stops;
+rerun the command once the service is back. In an upload or a download, one
+object that the service can't store or read doesn't stop the others by itself,
+however many parts it has.
 
 A few requests can be much slower than the others, for example on a crowded
 network. If the copy would end up waiting for one, syq sends it again. A
@@ -147,8 +151,9 @@ up to about a quarter more on large trees) for lower latency.
 A download of one prefix starts with the first objects that the service lists,
 usually a thousand, while syq lists the rest. If the listing then fails, or
 shows a name that no file can have, the download stops with an error and keeps
-the files it has copied. Downloads from AWS buckets, and those of several
-sources or with `--prune`, `--copy-if` or `--auth-from`, list everything first.
+the files it has copied. Downloads from AWS buckets, those of several sources
+or with `--prune`, `--copy-if` or `--auth-from`, and `syq mv` list everything
+first.
 
 When a bucket policy allows listing only the requested prefix and denies
 narrower prefixes, copies and removals fall back to a sequential listing.

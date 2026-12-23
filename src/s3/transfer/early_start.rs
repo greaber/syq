@@ -18,7 +18,8 @@
 //! missing ends the copy before it has begun. Pruning needs the whole plan, and
 //! so does signing the requests for another machine. A preview has nothing to
 //! begin. A condition on the destination (`--copy-if`) can ask for what copying
-//! into a directory changes, such as its time.
+//! into a directory changes, such as its time. A move removes what it has found,
+//! so it finds everything first.
 use super::{fast::Mix, *};
 use crate::s3::{client::is_directory_marker, listing::engine::Entry};
 use std::future::Future;
@@ -245,6 +246,7 @@ impl Engine {
             && self.args.mapping.input.is_none()
             && self.authorization.is_none()
             && !self.args.delete
+            && !self.args.copy_policy.moving
             && !self.args.dry_run
             && self.args.selection.expressions.update.is_none()
     }
