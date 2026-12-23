@@ -93,6 +93,9 @@ struct Faults {
     /// Listing pages asked for with a continuation token wait, to answer or
     /// to fail, until this is set.
     hold_continued_listing: Option<Arc<AtomicBool>>,
+    /// The third page of a listing and those after it wait until a listing
+    /// with a delimiter has been answered, which sets this.
+    directories_before_third_page: Option<Arc<AtomicBool>>,
     /// AbortMultipartUpload is refused, as by a policy that does not allow
     /// it.
     refuse_abort: bool,
@@ -307,7 +310,12 @@ impl Drop for Store {
 
 /// Wait until the test lets continued listings go on.
 fn hold_continued_listing(faults: &Mutex<Faults>) {
-    let Some(released) = faults.lock().unwrap().hold_continued_listing.clone() else {
+    let released = faults.lock().unwrap().hold_continued_listing.clone();
+    wait_for_release(released);
+}
+
+fn wait_for_release(released: Option<Arc<AtomicBool>>) {
+    let Some(released) = released else {
         return;
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -501,13 +509,17 @@ fn serve_store(
                 None => query.get("start-after").cloned().unwrap_or_default(),
             };
             let max: usize = query.get("max-keys").map_or(1000, |n| n.parse().unwrap());
-            let (max, first_listed_last) = {
+            let (max, first_listed_last, directories) = {
                 let faults = faults.lock().unwrap();
                 (
                     faults.page_size.unwrap_or(max).min(max),
                     faults.first_listed_last,
+                    faults.directories_before_third_page.clone(),
                 )
             };
+            if token.as_ref().is_some_and(|(start, _)| *start >= 2 * max) {
+                wait_for_release(directories.clone());
+            }
             let mut items: Vec<Listed> = Vec::new();
             let state = state.lock().unwrap();
             for ((b, k), stored) in &state.objects {
@@ -574,6 +586,9 @@ fn serve_store(
             }
             xml.push_str("</ListBucketResult>");
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
+            if let (Some(_), Some(directories)) = (delimiter, directories) {
+                directories.store(true, Ordering::SeqCst);
+            }
         }
         "HEAD" if key.is_empty() => reply(&mut socket, 200, &[], b"", true),
         "HEAD" => {

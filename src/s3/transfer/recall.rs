@@ -448,6 +448,12 @@ impl Engine {
             });
         }
     }
+    /// Whether an earlier download noted where to list `prefix`, and found more
+    /// there than a page shows. A page of it read ahead would be of no use.
+    pub(super) fn notes_pages(&self, prefix: &str) -> bool {
+        let expected = self.seen.get().and_then(|seen| seen.expected(prefix));
+        expected.is_some_and(|expected| expected.goes_on())
+    }
     /// Whether an earlier copy found objects under what this download names, or
     /// left files here, so that it lists there before it knows that no object
     /// has that name.
@@ -576,12 +582,12 @@ fn in_memory(file: &File, size: usize) -> bool {
 }
 
 /// Whether there are files in the directory at `path`.
-pub(super) fn holds_files(destination: Option<&Root>, path: &str) -> bool {
+pub(super) fn holds_files(destination: Option<&Arc<super::Destination>>, path: &str) -> bool {
     let empty = |root: &Root| {
         let directory = root.open_directory(&RelativePath::new(path.as_bytes())?)?;
         root.open_directory_is_empty(&directory)
     };
-    destination.is_some_and(|root| empty(root).is_ok_and(|empty| !empty))
+    destination.is_some_and(|destination| empty(&destination.root).is_ok_and(|empty| !empty))
 }
 
 /// Pages of at most so many keys.

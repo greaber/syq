@@ -1610,6 +1610,8 @@ pub(super) struct ListOptions<'a> {
     pub matcher: Option<&'a ignore::gitignore::Gitignore>,
     pub retain_times: bool,
     pub slots: Option<&'a tokio::sync::Semaphore>,
+    /// The request limit its pages count against, if any.
+    pub requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
     /// The first recursive page of this prefix, read ahead of its turn.
     pub first: Option<super::listing::engine::Page>,
     /// Told of each listed object, and tells where a listing found them.
@@ -1641,6 +1643,7 @@ pub(super) async fn list_limited(
         matcher,
         retain_times,
         slots,
+        requests,
         first,
         seen,
         again,
@@ -1670,6 +1673,7 @@ pub(super) async fn list_limited(
         first: std::sync::Mutex<Option<Page>>,
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
+        requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
     }
     impl Store for Checked<'_> {
         fn ordered(&self) -> bool {
@@ -1699,19 +1703,22 @@ pub(super) async fn list_limited(
                 Some(slots) => Some(slots.acquire().await?),
                 None => None,
             };
-            self.inner
-                .page(prefix, delimiter, token, start_after)
-                .await
-                .inspect_err(|error| {
-                    if (delimiter || prefix != self.root) && denied(error) {
-                        self.discovery_denied.store(true, Relaxed);
-                    }
-                })
+            let page = self.inner.page(prefix, delimiter, token, start_after);
+            let page = match self.requests {
+                Some(requests) => requests.acquire().await.run(page).await,
+                None => page.await,
+            };
+            page.inspect_err(|error| {
+                if (delimiter || prefix != self.root) && denied(error) {
+                    self.discovery_denied.store(true, Relaxed);
+                }
+            })
         }
     }
-    // One that filters does not list everything, and one that has a first page
-    // already has no use for this.
-    let mut places = seen.filter(|_| matcher.is_none() && first.is_none());
+    // One that filters does not list everything, and one whose first page is
+    // all there is has no use for this.
+    let goes_on = first.as_ref().is_none_or(|page| page.next.is_some());
+    let mut places = seen.filter(|_| matcher.is_none() && goes_on);
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
@@ -1722,6 +1729,7 @@ pub(super) async fn list_limited(
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
         slots,
+        requests,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
@@ -1733,12 +1741,14 @@ pub(super) async fn list_limited(
         Some(Exclusion::Subtree(boundary)) => Some(boundary.len()),
         _ => None,
     };
-    let requests = concurrency.min(LISTING_REQUESTS);
+    let concurrency = concurrency.min(LISTING_REQUESTS);
     let mut plan = places
         .and_then(|seen| seen.expected(prefix))
-        .and_then(|expected| expected.plan(&store, requests));
-    let mut ahead =
-        again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, requests);
+        .and_then(|expected| expected.plan(&store, concurrency));
+    let mut ahead = again
+        && places.is_some()
+        && plan.is_none()
+        && engine::split::goes_ahead(&store, concurrency);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -1761,12 +1771,12 @@ pub(super) async fn list_limited(
             };
             let noted = plan.is_some();
             let listed = match plan.take() {
-                Some(plan) => engine::split::list_expected(&store, plan, requests, &mut emit)
+                Some(plan) => engine::split::list_expected(&store, plan, concurrency, &mut emit)
                     .await
                     .map(|()| None),
                 None => {
                     ahead = false;
-                    engine::split::list_ahead(&store, prefix, requests, &mut emit).await
+                    engine::split::list_ahead(&store, prefix, concurrency, &mut emit).await
                 }
             };
             match listed {
@@ -1802,7 +1812,7 @@ pub(super) async fn list_limited(
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
-            if fallback { 1 } else { requests },
+            if fallback { 1 } else { concurrency },
             prune.as_ref(),
             |entry| {
                 let directory = is_directory_marker(&entry.key, entry.size);
