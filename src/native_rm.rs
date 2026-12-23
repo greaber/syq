@@ -45,10 +45,12 @@ const TURN: Duration = Duration::from_micros(250);
 
 /// Entries leave a directory one at a time, under its lock. A few workers
 /// keep that lock busy while others among them check names and free what was
-/// removed; any more only wait for it. So this many are at its files, and as
-/// many remove the emptied directories in it. Workers that emptied others
-/// meanwhile leave those to them.
+/// removed; any more only wait for it.
 const DIRECTORY_WORKERS: usize = 4;
+/// So do three that remove the emptied directories in it, as two lookups that
+/// need no lock go with each. Workers that emptied others meanwhile leave those
+/// to them.
+const DIRECTORY_REMOVERS: usize = 3;
 /// Each directory left to others stays open meanwhile, so no more than this
 /// many are at a time, and fewer where few descriptors are allowed.
 const WAITING_DIRECTORIES: usize = 64;
@@ -1500,7 +1502,7 @@ fn remove_emptied(
         let waiting = &parent.shared.waiting;
         let limit = parent.shared.waiting_limit;
         let one_more = |waiting| (waiting < limit).then_some(waiting + 1);
-        if emptied.workers >= DIRECTORY_WORKERS
+        if emptied.workers >= DIRECTORY_REMOVERS
             && waiting
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
                 .is_ok()

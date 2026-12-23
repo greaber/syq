@@ -1475,7 +1475,7 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
     let exists = |name: &str| temp.path().join(name).exists();
     // Its scan and three directories are left of the parent.
     parent.remaining.store(4, Ordering::SeqCst);
-    parent.emptied.lock().unwrap().workers = DIRECTORY_WORKERS;
+    parent.emptied.lock().unwrap().workers = DIRECTORY_REMOVERS;
 
     let mut worker = Worker::new(&pool);
     let inside = removal_outcome(
@@ -1510,13 +1510,13 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
     parent.remaining.store(4, Ordering::SeqCst);
     parts_done(&mut worker, found(b"a"), 1);
     parts_done(&mut worker, found(b"b"), 1);
-    parent.emptied.lock().unwrap().workers = DIRECTORY_WORKERS - 1;
+    parent.emptied.lock().unwrap().workers = DIRECTORY_REMOVERS - 1;
     parts_done(&mut worker, found(b"c"), 1);
     assert!(!exists("a") && !exists("b") && !exists("c"));
     assert_eq!(parent.remaining.load(Ordering::SeqCst), 1);
     let emptied = parent.emptied.lock().unwrap();
     assert!(emptied.waiting.is_empty());
-    assert_eq!(emptied.workers, DIRECTORY_WORKERS - 1);
+    assert_eq!(emptied.workers, DIRECTORY_REMOVERS - 1);
 }
 
 /// To remove what others have emptied can take a worker long. What it has set
