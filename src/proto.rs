@@ -557,6 +557,11 @@ pub struct SmallPatch {
     /// reproduce (`--if-exists=error-if-different`): the receiver keeps it,
     /// or the patch fails with nothing written.
     pub keep_only: bool,
+    /// Publish a new file even if the existing one already has the patch's
+    /// contents. The planner found that the receiver would not change its
+    /// metadata, and other names are to be linked to the result: kept, the
+    /// existing file could still be one with names of another group.
+    pub replace: bool,
 }
 
 impl SmallPatch {
@@ -686,7 +691,8 @@ pub mod flags {
 
 /// Best-effort kernel counters for one end of a TCP data socket. `None` means
 /// the platform or returned kernel structure does not expose that field; a
-/// reported zero is therefore a genuine measurement.
+/// reported zero is therefore a genuine measurement. A connection over UDP
+/// counts for itself, and names its congestion control `UDP`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TcpSocketStats {
     pub congestion_control: Option<String>,
@@ -704,6 +710,14 @@ pub struct TcpSocketStats {
     pub receive_window_limited_us: Option<u64>,
     pub send_buffer_limited_us: Option<u64>,
     pub ecn_ce_delivered: Option<u64>,
+}
+
+impl TcpSocketStats {
+    pub(crate) const UDP: &str = "syq udp";
+
+    pub(crate) fn is_udp(&self) -> bool {
+        self.congestion_control.as_deref() == Some(Self::UDP)
+    }
 }
 
 /// Helper telemetry decoded after the preamble's build identity check.
@@ -1229,6 +1243,16 @@ pub enum WireRequest<Data> {
         /// refuses it; a restricted source paces at the rate it approved.
         send_rate: Option<u64>,
     },
+    /// Also accept data connections over UDP (`syq_proto::udp`), at the
+    /// addresses the reply to `TcpListen` gives. `secret` seals every packet;
+    /// the other fields are as for `TcpListen`. Signed copies may not.
+    UdpListen {
+        secret: Vec<u8>,
+        token: Vec<u8>,
+        port_lo: u16,
+        port_hi: u16,
+        send_rate: Option<u64>,
+    },
     /// `ignore`: gitignore-style patterns relative to `root` (see scan.rs).
     /// `report_ignored`: also send the paths the patterns pruned (ScanIgnored).
     Scan {
@@ -1350,14 +1374,16 @@ pub enum WireRequest<Data> {
     /// copy writes into, also select it, inspect its filesystem and register
     /// it, in one round trip instead of one after another
     /// (`CheckOperatorDirectory`, `DestinationFilesystemInfo` and
-    /// `AnchorDestination`). None of it changes a file.
+    /// `AnchorDestination`). None of it changes a file, except that a missing
+    /// directory is created if the sender has nothing left to decide first.
     PrepareDestination {
         root: PathBytes,
-        /// The directory to retain, which is also the prefix of later
-        /// requests: `root` itself, or its parent for an exact placement.
-        directory: PathBytes,
+        /// Which directory the copy writes into. It is also the prefix of
+        /// later requests.
+        within: DestinationDirectory,
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
+        create: Option<NewDestinationDirectory>,
     },
     Apply {
         ops: Vec<Op>,
@@ -1799,12 +1825,9 @@ pub enum WireRequest<Data> {
         path: PathBytes,
         plan: Box<SnapshotPlan>,
     },
-    /// Link the file `TrySnapshot` holds ready, and remove the partials
-    /// earlier copies left for it when `remove_partials`. Replies `Snapshot`.
-    PublishSnapshot {
-        path: PathBytes,
-        remove_partials: bool,
-    },
+    /// Link files that `TrySnapshot` or `TrySnapshots` holds ready. Replies
+    /// `Snapshots`.
+    PublishSnapshots(Vec<SnapshotLink>),
     /// Which snapshot fallbacks this receiver has met. Replies
     /// `SnapshotNotices`.
     SnapshotNotices,
@@ -1824,16 +1847,51 @@ pub enum WireRequest<Data> {
     /// Scan exact registered regular files in order. Each has the usual
     /// ScanBatch and ScanDone replies. The first error ends the request.
     ScanFiles(Vec<RegisteredPath>),
-    /// Like TrySnapshot, on the local receiver only. Keep the other
-    /// candidates of this group open, starting a new group at `first`.
-    /// PublishSnapshot consumes a candidate by its rooted destination.
-    TrySnapshotAhead {
-        path: PathBytes,
-        plan: Box<SnapshotPlan>,
-        first: bool,
-        /// Coordinate aliases across local workers before holding a donor.
-        reserved: Option<(u64, u64)>,
+    /// `Scan`, unfiltered, of the one source that an earlier request
+    /// registers, whose reference the sender does not have yet. `root` and
+    /// `follow_root` are as in `Scan`.
+    ScanRegistered {
+        root: PathBytes,
+        follow_root: bool,
+        /// The sender refuses a directory, so nothing in one is to be read.
+        /// Its scan is empty.
+        refuses_directory: bool,
     },
+    /// Like TrySnapshot for several files, on the local receiver only. Those
+    /// that match are held open together, up to `MAX_HELD_SNAPSHOTS`, in
+    /// addition to those of the requests before it unless it is the `first`.
+    /// PublishSnapshots consumes a candidate by its rooted destination.
+    /// Replies `Snapshots`.
+    TrySnapshots {
+        files: Vec<SnapshotLookup>,
+        first: bool,
+    },
+}
+
+/// A file to look up with others in the snapshot directories.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SnapshotLookup {
+    pub path: PathBytes,
+    pub plan: SnapshotPlan,
+    /// Coordinate aliases across local workers before holding a donor.
+    pub reserved: Option<(u64, u64)>,
+    /// Donors reserved for this file before, whose contents were not the
+    /// source's.
+    pub ruled_out: Vec<(u64, u64)>,
+}
+
+impl SnapshotLookup {
+    pub(crate) fn size_hint(&self) -> usize {
+        self.path.len() + self.plan.lookup.len() + self.plan.meta.size_hint() + 192
+    }
+}
+
+/// A name to link to the snapshot file held for it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SnapshotLink {
+    pub path: PathBytes,
+    /// Remove the partials earlier copies left for it.
+    pub remove_partials: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1854,17 +1912,20 @@ pub struct SnapshotPlan {
     pub source: Option<(u64, u64)>,
 }
 
-/// What `TrySnapshot` or `PublishSnapshot` found.
+/// What `TrySnapshot`, `TrySnapshots` or `PublishSnapshots` found.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotReply {
-    /// Nothing to use: the file is copied as usual.
-    Unused,
+    /// Nothing to use: the file is copied as usual. With `partials`, which
+    /// only `TrySnapshots` tells, earlier copies may have left partials of
+    /// it to resume from or remove.
+    Unused { partials: bool },
     /// A same-name file passed every check but its contents: ask again with
     /// the source's hash.
     NeedsHash,
     /// A matching file is held open: check the source again, then
-    /// `PublishSnapshot`.
-    Ready,
+    /// `PublishSnapshots`. `partials` is as for `Unused`, for a file that is
+    /// copied after all.
+    Ready { partials: bool },
     /// The name now links to this inode. Partials earlier copies left for it
     /// remain beside it when `partials_remain`.
     Linked {
@@ -1872,11 +1933,17 @@ pub enum SnapshotReply {
         ino: u64,
         partials_remain: bool,
     },
-    /// Try this file individually once the other candidates have settled.
-    TryAlone,
-    /// Recheck this potentially shared donor after reserving its identity.
+    /// Look this file up again after reserving the identity of its donor,
+    /// which other names may share. Its contents are not compared before.
     Shared((u64, u64)),
+    /// The receiver holds as many candidates open as it may. Ask again once
+    /// some of them are published.
+    Full,
 }
+
+/// Snapshot files one connection may hold open between `TrySnapshots` and
+/// `PublishSnapshots`: those a worker checks in one round trip.
+pub const MAX_HELD_SNAPSHOTS: usize = 256;
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
 /// scanned root, as bytes: callers match it against paths they know, so it is
@@ -1980,8 +2047,11 @@ pub struct SmallCopyRequest {
     /// Update expression and coordinator's fixed invocation time.
     pub copy_if: Option<(String, i128)>,
     /// The operator directory: the `--into` directory, or the parent of an
-    /// `--as` leaf. It must already exist.
+    /// `--as` leaf.
     pub directory: PathBytes,
+    /// Create the directory with this mode if it is missing. Otherwise the
+    /// offer fails then.
+    pub create_directory: Option<u32>,
     pub symlink_policy: OperatorSymlinkPolicy,
     /// What `AnchorDestination` would register as the request prefix.
     pub request_prefix: PathBytes,
@@ -2041,6 +2111,8 @@ pub struct SmallCopyFileResult {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SmallCopyResponse {
     pub anchor: DirectoryAnchor,
+    /// Whether the directory was missing and is now created.
+    pub created: bool,
     pub outcome: SmallCopyOutcome,
 }
 
@@ -2100,8 +2172,10 @@ impl Request {
             self,
             Request::ConfigureTransferHashing(_)
                 | Request::ScanFiles(_)
+                | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)
                 | Request::TcpListen { .. }
+                | Request::UdpListen { .. }
                 | Request::CreateSendBudget { .. }
                 | Request::DescriptorCopy(_)
                 | Request::ListDir { .. }
@@ -2175,6 +2249,9 @@ pub enum WireResponse<Data> {
         port: u16,
         addrs: Vec<(String, u32)>,
         congestion_control: Option<String>,
+    },
+    UdpListening {
+        port: u16,
     },
     /// The peer understood the requested per-socket override but its kernel
     /// could not honor it. Keep this distinct from ordinary TCP reachability
@@ -2293,7 +2370,13 @@ pub enum WireResponse<Data> {
     /// Selected entries of a `ReadTree`, in path order.
     TreeRows(Vec<crate::diff::Row>),
     /// One bit per offered file; true requests its payload (including empty files).
-    SmallFilesPrepared(Vec<bool>),
+    SmallFilesPrepared {
+        needed: Vec<bool>,
+        /// The directory that now takes the files.
+        anchor: DirectoryAnchor,
+        /// Whether the directory was missing and is now created.
+        created: bool,
+    },
     BasisStaged {
         compare_final: bool,
     },
@@ -2335,6 +2418,8 @@ pub enum WireResponse<Data> {
         extents: Vec<SparseExtent>,
     },
     Snapshot(SnapshotReply),
+    /// For each file of the request, in order.
+    Snapshots(Vec<Result<SnapshotReply, WireError>>),
     SnapshotNotices(u8),
     /// A successful ConfigureTransferHashing response with optional worker limits.
     Configured(crate::resources::Capacity),
@@ -2399,6 +2484,28 @@ pub struct DestinationFilesystemInfo {
     pub inode_numbers_trusted: bool,
 }
 
+/// The directory a copy to a destination root writes into.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum DestinationDirectory {
+    /// The root itself, which can be nothing else.
+    Root,
+    /// This parent of the root, which the copy creates or replaces.
+    Parent(PathBytes),
+    /// rsync's rule: a root that is a directory, or a missing one if
+    /// `create_root`. Otherwise the root is a file in `parent`.
+    ByType {
+        parent: PathBytes,
+        create_root: bool,
+    },
+}
+
+/// How to create a missing destination directory (`CreateOperatorDirectory`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewDestinationDirectory {
+    pub mode: u32,
+    pub require_absent: bool,
+}
+
 /// Reply to `PrepareDestination`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PreparedDestination {
@@ -2412,6 +2519,8 @@ pub struct PreparedDestination {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SelectedDestination {
+    /// Whether it is the root itself, rather than its parent.
+    pub is_root: bool,
     /// As `CheckOperatorDirectory` returns it: None for a missing directory.
     pub selection: Option<DirectoryAnchor>,
     /// For a root that is missing or is itself the directory: what
@@ -2420,6 +2529,20 @@ pub struct SelectedDestination {
     /// The registered directory, unless it is missing or the root is another
     /// directory within it.
     pub ticket: Option<crate::descriptor_broker::DescriptorTicket>,
+    /// The missing directory, if it was to be created.
+    pub created: Option<Result<CreatedDestination, WireError>>,
+}
+
+/// A destination directory that was missing, now registered.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CreatedDestination {
+    pub anchor: DirectoryAnchor,
+    /// Whether this request created it, rather than finding one that
+    /// appeared since the lookup.
+    pub created: bool,
+    pub ticket: crate::descriptor_broker::DescriptorTicket,
+    /// As `PruneLookup` reports it.
+    pub entry: Entry,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
@@ -2749,6 +2872,12 @@ impl SizeHint for Request {
                     + 64
             }
             Request::NativeRemoveListing(entries) => entries.len() * 16 + 16,
+            Request::TrySnapshots { files, .. } => {
+                files.iter().map(SnapshotLookup::size_hint).sum::<usize>() + 16
+            }
+            Request::PublishSnapshots(links) => {
+                links.iter().map(|link| link.path.len() + 16).sum::<usize>() + 16
+            }
             Request::ListDir {
                 directory,
                 confined_root,

@@ -436,6 +436,7 @@ fn large_patches_are_written_directly_with_their_buffered_encoding() {
             condition: TargetCondition::Any,
             update_in_place: false,
             keep_only: false,
+            replace: false,
         };
         let request = Request::PatchSmallBatch(vec![patch]);
         assert_eq!(request.direct_payload(), direct, "{len}");

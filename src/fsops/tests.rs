@@ -539,6 +539,46 @@ fn small_batch_reads_sparse_sources_without_seeking_extents() {
 }
 
 #[test]
+fn a_small_batch_read_stops_after_the_file_that_reaches_its_limit() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let reads: Vec<_> = (0..3)
+        .map(|i| {
+            let path = directory.path().join(format!("file{i}"));
+            fs::write(&path, [i; 4]).unwrap();
+            SmallRead {
+                path: path.as_os_str().as_bytes().to_vec(),
+                source: None,
+                attempt: 0,
+                len: 4,
+            }
+        })
+        .collect();
+    let mut ops = FsOps::new();
+    // Each limit holds for one request.
+    let hour = std::time::Duration::from_secs(3600);
+    for (limit, expected) in [
+        (None, 3),
+        (Some(std::time::Duration::ZERO), 1),
+        (None, 3),
+        (Some(hour), 3),
+    ] {
+        if limit.is_some() {
+            ops.small_read_limit = limit;
+        }
+        let response = ops.handle(&Request::ReadSmallBatch(reads.clone()));
+        let Response::SmallBlocks(blocks) = response else {
+            panic!("unexpected response {response:?}")
+        };
+        assert_eq!(blocks.len(), expected, "{limit:?}");
+        for (i, block) in blocks.into_iter().enumerate() {
+            let block = block.unwrap();
+            assert_eq!(block.data, [i as u8; 4]);
+            assert!(block.source.is_some());
+        }
+    }
+}
+
+#[test]
 fn range_reads_reuse_a_returned_buffer_after_short_reads_and_errors() {
     let directory = crate::test_support::tempdir().unwrap();
     let path = directory.path().join("source");
@@ -3426,7 +3466,7 @@ fn complete_small_copy(
     (offer, contents): (SmallCopyRequest, Vec<Vec<u8>>),
 ) -> Response {
     match operations.handle(&Request::PrepareSmallFiles(offer)) {
-        Response::SmallFilesPrepared(needed) => {
+        Response::SmallFilesPrepared { needed, .. } => {
             let payloads = contents
                 .into_iter()
                 .enumerate()
@@ -3478,6 +3518,7 @@ fn small_copy_staging_failure_keeps_all_partials_for_retry() {
         hash_policy: Default::default(),
         copy_if: None,
         directory: prefix.clone(),
+        create_directory: None,
         symlink_policy: OperatorSymlinkPolicy::Refuse,
         request_prefix: prefix.clone(),
         identity: SmallCopyIdentity {
@@ -3597,6 +3638,7 @@ fn small_copy_publishes_regular_files_and_declines_other_types() {
                 hash_policy: Default::default(),
                 copy_if: None,
                 directory,
+                create_directory: None,
                 symlink_policy: OperatorSymlinkPolicy::Refuse,
                 request_prefix: prefix.clone(),
                 identity: SmallCopyIdentity {
@@ -3627,6 +3669,7 @@ fn small_copy_publishes_regular_files_and_declines_other_types() {
     match response {
         Response::SmallFilesCopied(SmallCopyResponse {
             anchor,
+            created: false,
             outcome: SmallCopyOutcome::Published(results),
         }) => {
             assert_eq!(
@@ -3727,6 +3770,7 @@ fn offered_small_copy(prefix: &[u8], names: &[&[u8]]) -> SmallCopyRequest {
         },
         copy_if: None,
         directory: prefix.to_vec(),
+        create_directory: None,
         symlink_policy: OperatorSymlinkPolicy::Refuse,
         request_prefix: prefix.to_vec(),
         identity: SmallCopyIdentity {
@@ -3818,6 +3862,94 @@ fn contents_offered_with_small_files_are_published_at_once() {
     for (name, expected) in [("new", b"one"), ("kept", b"***"), ("old", b"six")] {
         assert_eq!(fs::read(temporary.path().join(name)).unwrap(), expected);
     }
+}
+
+#[test]
+fn an_offer_creates_its_missing_directory() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let directory = temporary.path().join("new/inner");
+    let prefix = directory.as_os_str().as_bytes();
+    let payload = SmallCopyPayload {
+        index: 0,
+        data: b"one".to_vec(),
+        hash: content_digest(b"one"),
+    };
+    let mut offer = offered_small_copy(prefix, &[b"file"]);
+
+    // Without a mode the offer fails, and the session can go on.
+    let mut operations = FsOps::new();
+    let response = operations.handle(&Request::PrepareSmallFiles(offer.clone()));
+    assert!(
+        matches!(response, Response::EndpointError(_)),
+        "{response:?}"
+    );
+    assert!(operations.operator_selection.is_none() && operations.destination_root.is_none());
+    assert!(!temporary.path().join("new").exists());
+
+    // Offered alone, then with its contents to a directory that is there.
+    offer.create_directory = Some(0o750);
+    let response = operations.handle(&Request::PrepareSmallFiles(offer.clone()));
+    assert!(
+        matches!(&response, Response::SmallFilesPrepared { needed, created: true, .. } if needed == &[true]),
+        "{response:?}"
+    );
+    assert!(directory.is_dir() && fs::read_dir(&directory).unwrap().next().is_none());
+    let response = operations.handle(&Request::CopySmallFiles(vec![payload.clone()]));
+    let published = |response: &Response, new: bool| {
+        matches!(response, Response::SmallFilesCopied(SmallCopyResponse {
+            created,
+            outcome: SmallCopyOutcome::Published(results),
+            ..
+        }) if *created == new && results[0].error.is_none())
+    };
+    assert!(published(&response, true), "{response:?}");
+    assert_eq!(fs::read(directory.join("file")).unwrap(), b"one");
+    offer.payloads = vec![payload];
+    let response = FsOps::new().handle(&Request::PrepareSmallFiles(offer.clone()));
+    assert!(published(&response, false), "{response:?}");
+
+    fs::remove_dir_all(temporary.path().join("new")).unwrap();
+    let response = FsOps::new().handle(&Request::PrepareSmallFiles(offer.clone()));
+    assert!(published(&response, true), "{response:?}");
+    assert_eq!(fs::read(directory.join("file")).unwrap(), b"one");
+    let mode = fs::metadata(&directory).unwrap().mode() & 0o7777;
+    assert_eq!(mode & !0o750, 0, "{mode:o}");
+
+    // A failure once the directory is there says that it is, which one from
+    // before does not.
+    for exists in [false, true] {
+        let place = temporary.path().join(format!("condition-{exists}"));
+        if exists {
+            fs::create_dir(&place).unwrap();
+        }
+        let mut offer = offered_small_copy(place.as_os_str().as_bytes(), &[b"file"]);
+        offer.create_directory = Some(0o777);
+        offer.copy_if = Some(("dst.exists or (1 / 0 = 0)".into(), 0));
+        let response = FsOps::new().handle(&Request::PrepareSmallFiles(offer));
+        let says_created = matches!(
+            &response,
+            Response::SmallFilesCopied(SmallCopyResponse {
+                created: true,
+                outcome: SmallCopyOutcome::StagingFailed(_),
+                ..
+            })
+        );
+        assert_eq!(says_created, !exists, "{response:?}");
+        assert!(says_created || matches!(response, Response::EndpointError(_)));
+        assert!(place.is_dir());
+    }
+
+    // One that cannot be created leaves the session as it was.
+    let file = join(prefix, b"file");
+    let mut offer = offered_small_copy(&join(&file, b"below"), &[b"file"]);
+    offer.create_directory = Some(0o777);
+    let mut operations = FsOps::new();
+    let response = operations.handle(&Request::PrepareSmallFiles(offer));
+    assert!(
+        matches!(response, Response::EndpointError(_)),
+        "{response:?}"
+    );
+    assert!(operations.operator_selection.is_none() && operations.destination_root.is_none());
 }
 
 #[test]
@@ -3916,7 +4048,7 @@ fn small_copy_declines_multiblock_reuse_before_preparing_any_output() {
     offer.reuse_block_size = None;
     let response = operations.handle(&Request::PrepareSmallFiles(offer));
     assert!(
-        matches!(response, Response::SmallFilesPrepared(ref needed) if needed == &[true, true]),
+        matches!(response, Response::SmallFilesPrepared { ref needed, .. } if needed == &[true, true]),
         "{response:?}"
     );
 }
@@ -3943,7 +4075,7 @@ fn small_copy_rejects_invalid_payloads_before_writing_and_consumes_the_offer() {
         let mut operations = FsOps::new();
         assert!(
             matches!(operations.handle(&Request::PrepareSmallFiles(offer.clone())),
-            Response::SmallFilesPrepared(needed) if needed == [true, true])
+            Response::SmallFilesPrepared { needed, .. } if needed == [true, true])
         );
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
         let response = operations.handle(&Request::CopySmallFiles(invalid));
@@ -3974,7 +4106,7 @@ fn small_copy_keeps_the_prepared_directory_when_its_name_is_replaced() {
     let offer = offered_small_copy(selected.as_os_str().as_bytes(), &[b"one"]);
     assert!(matches!(
         operations.handle(&Request::PrepareSmallFiles(offer)),
-        Response::SmallFilesPrepared(_)
+        Response::SmallFilesPrepared { .. }
     ));
     fs::rename(&selected, &moved).unwrap();
     fs::create_dir(&selected).unwrap();
@@ -7739,6 +7871,26 @@ fn lookups_keep_their_order_and_go_to_the_pool_once_they_take_a_while() {
             assert!(alone < 4, "{alone}");
         }
     }
+    // What is kept for the next item stays on its thread, and is never from
+    // one that comes later.
+    for slow in [false, true] {
+        let found = look_up_each_with(
+            0..100,
+            || (std::thread::current().id(), Vec::new()),
+            |(thread, before), item: usize| {
+                if slow {
+                    std::thread::sleep(POOL_START / 4);
+                }
+                assert_eq!(*thread, std::thread::current().id());
+                assert!(before.last().is_none_or(|last| last + 1 == item));
+                before.push(item);
+                (item, before.len())
+            },
+        );
+        assert!(found.iter().map(|(item, _)| *item).eq(0..100));
+        let starts = found.iter().filter(|(_, count)| *count == 1).count();
+        assert!(starts >= if slow { 2 } else { 1 }, "{starts}");
+    }
     // One, or none, stays here.
     assert_eq!(look_up_each([7], |item| item), [7]);
     assert!(look_up_each([0; 0], |item| item).is_empty());
@@ -11473,6 +11625,7 @@ fn a_failed_small_file_says_no_more_than_its_batch_allowed_for() {
         condition: TargetCondition::Any,
         update_in_place,
         keep_only: false,
+        replace: false,
     };
     // Each result as its reply carries it.
     let check = |path: &[u8], encoded: usize, error: &WireError, copies: usize| {
@@ -11787,9 +11940,14 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         let mut ops = FsOps::new();
         let response = ops.handle(&Request::PrepareDestination {
             root: bytes(root),
-            directory: bytes(directory),
+            within: if root == directory {
+                DestinationDirectory::Root
+            } else {
+                DestinationDirectory::Parent(bytes(directory))
+            },
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
+            create: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
@@ -11815,9 +11973,10 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         // A session has one destination.
         let again = ops.handle(&Request::PrepareDestination {
             root: bytes(&path(name)),
-            directory: bytes(&path(name)),
+            within: DestinationDirectory::Root,
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
+            create: None,
         });
         assert!(
             matches!(&again, Response::EndpointError(error)
@@ -11892,9 +12051,10 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     );
     let prepared = select(Request::PrepareDestination {
         root: bytes(&path("link")),
-        directory: bytes(&path("link")),
+        within: DestinationDirectory::Root,
         symlink_policy: OperatorSymlinkPolicy::Refuse,
         require_search: true,
+        create: None,
     });
     assert!(
         matches!(&prepared, Response::DestinationPrepared(prepared) if prepared.selected.is_none()),
@@ -11916,4 +12076,132 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         true,
     );
     assert!(selected.unwrap().is_none() && ops.destination_root.is_none());
+}
+
+#[test]
+fn a_session_names_its_source_only_if_it_registered_one() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let paths = ["one", "two"].map(|name| tree.path().join(name));
+    for path in &paths {
+        fs::write(path, b"file").unwrap();
+    }
+    for count in [1, 2] {
+        let mut ops = FsOps::new();
+        assert!(ops.only_source().is_none());
+        let registered = ops.handle(&crate::test_support::register_source_roots(
+            &paths[..count],
+            0,
+        ));
+        let Response::SourceRootsRegistered(roots) = registered else {
+            panic!("{registered:?}");
+        };
+        let only = (count == 1).then(|| roots[0].selection.clone());
+        assert_eq!(ops.only_source(), only);
+    }
+}
+
+#[test]
+fn a_missing_destination_is_created_while_it_is_prepared() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| tree.path().join(name);
+    let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+    let prepare = |root: &Path, within: DestinationDirectory, require_absent| {
+        let mut ops = FsOps::new();
+        let response = ops.handle(&Request::PrepareDestination {
+            root: bytes(root),
+            within,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: true,
+            create: Some(NewDestinationDirectory {
+                mode: 0o700,
+                require_absent,
+            }),
+        });
+        let Response::DestinationPrepared(prepared) = response else {
+            panic!("{response:?}");
+        };
+        (*prepared, ops)
+    };
+    let parent = |name: &str| bytes(path(name).parent().unwrap());
+
+    let new = path("new/inner");
+    let (prepared, ops) = prepare(&new, DestinationDirectory::Root, true);
+    assert!(prepared.entry.is_none());
+    let selected = prepared.selected.unwrap();
+    // The sender still learns that it was missing.
+    assert!(selected.is_root && selected.selection.is_none() && selected.ticket.is_none());
+    assert!(selected.filesystem.unwrap().is_some());
+    let created = selected.created.unwrap().unwrap();
+    let metadata = fs::symlink_metadata(&new).unwrap();
+    assert!(created.created && metadata.mode() & 0o7777 == 0o700);
+    assert_eq!(
+        (created.anchor.dev, created.anchor.ino),
+        (metadata.dev(), metadata.ino())
+    );
+    assert_eq!(
+        (created.entry.dev, created.entry.ino),
+        (metadata.dev(), metadata.ino())
+    );
+    assert!(ops.destination_root.is_some());
+
+    // One that is there is only prepared.
+    for require_absent in [false, true] {
+        let (prepared, _) = prepare(&new, DestinationDirectory::Root, require_absent);
+        let selected = prepared.selected.unwrap();
+        assert!(prepared.entry.is_some() && selected.created.is_none());
+        assert!(selected.ticket.is_some());
+    }
+
+    // An exact destination gets its missing parents, and not itself.
+    let exact = DestinationDirectory::Parent(parent("other/inner/file"));
+    let (prepared, _) = prepare(&path("other/inner/file"), exact, false);
+    let selected = prepared.selected.unwrap();
+    assert!(!selected.is_root && selected.created.unwrap().unwrap().created);
+    assert!(path("other/inner").is_dir() && !path("other/inner/file").exists());
+
+    // rsync's destination is what it finds there, or what the sources say.
+    fs::write(path("file"), b"file").unwrap();
+    std::os::unix::fs::symlink("new", path("link")).unwrap();
+    for (name, create_root, is_root, creates) in [
+        ("new", false, Some(true), false),
+        ("file", true, Some(false), false),
+        ("link", true, None, false),
+        ("missing", false, Some(false), false),
+        ("missing", true, Some(true), true),
+    ] {
+        let within = DestinationDirectory::ByType {
+            parent: parent(name),
+            create_root,
+        };
+        let (prepared, ops) = prepare(&path(name), within, false);
+        let selected = prepared.selected;
+        assert_eq!(selected.as_ref().map(|s| s.is_root), is_root, "{name}");
+        assert_eq!(
+            selected.is_some_and(|s| s.created.is_some()),
+            creates,
+            "{name}"
+        );
+        assert_eq!(ops.destination_root.is_some(), is_root.is_some(), "{name}");
+        assert_eq!(path("missing").exists(), creates, "{name}");
+    }
+
+    // One that cannot be reached is the sender's to look at again.
+    let (prepared, ops) = prepare(&path("file/below"), DestinationDirectory::Root, false);
+    assert!(prepared.selected.is_none() && ops.destination_root.is_none());
+
+    // A failure to create it comes back with the lookup.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    fs::create_dir(path("closed")).unwrap();
+    fs::set_permissions(path("closed"), fs::Permissions::from_mode(0o500)).unwrap();
+    let (prepared, ops) = prepare(&path("closed/new"), DestinationDirectory::Root, false);
+    fs::set_permissions(path("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    let error = prepared.selected.unwrap().created.unwrap().unwrap_err();
+    assert_eq!(error.io_kind, Some(WireIoKind::OwnedDirectoryPermissions));
+    assert!(
+        error.message.contains(OWNED_DIRECTORY_PERMISSION_HINT),
+        "{error:?}"
+    );
+    assert!(ops.destination_root.is_none());
 }

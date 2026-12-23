@@ -84,12 +84,15 @@ pub(crate) fn exhausted(error: &anyhow::Error) -> bool {
         || error
             .chain()
             .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-            .any(|error| {
-                matches!(
-                    error.raw_os_error(),
-                    Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
-                )
-            })
+            .any(is_shortage)
+}
+
+/// Whether a system call found no descriptor or memory left.
+pub(crate) fn is_shortage(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+    )
 }
 
 /// Pools are an optimization. A failed build must leave the caller able to

@@ -1901,7 +1901,7 @@ impl Worker {
         }
     }
 
-    fn small_patch(
+    pub(super) fn small_patch(
         &self,
         job: &WorkerJob,
         reuse: Vec<Option<ContentDigest>>,
@@ -1929,6 +1929,7 @@ impl Worker {
             // update in place (`Planner::enqueue_with`).
             update_in_place: job.inplace,
             keep_only: job.dst_entry.is_some() && self.opts.protects_existing_contents(),
+            replace: self.replaces_representative(job),
         }
     }
 

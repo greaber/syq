@@ -59,8 +59,8 @@ the data.
 
 ## Payload checks
 
-SSH and syq's encrypted TCP authenticate the data they carry, so by default
-syq adds no check of its own. To add one, use `--integrity-checking`:
+SSH and syq's encrypted TCP and UDP authenticate the data they carry, so by
+default syq adds no check of its own. To add one, use `--integrity-checking`:
 
 | Key | Default | Accepted values |
 |---|---|---|

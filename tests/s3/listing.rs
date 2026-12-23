@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, sync::Mutex};
 /// first, and refuses a prefix that is neither empty nor ends with `/`.
 struct Bucket {
     address: String,
+    /// The `--s3-retries` that `run` passes.
+    retries: &'static str,
     requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -33,6 +35,12 @@ struct Faults {
     page: Option<usize>,
     /// Refuse a first page unless two directories are being listed together.
     wait_for_pair: bool,
+    /// Refuse the first HEAD and the first tagging request with HTTP 503 and
+    /// this `Retry-After`.
+    retry_after: Option<&'static str>,
+    /// Hold each HEAD request for an object until there were so many, and
+    /// refuse them if that takes too long.
+    heads_together: usize,
 }
 
 impl Bucket {
@@ -74,6 +82,7 @@ impl Bucket {
         });
         Self {
             address,
+            retries: "0",
             requests,
             stop,
             worker: Some(worker),
@@ -90,7 +99,7 @@ impl Bucket {
                 "--s3-region",
                 "us-east-1",
                 "--s3-retries",
-                "0",
+                self.retries,
                 "--s3-endpoint",
                 &self.address,
             ])
@@ -126,6 +135,13 @@ impl Drop for Bucket {
         self.stop.store(true, Ordering::Relaxed);
         self.worker.take().unwrap().join().unwrap();
     }
+}
+
+/// Log a lookup, and whether it is the first of its kind.
+fn first_lookup(observed: &Mutex<Vec<String>>, kind: &str, key: &str) -> bool {
+    let mut requests = observed.lock().unwrap();
+    requests.push(format!("{kind} {key}"));
+    count(&requests, kind) == 1
 }
 
 fn serve_bucket(
@@ -164,8 +180,13 @@ fn serve_bucket(
         reply(&mut socket, 200, &[], body.as_bytes(), false);
         return;
     }
+    let refusal = |seconds: &str| vec![("Retry-After".to_owned(), seconds.to_owned())];
     if method == "HEAD" {
-        observed.lock().unwrap().push(format!("HEAD {key}"));
+        let first = first_lookup(observed, "HEAD", key);
+        if let Some(seconds) = faults.retry_after.filter(|_| first) {
+            reply(&mut socket, 503, &refusal(seconds), b"", true);
+            return;
+        }
         if faults.list_only || faults.deny_head == Some(key) {
             reply(&mut socket, 403, &[], b"", true);
             return;
@@ -174,6 +195,19 @@ fn serve_bucket(
             reply(&mut socket, 404, &[], b"", true);
             return;
         };
+        pair.notify_all();
+        let (seen, timeout) = pair
+            .wait_timeout_while(
+                observed.lock().unwrap(),
+                Duration::from_secs(20),
+                |requests| count(requests, "HEAD") < faults.heads_together,
+            )
+            .unwrap();
+        drop(seen);
+        if timeout.timed_out() {
+            reply(&mut socket, 403, &[], b"", true);
+            return;
+        }
         let mut fields = vec![
             ("Content-Length".to_owned(), body.len().to_string()),
             ("ETag".into(), "\"tag\"".into()),
@@ -213,7 +247,12 @@ fn serve_bucket(
     }
     assert_eq!(method, "GET", "{request}");
     if query.contains_key("tagging") {
-        observed.lock().unwrap().push(format!("TAGS {key}"));
+        let first = first_lookup(observed, "TAGS", key);
+        if let Some(seconds) = faults.retry_after.filter(|_| first) {
+            let body = b"<Error><Code>SlowDown</Code></Error>";
+            reply(&mut socket, 503, &refusal(seconds), body, false);
+            return;
+        }
         // Slow enough that a listing not waiting for it would read ahead.
         thread::sleep(Duration::from_millis(200));
         if let Some(code) = faults.tagging_error {
@@ -1459,6 +1498,117 @@ fn tag_lookups_skip_removed_objects_and_fail_on_a_missing_bucket() {
     );
 }
 
+/// Metadata and tags that are requested together count in the order of the
+/// expression, as if one had followed the other.
+#[test]
+fn lookups_made_together_keep_the_order_of_the_expression() {
+    let temp = test_support::tempdir().unwrap();
+    let gone = Faults {
+        tagging_error: Some("NoSuchKey"),
+        ..Faults::default()
+    };
+    let refused = Faults {
+        list_only: true,
+        ..gone
+    };
+    // HEAD is refused, or gives metadata that syq cannot read, while tagging
+    // says that the object is gone. An object that is gone is skipped.
+    for (faults, expression, error) in [
+        (refused, "s3_tag('Project') = s3_meta('Project')", None),
+        (
+            refused,
+            "s3_meta('Project') = s3_tag('Project')",
+            Some("403"),
+        ),
+        (gone, "has_s3_tag('Project') = (mode = 0o644)", None),
+        (
+            gone,
+            "(mode = 0o644) = has_s3_tag('Project')",
+            Some("metadata version 3"),
+        ),
+    ] {
+        let bucket = Bucket::start(&[("rawmeta", "x")], faults);
+        let args = ["find", "--on", "s3://bucket", "--where", expression];
+        let output = bucket.find(temp.path(), &args);
+        assert!(output.stdout.is_empty());
+        let text = output_text(&output);
+        match error {
+            None => assert!(output.status.success(), "{expression}: {text}"),
+            Some(error) => assert!(
+                !output.status.success() && text.contains(error),
+                "{expression}: {text}"
+            ),
+        }
+    }
+    // The first also goes first where only one request is made at a time.
+    let bucket = Bucket::start(&[("rawmeta", "x")], Faults::default());
+    for (expression, order) in [
+        ("s3_tag('Project') = s3_meta('Project')", ["TAGS", "HEAD"]),
+        ("s3_meta('Project') = s3_tag('Project')", ["HEAD", "TAGS"]),
+    ] {
+        let args = ["find", "--on", "s3://bucket", "--where", expression];
+        let one = ["--performance-tuning", "s3-requests=1"];
+        let output = bucket.find(temp.path(), &[&args[..], &one].concat());
+        assert_eq!(printed(&output), ["rawmeta"]);
+        let order = order.map(|kind| format!("{kind} rawmeta"));
+        assert_eq!(bucket.take()[1..], order);
+    }
+}
+
+/// Objects that the listing rules out do not keep those that need a lookup
+/// apart: here more lie between 40 matches than `map` reads ahead.
+#[test]
+fn a_mapping_reads_metadata_of_scattered_matches_together() {
+    let temp = test_support::tempdir().unwrap();
+    let keys: Vec<String> = (0..8000).map(|i| format!("k/{i:04}")).collect();
+    let objects: Vec<(&str, &str)> = (keys.iter().enumerate())
+        .map(|(i, key)| (key.as_str(), if i % 200 == 0 { "xx" } else { "x" }))
+        .collect();
+    let bucket = Bucket::start(
+        &objects,
+        Faults {
+            heads_together: 40,
+            ..Faults::default()
+        },
+    );
+    let mut args = vec!["map", "--from", "s3://bucket", "--src-dir", "k"];
+    args.extend(["--include", "kind", "--where", "src.size > 1B"]);
+    let written = printed(&bucket.find(temp.path(), &args));
+    assert_eq!(written.len(), 40);
+    for (line, key) in written.iter().zip(keys.iter().step_by(200)) {
+        assert!(line.contains(key.as_str()), "{line}");
+    }
+}
+
+/// An object that the selection fails on ends the mapping, before requests
+/// for the objects after it.
+#[test]
+fn a_mapping_looks_up_nothing_after_an_object_its_selection_fails_on() {
+    let temp = test_support::tempdir().unwrap();
+    let mut objects = vec![("k/a", "xx"), ("k/b", "x")];
+    let keys: Vec<String> = (0..50).map(|i| format!("k/c{i:02}")).collect();
+    objects.extend(keys.iter().map(|key| (key.as_str(), "xx")));
+    let bucket = Bucket::start(&objects, Faults::default());
+    let output = bucket.find(
+        temp.path(),
+        &[
+            "map",
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "k",
+            "--where",
+            "2B / (src.size / 1B - 1) > 0B and src.kind = 'file'",
+        ],
+    );
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(text.contains("division by zero"), "{text}");
+    let mut requests = bucket.take();
+    requests.retain(|request| request.starts_with("HEAD"));
+    assert_eq!(requests, ["HEAD k", "HEAD k/a"]);
+}
+
 /// The implicit base, `.` and `./` all validate the same bucket with one LIST.
 #[test]
 fn a_zero_limit_checks_the_bucket() {
@@ -1562,6 +1712,87 @@ fn a_limit_stops_listing_while_lookups_are_pending() {
     assert_eq!(printed(&output), ["k/00"]);
     let requests = bucket.take();
     assert_eq!(requests, ["LIST ", "TAGS k/00"], "{requests:?}");
+}
+
+/// `find` and `map` start with more lookups at a time than 32, and write what
+/// they find in the listed order.
+#[test]
+fn metadata_of_many_objects_is_read_together_and_written_in_order() {
+    let temp = test_support::tempdir().unwrap();
+    let keys: Vec<String> = (0..100).map(|i| format!("k/meta{i:03}")).collect();
+    let objects: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), "x")).collect();
+    for args in [
+        &["find", "--on", "s3://bucket", "k/", "--json", "--include"][..],
+        &[
+            "map",
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "k",
+            "--include",
+        ],
+    ] {
+        let bucket = Bucket::start(
+            &objects,
+            Faults {
+                heads_together: 40,
+                ..Faults::default()
+            },
+        );
+        let output = bucket.find(temp.path(), &[args, &["kind"]].concat());
+        let written = printed(&output);
+        assert_eq!(written.len(), keys.len());
+        for (line, key) in written.iter().zip(&keys) {
+            assert!(line.contains(key) && line.contains("file"), "{line}");
+        }
+        let requests = bucket.take();
+        assert!(count(&requests, "HEAD") <= keys.len() + 1, "{requests:?}");
+    }
+}
+
+/// A lookup that the service refuses is sent again within the request limit,
+/// which heeds the time the service names. The SDK alone would wait a second
+/// at most, as it ignores that time with HTTP 503.
+#[test]
+fn refused_lookups_wait_as_long_as_the_service_asks() {
+    let temp = test_support::tempdir().unwrap();
+    let mut bucket = Bucket::start(
+        &[("rawmeta", "x")],
+        Faults {
+            retry_after: Some("2"),
+            ..Faults::default()
+        },
+    );
+    bucket.retries = "2";
+    let start = std::time::Instant::now();
+    let output = bucket.find(
+        temp.path(),
+        &[
+            "find",
+            "--on",
+            "s3://bucket",
+            "--where",
+            "s3_meta('Project') = s3_tag('Project')",
+        ],
+    );
+    assert_eq!(printed(&output), ["rawmeta"]);
+    assert!(
+        start.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    let mut requests = bucket.take();
+    requests.sort();
+    assert_eq!(
+        requests,
+        [
+            "HEAD rawmeta",
+            "HEAD rawmeta",
+            "LIST ",
+            "TAGS rawmeta",
+            "TAGS rawmeta"
+        ]
+    );
 }
 
 #[test]
@@ -1673,6 +1904,86 @@ fn explicit_download_directories_share_the_first_listing_round() {
             ["LIST left/", "LIST left/", "LIST right/", "LIST third/"],
             "{requests:?}"
         );
+    }
+}
+
+/// Names that could be an object's or a directory's are looked up together,
+/// and what is a directory is listed together with the others, wherever the
+/// copy lists its sources first.
+#[test]
+fn several_names_are_looked_up_and_listed_side_by_side() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let bucket = Bucket::start(
+        &[
+            ("left/a", "a"),
+            ("left/b", "b"),
+            ("object", "o"),
+            ("right/c", "c"),
+        ],
+        Faults {
+            wait_for_pair: true,
+            ..Default::default()
+        },
+    );
+    let download = ["--into", "restore"];
+    let within = ["--to", "s3://other", "--into", "copy"];
+    for first in ["left", "--src-dir=left"] {
+        for (destination, ordered) in [
+            (&download[..], false),
+            (&download[..], true),
+            (&within[..], false),
+        ] {
+            let mut args = vec!["cp", "--dry-run", "-v", "--from", "s3://bucket", first];
+            args.extend(["--src", "right", "--src", "object"]);
+            args.extend(destination);
+            let output = bucket.run(temp.path(), &args, ordered);
+            let requests = bucket.take();
+            let case = format!("{args:?} {ordered} {requests:?} {}", output_text(&output));
+            assert!(output.status.success(), "{case}");
+            for name in ["left", "object", "right"] {
+                let asked = requests.iter().filter(|r| **r == format!("HEAD {name}"));
+                assert!(asked.count() >= 1, "{case}");
+            }
+            let mut pages = lists(&requests);
+            pages.retain(|page| !page.contains("copy") && !page.contains("restore"));
+            pages.sort_unstable();
+            assert_eq!(pages, ["LIST left/", "LIST right/"], "{case}");
+            for key in ["left/a", "left/b", "object", "right/c"] {
+                assert!(output_text(&output).contains(key), "{key}: {case}");
+            }
+        }
+    }
+}
+
+/// Whichever answer comes first, the first source that fails is the one that
+/// is reported, and nothing is copied.
+#[test]
+fn the_first_of_several_names_to_fail_is_reported() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let bucket = Bucket::start(
+        &[("a/1", "a"), ("b/2", "b"), ("c", "object")],
+        Faults::default(),
+    );
+    let download = ["--into", "restore"];
+    let within = ["--to", "s3://other", "--into", "copy"];
+    for (destination, ordered) in [
+        (&download[..], false),
+        (&download[..], true),
+        (&within[..], false),
+    ] {
+        let mut args = vec!["cp", "--from", "s3://bucket", "a", "gone", "b"];
+        args.extend(["lost", "c"]);
+        args.extend(destination);
+        let output = bucket.run(temp.path(), &args, ordered);
+        let requests = bucket.take();
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(
+            text.contains("\"gone\" contains no objects"),
+            "{text} {requests:?}"
+        );
+        assert!(!text.contains("lost"), "{text}");
+        assert!(!temp.path().join("restore/a").exists());
     }
 }
 

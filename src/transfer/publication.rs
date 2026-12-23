@@ -27,10 +27,8 @@ use crate::conn::PendingReply;
 /// Publications a worker may have in flight while it starts further work.
 /// Two let a publication that waits on both connections (a remote source's
 /// check, then a remote destination's `Finalize`) overlap the next file's
-/// work in each. Snapshot downloads can check all three files together,
-/// even when the next group is already prepared (`fsops::stages`).
+/// work in each.
 pub(super) const DEFERRED_PUBLICATIONS: usize = 2;
-pub(super) const SNAPSHOT_GROUP: usize = DEFERRED_PUBLICATIONS + 1;
 
 /// A match retains no stage. Each consumed hash reply can give its slot
 /// to the final metadata check. Leave one slot for the current hash so
@@ -55,20 +53,26 @@ enum Stage {
     Finalizing(PendingReply),
 }
 
-/// The request that checks the source again before publication.
-pub(super) fn source_recheck_request(job: &WorkerJob) -> Request {
+/// The request that checks the sources of `jobs` again before publication.
+pub(super) fn source_recheck_request(jobs: &[WorkerJob]) -> Request {
     Request::StatMany {
-        paths: vec![job.src()],
-        sources: Some(vec![job.source()]),
+        paths: jobs.iter().map(|job| job.src()).collect(),
+        sources: Some(jobs.iter().map(|job| job.source()).collect()),
         follow: false,
     }
 }
 
-pub(super) fn source_recheck_reply(response: Response) -> Result<Option<Entry>> {
+/// What that found of each of the `count` sources.
+pub(super) fn source_recheck_reply(response: Response, count: usize) -> Result<Vec<Option<Entry>>> {
     match ok(response, "stat")? {
-        Response::Stats(mut entries) if entries.len() == 1 => Ok(entries.pop().flatten()),
+        Response::Stats(entries) if entries.len() == count => Ok(entries),
         other => bail!("unexpected response {other:?}"),
     }
+}
+
+/// The same for the only source checked.
+pub(super) fn single_recheck_reply(response: Response) -> Result<Option<Entry>> {
+    Ok(source_recheck_reply(response, 1)?.pop().flatten())
 }
 
 impl Worker {
@@ -99,21 +103,17 @@ impl Worker {
         self.begin_publication(idx, matched)
     }
 
-    /// The caller has reserved room for this publication. A group of
-    /// snapshot misses starts all its checks before draining them, with
-    /// no further stages opened until all of these are settled.
-    pub(super) fn begin_publication(
-        &mut self,
-        idx: usize,
-        matched: Option<MetadataOutcome>,
-    ) -> Result<()> {
+    /// The caller has made room for this publication.
+    fn begin_publication(&mut self, idx: usize, matched: Option<MetadataOutcome>) -> Result<()> {
         let begun = self
             .publication_checks(idx, matched.is_some())
             .and_then(|checked| {
                 let Some((job, earlier_partials)) = checked else {
                     return Ok(None);
                 };
-                let stat = self.src.send_pending(source_recheck_request(&job))?;
+                let stat = self
+                    .src
+                    .send_pending(source_recheck_request(std::slice::from_ref(&job)))?;
                 Ok(Some(Publication {
                     idx,
                     job,
@@ -159,7 +159,10 @@ impl Worker {
         }
         if job.done().load(Relaxed) != job.entry.size {
             if job.attempt == 0 && self.opts.ssh_channels.split_download.load(Relaxed) {
-                let now = source_recheck_reply(self.src.call(source_recheck_request(&job))?)?;
+                let now = single_recheck_reply(
+                    self.src
+                        .call(source_recheck_request(std::slice::from_ref(&job)))?,
+                )?;
                 let error = self
                     .opts
                     .ssh_channels
@@ -188,8 +191,7 @@ impl Worker {
     }
 
     /// Settle publications in the order they began: each whose reply has
-    /// arrived, or, when `wait`, every one. A snapshot worker can have
-    /// pending source reads queued behind the checks it settles here.
+    /// arrived, or, when `wait`, every one.
     pub(super) fn settle_publications(&mut self, wait: bool) -> Result<()> {
         while let Some(oldest) = self.publications.front() {
             let arrived = match &oldest.stage {
@@ -250,7 +252,7 @@ impl Worker {
                 if self.sched.is_failed(idx) || (matched.is_none() && self.sched.is_aborted()) {
                     return Ok(None);
                 }
-                let now = source_recheck_reply(response)?;
+                let now = single_recheck_reply(response)?;
                 let destination = if matched.is_some() {
                     DestinationAtRecheck::Matched
                 } else if job.inplace {

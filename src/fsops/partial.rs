@@ -2528,7 +2528,7 @@ impl FsOps {
                 Ok(result)
             })
             .collect();
-        self.recheck_small_sources(reads, &mut differing)?;
+        self.recheck_small_sources(reads, &mut differing, errstr)?;
         Ok(Response::DifferingBlocks(differing))
     }
 
@@ -2669,35 +2669,49 @@ impl FsOps {
         reads: &[R],
         mut convert: impl FnMut(&Self, &R, Vec<u8>, ContentDigest) -> T,
     ) -> Result<Vec<std::result::Result<T, WireError>>> {
+        let limit = (self.small_read_limit.take()).map(|limit| (std::time::Instant::now(), limit));
         let total: u64 = reads.iter().map(|read| u64::from(read.len())).sum();
         if total > MAX_READ_BYTES {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
         }
-        let mut blocks: Vec<_> = reads
-            .iter()
-            .map(|read| {
-                // Metadata is enough for an empty file, even with mode 000.
-                let result = if read.len() == 0 {
-                    self.source_content_target(read.source())
-                        .map(|_| (Vec::new(), self.observed_payload_hash(&[])))
-                } else {
-                    self.read_small_source(read.path(), read.source(), read.attempt(), read.len())
-                };
+        let mut blocks = Vec::with_capacity(reads.len());
+        for read in reads {
+            // Tests give each file the delay of distant storage.
+            #[cfg(debug_assertions)]
+            if let Some(delay) = std::env::var("SYQ_TEST_SMALL_READ_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            // Metadata is enough for an empty file, even with mode 000.
+            let result = if read.len() == 0 {
+                self.source_content_target(read.source())
+                    .map(|_| (Vec::new(), self.observed_payload_hash(&[])))
+            } else {
+                self.read_small_source(read.path(), read.source(), read.attempt(), read.len())
+            };
+            blocks.push(
                 result
                     .map(|(data, hash)| convert(self, read, data, hash))
-                    .map_err(|error| wire_error(&error))
-            })
-            .collect();
-        self.recheck_small_sources(reads, &mut blocks)?;
+                    .map_err(|error| wire_error(&error)),
+            );
+            if limit.is_some_and(|(started, limit)| started.elapsed() >= limit) {
+                break;
+            }
+        }
+        self.recheck_small_sources(&reads[..blocks.len()], &mut blocks, wire_error)?;
         Ok(blocks)
     }
 
     /// Attach to each source read without error its metadata, rechecked
-    /// after every file of the batch was read.
+    /// after every file of the batch was read. A source that cannot be
+    /// checked fails alone.
     fn recheck_small_sources<R: SmallSourceRead, T: SmallSourceResult, E: std::fmt::Debug>(
         &mut self,
         reads: &[R],
         blocks: &mut [std::result::Result<T, E>],
+        failure: impl Fn(&anyhow::Error) -> E,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         test_race_barrier(
@@ -2726,9 +2740,23 @@ impl FsOps {
                     .map(|&i| reads[i].source().cloned().unwrap())
                     .collect()
             });
-            let entries = self.stat_sources_request(&paths, sources.as_deref(), false, true)?;
+            let entries = self.stat_sources_request(&paths, sources.as_deref(), false, true);
+            let entries: Vec<Result<_>> = match entries {
+                Ok(entries) => entries.into_iter().map(Ok).collect(),
+                Err(error) if paths.len() == 1 => vec![Err(error)],
+                Err(_) => (0..paths.len())
+                    .map(|i| {
+                        let source = sources.as_ref().map(|sources| &sources[i..=i]);
+                        self.stat_sources_request(&paths[i..=i], source, false, true)
+                            .map(|mut entries| entries.pop().flatten())
+                    })
+                    .collect(),
+            };
             for (i, entry) in indices.into_iter().zip(entries) {
-                blocks[i].as_mut().unwrap().set_source(entry);
+                match entry {
+                    Ok(entry) => blocks[i].as_mut().unwrap().set_source(entry),
+                    Err(error) => blocks[i] = Err(failure(&error)),
+                }
             }
         }
         Ok(())
@@ -3923,7 +3951,7 @@ impl FsOps {
         if !self.snapshot_links.is_empty()
             && !matches!(
                 req,
-                Request::TrySnapshotAhead { first: false, .. } | Request::PublishSnapshot { .. }
+                Request::TrySnapshots { first: false, .. } | Request::PublishSnapshots(_)
             )
         {
             self.snapshot_links.clear();
@@ -4136,13 +4164,14 @@ impl FsOps {
                 .map(Response::DestinationRegistered),
             Request::PrepareDestination {
                 root,
-                directory,
+                within,
                 symlink_policy,
                 require_search,
+                create,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
-                self.prepare_destination(root, directory, *symlink_policy, *require_search)
+                self.prepare_destination(root, within, *symlink_policy, *require_search, *create)
                     .map(|prepared| Response::DestinationPrepared(Box::new(prepared)))
             })(),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
@@ -4312,17 +4341,17 @@ impl FsOps {
                 len,
                 refused,
             }),
-            Request::TrySnapshot { path, plan } => self.try_snapshot(path, plan, false, None),
-            Request::TrySnapshotAhead {
-                path,
-                plan,
-                reserved,
-                ..
-            } => self.try_snapshot(path, plan, true, *reserved),
-            Request::PublishSnapshot {
-                path,
-                remove_partials,
-            } => self.publish_snapshot(path, *remove_partials),
+            Request::TrySnapshot { path, plan } => {
+                self.try_snapshot(path, plan, None).map(Response::Snapshot)
+            }
+            Request::TrySnapshots { files, .. } => {
+                Ok(Response::Snapshots(per_file(files, |file| {
+                    self.try_snapshot(&file.path, &file.plan, Some(file))
+                })))
+            }
+            Request::PublishSnapshots(links) => Ok(Response::Snapshots(per_file(links, |link| {
+                self.publish_snapshot(&link.path, link.remove_partials)
+            }))),
             Request::SnapshotNotices => Ok(Response::SnapshotNotices(snapshots::notices())),
             Request::FinishBasis {
                 expected_hash,
@@ -4668,6 +4697,7 @@ impl FsOps {
             | Request::Hello { .. }
             | Request::Scan { .. }
             | Request::ScanFiles(_)
+            | Request::ScanRegistered { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::ReadTree(_)
@@ -4679,6 +4709,7 @@ impl FsOps {
             | Request::FinishDestinationResults
             | Request::Shutdown
             | Request::TcpListen { .. }
+            | Request::UdpListen { .. }
             | Request::ReadStream(_)
             | Request::WriteStreamFence
             | Request::ShrinkReadStream { .. }
@@ -5363,6 +5394,14 @@ pub(super) fn preallocate_new_file_on(file: &File, dev: u64, size: u64) -> Resul
     preallocate_new_file(file, size, traits)
 }
 
+/// Reserve space for a new file whose parts arrive in any order.
+pub(crate) fn preallocate_download(file: &File, size: u64) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return preallocate_new_file_on(file, file.metadata()?.dev(), size);
+    #[cfg(not(target_os = "linux"))]
+    preallocate_new_file(file, size)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits) -> Result<()> {
     preallocate(f, size, traits, false)
@@ -5957,6 +5996,18 @@ impl SmallSourceRead for DifferingRead {
     fn len(&self) -> u32 {
         self.len
     }
+}
+
+/// `run` for each item. A failure is that item's alone.
+fn per_file<I, T>(
+    items: &[I],
+    run: impl FnMut(&I) -> Result<T>,
+) -> Vec<std::result::Result<T, WireError>> {
+    items
+        .iter()
+        .map(run)
+        .map(|result| result.map_err(|error| wire_error(&error)))
+        .collect()
 }
 
 /// A small source read's result, which carries the source metadata
