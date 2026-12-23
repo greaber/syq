@@ -120,6 +120,8 @@ fn answer(mut socket: TcpStream, state: &State) {
             state.slow.load(Ordering::Relaxed) as u64
         ));
     }
+    // The next request can arrive as soon as this one is answered.
+    state.active.fetch_sub(1, Ordering::Relaxed);
     respond(
         &mut socket,
         state,
@@ -129,7 +131,6 @@ fn answer(mut socket: TcpStream, state: &State) {
         key,
         body,
     );
-    state.active.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn respond(
@@ -1022,6 +1023,58 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     drop(objects);
     store.download();
     assert_eq!(asked(&store.download(), "LIST"), 1);
+}
+
+/// So does a rerun for several names. The first copy reads the first page of
+/// each before its turn. That page shows all of `a` and part of `b`, and an
+/// ordinary listing goes on from there. The rerun has no use for it.
+#[test]
+fn a_rerun_for_several_names_lists_their_directories_at_once() {
+    let store = Store::new();
+    for tree in ["one", "two"] {
+        for directory in ["a", "b"] {
+            let directory = store.path("tree").join(tree).join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            for i in 0..700 {
+                std::fs::write(directory.join(format!("{i:05}")), "contents").unwrap();
+            }
+        }
+    }
+    std::fs::create_dir(store.path("tree/small")).unwrap();
+    std::fs::write(store.path("tree/small/file"), "contents").unwrap();
+    store.upload(&[]);
+    store.wait(10);
+    for names in [
+        &["one", "two", "small"][..],
+        &["--src-dirs", "one", "two", "small"],
+    ] {
+        let from = ["--from", "s3://bucket", "-C", "backup/tree"];
+        let args = [&from[..], names, &["--into", "copies"]].concat();
+        // The second name's note is written beside the first's.
+        store.cp(&args);
+        let again = store.cp(&args);
+        assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (3, 0));
+        // For each large name its own page and one for each directory below it,
+        // and for the small one its only page.
+        assert_eq!(asked(&again, "LIST"), 7, "{names:?} {again:?}");
+        let log = store.state.log.lock().unwrap();
+        for part in ["one/a", "one/b", "two/a", "two/b"] {
+            let listed = format!("LIST backup/tree/{part}/*");
+            assert!(log.contains(&listed), "{listed} {names:?} {log:?}");
+        }
+        drop(log);
+        // The names still to come are looked up while the first is listed, all
+        // within the limit that the user sets.
+        store.state.slow.store(50, Ordering::Relaxed);
+        for limit in [1, 2, 3] {
+            store.state.most.store(0, Ordering::Relaxed);
+            let limits = format!("s3-requests={limit}");
+            store.cp(&[&args[..], &["--resource-limits", &limits]].concat());
+            let most = store.state.most.load(Ordering::Relaxed);
+            assert!(most <= limit, "{most} of {limit} {names:?}");
+        }
+        store.state.slow.store(0, Ordering::Relaxed);
+    }
 }
 
 /// 600 files in three directories.
