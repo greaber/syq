@@ -112,10 +112,22 @@ fn late_close_preserves_local_staged_copies() {
 }
 
 #[test]
-fn late_close_preserves_remote_staged_copies() {
-    for route in ["push-tcp", "push-ssh", "pull-tcp", "pull-ssh", "relay"] {
+fn late_close_preserves_pushed_staged_copies() {
+    for route in ["push-tcp", "push-ssh"] {
         late_close_preserves_staged_copy(route);
     }
+}
+
+#[test]
+fn late_close_preserves_pulled_staged_copies() {
+    for route in ["pull-tcp", "pull-ssh"] {
+        late_close_preserves_staged_copy(route);
+    }
+}
+
+#[test]
+fn late_close_preserves_relayed_staged_copies() {
+    late_close_preserves_staged_copy("relay");
 }
 
 fn retry_before_source_removal(args: &[&str]) {
