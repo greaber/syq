@@ -111,6 +111,8 @@ pub struct Counters {
     pub bytes_sent: u64,
     pub packets_resent: u64,
     pub bytes_resent: u64,
+    /// Stream bytes that arrived, in both directions together.
+    pub bytes_delivered: u64,
 }
 
 pub(super) struct Connection {
@@ -202,6 +204,8 @@ pub(super) struct Connection {
     progress_at: Time,
     /// Questions are answered, but data is not acknowledged.
     size_doubted: bool,
+    /// Something seems to hold back what the peer sends.
+    peer_held: bool,
 }
 
 impl Connection {
@@ -258,6 +262,7 @@ impl Connection {
             refused_at: None,
             progress_at: now,
             size_doubted: false,
+            peer_held: false,
         }
     }
 
@@ -424,7 +429,9 @@ impl Connection {
                 offset,
                 bytes,
                 after,
+                held,
             } => {
+                self.peer_held = held;
                 let stop = offset + bytes.len() as u64;
                 let end = after == After::End;
                 if stop > self.limit {
@@ -439,7 +446,7 @@ impl Connection {
                 if self.input_end.is_some_and(|known| stop > known) {
                     return Err(Broken("data past the end"));
                 }
-                self.input.write(offset, bytes);
+                self.counters.bytes_delivered += self.input.write(offset, bytes);
                 if after == After::Pause {
                     self.paused_at = self.paused_at.max(stop);
                 }
@@ -548,6 +555,7 @@ impl Connection {
             }
         }
         fresh += self.acked.insert(0, ack.next);
+        self.counters.bytes_delivered += fresh;
         self.resend.remove(0, ack.next, |_, _| {});
         self.output.release(self.acked_prefix());
 
@@ -818,6 +826,11 @@ impl Connection {
         false
     }
 
+    /// Whether something seems to hold back what the peer sends.
+    pub(super) fn peer_is_held(&self) -> bool {
+        self.peer_held
+    }
+
     /// Whether the peer has left several questions in a row unanswered.
     pub(super) fn is_unanswered(&self) -> bool {
         self.backoff >= DOUBTFUL_SIZE
@@ -1036,7 +1049,7 @@ impl Connection {
     ) {
         self.begin_burst();
         self.plan(now, range, copy, path);
-        self.fill(self.planned(), out, keys);
+        self.fill(self.planned(), out, keys, path.is_held_back());
     }
 
     /// Account for a data packet that `fill` is to make next. Returns its
@@ -1054,8 +1067,8 @@ impl Connection {
     }
 
     /// Append the data packets with these numbers, which were planned, to
-    /// `out`.
-    pub(super) fn fill(&self, numbers: Range<u64>, out: &mut Vec<u8>, keys: &Keys) {
+    /// `out`. `held` is as for `push_data`.
+    pub(super) fn fill(&self, numbers: Range<u64>, out: &mut Vec<u8>, keys: &Keys, held: bool) {
         for number in numbers {
             let packet = &self.sent[(number - self.first_number) as usize];
             let bytes_end = packet.end.min(self.output.end());
@@ -1068,7 +1081,7 @@ impl Connection {
             } else {
                 After::More
             };
-            packet::push_data(out, packet.start, after);
+            packet::push_data(out, packet.start, after, held);
             self.output.copy_to(packet.start, bytes_end, out);
             keys.seal(out, first);
         }

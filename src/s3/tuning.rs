@@ -129,6 +129,9 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 const FAR_SMALL_REQUESTS: usize = 256;
+/// With fewer retries, the limit does not go back soon after an outage. It may
+/// have been a quota that was used up, and then many requests are refused again.
+const ENOUGH_RETRIES: u32 = 4;
 /// The requests in flight when lookups or downloads of small objects start,
 /// and whether they grow from there gradually.
 pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
@@ -1471,9 +1474,10 @@ impl Budget {
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
         let in_flight = state.active;
+        let soon = self.retries >= ENOUGH_RETRIES;
         state
             .pressure
-            .get_or_insert_with(|| Pressure::new(before, in_flight, now));
+            .get_or_insert_with(|| Pressure::new(before, in_flight, soon, now));
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;
         place.status = Status::Refused {
