@@ -208,7 +208,8 @@ pub(super) struct Controller {
     /// The highest rate sent at so far, which the measurements lag behind.
     grown: f64,
     bursts: Bursts,
-    burst_seen_at: Time,
+    /// When one that says something about the link was last sent or seen.
+    burst_at: Time,
     arrivals: Arrivals,
     /// Data has arrived that `arrivals` does not know of.
     arrivals_due: bool,
@@ -321,7 +322,7 @@ impl Controller {
             tallies: VecDeque::from([Tally::new(now, TallyKind::Other)]),
             grown: 0.0,
             bursts: Bursts::default(),
-            burst_seen_at: 0,
+            burst_at: 0,
             arrivals: Arrivals::default(),
             arrivals_due: false,
             full_rate: 0.0,
@@ -479,8 +480,10 @@ impl Controller {
         // over, which matters once something queues for it, or drops packets
         // before that.
         let matters = self.queued_since.is_some() || self.bursts.rate().is_none();
-        if matters && now > self.burst_seen_at + 8 * self.round_trip {
-            return SENSING_BURST;
+        if matters && now > self.burst_at + 8 * self.round_trip {
+            // It may well be lost, where a queue is short.
+            self.burst_at = now;
+            return SENSING_BURST.max(self.usual_quantum());
         }
         self.usual_quantum()
     }
@@ -728,7 +731,7 @@ impl Controller {
     /// the first of it did.
     pub(super) fn burst_arrived(&mut self, now: Time, stamp: &Stamp, bytes: u64, spread: Time) {
         if stamp.settled {
-            self.burst_seen_at = now;
+            self.burst_at = now;
             self.bursts
                 .add(bytes as f64 * SECOND as f64 / spread as f64);
         }

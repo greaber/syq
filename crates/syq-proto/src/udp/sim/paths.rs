@@ -1101,3 +1101,26 @@ fn a_copy_notices_that_it_is_held_back() {
         }
     }
 }
+
+/// Long bursts tell what the link carries, but one whose queue is short drops
+/// most of each. So they must stay rare.
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well() {
+    let cases = [
+        (5.0, 40, 5),
+        (10.0, 15, 5),
+        (10.0, 40, 5),
+        (20.0, 15, 2),
+        (20.0, 40, 4),
+        (50.0, 120, 2),
+    ];
+    let crowds = cases.map(|(megabits, round_trip, queue)| {
+        let mut crowd = crowd(megabits, (round_trip, queue), 1, 0, 0);
+        (crowd.time, crowd.counted) = (15 * SECOND, 5 * SECOND);
+        crowd
+    });
+    for (case, shares) in cases.iter().zip(share_all(crowds.into())) {
+        let used = shares.copies[0] / case.0;
+        assert!(used > 0.8, "{case:?}: {used:.2} of the path");
+    }
+}

@@ -256,10 +256,10 @@ impl Reactor {
     /// Tell the owner while something seems to hold packets back. There may be a
     /// faster way to the server.
     fn notice_held_back(&mut self) {
-        let now = now();
         let Some(Doubts { held_back, .. }) = &self.doubts else {
             return;
         };
+        let now = now();
         if now >= self.checked_at + CHECK {
             self.checked_at = now;
             if self.engine.is_held_back() {
