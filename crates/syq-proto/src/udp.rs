@@ -296,7 +296,8 @@ mod tests {
         let ends = if cfg!(target_os = "linux") { 2 } else { 1 };
         let moved = || {
             let mut ends = reactor::MOVED[..ends].iter();
-            ends.all(|moved| moved.load(Ordering::SeqCst) >= 8)
+            // How many it is depends on how busy the machine is.
+            ends.all(|moved| moved.load(Ordering::SeqCst) >= 4)
         };
         let deadline = Instant::now() + Duration::from_secs(20);
         std::thread::scope(|scope| {

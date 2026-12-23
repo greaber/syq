@@ -552,14 +552,17 @@ impl RemoteSpec {
             Ok(conn) => Ok(Some(conn)),
             Err(error) if fails_either_way(info, &error) => Err(error),
             Err(error) => {
-                let udp = info.udp.as_ref();
-                let told = udp.filter(|udp| udp.comparison.tcp_failed() == Some(true));
                 let (label, debug) = (self.label(), crate::output::debug());
-                if told.is_some_and(|udp| debug || !udp.listener.quiet) {
-                    crate::output::diagnostic!(
-                        "syq: {label}: sending file data over UDP again; a connection over TCP failed ({error:#})"
-                    );
-                } else if debug {
+                let told = info.udp.as_ref().is_some_and(|udp| {
+                    udp.comparison.tcp_failed(|| {
+                        if debug || !udp.listener.quiet {
+                            crate::output::diagnostic!(
+                                "syq: {label}: sending file data over UDP again; a connection over TCP failed ({error:#})"
+                            );
+                        }
+                    })
+                });
+                if debug && !told {
                     crate::output::diagnostic!("syq: {label}: cannot try TCP: {error:#}");
                 }
                 Ok(None)

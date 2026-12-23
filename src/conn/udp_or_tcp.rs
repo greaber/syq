@@ -117,7 +117,12 @@ pub(super) struct Outcome {
 
 /// The data connections of a copy that uses UDP.
 #[derive(Default)]
-pub(super) struct Comparison(Mutex<State>);
+pub(super) struct Comparison {
+    state: Mutex<State>,
+    /// Held while the copy tells what it changes to, so that this comes in the
+    /// right order.
+    telling: Mutex<()>,
+}
 
 #[derive(Default)]
 struct State {
@@ -253,7 +258,7 @@ impl Comparison {
             idle: AtomicU32::new(0),
             outdated: AtomicBool::new(false),
         });
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.connections.retain(|other| other.strong_count() > 0);
         state.connections.push(Arc::downgrade(&connection));
         connection
@@ -264,7 +269,7 @@ impl Comparison {
         if connection.is_outdated() {
             return true;
         }
-        let outdated = match &mut self.0.lock().unwrap().stage {
+        let outdated = match &mut self.state.lock().unwrap().stage {
             Stage::Trying(trial) if connection.kind == Kind::Udp => {
                 // One that was idle would take over the work of those that
                 // change.
@@ -290,14 +295,20 @@ impl Comparison {
     }
 
     /// A connection that was to try TCP could not be opened. If this was one too
-    /// many, the copy uses UDP. Returns whether it has told otherwise then.
-    pub(super) fn tcp_failed(&self) -> Option<bool> {
+    /// many, the copy uses UDP, and has to `tell` if it has told otherwise.
+    /// Returns whether it did.
+    pub(super) fn tcp_failed(&self, tell: impl FnOnce()) -> bool {
         let failed = self.trial(|trial| {
             trial.failed += 1;
             trial.failed
         });
         let too_many = failed.is_some_and(|failed| failed >= FAILURES);
-        too_many.then(|| self.settle(Kind::Udp))?
+        let told = too_many && self.settle(Kind::Udp) == Some(true);
+        if told {
+            let _telling = self.telling.lock().unwrap();
+            tell();
+        }
+        told
     }
 
     /// How much this one has carried if it tries TCP, and so may have to be
@@ -312,13 +323,13 @@ impl Comparison {
     }
 
     pub(super) fn is_udp_ruled_out(&self) -> bool {
-        let stage = &self.0.lock().unwrap().stage;
+        let stage = &self.state.lock().unwrap().stage;
         matches!(stage, Stage::Settled(Kind::Tcp) | Stage::UdpFailed)
     }
 
     /// Have later connections use TCP. Returns whether they did not already.
     pub(super) fn rule_out_udp(&self) -> bool {
-        let stage = &mut self.0.lock().unwrap().stage;
+        let stage = &mut self.state.lock().unwrap().stage;
         let used = !matches!(stage, Stage::Settled(Kind::Tcp) | Stage::UdpFailed);
         if used {
             *stage = Stage::UdpFailed;
@@ -329,7 +340,7 @@ impl Comparison {
     /// Whether to `run` a comparison, now that something seems to hold back what
     /// goes over UDP.
     pub(super) fn begins(&self) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let open = matches!(state.stage, Stage::Udp) && !state.connections.is_empty();
         open && !std::mem::replace(&mut state.comparing, true)
     }
@@ -365,7 +376,7 @@ impl Comparison {
         let others = (workers.round() as usize).saturating_sub(1);
         let first = FIRST.min(others).max(1);
         {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.comparing = false;
             // If there was nothing to do, it may happen again when there is.
             if over_udp < WORK as f64 || !matches!(state.stage, Stage::Udp) {
@@ -438,6 +449,7 @@ impl Comparison {
             if is_faster(tcp.bytes) {
                 slower = 0;
                 if let Some(tell) = tell.take() {
+                    let _telling = self.telling.lock().unwrap();
                     self.trial(|trial| trial.told = true)?;
                     tell(&outcome(Kind::Tcp));
                 }
@@ -495,7 +507,7 @@ impl Comparison {
     }
 
     fn any(&self, which: impl Fn(&Connection) -> bool) -> bool {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let mut there = state.connections.iter().filter_map(Weak::upgrade);
         there.any(|connection| which(&connection))
     }
@@ -516,7 +528,7 @@ impl Comparison {
 
     /// Add what they did since the last look, for the time that `passed`.
     fn look(&self, times: &Times, passed: Duration, done: &mut [Done; 2]) {
-        let there = self.0.lock().unwrap().connections.clone();
+        let there = self.state.lock().unwrap().connections.clone();
         let mut any = [false; 2];
         for connection in there.iter().filter_map(Weak::upgrade) {
             let kind = connection.kind as usize;
@@ -550,7 +562,7 @@ impl Comparison {
 
     /// Look at the trial, or change it. `None` if it is over.
     fn trial<T>(&self, look: impl FnOnce(&mut Trial) -> T) -> Option<T> {
-        match &mut self.0.lock().unwrap().stage {
+        match &mut self.state.lock().unwrap().stage {
             Stage::Trying(trial) => Some(look(trial)),
             _ => None,
         }
@@ -559,7 +571,7 @@ impl Comparison {
     /// Use only this kind from now on. Returns whether the copy has told that it
     /// changes to TCP, or `None` if the trial was over already.
     fn settle(&self, faster: Kind) -> Option<bool> {
-        let stage = &mut self.0.lock().unwrap().stage;
+        let stage = &mut self.state.lock().unwrap().stage;
         let Stage::Trying(Trial { told, .. }) = *stage else {
             return None;
         };
@@ -701,8 +713,7 @@ mod tests {
             self.tcp_tried += usize::from(turn);
             let fails = self.tcp_tried > self.tcp_opens || self.tcp_fails == Some(self.tcp_tried);
             if turn && fails {
-                let told = self.comparison.tcp_failed() == Some(true);
-                self.told_back += usize::from(told);
+                self.comparison.tcp_failed(|| self.told_back += 1);
                 turn = false;
             }
             let tcp = turn || self.comparison.is_udp_ruled_out();
@@ -1052,7 +1063,7 @@ mod tests {
             let itself = copy.finish();
             let only = |kind| {
                 let comparison = Comparison::default();
-                comparison.0.lock().unwrap().stage = Stage::Settled(kind);
+                comparison.state.lock().unwrap().stage = Stage::Settled(kind);
                 let mut copy = self.copy(&comparison);
                 for (_, tuning) in &mut copy.tuning {
                     if matches!(
@@ -1236,6 +1247,31 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_tells_in_the_right_order() {
+        let comparison = Comparison::default();
+        let limits = Limits::new(10.0, NONE, 50.0, NONE);
+        let mut copy = Copy::new(&comparison, limits, 16, &[ENDLESS; 100]);
+        copy.wait(Duration::from_secs(1));
+        let told = Mutex::new(Vec::new());
+        let times = Times::new(copy.round_trip, false);
+        assert!(comparison.begins());
+        std::thread::scope(|scope| {
+            comparison.run(&mut copy, &times, None, |_| {
+                // Connections fail before it is said that TCP is used.
+                let fail = || comparison.tcp_failed(|| told.lock().unwrap().push("UDP"));
+                scope.spawn(move || {
+                    for _ in 0..FAILURES {
+                        fail();
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                told.lock().unwrap().push("TCP");
+            });
+        });
+        assert_eq!(told.into_inner().unwrap(), ["TCP", "UDP"]);
+    }
+
+    #[test]
     fn a_copy_that_ran_out_of_time_does_not_settle_for_tcp_that_is_new() {
         let mut limits = Limits::new(1.0, NONE, 0.03, NONE);
         limits.at_first = 6.0;
@@ -1349,7 +1385,7 @@ mod tests {
         let (udp, tcp) = (add(Kind::Udp), add(Kind::Tcp));
         let replaces = |connection: &Arc<_>| comparison.should_replace(connection, 0);
         assert!(!replaces(&udp) && !replaces(&tcp));
-        comparison.0.lock().unwrap().stage = Stage::Settled(Kind::Udp);
+        comparison.state.lock().unwrap().stage = Stage::Settled(Kind::Udp);
         assert!(!replaces(&udp) && replaces(&tcp));
         assert!(!udp.is_outdated() && tcp.is_outdated());
         // UDP fails. Those that still work may go on.
@@ -1364,7 +1400,7 @@ mod tests {
         // replace one.
         let servers = [Comparison::default(), Comparison::default()];
         for server in &servers {
-            server.0.lock().unwrap().stage = Stage::Trying(Trial {
+            server.state.lock().unwrap().stage = Stage::Trying(Trial {
                 changing: 1,
                 ..Trial::default()
             });
