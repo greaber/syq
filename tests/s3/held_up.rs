@@ -8,6 +8,8 @@ const PARTS: usize = 12;
 const STUCK: usize = 5;
 /// For how long, unless it comes again.
 const HELD: Duration = Duration::from_secs(20);
+/// The size of a file that is read slowly. Buffers may take a few megabytes at once.
+const SLOW: u64 = 32 << 20;
 
 fn data(offset: usize, length: usize) -> Vec<u8> {
     (offset..offset + length).map(|i| (i % 251) as u8).collect()
@@ -26,6 +28,17 @@ fn hold(gate: &(AtomicBool, AtomicBool)) {
     let started = std::time::Instant::now();
     while !gate.1.load(Ordering::SeqCst) && started.elapsed() < HELD {
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Keep the buffers of connections smaller than a part, which looks sent once it is in
+/// there. Linux makes room to send as many segments as may be in flight. That can be
+/// hundreds if packets came in another order on earlier connections, of 64 KiB each here.
+pub(super) fn keep_buffers_small(listener: &std::net::TcpListener) {
+    let listener = socket2::SockRef::from(listener);
+    listener.set_recv_buffer_size(64 << 10).unwrap();
+    if cfg!(target_os = "linux") {
+        listener.set_tcp_mss(1460).unwrap();
     }
 }
 
@@ -97,8 +110,8 @@ pub(super) fn serve(
                 }
                 let nested = source.unwrap().parent().unwrap();
                 std::fs::rename(nested, nested.with_file_name("moved")).unwrap();
-                // So slowly that it would take 10 seconds.
-                for piece in body.chunks_mut(length / 200) {
+                // So slowly that it would take over 25 seconds.
+                for piece in body.chunks_mut(64 << 10) {
                     if socket.read_exact(piece).is_err() {
                         return;
                     }
@@ -180,17 +193,18 @@ fn a_file_that_moved_does_not_go_again() {
     for directory in ["nested", "others"] {
         std::fs::create_dir_all(tree.join(directory)).unwrap();
     }
-    let sparse = |name: &str| {
+    let sparse = |name: &str, size: u64| {
         let file = std::fs::File::create(tree.join(name)).unwrap();
-        file.set_len(12 << 20).unwrap();
+        file.set_len(size).unwrap();
     };
-    sparse("nested/file");
+    sparse("nested/file", SLOW);
     for i in 0..10 {
-        sparse(&format!("others/{i}"));
+        sparse(&format!("others/{i}"), 12 << 20);
     }
     let server = Server::with_source("held-up-moved", Some(&tree.join("nested/file")));
     let output = server
         .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_S3_DIAGNOSTICS", "1")
         .args(["--s3-endpoint", &server.address])
         .args(["--performance-tuning", "s3-part-size=64M"])
         .args([
@@ -200,10 +214,32 @@ fn a_file_that_moved_does_not_go_again() {
             "s3://bucket",
             "--into",
             "backup",
+            "--results",
+            "results.jsonl",
         ])
         .capture_output()
         .unwrap();
-    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(23), "{text}");
+    // It was found overdue, and then the file was not found any more.
+    let mut events = text
+        .lines()
+        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
+        .map(|report| serde_json::from_str::<serde_json::Value>(report).unwrap())
+        .and_then(|report| report["events"].as_array().cloned())
+        .into_iter()
+        .flatten();
+    let overdue =
+        |event: serde_json::Value| event["phase"] == "request_overdue" && event["bytes"] == SLOW;
+    assert!(events.any(overdue), "{text}");
+    let records = parsed_results(temp.path());
+    let mut failed = records.iter().filter(|r| r["disposition"] == "failed");
+    assert_eq!(
+        failed.next().unwrap()["os_kind"],
+        "not_found",
+        "{records:?}"
+    );
+    assert!(failed.next().is_none(), "{records:?}");
     assert!(server.gate.0.load(Ordering::SeqCst), "it was not sent");
     assert!(!server.gate.1.load(Ordering::SeqCst), "it was sent again");
 }

@@ -64,7 +64,7 @@ Use these keys for `syq cp` or `syq mv` with S3 endpoints.
 | `s3-requests` | Automatic | 1–65536 simultaneous data requests across objects per service |
 | `s3-objects` | Automatic | 1–65536 objects in progress, including preparation and finalization |
 | `s3-parts-per-object` | Automatic | 1–1024 simultaneous parts or ranges per object |
-| `s3-part-size` | Up to 16 MiB for uploads and up to 8 MiB for most downloads, less when that divides a small copy more evenly; 16 MiB for copies between services, 256 MiB for copies inside one service. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
+| `s3-part-size` | Up to 16 MiB for uploads, and up to 8 MiB for most downloads and copies between services, less when that divides a small copy more evenly; 256 MiB for copies inside one service. Some providers and fast links use other sizes | 5 MiB–5 GiB per upload part or download range, up to 1 GiB [between services](object-storage.md#copy-between-services) |
 
 This example allows four uploads at a time, with up to eight parts per
 object and sixteen simultaneous requests across all four uploads.
@@ -129,7 +129,9 @@ request for downloads of 4 GiB or more. A retry can then transfer up to
 
 <a id="s3-streams"></a>
 
-For S3 streams, see [Descriptor copies](object-storage.md#descriptor-copies).
+Unless you set `s3-part-size`, S3 streams upload in parts of 16 MiB and
+usually download 4 MiB per request, or up to 16 MiB with few requests. See [Descriptor copies](object-storage.md#descriptor-copies)
+for the memory they use.
 
 ## Deletion
 

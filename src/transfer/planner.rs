@@ -328,7 +328,7 @@ pub(super) fn refuse_pruning_source(
 pub(super) struct PruneWalk<'a> {
     pub(super) seen: &'a std::collections::HashMap<PathBytes, Claim>,
     pub(super) unmatched: std::collections::HashSet<&'a PathBytes>,
-    pub(super) entries: Vec<Entry>,
+    pub(super) entries: Vec<Extra>,
     pub(super) shielded: std::collections::HashSet<PathBytes>,
     pub(super) recovery_parents: std::collections::HashSet<PathBytes>,
 }
@@ -392,8 +392,17 @@ impl<'a> PruneWalk<'a> {
             }
             return;
         }
-        entry.path = full;
-        self.entries.push(entry);
+        self.entries.push(Extra {
+            path: full,
+            kind: entry.kind,
+            dev: entry.dev,
+            ino: entry.ino,
+            limited: (entry.kind == Kind::Dir && entry.mode & 0o700 != 0o700).then(|| {
+                entry.path = Vec::new();
+                entry.inode_metadata = None;
+                Box::new(entry)
+            }),
+        });
     }
 
     pub(super) fn finish_scan(&mut self, root: &[u8]) {
@@ -401,6 +410,122 @@ impl<'a> PruneWalk<'a> {
         // scan order. Alias directory shields are applied after lookup.
         self.entries
             .retain(|entry| !Planner::under_any(&self.shielded, &entry.path, root));
+    }
+}
+
+/// A destination entry that no source claims. There can be very many of them, and
+/// more than this is only needed of few.
+pub(super) struct Extra {
+    pub(super) path: PathBytes,
+    kind: Kind,
+    dev: u64,
+    ino: u64,
+    /// The rest of it, for a directory whose owner lacks some permission.
+    limited: Option<Box<Entry>>,
+}
+
+impl Extra {
+    /// The path and entry of a directory that lacks some of these permissions
+    /// of its owner.
+    fn directory_without(&self, permissions: u32) -> Option<(&PathBytes, &Entry)> {
+        let entry = self.limited.as_deref()?;
+        (entry.mode & permissions != permissions).then_some((&self.path, entry))
+    }
+}
+
+/// A walk beneath one destination directory that the sources map onto.
+struct DeleteWalk<'a> {
+    root: PathBytes,
+    /// The other such directories inside it. They have walks of their own.
+    nested: Vec<PathBytes>,
+    walk: PruneWalk<'a>,
+    /// Destination directories that hold an ignored path, so must stay.
+    protected: std::collections::HashSet<PathBytes>,
+    /// Each walk warning with the directory its walk started from.
+    warnings: Vec<(PathBytes, crate::proto::ScanWarning)>,
+}
+
+impl<'a> DeleteWalk<'a> {
+    fn new(root: &PathBytes, roots: &[PathBytes], walk: PruneWalk<'a>) -> Self {
+        Self {
+            root: root.clone(),
+            nested: roots_inside(roots, root),
+            walk,
+            protected: Default::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Take in what is beneath `base`, the root or a directory in it. Add the
+    /// directories that are among `directories_read` to `source_paths`, and
+    /// keep the times of those that the sources have too, if `times` are needed.
+    fn scan(
+        &mut self,
+        dst: &mut dyn Conn,
+        base: &PathBytes,
+        ignore: &[String],
+        directories_read: &SourceDirectories,
+        source_paths: &mut std::collections::HashSet<PathBytes>,
+        mut times: Option<&mut std::collections::HashMap<PathBytes, DirectoryTime>>,
+    ) -> Result<()> {
+        let Self {
+            root,
+            nested,
+            walk,
+            protected,
+            warnings,
+        } = self;
+        let prefix = base
+            .get(root.len()..)
+            .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest).to_vec())
+            .unwrap_or_default();
+        dst.scan(
+            base,
+            None,
+            false,
+            ignore,
+            true,
+            &mut |batch: Vec<Entry>| {
+                for mut entry in batch {
+                    if base != root {
+                        // Its own entry came from the walk above.
+                        if entry.path.is_empty() {
+                            continue;
+                        }
+                        entry.path = join(&prefix, &entry.path);
+                    }
+                    if entry.kind == Kind::Dir && directories_read.contains(&(entry.dev, entry.ino))
+                    {
+                        source_paths.insert(join(root, &entry.path));
+                    }
+                    if let Some(times) = times.as_mut().filter(|_| entry.kind == Kind::Dir) {
+                        let path = join(root, &entry.path);
+                        if walk.seen.get(&path) == Some(&Claim::Dir) {
+                            times.insert(
+                                path,
+                                DirectoryTime {
+                                    dev: entry.dev,
+                                    ino: entry.ino,
+                                    mtime: entry.mtime(),
+                                },
+                            );
+                        }
+                    }
+                    walk.push(entry, root, nested);
+                }
+                Ok(())
+            },
+            &mut |paths: Vec<PathBytes>| {
+                for p in paths {
+                    // Every ancestor of an ignored path is protected.
+                    let p = join(&prefix, &p);
+                    protected.extend(ancestor_prefixes(&p).map(|prefix| join(root, prefix)));
+                }
+                Ok(())
+            },
+            &mut |w| warnings.push((base.clone(), w)),
+        )?;
+        Ok(())
     }
 }
 
@@ -1082,6 +1207,7 @@ impl Planner<'_> {
         destination: DestinationRoot<'_>,
     ) -> Result<DryRunMapping> {
         let SourceMapping {
+            kind,
             follow_root,
             contents,
             selection,
@@ -1098,31 +1224,18 @@ impl Planner<'_> {
             .clone()
             .context("registered source reference was not initialized")?;
         // A source given without a trailing slash that the filter rules
-        // exclude is settled from its own entry, so nothing below it is read:
-        // an excluded tree costs no walk and reports no scan errors.
-        if self.filter_excludes(src_root, contents, true)
-            || self.filter_excludes(src_root, contents, false)
-        {
-            let root = stat_many_registered(
-                src,
-                vec![src_root.to_vec()],
-                Some(vec![source.clone()]),
-                follow_root,
-            )?
-            .pop()
-            .flatten()
-            .filter(|root| self.filter_excludes(src_root, contents, root.kind == Kind::Dir));
-            if let Some(root) = root {
-                let (mapping, skip) = self.settle_source_root(
-                    &root,
-                    src_root,
-                    (contents, selection),
-                    &destination,
-                    &mut sub,
-                )?;
-                anyhow::ensure!(skip, "an excluded source root was not skipped");
-                return Ok(mapping);
-            }
+        // exclude is settled by what it was registered as, so nothing in it is
+        // read: an excluded tree costs no walk and reports no scan errors.
+        if self.filter_excludes(src_root, contents, kind == Kind::Dir) {
+            let (mapping, skip) = self.settle_source_root(
+                kind,
+                src_root,
+                (contents, selection),
+                &destination,
+                &mut sub,
+            )?;
+            anyhow::ensure!(skip, "an excluded source root was not skipped");
+            return Ok(mapping);
         }
         scan_into_planner(
             self,
@@ -1149,7 +1262,7 @@ impl Planner<'_> {
                     first = false;
                     if let Some(root) = batch.first() {
                         let (settled, skip) = pl.settle_source_root(
-                            root,
+                            root.kind,
                             src_root,
                             (contents, selection),
                             &destination,
@@ -1169,14 +1282,14 @@ impl Planner<'_> {
         mapping.ok_or_else(|| anyhow::anyhow!("source scan returned no root entry"))
     }
 
-    /// Settle how a source maps from its root entry: check its type against
-    /// the destination, then decide whether anything it holds is copied.
+    /// Settle how a source of this `kind` maps: check that against the
+    /// destination, then decide whether anything it holds is copied.
     /// `source` is whether its contents are copied, and how it was selected.
     /// Returns its mapping, and whether everything below the root is
     /// skipped.
     fn settle_source_root(
         &mut self,
-        root: &Entry,
+        kind: Kind,
         src_root: &[u8],
         source: (bool, crate::cli::SourceSelection),
         destination: &DestinationRoot<'_>,
@@ -1185,8 +1298,8 @@ impl Planner<'_> {
         let (contents, selection) = source;
         let dst_root = destination.path;
         let dst_is_dir = destination.is_container;
-        validate_native_source_type(src_root, selection, root.kind)?;
-        if destination.exact && destination.entry_is_dir && root.kind != Kind::Dir {
+        validate_native_source_type(src_root, selection, kind)?;
+        if destination.exact && destination.entry_is_dir && kind != Kind::Dir {
             bail!(CopyProblem::Conflict(format!(
                 "destination {} is an existing directory; cannot replace it with non-directory source {}",
                 self.shown_dst_root,
@@ -1194,7 +1307,7 @@ impl Planner<'_> {
             )));
         }
         if self.opts.dry_run
-            && root.kind == Kind::Dir
+            && kind == Kind::Dir
             && !contents
             && self.opts.recursive
             && destination.existed
@@ -1208,7 +1321,7 @@ impl Planner<'_> {
                 display(src_root)
             )));
         }
-        if root.kind != Kind::Dir && !dst_is_dir {
+        if kind != Kind::Dir && !dst_is_dir {
             sub.clear();
         }
         let mapping = DryRunMapping {
@@ -1216,7 +1329,7 @@ impl Planner<'_> {
             semantics: if destination.exact {
                 "exact destination path"
             } else {
-                match (root.kind, contents, dst_is_dir) {
+                match (kind, contents, dst_is_dir) {
                     (Kind::Dir, true, _) => "directory contents",
                     (Kind::Dir, false, _) => "directory as child",
                     (_, _, true) => "entry inside destination directory",
@@ -1225,9 +1338,9 @@ impl Planner<'_> {
             },
         };
         let excluded = if self.opts.rsync_filter.is_some() {
-            self.filter_excludes(src_root, contents, root.kind == Kind::Dir)
+            self.filter_excludes(src_root, contents, kind == Kind::Dir)
         } else {
-            root.kind != Kind::Dir && self.selected_file_is_ignored(src_root)?
+            kind != Kind::Dir && self.selected_file_is_ignored(src_root)?
         };
         if excluded {
             self.progress.paths_ignored.fetch_add(1, Relaxed);
@@ -1236,14 +1349,14 @@ impl Planner<'_> {
             }
             return Ok((mapping, true));
         }
-        if root.kind == Kind::Dir && !self.opts.recursive {
+        if kind == Kind::Dir && !self.opts.recursive {
             if !self.opts.quiet {
                 self.progress
                     .eprintln(&format!("skipping directory {}", display(src_root)));
             }
             return Ok((mapping, true));
         }
-        if root.kind == Kind::Dir {
+        if kind == Kind::Dir {
             self.refuse_pruning_snapshots(&join(dst_root, sub))?;
             self.delete_roots.push(join(dst_root, sub));
         }
@@ -1724,14 +1837,15 @@ impl Planner<'_> {
                         if queue_scans && index >= queued_until && !overlaps.contains(rel) {
                             let scans = current.subtrees[index..]
                                 .iter()
-                                .take(crate::server::REQUEST_QUEUE)
+                                .take(crate::descriptor_broker::MAX_SOURCE_ROOTS)
                                 .take_while(|path| !overlaps.contains(**path))
                                 .map(|path| {
-                                    Ok((join(src_root, path), state.source_base.join(path)?))
+                                    let source = state.source_base.join(path)?;
+                                    Ok((join(src_root, path), Some(source)))
                                 })
                                 .collect::<Result<Vec<_>>>()?;
                             queued_until = index + scans.len();
-                            src.queue_scans(scans)?;
+                            src.queue_scans(scans, (&[], false))?;
                         }
                         let scan = self.scan_subtree(
                             src,
@@ -2671,7 +2785,11 @@ impl Planner<'_> {
                     most = 1;
                 }
             }
-            let count = independent(&left[..known], into, numbers).max(1);
+            // A preview lists one source after the other.
+            let count = match self.opts.dry_run {
+                true => 1,
+                false => independent(&left[..known], into, numbers).max(1),
+            };
             let sent = self.dst.requests_sent();
             let mut batch = buffered.next().expect("a batch is left");
             for next in buffered.by_ref().take(count - 1) {
@@ -2683,6 +2801,7 @@ impl Planner<'_> {
             // What was found for the others holds until something is changed.
             // Do not look up all that are left each time.
             if known > 0
+                && !self.opts.dry_run
                 && !self.destination_children_known_missing
                 && self.dst.requests_sent() != sent
             {
@@ -2698,13 +2817,12 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// How many of these batches may be applied as one: those that start sources
-    /// with names of their own, as many as the scan of one directory puts in a
-    /// batch. The later batches of a source, and a source that fills the
-    /// destination itself, can hold what another one does.
+    /// How many of these batches may be looked up and applied as one: those that
+    /// start sources with names of their own, as many as the scan of one
+    /// directory puts in a batch. The later batches of a source, and a source
+    /// that fills the destination itself, can hold what another one does.
     fn joinable(&self, batches: &[Mapped]) -> usize {
-        // A preview lists one source after the other.
-        if self.opts.dry_run || self.mapping_mode {
+        if self.mapping_mode {
             return 1;
         }
         let (mut entries, mut bytes) = (0, 0);
@@ -2733,20 +2851,22 @@ impl Planner<'_> {
         if self.destination_children_known_missing {
             return Ok(true);
         }
-        if self.opts.dry_run
-            // What was found must not be used once something has been changed.
-            || self.dst.requests_sent().is_none()
+        // What was found must not be used once something has been changed.
+        if self.dst.requests_sent().is_none()
             // An inaccessible child must not be taken for absent.
             || self.container_access.is_some()
             || self.compares_two_lookups()
+            || self.previews_access_times()
+            // A preview uses nothing in a destination that it cannot search.
+            || self.opts.dry_run && self.blocked_directory_paths.contains(&self.dst_root)
         {
             return Ok(false);
         }
         // This lookup leaves out all leaves if a directory is missing. Several
         // sources can only go together if it is known what each of them is, so
         // ask for those that are no directories by themselves.
-        let single = batches.len() == 1;
-        let by_itself = |batch: &Mapped| !single && batch.dirs.is_empty();
+        let joins = batches.len() > 1 && !self.opts.dry_run;
+        let by_itself = |batch: &Mapped| joins && batch.dirs.is_empty();
         let (mut directories, mut others, mut named) = (Vec::new(), Vec::new(), Vec::new());
         for batch in &*batches {
             directories.extend(batch.dirs.iter().map(|(path, _, _)| path.clone()));
@@ -2759,8 +2879,7 @@ impl Planner<'_> {
         }
         let mut asked = None;
         if !directories.is_empty() || !others.is_empty() {
-            let strict = self.opts.expressions.update.is_some();
-            let Some(request) = Request::plan_batch(&directories, &others, strict) else {
+            let Some(request) = batch_lookup(self.opts, &directories, &others) else {
                 return Ok(false);
             };
             self.count_batch_lookup();
@@ -2768,7 +2887,7 @@ impl Planner<'_> {
         }
         // A plain lookup, as in `inspect_mutation_root`.
         let mut root = None;
-        if !single && !directories.is_empty() && into.is_none() {
+        if joins && !directories.is_empty() && into.is_none() {
             let paths = vec![self.dst_root.clone()];
             root = Some(self.dst.send_pending(Request::PruneLookup { paths })?);
         }
@@ -2914,10 +3033,8 @@ impl Planner<'_> {
                     root_entry.as_ref(),
                     dirs.iter().map(|(path, _, _)| path),
                 )?
-            } else if let Some(stats) = dir_stats {
-                stats
             } else {
-                self.stat_directories_with_dry_run_overlay(&dirs, dst_root)?
+                self.stat_directories_with_dry_run_overlay(&dirs, dir_stats, dst_root)?
             };
             let fill = self.fill_access();
             if opts.widens_inside_copy()
@@ -2929,7 +3046,7 @@ impl Planner<'_> {
                 self.prepare_existing_directories(
                     dirs.iter().map(|(path, _, _)| path.clone()).collect(),
                 )?;
-                stats = self.stat_directories_with_dry_run_overlay(&dirs, dst_root)?;
+                stats = self.stat_directories_with_dry_run_overlay(&dirs, None, dst_root)?;
                 // Previously unsearchable children may now be visible.
                 other_stats = None;
             }
@@ -5222,8 +5339,8 @@ impl Planner<'_> {
     pub(super) fn batch_lookups_configured(&self) -> bool {
         self.opts.dst_remote
             && !self.compares_two_lookups()
+            && !self.previews_access_times()
             && self.buffer.is_none()
-            && !self.opts.dry_run
             && !self.destination_children_known_missing
     }
 
@@ -5266,11 +5383,7 @@ impl Planner<'_> {
                     if directories.is_empty() && others.is_empty() {
                         return Ok(());
                     }
-                    let Some(request) = Request::plan_batch(
-                        &directories,
-                        &others,
-                        self.opts.expressions.update.is_some(),
-                    ) else {
+                    let Some(request) = batch_lookup(self.opts, &directories, &others) else {
                         return Ok(());
                     };
                     self.count_batch_lookup();
@@ -5283,6 +5396,13 @@ impl Planner<'_> {
             mapped.other_stats = stats.others;
         }
         Ok(())
+    }
+
+    /// Looking at a symlink can change its access time. A preview that
+    /// compares those must not look twice, as it has to if a lookup of a whole
+    /// batch fails.
+    fn previews_access_times(&self) -> bool {
+        self.opts.dry_run && self.opts.inode_preservation.atimes
     }
 
     /// With both options stat_many compares the strict observation's
@@ -5302,11 +5422,26 @@ impl Planner<'_> {
             Some(_) => "inspect destination for --copy-if",
             None => "plan destination batch",
         };
-        match ok(response, what)? {
-            Response::BatchPlan {
+        match ok(response, what) {
+            Ok(Response::BatchPlan {
+                directories: mut dir_stats,
+                others: _,
+            }) if self.opts.dry_run && dir_stats.len() == directories + others => {
+                let others = dir_stats.split_off(directories);
+                let found = dir_stats.iter().chain(&others).flatten();
+                self.progress.observe_destination_devices(found);
+                Ok(Some(BatchStats {
+                    dirs: dir_stats,
+                    others: Some(others),
+                }))
+            }
+            // The batch then asks again for what matters, and reports what it
+            // cannot look up.
+            Err(_) if self.opts.dry_run => Ok(None),
+            Ok(Response::BatchPlan {
                 directories: dir_stats,
                 others: other_stats,
-            } if dir_stats.len() == directories
+            }) if dir_stats.len() == directories
                 && other_stats
                     .as_ref()
                     .is_none_or(|stats| stats.len() == others) =>
@@ -5322,7 +5457,7 @@ impl Planner<'_> {
                     others: other_stats,
                 }))
             }
-            Response::BatchPlanDeferred => {
+            Ok(Response::BatchPlanDeferred) => {
                 // A long link target can fill an ordinary reply. The next
                 // batch can still use early lookups.
                 self.early_lookups.rich_batch_deferred = self.opts.inode_preservation.any();
@@ -5333,7 +5468,8 @@ impl Planner<'_> {
                 );
                 Ok(None)
             }
-            other => bail!("unexpected response {other:?}"),
+            Ok(other) => bail!("unexpected response {other:?}"),
+            Err(error) => Err(error),
         }
     }
 
@@ -5846,114 +5982,110 @@ impl Planner<'_> {
         let mut source_paths = std::collections::HashSet::new();
         // Destination-only directories a removal may find without access.
         let mut access_candidates = Vec::new();
-        for root in roots.clone() {
-            // Every root is walked with its own --ignore anchoring. A root nested in
-            // this one (`syq rsync --delete a b/ dst`: dst/a inside dst) is left to
-            // its own walk, so its patterns apply and nothing is deleted twice.
-            let nested = roots_inside(&roots, &root);
-            // Not there yet (a dry run into a new destination): nothing to delete.
-            if stat_one(&mut *self.dst, &root, false)?.is_none() {
+        // --delete-excluded: walk without the patterns, so ignored paths
+        // are ordinary unclaimed extras (and nothing is protected).
+        let ignore = if self.opts.delete_excluded {
+            Vec::new()
+        } else {
+            self.opts.ignore.clone()
+        };
+        // A native copy that may widen directories enters owned
+        // destination-only directories it cannot list, then walks beneath
+        // them; rsync leaves them unlisted, as rsync does. Anchored ignore
+        // patterns apply from the root, so with those the whole root is
+        // walked again instead.
+        let enter =
+            self.opts.widen_dirs == crate::cli::WidenDirs::All && self.opts.widens_inside_copy();
+        let subtrees = ignore
+            .iter()
+            .all(|pattern| ignore_pattern_is_unanchored(pattern));
+        // Every root is walked with its own --ignore anchoring. A root nested in
+        // another one (`syq rsync --delete a b/ dst`: dst/a inside dst) is left
+        // to its own walk, so its patterns apply and nothing is deleted twice.
+        // All of them, no more than there are sources, are looked up and walked
+        // together. But what a walk found only holds until something is changed,
+        // and entering directories changes them. Then each is walked once the
+        // one before it has been judged.
+        let mut groups = roots.chunks(if enter { 1 } else { roots.len().max(1) });
+        let mut walks = std::collections::VecDeque::new();
+        let mut failure = None;
+        loop {
+            let Some(mut found_beneath) = walks.pop_front() else {
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                let Some(group) = groups.next() else {
+                    break;
+                };
+                // If one fails, those before it are still judged, in order:
+                // finding that one leads back into a source ends the copy.
+                let mut there = Vec::with_capacity(group.len());
+                // Not there yet (a dry run into a new destination): nothing to delete.
+                match stat_many(&mut *self.dst, group.to_vec(), false) {
+                    Ok(found) => {
+                        let found = group.iter().zip(found);
+                        there.extend(found.filter_map(|(root, entry)| entry.map(|_| root)));
+                    }
+                    Err(error) if group.len() == 1 || self.dst.is_dead() => return Err(error),
+                    Err(_) => {
+                        for root in group {
+                            match stat_one(&mut *self.dst, root, false) {
+                                Ok(entry) => there.extend(entry.map(|_| root)),
+                                Err(error) => {
+                                    failure = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let scans = there.iter().map(|&root| (root.clone(), None));
+                self.dst.queue_scans(scans.collect(), (&ignore, true))?;
+                for root in there {
+                    let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
+                    let mut walk = DeleteWalk::new(root, &roots, walk);
+                    let times = save_times.then_some(&mut *original_times);
+                    let scanned = walk.scan(
+                        &mut *self.dst,
+                        root,
+                        &ignore,
+                        &directories_read,
+                        &mut source_paths,
+                        times,
+                    );
+                    if let Err(error) = scanned {
+                        if self.dst.is_dead() {
+                            return Err(error);
+                        }
+                        failure = Some(error);
+                        break;
+                    }
+                    let complete = !enter || walk.warnings.is_empty();
+                    if complete && walk.walk.entries.is_empty() {
+                        // Only candidates need them, and no more will come.
+                        walk.walk.unmatched = Default::default();
+                    }
+                    walk.walk.unmatched.shrink_to_fit();
+                    walks.push_back(walk);
+                }
                 continue;
-            }
-            // --delete-excluded: walk without the patterns, so ignored paths
-            // are ordinary unclaimed extras (and nothing is protected).
-            let ignore = if self.opts.delete_excluded {
-                Vec::new()
-            } else {
-                self.opts.ignore.clone()
             };
+            let root = found_beneath.root.clone();
             let mut found = Deletes::default();
             let mut partial_parents = std::collections::HashMap::new();
             let mut alias_parents = std::collections::HashSet::new();
-            // A native copy that may widen directories enters owned
-            // destination-only directories it cannot list, then walks beneath
-            // them; rsync leaves them unlisted, as rsync does. Anchored ignore
-            // patterns apply from the root, so with those the whole root is
-            // walked again instead.
-            let enter = self.opts.widen_dirs == crate::cli::WidenDirs::All
-                && self.opts.widens_inside_copy();
-            let subtrees = ignore
-                .iter()
-                .all(|pattern| ignore_pattern_is_unanchored(pattern));
             let mut attempted = std::collections::HashSet::new();
-            let mut walk = PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
-            // Destination directories that hold an ignored path, so must stay.
-            let mut protected: std::collections::HashSet<PathBytes> =
-                std::collections::HashSet::new();
-            // Each walk warning with the directory its walk started from.
-            let mut warnings: Vec<(PathBytes, crate::proto::ScanWarning)> = Vec::new();
-            let mut bases = vec![root.clone()];
-            loop {
-                for base in std::mem::take(&mut bases) {
-                    let prefix = base
-                        .get(root.len()..)
-                        .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest).to_vec())
-                        .unwrap_or_default();
-                    self.dst.scan(
-                        &base,
-                        None,
-                        false,
-                        &ignore,
-                        true,
-                        &mut |batch: Vec<Entry>| {
-                            for mut entry in batch {
-                                if base != root {
-                                    // Its own entry came from the walk above.
-                                    if entry.path.is_empty() {
-                                        continue;
-                                    }
-                                    entry.path = join(&prefix, &entry.path);
-                                }
-                                if entry.kind == Kind::Dir
-                                    && directories_read.contains(&(entry.dev, entry.ino))
-                                {
-                                    source_paths.insert(join(&root, &entry.path));
-                                }
-                                if save_times && entry.kind == Kind::Dir {
-                                    let path = join(&root, &entry.path);
-                                    if walk.seen.get(&path) == Some(&Claim::Dir) {
-                                        original_times.insert(
-                                            path,
-                                            DirectoryTime {
-                                                dev: entry.dev,
-                                                ino: entry.ino,
-                                                mtime: entry.mtime(),
-                                            },
-                                        );
-                                    }
-                                }
-                                walk.push(entry, &root, &nested);
-                            }
-                            Ok(())
-                        },
-                        &mut |paths: Vec<PathBytes>| {
-                            for p in paths {
-                                // Every ancestor of an ignored path is protected.
-                                let p = join(&prefix, &p);
-                                protected.extend(
-                                    ancestor_prefixes(&p).map(|prefix| join(&root, prefix)),
-                                );
-                            }
-                            Ok(())
-                        },
-                        &mut |w| warnings.push((base.clone(), w)),
-                    )?;
-                }
-                if !enter || warnings.is_empty() {
-                    break;
-                }
+            while enter && !found_beneath.warnings.is_empty() {
+                let DeleteWalk { walk, warnings, .. } = &mut found_beneath;
                 // Shielded entries stay; nothing beneath them is entered.
                 walk.finish_scan(&root);
                 // Entering a directory takes owner read and search.
                 let unreadable: Vec<_> = walk
                     .entries
                     .iter()
-                    .filter(|entry| {
-                        entry.kind == Kind::Dir
-                            && entry.mode & 0o500 != 0o500
-                            && attempted.insert(entry.path.clone())
-                    })
-                    .map(|entry| (entry.path.clone(), directory_fingerprint(entry)))
+                    .filter_map(|extra| extra.directory_without(0o500))
+                    .filter(|(path, _)| attempted.insert((*path).clone()))
+                    .map(|(path, entry)| (path.clone(), directory_fingerprint(entry)))
                     .collect();
                 let candidates: Vec<PathBytes> =
                     unreadable.iter().map(|(path, _)| path.clone()).collect();
@@ -5973,7 +6105,7 @@ impl Planner<'_> {
                     .into_iter()
                     .filter(|path| self.directory_restorations.contains_key(path))
                     .collect();
-                if subtrees {
+                let bases = if subtrees {
                     // Walking beneath them again answers their warnings.
                     warnings.retain(|(base, warning)| {
                         !warning.path.as_ref().is_some_and(|path| {
@@ -5983,14 +6115,31 @@ impl Planner<'_> {
                             })
                         })
                     });
-                    bases = widened;
+                    widened
                 } else {
-                    walk = PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
-                    protected.clear();
-                    warnings.clear();
-                    bases = vec![root.clone()];
+                    let walk =
+                        PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
+                    found_beneath = DeleteWalk::new(&root, &roots, walk);
+                    vec![root.clone()]
+                };
+                for base in bases {
+                    let times = save_times.then_some(&mut *original_times);
+                    found_beneath.scan(
+                        &mut *self.dst,
+                        &base,
+                        &ignore,
+                        &directories_read,
+                        &mut source_paths,
+                        times,
+                    )?;
                 }
             }
+            let DeleteWalk {
+                mut walk,
+                protected,
+                warnings,
+                ..
+            } = found_beneath;
             // Only `all` enters a destination-only directory pruning cannot
             // read, so one the receiving account owns names that mode.
             let unlisted: std::collections::HashMap<&[u8], &Entry> =
@@ -5999,8 +6148,8 @@ impl Planner<'_> {
                 } else {
                     walk.entries
                         .iter()
-                        .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o500 != 0o500)
-                        .map(|entry| (entry.path.as_slice(), entry))
+                        .filter_map(|extra| extra.directory_without(0o500))
+                        .map(|(path, entry)| (path.as_slice(), entry))
                         .collect()
                 };
             for (base, warning) in warnings {
@@ -6042,8 +6191,8 @@ impl Planner<'_> {
                 access_candidates.extend(
                     walk.entries
                         .iter()
-                        .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o300 != 0o300)
-                        .map(|entry| (entry.path.clone(), entry.clone())),
+                        .filter_map(|extra| extra.directory_without(0o300))
+                        .map(|(path, entry)| (path.clone(), entry.clone())),
                 );
             }
             // Destination-only directories whose entries a removal needs to
@@ -6054,15 +6203,14 @@ impl Planner<'_> {
                 if self.opts.widens_inside_copy() {
                     walk.entries
                         .iter()
-                        .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o300 != 0o300)
-                        .map(|entry| {
-                            let condition = if self.directory_restorations.contains_key(&entry.path)
-                            {
+                        .filter_map(|extra| extra.directory_without(0o300))
+                        .map(|(path, entry)| {
+                            let condition = if self.directory_restorations.contains_key(path) {
                                 target_identity(entry)
                             } else {
                                 directory_fingerprint(entry)
                             };
-                            (entry.path.clone(), condition)
+                            (path.clone(), condition)
                         })
                         .collect()
                 } else {
@@ -6508,8 +6656,7 @@ impl Planner<'_> {
     }
 
     pub(super) fn stat_many(&mut self, mut paths: Vec<PathBytes>) -> Result<Vec<Option<Entry>>> {
-        let strict_preview =
-            self.opts.dry_run && (self.opts.restricted_receiver || self.opts.rsync_creation);
+        let strict_preview = self.opts.strict_preview();
         let preserve = self.opts.inode_preservation.any();
         let entries = if self.opts.expressions.update.is_some() {
             // This existing endpoint operation distinguishes absence from an
@@ -6656,16 +6803,21 @@ impl Planner<'_> {
         Ok(results)
     }
 
-    /// Stat dry-run directories parent-depth first, hiding descendants of
-    /// obstructing leaves. The planner reports the parent conflict and skips
-    /// its subtree without following an intermediate symlink.
+    /// What is there for these directories, which is `known` if they have been
+    /// looked up. For a preview go through them parent-depth first, hiding
+    /// descendants of obstructing leaves. The planner reports the parent
+    /// conflict and skips its subtree without following an intermediate symlink.
     pub(super) fn stat_directories_with_dry_run_overlay(
         &mut self,
         dirs: &[(PathBytes, PathBytes, Entry)],
+        known: Option<Vec<Option<Entry>>>,
         dst_root: &[u8],
     ) -> Result<Vec<Option<Entry>>> {
         if !self.opts.dry_run {
-            return self.stat_many(dirs.iter().map(|(path, _, _)| path.clone()).collect());
+            return match known {
+                Some(known) => Ok(known),
+                None => self.stat_many(dirs.iter().map(|(path, _, _)| path.clone()).collect()),
+            };
         }
         let existing = self.opts.existing;
         let ignore_existing = self.opts.ignore_existing;
@@ -6684,7 +6836,6 @@ impl Planner<'_> {
 
         let mut results = vec![None; dirs.len()];
         for indexes in by_depth.into_values() {
-            let mut visible = Vec::new();
             let mut visible_indexes = Vec::new();
             for &index in &indexes {
                 let path = &dirs[index].0;
@@ -6693,10 +6844,14 @@ impl Planner<'_> {
                     (existing || ignore_existing) && Self::under_any(&missing, path, dst_root);
                 if !hidden_by_conflict && !hidden_by_option {
                     visible_indexes.push(index);
-                    visible.push(path.clone());
                 }
             }
-            for (index, entry) in visible_indexes.into_iter().zip(self.stat_many(visible)?) {
+            let visible = visible_indexes.iter();
+            let found = match &known {
+                Some(known) => visible.map(|&index| known[index].clone()).collect(),
+                None => self.stat_many(visible.map(|&index| dirs[index].0.clone()).collect())?,
+            };
+            for (index, entry) in visible_indexes.into_iter().zip(found) {
                 results[index] = entry;
             }
             // Directories found uninspectable by those lookups hide theirs.
@@ -7479,6 +7634,21 @@ impl Planner<'_> {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// A lookup of a whole batch. The receiver answers for the `others` only if all
+/// directories are there, since creating one can change what is found. A
+/// preview creates none, so it asks for everything in the same way.
+pub(super) fn batch_lookup(
+    opts: &Opts,
+    directories: &[PathBytes],
+    others: &[PathBytes],
+) -> Option<Request> {
+    let strict = opts.expressions.update.is_some() || opts.strict_preview();
+    if opts.dry_run {
+        return Request::plan_batch(&[directories, others].concat(), &[], strict);
+    }
+    Request::plan_batch(directories, others, strict)
 }
 
 /// Whether an ignore pattern matches the same names from any directory, so a

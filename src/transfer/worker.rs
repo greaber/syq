@@ -681,6 +681,8 @@ impl Worker {
                 let _copying = progress.copying_interval();
                 if self.snapshot_candidate(idx) {
                     self.snapshot_batch(idx)?;
+                } else if self.previews_in_group(idx) {
+                    self.preview_batch(idx)?;
                 } else if self.look_ahead_hash(idx) {
                     self.compare_whole_files(idx)?;
                 } else if self.compare_candidate(idx) {
@@ -4605,7 +4607,19 @@ impl Worker {
         } else {
             self.sched.ranges_ready(idx, vec![]);
         }
-        let contents_match = result?;
+        self.report_preview(idx, &job, result?, quick)
+    }
+
+    /// Count and report what the copy would do with a file, now that it is
+    /// known whether its destination holds its contents: `quick` when their
+    /// size and time alone say so.
+    pub(super) fn report_preview(
+        &self,
+        idx: usize,
+        job: &WorkerJob,
+        contents_match: bool,
+        quick: bool,
+    ) -> Result<()> {
         // A file the receiver would not keep is replaced even when its
         // contents match (`fsops::vouch`).
         let matched = contents_match && !job.replace;
@@ -4655,7 +4669,7 @@ impl Worker {
             self.opts
                 .note_directory_change(&self.progress, &job.dst(), true);
             self.progress.add_files(1);
-            self.note_replaced(&job);
+            self.note_replaced(job);
             self.progress.bytes_done.fetch_add(job.entry.size, Relaxed);
             (
                 Some(job.entry.size),

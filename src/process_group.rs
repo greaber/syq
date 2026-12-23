@@ -63,7 +63,7 @@ impl ProcessGroup {
     /// authentication finishes. The parent regains it before asking for a PIN.
     pub fn foreground(&self) -> std::io::Result<Option<ForegroundTerminal>> {
         use std::os::fd::AsRawFd;
-        if !self.leader {
+        if !self.leader || self.status.is_some() {
             return Ok(None);
         }
         let terminal = match std::fs::OpenOptions::new()
@@ -98,7 +98,11 @@ impl ProcessGroup {
         // Nobody else may reap this child. Keeping its PID reserved prevents
         // cleanup from killing an unrelated group after PID reuse.
         unsafe { libc::kill(self.target(), libc::SIGKILL) };
-        let status = self.child.wait()?;
+        // Waiting closes its input, which the owner may still expect.
+        let input = self.child.stdin.take();
+        let status = self.child.wait();
+        self.child.stdin = input;
+        let status = status?;
         self.status = Some(status);
         Ok(status)
     }

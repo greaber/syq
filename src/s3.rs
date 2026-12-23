@@ -1,6 +1,7 @@
 //! Native local/S3 and server-side S3 copies. Delegated request signing leaves
 //! long-lived credentials with the authorizer; file data goes directly to storage.
 mod admission;
+mod arriving;
 pub(crate) mod authorization;
 mod aws;
 mod cancel;
@@ -290,6 +291,9 @@ pub(crate) struct Options {
     pub retries: u32,
     pub automatic_concurrency: bool,
     pub automatic_part_size: bool,
+    /// Connections send from memory that is short: the kernel is to keep little
+    /// beside what is on its way.
+    pub short_of_memory: bool,
     pub directory_markers: DirectoryMarkers,
     pub extra_destination_paths: Vec<String>,
     /// The prefix that names the bucket, such as `s3` or `r2`.
@@ -312,6 +316,7 @@ impl Options {
             write_headers: service.write_headers,
             automatic_concurrency: true,
             automatic_part_size: true,
+            short_of_memory: false,
             concurrency: 64,
             part_size: 16 << 20,
             retries: service.retries.unwrap_or(DEFAULT_RETRIES),
@@ -746,6 +751,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .is_some_and(|e| e.is::<prune::Limit>());
     let fatal = result.is_err();
     if let Err(error) = result {
+        let error = match args.delete {
+            true => listing::before_deleting(error),
+            false => error,
+        };
         report::explain_error(&args, &error);
         if limited {
             progress.eprintln(&format!("syq: {error:#}"));
@@ -834,10 +843,6 @@ fn run_on_server(mut args: Args) -> Result<i32> {
         });
     }
     outcome
-}
-
-pub(super) async fn backoff(attempt: u32) {
-    tokio::time::sleep(retry::delay(attempt, false)).await;
 }
 
 #[cfg(test)]

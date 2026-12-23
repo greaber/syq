@@ -149,6 +149,12 @@ narrower prefixes, copies and removals fall back to a sequential listing.
 `syq find` does the same if nothing has printed yet; otherwise it fails and
 tells you to rerun with `--performance-tuning s3-requests=1`.
 
+Each answer to a listing says whether more keys follow. If a service leaves
+that out, syq can't tell whether it has seen every key. Unless it can find out
+in another way, it then fails and deletes nothing. A copy to a bucket can
+usually do without the listing of its destination: it asks about each object
+instead, and with `--prune` it reports an error and doesn't prune.
+
 ## Upload and download
 
 Preview uploading `photos` under `s3://backups/laptop/photos/`.
@@ -502,15 +508,15 @@ at most 1 GiB of it is in memory at once. `--resource-limits s3-requests=N`
 limits both services' requests together. An object that changes during the
 copy fails rather than mixing versions.
 
-An object larger than one part (16 MiB unless you set
-`--performance-tuning s3-part-size=SIZE`, at most `1G`) is copied as a
+An object larger than 16 MiB, or than the part size you set with
+`--performance-tuning s3-part-size=SIZE` (at most `1G`), is copied as a
 multipart upload. When you interrupt the copy, or such an object fails for a
 reason that may pass, such as throttling that outlasts the retries, its
 upload stays at the destination, and running the same command again uploads
-only the parts the destination lacks. If the source object, the part size or
-what the copy would write has changed, the rerun aborts the old upload and
-starts the object again. An upload left by a command that you give up or
-change is not found again: remove its parts with provider tools or a
+only the parts the destination lacks. If the source object or what the copy
+would write has changed, the rerun aborts the old upload and starts the object
+again. An upload left by a command that you give up or change, such as with
+another part size, is not found again: remove its parts with provider tools or a
 lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags
@@ -566,7 +572,8 @@ You approve the request on `NAME`, as for
 selects a profile there. The machine where you typed the command needs no
 storage credentials; it logs in to the server with its own SSH access and
 relays signing requests and signed URLs between the server and `NAME`. Once syq
-reports **storage authorization ready**, `NAME` may disconnect.
+reports **storage authorization ready**, `NAME` may disconnect. A download can
+start copying before then.
 
 The server needs network access to the storage service (with the usual
 [CA certificates](security.md#https-certificates) for HTTPS), a roughly right
@@ -605,12 +612,12 @@ syq cp results --to s3://my-bucket --into runs \
 ```
 
 Approve on your laptop, then wait for **storage authorization ready** before
-disconnecting. The prompt lists the paths the command covers; data travels
-directly between the server and storage. Authorization lasts up to seven days,
-subject to credentials and provider policies; restarting requires fresh
-approval. Both machines need the same syq build. See
-[Storage authorization](security.md#storage-authorization) for the scope rules
-and security implications.
+disconnecting, even if a download is already copying. The prompt lists the
+paths the command covers; data travels directly between the server and storage.
+Authorization lasts up to seven days, subject to credentials and provider
+policies; restarting requires fresh approval. Both machines need the same syq
+build. See [Storage authorization](security.md#storage-authorization) for the
+scope rules and security implications.
 
 <a id="shell-pipelines"></a>
 
@@ -619,6 +626,26 @@ and security implications.
 With `--src-fd` or `--as-fd`, `cp` streams the raw contents of one object,
 named by its exact UTF-8 key, without a local temporary file. See
 [File descriptors](commands/cp.md#file-descriptors) for examples.
+
+Syq moves a stream in several parts at once and holds them in memory: when
+uploading, until each is sent, and when downloading, until your program has
+read everything before it. It starts with 8 requests at once and adds more as
+long as that makes the stream faster and your program keeps up. The parts of
+one stream take up to 256 MiB. The streams of a
+[stream mapping](stream-mappings.md) share 256 MiB for each that
+`--stream-concurrency` allows, up to 1 GiB in all. They can take more if you
+use `--performance-tuning` to set a larger `s3-part-size`, or a number of
+`s3-parts-per-object`: there is room for that many parts of each stream, or
+four, up to 64 in all or the number you set if it is larger. To use less
+memory, set `--resource-limits s3-parts-per-object=N`.
+
+On Linux, syq keeps this within half of the memory that is available when it
+starts, including under a container's limit (cgroup v2). With little memory, a
+stream uses fewer requests at once and can be slower. However little there is,
+it takes up to 64 MiB for an upload, and up to 20 MiB for most downloads. A
+mapping takes room for one part of each stream and three more, up to the limit
+above. Larger parts, or a number of them that you set, can take more. On macOS,
+syq does not check how much memory is available.
 
 An upload of unknown length stops at 10,000 parts, which is 156.25 GiB at
 the default 16 MiB part size; set a larger
