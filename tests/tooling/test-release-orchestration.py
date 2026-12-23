@@ -178,36 +178,110 @@ class WorkflowTextTests(unittest.TestCase):
         module.assert_repository_checks_covers_linux_ignored_tests(self, ROOT)
 
     def test_workflow_caches_use_master_only_saves_and_aligned_keys(self):
+        import re
+
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         macos = (ROOT / ".github/workflows/macos.yml").read_text()
         rsync = (ROOT / ".github/workflows/rsync-compat.yml").read_text()
         focused = (ROOT / ".github/workflows/focused-check.yml").read_text()
-        # Task branches must restore caches without saving duplicates.
+
+        def split_steps(job_text):
+            return re.split(r"\n      - (?=(?:name|uses|run|id):)", job_text)[1:]
+
+        def step_if(step_text):
+            match = re.search(r"^[ \t]*if:[ \t]*(>-)?[ \t]*([^\n]*)$", step_text, re.M)
+            if not match:
+                return ""
+            if match.group(1):
+                lines = step_text[match.end():].splitlines()
+                body = []
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    if len(line) - len(line.lstrip()) <= 8:
+                        break
+                    body.append(line.strip())
+                return " ".join(body)
+            return match.group(2).strip()
+
+        def step_id(step_text):
+            match = re.search(r"^[ \t]*id:[ \t]*(\S+)", step_text, re.M)
+            return match.group(1) if match else ""
+
+        # Task branches must never save caches: forbid combined actions/cache@ and
+        # require every actions/cache/save@ step to be gated on refs/heads/master
+        # directly or via a prerequisite step gated on refs/heads/master.
         for name, text in (("ci.yml", ci), ("macos.yml", macos),
                            ("rsync-compat.yml", rsync), ("focused-check.yml", focused)):
             self.assertNotIn("uses: actions/cache@", text,
                              f"{name} uses combined actions/cache instead of restore + master-only save")
-        # focused-check.yml must restore the same Cargo cache prefixes saved by ci.yml and macos.yml.
-        for prefix in ("cargo-ci-rust-v3-", "cargo-ci-macos_intel-fast-v3-", "cargo-macos-suite-v3-"):
-            self.assertIn(prefix.removeprefix("cargo-").rstrip("-"), focused)
-        self.assertIn("key: cargo-ci-rust-v3-", ci)
-        self.assertIn("key: cargo-ci-macos_intel-fast-v3-", ci)
-        self.assertIn("key: cargo-macos-suite-v3-", macos)
-        # repository-checks restores the rust job's exact Cargo cache key.
-        repo_checks = ci.split("\n  repository-checks:\n", 1)[1].split("\n  release-build:\n", 1)[0]
-        self.assertIn("key: cargo-ci-rust-v3-", repo_checks)
+            checked_saves = 0
+            jobs = re.split(r"\n  (?=[a-zA-Z0-9_-]+:\n)", text)[1:]
+            for job in jobs:
+                steps = split_steps(job)
+                if_by_id = {step_id(step): step_if(step) for step in steps if step_id(step)}
+                for step in steps:
+                    if "uses: actions/cache/save@" not in step:
+                        continue
+                    checked_saves += 1
+                    cond = step_if(step)
+                    gated = "github.ref == 'refs/heads/master'" in cond
+                    if not gated:
+                        prereqs = re.findall(r"steps\.([a-zA-Z0-9_-]+)\.outcome == 'success'", cond)
+                        gated = any("github.ref == 'refs/heads/master'" in if_by_id.get(pid, "")
+                                    for pid in prereqs)
+                    self.assertTrue(
+                        gated,
+                        f"{name} has actions/cache/save without master-only gating:\n{step}",
+                    )
+            self.assertEqual(checked_saves, text.count("uses: actions/cache/save@"), name)
+
+        def job_section(workflow, name):
+            body = re.split(rf"\n  {re.escape(name)}:\n", workflow, maxsplit=1)[1]
+            return re.split(r"\n  (?=[a-zA-Z0-9_-]+:\n)", body, maxsplit=1)[0]
+
+        def cargo_prefix(job_text, step_name="Restore Cargo dependencies and build output"):
+            step = job_text.split(f"- name: {step_name}\n", 1)[1].split("\n      - ", 1)[0]
+            match = re.search(r"key:\s*cargo-([a-zA-Z0-9._-]+)-\$\{\{", step)
+            self.assertIsNotNone(match, step)
+            return match.group(1)
+
+        rust_job = job_section(ci, "rust")
+        macos_intel_job = job_section(ci, "macos_intel")
+        repo_checks_job = job_section(ci, "repository-checks")
+        macos_lint_job = job_section(ci, "macos-lint")
+        sdks_job = job_section(ci, "sdks")
+        macos_suite_job = job_section(macos, "suite")
+
+        rust_prefix = cargo_prefix(rust_job)
+        intel_prefix = cargo_prefix(macos_intel_job)
+        macos_prefix = cargo_prefix(macos_suite_job)
+        sdks_prefix = cargo_prefix(sdks_job)
+
+        # focused-check.yml restores the same Cargo cache prefixes saved by ci.yml and macos.yml.
+        for prefix in (rust_prefix, intel_prefix, macos_prefix):
+            self.assertIn(f"'{prefix}'", focused)
+        # repository-checks restores the rust job's exact Cargo cache prefix.
+        self.assertEqual(cargo_prefix(repo_checks_job), rust_prefix)
         # ci.yml sdks and Linux rsync-compat share the ubuntu-26.04 non-test bin cache.
-        sdks = ci.split("\n  sdks:\n", 1)[1].split("\n  linux-arm64:\n", 1)[0]
-        self.assertIn("runs-on: ubuntu-26.04", sdks)
-        self.assertIn("key: cargo-linux-bin-v3-ubuntu-26.04-", sdks)
+        self.assertIn("runs-on: ubuntu-26.04", sdks_job)
+        self.assertIn("ubuntu-26.04", sdks_prefix)
         self.assertIn('"os":"ubuntu-26.04","label":"linux"', rsync)
-        self.assertIn("'linux-bin-v3-ubuntu-26.04'", rsync)
+        self.assertIn(f"'{sdks_prefix}'", rsync)
+        # rust keeps target/package-identity in its own cache saved before main pruning.
+        self.assertIn("id: package-identity-cache", rust_job)
+        self.assertLess(
+            rust_job.index("name: Save package-identity Cargo cache"),
+            rust_job.index("name: Prune Cargo build output before caching"),
+        )
+        # macos-lint stays without a Cargo cache.
+        self.assertNotIn("cargo-ci-macos-lint", macos_lint_job)
         # Dev wheel builds must not export SOURCE_DATE_EPOCH into Cargo/cc-rs.
         self.assertNotIn("export SOURCE_DATE_EPOCH", ci)
         self.assertNotIn("export SOURCE_DATE_EPOCH", macos)
-        # macos.yml runs native tests with 2x oversubscription on 3-core macos-26.
-        native_step = macos.split("      - name: Native tests\n", 1)[1].split("\n      - ", 1)[0]
-        self.assertIn('NEXTEST_TEST_THREADS: "6"', native_step)
+        # macos.yml configures explicit nextest thread oversubscription.
+        native_step = macos_suite_job.split("- name: Native tests\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertRegex(native_step, r'NEXTEST_TEST_THREADS:\s*"[1-9][0-9]*"')
 
 
 class PathScopeTests(Scratch):

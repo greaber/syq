@@ -180,6 +180,18 @@ jobs:
           restore-keys: |
             cargo-ci-rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-ci-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      # Keep test-cargo-package.py's compiled dependencies separate from the
+      # main rust cache so ordinary rust/repository-checks/focused-check runs
+      # stay lean while package and nightly runs avoid cold compiles.
+      - name: Restore package-identity Cargo cache
+        id: package-identity-cache
+        if: needs.scope.outputs.all_tooling == 'true' || contains(format(' {0} ', needs.scope.outputs.tooling_checks), ' package ')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/package-identity
+          key: cargo-ci-package-identity-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-ci-package-identity-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Install Rust check components
         id: rust-components
         if: needs.scope.outputs.native == 'true'
@@ -234,6 +246,7 @@ jobs:
           needs.scope.outputs.all_tooling != 'true'
         run: scripts/run-tooling-tests.py --quick
       - name: Test every repository tooling script
+        id: all-tooling
         if: >-
           (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
           needs.scope.outputs.all_tooling == 'true'
@@ -242,6 +255,7 @@ jobs:
           SYQ_RELEASE_TOOLS_SYQ: ${{ github.workspace }}/target/package-identity/debug/syq
         run: scripts/run-tooling-tests.py
       - name: Test the selected repository tooling groups
+        id: selected-tooling
         if: >-
           (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
           needs.scope.outputs.all_tooling != 'true' &&
@@ -293,6 +307,27 @@ jobs:
           test "$("$RUNNER_TEMP/$directory/cargo-deny" --version)" = \
             "cargo-deny $CARGO_DENY_VERSION"
           "$RUNNER_TEMP/$directory/cargo-deny" --locked check
+      # Save test-cargo-package.py's compiled external dependencies before
+      # pruning target/package-identity out of the main rust cache below.
+      - name: Prune package-identity Cargo cache
+        id: prune-package-identity-cache
+        if: >-
+          !cancelled() &&
+          github.ref == 'refs/heads/master' &&
+          (needs.scope.outputs.all_tooling == 'true' ||
+           contains(format(' {0} ', needs.scope.outputs.tooling_checks), ' package ')) &&
+          (steps.all-tooling.outcome == 'success' ||
+           steps.selected-tooling.outcome == 'success') &&
+          steps.package-identity-cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --workspace --target-dir target/package-identity
+      - name: Save package-identity Cargo cache
+        if: >-
+          !cancelled() &&
+          steps.prune-package-identity-cache.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/package-identity
+          key: ${{ steps.package-identity-cache.outputs.cache-primary-key }}
       # Full-suite runs on master (nightly and manual) save the entry, so it
       # holds every target's compiled external dependencies without workspace
       # binaries or scratch directories. It is saved once the lint has shown
@@ -361,52 +396,20 @@ jobs:
         with:
           path: ${{ runner.temp }}/syq-tools
           key: ${{ steps.tools-cache.outputs.cache-primary-key }}
-      - name: Restore Cargo dependencies and build output
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-ci-macos-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-ci-macos-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      # Exit 1 is a lint failure and fails the job. Exit 2 means the lint could
-      # not run (toolchain or crate download); the lint is early warning and
-      # macos.yml is the macOS gate, so that only warns.
+      # Uncached: the compile finishes behind the rust job anyway, and the
+      # repository's cache budget is full. Exit 1 is a lint failure and fails
+      # the job. Exit 2 means the lint could not run (toolchain or crate
+      # download); the lint is early warning and macos.yml is the macOS gate,
+      # so that only warns.
       - name: Lint every Rust target for macOS
-        id: lint
         run: |
           status=0
           scripts/check-macos-lint.py || status=$?
-          if [ "$status" -eq 0 ]; then
-            echo 'linted=true' >> "$GITHUB_OUTPUT"
-          elif [ "$status" -eq 2 ]; then
+          if [ "$status" -eq 2 ]; then
             echo '::warning title=macOS lint could not run::scripts/check-macos-lint.py could not set up the toolchain or download crates; see the log above.'
             status=0
           fi
           exit "$status"
-      - name: Prune Cargo build output before caching
-        id: prune-cargo-cache
-        if: >-
-          github.ref == 'refs/heads/master' &&
-          steps.lint.outputs.linted == 'true' &&
-          steps.cargo-cache.outputs.cache-hit != 'true'
-        run: |
-          cargo clean --locked --workspace
-          cargo clean --locked --workspace --target aarch64-apple-darwin
-      - name: Save Cargo dependencies and build output
-        if: steps.prune-cargo-cache.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Release preflight and generated-SDK validation require the check name `sdks`.
   sdks:
@@ -497,6 +500,7 @@ jobs:
         run: |
           SYQ_CANDIDATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           export SYQ_CANDIDATE_VERSION
+          tests/tooling/test-python-sdk-release-tools.py
           uv sync --project sdk/python --frozen --no-install-project
           export RUSTUP_TOOLCHAIN
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
@@ -504,11 +508,11 @@ jobs:
           # dependencies on every commit; pass it only to sdist normalization.
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")
           output=target/sdk-python-dist
-          # Restored Cargo caches can contain distributions from an older SDK.
+          # Restored Cargo caches can contain distributions or a binary from an older commit.
           rm -rf -- "$output"
+          rm -f -- "$SYQ_CANDIDATE_EXECUTABLE"
           MATURIN_PEP517_ARGS="--profile dev" uv run --project sdk/python --no-sync python -m build sdk/python --sdist --wheel --outdir "$output"
           test -x "$SYQ_CANDIDATE_EXECUTABLE"
-          tests/tooling/test-python-sdk-release-tools.py
           python scripts/normalize-python-sdist.py \
             --epoch "$SOURCE_DATE_EPOCH" "$output"/*.tar.gz
           set -- target/sdk-python-dist/syq-*-py3-none-*.whl

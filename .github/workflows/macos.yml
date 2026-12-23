@@ -316,7 +316,7 @@ jobs:
           steps.cargo-cache.outputs.cache-hit != 'true'
         run: |
           cargo clean --locked --workspace --release
-          cargo clean --locked --workspace
+          rm -rf -- target/debug
       - name: Save Cargo dependencies and build output
         if: steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

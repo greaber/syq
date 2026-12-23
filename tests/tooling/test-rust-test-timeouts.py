@@ -13,8 +13,152 @@ import time
 import tomllib
 import unittest
 
-IGNORE_ATTRIBUTE = re.compile(r"^\s*#\[ignore(?:\s*=|\s*\])")
-MACOS_CFG = re.compile(r"#!?\[cfg\((?!.*\bnot\s*\([^)]*target_os\s*=\s*\"macos\").*target_os\s*=\s*\"macos\"")
+IGNORE_ATTR_BODY = re.compile(r"^ignore(?:\s*=|$)")
+
+
+def _balanced_parens(text):
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0 and not in_string
+
+
+def _split_cfg_clauses(expr):
+    clauses = []
+    depth = 0
+    in_string = False
+    escape = False
+    start = 0
+    for idx, ch in enumerate(expr):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            part = expr[start:idx].strip()
+            if part:
+                clauses.append(part)
+            start = idx + 1
+    tail = expr[start:].strip()
+    if tail:
+        clauses.append(tail)
+    return clauses
+
+
+def _is_macos_predicate(expr):
+    """Return True only when target_os = \"macos\" is the sole predicate or a direct clause of all(...)."""
+    expr = expr.strip()
+    if re.fullmatch(r'target_os\s*=\s*"macos"', expr):
+        return True
+    if expr.startswith("all(") and expr.endswith(")"):
+        inner = expr[4:-1]
+        if _balanced_parens(inner):
+            return any(_is_macos_predicate(clause) for clause in _split_cfg_clauses(inner))
+    return False
+
+
+def _extract_line_attributes(line):
+    """Return list of (is_inner, body) for every Rust attribute on a line outside strings/comments."""
+    attrs = []
+    index = 0
+    length = len(line)
+    in_string = False
+    escape = False
+    while index < length:
+        ch = line[index]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            index += 1
+            continue
+        if ch == "/" and index + 1 < length and line[index + 1] == "/":
+            break
+        if ch == '"':
+            in_string = True
+            index += 1
+            continue
+        if ch == "#":
+            inner = index + 1 < length and line[index + 1] == "!"
+            bracket = index + (2 if inner else 1)
+            if bracket < length and line[bracket] == "[":
+                depth = 0
+                cursor = bracket
+                attr_in_string = False
+                attr_escape = False
+                while cursor < length:
+                    c = line[cursor]
+                    if attr_in_string:
+                        if attr_escape:
+                            attr_escape = False
+                        elif c == "\\":
+                            attr_escape = True
+                        elif c == '"':
+                            attr_in_string = False
+                    elif c == '"':
+                        attr_in_string = True
+                    elif c == "[":
+                        depth += 1
+                    elif c == "]":
+                        depth -= 1
+                        if depth == 0:
+                            attrs.append((inner, line[bracket + 1:cursor].strip()))
+                            index = cursor + 1
+                            break
+                    cursor += 1
+                else:
+                    break
+                continue
+        index += 1
+    return attrs
+
+
+def _attr_is_macos_cfg(body):
+    if body.startswith("cfg(") and body.endswith(")"):
+        inner = body[4:-1]
+        if _balanced_parens(inner):
+            return _is_macos_predicate(inner)
+    return False
+
+
+def _attr_ignores_on_linux(body):
+    if IGNORE_ATTR_BODY.match(body):
+        return True
+    if body.startswith("cfg_attr(") and body.endswith(")"):
+        inner = body[9:-1]
+        if _balanced_parens(inner):
+            clauses = _split_cfg_clauses(inner)
+            if len(clauses) >= 2 and any(IGNORE_ATTR_BODY.match(clause) for clause in clauses[1:]):
+                return not _is_macos_predicate(clauses[0])
+    return False
 
 
 def _parse_cargo_targets(command):
@@ -64,7 +208,7 @@ def _module_is_macos_only(root, rel_path):
         if not stripped or stripped.startswith("//"):
             continue
         if stripped.startswith("#!["):
-            if MACOS_CFG.search(stripped):
+            if any(inner and _attr_is_macos_cfg(body) for inner, body in _extract_line_attributes(line)):
                 return True
             continue
         break
@@ -79,6 +223,9 @@ def _module_is_macos_only(root, rel_path):
     lines = parent.read_text(encoding="utf-8").splitlines()
     for index, line in enumerate(lines):
         if f'#[path = "{subpath}"]' in line or re.match(rf"^\s*(?:pub\s+)?mod\s+{re.escape(stem)}\s*;", line):
+            # Include attributes on the same line as well as preceding attribute lines.
+            if any(not inner and _attr_is_macos_cfg(body) for inner, body in _extract_line_attributes(line)):
+                return True
             back = index - 1
             while back >= 0:
                 prev = lines[back].strip()
@@ -86,7 +233,8 @@ def _module_is_macos_only(root, rel_path):
                     back -= 1
                     continue
                 if prev.startswith("#["):
-                    if MACOS_CFG.search(prev):
+                    if any(not inner and _attr_is_macos_cfg(body)
+                           for inner, body in _extract_line_attributes(lines[back])):
                         return True
                     back -= 1
                     continue
@@ -95,32 +243,35 @@ def _module_is_macos_only(root, rel_path):
 
 
 def _linux_ignored_lines(root, rel_path):
-    """Return line numbers of #[ignore] tests in rel_path that compile on Linux."""
+    """Return line numbers of #[ignore] / #[cfg_attr(..., ignore)] tests in rel_path that compile on Linux."""
     if _module_is_macos_only(root, rel_path):
         return []
     lines = (root / rel_path).read_text(encoding="utf-8").splitlines()
     found = []
     for index, line in enumerate(lines):
-        if not IGNORE_ATTRIBUTE.match(line):
+        attrs = _extract_line_attributes(line)
+        if not any(not inner and _attr_ignores_on_linux(body) for inner, body in attrs):
             continue
-        # Check adjacent attributes on the same test item (both above and below #[ignore]).
-        macos_only = False
-        for step in (-1, 1):
-            cursor = index + step
-            while 0 <= cursor < len(lines):
-                stripped = lines[cursor].strip()
-                if not stripped or stripped.startswith("//"):
-                    cursor += step
-                    continue
-                if stripped.startswith("#["):
-                    if MACOS_CFG.search(stripped):
-                        macos_only = True
-                        break
-                    cursor += step
-                    continue
-                break
-            if macos_only:
-                break
+        # Check attributes on the same line and adjacent attribute lines on the same item.
+        macos_only = any(not inner and _attr_is_macos_cfg(body) for inner, body in attrs)
+        if not macos_only:
+            for step in (-1, 1):
+                cursor = index + step
+                while 0 <= cursor < len(lines):
+                    stripped = lines[cursor].strip()
+                    if not stripped or stripped.startswith("//"):
+                        cursor += step
+                        continue
+                    if stripped.startswith("#["):
+                        if any(not inner and _attr_is_macos_cfg(body)
+                               for inner, body in _extract_line_attributes(lines[cursor])):
+                            macos_only = True
+                            break
+                        cursor += step
+                        continue
+                    break
+                if macos_only:
+                    break
         if not macos_only:
             found.append(index + 1)
     return found
@@ -135,6 +286,10 @@ def _target_is_covered(selection, rel_path):
         if selection["all_targets"]:
             return True
         if parts[2] == "src":
+            if len(parts) >= 5 and parts[3] == "bin":
+                return Path(parts[4]).stem in selection["bins"]
+            if parts[3] == "main.rs":
+                return package in selection["bins"]
             return selection["lib"]
         if parts[2] == "tests":
             return Path(parts[3]).stem in selection["tests"]
@@ -144,6 +299,8 @@ def _target_is_covered(selection, rel_path):
             return False
         if selection["all_targets"]:
             return True
+        if len(parts) >= 3 and parts[1] == "bin":
+            return Path(parts[2]).stem in selection["bins"]
         if rel_path == "src/lib.rs":
             return selection["lib"]
         if rel_path == "src/main.rs":
@@ -303,19 +460,30 @@ fn b_runs_after_timeout() {
             )
             (root / "tests/local/lin.rs").write_text(
                 '#[cfg(target_os = "macos")]\n#[test]\n#[ignore]\nfn item_mac_only() {}\n'
-                '#[cfg(not(target_os = "macos"))]\n#[test]\n#[ignore]\nfn linux_only() {}\n',
+                '#[cfg(all(debug_assertions, target_os = "macos"))]\n#[test] #[ignore]\nfn all_mac_only() {}\n'
+                '#[cfg(not(target_os = "macos"))]\n#[test]\n#[ignore]\nfn linux_only() {}\n'
+                '#[cfg(any(target_os = "linux", target_os = "macos"))]\n#[test] #[ignore]\nfn both_os() {}\n'
+                '#[test]\n#[cfg_attr(target_os = "linux", ignore)]\nfn linux_cfg_attr() {}\n'
+                '#[test]\n#[cfg_attr(target_os = "macos", ignore)]\nfn mac_cfg_attr() {}\n',
                 encoding="utf-8",
             )
             self.assertEqual(_linux_ignored_lines(root, "tests/local/mac.rs"), [])
-            self.assertEqual(_linux_ignored_lines(root, "tests/local/lin.rs"), [7])
+            self.assertEqual(_linux_ignored_lines(root, "tests/local/lin.rs"), [10, 13, 16])
             narrow = _parse_cargo_targets(
                 "cargo nextest run --locked --workspace --lib --bin syq --run-ignored only"
             )
             self.assertFalse(_target_is_covered(narrow, "tests/local/lin.rs"))
+            self.assertFalse(_target_is_covered(narrow, "src/bin/extra.rs"))
+            self.assertFalse(_target_is_covered(narrow, "crates/syq-tune/src/bin/tool.rs"))
             self.assertTrue(_target_is_covered(narrow, "src/lib.rs"))
             self.assertTrue(_target_is_covered(narrow, "src/transfer/tests.rs"))
             self.assertTrue(_target_is_covered(narrow, "crates/syq-proto/src/udp/sim/paths.rs"))
             self.assertTrue(_target_is_covered(narrow, "crates/syq-tune/src/sim.rs"))
+            with_extra = _parse_cargo_targets(
+                "cargo nextest run --locked --workspace --lib --bin syq --bin extra --bin tool --run-ignored only"
+            )
+            self.assertTrue(_target_is_covered(with_extra, "src/bin/extra.rs"))
+            self.assertTrue(_target_is_covered(with_extra, "crates/syq-tune/src/bin/tool.rs"))
 
 
 if __name__ == "__main__":
