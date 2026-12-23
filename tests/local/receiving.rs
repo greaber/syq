@@ -1564,7 +1564,7 @@ fn automatic_authorization_reuses_working_ssh_without_contacting_receivers() {
     let t = Tmp::new();
     write(&t.path("source"), b"payload");
     let script = t.path("bin/ssh");
-    executable(&script, b"#!/bin/sh\nif [ \"$1\" = -V ]; then echo OpenSSH_9.2p1 >&2; exit 0; fi\necho connect >> \"$HOME/ssh-used\"\nif [ -n \"$SYQ_TEST_SSH_READY\" ]; then\n  : > \"$SYQ_TEST_SSH_READY\"\n  n=0\n  while [ ! -e \"$SYQ_TEST_SSH_CONTINUE\" ]; do\n    n=$((n + 1))\n    if [ \"$n\" -ge 50 ]; then echo \"SSH fixture timed out waiting for release\" >&2; exit 1; fi\n    if [ \"$((n % 10))\" -eq 0 ]; then echo \"SSH fixture waiting for release\" >&2; fi\n    sleep 0.1\n  done\nfi\nsleep 0.2\nexec \"$SYQ_TEST_REMOTE_BINARY\" --server\n");
+    executable(&script, b"#!/bin/sh\nif [ \"$1\" = -V ]; then echo OpenSSH_9.2p1 >&2; exit 0; fi\n[ \"$1\" = -G ] && exit 1\necho connect >> \"$HOME/ssh-used\"\nif [ -n \"$SYQ_TEST_SSH_READY\" ]; then\n  : > \"$SYQ_TEST_SSH_READY\"\n  n=0\n  while [ ! -e \"$SYQ_TEST_SSH_CONTINUE\" ]; do\n    n=$((n + 1))\n    if [ \"$n\" -ge 50 ]; then echo \"SSH fixture timed out waiting for release\" >&2; exit 1; fi\n    if [ \"$((n % 10))\" -eq 0 ]; then echo \"SSH fixture waiting for release\" >&2; fi\n    sleep 0.1\n  done\nfi\nsleep 0.2\nexec \"$SYQ_TEST_REMOTE_BINARY\" --server\n");
     let mut paths = vec![t.path("bin")];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let paths = std::env::join_paths(paths).unwrap();

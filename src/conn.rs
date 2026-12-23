@@ -2721,6 +2721,23 @@ impl RemoteSpec {
     }
 
     fn ssh_command(&self, connection: SshConnection, verbose: bool) -> Command {
+        self.ssh_command_with(connection, verbose, None)
+    }
+
+    /// A login of its own that is about to start.
+    fn login_command(&self) -> Command {
+        let connection = SshConnection::Independent;
+        self.ssh_command_with(connection, false, self.connect_options(connection))
+    }
+
+    /// `connect` are the options for a login that is about to start
+    /// (`connect_options`).
+    fn ssh_command_with(
+        &self,
+        connection: SshConnection,
+        verbose: bool,
+        connect: Option<&[String; 4]>,
+    ) -> Command {
         let mut cmd = Command::new(&self.rsh[0]);
         if matches!(
             connection,
@@ -2792,6 +2809,9 @@ impl RemoteSpec {
                 // their existing policy.
                 cmd.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
             }
+            if let Some(options) = connect {
+                cmd.args(options);
+            }
             // AES-GCM is much faster than OpenSSH's default chacha20 on CPUs
             // with AES-NI. The list still includes the defaults so negotiation
             // never fails.
@@ -2808,6 +2828,39 @@ impl RemoteSpec {
         }
         cmd.arg(&self.host);
         cmd
+    }
+
+    /// The ssh options that let syq connect for a new login (`ssh_connect`).
+    /// None leaves it to ssh, and a session on an open connection needs none.
+    fn connect_options(&self, connection: SshConnection) -> Option<&[String; 4]> {
+        let mux = self.ssh_multiplexer.as_ref()?;
+        if matches!(
+            connection,
+            SshConnection::Worker | SshConnection::OptionalChannel
+        ) || self.receiver_host.is_some()
+            || mux.existing_only
+            || (connection == SshConnection::Control
+                && mux.persistent
+                && crate::persistence::socket_is_ready(&mux.path).unwrap_or(false))
+        {
+            return None;
+        }
+        mux.connect_options
+            .get_or_init(|| {
+                let mut login = Command::new(&self.rsh[0]);
+                login.args(&self.rsh[1..]);
+                if let Some(user) = &self.user {
+                    login.args(["-l", user]);
+                }
+                if let Some(port) = self.port {
+                    login.args(["-p", &port.to_string()]);
+                }
+                // A `Match` in the configuration can depend on there being a
+                // remote command.
+                login.args(["--", &self.host, "syq --server"]);
+                crate::ssh_connect::options(&login, &self.host)
+            })
+            .as_ref()
     }
 
     fn ssh_connection(&self, limited: bool, first_worker: bool) -> SshConnection {
@@ -3301,6 +3354,7 @@ impl RemoteSpec {
                 .map(|authorization| authorization.begin())
                 .transpose()?
         };
+        let mut connects = false;
         let mut cmd = if let Some(login) = &login {
             let mut command = login.command()?;
             command.arg(self.session_command(&server_args));
@@ -3326,7 +3380,10 @@ impl RemoteSpec {
                     multiplexer.note_master_start();
                 }
             }
-            let mut command = self.ssh_command(ssh_connection, crate::output::debug());
+            let connect = self.connect_options(ssh_connection);
+            connects = connect.is_some();
+            let mut command =
+                self.ssh_command_with(ssh_connection, crate::output::debug(), connect);
             let remote_command = if self.restricted_grant.is_some() {
                 // The entry key's forced command runs in place of this text,
                 // which the receiver ignores: the session's first frame says
@@ -3353,7 +3410,7 @@ impl RemoteSpec {
             {
                 // A failed attempt can still complete on the original login.
                 Stdio::null()
-            } else if (classify || approving.is_some()) && !self.local_process {
+            } else if (classify || approving.is_some() || connects) && !self.local_process {
                 Stdio::piped()
             } else {
                 Stdio::inherit()
@@ -3382,7 +3439,7 @@ impl RemoteSpec {
         let ssh_failure = match child
             .stderr
             .take()
-            .map(|stderr| ssh_auth::capture(stderr, approving.map(|(named, _)| *named)))
+            .map(|stderr| ssh_auth::capture(stderr, approving.map(|(named, _)| *named), connects))
             .transpose()
         {
             Ok(reader) => reader,

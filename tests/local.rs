@@ -602,6 +602,9 @@ if [ "$1" = -V ]; then
     printf 'OpenSSH_%s, fake\n' "${FAKE_SSH_VERSION:-9.9p1}" >&2
     exit 0
 fi
+# Before its first login syq asks how ssh would connect, and leaves the
+# connection to an ssh that does not say.
+case "$*" in "-G "*" syq --server") exit 1 ;; esac
 printf '%s\n' "$*" >> "$FAKE_RSH_LOG"
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1364,3 +1367,6 @@ mod block_reuse;
 #[cfg(debug_assertions)]
 #[path = "local/transport_bandwidth.rs"]
 mod transport_bandwidth;
+
+#[path = "local/ssh_connect.rs"]
+mod ssh_connect;

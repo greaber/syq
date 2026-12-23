@@ -2642,6 +2642,49 @@ exit {status}
 }
 
 #[test]
+fn only_new_ssh_logins_are_connected_by_syq() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let script = temporary.path().join("ssh");
+    let log = temporary.path().join("lookups");
+    crate::test_support::write_executable(
+        &script,
+        format!(
+            "#!/bin/sh\necho lookup >> {}\nprintf '%s\\n' 'hostname 127.0.0.1' 'port 22' 'addressfamily any' 'canonicalizehostname false' 'checkhostip no' 'nohostauthenticationforlocalhost no' 'tcpkeepalive true' 'connectionattempts 1' 'connecttimeout none'\n",
+            shell_words::quote(log.to_str().unwrap()),
+        ),
+        0o700,
+    );
+    let mut spec = RemoteSpec::local_receiver(true);
+    spec.local_process = false;
+    spec.rsh = vec![script.to_string_lossy().into_owned()];
+    assert!(spec.connect_options(SshConnection::Independent).is_none());
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::new().unwrap()));
+    for login in [
+        SshConnection::Control,
+        SshConnection::Independent,
+        SshConnection::OptionalUpload,
+    ] {
+        assert!(spec.connect_options(login).is_some(), "{login:?}");
+    }
+    for session in [SshConnection::Worker, SshConnection::OptionalChannel] {
+        assert!(spec.connect_options(session).is_none(), "{session:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "lookup\n");
+    let connected_by_syq = |command: Command| {
+        command.get_args().any(|argument| {
+            argument
+                .to_string_lossy()
+                .contains(crate::ssh_connect::FLAG)
+        })
+    };
+    assert!(connected_by_syq(spec.login_command()));
+    // `connect_upload_login` asks ssh about this command, to skip a proxy.
+    assert!(!connected_by_syq(
+        spec.ssh_command(SshConnection::OptionalUpload, false)
+    ));
+}
+
+#[test]
 fn first_ssh_worker_retries_independently_after_mux_rejection() {
     let temporary = crate::test_support::tempdir().unwrap();
     let script = temporary.path().join("ssh");
@@ -2649,7 +2692,7 @@ fn first_ssh_worker_retries_independently_after_mux_rejection() {
     crate::test_support::write_executable(
             &script,
             format!(
-                "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = -S ]; then\n    echo shared >> {log}\n    exit 255\n  fi\ndone\necho independent >> {log}\nexit 127\n",
+                "#!/bin/sh\n[ \"$1\" = -G ] && exit 1\nfor arg do\n  if [ \"$arg\" = -S ]; then\n    echo shared >> {log}\n    exit 255\n  fi\ndone\necho independent >> {log}\nexit 127\n",
                 log = shell_words::quote(log.to_str().unwrap()),
             ),
             0o700,
@@ -2907,6 +2950,7 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
+        connect_options: Default::default(),
         starting_master: AtomicBool::new(false),
     }));
     assert!(!verbose(&spec, true));
@@ -2935,6 +2979,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         session_pool: true,
         reuse_for_workers: AtomicBool::new(false),
         workers_rejected: AtomicBool::new(false),
+        connect_options: Default::default(),
         starting_master: AtomicBool::new(false),
     };
     let spec = RemoteSpec {

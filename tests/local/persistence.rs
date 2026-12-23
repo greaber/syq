@@ -1614,7 +1614,7 @@ fn persist_connect_rejects_explicit_receiving_timeout_with_saved_account_authori
 fn auth_from_preferences_skip_native_ssh_and_explicit_flags_bypass_saved_state() {
     let t = Tmp::new();
     write(&t.path("source"), b"payload");
-    executable(&t.path("bin/ssh"), b"#!/bin/sh\nif [ \"$1\" = -V ]; then echo OpenSSH_7.4p1 >&2; exit 0; fi\necho connect >> \"$HOME/ssh-used\"\necho 'Permission denied (publickey).' >&2\nexit 255\n");
+    executable(&t.path("bin/ssh"), b"#!/bin/sh\nif [ \"$1\" = -V ]; then echo OpenSSH_7.4p1 >&2; exit 0; fi\n[ \"$1\" = -G ] && exit 1\necho connect >> \"$HOME/ssh-used\"\necho 'Permission denied (publickey).' >&2\nexit 255\n");
     let mut paths = vec![t.path("bin")];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let paths = std::env::join_paths(paths).unwrap();

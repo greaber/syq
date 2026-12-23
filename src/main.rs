@@ -84,6 +84,7 @@ mod service;
 mod session_pool;
 mod sparse;
 mod ssh_config;
+mod ssh_connect;
 mod state_file;
 mod stream_mapping;
 mod streaming;
@@ -376,6 +377,13 @@ fn run() {
                 };
                 crate::output::exit_on_error(&error, code, "syq restricted receiver");
             }
+        }
+        return;
+    }
+    if argv.get(1).and_then(|arg| arg.to_str()) == Some(ssh_connect::FLAG) {
+        if let Err(message) = ssh_connect::run(&argv[2..]) {
+            crate::output::diagnostic!("{message}");
+            crate::output::exit(255);
         }
         return;
     }

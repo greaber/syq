@@ -38,7 +38,7 @@ impl RemoteSpec {
     }
 
     pub(super) fn remote_bootstrap(&self) -> Result<RemoteBootstrap> {
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
+        let mut cmd = self.login_command();
         cmd.arg(remote_helper::probe_command())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -172,7 +172,7 @@ impl RemoteSpec {
 
     pub(super) fn try_remote_download(&self, target: Target) -> Result<RemoteDownloadOutcome> {
         let script = remote_helper::download_script(target);
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
+        let mut cmd = self.login_command();
         cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -192,7 +192,7 @@ impl RemoteSpec {
             .stderr
             .take()
             .ok_or_else(|| anyhow!("remote helper download stderr was not piped"))?;
-        let stderr_reader = capture_stream(stderr);
+        let stderr_reader = capture_stderr(stderr);
 
         let report = read_remote_download_report(&mut BufReader::new(stdout));
         let mut helper = None;
@@ -336,7 +336,7 @@ impl RemoteSpec {
 
     pub(super) fn upload_helper(&self, target: Target, binary: &[u8]) -> Result<()> {
         let script = remote_helper::upload_script(target);
-        let mut cmd = self.ssh_command(SshConnection::Independent, false);
+        let mut cmd = self.login_command();
         cmd.arg(format!("sh -c {}", shell_words::quote(&script)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -423,6 +423,19 @@ pub(super) fn capture_stream(
     std::thread::spawn(move || read_capped(reader, MAX_BOOTSTRAP_OUTPUT_BYTES))
 }
 
+/// `capture_stream` for the error output of `RemoteSpec::login_command`.
+fn capture_stderr(
+    reader: impl Read + Send + 'static,
+) -> std::thread::JoinHandle<std::io::Result<CapturedStream>> {
+    std::thread::spawn(move || {
+        let mut captured = read_capped(reader, MAX_BOOTSTRAP_OUTPUT_BYTES)?;
+        let mut filter = crate::ssh_connect::WithoutAftermath::default();
+        captured.bytes = filter.pass(&captured.bytes);
+        captured.bytes.extend(filter.finish());
+        Ok(captured)
+    })
+}
+
 pub(super) struct CapturedOutput {
     pub(super) status: std::process::ExitStatus,
     pub(super) stdout: CapturedStream,
@@ -449,7 +462,7 @@ pub(super) fn run_captured(cmd: &mut Command, input: Option<&[u8]>) -> Result<Ca
         .take()
         .ok_or_else(|| anyhow!("command stderr was not piped"))?;
     let stdout_reader = capture_stream(stdout);
-    let stderr_reader = capture_stream(stderr);
+    let stderr_reader = capture_stderr(stderr);
     let input_error = match input {
         Some(bytes) => {
             let mut stdin = child
