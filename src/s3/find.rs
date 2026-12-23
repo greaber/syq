@@ -738,26 +738,21 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         )
     }
 
-    /// The most objects to have queued or looked up but not printed. Under a
-    /// streaming limit that is as many as are still wanted, so that neither
-    /// listing nor lookups go further than they must if all of them match,
-    /// and a few more once some did not.
-    fn ahead(&self) -> usize {
-        let limit = self.finder.matches.borrow().streaming_limit();
-        limit.map_or(AHEAD, |wanted| {
-            wanted
-                .saturating_add(self.missed.get().min(LIMIT_AHEAD))
-                .clamp(1, AHEAD)
-        })
+    /// The matches still wanted under a streaming limit.
+    fn wanted(&self) -> Option<usize> {
+        self.finder.matches.borrow().streaming_limit()
     }
 
-    /// Wait until the lookup queue has room.
+    /// Wait until the lookup queue has room. Under a streaming limit, wait
+    /// while the objects queued or being looked up could reach it, so that
+    /// a slow lookup does not let the listing read ahead.
     async fn room(&self) {
         loop {
             let notified = self.room.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.queue.borrow().len() + self.in_flight.get() < self.ahead() {
+            let room = self.wanted().unwrap_or(AHEAD).clamp(1, AHEAD);
+            if self.queue.borrow().len() + self.in_flight.get() < room {
                 return;
             }
             notified.await;
@@ -767,9 +762,15 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
     /// Fetch fields reached by queued objects and print the matches.
     async fn lookups(&self) -> Result<()> {
         let queued = futures_util::stream::poll_fn(|context| {
-            // The loop below polls again after each object it takes, which is
-            // the only thing that makes room here.
-            if self.in_flight.get() >= self.ahead() {
+            // Under a streaming limit, look up as many objects as are still
+            // wanted, in case they all match, and a few more once some did
+            // not. The loop below polls again after each object it takes,
+            // which is the only thing that makes room here.
+            let ahead = self.wanted().map_or(AHEAD, |wanted| {
+                let more = self.missed.get().min(LIMIT_AHEAD);
+                wanted.saturating_add(more).clamp(1, AHEAD)
+            });
+            if self.in_flight.get() >= ahead {
                 return Poll::Pending;
             }
             if let Some(queued) = self.queue.borrow_mut().pop_front() {
@@ -847,13 +848,18 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
                         .map(|head| client::from_head(&entry.key, head))
                         .transpose()?;
                 }
-                Need::HeadAndTags if head.is_none() => {
+                Need::HeadAndTags | Need::TagsAndHead if head.is_none() => {
                     let (output, found) = tokio::join!(
                         requests.head(store, &entry.key, first.take()),
                         self.tags(&entry.key, None)
                     );
-                    // Without the object, an error about its tags does not
-                    // matter.
+                    // Read them in the order in which they would have been
+                    // sent one by one: the first that fails, or finds the
+                    // object gone, decides.
+                    let tags_first = matches!(need, Need::TagsAndHead);
+                    if tags_first && !matches!(found, Ok(Some(_))) {
+                        return found.map(|_| None);
+                    }
                     let Some(output) = output? else {
                         return Ok(None);
                     };
@@ -863,7 +869,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
                     (head, tags) = (Some(output), Some(found));
                 }
                 // Stored metadata may still have to be decoded after this.
-                Need::Tags | Need::HeadAndTags => {
+                Need::Tags | Need::HeadAndTags | Need::TagsAndHead => {
                     let Some(found) = self.tags(&entry.key, first.take()).await? else {
                         return Ok(None);
                     };
@@ -1060,15 +1066,14 @@ mod tests {
             let error = select_object(&policy, &entry, b"a", None, None, None).unwrap_err();
             format!("{:?}", error.downcast::<Need>().unwrap())
         };
-        for text in [
-            "s3_meta('a') = s3_tag('a')",
-            "size > 1B and not (s3_tag('a') != s3_meta('a'))",
-            "(s3_meta('a') = 'x') != has_s3_tag('a')",
-            "s3_tag('a') between s3_meta('a') and 'x'",
-        ] {
-            assert_eq!(need(text), "HeadAndTags", "{text}");
-        }
-        for (text, first) in [
+        for (text, asked) in [
+            ("s3_meta('a') = s3_tag('a')", "HeadAndTags"),
+            ("(s3_meta('a') = 'x') != has_s3_tag('a')", "HeadAndTags"),
+            (
+                "size > 1B and not (s3_tag('a') != s3_meta('a'))",
+                "TagsAndHead",
+            ),
+            ("s3_tag('a') between s3_meta('a') and 'x'", "TagsAndHead"),
             ("s3_meta('a') = 'x' and has_s3_tag('a')", "Head"),
             ("has_s3_tag('a') or s3_meta('a') = 'x'", "Tags"),
             ("coalesce(s3_tag('a'), s3_meta('a')) = 'x'", "Tags"),
@@ -1076,7 +1081,7 @@ mod tests {
             ("s3_meta('a') between 'x' and s3_tag('a')", "Head"),
             ("s3_meta('a') = s3_meta('b')", "Head"),
         ] {
-            assert_eq!(need(text), first, "{text}");
+            assert_eq!(need(text), asked, "{text}");
         }
     }
 }

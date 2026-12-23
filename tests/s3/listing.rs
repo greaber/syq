@@ -1498,6 +1498,42 @@ fn tag_lookups_skip_removed_objects_and_fail_on_a_missing_bucket() {
     );
 }
 
+/// Metadata and tags that are requested together end the lookups as if one
+/// had followed the other: here HEAD is refused and tagging says that the
+/// object is gone.
+#[test]
+fn lookups_made_together_keep_the_order_of_the_expression() {
+    let temp = test_support::tempdir().unwrap();
+    let bucket = Bucket::start(
+        BUCKET,
+        Faults {
+            list_only: true,
+            tagging_error: Some("NoSuchKey"),
+            ..Faults::default()
+        },
+    );
+    for (expression, skipped) in [
+        ("s3_tag('Project') = s3_meta('Project')", true),
+        ("s3_meta('Project') = s3_tag('Project')", false),
+    ] {
+        let output = bucket.find(
+            temp.path(),
+            &[
+                "find",
+                "--on",
+                "s3://bucket",
+                "top.txt",
+                "--where",
+                expression,
+            ],
+        );
+        assert_eq!(output.status.success(), skipped, "{}", output_text(&output));
+        assert!(output.stdout.is_empty());
+        let requests = bucket.take();
+        assert_eq!((count(&requests, "HEAD"), count(&requests, "TAGS")), (1, 1));
+    }
+}
+
 /// The implicit base, `.` and `./` all validate the same bucket with one LIST.
 #[test]
 fn a_zero_limit_checks_the_bucket() {

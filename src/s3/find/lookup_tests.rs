@@ -148,6 +148,8 @@ async fn find(
     options: Options,
     fixed: Option<usize>,
 ) -> (Vec<String>, Duration, Seen) {
+    // The request limit leaves room for open files, as in the command.
+    crate::raise_nofile();
     let client = throttling_tests::client(service.clone());
     let control = Arc::<ControlSamples>::default();
     control.observe(ROUND_TRIP);
@@ -260,6 +262,19 @@ async fn a_limit_looks_up_little_more_than_it_needs() {
         );
         assert!(took < 45 * ROUND_TRIP, "{took:?}");
     }
+}
+
+/// A match on a later page needs no lookup, and would print first.
+#[tokio::test(start_paused = true)]
+async fn a_limit_lists_no_further_while_a_lookup_may_reach_it() {
+    let looked_up = "path in ('00989', '00990') and s3_meta('owner') = 'me'";
+    let options = Options {
+        limit: Some(1),
+        ..options(&format!("path = '01000' or {looked_up}"))
+    };
+    let (found, _, seen) = find(Service::new(2000), options, None).await;
+    assert_eq!(found, ["00990"]);
+    assert_eq!((seen.lists, seen.heads), (1, 2));
 }
 
 #[tokio::test(start_paused = true)]

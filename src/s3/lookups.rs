@@ -26,7 +26,8 @@ impl Lookups {
         Self {
             requests: Arc::new(Budget::new(fixed, None).retries(retries)),
             control,
-            started: Cell::new(false),
+            // A fixed count has no start to choose.
+            started: Cell::new(fixed.is_some()),
         }
     }
 

@@ -44,24 +44,25 @@ impl Attribute {
 pub enum Need {
     Head,
     Tags,
-    /// Both, whatever either of them returns.
+    /// Both, whatever either of them returns. What HEAD returns is read first.
     HeadAndTags,
+    /// Both, with the tags read first.
+    TagsAndHead,
     /// The value of a filesystem extended attribute.
     Xattr(Vec<u8>),
     /// Only whether a filesystem extended attribute exists.
     HasXattr(Vec<u8>),
 }
 
-/// The values of two operands that are both read in any case. Where each
-/// needs a different S3 request, the error asks for both.
+/// The values of two operands that are both read in any case, `a` first.
+/// Where each needs a different S3 request, the error asks for both.
 pub(super) fn both<T>(a: Result<T>, b: Result<T>) -> Result<(T, T)> {
-    use Need::{Head, HeadAndTags, Tags};
+    use Need::{Head, HeadAndTags, Tags, TagsAndHead};
     match (a, b) {
         (Ok(a), Ok(b)) => Ok((a, b)),
         (Err(a), Err(b)) => Err(match (a.downcast_ref(), b.downcast_ref()) {
-            (Some(Head), Some(Tags | HeadAndTags)) | (Some(Tags), Some(Head | HeadAndTags)) => {
-                HeadAndTags.into()
-            }
+            (Some(Head), Some(Tags | HeadAndTags | TagsAndHead)) => HeadAndTags.into(),
+            (Some(Tags), Some(Head | HeadAndTags | TagsAndHead)) => TagsAndHead.into(),
             _ => a,
         }),
         (Err(error), _) | (_, Err(error)) => Err(error),
