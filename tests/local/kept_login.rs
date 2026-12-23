@@ -364,6 +364,7 @@ fn keeping_sessions(server: &Server, name: &str, seconds: &str, extra: &[&str]) 
     command
 }
 
+#[cfg(debug_assertions)]
 fn copy_keeping_sessions(server: &Server, name: &str, seconds: &str, extra: &[&str]) {
     let output = keeping_sessions(server, name, seconds, extra)
         .capture_output()
@@ -401,7 +402,7 @@ fn a_session_that_waits_ends_with_its_login() {
 #[test]
 fn an_interrupted_command_ends_the_login_of_a_session_that_waited() {
     let server = Server::new();
-    remote_syq(&server, r#": >"$root/hanging"; exec sleep 60"#);
+    remote_syq(&server, r#": >"$root/hanging"; exec sleep 20"#);
     let program = ["--syq-path", &server.t.s("remote-syq")];
     copy_keeping_sessions(&server, "first", "60", &program);
     wait_for("the session", Duration::from_secs(30), || {
@@ -413,7 +414,14 @@ fn an_interrupted_command_ends_the_login_of_a_session_that_waited() {
         .process_group(0)
         .spawn_guarded()
         .unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    // It has the login by then. macOS keeps those of other tests there as well.
+    let logins = directory(&server).join("logins");
+    if cfg!(target_os = "linux") {
+        wait_for("the login to be taken", Duration::from_secs(30), || {
+            fs::read_dir(&logins).unwrap().count() == 0
+        });
+    }
+    std::thread::sleep(Duration::from_millis(500));
     unsafe { libc::kill(-(syq.id() as i32), libc::SIGINT) };
     assert!(!syq.wait().unwrap().success());
     let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
@@ -428,16 +436,12 @@ fn an_interrupted_command_ends_the_login_of_a_session_that_waited() {
 #[test]
 fn a_session_that_no_longer_answers_is_given_up() {
     let server = Server::new();
-    // After a second it gets nothing that is sent to it.
-    let hangs = r#"mkfifo "$root/nothing"
-{ timeout 1 cat; : <"$root/nothing"; } | "$syq" "$@""#;
-    remote_syq(&server, hangs);
+    remote_syq(&server, &greets(&server, "holds"));
     let program = ["--syq-path", &server.t.s("remote-syq")];
     copy_keeping_sessions(&server, "first", "60", &program);
     wait_for("the session", Duration::from_secs(30), || {
-        server.t.path("nothing").exists()
+        server.t.path("greeted").exists()
     });
-    std::thread::sleep(Duration::from_millis(1500));
     let output = keeping_sessions(&server, "second", "60", &program)
         .env("SYQ_TEST_ANSWER_SECONDS", "2")
         .capture_output()
@@ -497,6 +501,7 @@ fn wait_for_more_sessions(server: &Server, count: usize) -> usize {
 
 /// The process that keeps sessions has nothing open that the command was given,
 /// such as a lock, or a pipe on which someone waits for the command's end.
+#[cfg(debug_assertions)]
 #[test]
 fn what_a_command_was_given_is_closed_when_it_ends() {
     use std::os::unix::process::CommandExt as _;
@@ -544,8 +549,40 @@ fn a_login_in_use_outlasts_the_process_that_keeps_sessions() {
     assert!(!log.contains("is told to end"), "{log}");
 }
 
+/// Runs syq and gives it the hello. Then it makes the file `greeted` once that is
+/// answered, and `holds` the session without giving syq anything else, or ends
+/// it.
+#[cfg(debug_assertions)]
+const GREETS: &str = r#"
+import os, select, subprocess, sys
+marker, then, *syq = sys.argv[1:]
+syq = subprocess.Popen(syq, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def relay(source, target, wait):
+    while select.select([source], [], [], wait)[0]:
+        read = os.read(source, 65536)
+        if not read:
+            break
+        os.write(target, read)
+        wait = 0.5
+relay(0, syq.stdin.fileno(), 30)
+relay(syq.stdout.fileno(), 1, 30)
+open(marker, 'w').close()
+while then == 'holds' and select.select([0], [], [], 30)[0] and os.read(0, 65536):
+    pass
+syq.stdin.close()
+syq.wait()
+"#;
+
+/// What `remote_syq` does with `GREETS`.
+#[cfg(debug_assertions)]
+fn greets(server: &Server, then: &str) -> String {
+    write(&server.t.path("greets.py"), GREETS.as_bytes());
+    format!(r#"exec python3 "$root/greets.py" "$root/greeted" {then} "$syq" "$@""#)
+}
+
 /// The remote syq, which does `second` instead when it is started for the
 /// second time. `$syq` is the real one.
+#[cfg(debug_assertions)]
 fn remote_syq(server: &Server, second: &str) {
     let script = format!(
         r#"#!/bin/sh
@@ -566,20 +603,23 @@ fi
 #[cfg(debug_assertions)]
 #[test]
 fn a_command_opens_its_own_session_if_none_waits() {
-    for (second, done) in [
-        ("exit 1", "run2"),
-        // After it has answered the hello, which goes along with the command.
-        (r#""$syq" "$@" </dev/null; : >"$root/done""#, "done"),
-    ] {
+    // The first one ends at once, and the other one after it has greeted.
+    for done in ["run2", "greeted"] {
         let server = Server::new();
-        remote_syq(&server, second);
+        let second = match done {
+            "run2" => "exit 1".to_owned(),
+            _ => greets(&server, "ends"),
+        };
+        remote_syq(&server, &second);
         let program = ["--syq-path", &server.t.s("remote-syq")];
         copy_keeping_sessions(&server, "first", "60", &program);
         wait_for("the session", Duration::from_secs(30), || {
             server.t.path(done).exists()
         });
         copy_keeping_sessions(&server, "second", "60", &program);
-        assert_eq!(sessions(&server).1, 0, "{second}");
+        assert_eq!(sessions(&server).1, 0, "{done}");
+        let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+        assert_eq!(log.matches("logs in").count(), 1, "{log}");
     }
 
     let server = Server::new();

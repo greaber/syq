@@ -455,6 +455,12 @@ struct Login {
     sent: String,
 }
 
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 enum Verdict {
     Continue,
     Exit,
@@ -509,7 +515,21 @@ pub(crate) fn run(argv: &[OsString]) -> Result<()> {
         crate::persistence::validate_scope(scope)?;
     }
     let Some(lock) = lock_for_start(&control)? else {
-        // Another pool serves this endpoint.
+        // Another pool serves this endpoint. One that goes with a login may
+        // have been starting when the command told it where that waits.
+        for _ in 0..20 {
+            let Some(waits) = login.as_ref().and_then(|login| login.waits.clone()) else {
+                break;
+            };
+            let request = ClientRequest {
+                waits: Some(waits),
+                ..ClientRequest::new()
+            };
+            if ask(&control, &request, BRIEFLY).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         return Ok(());
     };
     let lock = PoolLock::new(&control, lock)?;
@@ -585,6 +605,10 @@ impl Pool {
         if self.drop_ended() {
             // An SSH process can start and then refuse the session.
             self.last_failure = Some(Instant::now());
+            if self.login.is_some() && !self.spares.is_empty() {
+                // There may be no room for as many.
+                self.depth = self.spares.len();
+            }
             let ready = |login: &Login| crate::persistence::socket_is_ready(&login.path);
             if (self.login.as_ref()).is_some_and(|login| matches!(ready(login), Ok(false))) {
                 return Verdict::Exit;
@@ -777,6 +801,7 @@ impl Pool {
             login.waits = None;
             if request.sent.as_ref() != Some(&login.sent) {
                 // Every session from here sends what this process was given.
+                self.end_spares();
                 self.reply(&stream, "none", &[]);
                 return Verdict::Exit;
             }
@@ -792,17 +817,14 @@ impl Pool {
             // Serve what commands actually run; the spares opened for the
             // old command line are useless to them.
             self.endpoint.program = program;
-            for mut spare in self.spares.drain(..) {
-                let _ = spare.child.kill();
-                let _ = spare.child.wait();
-            }
-            self.reply(&stream, "none", &[]);
+            self.end_spares();
+            self.refuse(&stream);
             return Verdict::Continue;
         }
         // One that has ended can still hold the reply to its hello.
         self.drop_ended();
         if self.spares.is_empty() {
-            self.reply(&stream, "none", &[]);
+            self.refuse(&stream);
             return Verdict::Continue;
         }
         let spare = self.spares.remove(0);
@@ -828,6 +850,14 @@ impl Pool {
             let _ = child.wait();
         }
         Verdict::Continue
+    }
+
+    /// There is no session for this command, which opens its own now.
+    fn refuse(&mut self, stream: &UnixStream) {
+        if self.login.is_some() {
+            self.depth = 0;
+        }
+        self.reply(stream, "none", &[]);
     }
 
     fn reply(&self, stream: &UnixStream, status: &str, descriptors: &[i32]) -> bool {
@@ -881,7 +911,6 @@ impl Pool {
             if (login.waits.as_ref()).is_some_and(|waits| fs::remove_file(waits).is_ok()) {
                 crate::conn::end_open_login(&login.path, Instant::now() + STOP_TIMEOUT);
             }
-            let _ = fs::remove_file(&login.path);
         }
     }
 }
@@ -890,7 +919,7 @@ impl Pool {
 fn has_ended(spare: &mut Spare) -> bool {
     let mut output = libc::pollfd {
         fd: spare.stdout.as_raw_fd(),
-        events: 0,
+        events: libc::POLLHUP,
         revents: 0,
     };
     // SAFETY: one valid pollfd for the duration of the call.

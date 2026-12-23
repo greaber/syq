@@ -65,8 +65,6 @@ const END: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub(super) struct KeptLogin {
-    /// The login did not answer in time, so it must not go on.
-    silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Where the logins that belong to no command are, and the sockets of the
     /// processes that keep sessions open for them.
     waiting: PathBuf,
@@ -87,6 +85,8 @@ struct State {
     /// The sessions that waited or were being opened for the next command have
     /// been closed.
     made_room: bool,
+    /// That login did not answer in time, so it must not go on.
+    silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Another command's login did not work, so this one makes its own.
     own_only: bool,
     /// The `key` of this command's login that ended, if the next one like it
@@ -103,7 +103,6 @@ impl KeptLogin {
         Self {
             waiting: parent.join("logins"),
             sessions: parent.join("sessions"),
-            silent: Default::default(),
             state: Default::default(),
         }
     }
@@ -237,7 +236,11 @@ impl KeptLogin {
 
     /// The login at `socket` does not work for this command.
     pub(super) fn forget(&self, socket: &Path) {
-        *self.state() = State {
+        let mut state = self.state();
+        if let Some((name, _)) = self.pool(&state) {
+            crate::session_pool::make_room(&name);
+        }
+        *state = State {
             own_only: true,
             ..Default::default()
         };
@@ -249,7 +252,7 @@ impl KeptLogin {
     /// be the result.
     pub(super) fn leave(&self, socket: &Path) {
         let mut state = self.state();
-        if crate::process::termination::is_terminating() || self.silent.load(Ordering::Relaxed) {
+        if crate::process::termination::is_terminating() || state.silent.load(Ordering::Relaxed) {
             return end(socket, std::time::Instant::now() + END);
         }
         let sessions = state.endpoint.take().zip(self.pool(&state));
@@ -308,7 +311,10 @@ impl KeptLogin {
                     key,
                     since: time()?,
                     made: time()?,
-                    id: parts.next()?.to_owned(),
+                    // Another build can have named it otherwise.
+                    id: (parts.next())
+                        .filter(|id| id.len() == new_id().len())
+                        .map_or_else(new_id, str::to_owned),
                     path: entry.path(),
                 })
             })
@@ -604,26 +610,29 @@ impl Read for Answer {
     }
 }
 
-/// The same for a session that was opened before this command. What had come by
-/// then says nothing about whether the server can still be reached.
+/// The same for a session that was opened before this command. Its hello says
+/// nothing about whether the server can still be reached. So reading times out
+/// unless something else comes `by` then.
 pub(super) struct FreshAnswer {
     output: std::fs::File,
-    came_before: usize,
     by: Option<std::time::Instant>,
+    greeted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FreshAnswer {
-    pub(super) fn new(output: std::fs::File, by: std::time::Instant, login: &KeptLogin) -> Self {
-        let mut came_before: libc::c_int = 0;
-        // SAFETY: the descriptor is open, and FIONREAD writes one int.
-        let output_fd = std::os::fd::AsRawFd::as_raw_fd(&output);
-        unsafe { libc::ioctl(output_fd, libc::FIONREAD, &mut came_before) };
+    /// The caller sets `greeted` once it has the hello.
+    pub(super) fn new(
+        output: std::fs::File,
+        by: std::time::Instant,
+        greeted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        login: &KeptLogin,
+    ) -> Self {
         Self {
             output,
-            came_before: usize::try_from(came_before).unwrap_or(0),
             by: Some(by),
-            silent: login.silent.clone(),
+            greeted,
+            silent: login.state().silent.clone(),
         }
     }
 }
@@ -641,10 +650,9 @@ impl Read for FreshAnswer {
             ));
         }
         let read = self.output.read(out)?;
-        if read > self.came_before {
+        if self.greeted.load(Ordering::Relaxed) {
             self.by = None;
         }
-        self.came_before = self.came_before.saturating_sub(read);
         Ok(read)
     }
 }

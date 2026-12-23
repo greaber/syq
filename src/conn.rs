@@ -3258,6 +3258,18 @@ impl RemoteSpec {
         kept.take(self.login_key(login, setups), &mux.path)
     }
 
+    /// The login that this command took over does not work, or did not answer
+    /// `by` then.
+    fn give_up_login(&self, by: std::time::Instant) {
+        if let Some(mux) = &self.ssh_multiplexer {
+            let now = std::time::Instant::now();
+            if now >= by {
+                end_open_login(&mux.path, now + kept_login::answer_time());
+            }
+            mux.forget_login();
+        }
+    }
+
     fn kept_login(&self) -> Option<&kept_login::KeptLogin> {
         self.ssh_multiplexer.as_ref()?.kept.as_ref()
     }
@@ -3436,8 +3448,10 @@ impl RemoteSpec {
         let kept = self.kept_login()?;
         let endpoint = self.kept_endpoint().ok()?;
         let session = kept.session(&endpoint.program)?;
+        let greeted = std::sync::Arc::new(AtomicBool::new(false));
         let answers = |output| -> Box<dyn Read + Send> {
-            Box::new(kept_login::FreshAnswer::new(output, by, kept))
+            let greeted = greeted.clone();
+            Box::new(kept_login::FreshAnswer::new(output, by, greeted, kept))
         };
         let conn = RemoteConn::from_pooled(
             session,
@@ -3449,6 +3463,7 @@ impl RemoteSpec {
         )
         .and_then(|conn| receive_hello(conn, false))
         .and_then(|mut conn| {
+            greeted.store(true, Ordering::Relaxed);
             // The hello may have come long ago. The reply to this one
             // shows soon that the server still answers, however long
             // the first real request takes.
@@ -3881,13 +3896,14 @@ impl RemoteSpec {
             && self.restricted_grant.is_none()
             && self.receiver_host.is_none()
             && self.rsh == ["ssh"];
-        if matches!(
-            ssh_connection,
-            SshConnection::Worker | SshConnection::OptionalChannel
-        ) {
-            if let Some(kept) = self.kept_login() {
-                kept.make_room();
-            }
+        let mux = self.ssh_multiplexer.as_ref();
+        let another = match ssh_connection {
+            SshConnection::Worker | SshConnection::OptionalChannel => true,
+            SshConnection::Control => mux.is_some_and(|mux| mux.login_is_open()),
+            _ => false,
+        };
+        if let Some(kept) = self.kept_login().filter(|_| another) {
+            kept.make_room();
         }
         let mut server_args = vec!["--server".to_owned()];
         // A session takes no input until its command runs, so waiting for the
@@ -3987,6 +4003,17 @@ impl RemoteSpec {
                 if keeps_session {
                     if let Some(conn) = self.take_kept_session(by) {
                         return Ok(conn);
+                    }
+                    if std::time::Instant::now() >= by {
+                        // The login does not answer at all.
+                        self.give_up_login(by);
+                        return self.connect_once(
+                            compress,
+                            ssh_connection,
+                            role,
+                            classify_ssh_failure,
+                            setups,
+                        );
                     }
                 } else if let Some(kept) = self.kept_login() {
                     kept.make_room();
@@ -4190,13 +4217,7 @@ impl RemoteSpec {
             (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
                 // Or a signal has ended its ssh, and is about to end syq.
                 crate::process::termination::wait_if_terminating();
-                if let Some(mux) = &self.ssh_multiplexer {
-                    let now = std::time::Instant::now();
-                    if now >= by {
-                        end_open_login(&mux.path, now + kept_login::answer_time());
-                    }
-                    mux.forget_login();
-                }
+                self.give_up_login(by);
                 return self.connect_once(
                     compress,
                     ssh_connection,

@@ -425,9 +425,9 @@ as described above. If your SSH settings forward your agent, the server can use
 it until the connection closes. A server that keeps using the agent can hold
 the connection open longer, with or without these five seconds.
 
-Unless you use `--rsh` or `--no-compress`, syq also keeps running on the server
-for these five seconds, so that the next command starts sooner. Commands in a
-loop can keep two running.
+Unless you use `--no-compress` or an `--rsh` command with options, syq also keeps
+running on the server for these five seconds, so that the next command starts
+sooner. Commands in a loop can keep two running.
 
 A connection through a jump host or another proxy closes with its command. So
 does one made with SSH debug output or a log file, or with SSH settings that
