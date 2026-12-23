@@ -43,6 +43,7 @@ mod hardlinks;
 mod itemize;
 mod metadata_report;
 mod planner;
+mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;

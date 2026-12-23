@@ -2932,6 +2932,11 @@ impl FsOps {
                     map(&mut file.path)?;
                 }
             }
+            Request::FileHashBatch(files) => {
+                for file in files {
+                    map(&mut file.path)?;
+                }
+            }
             Request::TrySnapshots { files, .. } => {
                 for file in files {
                     map(&mut file.path)?;
