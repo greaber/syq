@@ -40,7 +40,7 @@ pub(super) const ABORT_GRACE: Duration = Duration::from_secs(5);
 const LONGEST_BACKOFF: Duration = Duration::from_secs(25);
 
 tokio::task_local! {
-    /// Present while the current task aborts a multipart upload.
+    /// Present while the current task begins or aborts a multipart upload.
     static ABORTING: ();
 }
 
@@ -59,6 +59,12 @@ pub(super) fn abort_upload(
         .upload_id(id)
         .send();
     ABORTING.scope((), abort)
+}
+
+/// Let `request` go on for `ABORT_GRACE` after cancellation: it creates something
+/// at the service that only its answer names.
+pub(super) fn to_its_end<F: Future>(request: F) -> impl Future<Output = F::Output> {
+    ABORTING.scope((), request)
 }
 
 /// How long the current task's request may go on after cancellation, if at all.

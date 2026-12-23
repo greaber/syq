@@ -169,7 +169,7 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&fewer, &files), (32, 37, 32));
 
     // Between two services, each part passes through memory.
-    let relay = relay_engine(u64::MAX);
+    let relay = relay_engine(u64::MAX, &[]);
     assert_eq!(plan(&relay, &[17 * MIB; 1000]), (85, 64, 85));
     assert_eq!(relay.part_size(17 * MIB), 8 * MIB);
     let mut files = [5 * MIB; 400];
@@ -177,6 +177,17 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&relay, &files), (74, 37, 254));
     assert_eq!(relay.part_size(20 * MIB), 5 * MIB);
     assert_eq!(relay.part_size(16 * MIB), 16 * MIB);
+    // Where few may be in flight, smaller parts would only take more of them.
+    for limit in [
+        "--resource-limits=s3-requests=64",
+        "--performance-tuning=s3-requests=64",
+        "--resource-limits=s3-parts-per-object=64",
+        "--performance-tuning=s3-parts-per-object=64",
+    ] {
+        let few = relay_engine(u64::MAX, &[limit]);
+        plan(&few, &[17 * MIB; 1000]);
+        assert_eq!(few.part_size(17 * MIB), 16 * MIB, "{limit}");
+    }
 
     // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
     let (download, _temp) = route_engine("download", &[]);
@@ -233,7 +244,7 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     assert_eq!(objects(&upload), MULTIPART_OBJECTS);
 
     for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
-        assert_eq!(objects(&relay_engine(memory)), expected);
+        assert_eq!(objects(&relay_engine(memory, &[])), expected);
     }
 
     let (download, _temp) = route_engine("download", &[]);
@@ -594,8 +605,8 @@ fn route_engine(route: &str, extra: &[&str]) -> (Engine, Option<tempfile::TempDi
 }
 
 /// An engine for a copy between two services, with this much memory.
-fn relay_engine(memory: u64) -> Engine {
-    let mut engine = planning_engine(&[]);
+fn relay_engine(memory: u64, extra: &[&str]) -> Engine {
+    let mut engine = planning_engine(extra);
     engine.options.route = Route::Relay {
         source_bucket: "source".into(),
     };

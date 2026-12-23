@@ -75,14 +75,21 @@ struct Faults {
     /// The body of a ranged GET from this offset stops halfway until this is
     /// set.
     halt_range: Option<(usize, Arc<AtomicBool>)>,
-    /// The body of the next ranged GET from this offset breaks off halfway.
-    break_range_once: Option<usize>,
     /// The next ranged GET from this offset is refused.
     refuse_range_once: Option<usize>,
+    /// The next GET from this offset after that, 0 for one of a whole object,
+    /// brings wrong bytes. It breaks off halfway, or else brings all of them
+    /// with the checksum of the right ones.
+    wrong_get_once: Option<(usize, WrongGet)>,
     /// UploadPart of this part number is accepted as its body begins to arrive.
     accept_part_early: Option<u32>,
     /// The connection of the next UploadPart of this part number closes then.
     drop_part_once: Option<u32>,
+    /// The next UploadPart is refused then. The rest is not read, and the
+    /// connection stays open until this is set.
+    refuse_part_once: Option<Arc<AtomicBool>>,
+    /// CreateMultipartUpload is carried out, but answered only once this is set.
+    hold_create: Option<Arc<AtomicBool>>,
     /// CompleteMultipartUpload is throttled, asking for a long wait.
     throttle_completion: bool,
     /// PutObject or CopyObject of this key fails with an error retries
@@ -128,6 +135,12 @@ struct Faults {
     /// GET and HEAD of keys that start with this are refused, as a policy
     /// refuses some objects of a bucket.
     deny_objects: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WrongGet {
+    BreaksOff,
+    FailsItsChecksum,
 }
 
 /// Object requests in flight across the stores that share it, and the most
@@ -384,6 +397,11 @@ fn serve_store(
             faults.drop_part_once = None;
             return;
         }
+        if let Some(released) = faults.refuse_part_once.take() {
+            drop(faults);
+            reply(&mut socket, 403, &[], b"", false);
+            return wait_for_release(Some(released));
+        }
         if faults.accept_part_early == number {
             drop(faults);
             let etag = [("ETag".into(), "\"early\"".into())];
@@ -393,7 +411,11 @@ fn serve_store(
             return;
         }
     }
-    socket.read_exact(&mut body[read..]).unwrap();
+    if let Err(error) = socket.read_exact(&mut body[read..]) {
+        // The write of a part whose read failed is given up.
+        assert!(number.is_some(), "{error}");
+        return;
+    }
     // The path as sent: a URL parser would resolve a key's `.` segment.
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let path = percent_encoding::percent_decode_str(path)
@@ -756,7 +778,7 @@ fn serve_store(
                 let range = headers.get("range");
                 range.is_some_and(|range| range.starts_with(&format!("bytes={offset}-")))
             };
-            let (halt, breaks) = {
+            let (halt, wrong) = {
                 let mut faults = faults.lock().unwrap();
                 if faults.refuse_range_once.is_some_and(from) {
                     faults.refuse_range_once = None;
@@ -764,12 +786,15 @@ fn serve_store(
                     let error = b"<Error><Code>SlowDown</Code></Error>";
                     return reply(&mut socket, 503, &[], error, false);
                 }
-                let breaks = faults.break_range_once.is_some_and(from);
-                if breaks {
-                    faults.break_range_once = None;
+                let whole = !headers.contains_key("range");
+                let wrong = faults
+                    .wrong_get_once
+                    .filter(|(offset, _)| from(*offset) || whole && *offset == 0);
+                if wrong.is_some() {
+                    faults.wrong_get_once = None;
                 }
                 let halt = faults.halt_range.clone();
-                (halt.filter(|(offset, _)| from(*offset)), breaks)
+                (halt.filter(|(offset, _)| from(*offset)), wrong)
             };
             let mut fields = object_fields(&stored);
             let size = stored.body.len();
@@ -800,14 +825,26 @@ fn serve_store(
                 }
                 None => (200, stored.body.clone()),
             };
-            if breaks || halt.is_some() {
+            if let Some((_, wrong)) = wrong {
+                fields.push(("Content-Length".into(), bytes.len().to_string()));
+                let mut bytes: Vec<u8> = if bytes.is_empty() {
+                    fields.push(("x-amz-checksum-sha256".into(), base64_sha256(b"other")));
+                    bytes
+                } else {
+                    fields.push(("x-amz-checksum-sha256".into(), base64_sha256(&bytes)));
+                    bytes.iter().map(|byte| !byte).collect()
+                };
+                if wrong == WrongGet::BreaksOff {
+                    bytes.truncate(bytes.len() / 2);
+                }
+                return reply(&mut socket, status, &fields, &bytes, false);
+            }
+            if let Some((_, released)) = halt {
                 fields.push(("Content-Length".into(), bytes.len().to_string()));
                 let (first, second) = bytes.split_at(bytes.len() / 2);
                 reply(&mut socket, status, &fields, first, false);
-                if let Some((_, released)) = halt {
-                    wait_for_release(Some(released));
-                    let _ = socket.write_all(second);
-                }
+                wait_for_release(Some(released));
+                let _ = socket.write_all(second);
                 return;
             }
             reply(&mut socket, status, &fields, &bytes, false);
@@ -961,6 +998,8 @@ fn serve_store(
                 },
             );
             drop(state);
+            let released = faults.lock().unwrap().hold_create.clone();
+            wait_for_release(released);
             let xml = format!(
                 "<InitiateMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>",
                 xml_escape(&key)

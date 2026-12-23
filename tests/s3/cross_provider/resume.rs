@@ -151,9 +151,15 @@ fn an_interrupted_copy_keeps_its_upload_and_a_rerun_writes_only_what_is_missing(
 }
 
 /// How an object is divided depends on what else is copied, and on how many
-/// requests may be sent. An upload that is left goes on as it began.
+/// requests may be sent. An upload that is left goes on as it began. If it is
+/// gone, the next one does not.
 #[test]
 fn an_unfinished_upload_keeps_its_automatic_part_size() {
+    for gone in [false, true] {
+        keeps_its_automatic_part_size(gone);
+    }
+}
+fn keeps_its_automatic_part_size(gone: bool) {
     let temp = crate::test_support::tempdir().unwrap();
     let large: Vec<u8> = (0..20 << 20).map(|i: u32| (i % 253) as u8).collect();
     // These services take a moment to answer. For nearby ones, parts are large.
@@ -183,14 +189,21 @@ fn an_unfinished_upload_keeps_its_automatic_part_size() {
     source.faults.lock().unwrap().throttle_range_from = None;
     source.clear_log();
     destination.clear_log();
-    // One request at a time would take two parts of 10 MiB.
+    if gone {
+        destination.state.lock().unwrap().uploads.clear();
+    }
+    // With one request at a time, it would take two parts of 10 MiB.
     let output = copy()
         .arg("--resource-limits=s3-requests=1")
         .capture_output()
         .unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
-    assert_eq!(parts_written(&destination.log()), [2, 3, 4]);
-    let read = [PART, 2 * PART, 3 * PART];
+    let (written, read) = if gone {
+        (vec![1, 2], vec![0, 2 * PART])
+    } else {
+        (vec![2, 3, 4], vec![PART, 2 * PART, 3 * PART])
+    };
+    assert_eq!(parts_written(&destination.log()), written);
     assert_eq!(offsets_read(&source.log()), read);
     assert!(destination.object("backup", "large.bin").unwrap().body == large);
 }

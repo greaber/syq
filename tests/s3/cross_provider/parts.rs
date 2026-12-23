@@ -39,32 +39,60 @@ fn a_part_is_written_while_it_is_read_and_holds_up_no_other() {
     assert!(destination.object("backup", "big.bin").unwrap().body == big);
 }
 
-/// The rest of the part is asked for again, which is refused at first. The
-/// write of the part does not notice, and has no retries.
+/// What a read has brought before it fails can be wrong. So the part starts
+/// over, and what was passed on already is never completed.
 #[test]
-fn a_read_that_breaks_off_goes_on_where_it_was() {
+fn a_part_whose_read_fails_starts_over() {
     let big = big();
     // With one request at a time, the read has to get its turn back.
     for limit in [None, Some("--resource-limits=s3-requests=1")] {
-        let temp = crate::test_support::tempdir().unwrap();
-        let source = source_store(&big);
-        let destination = Store::start("destination-key", &[]);
-        let half = PART + PART / 2;
-        {
-            let mut faults = source.faults.lock().unwrap();
-            faults.break_range_once = Some(PART);
-            faults.refuse_range_once = Some(half);
+        for wrong in [WrongGet::BreaksOff, WrongGet::FailsItsChecksum] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let source = source_store(&big);
+            let destination = Store::start("destination-key", &[]);
+            {
+                let mut faults = source.faults.lock().unwrap();
+                faults.refuse_range_once = Some(PART);
+                faults.wrong_get_once = Some((PART, wrong));
+            }
+            // The write has no retries. It does not need one either.
+            let output = big_copy(temp.path(), &source, &destination)
+                .env("SYQ_S3_RETRIES", "src=2|dst=0")
+                .args(limit)
+                .capture_output()
+                .unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            assert!(destination.object("backup", "big.bin").unwrap().body == big);
+            let read = [0, PART, PART, PART, 2 * PART];
+            assert_eq!(offsets_read(&source.log()), read, "{limit:?} {wrong:?}");
+            assert_eq!(parts_written(&destination.log()), [1, 2, 3], "{wrong:?}");
         }
-        let output = big_copy(temp.path(), &source, &destination)
-            .env("SYQ_S3_RETRIES", "src=2|dst=0")
-            .args(limit)
-            .capture_output()
-            .unwrap();
-        assert!(output.status.success(), "{}", output_text(&output));
-        assert!(destination.object("backup", "big.bin").unwrap().body == big);
-        let read = [0, PART, half, half, 2 * PART];
-        assert_eq!(offsets_read(&source.log()), read, "{limit:?}");
-        assert_eq!(parts_written(&destination.log()), [1, 2, 3], "{limit:?}");
+    }
+}
+
+/// So does an object that takes one request, also if it is empty.
+#[test]
+fn an_object_whose_read_fails_starts_over() {
+    let contents: Vec<u8> = (0..3 << 20).map(|i: u32| (i % 249) as u8).collect();
+    for contents in [&contents[..], b""] {
+        for wrong in [WrongGet::BreaksOff, WrongGet::FailsItsChecksum] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let source = Store::start("source-key", &[("data", "one", contents, &[])]);
+            let destination = Store::start("destination-key", &[]);
+            source.faults.lock().unwrap().wrong_get_once = Some((0, wrong));
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            let output = command
+                .env("SYQ_S3_RETRIES", "src=1|dst=0")
+                .args(["cp", "--no-progress", "--from", "src://data", "one"])
+                .args(["--to", "dst://backup"])
+                .capture_output()
+                .unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            assert!(destination.object("backup", "one").unwrap().body == contents);
+            let log = source.log();
+            assert_eq!(log.iter().filter(|r| r.method == "GET").count(), 2);
+        }
     }
 }
 
@@ -115,4 +143,128 @@ fn a_part_accepted_while_it_is_read_fails_the_copy() {
     let state = destination.state.lock().unwrap();
     assert!(state.completions.is_empty());
     assert_eq!(state.aborted, ["big.bin"]);
+}
+
+/// The answer that names an upload can arrive after the copy has failed or was
+/// interrupted. The upload is not lost: it is kept for a rerun, or aborted.
+#[test]
+fn an_upload_that_begins_as_the_copy_ends_is_not_lost() {
+    let big = big();
+    for interrupted in [true, false] {
+        for saved in [true, false] {
+            let case = format!("interrupted {interrupted}, saved {saved}");
+            let temp = crate::test_support::tempdir().unwrap();
+            let source = source_store(&big);
+            let destination = Store::start("destination-key", &[]);
+            let answered = Arc::<AtomicBool>::default();
+            destination.faults.lock().unwrap().hold_create = Some(answered.clone());
+            if !interrupted {
+                let fails = Some((PART, WrongGet::BreaksOff));
+                source.faults.lock().unwrap().wrong_get_once = fails;
+            }
+            let mut command = big_copy(temp.path(), &source, &destination);
+            if !saved {
+                without_cache(&mut command, temp.path());
+            }
+            let begun = || !destination.state.lock().unwrap().uploads.is_empty();
+            let status = thread::scope(|scope| {
+                scope.spawn(|| {
+                    wait_until("no upload begins", begun);
+                    // The signal comes meanwhile.
+                    thread::sleep(Duration::from_secs(1));
+                    answered.store(true, Ordering::SeqCst);
+                });
+                if interrupted {
+                    interrupt(&mut command, temp.path(), begun).0
+                } else {
+                    command.capture_output().unwrap().status
+                }
+            });
+            assert!(!status.success(), "{case}");
+            let state = destination.state.lock().unwrap();
+            assert_eq!(state.next_upload, 1, "{case}");
+            assert_eq!(state.uploads.len(), usize::from(saved), "{case}");
+            assert_eq!(state.aborted.len(), usize::from(!saved), "{case}");
+            drop(state);
+            assert_eq!(databases(temp.path()).len(), usize::from(saved), "{case}");
+            if saved {
+                let rerun = big_copy(temp.path(), &source, &destination)
+                    .capture_output()
+                    .unwrap();
+                assert!(rerun.status.success(), "{case}: {}", output_text(&rerun));
+                assert_eq!(destination.state.lock().unwrap().next_upload, 1, "{case}");
+                assert!(destination.object("backup", "big.bin").unwrap().body == big);
+            }
+        }
+    }
+}
+
+/// Objects with a hash to check keep their parts until it is their turn, and
+/// memory has room for two parts in all.
+#[test]
+fn copies_take_turns_where_memory_is_scarce() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let hash = blake3::hash(&big).to_hex().to_string();
+    let headers: &[(&str, &str)] = &[
+        ("x-amz-meta-syq-format", "1"),
+        ("x-amz-meta-syq-kind", "file"),
+        ("x-amz-meta-syq-mode", "420"),
+        ("x-amz-meta-syq-uid", "1000"),
+        ("x-amz-meta-syq-gid", "1000"),
+        ("x-amz-meta-syq-mtime", "1700000000"),
+        ("x-amz-meta-syq-mtime-nsec", "0"),
+        ("x-amz-meta-syq-blake3", &hash),
+    ];
+    let keys = ["a", "b", "c", "d", "e"];
+    let objects: Vec<Seed<'_>> = keys
+        .iter()
+        .map(|key| ("data", *key, &big[..], headers))
+        .collect();
+    let source = Store::start("source-key", &objects);
+    let destination = Store::start("destination-key", &[]);
+    // One of them fails on the way: its first part never matches.
+    source.faults.lock().unwrap().wrong_get_once = Some((0, WrongGet::BreaksOff));
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .env("SYQ_TEST_S3_RELAY_MEMORY", (2 * PART).to_string())
+        .args(["cp", "--no-progress", "--performance-tuning"])
+        .args(["s3-part-size=5M", "--from", "src://data"])
+        .args(keys)
+        .args(["--to", "dst://backup"])
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    let copied = destination.keys("backup");
+    assert_eq!(copied.len(), keys.len() - 1, "{}", output_text(&output));
+    for key in copied {
+        assert!(destination.object("backup", &key).unwrap().body == big);
+    }
+}
+
+/// A service can refuse a part before it has read it, read no more, and leave
+/// the connection open. The memory for the part is free again all the same.
+#[test]
+fn a_part_that_is_refused_early_keeps_no_memory() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let big = big();
+    let objects = [("data", "a", &big[..], &[][..]), ("data", "b", &big, &[])];
+    let source = Store::start("source-key", &objects);
+    let destination = Store::start("destination-key", &[]);
+    let released = Arc::<AtomicBool>::default();
+    destination.faults.lock().unwrap().refuse_part_once = Some(released.clone());
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .env("SYQ_TEST_S3_RELAY_MEMORY", PART.to_string())
+        .args(["cp", "--no-progress", "--performance-tuning"])
+        .args(["s3-part-size=5M", "--from", "src://data", "a", "b"])
+        .args(["--to", "dst://backup"])
+        .capture_output()
+        .unwrap();
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+    let state = destination.state.lock().unwrap();
+    assert_eq!((state.completions.len(), state.aborted.len()), (1, 1));
 }

@@ -507,10 +507,10 @@ An object larger than 16 MiB, or than the part size you set with
 multipart upload. When you interrupt the copy, or such an object fails for a
 reason that may pass, such as throttling that outlasts the retries, its
 upload stays at the destination, and running the same command again uploads
-only the parts the destination lacks. If the source object, the part size you
-set or what the copy would write has changed, the rerun aborts the old upload and
-starts the object again. An upload left by a command that you give up or
-change is not found again: remove its parts with provider tools or a
+only the parts the destination lacks. If the source object or what the copy
+would write has changed, the rerun aborts the old upload and starts the object
+again. An upload left by a command that you give up or change, such as with
+another part size, is not found again: remove its parts with provider tools or a
 lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags

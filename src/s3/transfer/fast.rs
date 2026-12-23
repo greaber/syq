@@ -554,7 +554,15 @@ impl Engine {
                     self.tuning.upload_part()
                 }
                 Route::Relay { .. } if size > tuning::UPLOAD_PART && !self.nearby() => {
-                    self.tuning.upload_part().min(tuning::RELAY_PART)
+                    let part = self.tuning.upload_part();
+                    // Smaller ones only take longer if memory has room for all
+                    // that may be in flight anyway.
+                    let fits = cross_copy::BUFFER_BYTES / tuning::UPLOAD_PART;
+                    if self.part_workers() as u64 > fits {
+                        part.min(tuning::RELAY_PART)
+                    } else {
+                        part
+                    }
                 }
                 Route::Upload | Route::Relay { .. } => tuning::UPLOAD_PART,
                 // A few large ranges fill a nearby endpoint's path, and each

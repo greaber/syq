@@ -10,7 +10,8 @@
 //! with the destination. A larger object is copied in parts: ranged GETs,
 //! each checking its response ETag against the first, feed UploadPart requests
 //! while they still arrive, and the parts pass through a hash of the whole
-//! contents in order when the source stores one to check.
+//! contents in order when the source stores one to check. What an answer has
+//! brought before it fails is not trusted: the part starts over.
 //!
 //! A multipart upload is saved with the copy's checkpoints (`checkpoint`),
 //! and each part as the destination acknowledges it. A copy that is
@@ -25,15 +26,25 @@
 //! object does not start again while its old upload cannot be aborted.
 use super::checkpoint::Checkpoints;
 use super::*;
-use crate::s3::arriving::{arriving, Arriving, Intake};
+use crate::s3::arriving::{arriving, Arriving};
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, head_object::HeadObjectOutput};
+
+/// A service cannot have stored what it accepts before all of it was sent.
+const ACCEPTED_EARLY: &str = "S3 accepted an object or a part before all of it was sent";
 
 /// The most object data held in memory at once: parts read from the source
 /// and not yet written to the destination, across every object in flight.
 pub(super) const BUFFER_BYTES: u64 = 1 << 30;
 /// The memory budget counts in units of this many bytes.
 const BUFFER_UNIT: u64 = 64 << 10;
-const BUFFER_UNITS: u64 = BUFFER_BYTES / BUFFER_UNIT;
+fn buffer_bytes() -> u64 {
+    // Tests fill it without moving gigabytes.
+    #[cfg(debug_assertions)]
+    if let Ok(bytes) = std::env::var("SYQ_TEST_S3_RELAY_MEMORY") {
+        return bytes.parse().expect("bytes");
+    }
+    BUFFER_BYTES
+}
 
 /// The source service of a copy between two prefixes.
 pub(super) struct Source {
@@ -71,13 +82,16 @@ impl Source {
             client,
             outage,
             checksum_unsupported: Default::default(),
-            buffers: Arc::new(tokio::sync::Semaphore::new(BUFFER_UNITS as usize)),
+            buffers: Arc::new(tokio::sync::Semaphore::new(
+                (buffer_bytes() / BUFFER_UNIT) as usize,
+            )),
         })
     }
 
     /// Room in memory for `bytes` of object data.
     async fn buffer(&self, bytes: u64) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        let units = bytes.div_ceil(BUFFER_UNIT).clamp(1, BUFFER_UNITS) as u32;
+        let units = bytes.div_ceil(BUFFER_UNIT);
+        let units = units.clamp(1, buffer_bytes() / BUFFER_UNIT) as u32;
         Ok(self.buffers.clone().acquire_many_owned(units).await?)
     }
 }
@@ -258,7 +272,7 @@ struct Started {
     first: Option<(ByteStream, Reading, tokio::sync::OwnedSemaphorePermit)>,
     /// The parts the destination holds from an earlier run, by their place
     /// in the object.
-    held: HashMap<u64, CompletedPart>,
+    stored: HashMap<u64, CompletedPart>,
 }
 
 /// The multipart upload the parts belong to.
@@ -267,6 +281,25 @@ enum Upload {
     Left(String, i64),
     /// One to begin, with these headers.
     New(Vec<(String, String)>),
+}
+
+/// Contents in memory, and their room there. Once this is gone so are they,
+/// even if a request that was given up still has its body.
+struct Held {
+    contents: Arriving,
+    _room: tokio::sync::OwnedSemaphorePermit,
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.contents.clear();
+    }
+}
+
+/// Why an attempt to copy a part ended.
+enum Failed {
+    /// The source's answer broke off, or was not what it announced.
+    Read(anyhow::Error),
+    Write(Stopped),
 }
 
 /// A read of the source under way: its slot, and how often it went again.
@@ -283,6 +316,11 @@ impl Reading {
             attempt: 0,
         }
     }
+    /// All `bytes` are there.
+    fn received(mut self, source: &Source, bytes: u64) {
+        self.slot.completed(bytes);
+        source.outage.responded();
+    }
 }
 
 /// One part to copy.
@@ -291,11 +329,10 @@ struct Part<'a> {
     relay: &'a Relay,
     etag: &'a str,
     index: u64,
-    offset: u64,
     length: u64,
     /// The part if the destination holds it, which is then read for the hash
     /// alone.
-    held: Option<CompletedPart>,
+    stored: Option<CompletedPart>,
     /// The ID of the upload, once it has begun.
     upload: tokio::sync::watch::Receiver<Option<Arc<str>>>,
 }
@@ -481,22 +518,24 @@ impl Engine {
             .unwrap_or(HashAlgorithm::Blake3)
     }
 
-    /// Ask the source for `length` bytes of the object from `offset`, or with
-    /// `whole`, for the whole object, pinned to `etag` when given. An error is
-    /// retried within the source's retries.
+    /// Ask the source for the object, or for `range` of it, an offset and a
+    /// length, pinned to `etag` when given. An error is retried within the
+    /// source's retries.
     async fn ask_source(
         &self,
         source: &Source,
         relay: &Relay,
         etag: Option<&str>,
-        (offset, length): (u64, u64),
-        whole: bool,
+        range: Option<(u64, u64)>,
         reading: &mut Reading,
     ) -> std::result::Result<GetObjectOutput, Stopped> {
         let bucket = self.options.route.source_bucket().unwrap();
-        let range = (!whole).then(|| format!("bytes={}-{}", offset, offset + length - 1));
-        let expected_range =
-            (!whole).then(|| format!("bytes {}-{}/{}", offset, offset + length - 1, relay.size));
+        let (offset, length) = range.unwrap_or((0, relay.size));
+        let range = range.map(|_| format!("{offset}-{}", offset + length - 1));
+        let expected_range = range
+            .as_ref()
+            .map(|range| format!("bytes {range}/{}", relay.size));
+        let range = range.map(|range| format!("bytes={range}"));
         loop {
             self.check_cancelled()?;
             let send = source
@@ -585,31 +624,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Take in what the source sends in `body`, up to `end` in the object. If
-    /// that breaks off, it is asked for the rest, within its retries.
-    async fn receive(
-        &self,
-        (source, relay, etag): (&Source, &Relay, &str),
-        end: u64,
-        (mut body, mut reading): (ByteStream, Reading),
-        mut contents: Intake,
-    ) -> std::result::Result<(), Stopped> {
-        let length = contents.missing();
-        loop {
-            let Err(failure) = contents.fill(body).await else {
-                reading.slot.completed(length);
-                source.outage.responded();
-                return Ok(());
-            };
-            self.broke_off(source, relay, &mut reading, failure).await?;
-            let rest = (end - contents.missing(), contents.missing());
-            body = self
-                .ask_source(source, relay, Some(etag), rest, false, &mut reading)
-                .await?
-                .body;
-        }
-    }
-
     fn source_retries(&self) -> u32 {
         self.source
             .as_ref()
@@ -658,18 +672,30 @@ impl Engine {
         kind: &mut ObjectKind,
     ) -> Result<u64> {
         let size = relay.size;
-        let (intake, contents) = arriving(size, source.buffer(size).await?);
+        let room = source.buffer(size).await?;
         let mut reading = Reading::start(source).await;
-        let (etag, range) = (relay.etag.take(), (0, size));
-        let mut output = self
-            .ask_source(source, &relay, etag.as_deref(), range, true, &mut reading)
-            .await
-            .map_err(|stopped| stopped.error)?;
-        let answer = (std::mem::take(&mut output.body), reading);
-        let of = (source, &relay, output.e_tag().unwrap_or_default());
-        self.receive(of, size, answer, intake)
-            .await
-            .map_err(|stopped| stopped.error)?;
+        let etag = relay.etag.take();
+        let (output, held) = loop {
+            let mut output = self
+                .ask_source(source, &relay, etag.as_deref(), None, &mut reading)
+                .await
+                .map_err(|stopped| stopped.error)?;
+            let (intake, contents) = arriving(size);
+            match intake.fill(std::mem::take(&mut output.body)).await {
+                Ok(()) => {
+                    let held = Held {
+                        contents,
+                        _room: room,
+                    };
+                    break (output, held);
+                }
+                Err(failure) => self
+                    .broke_off(source, &relay, &mut reading, failure)
+                    .await
+                    .map_err(|stopped| stopped.error)?,
+            }
+        };
+        reading.received(source, size);
         if relay.mapped_size {
             // The object is the size its mapping gave, and takes one
             // request.
@@ -681,7 +707,7 @@ impl Engine {
         };
         let key = relay.key.clone();
         let (algorithm, hash) = (self.relay_checksums(), self.relay_hash());
-        let pieces = complete(&contents).await?;
+        let pieces = complete(&held.contents).await?;
         let (head, stored, checksum) = tokio::task::spawn_blocking(move || {
             let (head, _, kind) = relay_metadata(&key, size, head, Some(&pieces), hash)?;
             Ok::<_, anyhow::Error>((head, kind, digest(&pieces, algorithm)))
@@ -689,11 +715,16 @@ impl Engine {
         .await??;
         *kind = stored;
         let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
+        let sent = Arc::<std::sync::atomic::AtomicBool>::default();
         let mut slot = self.tuning.requests.acquire().await;
-        let md5 = async { Ok(self::checksum(&contents, Algorithm::Md5).await?.unwrap()) };
+        let md5 = async {
+            Ok(self::checksum(&held.contents, Algorithm::Md5)
+                .await?
+                .unwrap())
+        };
         self.upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
             .send(md5, |content_md5| {
-                let body = ByteStream::new(contents.body(Default::default()));
+                let body = ByteStream::new(held.contents.body(sent.clone()));
                 let (headers, relay) = (headers.clone(), &relay);
                 let checksum = checksum.as_deref();
                 async move {
@@ -723,6 +754,7 @@ impl Engine {
             })
             .await?
             .map_err(client::put_error)?;
+        anyhow::ensure!(sent.load(Relaxed), ACCEPTED_EARLY);
         slot.completed(size);
         self.progress.add_bytes(size);
         Ok(size)
@@ -768,28 +800,29 @@ impl Engine {
             );
         }
         let checkpoints = self.checkpoints().await?;
-        let left = checkpoints.left_upload(&relay.source_key, &relay.key);
-        // The automatic size depends on the rest of the batch, which may have
-        // changed since: the upload goes on with the parts it began with.
-        let saved = left.as_ref().map(|(_, saved)| saved.part_size);
-        let part_size = saved
-            .filter(|&part| {
-                self.options.automatic_part_size
-                    && crate::s3::tuning::automatic_upload_part(part, size)
-            })
-            .unwrap_or(part_size);
-        let resumed = match left {
+        let resumed = match checkpoints.left_upload(&relay.source_key, &relay.key) {
             Some((row, saved)) => {
+                // The automatic size depends on the rest of the batch, which may
+                // have changed since: the upload goes on with the parts it began
+                // with.
+                let automatic = self.options.automatic_part_size
+                    && crate::s3::tuning::automatic_upload_part(saved.part_size, size);
+                let part_size = if automatic {
+                    saved.part_size
+                } else {
+                    part_size
+                };
                 self.resume_relay(&mut relay, part_size, kind, checkpoints, row, saved)
                     .await?
+                    .map(|started| (started, part_size))
             }
             None => None,
         };
-        let started = match resumed {
-            Some(started) => started,
+        let (started, part_size) = match resumed {
+            Some(resumed) => resumed,
             None => {
-                self.start_relay(source, &mut relay, part_size, kind)
-                    .await?
+                let started = self.start_relay(source, &mut relay, part_size, kind);
+                (started.await?, part_size)
             }
         };
         let mut upload = None;
@@ -841,9 +874,9 @@ impl Engine {
             (etag, head) => {
                 let room = source.buffer(part_size).await?;
                 let mut reading = Reading::start(source).await;
-                let range = (0, part_size);
+                let range = Some((0, part_size));
                 let mut output = self
-                    .ask_source(source, relay, etag.as_deref(), range, false, &mut reading)
+                    .ask_source(source, relay, etag.as_deref(), range, &mut reading)
                     .await
                     .map_err(|stopped| stopped.error)?;
                 let body = std::mem::take(&mut output.body);
@@ -863,7 +896,7 @@ impl Engine {
             upload: Upload::New(self.relay_headers(&head, relay.tags.as_deref())),
             check,
             first,
-            held: HashMap::new(),
+            stored: HashMap::new(),
         })
     }
 
@@ -880,6 +913,7 @@ impl Engine {
         let attributes = attributes_hash(&headers);
         let slot = self.tuning.requests.acquire().await;
         self.check_cancelled()?;
+        // Cancellation would leave an upload behind that nobody knows of.
         let create = self
             .client
             .create_multipart_upload()
@@ -898,7 +932,7 @@ impl Engine {
             })
             .send();
         let upload_id = slot
-            .run(create)
+            .run(crate::s3::cancel::to_its_end(create))
             .await
             .map_err(|error| client::request_error("S3 CreateMultipartUpload", error))
             .context("start multipart upload")?
@@ -1064,7 +1098,7 @@ impl Engine {
             upload: Upload::Left(saved.upload_id, row),
             check,
             first: None,
-            held,
+            stored: held,
         }))
     }
 
@@ -1152,7 +1186,7 @@ impl Engine {
         let size = relay.size;
         let count = size.div_ceil(part_size);
         let length = move |index: u64| part_size.min(size - index * part_size);
-        let (etag, mut held) = (started.etag, started.held);
+        let (etag, mut stored) = (started.etag, started.stored);
         let (begun, wait_for_upload) = tokio::sync::watch::channel(None::<Arc<str>>);
         let mut beginning: Option<BoxFuture<'_, _>> = None;
         match started.upload {
@@ -1165,49 +1199,44 @@ impl Engine {
                 beginning = Some(Box::pin(begin));
             }
         }
-        // With a hash to check, the parts pass through it in order. The hasher
-        // comes back after each, unless it broke off.
+        // With a hash to check, the parts pass through it in order once they are
+        // copied.
         let check = started.check;
         let mut hasher = check.as_ref().map(|check| check.algorithm.hasher());
-        let mut unhashed = std::collections::VecDeque::<Arriving>::new();
-        let mut hashing: Option<BoxFuture<'_, Option<crate::hashing::Hasher>>> = None;
+        let mut hashed = 0;
+        let mut unhashed = BTreeMap::<u64, Held>::new();
+        let mut hashing = None::<tokio::task::JoinHandle<crate::hashing::Hasher>>;
         let workers = self.part_workers().max(1);
         // Parts after a slow one stay in memory until they can be hashed. That
         // leaves room for other objects.
-        let ahead = (BUFFER_BYTES / 2 / part_size).max(1) as usize;
+        let ahead = (buffer_bytes() / 2 / part_size).max(1) as usize;
         // Parts take their room in memory one at a time and in order, so
         // the earliest part an object waits for never waits behind its later
         // ones. Each is written while it is read, and gives up its room as soon
         // as it is written, and hashed.
         let mut room: Option<BoxFuture<'_, (u64, Result<tokio::sync::OwnedSemaphorePermit>)>> =
             None;
-        let mut copying: FuturesUnordered<BoxFuture<'_, Failed<CompletedPart>>> =
+        let mut copying: FuturesUnordered<BoxFuture<'_, Failed<(CompletedPart, Held)>>> =
             FuturesUnordered::new();
         let copy = |index: u64,
-                    held: Option<CompletedPart>,
+                    stored: Option<CompletedPart>,
                     room: tokio::sync::OwnedSemaphorePermit,
-                    answer: Option<(ByteStream, Reading)>,
-                    unhashed: &mut std::collections::VecDeque<Arriving>| {
-            let (intake, contents) = arriving(length(index), room);
-            if check.is_some() {
-                unhashed.push_back(contents.clone());
-            }
+                    answer: Option<(ByteStream, Reading)>| {
             let part = Part {
                 source,
                 relay,
                 etag: &etag,
                 index,
-                offset: index * part_size,
                 length: length(index),
-                held,
+                stored,
                 upload: wait_for_upload.clone(),
             };
-            Box::pin(self.relay_part(part, answer, intake, contents)) as BoxFuture<'_, _>
+            let copied = self.relay_part(part, index * part_size, room, answer);
+            Box::pin(copied) as BoxFuture<'_, _>
         };
         let mut next = 0;
         if let Some((body, reading, room)) = started.first {
-            let answer = Some((body, reading));
-            copying.push(copy(0, None, room, answer, &mut unhashed));
+            copying.push(copy(0, None, room, Some((body, reading))));
             next = 1;
         }
         let mut parts = Vec::new();
@@ -1218,7 +1247,7 @@ impl Engine {
             // here, as in a copy that was never interrupted, and a part held
             // is read for the hash alone.
             while check.is_none() && next < count {
-                let Some(done) = held.remove(&next) else {
+                let Some(done) = stored.remove(&next) else {
                     break;
                 };
                 self.progress
@@ -1236,15 +1265,20 @@ impl Engine {
                 }));
             }
             if failure.is_some() {
-                hashing = None;
-                hasher = None;
+                // Only what is under way has to come to its end. All else would
+                // keep memory from others, or wait for it.
+                (room, hashing, hasher) = (None, None, None);
+                unhashed.clear();
             }
-            if hashing.is_none() && !unhashed.is_empty() {
+            if hashing.is_none() && unhashed.contains_key(&hashed) {
                 if let Some(mut hasher) = hasher.take() {
-                    let contents = unhashed.pop_front().unwrap();
-                    hashing = Some(Box::pin(async move {
-                        let whole = contents.each(|piece| hasher.update(piece)).await;
-                        whole.then_some(hasher)
+                    let held = unhashed.remove(&hashed).unwrap();
+                    let pieces = complete(&held.contents).await?;
+                    hashed += 1;
+                    hashing = Some(tokio::task::spawn_blocking(move || {
+                        pieces.iter().for_each(|piece| hasher.update(piece));
+                        drop((pieces, held));
+                        hasher
                     }));
                 }
             }
@@ -1261,13 +1295,10 @@ impl Engine {
                 }
                 (index, granted) = async { room.as_mut().unwrap().await }, if room.is_some() => {
                     room = None;
-                    if failure.is_none() {
-                        let held = held.remove(&index);
-                        copying.push(copy(index, held, granted?, None, &mut unhashed));
-                    }
+                    copying.push(copy(index, stored.remove(&index), granted?, None));
                 }
                 Some(copied) = copying.next(), if !copying.is_empty() => match copied {
-                    Ok(completed) => {
+                    Ok((completed, held)) => {
                         if let (Some((_, Some(row))), Some(number), Some(etag)) =
                             (&*upload, completed.part_number(), completed.e_tag())
                         {
@@ -1281,13 +1312,17 @@ impl Engine {
                                 },
                             );
                         }
+                        if hasher.is_some() || hashing.is_some() {
+                            let number = completed.part_number().unwrap_or_default();
+                            unhashed.insert(number as u64 - 1, held);
+                        }
                         parts.push(completed);
                     }
                     Err(stopped) => Stopped::join(&mut failure, stopped),
                 },
-                hashed = async { hashing.as_mut().unwrap().await }, if hashing.is_some() => {
+                done = async { hashing.as_mut().unwrap().await }, if hashing.is_some() => {
                     hashing = None;
-                    hasher = hashed;
+                    hasher = Some(done.map_err(anyhow::Error::from)?);
                 }
             }
         }
@@ -1302,7 +1337,8 @@ impl Engine {
             )
             .into());
         }
-        if let (Some(hasher), Some(check)) = (hasher, check) {
+        if let Some(check) = check {
+            let hasher = hasher.context("a part was not hashed")?;
             let computed = Digest::from_hash(check.algorithm, &hasher.finalize()).value;
             if computed != check.value {
                 return Err(anyhow::anyhow!(
@@ -1338,51 +1374,83 @@ impl Engine {
         })
     }
 
-    /// Read one part, unless `answer` brings it already, and write it while it
-    /// arrives. All of it stays in `contents` until it is written, so that it
-    /// can be sent again.
+    /// Read one part from `offset`, unless `answer` brings it already, and write
+    /// it while it arrives. If its read fails, both start over: what has arrived
+    /// until then may be wrong. The part counts once all of it was read without
+    /// an error, and that was written.
     async fn relay_part(
         &self,
         part: Part<'_>,
-        answer: Option<(ByteStream, Reading)>,
-        intake: Intake,
-        contents: Arriving,
-    ) -> std::result::Result<CompletedPart, Stopped> {
+        offset: u64,
+        room: tokio::sync::OwnedSemaphorePermit,
+        mut answer: Option<(ByteStream, Reading)>,
+    ) -> std::result::Result<(CompletedPart, Held), Stopped> {
         let Part { source, relay, .. } = part;
-        let answer = match answer {
-            Some(answer) => answer,
-            None => {
-                let mut reading = Reading::start(source).await;
-                let (etag, range) = (Some(part.etag), (part.offset, part.length));
-                let output = self
-                    .ask_source(source, relay, etag, range, false, &mut reading)
-                    .await?;
-                (output.body, reading)
-            }
+        let mut reading = None;
+        let (mut intake, contents) = arriving(part.length);
+        let mut held = Held {
+            contents,
+            _room: room,
         };
-        let (of, end) = ((source, relay, part.etag), part.offset + part.length);
-        let receive = self.receive(of, end, answer, intake);
-        if let Some(held) = part.held.clone() {
-            receive.await?;
-            self.progress
-                .bytes_unchanged
-                .fetch_add(part.length, Relaxed);
-            return Ok(held);
+        loop {
+            let body = match answer.take() {
+                Some((body, answered)) => {
+                    reading = Some(answered);
+                    body
+                }
+                None => {
+                    if reading.is_none() {
+                        reading = Some(Reading::start(source).await);
+                    }
+                    let (etag, range) = (Some(part.etag), Some((offset, part.length)));
+                    let output = self
+                        .ask_source(source, relay, etag, range, reading.as_mut().unwrap())
+                        .await?;
+                    output.body
+                }
+            };
+            let read = async {
+                intake.fill(body).await.map_err(Failed::Read)?;
+                // Its slot is free again while the rest is written.
+                reading.take().unwrap().received(source, part.length);
+                Ok(())
+            };
+            let write = async {
+                let Some(stored) = &part.stored else {
+                    let written = self.write_part(&part, &held.contents).await;
+                    return written.map_err(Failed::Write);
+                };
+                Ok(stored.clone())
+            };
+            // Whichever fails first ends the other.
+            let failure = match tokio::try_join!(read, write) {
+                Ok(((), written)) => {
+                    if part.stored.is_some() {
+                        self.progress
+                            .bytes_unchanged
+                            .fetch_add(part.length, Relaxed);
+                    }
+                    return Ok((written, held));
+                }
+                Err(Failed::Write(stopped)) => return Err(stopped),
+                Err(Failed::Read(failure)) => failure,
+            };
+            self.broke_off(source, relay, reading.as_mut().unwrap(), failure)
+                .await?;
+            held.contents.clear();
+            (intake, held.contents) = arriving(part.length);
         }
-        // Whichever fails first says why, and ends the other.
-        let ((), written) = tokio::try_join!(receive, self.write_part(&part, contents))?;
-        Ok(written)
     }
 
     /// Write one part, as it arrives in `contents`.
     async fn write_part(
         &self,
         part: &Part<'_>,
-        contents: Arriving,
+        contents: &Arriving,
     ) -> std::result::Result<CompletedPart, Stopped> {
         let (relay, number) = (part.relay, part.index as i32 + 1);
         let algorithm = self.relay_checksums();
-        let checksum = checksum(&contents, algorithm).await?;
+        let checksum = checksum(contents, algorithm).await?;
         let mut upload = part.upload.clone();
         let upload_id = upload.wait_for(Option::is_some).await;
         let upload_id = upload_id.map_err(anyhow::Error::from)?.clone().unwrap();
@@ -1395,9 +1463,9 @@ impl Engine {
             contents.complete().await;
         }
         // Whether the last attempt has sent all of it.
-        let mut sent = Arc::<std::sync::atomic::AtomicBool>::default();
+        let sent = Arc::<std::sync::atomic::AtomicBool>::default();
         let mut slot = self.tuning.requests.acquire().await;
-        let md5 = async { Ok(self::checksum(&contents, Algorithm::Md5).await?.unwrap()) };
+        let md5 = async { Ok(self::checksum(contents, Algorithm::Md5).await?.unwrap()) };
         let output = self
             .upload_request(
                 &relay.key,
@@ -1407,13 +1475,11 @@ impl Engine {
                 &slot,
             )
             .send(md5, |content_md5| {
-                sent = Arc::default();
                 let body = ByteStream::new(contents.body(sent.clone()));
                 let (checksum, upload_id) = (checksum.as_deref(), &upload_id);
                 // A service closes a connection on which nothing comes for a
                 // while, as when the source is stuck. That costs one attempt.
                 let wait_for_all = std::mem::replace(&mut wait_for_all, true);
-                let contents = &contents;
                 async move {
                     if wait_for_all {
                         contents.complete().await;
@@ -1445,7 +1511,7 @@ impl Engine {
                     .context(format!("upload part {number}")),
             })?;
         if !sent.load(Relaxed) {
-            return Err(anyhow::anyhow!("S3 accepted a part before all of it was sent").into());
+            return Err(anyhow::anyhow!(ACCEPTED_EARLY).into());
         }
         slot.completed(part.length);
         self.progress.add_bytes(part.length);
