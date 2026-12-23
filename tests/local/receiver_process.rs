@@ -114,16 +114,13 @@ fn a_dropped_ssh_worker_reconnects_to_the_same_receiver() {
     // SSH session hands it to the same receiver, which still holds the file
     // being written.
     let t = Tmp::new();
-    // Default split-min-size is 32 MiB, so recovery requeues the dropped
-    // range; 12 MiB at 4 MiB/s leaves ~2 s (8 MiB) after the fourth 1 MiB
-    // write, covering the 1 s reconnect backoff plus reconnection and handoff.
-    let data = prng(12 << 20, 52);
+    let data = prng(24 << 20, 52);
     write(&t.path("src/big"), &data);
     let marker = t.path("dropped");
     // The bandwidth limit keeps the copy going while the dropped worker is
     // opened again.
     let out = ssh_copy(&t, "workers=2,copy-path=ranges,request-size=1M")
-        .args(["--resource-limits", "bandwidth=4M"])
+        .args(["--resource-limits", "bandwidth=8M"])
         .env("SYQ_TEST_DROP_AFTER_REQUEST", "write")
         .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "4")
         .env("SYQ_TEST_DROP_MARKER", &marker)
