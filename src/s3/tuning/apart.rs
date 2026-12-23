@@ -146,6 +146,7 @@ impl<T> Apart<T> {
         (self.refused, self.longest) = (None, Duration::ZERO);
         (self.first, self.these, self.next) = Default::default();
         (self.more, self.accepts, self.vacant) = (false, false, false);
+        self.row = 0;
         self.limit = Pressure::new(most, START, now);
         self.round += 1;
     }
@@ -784,7 +785,7 @@ mod tests {
                 for (asked, one) in sent.into_iter().enumerate() {
                     answer(&mut apart, &one, asked % these == 0, now);
                     push_due(&mut apart, one.request, now);
-                    if asked % 20 == 0 && first > 1 {
+                    if asked.is_multiple_of(20) && first > 1 {
                         apart.accepts(now);
                     }
                 }
@@ -813,7 +814,7 @@ mod tests {
         assert_eq!(sent.len(), 100);
         for one in sent {
             refuse(&mut apart, one, now);
-            if apart.line.len() % 20 == 0 {
+            if apart.line.len().is_multiple_of(20) {
                 apart.accepts(now);
             }
         }
@@ -912,7 +913,7 @@ mod tests {
         (apart.more, apart.vacant) = (true, true);
         apart.restart(30, now);
         assert_eq!((apart.first.refused, apart.accepts), (0.0, false));
-        assert!(!apart.vacant);
+        assert!(!apart.vacant && apart.row == 0);
         assert!(apart.refused.is_none() && !apart.more);
         // Those here stay, and the one in flight counts.
         assert_eq!(send(&mut apart, now).len(), 29);
