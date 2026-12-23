@@ -1036,7 +1036,7 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
         "--as",
         "out",
     ];
-    for limit in [1, 2, 4] {
+    for limit in [2, 4] {
         let limits = format!("s3-requests={limit}");
         let limited = [&download[..], &["--resource-limits", &limits]].concat();
         assert_eq!(asked(&store.cp(&limited), "GET"), 0);

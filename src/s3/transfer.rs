@@ -3199,13 +3199,9 @@ impl Engine {
                     Some(list(&prefix, &path, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
-                    let check = check_prefix(&key);
-                    if self.tuning.request_limit() == 1 {
-                        check.await?;
-                        Some(list(&prefix, &path, None).await?)
-                    } else {
-                        Some(tokio::try_join!(check, list(&prefix, &path, None))?.1)
-                    }
+                    let ((), listed) =
+                        tokio::try_join!(check_prefix(&key), list(&prefix, &path, None))?;
+                    Some(listed)
                 }
             } else {
                 early
