@@ -4477,6 +4477,8 @@ impl Engine {
         readback: bool,
     ) -> Result<super::writer::Writer> {
         let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        #[cfg(target_os = "linux")]
+        let writer = writer.with_early_writes(self.progress.clone());
         // Ranges that are written in different ways may not share a page.
         let shared = part_size.is_some_and(|size| !size.is_multiple_of(super::writer::page()));
         // A move removes the source next. Do not leave more of what is then

@@ -35,6 +35,8 @@ pub(super) struct Writer {
     /// file to the disk.
     #[cfg(target_os = "linux")]
     writeback: Option<Arc<Writeback>>,
+    #[cfg(target_os = "linux")]
+    early: Option<Early>,
     file: Arc<File>,
     size: u64,
     parallel_ranges: bool,
@@ -57,6 +59,8 @@ impl Writer {
             load: &DISK_LOAD,
             #[cfg(target_os = "linux")]
             writeback,
+            #[cfg(target_os = "linux")]
+            early: None,
             direct,
             file,
             size,
@@ -80,6 +84,24 @@ impl Writer {
         self.writeback.get_or_insert_default();
         self
     }
+    /// Have the disk write the file while it still arrives, if the copy would
+    /// have to wait for that later. Nothing changes for small files, nor for
+    /// files that are written in blocks.
+    #[cfg(target_os = "linux")]
+    pub fn with_early_writes(mut self, progress: Arc<crate::progress::Progress>) -> Self {
+        let medium = self.direct.is_none() && self.size >= SMALL;
+        if medium && crate::fsops::on_local_disk(&self.file) {
+            let writeback = self.writeback.get_or_insert_default().clone();
+            self.early = Some(Early {
+                progress,
+                writeback,
+                load: self.load,
+                file: self.file.clone(),
+                size: self.size,
+            });
+        }
+        self
+    }
     pub fn with_parallel_ranges(mut self, enabled: bool) -> Self {
         self.parallel_ranges = enabled;
         self
@@ -96,6 +118,8 @@ impl Writer {
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
             let file = self.file.clone();
+            #[cfg(target_os = "linux")]
+            let early = self.early.clone();
             // Queue at most 1 MiB per destination, including when parallel
             // ranges send larger batches. Chunks can share SDK allocations.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
@@ -103,6 +127,8 @@ impl Writer {
                 let mut error = None;
                 while let Some(message) = recv.recv().await {
                     let file = file.clone();
+                    #[cfg(target_os = "linux")]
+                    let early = early.clone();
                     // Drain ready writes in order, but never hold a blocking
                     // thread while waiting for network data or verification.
                     let result = tokio::task::spawn_blocking(move || {
@@ -111,14 +137,15 @@ impl Writer {
                             match message {
                                 Message::Write(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
+                                    let length = bytes.len() as u64;
                                     if let Err(e) = file.write_all_at(&bytes, offset) {
                                         error = Some(e.to_string());
                                     }
-                                    super::diagnostics::elapsed(
-                                        started,
-                                        "buffered_write",
-                                        bytes.len() as u64,
-                                    );
+                                    super::diagnostics::elapsed(started, "buffered_write", length);
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(early) = &early {
+                                        early.arrived(offset, length);
+                                    }
                                 }
                                 Message::WriteBatch(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
@@ -127,6 +154,10 @@ impl Writer {
                                         error = Some(e.to_string());
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(early) = &early {
+                                        early.arrived(offset, length);
+                                    }
                                 }
                                 Message::Write(_, _) | Message::WriteBatch(_, _) => {}
                                 Message::Barrier(reply) => {
@@ -202,14 +233,54 @@ impl Writer {
     }
     pub async fn finish(&self) -> Result<()> {
         self.flush().await?;
-        if self.direct.is_some() {
-            #[cfg(target_os = "linux")]
-            if let Some(writeback) = &self.writeback {
+        #[cfg(target_os = "linux")]
+        if let Some(writeback) = &self.writeback {
+            // The disk may not have been asked for anything of a medium file.
+            if self.direct.is_some() || writeback.task.lock().unwrap().is_some() {
                 writeback.stop(&self.file).await?;
             }
+        }
+        if self.direct.is_some() {
             self.file.set_len(self.size)?;
         }
         Ok(())
+    }
+}
+
+/// Asks the disk for a medium file while it still arrives. By itself, Linux
+/// starts once a tenth of memory is unwritten, and holds writers up from 15%
+/// on. So a slow disk would have nothing to do at first, and the copy would
+/// wait for it later.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct Early {
+    progress: Arc<crate::progress::Progress>,
+    writeback: Arc<Writeback>,
+    load: &'static DiskLoad,
+    file: Arc<File>,
+    size: u64,
+}
+#[cfg(target_os = "linux")]
+impl Early {
+    /// These bytes of the file are in the page cache now.
+    fn arrived(&self, offset: u64, length: u64) {
+        self.load.count(Instant::now(), length, Done::Arrived);
+        let end = offset + length;
+        for piece in offset / PIECE..end.div_ceil(PIECE) {
+            let piece = piece * PIECE..self.size.min((piece + 1) * PIECE);
+            // A range arrives in order: with its end, a piece is complete.
+            let ready = piece.end <= end && piece.end - piece.start >= SMALL;
+            if ready && self.wanted(self.progress.bytes_left()) {
+                self.writeback.start(&self.file, self.load, piece);
+            }
+        }
+    }
+    /// Only if the disk has nothing better to do and is not fast. Linux writes
+    /// the last tenth of a copy by itself.
+    fn wanted(&self, left: u64) -> bool {
+        static TENTH: OnceLock<u64> = OnceLock::new();
+        let tenth = *TENTH.get_or_init(|| cache_room() / 5);
+        left > tenth && self.load.cached() && PIECES.available_permits() > 0
     }
 }
 
@@ -325,10 +396,14 @@ static CACHED_WRITES: Semaphore = Semaphore::const_new(4);
 static PIECES: Semaphore = Semaphore::const_new(AT_A_TIME);
 const AT_A_TIME: usize = 2;
 const PIECE: u64 = 4 << 20;
+/// Anything smaller would not be worth asking for early, and would tell little
+/// about the speed of the disk.
+#[cfg(target_os = "linux")]
+const SMALL: u64 = 1 << 20;
 
 /// Finds out whether data gets away faster through the page cache or directly
-/// to the disk. All large downloads of a process count together, from when the
-/// rest of the copy fits in the page cache.
+/// to the disk. All downloads of a process count together, large ones from when
+/// the rest of the copy fits in the page cache, and except for small files.
 ///
 /// They begin with the page cache. While data goes there, the disk is asked for
 /// it at once, and the time that it takes tells how much it could take. If that
@@ -1194,6 +1269,51 @@ mod tests {
         drop(blocks);
         drop(busy);
         writer.finish().await.unwrap();
+    }
+    /// The disk is asked for each piece of a medium file once its end arrives,
+    /// but not if the copy would not wait for it, or the disk is busy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_slow_disk_gets_the_pieces_of_a_file_that_still_arrives() {
+        const MIB: u64 = 1 << 20;
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        // The last byte is not worth asking for by itself.
+        let size = 12 * MIB + 1;
+        let writer = Writer::with_readback(file.clone(), size, true).unwrap();
+        let writer = writer.with_cache_room(0);
+        let (pieces, mut asked) = mpsc::unbounded_channel();
+        let done = tokio::spawn(async { Ok(()) });
+        let writeback = Writeback::default();
+        *writeback.task.lock().unwrap() = Some(WritebackTask { pieces, done });
+        let early = Early {
+            progress: crate::progress::Progress::new(false, false, None),
+            writeback: Arc::new(writeback),
+            load: writer.load,
+            file,
+            size,
+        };
+        let left = |bytes| early.progress.bytes_total.store(bytes, Relaxed);
+        let mut arrived = |offset: u64, end: u64| {
+            early.arrived(offset, end - offset);
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .map(|piece| (piece.start / MIB, piece.end.div_ceil(MIB)))
+                .collect::<Vec<_>>()
+        };
+        left(u64::MAX);
+        assert_eq!(arrived(0, 3 * MIB), []);
+        assert_eq!(arrived(3 * MIB, 5 * MIB), [(0, 4)]);
+        // Another range of the file.
+        assert_eq!(arrived(8 * MIB, 12 * MIB), [(8, 12)]);
+        assert_eq!(arrived(0, size), [(0, 4), (4, 8), (8, 12)]);
+        left(0);
+        assert_eq!(arrived(0, size), [], "Linux writes the rest by itself");
+        left(u64::MAX);
+        let busy = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
+        assert_eq!(arrived(0, size), [], "the disk is busy");
+        drop(busy);
+        early.load.cached.store(false, Relaxed);
+        assert_eq!(arrived(0, size), [], "the disk is fast");
     }
     /// What happens in a tenth of a second.
     #[derive(Clone, Copy)]
