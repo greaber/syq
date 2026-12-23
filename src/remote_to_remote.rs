@@ -2254,6 +2254,7 @@ fn run_remote(
             helper_install: Default::default(),
             ssh_multiplexer: None,
             connections: Default::default(),
+            given_up: Default::default(),
             no_udp_option: None,
             quiet: args.quiet,
             pacing: Default::default(),

@@ -1632,6 +1632,11 @@ pub(crate) enum WireRequest<Data> {
     StopReadStream,
     /// No filesystem operation: fence replies to preceding streaming writes.
     WriteStreamFence,
+    /// One-way: the client gave up these worker connections of its copy, by the
+    /// numbers in their `HelloOk`, and will do again what they left unanswered.
+    /// By the time the next request is carried out, nothing that arrived on them
+    /// takes effect any more.
+    GaveUp(Vec<u64>),
     /// One-way, monotonic reduction of an active source stream's read limit.
     /// Keep original frame boundaries: a final block may straddle this limit.
     /// StopReadStream is still required, even if the source has passed `end`.
@@ -2309,6 +2314,8 @@ pub(crate) enum WireResponse<Data> {
         supports_confined_socket_nodes: bool,
         /// One live restricted copy's SSH worker admission, sent only on its control channel.
         ssh_worker_ticket: Option<Result<String, String>>,
+        /// What the client calls this connection when it gives it up (`GaveUp`).
+        number: Option<u64>,
     },
     /// Each advertised data address with its interface link speed in Mbps
     /// (0 = unknown). The address the client's ssh session arrived on is first.
