@@ -363,7 +363,10 @@ fn hash_on_request(
                     }
                     let batch = Arc::new(Batch::new(files));
                     submit(scope, queue, &batch, threads, hash)?;
-                    let _ = ask.send(Some(batch));
+                    if ask.send(Some(batch)).is_err() {
+                        // A file could not be hashed, which has been said.
+                        return Ok(());
+                    }
                 }
                 Wanted::End => {
                     let _ = ask.send(None);
@@ -390,7 +393,9 @@ fn hash_on_request(
             match received.recv_timeout(ATTENTION) {
                 Ok(Event::Reply(reply, settles)) => {
                     sink(reply)?;
-                    undecided.settle(settles);
+                    if settles > 0 {
+                        undecided.settle(settles);
+                    }
                 }
                 Ok(Event::End) => return Ok(()),
                 Ok(Event::Failed(error)) => return Err(error),

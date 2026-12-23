@@ -63,6 +63,8 @@ mod manifest;
 mod reading;
 use crate::hashing::HashAlgorithm;
 use anyhow::{ensure, Context};
+#[cfg(test)]
+pub(crate) use endpoint::LOCAL_WINDOW;
 pub(crate) use endpoint::{read, row_size, Reply, Row, Tree, Wanted, Wants};
 pub(crate) use merge::Mode;
 use reading::{Asker, Digests, Entries, Reading, Source};

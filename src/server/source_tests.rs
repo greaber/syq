@@ -371,11 +371,18 @@ fn tree_reads_require_an_ordinary_control() {
     assert!(
         matches!(approved.control.request(request(&source)), Response::Err(error) if error.contains("not valid on an approved source"))
     );
+    let wants = || Request::TreeWants(vec![true]);
+    assert!(wants().control_only() && !wants().allowed_on_source_worker());
+    assert!(matches!(
+        approved.control.request(wants()),
+        Response::Err(_)
+    ));
     let (mut worker, _) = approved.worker(ConnectionRole::SourceWorker {
         roots,
         send_budget: None,
     });
     assert!(matches!(worker.request(request(&source)), Response::Err(_)));
+    assert!(matches!(worker.request(wants()), Response::Err(_)));
     worker.shutdown();
     approved.control.shutdown();
 
@@ -409,6 +416,9 @@ fn tree_reads_require_an_ordinary_control() {
     assert!(
         matches!(control.request(request(&source)), Response::Err(error) if error.contains("not valid on a restricted destination"))
     );
+    assert!(
+        matches!(control.request(wants()), Response::Err(error) if error.contains("not valid on a restricted destination"))
+    );
     control.shutdown();
 
     let (client, server) = UnixStream::pair().unwrap();
@@ -435,6 +445,32 @@ fn tree_reads_require_an_ordinary_control() {
     assert_eq!(digests, [None, Some(hash)]);
     assert!(matches!(
         control.reader.read_msg::<Response>().unwrap(),
+        Response::ScanDone
+    ));
+
+    // On request, the entries come first, and only while they are read may
+    // digests be asked for.
+    assert!(!matches!(
+        control.request(wants()),
+        Response::TreeDigests(_)
+    ));
+    let mut read = |wanted: Vec<bool>| {
+        let mut request = request(&roots[0].selection);
+        let Request::ReadTree(tree) = &mut request else {
+            unreachable!()
+        };
+        tree.on_request = Some(crate::diff::LOCAL_WINDOW);
+        let Response::TreeRows(rows) = control.request(request) else {
+            panic!("tree read failed");
+        };
+        assert!(rows.len() == 2 && rows.iter().all(|(_, digest)| digest.is_none()));
+        let end = control.reader.read_msg::<Response>().unwrap();
+        assert!(matches!(end, Response::TreeRows(rows) if rows.is_empty()));
+        control.request(Request::TreeWants(wanted))
+    };
+    assert!(matches!(read(vec![false, true]), Response::TreeDigests(digests) if digests == [hash]));
+    assert!(matches!(
+        control.request(Request::TreeWants(vec![])),
         Response::ScanDone
     ));
     control.shutdown();

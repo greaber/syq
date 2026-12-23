@@ -937,6 +937,38 @@ pub struct RemoteConn {
     write_stream: Option<crate::streaming::WriteReplies>,
 }
 
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Send what `wants` says until its end, or until the replies are `received`.
+/// If this fails, it closes the connection's requests, so that the helper ends
+/// as well.
+fn send_wants(
+    mut writer: FrameWriter<Box<dyn Write + Send>>,
+    wants: &mut crate::diff::Wants,
+    received: &AtomicBool,
+) -> Result<FrameWriter<Box<dyn Write + Send>>> {
+    use crate::diff::Wanted;
+    while !received.load(Ordering::Relaxed) {
+        let wanted = match wants(std::time::Duration::from_millis(100))? {
+            Wanted::Nothing => continue,
+            Wanted::Rows(wanted) => wanted,
+            Wanted::End => Vec::new(),
+        };
+        let last = wanted.is_empty();
+        writer.write_request(Request::TreeWants(wanted))?;
+        if last {
+            break;
+        }
+    }
+    Ok(writer)
+}
+
 fn streaming_result(error: Option<crate::streaming::Failure>) -> Result<()> {
     match error {
         None => Ok(()),
@@ -2017,7 +2049,6 @@ impl Conn for RemoteConn {
         wants: &mut crate::diff::Wants,
         sink: &mut dyn FnMut(crate::diff::Reply) -> Result<()>,
     ) -> Result<()> {
-        use crate::diff::Wanted;
         let matcher = crate::scan::build_ignore(&tree.ignore)?;
         let on_request = tree.on_request.is_some();
         self.send(Request::ReadTree(tree))?;
@@ -2027,36 +2058,30 @@ impl Conn for RemoteConn {
         // Send from another thread while this one receives, so that neither
         // end ever waits for the other to read.
         let unused: Box<dyn Write + Send> = Box::new(std::io::sink());
-        let mut writer = std::mem::replace(&mut self.w, FrameWriter::new(unused, false));
+        let writer = std::mem::replace(&mut self.w, FrameWriter::new(unused, false));
         let received = AtomicBool::new(false);
-        let result = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let sending = std::thread::Builder::new()
                 .name("syq-compare-want".into())
-                .spawn_scoped(scope, || -> Result<()> {
-                    while !received.load(Ordering::Relaxed) {
-                        let wanted = match wants(std::time::Duration::from_millis(100))? {
-                            Wanted::Nothing => continue,
-                            Wanted::Rows(wanted) => wanted,
-                            Wanted::End => Vec::new(),
-                        };
-                        let last = wanted.is_empty();
-                        writer.write_request(Request::TreeWants(wanted))?;
-                        if last {
-                            break;
-                        }
-                    }
-                    Ok(())
-                })?;
-            let result = self.receive_tree(matcher.as_ref(), sink);
-            received.store(true, Ordering::Relaxed);
+                .spawn_scoped(scope, || send_wants(writer, wants, &received))?;
+            let result = {
+                // Set even if this panics.
+                let _received = SetOnDrop(&received);
+                self.receive_tree(matcher.as_ref(), sink)
+            };
             let sent = sending
                 .join()
                 .unwrap_or_else(|_| Err(anyhow!("requesting digests panicked")));
-            // If the connection broke, receiving tells more about it.
-            result.and(sent)
-        });
-        self.w = writer;
-        result
+            match sent {
+                Ok(writer) => self.w = writer,
+                Err(error) => {
+                    self.dead = true;
+                    // If the connection broke, receiving told more about it.
+                    return result.and(Err(error));
+                }
+            }
+            result
+        })
     }
 
     fn native_remove(

@@ -1769,6 +1769,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 }
             }
             Request::ReadTree(tree) => {
+                // Its requests for digests need room to arrive.
+                request_hold.release_expansion();
                 let abandoned = || lost.load(std::sync::atomic::Ordering::Acquire);
                 let requests = reader.rx.as_mut().expect("request receiver present");
                 let mut wants = |wait| tree_wants(requests, wait);
@@ -1790,7 +1792,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 });
                 match result {
                     Ok(()) => w.write_msg(&Response::ScanDone)?,
-                    Err(error) => w.write_msg(&Response::Err(format!("{error:#}")))?,
+                    Err(error) => {
+                        w.write_msg(&Response::Err(format!("{error:#}")))?;
+                        // Requests for digests may still be on their way. To
+                        // answer them could block both ends.
+                        if tree.on_request.is_some() {
+                            break;
+                        }
+                    }
                 }
             }
             Request::NativeRemoveListing(entries) => {

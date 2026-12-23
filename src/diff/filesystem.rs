@@ -57,6 +57,7 @@ pub(super) fn scan(
     let selects = !tree.ignore.is_empty() || tree.where_expression.is_some();
     let named_file = !operand.directory && roots[0].expected_leaf.is_some();
     let mut found = named_file && selects;
+    let mut ended = false;
     let send = |rows| {
         let sent = send.blocking_send(Ok(rows));
         sent.map_err(|_| anyhow!("comparison ended"))
@@ -87,10 +88,14 @@ pub(super) fn scan(
                 let sent = hashed.send(Ok(digests));
                 return sent.map_err(|_| anyhow!("comparison ended"));
             }
-            Reply::Rows(rows) if on_request.is_some() && rows.is_empty() => return end(found),
+            Reply::Rows(_) if ended => bail!("entries after the last one"),
+            Reply::Rows(rows) if on_request.is_some() && rows.is_empty() => {
+                ended = true;
+                return end(found);
+            }
             Reply::Rows(rows) => rows,
         };
-        found = true;
+        found |= !rows.is_empty();
         if let Some(window) = on_request {
             let open = undecided.fetch_add(rows.len(), Relaxed) + rows.len();
             ensure!(

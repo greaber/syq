@@ -323,7 +323,10 @@ pub(super) fn compare(
         let settled = settle().inspect_err(|_| _ = failed.set(Half::Settling));
         // Only now may the merge and the scans notice. They may wait for something
         // that no longer matters.
-        drop((found, wanted, digests));
+        drop((found, wanted));
+        if settled.is_err() {
+            digests = [None, None];
+        }
         let merged = merging
             .join()
             .unwrap_or_else(|_| Err(anyhow!("comparison panicked")));
@@ -331,6 +334,9 @@ pub(super) fn compare(
             return settled;
         }
         merged?;
+        for digests in digests.into_iter().flatten() {
+            digests.finish()?;
+        }
         settled
     })
 }

@@ -6,7 +6,7 @@ use crate::{
     proto::ContentDigest,
     s3::compare::Questions,
 };
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
     sync::mpsc::{Receiver, Sender},
     task::Poll,
@@ -136,7 +136,7 @@ impl<'scope> Entries<'scope> {
 }
 
 /// Decisions about rows that are sent together.
-const DECISIONS: usize = 256;
+const DECISIONS: usize = 1000;
 
 /// Tells a scan, for each of its rows in turn, whether to hash its file.
 pub(super) struct Requests {
@@ -191,5 +191,41 @@ impl Digests {
                 .context("comparison scan ended early")??
                 .into_iter();
         }
+    }
+    /// Wait for the scan to end, which can still fail after the last digest.
+    pub(super) fn finish(mut self) -> Result<()> {
+        if self.batch.next().is_none() {
+            let Ok(rest) = self.receive.recv() else {
+                return Ok(());
+            };
+            rest?;
+        }
+        bail!("more digests than were asked for")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a scan says after the last digest that was asked for still counts.
+    #[test]
+    fn a_scan_that_fails_after_its_last_digest_has_failed() {
+        let digests = |replies: Vec<Result<Vec<ContentDigest>>>| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for reply in replies {
+                send.send(reply).unwrap();
+            }
+            let mut digests = Digests::new(receive, HashAlgorithm::Blake3);
+            assert_eq!(digests.next().unwrap(), "01".repeat(32));
+            digests.finish().map_err(|error| error.to_string())
+        };
+        let one = || Ok(vec![[1; 32]]);
+        assert_eq!(digests(vec![one()]), Ok(()));
+        let lost = digests(vec![one(), Err(anyhow!("connection lost"))]);
+        assert_eq!(lost, Err("connection lost".into()));
+        let more = "more digests than were asked for".to_owned();
+        assert_eq!(digests(vec![one(), one()]), Err(more.clone()));
+        assert_eq!(digests(vec![Ok(vec![[1; 32]; 2])]), Err(more));
     }
 }
