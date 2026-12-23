@@ -1336,77 +1336,107 @@ fn a_pull_sends_only_what_changed_since_the_snapshot() {
         older[at] ^= 1;
         older
     };
-    let other = prng(data.len(), 43);
-    // What each snapshot and the destination hold, and how much is sent.
-    type Case<'a> = (&'a str, [Option<&'a [u8]>; 2], Option<&'a [u8]>, usize);
-    let longer = [data.as_slice(), &other[..MIB]].concat();
     let (early, late) = (changed(9), changed(3 * MIB + 5));
+    let other = prng(data.len(), 43);
+    let longer = [data.as_slice(), &other[..MIB]].concat();
+    // What each snapshot and the destination hold, and which of them the
+    // copy is to start from.
+    type Case<'a> = (&'a str, [Option<&'a [u8]>; 2], Option<&'a [u8]>, &'a [u8]);
     let cases: [Case; 9] = [
-        ("no snapshot has it", [None, None], None, data.len()),
-        ("one byte differs", [Some(&late), None], None, MIB),
-        ("only the second has it", [None, Some(&late)], None, MIB),
-        ("the first is empty", [Some(b""), Some(&late)], None, MIB),
+        ("no snapshot has it", [None, None], None, b""),
+        ("one byte differs", [Some(&late), None], None, &late),
+        ("only the second has it", [None, Some(&late)], None, &late),
+        ("the first is empty", [Some(b""), Some(&late)], None, &late),
         (
             "it grew",
             [Some(&data[..4 * MIB]), None],
             None,
-            2 * MIB + 77,
+            &data[..4 * MIB],
         ),
-        ("it shrank", [Some(&longer), None], None, 0),
-        ("only its mode differs", [Some(&data), None], None, 0),
-        ("all of it differs", [Some(&other), None], None, data.len()),
-        // An existing file is compared itself.
-        ("it exists", [Some(&other), None], Some(&early), MIB),
+        ("it shrank", [Some(&longer), None], None, &longer),
+        (
+            "only its metadata differs",
+            [Some(&data), None],
+            None,
+            &data,
+        ),
+        ("all of it differs", [Some(&other), None], None, &other),
+        ("it exists", [Some(&other), None], Some(&early), &early),
     ];
-    for limited in [false, true] {
-        for (case, snapshots, existing, sent) in cases {
+    let settings: [(&[&str], usize); 3] = [
+        (&[], MIB / 4),
+        (&["--performance-tuning=comparison-block-size=1M"], MIB),
+        (
+            &[
+                "--performance-tuning=comparison-block-size=1M",
+                "--resource-limits=bandwidth=1G",
+            ],
+            MIB,
+        ),
+    ];
+    let copy = |options: &[&str], block: usize| {
+        for (case, snapshots, existing, basis) in cases {
             let tree = Tmp::new();
+            let context = format!("{case}, {options:?}");
             fixture(&tree, "src/item", &data);
             for (snapshot, older) in ["new", "old"].into_iter().zip(snapshots) {
                 fs::create_dir_all(tree.path(snapshot)).unwrap();
                 if let Some(older) = older {
                     let name = format!("{snapshot}/item");
                     fixture(&tree, &name, older);
-                    fs::set_permissions(tree.path(&name), fs::Permissions::from_mode(0o600))
-                        .unwrap();
+                    let private = fs::Permissions::from_mode(0o600);
+                    fs::set_permissions(tree.path(&name), private).unwrap();
+                    set_mtime(&tree.path(&name), TIME - 1);
                 }
             }
             if let Some(existing) = existing {
                 fixture(&tree, "dst/item", existing);
+                set_mtime(&tree.path("dst/item"), TIME - 1);
             }
-            let mut pull = ssh_pull_command(&tree, "--link-dest=new");
-            pull.args([
-                "--link-dest=old",
-                "--performance-tuning=comparison-block-size=1M",
-                "--results-fd=1",
-            ]);
-            pull.args(["--copy-metadata=permissions,mtime", "--compare=hash"]);
-            if limited {
-                pull.args(["--resource-limits", "bandwidth=1G"]);
-            }
-            pull.arg("--srcs-in").arg(tree.path("src"));
-            let output = pull.args(["--into", "dst"]).run().unwrap();
+            let output = ssh_pull_command(&tree, "--link-dest=new")
+                .args(["--link-dest=old", "--results-fd=1"])
+                .arg("--copy-metadata=permissions,mtime")
+                .args(options)
+                .arg("--srcs-in")
+                .arg(tree.path("src"))
+                .args(["--into", "dst"])
+                .run()
+                .unwrap();
             assert_output_ok(&output);
-            let context = format!("{case}, limited {limited}");
             assert!(read(&tree.path("dst/item")) == data, "{context}");
-            let mode = tree.path("dst/item").metadata().unwrap().mode();
-            assert_eq!(
-                mode & 0o777,
-                tree.path("src/item").metadata().unwrap().mode() & 0o777
-            );
+            let mode = |path: &str| tree.path(path).metadata().unwrap().mode() & 0o777;
+            assert_eq!(mode("dst/item"), mode("src/item"), "{context}");
             for (snapshot, older) in ["new", "old"].into_iter().zip(snapshots) {
                 if let Some(older) = older {
-                    assert!(read(&tree.path(&format!("{snapshot}/item"))) == older);
+                    let kept = read(&tree.path(&format!("{snapshot}/item"))) == older;
+                    assert!(kept, "{context}");
                 }
             }
             let names = fs::read_dir(tree.path("dst")).unwrap().count();
             assert_eq!(names, 1, "{context}");
+            // An existing file is compared in smaller blocks by default.
+            let block = match existing {
+                Some(_) if options.is_empty() => 64 << 10,
+                _ => block,
+            };
+            let sent: usize = (0..data.len())
+                .step_by(block)
+                .map(|start| start..data.len().min(start + block))
+                .filter(|range| basis.get(range.clone()) != Some(&data[range.clone()]))
+                .map(|range| range.len())
+                .sum();
             let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
             let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
             assert_eq!(result["bytes_transferred"], sent, "{context}: {result}");
             assert_eq!(result["bytes_unchanged"], data.len() - sent, "{context}");
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        for (options, block) in settings {
+            let copy = &copy;
+            scope.spawn(move || copy(options, block));
+        }
+    });
 }
 
 #[test]
