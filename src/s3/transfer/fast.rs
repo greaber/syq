@@ -20,7 +20,7 @@ const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
     match average < SMALL_UPLOAD {
         true if tigris => MULTIPART_REQUESTS,
-        true => FAR_SMALL_REQUESTS,
+        true => tuning::FAR_SMALL_REQUESTS,
         false => tuning::INITIAL_REQUESTS,
     }
 }
