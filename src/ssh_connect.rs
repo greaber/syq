@@ -304,7 +304,7 @@ impl Connections {
     /// then serves. `start` starts a command after it has set what is no
     /// argument, such as where its output goes. It does so again for `login`
     /// if the first ssh failed without a connection, unless a signal or this
-    /// process ended that.
+    /// process ended that. While a signal is ending syq, it starts nothing.
     pub(crate) fn start<S: Ssh, E>(
         &self,
         offered: Option<(Command, Option<Offer>)>,
@@ -312,6 +312,7 @@ impl Connections {
         cancelled: &dyn Fn() -> bool,
         mut start: impl FnMut(&mut Command) -> Result<S, E>,
     ) -> Result<S, E> {
+        crate::process::termination::wait_if_terminating();
         if let Some((mut command, offer)) = offered {
             let mut ssh = start(&mut command)?;
             let Some(offer) = offer else {
@@ -326,6 +327,7 @@ impl Connections {
             let status = ssh.end();
             // Not before, or ssh would complain.
             drop(asking);
+            crate::process::termination::wait_if_terminating();
             if cancelled() || status.is_some_and(is_over) {
                 return Ok(ssh);
             }

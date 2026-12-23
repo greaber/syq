@@ -3243,20 +3243,14 @@ impl RemoteSpec {
         redirect: impl Fn(&mut Command),
     ) -> Result<std::process::Child> {
         let offered = self.offer_connection(connection, &login, None);
-        // The command before may have succeeded while a signal was ending syq.
-        crate::process::termination::wait_if_terminating();
         let ending = crate::process::termination::is_terminating;
-        let child = self
-            .connections
+        self.connections
             .start(offered, &mut login, &ending, |command| {
                 redirect(command);
                 command
                     .spawn_guarded()
                     .with_context(|| format!("spawn {:?}", self.rsh[0]))
-            });
-        // Then nothing is wrong with an ssh that was ended for it.
-        crate::process::termination::wait_if_terminating();
-        child
+            })
     }
 
     /// Start a coordinator on this local connection's selected master. Its
