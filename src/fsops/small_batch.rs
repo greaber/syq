@@ -715,8 +715,9 @@ fn check_patch_layout(patch: &SmallPatch) -> Result<()> {
 /// connection dropped can find its first attempt still at work, and a stage
 /// both used could be written after one of them checked and published it. A
 /// file with an expected hash therefore gets a stage of its own each time. So
-/// does every one of a restricted copy (`own`): another connection could fill a
-/// stage both found empty with bytes of the file it replaces.
+/// does a small file of a restricted copy (`own`), whose stage need not be
+/// created exclusively: another connection could fill one that both found empty
+/// with bytes of the file it replaces.
 fn stage_copy_id(put: &SmallPut, own: bool) -> Result<CopyId> {
     let mut copy_id = put.copy_id;
     if own || put.expected_hash.is_some() {
@@ -2417,7 +2418,8 @@ impl FsOps {
         fresh: bool,
         reuse_clone_staging: bool,
     ) -> Result<SmallStage> {
-        let copy_id = stage_copy_id(put, self.whole_unit_writes)?;
+        // One that is `fresh` is created exclusively. A retry replaces it by name.
+        let copy_id = stage_copy_id(put, self.whole_unit_writes && !fresh)?;
         #[cfg(not(target_os = "macos"))]
         let _ = reuse_clone_staging;
         #[cfg(target_os = "macos")]
@@ -4323,6 +4325,60 @@ mod tests {
         assert_eq!(entries(directory), 1);
     }
 
+    /// A lost connection leaves the stage of its patch behind, also in a restricted
+    /// copy. The retry replaces it.
+    #[test]
+    fn a_retried_patch_of_a_restricted_copy_leaves_no_stage_behind() {
+        let block = MIN_HASH_BLOCK_BYTES;
+        let old: Vec<u8> = (0..32 * block).map(|i| (i % 241) as u8 | 1).collect();
+        let mut new = old.clone();
+        new[..4 * block as usize].fill(3);
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        fs::write(directory.join("file"), &old).unwrap();
+        for given_up in [true, false] {
+            let mut ops = receiver(directory);
+            ops.require_whole_unit_writes();
+            let algorithm = ops.hash_policy.algorithm;
+            let read = ExistingRead {
+                path: b"file".to_vec(),
+                len: new.len() as u64,
+                condition: TargetCondition::Any,
+            };
+            let hashed = ops.hash_existing_batch(block, &[read], 0);
+            let patch = patch_from("file", &new, block, hashed[0].as_ref().unwrap(), algorithm);
+            let pieces = pieces(&patch, 2);
+            let mut begin = requested(patch);
+            let data_len = std::mem::take(&mut begin.data).len() as u64;
+            let begun = ops.handle(&Request::PatchBegin {
+                patch: Box::new(begin),
+                data_len,
+                compared_in: 0,
+            });
+            assert!(matches!(begun, Response::Ok), "{begun:?}");
+            assert_eq!(sidecars(directory).len(), 1);
+            if given_up {
+                ops.stop().set();
+                continue;
+            }
+            let payload = ops.hash_policy.payload_algorithm();
+            for piece in pieces {
+                let reply = ops.handle(&Request::PatchData {
+                    hash: payload.hash(&piece),
+                    data: piece.into(),
+                });
+                assert!(matches!(reply, Response::Ok), "{reply:?}");
+            }
+            let reply = ops.handle(&Request::PatchEnd { commit: true });
+            assert!(
+                matches!(&reply, Response::PatchedBatch(outcome) if outcome[0].is_ok()),
+                "{reply:?}"
+            );
+        }
+        assert!(fs::read(directory.join("file")).unwrap() == new);
+        assert!(sidecars(directory).is_empty());
+    }
+
     /// Nor does a small file of a restricted copy share one with a connection
     /// that fills its own with a block of the file it replaces. The stage would
     /// hold that beside the new bytes, and the sender can ask for its hash.
@@ -5871,7 +5927,7 @@ mod tests {
             pieces.extend([first.to_vec(), second.to_vec()]);
         };
         type Change = fn(&mut Vec<Vec<u8>>);
-        let cases: [(&str, Option<Change>, bool, bool, bool); 10] = [
+        let cases: [(&str, Option<Change>, bool, bool, bool); 9] = [
             // Name, how its pieces change, whether it commits, whether its
             // stage is seeded, and whether the file changes once begun.
             ("abandoned", None, false, true, false),
@@ -5882,7 +5938,6 @@ mod tests {
             ("changed", None, true, false, true),
             ("dropped", None, true, true, false),
             ("given up", None, true, true, false),
-            ("given up, restricted", None, true, true, false),
             ("seeded-changed", None, true, true, true),
         ];
         for (name, change, commit, seeds, changes) in cases {
@@ -5890,9 +5945,6 @@ mod tests {
             let directory = temporary.path();
             let mut ops = receiver(directory);
             ops.hash_policy.transfer_integrity = true;
-            if name == "given up, restricted" {
-                ops.require_whole_unit_writes();
-            }
             let algorithm = ops.hash_policy.algorithm;
             fs::write(directory.join("file"), &old).unwrap();
             let read = ExistingRead {
@@ -5949,17 +6001,15 @@ mod tests {
                     failed = true;
                 }
             }
-            let given_up = name.starts_with("given up");
+            let given_up = name == "given up";
             if name == "dropped" || given_up {
                 // A connection that closes with the patch open drops it. Once
-                // it was given up, a retry can have the stage's name already,
-                // unless each attempt of a restricted copy has its own.
+                // it was given up, a retry can have the stage's name already.
                 if given_up {
                     ops.stop().set();
                 }
                 drop(ops);
-                let stays = name == "given up";
-                assert_eq!(sidecars(directory).is_empty(), !stays, "{name}");
+                assert_eq!(sidecars(directory).is_empty(), !given_up, "{name}");
                 assert_eq!(fs::read(directory.join("file")).unwrap(), old, "{name}");
                 continue;
             }
