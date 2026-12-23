@@ -2867,8 +2867,9 @@ impl Sched {
         evidence.queued_files = g.files.len();
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
-        // More workers than directories have room for would only wait for small
-        // files, and those are not split.
+        // Small files are not split, and more workers than their directories
+        // have room for would only wait. Files that are compared first need no
+        // room, but count the same here.
         let (files, unsplit) = match g.room(n) {
             Some(room) => (
                 room + evidence.unread_batch_files,
