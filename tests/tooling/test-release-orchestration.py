@@ -169,6 +169,184 @@ class WorkflowTextTests(unittest.TestCase):
         self.assertLess(zstd, publish.index("scripts/smoke-release-installer.py"))
         self.assertIn("apt-get install --yes --no-install-recommends zstd", publish)
 
+    def test_workflow_caches_use_master_only_saves_and_aligned_keys(self):
+        import re
+
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        macos = (ROOT / ".github/workflows/macos.yml").read_text()
+        rsync = (ROOT / ".github/workflows/rsync-compat.yml").read_text()
+        focused = (ROOT / ".github/workflows/focused-check.yml").read_text()
+
+        def split_steps(job_text):
+            return re.split(r"\n      - (?=(?:name|uses|run|id|if):)", job_text)[1:]
+
+        def step_if(step_text):
+            match = re.search(r"^[ \t]*if:[ \t]*(>-)?[ \t]*([^\n]*)$", step_text, re.M)
+            if not match:
+                return ""
+            if match.group(1):
+                lines = step_text[match.end():].splitlines()
+                body = []
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    if len(line) - len(line.lstrip()) <= 8:
+                        break
+                    body.append(line.strip())
+                return " ".join(body)
+            return match.group(2).strip()
+
+        def step_id(step_text):
+            match = re.search(r"^[ \t]*id:[ \t]*(\S+)", step_text, re.M)
+            return match.group(1) if match else ""
+
+        def split_top_level(expr, op):
+            parts = []
+            depth = 0
+            in_quote = False
+            start = 0
+            index = 0
+            while index < len(expr):
+                ch = expr[index]
+                if in_quote:
+                    if ch == "'" and index + 1 < len(expr) and expr[index + 1] == "'":
+                        index += 2
+                        continue
+                    if ch == "'":
+                        in_quote = False
+                elif ch == "'":
+                    in_quote = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif depth == 0 and expr.startswith(op, index):
+                    parts.append(expr[start:index].strip())
+                    index += len(op)
+                    start = index
+                    continue
+                index += 1
+            parts.append(expr[start:].strip())
+            return parts
+
+        def strip_outer_parens(expr):
+            expr = expr.strip()
+            if expr.startswith("${{") and expr.endswith("}}"):
+                expr = expr[3:-2].strip()
+            while expr.startswith("(") and expr.endswith(")"):
+                depth = 0
+                in_quote = False
+                wraps = True
+                for idx, ch in enumerate(expr):
+                    if in_quote:
+                        if ch == "'":
+                            in_quote = False
+                    elif ch == "'":
+                        in_quote = True
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0 and idx != len(expr) - 1:
+                            wraps = False
+                            break
+                if not wraps:
+                    break
+                expr = expr[1:-1].strip()
+            return expr
+
+        def requires_master(expr, if_by_id, seen=()):
+            expr = strip_outer_parens(expr)
+            if not expr:
+                return False
+            or_branches = split_top_level(expr, "||")
+            if len(or_branches) > 1:
+                return all(requires_master(branch, if_by_id, seen) for branch in or_branches)
+            for term in split_top_level(expr, "&&"):
+                term = strip_outer_parens(term)
+                if term == "github.ref == 'refs/heads/master'":
+                    return True
+                match = re.fullmatch(r"steps\.([a-zA-Z0-9_-]+)\.outcome == 'success'", term)
+                if match and match.group(1) not in seen:
+                    pid = match.group(1)
+                    if requires_master(if_by_id.get(pid, ""), if_by_id, (*seen, pid)):
+                        return True
+                if term != expr and requires_master(term, if_by_id, seen):
+                    return True
+            return False
+
+        self.assertFalse(requires_master("github.ref == 'refs/heads/master' || true", {}))
+        self.assertFalse(requires_master("(github.ref == 'refs/heads/master' || always()) && foo", {}))
+
+        # Task branches must never save caches: forbid combined actions/cache@ and
+        # require every actions/cache/save@ step to be gated on refs/heads/master
+        # directly or via a prerequisite step gated on refs/heads/master.
+        for name, text in (("ci.yml", ci), ("macos.yml", macos),
+                           ("rsync-compat.yml", rsync), ("focused-check.yml", focused)):
+            self.assertNotIn("uses: actions/cache@", text,
+                             f"{name} uses combined actions/cache instead of restore + master-only save")
+            checked_saves = 0
+            jobs = re.split(r"\n  (?=[a-zA-Z0-9_-]+:\n)", text)[1:]
+            for job in jobs:
+                steps = split_steps(job)
+                if_by_id = {step_id(step): step_if(step) for step in steps if step_id(step)}
+                for step in steps:
+                    if "uses: actions/cache/save@" not in step:
+                        continue
+                    checked_saves += 1
+                    self.assertTrue(
+                        requires_master(step_if(step), if_by_id),
+                        f"{name} has actions/cache/save without master-only gating:\n{step}",
+                    )
+            self.assertEqual(checked_saves, text.count("uses: actions/cache/save@"), name)
+
+        def job_section(workflow, name):
+            body = re.split(rf"\n  {re.escape(name)}:\n", workflow, maxsplit=1)[1]
+            return re.split(r"\n  (?=[a-zA-Z0-9_-]+:\n)", body, maxsplit=1)[0]
+
+        def cargo_prefix(job_text, step_name="Restore Cargo dependencies and build output"):
+            step = job_text.split(f"- name: {step_name}\n", 1)[1].split("\n      - ", 1)[0]
+            match = re.search(r"key:\s*cargo-([a-zA-Z0-9._-]+)-\$\{\{", step)
+            self.assertIsNotNone(match, step)
+            return match.group(1)
+
+        rust_job = job_section(ci, "rust")
+        macos_intel_job = job_section(ci, "macos_intel")
+        repo_checks_job = job_section(ci, "repository-checks")
+        macos_lint_job = job_section(ci, "macos-lint")
+        sdks_job = job_section(ci, "sdks")
+        macos_suite_job = job_section(macos, "suite")
+
+        rust_prefix = cargo_prefix(rust_job)
+        intel_prefix = cargo_prefix(macos_intel_job)
+        macos_prefix = cargo_prefix(macos_suite_job)
+        sdks_prefix = cargo_prefix(sdks_job)
+
+        # focused-check.yml restores the same Cargo cache prefixes saved by ci.yml and macos.yml.
+        for prefix in (rust_prefix, intel_prefix, macos_prefix):
+            self.assertIn(f"'{prefix}'", focused)
+        # repository-checks restores the rust job's exact Cargo cache prefix.
+        self.assertEqual(cargo_prefix(repo_checks_job), rust_prefix)
+        # ci.yml sdks and Linux rsync-compat share the ubuntu-26.04 non-test bin cache.
+        self.assertIn("runs-on: ubuntu-26.04", sdks_job)
+        self.assertIn("ubuntu-26.04", sdks_prefix)
+        self.assertIn('"os":"ubuntu-26.04","label":"linux"', rsync)
+        self.assertIn(f"'{sdks_prefix}'", rsync)
+        # rust keeps target/package-identity in its own cache saved before main pruning.
+        self.assertIn("id: package-identity-cache", rust_job)
+        self.assertLess(
+            rust_job.index("name: Save package-identity Cargo cache"),
+            rust_job.index("name: Prune Cargo build output before caching"),
+        )
+        # macos-lint stays without a Cargo cache.
+        self.assertNotIn("cargo-ci-macos-lint", macos_lint_job)
+        # Dev wheel builds must not export SOURCE_DATE_EPOCH into Cargo/cc-rs.
+        self.assertNotIn("export SOURCE_DATE_EPOCH", ci)
+        self.assertNotIn("export SOURCE_DATE_EPOCH", macos)
+        # macos.yml configures explicit nextest thread oversubscription.
+        native_step = macos_suite_job.split("- name: Native tests\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertRegex(native_step, r'NEXTEST_TEST_THREADS:\s*"[1-9][0-9]*"')
+
 
 class PathScopeTests(Scratch):
     """Select affected checks; native changes keep broader cross-subsystem,

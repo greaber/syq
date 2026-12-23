@@ -2214,7 +2214,7 @@ impl Worker {
                         return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                 }
-                let reply = self.try_snapshot(&job)?;
+                let reply = self.try_snapshot(idx, &job)?;
                 if self.snapshot_linked(idx, &job, reply)? {
                     return Ok(Plan::Linked);
                 }
@@ -2542,7 +2542,7 @@ impl Worker {
         Ok(())
     }
 
-    fn snapshot_plan(&self, job: &WorkerJob) -> SnapshotPlan {
+    fn snapshot_plan(&self, idx: usize, job: &WorkerJob) -> SnapshotPlan {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         SnapshotPlan {
@@ -2557,7 +2557,8 @@ impl Worker {
             // replaced only by a donor with the same contents.
             hash_required: self.opts.checksum
                 || self.opts.hash_or_copy
-                || (self.opts.protects_existing_contents() && job.dst_entry.is_some()),
+                || (self.opts.protects_existing_contents() && job.dst_entry.is_some())
+                || self.sched.jobs.lock().unwrap().has_changed_snapshot(idx),
             hash: None,
             source: (!self.opts.src_remote).then_some((job.entry.dev, job.entry.ino)),
         }
@@ -2587,10 +2588,10 @@ impl Worker {
     /// Link a matching snapshot file, in the steps of a group of files
     /// (`link_snapshots`). Hash the source only when a candidate has passed
     /// the metadata checks and the copy requires equal contents.
-    fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+    fn try_snapshot(&mut self, idx: usize, job: &WorkerJob) -> Result<SnapshotReply> {
         let mut file = SnapshotLookup {
             path: job.dst(),
-            plan: self.snapshot_plan(job),
+            plan: self.snapshot_plan(idx, job),
             reserved: None,
             ruled_out: Vec::new(),
         };
@@ -2629,7 +2630,11 @@ impl Worker {
                     if changes > snapshots::SNAPSHOT_RETRIES {
                         return Ok(UNUSED);
                     }
+                    self.sched.jobs.lock().unwrap().snapshot_changed(idx);
                     file.plan.hash_required = true;
+                    // The name can lead to another file now.
+                    turn = None;
+                    file.reserved = None;
                     continue;
                 }
                 reply if ready => return Ok(reply),

@@ -17,8 +17,8 @@ use crate::transfer::publication::{source_recheck_reply, source_recheck_request}
 const LOCAL_GROUP_FILES: usize = 64;
 
 /// How often to look again after a snapshot file changed just before the link.
-/// Its contents are compared then, whatever the copy goes by otherwise: that it
-/// got or lost a name can hide another change. After that the file is copied.
+/// The contents are compared then, whatever the copy goes by otherwise: that the
+/// file got or lost a name can hide another change. After that it is copied.
 pub(super) const SNAPSHOT_RETRIES: usize = 3;
 
 /// Wait while matching snapshot files are held, for a test to change them.
@@ -316,9 +316,8 @@ impl Worker {
             let mut bytes = 0usize;
             for (file, reserved) in &files {
                 let job = self.job(file.idx);
-                let mut plan = self.snapshot_plan(&job);
+                let mut plan = self.snapshot_plan(file.idx, &job);
                 plan.hash = file.hash.clone();
-                plan.hash_required |= file.changes > 0;
                 let lookup = SnapshotLookup {
                     path: job.dst(),
                     plan,
@@ -382,17 +381,18 @@ impl Worker {
     }
 
     /// The snapshot file of `file` changed: look at it again, or copy the file
-    /// after a few times. So does another worker that takes it over, as it does
-    /// not know that the contents have to be compared now.
+    /// after a few times.
     fn look_again(&self, file: &mut Claimed) {
-        self.looked_up(file.idx);
+        self.sched.jobs.lock().unwrap().snapshot_changed(file.idx);
         file.changes += 1;
-        file.probe = if file.changes <= SNAPSHOT_RETRIES {
-            Probe::Lookup
+        if file.changes <= SNAPSHOT_RETRIES {
+            file.probe = Probe::Lookup;
         } else {
+            // The lookup ended before it could tell.
             file.partials = true;
-            Probe::Copy
-        };
+            self.looked_up(file.idx);
+            file.probe = Probe::Copy;
+        }
     }
 
     fn looked_up(&self, idx: usize) {
@@ -535,7 +535,7 @@ impl Worker {
                         file.probe = Probe::Settled;
                         self.complete_link(job)?;
                     }
-                    // Never choose what took its place.
+                    // It cannot be linked here.
                     Ok(false) => {
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;

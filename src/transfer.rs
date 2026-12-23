@@ -6181,7 +6181,7 @@ fn run_transfer(
         progress.tuning_transport.store(transport_activity, Relaxed);
         let mut selected_history = None;
         if let Some(history) = progress.tuning_history.get() {
-            let key = tune::history::context_key(
+            let key = tune::history::endpoint_context_key(
                 history,
                 &src_ep,
                 &dst_ep,

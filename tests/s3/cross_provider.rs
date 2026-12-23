@@ -35,6 +35,11 @@ struct State {
     aborted: Vec<String>,
     /// The bodies of CompleteMultipartUpload requests.
     completions: Vec<String>,
+    /// When the first of them arrived, the keys for which one was refused, and when
+    /// each was accepted.
+    first_completion: Option<std::time::Instant>,
+    refused_completions: BTreeSet<String>,
+    accepted_completions: BTreeMap<String, std::time::Instant>,
     /// Requests signed with another access key.
     foreign: Vec<String>,
 }
@@ -92,6 +97,8 @@ struct Faults {
     hold_create: Option<Arc<AtomicBool>>,
     /// CompleteMultipartUpload is throttled, asking for a long wait.
     throttle_completion: bool,
+    /// CompleteMultipartUpload is refused for so long from the first one on.
+    refuse_completions_for: Option<Duration>,
     /// PutObject or CopyObject of this key fails with an error retries
     /// cannot fix.
     fail_put: Option<String>,
@@ -130,8 +137,9 @@ struct Faults {
     relist_part_differently: Option<u32>,
     /// Requests signed with any access key are served.
     any_access_key: bool,
-    /// Reads of objects wait, to answer or to fail, until this is set.
-    hold_reads: Option<Arc<AtomicBool>>,
+    /// Reads of objects whose keys start with this wait, to answer or to
+    /// fail, until this is set. So do HEADs, unless it is empty.
+    hold_reads: Option<(&'static str, Arc<AtomicBool>)>,
     /// GET and HEAD of keys that start with this are refused, as a policy
     /// refuses some objects of a bucket.
     deny_objects: Option<String>,
@@ -340,6 +348,21 @@ fn hold_continued_listing(faults: &Mutex<Faults>) {
     wait_for_release(released);
 }
 
+/// Whether to refuse to complete the upload of `key` now.
+fn refuses_to_complete(key: &str, state: &Mutex<State>, faults: &Mutex<Faults>) -> bool {
+    let now = std::time::Instant::now();
+    let refused_for = faults.lock().unwrap().refuse_completions_for;
+    let mut state = state.lock().unwrap();
+    let first = *state.first_completion.get_or_insert(now);
+    let refuses = refused_for.is_some_and(|time| now < first + time);
+    if refuses {
+        state.refused_completions.insert(key.to_owned());
+    } else {
+        state.accepted_completions.insert(key.to_owned(), now);
+    }
+    refuses
+}
+
 fn wait_for_release(released: Option<Arc<AtomicBool>>) {
     let Some(released) = released else {
         return;
@@ -511,6 +534,18 @@ fn serve_store(
         }
         fields
     };
+    if matches!(method.as_str(), "GET" | "HEAD") {
+        let held = faults.lock().unwrap().hold_reads.clone();
+        let held = held.filter(|(held, _)| {
+            !key.is_empty() && key.starts_with(held) && (method == "GET" || !held.is_empty())
+        });
+        if let Some((_, released)) = held {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
     match method.as_str() {
         "GET"
             if query.contains_key("list-type") && {
@@ -731,13 +766,6 @@ fn serve_store(
             );
         }
         "GET" => {
-            let held = faults.lock().unwrap().hold_reads.clone();
-            if let Some(released) = held {
-                let deadline = std::time::Instant::now() + Duration::from_secs(60);
-                while !released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
             let stored = state
                 .lock()
                 .unwrap()
@@ -1015,6 +1043,10 @@ fn serve_store(
                 b"<Error><Code>SlowDown</Code></Error>",
                 false,
             );
+        }
+        "POST" if query.contains_key("uploadId") && refuses_to_complete(&key, state, faults) => {
+            let slow_down = b"<Error><Code>SlowDown</Code></Error>";
+            reply(&mut socket, 503, &[], slow_down, false);
         }
         "POST" if query.contains_key("uploadId") => {
             let xml = String::from_utf8(body).unwrap();
@@ -2633,8 +2665,14 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
     }
 }
 
+#[path = "cross_provider/refused_completions.rs"]
+mod refused_completions;
 #[path = "cross_provider/resume.rs"]
 mod resume;
+
+/// A directory that a download creates stays its destination.
+#[path = "cross_provider/new_directory.rs"]
+mod new_directory;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]

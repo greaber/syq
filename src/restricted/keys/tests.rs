@@ -199,13 +199,54 @@ fn login_keys_syq_cannot_check_are_refused() {
     assert!(error.to_string().contains("ssh-dss"), "{error:#}");
 }
 
+/// A deterministic 5,120-bit RSA key built from two fixed 2,560-bit primes so
+/// tests exercising keys over 4,096 bits do not spend several seconds searching
+/// for random primes.
+fn synthetic_5120_bit_rsa_key() -> PrivateKey {
+    // 2^2560 - 75 and 3 * 2^2558 + 2995 are both prime with gcd(65537, p - 1)
+    // and gcd(65537, q - 1) equal to 1, giving a 5,120-bit modulus.
+    let mut p = [0xffu8; 320];
+    p[319] = 0xff - 74;
+    let mut q = [0u8; 320];
+    q[0] = 0xc0;
+    q[318..].copy_from_slice(&2995u16.to_be_bytes());
+    let rsa = rsa::RsaPrivateKey::from_p_q(
+        rsa::BigUint::from_bytes_be(&p),
+        rsa::BigUint::from_bytes_be(&q),
+        rsa::BigUint::from(65537u32),
+    )
+    .unwrap();
+    let pair = ssh_key::private::RsaKeypair::try_from(&rsa).unwrap();
+    PrivateKey::from(pair)
+}
+
 #[test]
 fn rsa_login_keys_over_4096_bits_sign_and_verify_and_small_ones_are_refused() {
     let agent = Agent::start();
     let directory = crate::test_support::tempdir().unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let large = directory.path().join("large");
-    keygen(&large, "rsa", Some("5120"), "");
+    let key = synthetic_5120_bit_rsa_key();
+    assert_eq!(
+        delegation::rsa_bits(key.public_key().key_data()),
+        Some(5120)
+    );
+    fs::write(&large, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    fs::set_permissions(&large, fs::Permissions::from_mode(0o600)).unwrap();
+    // Re-encode with OpenSSH so the test still exercises reading a key file
+    // written by ssh-keygen itself.
+    run(
+        Command::new("ssh-keygen")
+            .args(["-q", "-p", "-P", "", "-N", "", "-f"])
+            .arg(&large),
+        "re-encode the 5,120-bit test login key with ssh-keygen",
+    );
+    fs::set_permissions(&large, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        large.with_extension("pub"),
+        format!("{}\n", key.public_key().to_openssh().unwrap()),
+    )
+    .unwrap();
     let public = PublicKey::read_openssh_file(&large.with_extension("pub")).unwrap();
     let name = large.to_str().unwrap();
     // From the key file.

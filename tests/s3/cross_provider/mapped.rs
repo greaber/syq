@@ -301,76 +301,136 @@ fn seeds(objects: &[(String, Vec<u8>)]) -> Vec<Seed<'_>> {
         .collect()
 }
 
-#[test]
-fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
+fn assert_map_documented_order_matches_paged(
+    objects: &[(String, Vec<u8>)],
+    page: Option<usize>,
+    selector: &[&str],
+    include: &[&str],
+) {
     let temp = crate::test_support::tempdir().unwrap();
+    let ends = Ends::new(Route::Relay, temp.path(), &seeds(objects), &[]);
+    {
+        // How far a long listing is divided depends on when it learns
+        // the directories: here, while most of it is still ahead.
+        let mut faults = ends.source.faults.lock().unwrap();
+        faults.page_size = page;
+        faults.directories_before_third_page = (objects.len() == 12_000).then(Default::default);
+    }
+    let arguments = [selector, include].concat();
+    let ordered = ends.map(&arguments);
+    ends.source
+        .faults
+        .lock()
+        .unwrap()
+        .directories_before_third_page = None;
+    assert!(ordered.status.success(), "{}", output_text(&ordered));
+    let starts: Vec<String> = ends
+        .asked_of_source()
+        .iter()
+        .filter_map(|request| request.query.get("start-after").cloned())
+        .collect();
+    ends.clear_logs();
+    // Without the documented order, one page after another.
+    let paged = ends
+        .command()
+        .env_remove(DOCUMENTED.0)
+        .args(["map", "--from", "src://data"])
+        .args(&arguments)
+        .capture_output()
+        .unwrap();
+    assert!(paged.status.success(), "{}", output_text(&paged));
+    assert!(!ends
+        .asked_of_source()
+        .iter()
+        .any(|request| request.query.contains_key("start-after")));
+    assert_eq!(
+        String::from_utf8_lossy(&ordered.stdout),
+        String::from_utf8_lossy(&paged.stdout),
+        "{selector:?} {include:?}"
+    );
+    let entries = ordered.stdout.iter().filter(|&&b| b == b'\n').count();
+    assert_eq!(entries, objects.len(), "{selector:?}");
+    // The listing goes on with its first page's continuation
+    // token, and a long one starts ranges ahead, each after a
+    // directory's name: never after a key it has read.
+    assert!(
+        starts.iter().all(|start| start.ends_with('/')),
+        "{starts:?}"
+    );
+    if objects.len() == 12_000 {
+        assert!(starts.len() >= 2, "{starts:?}");
+    }
+}
+
+fn long_documented_order_tree() -> Vec<(String, Vec<u8>)> {
     // Forty directories of three hundred objects: twelve full pages of keys,
     // which a listing in a documented order divides into ranges.
-    let long: Vec<(String, Vec<u8>)> = (0..40)
+    (0..40)
         .flat_map(|d| (0..300).map(move |f| (format!("tree/d{d:02}/f{f:03}"), b"x".to_vec())))
-        .collect();
-    for (objects, page, selector) in [
-        (long, None, &["--srcs-in", "tree"][..]),
-        (wide(3, 400), None, &["tree"][..]),
-        (wide(40, 30), Some(7), &["--srcs-in", "tree"][..]),
-        (wide(1, 5), Some(7), &["--srcs-in", "tree"][..]),
-        (wide(60, 2), Some(3), &["--src-dir", "tree"][..]),
-    ] {
-        for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
-            let ends = Ends::new(Route::Relay, temp.path(), &seeds(&objects), &[]);
-            {
-                // How far a long listing is divided depends on when it learns
-                // the directories: here, while most of it is still ahead.
-                let mut faults = ends.source.faults.lock().unwrap();
-                faults.page_size = page;
-                faults.directories_before_third_page =
-                    (objects.len() == 12_000).then(Default::default);
-            }
-            let arguments = [selector, include].concat();
-            let ordered = ends.map(&arguments);
-            ends.source
-                .faults
-                .lock()
-                .unwrap()
-                .directories_before_third_page = None;
-            assert!(ordered.status.success(), "{}", output_text(&ordered));
-            let starts: Vec<String> = ends
-                .asked_of_source()
-                .iter()
-                .filter_map(|request| request.query.get("start-after").cloned())
-                .collect();
-            ends.clear_logs();
-            // Without the documented order, one page after another.
-            let paged = ends
-                .command()
-                .env_remove(DOCUMENTED.0)
-                .args(["map", "--from", "src://data"])
-                .args(&arguments)
-                .capture_output()
-                .unwrap();
-            assert!(paged.status.success(), "{}", output_text(&paged));
-            assert!(!ends
-                .asked_of_source()
-                .iter()
-                .any(|request| request.query.contains_key("start-after")));
-            assert_eq!(
-                String::from_utf8_lossy(&ordered.stdout),
-                String::from_utf8_lossy(&paged.stdout),
-                "{selector:?} {include:?}"
-            );
-            let entries = ordered.stdout.iter().filter(|&&b| b == b'\n').count();
-            assert_eq!(entries, objects.len(), "{selector:?}");
-            // The listing goes on with its first page's continuation
-            // token, and a long one starts ranges ahead, each after a
-            // directory's name: never after a key it has read.
-            assert!(
-                starts.iter().all(|start| start.ends_with('/')),
-                "{starts:?}"
-            );
-            if objects.len() == 12_000 {
-                assert!(starts.len() >= 2, "{starts:?}");
-            }
-        }
+        .collect()
+}
+
+#[test]
+fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping_long_plain() {
+    let long = long_documented_order_tree();
+    assert_map_documented_order_matches_paged(&long, None, &["--srcs-in", "tree"], &[]);
+}
+
+#[test]
+fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping_long_with_metadata() {
+    let long = long_documented_order_tree();
+    assert_map_documented_order_matches_paged(
+        &long,
+        None,
+        &["--srcs-in", "tree"],
+        &["--include", "size,s3_last_modified"],
+    );
+}
+
+#[test]
+fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping_named_prefix() {
+    let objects = wide(3, 400);
+    for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
+        assert_map_documented_order_matches_paged(&objects, None, &["tree"], include);
+    }
+}
+
+#[test]
+fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping_many_small_pages() {
+    let objects = wide(40, 30);
+    for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
+        assert_map_documented_order_matches_paged(
+            &objects,
+            Some(7),
+            &["--srcs-in", "tree"],
+            include,
+        );
+    }
+}
+
+#[test]
+fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping_single_small_page() {
+    let objects = wide(1, 5);
+    for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
+        assert_map_documented_order_matches_paged(
+            &objects,
+            Some(7),
+            &["--srcs-in", "tree"],
+            include,
+        );
+    }
+}
+
+#[test]
+fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping_src_dir_small_pages() {
+    let objects = wide(60, 2);
+    for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
+        assert_map_documented_order_matches_paged(
+            &objects,
+            Some(3),
+            &["--src-dir", "tree"],
+            include,
+        );
     }
 }
 
@@ -1337,7 +1397,7 @@ fn the_mapping_is_read_no_further_ahead_than_the_copy_has_room_for() {
     let ends = Ends::new(Route::Relay, temp.path(), FILES, &[]);
     // No read of an object is answered until the test says.
     let released = Arc::new(AtomicBool::new(false));
-    ends.source.faults.lock().unwrap().hold_reads = Some(released.clone());
+    ends.source.faults.lock().unwrap().hold_reads = Some(("", released.clone()));
     let total = 40_000;
     let mut child = ends
         .copy(None, &[])

@@ -12,8 +12,38 @@
 
 use super::*;
 
-/// Files in each of the fixtures' large directories: more than a scan batch.
-const FILES: usize = 6000;
+/// Scan batch size used by early-lookup tests so fixtures span multiple
+/// batches without creating tens of thousands of files.
+const SCAN_BATCH: usize = 64;
+const SCAN_BATCH_ENV: &str = "64";
+
+/// Files in each of the fixtures' large directories: more than two scan batches
+/// (and a multiple of five for `FIFTH`).
+const FILES: usize = 150;
+const _: () = assert!(FILES.is_multiple_of(5));
+
+/// Representative wide-directory size above `scan::FIRST_BATCH` (1,000) paired
+/// with a >1,000 batch cap so ordinary early lookups still exercise stepped
+/// wide-directory reads (`Contents::Wide` / `Reader::take_part`) and
+/// multi-chunk batch assembly (two 1,000-entry chunks per batch, yielding 3
+/// batches across `2 * WIDE_FILES` entries).
+const WIDE_FILES: usize = 2100;
+const _: () = assert!(WIDE_FILES.is_multiple_of(5));
+const WIDE_SCAN_BATCH_ENV: &str = "1024";
+
+/// Format a file count with thousands separators as syq's summary lines do.
+fn count_text(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - idx;
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// Put `files` files named `prefix` and a number in `directory`.
 fn fill(directory: &Path, prefix: &str, files: usize) {
@@ -33,15 +63,34 @@ fn fill_with_late_directory(t: &Tmp, last: Option<&str>) {
     }
 }
 
+/// Shared helper for other `tests/local` modules; leaves the production scan
+/// batch size untouched so oversized-reply tests still hit full 4,096-entry
+/// batches.
+#[cfg(target_os = "linux")]
 pub(super) fn copy(t: &Tmp, rsh: &Path, extra: &[&str]) -> Output {
-    copy_with(t, rsh, extra, &[])
+    copy_with_batch(t, rsh, extra, &[], None)
 }
 
-fn copy_with(t: &Tmp, rsh: &Path, extra: &[&str], env: &[(&str, &str)]) -> Output {
+fn batched_copy(t: &Tmp, rsh: &Path, extra: &[&str]) -> Output {
+    batched_copy_with(t, rsh, extra, &[])
+}
+
+fn batched_copy_with(t: &Tmp, rsh: &Path, extra: &[&str], env: &[(&str, &str)]) -> Output {
+    copy_with_batch(t, rsh, extra, env, Some(SCAN_BATCH_ENV))
+}
+
+fn copy_with_batch(
+    t: &Tmp,
+    rsh: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+    scan_batch: Option<&str>,
+) -> Output {
     for log in ["early", "lookups"] {
         let _ = fs::remove_file(t.path(log));
     }
-    Command::new(env!("CARGO_BIN_EXE_syq"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
         .args(["cp", "--srcs-in", &t.s("src"), "--to", "host", "--into"])
         .arg(t.path("dst"))
         .arg("--rsh")
@@ -56,10 +105,11 @@ fn copy_with(t: &Tmp, rsh: &Path, extra: &[&str], env: &[(&str, &str)]) -> Outpu
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
         .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
-        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
-        .envs(env.iter().copied())
-        .run()
-        .unwrap()
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+    if let Some(batch) = scan_batch {
+        command.env("SYQ_TEST_SCAN_BATCH_ENTRIES", batch);
+    }
+    command.envs(env.iter().copied()).run().unwrap()
 }
 
 /// How many early lookups met each fate, in the order of the module comment.
@@ -98,12 +148,12 @@ fn stdout(output: &Output) -> String {
 const FIFTH: &str = r#"src.name matches "[05]$""#;
 
 /// Whether the destination holds exactly the files `FIFTH` selects.
-fn holds_the_fifth(t: &Tmp) -> bool {
+fn holds_the_fifth(t: &Tmp, files: usize) -> bool {
     [("a", "f"), ("b", "g")].iter().all(|(directory, prefix)| {
-        (0..FILES).all(|index| {
+        (0..files).all(|index| {
             t.path(&format!("dst/{directory}/{prefix}{index:05}"))
                 .exists()
-                == (index % 5 == 0)
+                == index.is_multiple_of(5)
         })
     })
 }
@@ -117,11 +167,11 @@ fn a_preview_uses_every_lookup_it_sent_early() {
     fill(&t.path("src/a"), "f", FILES);
     fill(&t.path("src/b/deep/er"), "g", FILES);
     fill(&t.path("src/c/new"), "h", 3);
-    assert_output_ok(&copy(&t, &rsh, &[]));
+    assert_output_ok(&batched_copy(&t, &rsh, &[]));
     fs::remove_dir_all(t.path("dst/c")).unwrap();
     fs::remove_file(t.path("dst/b/deep/er/g00007")).unwrap();
 
-    let output = copy(&t, &rsh, &["--dry-run", "-v"]);
+    let output = batched_copy(&t, &rsh, &["--dry-run", "-v"]);
     assert_output_ok(&output);
     let out = stdout(&output);
     let listed = |name: &str| out.lines().filter(|line| line.contains(name)).count();
@@ -158,6 +208,7 @@ fn a_refused_preview_does_not_ask_for_a_batch_twice() {
             .args([options, "--dry-run", &t.s("src/")])
             .arg(format!("fake:{}/", t.s("dst")))
             .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_SCAN_BATCH_ENTRIES", SCAN_BATCH_ENV)
             .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
             .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
             .run()
@@ -184,13 +235,16 @@ fn unchanged_rerun_uses_every_lookup_it_sent_early() {
     let rsh = fake_rsh(&t);
     fill(&t.path("src/a"), "f", FILES);
     fill(&t.path("src/b"), "g", FILES);
-    assert_output_ok(&copy(&t, &rsh, &[]));
+    assert_output_ok(&batched_copy(&t, &rsh, &[]));
 
-    let output = copy(&t, &rsh, &[]);
+    let output = batched_copy(&t, &rsh, &[]);
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
-    assert!(out.contains("unchanged (12,000 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(2 * FILES))),
+        "{out}"
+    );
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
@@ -199,12 +253,12 @@ fn unchanged_rerun_uses_every_lookup_it_sent_early() {
 
     // Pruning plans the same way, then removes what the source lacks.
     fs::write(t.path("dst/b/extra"), b"extra").unwrap();
-    let output = copy(&t, &rsh, &["--prune"]);
+    let output = batched_copy(&t, &rsh, &["--prune"]);
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
     assert!(!t.path("dst/b/extra").exists());
-    assert!(t.path("dst/b/g05999").exists());
+    assert!(t.path(&format!("dst/b/g{:05}", FILES - 1)).exists());
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
@@ -222,17 +276,20 @@ fn lookups_sent_before_a_directory_was_widened_are_repeated() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     fill_with_late_directory(&t, Some("locked"));
-    assert_output_ok(&copy(&t, &rsh, &[]));
+    assert_output_ok(&batched_copy(&t, &rsh, &[]));
     let locked = t.path("dst/a/locked");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let output = copy(&t, &rsh, &["--widen-dirs=rsync"]);
+    let output = batched_copy(&t, &rsh, &["--widen-dirs=rsync"]);
     let restored = fs::metadata(&locked).unwrap().mode() & 0o7777;
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
-    assert!(out.contains("unchanged (18,000 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(3 * FILES))),
+        "{out}"
+    );
     assert_eq!(restored, 0o600);
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(
@@ -253,14 +310,20 @@ fn lookups_sent_before_a_directory_was_created_are_repeated() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     fill_with_late_directory(&t, None);
-    assert_output_ok(&copy(&t, &rsh, &[]));
+    assert_output_ok(&batched_copy(&t, &rsh, &[]));
     fill(&t.path("src/a/new"), "g", FILES);
 
-    let output = copy(&t, &rsh, &[]);
+    let output = batched_copy(&t, &rsh, &[]);
     assert_output_ok(&output);
     let out = stdout(&output);
-    assert!(out.contains("transferred 6,000 files"), "{out}");
-    assert!(out.contains("unchanged (12,000 files)"), "{out}");
+    assert!(
+        out.contains(&format!("transferred {} files", count_text(FILES))),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(2 * FILES))),
+        "{out}"
+    );
     assert!(out.contains("1 dir created"), "{out}");
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(
@@ -277,11 +340,14 @@ fn lookups_sent_before_a_directory_was_created_are_repeated() {
     }
 
     // And the copy that follows finds everything there.
-    let output = copy(&t, &rsh, &[]);
+    let output = batched_copy(&t, &rsh, &[]);
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
-    assert!(out.contains("unchanged (18,000 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(3 * FILES))),
+        "{out}"
+    );
 }
 
 /// Planning that fails with lookups in flight takes their replies before it
@@ -296,11 +362,11 @@ fn a_failed_batch_leaves_no_early_reply_unread() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     fill_with_late_directory(&t, Some("locked"));
-    assert_output_ok(&copy(&t, &rsh, &[]));
+    assert_output_ok(&batched_copy(&t, &rsh, &[]));
     let locked = t.path("dst/a/locked");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let output = copy(&t, &rsh, &["--copy-if", "not dst.exists"]);
+    let output = batched_copy(&t, &rsh, &["--copy-if", "not dst.exists"]);
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!output.status.success(), "{}", stdout(&output));
     let err = String::from_utf8_lossy(&output.stderr);
@@ -322,21 +388,34 @@ fn a_failed_batch_leaves_no_early_reply_unread() {
 /// others, so every early reply is used.
 #[test]
 fn a_filtered_rerun_uses_every_lookup_it_sent_early() {
+    let files = WIDE_FILES;
+    let selected = 2 * files / 5;
+    let last_selected = format!("dst/b/g{:05}", files - 5);
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    fill(&t.path("src/a"), "f", FILES);
-    fill(&t.path("src/b"), "g", FILES);
-    let output = copy(&t, &rsh, &["--where", FIFTH]);
+    fill(&t.path("src/a"), "f", files);
+    fill(&t.path("src/b"), "g", files);
+    let output = copy_with_batch(
+        &t,
+        &rsh,
+        &["--where", FIFTH],
+        &[],
+        Some(WIDE_SCAN_BATCH_ENV),
+    );
     assert_output_ok(&output);
     let out = stdout(&output);
-    assert!(out.contains("transferred 2,400 files"), "{out}");
-    assert!(holds_the_fifth(&t));
+    assert!(
+        out.contains(&format!("transferred {} files", count_text(selected))),
+        "{out}"
+    );
+    assert!(holds_the_fifth(&t, files));
 
-    let output = copy_with(
+    let output = copy_with_batch(
         &t,
         &rsh,
         &["--where", FIFTH],
         &[("SYQ_TEST_SCANNED_SELECTION", &t.s("selection"))],
+        Some(WIDE_SCAN_BATCH_ENV),
     );
     assert_output_ok(&output);
     assert_eq!(
@@ -344,32 +423,44 @@ fn a_filtered_rerun_uses_every_lookup_it_sent_early() {
             .unwrap()
             .lines()
             .count(),
-        2 * FILES
+        2 * files
     );
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
-    assert!(out.contains("unchanged (2,400 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(selected))),
+        "{out}"
+    );
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
     // The first batch asks in its turn, and none asks about a file the
     // expression leaves out.
     assert_eq!(batch_lookups(&t), sent + 1);
-    assert_eq!(looked_up(&t), 2400);
+    assert_eq!(looked_up(&t), selected);
 
     // Changed and missing selected files are copied, and pruning keeps the
     // destination's copy of a source file the expression leaves out.
     fs::write(t.path("src/a/f00005"), b"longer").unwrap();
-    fs::remove_file(t.path("dst/b/g05995")).unwrap();
+    fs::remove_file(t.path(&last_selected)).unwrap();
     fs::write(t.path("dst/b/g00001"), b"kept").unwrap();
     fs::write(t.path("dst/b/extra"), b"extra").unwrap();
-    let output = copy(&t, &rsh, &["--where", FIFTH, "--prune"]);
+    let output = copy_with_batch(
+        &t,
+        &rsh,
+        &["--where", FIFTH, "--prune"],
+        &[],
+        Some(WIDE_SCAN_BATCH_ENV),
+    );
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 2 files"), "{out}");
-    assert!(out.contains("unchanged (2,398 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(selected - 2))),
+        "{out}"
+    );
     assert_eq!(read(&t.path("dst/a/f00005")), b"longer");
-    assert_eq!(read(&t.path("dst/b/g05995")), b"data");
+    assert_eq!(read(&t.path(&last_selected)), b"data");
     assert_eq!(read(&t.path("dst/b/g00001")), b"kept");
     assert!(!t.path("dst/b/extra").exists());
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
@@ -382,17 +473,19 @@ fn a_filtered_rerun_uses_every_lookup_it_sent_early() {
 /// and the copy does what it would have.
 #[test]
 fn an_early_lookup_naming_unselected_entries_is_repeated() {
+    let selected = 2 * FILES / 5;
+    let last_selected = format!("dst/b/g{:05}", FILES - 5);
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     fill(&t.path("src/a"), "f", FILES);
     fill(&t.path("src/b"), "g", FILES);
-    assert_output_ok(&copy(&t, &rsh, &["--where", FIFTH]));
-    fs::remove_file(t.path("dst/b/g05995")).unwrap();
+    assert_output_ok(&batched_copy(&t, &rsh, &["--where", FIFTH]));
+    fs::remove_file(t.path(&last_selected)).unwrap();
     // A file the expression leaves out is at the destination with other
     // content: the unfiltered lookup finds it, and it must stay as it is.
     fs::write(t.path("dst/b/g00001"), b"kept").unwrap();
 
-    let output = copy_with(
+    let output = batched_copy_with(
         &t,
         &rsh,
         &["--where", FIFTH],
@@ -401,16 +494,19 @@ fn an_early_lookup_naming_unselected_entries_is_repeated() {
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 1 file"), "{out}");
-    assert!(out.contains("unchanged (2,399 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(selected - 1))),
+        "{out}"
+    );
     assert_eq!(read(&t.path("dst/b/g00001")), b"kept");
     fs::remove_file(t.path("dst/b/g00001")).unwrap();
-    assert!(holds_the_fifth(&t));
+    assert!(holds_the_fifth(&t, FILES));
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (0, sent, 0, 0));
     // Every batch holds selected files, so each asked again in its turn.
     assert_eq!(batch_lookups(&t), 2 * sent + 1);
-    assert!(looked_up(&t) > 2400);
+    assert!(looked_up(&t) > selected);
 }
 
 /// An entry `--where` cannot be evaluated for ends the copy in its batch's
@@ -422,15 +518,16 @@ fn a_batch_whose_selection_fails_is_not_looked_up_early() {
     let rsh = fake_rsh(&t);
     fill(&t.path("src/a"), "f", FILES);
     fill(&t.path("src/b"), "g", FILES);
-    assert_output_ok(&copy(&t, &rsh, &[]));
+    assert_output_ok(&batched_copy(&t, &rsh, &[]));
 
     // Dividing by zero fails evaluation on the last file's batch.
-    let failing = r#"src.name != "g05999" or src.size / 0 = 0B"#;
-    let output = copy(&t, &rsh, &["--where", failing]);
+    let last = format!("g{:05}", FILES - 1);
+    let failing = format!(r#"src.name != "{last}" or src.size / 0 = 0B"#);
+    let output = batched_copy(&t, &rsh, &["--where", &failing]);
     assert!(!output.status.success(), "{}", stdout(&output));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("--where"), "{err}");
-    assert!(err.contains("b/g05999"), "{err}");
+    assert!(err.contains(&format!("b/{last}")), "{err}");
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     // The last batch holds the file. Had its lookup been sent, the failure
     // would have discarded the reply; the earlier ones were used.
@@ -462,9 +559,9 @@ fn remote_metadata_rerun_uses_early_lookups() {
         }
     };
     reset_atimes();
-    assert_output_ok(&copy(&t, &rsh, &[flags]));
+    assert_output_ok(&batched_copy(&t, &rsh, &[flags]));
     reset_atimes();
-    let output = copy(&t, &rsh, &[flags]);
+    let output = batched_copy(&t, &rsh, &[flags]);
     assert_output_ok(&output);
     assert!(
         stdout(&output).contains("transferred 0 files"),
@@ -476,6 +573,9 @@ fn remote_metadata_rerun_uses_early_lookups() {
     assert!(!early.lines().any(|line| line == "deferred"), "{early}");
 }
 
+/// Shared helper for other `tests/local` modules; leaves the production
+/// explicit-list chunk size untouched.
+#[cfg(target_os = "linux")]
 pub(super) fn files_from_copy_with(
     t: &Tmp,
     rsh: &Path,
@@ -483,10 +583,32 @@ pub(super) fn files_from_copy_with(
     extra: &[&str],
     env: &[(&str, &str)],
 ) -> Output {
+    files_from_copy_with_batch(t, rsh, list, extra, env, None)
+}
+
+fn batched_files_from_copy_with(
+    t: &Tmp,
+    rsh: &Path,
+    list: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
+    files_from_copy_with_batch(t, rsh, list, extra, env, Some(SCAN_BATCH_ENV))
+}
+
+fn files_from_copy_with_batch(
+    t: &Tmp,
+    rsh: &Path,
+    list: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+    scan_batch: Option<&str>,
+) -> Output {
     for log in ["early", "lookups"] {
         let _ = fs::remove_file(t.path(log));
     }
-    compat_command()
+    let mut command = compat_command();
+    command
         .args(["-a", "--files-from"])
         .arg(list)
         .args(["-e"])
@@ -507,34 +629,44 @@ pub(super) fn files_from_copy_with(
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
         .env("SYQ_TEST_EARLY_LOOKUPS", t.path("early"))
-        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
-        .envs(env.iter().copied())
-        .run()
-        .unwrap()
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
+    if let Some(batch) = scan_batch {
+        command.env("SYQ_TEST_SCAN_BATCH_ENTRIES", batch);
+    }
+    command.envs(env.iter().copied()).run().unwrap()
 }
 
 #[test]
 fn files_from_explicit_list_uses_early_lookups_on_rerun() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    let total = 2 * FILES + 500;
+    let total = 2 * FILES + 10;
     fill(&t.path("src/a"), "f", total);
     let list: String = (0..total).map(|i| format!("a/f{i:05}\n")).collect();
     write(&t.path("list"), list.as_bytes());
-    assert_output_ok(&files_from_copy_with(&t, &rsh, &t.path("list"), &[], &[]));
+    assert_output_ok(&batched_files_from_copy_with(
+        &t,
+        &rsh,
+        &t.path("list"),
+        &[],
+        &[],
+    ));
 
-    let output = files_from_copy_with(&t, &rsh, &t.path("list"), &[], &[]);
+    let output = batched_files_from_copy_with(&t, &rsh, &t.path("list"), &[], &[]);
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
-    assert!(out.contains("unchanged (12,500 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(total))),
+        "{out}"
+    );
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
     assert_eq!(batch_lookups(&t), sent + 1);
 }
 
-/// Repeat each name to fill one 4,096-line chunk without needing thousands
+/// Repeat each name to fill one list chunk without needing thousands
 /// of files. Each chunk should yield exactly one lookup on an unchanged run.
 #[test]
 fn files_from_rerun_keeps_four_batch_replies_in_flight() {
@@ -543,11 +675,17 @@ fn files_from_rerun_keeps_four_batch_replies_in_flight() {
     let mut list = String::new();
     for i in 0..10 {
         write(&t.path(&format!("src/f{i}")), b"data");
-        list.push_str(&format!("f{i}\n").repeat(4096));
+        list.push_str(&format!("f{i}\n").repeat(SCAN_BATCH));
     }
     write(&t.path("list"), list.as_bytes());
     for _ in 0..2 {
-        assert_output_ok(&files_from_copy_with(&t, &rsh, &t.path("list"), &[], &[]));
+        assert_output_ok(&batched_files_from_copy_with(
+            &t,
+            &rsh,
+            &t.path("list"),
+            &[],
+            &[],
+        ));
     }
     let events = fs::read_to_string(t.path("early")).unwrap();
     let mut pending = 0usize;
@@ -571,7 +709,7 @@ fn files_from_recursive_selected_dirs_use_early_lookups_on_rerun() {
     fill(&t.path("src/a"), "f", FILES);
     fill(&t.path("src/b"), "g", FILES);
     write(&t.path("list"), b"a\nb\n");
-    assert_output_ok(&files_from_copy_with(
+    assert_output_ok(&batched_files_from_copy_with(
         &t,
         &rsh,
         &t.path("list"),
@@ -579,11 +717,14 @@ fn files_from_recursive_selected_dirs_use_early_lookups_on_rerun() {
         &[],
     ));
 
-    let output = files_from_copy_with(&t, &rsh, &t.path("list"), &["-r"], &[]);
+    let output = batched_files_from_copy_with(&t, &rsh, &t.path("list"), &["-r"], &[]);
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
-    assert!(out.contains("unchanged (12,000 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(2 * FILES))),
+        "{out}"
+    );
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
@@ -597,16 +738,22 @@ fn files_from_recursive_with_explicit_child_before_dir_deduplicates_with_early_l
     let rsh = fake_rsh(&t);
     fill(&t.path("src/a"), "f", FILES);
     fill(&t.path("src/b"), "g", FILES);
-    write(&t.path("list"), b"a/f00000\nb/g03000\na\nb\n");
-    let first = files_from_copy_with(&t, &rsh, &t.path("list"), &["-r"], &[]);
+    write(
+        &t.path("list"),
+        format!("a/f00000\nb/g{:05}\na\nb\n", FILES / 2).as_bytes(),
+    );
+    let first = batched_files_from_copy_with(&t, &rsh, &t.path("list"), &["-r"], &[]);
     assert_output_ok(&first);
     assert_eq!(transferred(&stdout(&first)), (2 * FILES) as u64);
 
-    let output = files_from_copy_with(&t, &rsh, &t.path("list"), &["-r"], &[]);
+    let output = batched_files_from_copy_with(&t, &rsh, &t.path("list"), &["-r"], &[]);
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
-    assert!(out.contains("unchanged (12,000 files)"), "{out}");
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(2 * FILES))),
+        "{out}"
+    );
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
@@ -623,7 +770,7 @@ fn files_from_late_directory_and_apply_failure_keep_early_replies_balanced() {
         initial_list.push_str(&format!("a/f{i:05}\n"));
     }
     write(&t.path("initial-list"), initial_list.as_bytes());
-    assert_output_ok(&files_from_copy_with(
+    assert_output_ok(&batched_files_from_copy_with(
         &t,
         &rsh,
         &t.path("initial-list"),
@@ -639,11 +786,17 @@ fn files_from_late_directory_and_apply_failure_keep_early_replies_balanced() {
         full_list.push_str(&format!("z_late/g{i:05}\n"));
     }
     write(&t.path("full-list"), full_list.as_bytes());
-    let output = files_from_copy_with(&t, &rsh, &t.path("full-list"), &[], &[]);
+    let output = batched_files_from_copy_with(&t, &rsh, &t.path("full-list"), &[], &[]);
     assert_output_ok(&output);
     let out = stdout(&output);
-    assert!(out.contains("transferred 6,000 files"), "{out}");
-    assert!(out.contains("unchanged (12,000 files)"), "{out}");
+    assert!(
+        out.contains(&format!("transferred {} files", count_text(FILES))),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("unchanged ({} files)", count_text(2 * FILES))),
+        "{out}"
+    );
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "expected early lookups: {sent}");
     assert_eq!(used + repeated + withdrawn + discarded, sent);
@@ -651,7 +804,10 @@ fn files_from_late_directory_and_apply_failure_keep_early_replies_balanced() {
         withdrawn + repeated >= 1,
         "expected withdrawn/repeated lookups when creating late directory"
     );
-    assert_eq!(read(&t.path("dst/z_late/g05999")), b"data");
+    assert_eq!(
+        read(&t.path(&format!("dst/z_late/g{:05}", FILES - 1))),
+        b"data"
+    );
 
     // Failing directory creation mid-stream with ENOSPC while later chunks'
     // early lookups are in flight must still consume every sent lookup.
@@ -663,7 +819,7 @@ fn files_from_late_directory_and_apply_failure_keep_early_replies_balanced() {
         fail_list.push_str(&format!("z_more/k{i:05}\n"));
     }
     write(&t.path("fail-list"), fail_list.as_bytes());
-    let output = files_from_copy_with(
+    let output = batched_files_from_copy_with(
         &t,
         &rsh,
         &t.path("fail-list"),
@@ -686,23 +842,23 @@ fn files_from_late_directory_and_apply_failure_keep_early_replies_balanced() {
 fn files_from_across_chunks_handles_duplicates_bad_chains_and_late_parents() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    fill(&t.path("src/a"), "f", 5000);
+    fill(&t.path("src/a"), "f", FILES);
     write(&t.path("src/bad/ok"), b"valid");
     write(&t.path("src/file_as_dir"), b"plain");
     let mut list = String::from("bad/missing/x\nfile_as_dir\n");
-    for i in 0..5000 {
+    for i in 0..FILES {
         list.push_str(&format!("a/f{i:05}\n"));
     }
-    // Past the 4,096-line chunk boundary: duplicate spellings, valid child under
+    // Past the chunk boundary: duplicate spellings, valid child under
     // `bad` whose earlier chain failed, and a child through a non-directory leaf.
     list.push_str("a//f00000\n./a/./f00000/\nbad/ok\nfile_as_dir/sub\n");
     write(&t.path("list"), list.as_bytes());
-    let output = files_from_copy_with(&t, &rsh, &t.path("list"), &[], &[]);
+    let output = batched_files_from_copy_with(&t, &rsh, &t.path("list"), &[], &[]);
     assert_eq!(output.status.code(), Some(23), "{}", stderr_of(&output));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("bad/missing/x"), "{err}");
     assert!(err.contains("file_as_dir/sub"), "{err}");
-    assert_eq!(transferred(&stdout(&output)), 5002);
+    assert_eq!(transferred(&stdout(&output)), (FILES + 2) as u64);
     assert_eq!(read(&t.path("dst/bad/ok")), b"valid");
     assert!(!t.path("dst/bad/missing").exists());
 }
@@ -715,6 +871,8 @@ fn oversized_link_lookup_allows_later_ordinary_batches() {
     // The full second batch needs more than one reply. The earlier and
     // later batches contain only matching regular files. Keep the fixture
     // small by giving each side a single inode for each kind of entry.
+    // Leave `SYQ_TEST_SCAN_BATCH_ENTRIES` unset so this test exercises the
+    // production 4,096-entry batch size and overflows the reply budget.
     let mut target = "segment/".repeat(300);
     for side in ["src", "dst"] {
         let dir = t.path(side);

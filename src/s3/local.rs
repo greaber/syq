@@ -669,8 +669,13 @@ impl Destination {
                     .map(|p| String::from_utf8(p).context("S3 download placement requires UTF-8"))
                     .collect::<Result<Vec<_>>>()?
                     .join("/");
+                let root = Root::from_nearest_directory(
+                    p,
+                    &RelativePath::new(path.as_bytes())?,
+                    args.native.target_existence == Existence::New,
+                )?;
                 Ok(Self {
-                    root: Arc::new(Root::from_directory(p)?),
+                    root: Arc::new(root),
                     prefix: path,
                 })
             }
