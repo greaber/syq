@@ -217,7 +217,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 22;
+pub const POLICY_VERSION: u32 = 23;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -231,6 +231,11 @@ const MIN_QUEUE_DELAY_INFLATION_US: u64 = 5_000;
 const QUEUE_DELAY_MIN_RTT_FRACTION: u64 = 4;
 /// Relative queueing-delay growth factor required over the probe baseline.
 const QUEUE_DELAY_RATIO: f64 = 1.5;
+/// Standing queueing-delay threshold for suppressing speculative SSH worker
+/// expansion: at least 12.5% of propagation RTT and at least 3 ms. Clean
+/// unsaturated links stay near 0 ms, while saturated links build >= 6–25+ ms.
+const STANDING_QUEUE_MIN_RTT_FRACTION: u64 = 8;
+const MIN_STANDING_QUEUE_DELAY_US: u64 = 3_000;
 /// Minimum ECN CE marks in the probe window before checking rate surge.
 const MIN_ECN_CE_DELTA: u64 = 4;
 /// Minimum absolute increase in ECN CE mark fraction (0.1% of sent segments).
@@ -498,6 +503,38 @@ pub struct CongestionSignal {
     /// Bytes sent during this window (denominator for byte-retransmit fallback).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_sent: Option<u64>,
+}
+
+impl CongestionSignal {
+    /// Whether this single snapshot already shows standing bottleneck-queue
+    /// saturation (standing queueing delay >= max(3 ms, 12.5% of propagation
+    /// RTT) or ECN CE marks above the existing rate threshold).
+    ///
+    /// Raw retransmits without queueing delay or ECN CE are intentionally
+    /// excluded so random non-congestive packet loss on an unsaturated WAN can
+    /// still open additional SSH streams.
+    pub fn standing_queue_congestion(self) -> bool {
+        if self.sockets == 0 {
+            return false;
+        }
+        let queued = self.queueing_delay_us.is_some_and(|queue_us| {
+            let ref_min_rtt = self.min_rtt_us.unwrap_or(0);
+            let floor =
+                (ref_min_rtt / STANDING_QUEUE_MIN_RTT_FRACTION).max(MIN_STANDING_QUEUE_DELAY_US);
+            queue_us >= floor
+        });
+        let ecn_ce = rate_surged(
+            self.ecn_ce_delivered.map(|_| 0),
+            self.ecn_ce_delivered,
+            self.segments_sent,
+            self.segments_sent,
+            MIN_ECN_CE_DELTA,
+            MIN_SEGMENTS_FOR_RATE,
+            MIN_ECN_CE_RATE,
+            ECN_SURGE_RATIO,
+        );
+        queued || ecn_ce
+    }
 }
 
 /// Which congestion indicators fired when comparing an inconclusive upward
@@ -1486,7 +1523,10 @@ impl Policy {
 
     fn begin_due_probe(&mut self, base: f64, congestion: Option<CongestionSignal>) {
         let down = self.due[Direction::Down.index()] <= self.tick && self.n > self.min;
-        let up = self.due[Direction::Up.index()] <= self.tick && self.n < self.max;
+        let standing_queue = self.ssh_discovery
+            && congestion.is_some_and(CongestionSignal::standing_queue_congestion);
+        let up =
+            self.due[Direction::Up.index()] <= self.tick && self.n < self.max && !standing_queue;
         // Up is the deterministic tie-break. It is a prior, not an invariant:
         // a failed upward probe backs off independently, allowing down to win.
         let direction = match (down, up) {
@@ -1576,8 +1616,20 @@ impl Policy {
                 // A remembered count can still give way to smaller ones.
                 let may_drop = (self.remembered.as_ref()).is_some_and(|known| self.n > known.usual);
                 self.empty_start |= score == 0.0 && (self.n < self.max || may_drop);
-                if score > 0.0 && !self.begin(Direction::Up, score, congestion) {
-                    self.begin(Direction::Down, score, congestion);
+                if score > 0.0 {
+                    if self.ssh_discovery
+                        && congestion.is_some_and(CongestionSignal::standing_queue_congestion)
+                    {
+                        // Active SSH sockets already fill the bottleneck queue;
+                        // hold here instead of opening extra connections that
+                        // cannot expand link capacity.
+                        self.startup_doubling = false;
+                        self.due[Direction::Up.index()] = self.tick + PROBE_EVERY;
+                        self.due[Direction::Down.index()] = self.tick + PROBE_EVERY;
+                        self.state = State::Hold;
+                    } else if !self.begin(Direction::Up, score, congestion) {
+                        self.begin(Direction::Down, score, congestion);
+                    }
                 }
             }
             State::Hold => self.begin_due_probe(score, congestion),
@@ -2159,6 +2211,11 @@ pub trait Meter: Send + Sync {
     fn sample_congestion(&self, _active: usize) -> Option<CongestionSignal> {
         None
     }
+    /// Non-destructively peek at current TCP congestion telemetry across active
+    /// workers without advancing per-socket window baselines.
+    fn peek_congestion(&self, _active: usize) -> Option<CongestionSignal> {
+        None
+    }
     /// Reset per-socket delta baselines at the start of a fresh window.
     fn reset_congestion(&self) {}
 }
@@ -2245,6 +2302,11 @@ impl Observations {
         let base = (active == policy.n).then(|| policy.probe_base()).flatten();
         let score = if let Some(rate) = rate.filter(|_| usable) {
             self.last_rate = Some(rate);
+            let standing_queue = || {
+                meter
+                    .peek_congestion(active)
+                    .is_some_and(CongestionSignal::standing_queue_congestion)
+            };
             let score = self
                 .evidence
                 .observe(rate, elapsed.as_secs_f64(), base.unwrap_or(0.0), sample)
@@ -2252,12 +2314,13 @@ impl Observations {
                     policy.prepared_ssh_score(&self.evidence, sample, &work, |n, required| {
                         gate.ready_through(n)
                             && meter.allows_short_ssh_sample()
+                            && !standing_queue()
                             && sched.work_left_for(n, required, FILE_CREDIT)
                     })
                 });
             // A setup started in the second half of a sample can miss the
             // last chance to use a short score. Keep ordinary timing then.
-            if score.is_some() {
+            if score.is_some() || (self.prepare_ssh.is_some() && standing_queue()) {
                 self.prepare_ssh = None;
             } else if self.prepare_ssh.is_none()
                 && self.evidence.remaining(sample, Duration::ZERO) >= sample / 2
@@ -2266,6 +2329,7 @@ impl Observations {
                     meter.allows_short_ssh_sample()
                         && gate.slowest_setup() <= READING
                         && !gate.ready_through(n)
+                        && !standing_queue()
                         && sched.work_left_for(n, 0, FILE_CREDIT)
                 });
             }
@@ -2563,14 +2627,20 @@ pub fn run_with_interval<S: WorkSource>(
                         .last_rate
                         .map_or(0, |rate| (rate * lead.as_secs_f64()).ceil() as u64),
                 );
+        let speculate = !short_ssh_probe
+            && gate.ready_through(active)
+            && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT)
+            && !(meter.allows_short_ssh_sample()
+                && forecast.is_some()
+                && meter
+                    .peek_congestion(active)
+                    .is_some_and(CongestionSignal::standing_queue_congestion));
         let mut plan = policy.connection_plan(
             &observations.evidence,
             sample,
             gate.since(observations.start),
             lead,
-            !short_ssh_probe
-                && gate.ready_through(active)
-                && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT),
+            speculate,
         );
         // Ask for them until the measurement ends, so that a failed login is
         // tried again. The usual checks still decide whether to use them.
@@ -2784,17 +2854,17 @@ pub fn run_with_interval<S: WorkSource>(
                     }
                     policy.reopen_upward();
                 }
+                let pure_ssh = meter.allows_short_ssh_sample();
                 policy.defer_ssh_reduction(score.rate, sample, |workers, needed| {
                     score.seconds >= sample.as_secs_f64()
-                        && congestion.is_none()
-                        && meter.allows_short_ssh_sample()
+                        && pure_ssh
                         && sched.work_left_for(workers, needed, FILE_CREDIT)
                 });
                 short_ssh_probe = policy.ssh_discovery
                     && matches!(policy.state, State::Initial)
                     && score.seconds < sample.as_secs_f64();
                 let accelerate =
-                    congestion.is_none() && (short_ssh_probe || policy.strong_ssh_gain(score.rate));
+                    pure_ssh && (short_ssh_probe || policy.strong_ssh_gain(score.rate));
                 trace.observe_with_congestion(
                     &mut policy,
                     score.rate,

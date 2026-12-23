@@ -3406,3 +3406,344 @@ fn driver_interrupted_first_files_schedules_from_rolled_back_count_and_clears_re
     );
     assert!(after.recheck_down.is_none());
 }
+
+#[test]
+fn standing_queue_congestion_checks_queue_delay_and_ecn_without_blocking_random_loss() {
+    // 1 ms LAN: 3 ms floor ignores normal sub-ms jitter.
+    assert!(!tcp_signal(3_500, 1_000, 10_000, 0, 0).standing_queue_congestion());
+    assert!(tcp_signal(4_000, 1_000, 10_000, 0, 0).standing_queue_congestion());
+
+    // 24 ms WAN: 12.5% threshold is 3 ms (floor = 3 ms).
+    assert!(!tcp_signal(24_100, 24_000, 10_000, 0, 0).standing_queue_congestion());
+    assert!(!tcp_signal(26_900, 24_000, 10_000, 0, 0).standing_queue_congestion());
+    assert!(tcp_signal(27_000, 24_000, 10_000, 0, 0).standing_queue_congestion());
+    // 24.72 ms WAN with +5.97 ms standing queue (measured on 4 Gbit/s SSH).
+    assert!(tcp_signal(30_688, 24_720, 10_000, 0, 0).standing_queue_congestion());
+
+    // 80 ms WAN: 12.5% threshold is 10 ms.
+    assert!(!tcp_signal(89_000, 80_000, 10_000, 0, 0).standing_queue_congestion());
+    assert!(tcp_signal(90_000, 80_000, 10_000, 0, 0).standing_queue_congestion());
+
+    // ECN CE marks trip standing congestion even when AQM keeps queue low.
+    assert!(tcp_signal(24_100, 24_000, 10_000, 15, 0).standing_queue_congestion());
+    // Sub-minimum segment denominator ignores noisy ECN ratios.
+    assert!(!tcp_signal(24_100, 24_000, 32, 10, 0).standing_queue_congestion());
+
+    // Raw retransmits without queue or ECN do NOT block SSH expansion so
+    // random-loss unsaturated WANs can still open more streams.
+    assert!(!tcp_signal(24_100, 24_000, 10_000, 0, 25).standing_queue_congestion());
+
+    // Zero sockets never reports congestion.
+    let empty = CongestionSignal {
+        sockets: 0,
+        ..tcp_signal(35_000, 24_000, 10_000, 15, 0)
+    };
+    assert!(!empty.standing_queue_congestion());
+}
+
+#[test]
+fn ssh_initial_and_hold_skip_upward_expansion_while_standing_queue_persists() {
+    let queued = tcp_signal(31_000, 24_000, 10_000, 0, 0);
+    let clean = tcp_signal(24_100, 24_000, 10_000, 0, 0);
+    let random_loss = tcp_signal(24_100, 24_000, 10_000, 0, 30);
+
+    // Saturated SSH baseline settles directly in Hold without probing 8 -> 16.
+    let mut policy = Policy::new(8, 8, 64).with_transport(TransportProfile::Ssh);
+    assert_eq!(policy.observe_with_congestion(400.0, Some(queued)), 8);
+    assert_eq!(policy.state, State::Hold);
+    assert!(!policy.startup_doubling);
+
+    // Even once due[Up] elapses, persistent standing queue suppresses upward probes.
+    policy.advance_time(SAMPLE * (PROBE_EVERY + 1) as u32, SAMPLE);
+    assert_eq!(policy.observe_with_congestion(400.0, Some(queued)), 8);
+    assert_eq!(policy.state, State::Hold);
+
+    // Once the queue drains, the next Hold window resumes upward probing.
+    assert!(policy.observe_with_congestion(400.0, Some(clean)) > 8);
+
+    // Random non-congestive loss (no standing queue/ECN) still doubles 8 -> 16.
+    let mut lossy = Policy::new(8, MIN, 64).with_transport(TransportProfile::Ssh);
+    assert_eq!(lossy.observe_with_congestion(100.0, Some(random_loss)), 16);
+
+    // Non-SSH transports are unaffected by SSH standing-queue holding.
+    let mut tcp = Policy::new(8, MIN, 64).with_transport(TransportProfile::Tcp);
+    assert_eq!(tcp.observe_with_congestion(400.0, Some(queued)), 16);
+}
+
+#[test]
+fn congested_inconclusive_ssh_probe_rolls_back_with_ssh_backoff() {
+    let clean = tcp_signal(24_000, 24_000, 10_000, 0, 0);
+    let queued = tcp_signal(36_000, 24_000, 10_000, 0, 0);
+    let mut policy = Policy::new(8, MIN, 64).with_transport(TransportProfile::Ssh);
+    assert_eq!(policy.observe_with_congestion(100.0, Some(clean)), 16);
+    policy.activated();
+    assert_eq!(policy.observe_with_congestion(101.0, Some(queued)), 8);
+    assert_eq!(policy.settled(), 8);
+    assert_eq!(
+        policy.last_congestion_rejection().unwrap().triggers(),
+        vec!["queueing_delay"]
+    );
+    assert_eq!(
+        policy.due[Direction::Up.index()] - policy.tick,
+        UPWARD_BACKOFF_MAX_SSH
+    );
+}
+
+#[test]
+fn congested_ssh_skips_speculative_setup_while_clean_ssh_keeps_early_doubling() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SshDriver {
+        now: Mutex<Instant>,
+        origin: Instant,
+        gate: Arc<Gate>,
+        signal: CongestionSignal,
+        remaining_bytes: u64,
+        rate_bps: f64,
+        steps: AtomicUsize,
+        max_steps: usize,
+        aborted: AtomicBool,
+    }
+    impl WorkSource for SshDriver {
+        fn tuning_work(&self, workers: usize, required_activity: u64, _fc: u64) -> TuningWork {
+            TuningWork {
+                scan_done: true,
+                remaining_bytes: self.remaining_bytes,
+                queued_files: 64,
+                unread_batch_files: 0,
+                unread_batch_bytes: 0,
+                work_units: 64,
+                minimum_split: 4 << 20,
+                workers,
+                activity: self.remaining_bytes,
+                minimum_activity: required_activity,
+                parallel: true,
+                sufficient: self.remaining_bytes >= required_activity,
+            }
+        }
+        fn work_left_for(&self, workers: usize, required_activity: u64, fc: u64) -> bool {
+            self.tuning_work(workers, required_activity, fc).sufficient
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            let step = self.steps.fetch_add(1, Ordering::Relaxed);
+            if step >= self.max_steps {
+                self.aborted.store(true, Ordering::Relaxed);
+                return;
+            }
+            let mut now = self.now.lock().unwrap();
+            *now += timeout;
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+        }
+        fn is_aborted(&self) -> bool {
+            self.aborted.load(Ordering::Relaxed)
+        }
+        fn finished(&self) -> bool {
+            false
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            true
+        }
+        fn abort(&self) {
+            self.aborted.store(true, Ordering::Relaxed);
+        }
+    }
+    impl Meter for SshDriver {
+        fn bytes(&self) -> u64 {
+            let elapsed = self
+                .now
+                .lock()
+                .unwrap()
+                .duration_since(self.origin)
+                .as_secs_f64();
+            (elapsed * self.rate_bps) as u64
+        }
+        fn files(&self) -> u64 {
+            0
+        }
+        fn set_active(&self, n: usize) {
+            if n > 8 {
+                self.aborted.store(true, Ordering::Relaxed);
+            }
+        }
+        fn allows_short_ssh_sample(&self) -> bool {
+            true
+        }
+        fn sample_congestion(&self, _active: usize) -> Option<CongestionSignal> {
+            Some(self.signal)
+        }
+        fn peek_congestion(&self, _active: usize) -> Option<CongestionSignal> {
+            Some(self.signal)
+        }
+    }
+
+    let clean = tcp_signal(24_100, 24_000, 10_000, 0, 0);
+    let congested = tcp_signal(31_000, 24_000, 10_000, 0, 0);
+    // Remaining work (~6.5 s at 500 MB/s = 3.25 GiB) fits short_ssh_setup (5.5 s)
+    // and prepared_ssh_score (5 s), but not a full 2.5 s baseline + 7.5 s probe.
+    let run_case = |signal: CongestionSignal| -> (Vec<usize>, usize) {
+        let origin = Instant::now();
+        let gate = Gate::new(8);
+        for id in 0..8 {
+            gate.mark_ready(id);
+        }
+        *gate.simulated_now.lock().unwrap() = Some(origin);
+        let driver = Arc::new(SshDriver {
+            now: Mutex::new(origin),
+            origin,
+            gate: gate.clone(),
+            signal,
+            remaining_bytes: 3_250_000_000,
+            rate_bps: 500_000_000.0,
+            steps: AtomicUsize::new(0),
+            max_steps: 12, // 3.0 s total simulated time
+            aborted: AtomicBool::new(false),
+        });
+        let spawned = Mutex::new(Vec::new());
+        let policy = run_with_interval(
+            Policy::new(8, MIN, 64).with_transport(TransportProfile::Ssh),
+            gate.clone(),
+            driver.clone(),
+            driver,
+            |id| {
+                spawned.lock().unwrap().push(id);
+                gate.mark_ready(id);
+            },
+            SAMPLE,
+        );
+        (spawned.into_inner().unwrap(), policy.peak)
+    };
+
+    // Uncongested SSH with telemetry still speculatively opens 8..16 and doubles early.
+    let (clean_spawned, clean_peak) = run_case(clean);
+    assert_eq!(clean_spawned, (8..16).collect::<Vec<_>>());
+    assert_eq!(clean_peak, 16);
+
+    // Saturated SSH (standing queueing delay) skips speculative pre-connect and
+    // early doubling, so a medium copy never opens wasted connections.
+    let (cong_spawned, cong_peak) = run_case(congested);
+    assert!(
+        cong_spawned.is_empty(),
+        "congested SSH must not open speculative workers: {cong_spawned:?}"
+    );
+    assert_eq!(cong_peak, 8);
+}
+
+#[test]
+fn pure_ssh_with_congestion_telemetry_still_defers_post_flat_reduction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlatSshDriver {
+        now: Mutex<Instant>,
+        origin: Instant,
+        gate: Arc<Gate>,
+        signal: CongestionSignal,
+        steps: AtomicUsize,
+        aborted: AtomicBool,
+    }
+    impl WorkSource for FlatSshDriver {
+        fn tuning_work(&self, workers: usize, required_activity: u64, _fc: u64) -> TuningWork {
+            let remaining = 20_000_000_000;
+            TuningWork {
+                scan_done: true,
+                remaining_bytes: remaining,
+                queued_files: 64,
+                unread_batch_files: 0,
+                unread_batch_bytes: 0,
+                work_units: 64,
+                minimum_split: 4 << 20,
+                workers,
+                activity: remaining,
+                minimum_activity: required_activity,
+                parallel: true,
+                sufficient: remaining >= required_activity,
+            }
+        }
+        fn work_left_for(&self, workers: usize, required_activity: u64, fc: u64) -> bool {
+            self.tuning_work(workers, required_activity, fc).sufficient
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            // Advance enough simulated ticks for one full 2.5 s window.
+            let step = self.steps.fetch_add(1, Ordering::Relaxed);
+            if step >= 12 {
+                self.aborted.store(true, Ordering::Relaxed);
+                return;
+            }
+            let mut now = self.now.lock().unwrap();
+            *now += timeout;
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+        }
+        fn is_aborted(&self) -> bool {
+            self.aborted.load(Ordering::Relaxed)
+        }
+        fn finished(&self) -> bool {
+            false
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            true
+        }
+        fn abort(&self) {
+            self.aborted.store(true, Ordering::Relaxed);
+        }
+    }
+    impl Meter for FlatSshDriver {
+        fn bytes(&self) -> u64 {
+            let elapsed = self
+                .now
+                .lock()
+                .unwrap()
+                .duration_since(self.origin)
+                .as_secs_f64();
+            (elapsed * 125_000_000.0) as u64
+        }
+        fn files(&self) -> u64 {
+            0
+        }
+        fn set_active(&self, _: usize) {}
+        fn allows_short_ssh_sample(&self) -> bool {
+            true
+        }
+        fn sample_congestion(&self, _: usize) -> Option<CongestionSignal> {
+            Some(self.signal)
+        }
+        fn peek_congestion(&self, _: usize) -> Option<CongestionSignal> {
+            Some(self.signal)
+        }
+    }
+
+    let origin = Instant::now();
+    let gate = Gate::new(8);
+    for id in 0..8 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let mut policy = Policy::new(8, MIN, 64).with_transport(TransportProfile::Ssh);
+    // Simulate a shared-network slowdown during 8 -> 16 that rolled back to 8.
+    assert_eq!(policy.observe(400_000_000.0), 16);
+    policy.activated();
+    assert_eq!(policy.observe(125_000_000.0), 8);
+    policy.activated();
+    assert_eq!(policy.state, State::Hold);
+    let due_down_before = policy.due[Direction::Down.index()];
+    let due_up_before = policy.due[Direction::Up.index()];
+    assert!(due_down_before < due_up_before);
+
+    let driver = Arc::new(FlatSshDriver {
+        now: Mutex::new(origin),
+        origin,
+        gate: gate.clone(),
+        signal: tcp_signal(24_100, 24_000, 10_000, 0, 0),
+        steps: AtomicUsize::new(0),
+        aborted: AtomicBool::new(false),
+    });
+    let after = run_with_interval(policy, gate, driver.clone(), driver, |_| {}, SAMPLE);
+    // Even with Some(congestion) telemetry present, pure SSH must keep
+    // deferring the downward probe until due[Up] instead of dropping to 6.
+    assert_eq!(after.n, 8);
+    assert!(after.due[Direction::Down.index()] >= due_up_before);
+}

@@ -263,11 +263,19 @@ impl Worker {
                 self.progress
                     .observations
                     .register_tcp_socket(self.id, socket);
+            } else if let Some(socket) = self.src.ssh_socket() {
+                self.progress
+                    .observations
+                    .register_ssh_socket(self.id, socket);
             }
             if let Some(socket) = self.dst.tcp_socket() {
                 self.progress
                     .observations
                     .register_tcp_socket(self.id, socket);
+            } else if let Some(socket) = self.dst.ssh_socket() {
+                self.progress
+                    .observations
+                    .register_ssh_socket(self.id, socket);
             }
             // A prepared connection has sent its helper configuration before
             // the tuner can activate it or use its setup time as a forecast.
@@ -620,6 +628,10 @@ impl Worker {
                     self.progress
                         .observations
                         .register_tcp_socket(self.id, socket);
+                } else if let Some(socket) = new.ssh_socket() {
+                    self.progress
+                        .observations
+                        .register_ssh_socket(self.id, socket);
                 }
                 let old = if source { &mut self.src } else { &mut self.dst };
                 std::mem::replace(old, new).detach();

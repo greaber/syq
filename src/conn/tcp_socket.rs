@@ -127,29 +127,32 @@ pub(super) fn connect_tcp_stream(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            &mut info as *mut _ as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if result != 0 {
+pub(super) fn tcp_info_from_bytes(bytes: &[u8]) -> Option<TcpSocketStats> {
+    if bytes.is_empty() {
         return None;
     }
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let copy_len = bytes.len().min(std::mem::size_of::<libc::tcp_info>());
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (&mut info as *mut libc::tcp_info).cast::<u8>(),
+            copy_len,
+        );
+    }
+    Some(tcp_info_to_stats(&info, copy_len))
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_info_to_stats(info: &libc::tcp_info, len: usize) -> TcpSocketStats {
     macro_rules! field {
         ($name:ident, $value:expr) => {
-            ((len as usize)
-                >= std::mem::offset_of!(libc::tcp_info, $name) + std::mem::size_of_val(&info.$name))
+            (len >= std::mem::offset_of!(libc::tcp_info, $name)
+                + std::mem::size_of_val(&info.$name))
             .then(|| $value)
         };
     }
-    Some(TcpSocketStats {
+    TcpSocketStats {
         congestion_control: None,
         bytes_sent: field!(tcpi_bytes_sent, info.tcpi_bytes_sent),
         bytes_retransmitted: field!(tcpi_bytes_retrans, info.tcpi_bytes_retrans),
@@ -172,7 +175,26 @@ pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
             tcpi_bytes_received,
             info.tcpi_bytes_acked + info.tcpi_bytes_received
         ),
-    })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tcp_socket_info(stream: &TcpStream) -> Option<TcpSocketStats> {
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            &mut info as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    Some(tcp_info_to_stats(&info, len as usize))
 }
 
 #[cfg(target_os = "linux")]

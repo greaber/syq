@@ -951,6 +951,9 @@ impl crate::tune::Meter for Progress {
     fn sample_congestion(&self, active: usize) -> Option<crate::tune::CongestionSignal> {
         self.observations.sample_congestion(active)
     }
+    fn peek_congestion(&self, active: usize) -> Option<crate::tune::CongestionSignal> {
+        self.observations.peek_congestion(active)
+    }
     fn reset_congestion(&self) {
         self.observations.reset_congestion_window();
     }

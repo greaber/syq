@@ -31,6 +31,7 @@ mod blocked_port;
 mod kept_login;
 pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
+mod ssh_socket;
 mod tcp_socket;
 mod udp;
 mod udp_or_tcp;
@@ -42,6 +43,9 @@ use bootstrap::*;
 pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use ssh_socket::resolve_pid_for_test;
+pub(crate) use ssh_socket::{DiagError, NetlinkDiag, SshTcpSocket};
 pub(crate) use tcp_socket::*;
 pub(crate) use udp::{Replaceable, UdpRoute};
 
@@ -74,6 +78,12 @@ pub trait Conn: Send {
     /// Weak handle to the underlying TCP data socket when this connection uses
     /// direct TCP transport. Returns `None` for local and SSH transports.
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
+        None
+    }
+    /// Weak handle to the underlying SSH client TCP socket metadata when this
+    /// connection carries data over SSH on Linux. Returns `None` for local,
+    /// direct TCP/UDP, and unsupported platforms.
+    fn ssh_socket(&self) -> Option<std::sync::Weak<SshTcpSocket>> {
         None
     }
     fn observe(
@@ -977,6 +987,7 @@ pub struct RemoteConn {
     dead: bool,
     peer: Option<PeerInfo>,
     data_socket: Option<DataSocket>,
+    ssh_socket: Option<std::sync::Arc<SshTcpSocket>>,
     /// For one over UDP, or in place of one.
     udp: Option<Replaceable>,
     named_socket: Option<std::os::unix::net::UnixStream>,
@@ -1270,6 +1281,7 @@ impl RemoteConn {
             write_stream: None,
             peer: None,
             data_socket: None,
+            ssh_socket: None,
             udp: None,
             named_socket: None,
             multiplexed_ssh: false,
@@ -1671,6 +1683,9 @@ impl Conn for RemoteConn {
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
         let stream = self.data_socket.as_ref()?.tcp()?;
         Some(std::sync::Arc::downgrade(stream))
+    }
+    fn ssh_socket(&self) -> Option<std::sync::Weak<SshTcpSocket>> {
+        self.ssh_socket.as_ref().map(std::sync::Arc::downgrade)
     }
     fn observe(
         &mut self,
@@ -4702,17 +4717,47 @@ impl RemoteSpec {
             write_stream: None,
             peer: None,
             data_socket: transport.data_socket,
+            ssh_socket: None,
             udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
             own_ssh: transport.own_ssh,
             detached: false,
         };
-        let conn = finish(hello(conn, compress, transport.token, role))?;
+        let is_control = matches!(role, ConnectionRole::Control);
+        let mut conn = finish(hello(conn, compress, transport.token, role))?;
         // Authenticate within the fixed handshake deadline even at tiny caps.
         handshake.store(false, std::sync::atomic::Ordering::Release);
         self.record_peer(&conn);
+        if !self.local_process && conn.data_socket.is_none() {
+            conn.ssh_socket = self.resolve_ssh_socket(&conn, is_control);
+        }
         Ok(conn)
+    }
+
+    fn resolve_ssh_socket(
+        &self,
+        conn: &RemoteConn,
+        is_control: bool,
+    ) -> Option<std::sync::Arc<SshTcpSocket>> {
+        if let Some(pid) = conn.child.as_ref().map(Child::id) {
+            if let Some(socket) = ssh_socket::resolve_pid(pid) {
+                if is_control && !conn.multiplexed_ssh {
+                    if let Some(mux) = &self.ssh_multiplexer {
+                        mux.note_master_socket(pid, socket);
+                    }
+                }
+                return Some(std::sync::Arc::new(socket));
+            }
+        }
+        if conn.multiplexed_ssh || is_control {
+            return self
+                .ssh_multiplexer
+                .as_ref()
+                .and_then(|mux| mux.master_tcp_socket())
+                .map(std::sync::Arc::new);
+        }
+        None
     }
 }
 
