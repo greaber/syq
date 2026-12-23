@@ -694,11 +694,277 @@ fn mv_keeps_entries_added_to_the_sources_during_the_copy() {
         assert_eq!(read(&source("tree/later/added")), b"added");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("kept 2 entries added or replaced in the sources during the move")
+            stderr
+                .contains("kept 2 entries added, replaced or moved in the sources during the move")
                 && stderr.contains("tree/added")
                 && stderr.contains("tree/later/added"),
             "remote={remote}: {stderr}"
         );
+    }
+}
+
+/// The removal takes only what the copy has copied: not what was away while the
+/// copy looked for its sources and is back when they are removed, although it was
+/// there when the move began, and not a file that another one stood in for.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_entries_that_the_copy_has_not_copied() {
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let home = t.s("remote-home");
+        let source = |path: &str| {
+            if remote {
+                t.path(&format!("remote-home/{path}"))
+            } else {
+                t.path(path)
+            }
+        };
+        let away = ["later/file", "later/directory"];
+        let replaced = ["alike", "longer", "briefly"];
+        for file in ["a", "later/stays", "later/file", "later/directory/inside"]
+            .iter()
+            .chain(&replaced)
+        {
+            write(&source(&format!("tree/{file}")), file.as_bytes());
+        }
+        fs::create_dir(source("aside")).unwrap();
+        fs::create_dir(source("aside/later")).unwrap();
+        let leave = |path: &str| {
+            let from = source(&format!("tree/{path}"));
+            fs::rename(from, source(&format!("aside/{path}"))).unwrap();
+        };
+        let come_back = |path: &str| {
+            let to = source(&format!("tree/{path}"));
+            fs::rename(source(&format!("aside/{path}")), to).unwrap();
+        };
+        // A destination that exists makes even a local move copy.
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let mut args = vec!["mv"];
+        if remote {
+            args.extend(["--from", "fake", "-C", &home]);
+        }
+        let dest = t.s("dest");
+        args.extend(["--src-dir", "tree", "--into", &dest]);
+        let mut command = if remote {
+            remote_verb(&t, &args)
+        } else {
+            verb(&t, &args)
+        };
+        let scan = (t.path("scan-ready"), t.path("scan-continue"));
+        let recheck = (t.path("recheck-ready"), t.path("recheck-continue"));
+        let removal = (t.path("removal-ready"), t.path("removal-continue"));
+        let mut child = command
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &scan.0)
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &scan.1)
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &recheck.0)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &recheck.1)
+            .env("SYQ_TEST_HOLD_MOVE_REMOVAL", "removal")
+            .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &removal.0)
+            .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &removal.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The move has listed everything. The copy has found the files in
+        // `tree`, and waits before it reads `tree/later` and copies any.
+        wait_for_confinement_marker(&mut child, &scan.0, "source scan of later");
+        away.iter().for_each(|path| leave(path));
+        for (path, contents) in replaced.iter().zip(["other", "another file", "another"]) {
+            let was = fs::metadata(source(&format!("tree/{path}"))).unwrap();
+            leave(path);
+            let stand_in = source(&format!("tree/{path}"));
+            write(&stand_in, contents.as_bytes());
+            // Two of them look the same but for their identity.
+            if contents.len() == path.len() {
+                let stand_in = fs::File::options().write(true).open(stand_in).unwrap();
+                stand_in.set_modified(was.modified().unwrap()).unwrap();
+            }
+        }
+        release_confinement_barrier(&scan.1);
+        // This one is back before the copy checks what it has read.
+        wait_for_confinement_marker(&mut child, &recheck.0, "source recheck");
+        come_back("briefly");
+        release_confinement_barrier(&recheck.1);
+        wait_for_confinement_marker(&mut child, &removal.0, "removal");
+        for path in away.iter().chain(&["alike", "longer"]) {
+            come_back(path);
+        }
+        release_confinement_barrier(&removal.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+
+        for (path, copied) in [
+            ("a", "a"),
+            ("later/stays", "later/stays"),
+            ("alike", "other"),
+            ("longer", "another file"),
+            ("briefly", "briefly"),
+        ] {
+            let copy = read(&t.path(&format!("dest/tree/{path}")));
+            assert_eq!(copy, copied.as_bytes(), "remote={remote}: {path}");
+        }
+        for path in away {
+            assert!(!t.path(&format!("dest/tree/{path}")).exists());
+        }
+        for path in ["a", "later/stays", "briefly"] {
+            assert!(!source(&format!("tree/{path}")).exists(), "{path}");
+        }
+        let kept = ["later/file", "later/directory/inside", "alike", "longer"];
+        for file in kept {
+            assert_eq!(read(&source(&format!("tree/{file}"))), file.as_bytes());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("kept 4 entries")
+                && away
+                    .iter()
+                    .chain(&["alike", "longer"])
+                    .all(|path| stderr.contains(&format!("tree/{path}"))),
+            "remote={remote}: {stderr}"
+        );
+        // Reading a file, or linking it, is no reason to read it again.
+        let retries = stderr.matches("changed during transfer, retrying").count();
+        assert_eq!(retries, replaced.len(), "remote={remote}: {stderr}");
+    }
+}
+
+/// Other names of a file can come and go elsewhere, as when old snapshots are
+/// removed. The file is not read again for that, however often it happens.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_does_not_mind_other_links_of_its_files() {
+    for removes in [true, false] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        fs::hard_link(t.path("tree/file"), t.path("other")).unwrap();
+        // It exists already, so the move has to copy.
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let recheck = (t.path("recheck-ready"), t.path("recheck-continue"));
+        let mut child = verb(&t, &["mv", "tree", "--into", "dest"])
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &recheck.0)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &recheck.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &recheck.0, "source recheck");
+        if removes {
+            fs::remove_file(t.path("other")).unwrap();
+        } else {
+            fs::hard_link(t.path("other"), t.path("another")).unwrap();
+        }
+        release_confinement_barrier(&recheck.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert!(!stderr_of(&output).contains("retrying"), "{output:?}");
+        assert_eq!(read(&t.path("dest/tree/file")), b"file");
+        assert!(!t.path("tree").exists());
+    }
+}
+
+/// A directory whose contents a source selects stays where it is. If another
+/// source selects the directory as well, that has to have found it.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_a_directory_that_only_its_contents_were_copied_from() {
+    for away in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        write(&t.path("tree/sub/inside"), b"inside");
+        // It exists already, so the move has to copy.
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let args = ["mv", "--src-dir", "tree", "--srcs-in", "tree/sub"];
+        let resolved = (t.path("resolved-ready"), t.path("resolved-continue"));
+        let copied = (t.path("copied-ready"), t.path("copied-continue"));
+        let mut child = verb(&t, &[&args[..], &["--into", "dest"]].concat())
+            .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &resolved.0)
+            .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &resolved.1)
+            .env("SYQ_TEST_FINALIZATION_READY_FILE", &copied.0)
+            .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &copied.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &resolved.0, "opening of the sources");
+        if away {
+            fs::rename(t.path("tree/sub"), t.path("aside")).unwrap();
+        }
+        release_confinement_barrier(&resolved.1);
+        wait_for_confinement_marker(&mut child, &copied.0, "end of the copy");
+        if away {
+            fs::rename(t.path("aside"), t.path("tree/sub")).unwrap();
+        }
+        release_confinement_barrier(&copied.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+
+        assert_eq!(read(&t.path("dest/tree/file")), b"file");
+        assert_eq!(read(&t.path("dest/inside")), b"inside");
+        assert_eq!(t.path("dest/tree/sub").exists(), !away);
+        assert!(!t.path("tree/file").exists());
+        assert_eq!(t.path("tree/sub").exists(), away, "{}", stderr_of(&output));
+    }
+}
+
+/// A link that the copy follows is removed as the copy found it. If another one
+/// stood in for it then, what it leads to was not copied, and it stays.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_a_followed_link_that_another_stood_in_for() {
+    use std::os::unix::fs::symlink;
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let home = t.s(if remote { "remote-home" } else { "" });
+        let source = |path: &str| Path::new(&home).join(path);
+        for name in ["one", "two", "three"] {
+            write(&source(name), name.as_bytes());
+        }
+        symlink("one", source("link")).unwrap();
+        symlink("three", source("other")).unwrap();
+        let dest = t.s("dest");
+        let mut args = vec!["mv"];
+        if remote {
+            args.extend(["--from", "fake"]);
+        }
+        args.extend(["-C", &home, "--follow-src", "--srcs", "link", "other"]);
+        args.extend(["--into", &dest]);
+        let mut command = if remote {
+            remote_verb(&t, &args)
+        } else {
+            verb(&t, &args)
+        };
+        let listing = (t.path("listing-ready"), t.path("listing-continue"));
+        let copied = (t.path("copied-ready"), t.path("copied-continue"));
+        let mut child = command
+            .env("SYQ_TEST_HOLD_MOVE_REMOVAL", "listing")
+            .env("SYQ_TEST_MOVE_REMOVAL_READY_FILE", &listing.0)
+            .env("SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE", &listing.1)
+            .env("SYQ_TEST_FINALIZATION_READY_FILE", &copied.0)
+            .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &copied.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &listing.0, "listing of the sources");
+        fs::rename(source("link"), source("aside")).unwrap();
+        symlink("two", source("link")).unwrap();
+        release_confinement_barrier(&listing.1);
+        wait_for_confinement_marker(&mut child, &copied.0, "end of the copy");
+        fs::rename(source("aside"), source("link")).unwrap();
+        release_confinement_barrier(&copied.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+
+        assert_eq!(read(&t.path("dest/link")), b"two");
+        assert_eq!(read(&t.path("dest/other")), b"three");
+        assert_eq!(fs::read_link(source("link")).unwrap(), Path::new("one"));
+        assert!(fs::symlink_metadata(source("other")).is_err());
+        for name in ["one", "two", "three"] {
+            assert_eq!(read(&source(name)), name.as_bytes());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("kept 1 entry"), "remote={remote}: {stderr}");
     }
 }
 
@@ -1692,6 +1958,42 @@ fn mv_keeps_requested_hard_links_across_mounts() {
     assert_output_ok(&output);
     assert_eq!(inode(&t.path("dest/first")), inode(&t.path("dest/last")));
     assert_eq!(read(&t.path("dest/last")), b"linked");
+}
+
+/// The copy reads only one name of a file with several, and links the others to
+/// that, unless they are linked at the destination already. All of them go.
+#[test]
+fn mv_removes_every_name_of_a_hard_linked_file() {
+    for there in [&[][..], &["a", "b"], &["a", "b", "sub/c"], &["sub/c"]] {
+        for contents in ["linked", "old"] {
+            let t = Tmp::new();
+            let names = ["a", "b", "sub/c"];
+            write(&t.path("tree/a"), b"linked");
+            fs::create_dir(t.path("tree/sub")).unwrap();
+            for name in &names[1..] {
+                fs::hard_link(t.path("tree/a"), t.path(&format!("tree/{name}"))).unwrap();
+            }
+            fs::create_dir_all(t.path("dest/tree/sub")).unwrap();
+            if let Some((first, others)) = there.split_first() {
+                let first = t.path(&format!("dest/tree/{first}"));
+                write(&first, contents.as_bytes());
+                for name in others {
+                    fs::hard_link(&first, t.path(&format!("dest/tree/{name}"))).unwrap();
+                }
+            }
+            let args = ["mv", "tree", "--into", "dest", "--copy-metadata=hardlinks"];
+            let output = verb(&t, &args).run().unwrap();
+            assert_output_ok(&output);
+
+            let left = fs::symlink_metadata(t.path("tree"));
+            assert!(left.is_err(), "{there:?}: {}", stderr_of(&output));
+            for name in names {
+                let moved = t.path(&format!("dest/tree/{name}"));
+                assert_eq!(read(&moved), b"linked", "{there:?} {contents}: {name}");
+                assert_eq!(inode(&moved), inode(&t.path("dest/tree/a")), "{name}");
+            }
+        }
+    }
 }
 
 /// When a rename after a merge is denied, nothing is removed. Moving the

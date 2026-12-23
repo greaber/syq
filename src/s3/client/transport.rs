@@ -10,7 +10,7 @@
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
-//! bounds how long a response takes.
+//! bounds how long a response takes, except for that to an upload.
 use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -45,6 +45,7 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
@@ -109,6 +110,14 @@ fn keep_little_unsent(stream: &TcpStream) {
     #[cfg(not(target_os = "linux"))]
     let _ = stream;
 }
+
+/// The system asks the other end for a sign of life this often while there is nothing to
+/// send, and ends the connection after so many times in vain, a quarter of an hour. Linux
+/// normally tries to send something for about as long. A connection can die without
+/// notice, as when a laptop changes networks, and an upload would then wait for its answer
+/// for good.
+const ASKS_EVERY: Duration = Duration::from_secs(30);
+const ASKS: u32 = 30;
 
 #[derive(Clone, Debug)]
 struct Transport {
@@ -327,6 +336,9 @@ impl Service<http::Uri> for Tcp {
         connector.set_nodelay(true);
         // `connect_to` handles both kinds of addresses.
         connector.enforce_http(false);
+        connector.set_keepalive(Some(ASKS_EVERY));
+        connector.set_keepalive_interval(Some(ASKS_EVERY));
+        connector.set_keepalive_retries(Some(ASKS));
         let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
         let (short_of_memory, turn) = (self.short_of_memory, self.turn.clone());
         Box::pin(async move {
