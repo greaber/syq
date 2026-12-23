@@ -101,7 +101,8 @@ impl Server {
     fn with_source(fault: &'static str, source: Option<&Path>) -> Self {
         let source = source.map(Arc::<Path>::from);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        if fault.starts_with("held-up") {
+        let changes = ["file-body-shrink", "file-body-change"];
+        if fault.starts_with("held-up") || changes.iter().any(|case| fault.starts_with(case)) {
             held_up::keep_buffers_small(&listener);
         }
         listener.set_nonblocking(true).unwrap();
@@ -3223,7 +3224,10 @@ fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {
             .spawn_guarded()
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while recorded_parts(temp.path()).is_empty() {
+        // The server holds the first request for the other part. That must not be the
+        // one of the rerun.
+        let held = || server.gate.0.load(Ordering::SeqCst);
+        while recorded_parts(temp.path()).is_empty() || !held() {
             assert!(std::time::Instant::now() < deadline, "not recorded");
             thread::sleep(Duration::from_millis(5));
         }
