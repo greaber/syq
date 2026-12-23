@@ -2298,11 +2298,20 @@ fn a_count_that_became_far_slower_in_a_copy_is_searched_again_and_dropped() {
 
     // Storage that only paused is as fast as before.
     let mut paused = policy.clone();
-    paused.search_again();
+    paused.search_again(true);
     assert_eq!(paused.check_remembered(9., speed(3e6, 700.)), Some(9.));
     assert_eq!(paused.n, 128);
+    // A search that was due anyway keeps the best speed in mind. After one
+    // for a slowdown, only a further one starts another.
+    for (slowdown, again) in [(false, true), (true, false)] {
+        let mut kept = policy.clone();
+        kept.search_again(slowdown);
+        kept.settle(speed(1.1e6, 300.));
+        kept.state = State::Hold;
+        assert_eq!(kept.became_slow(&slow), again);
+    }
     // Two low scores drop the count.
-    policy.search_again();
+    policy.search_again(true);
     for workers in [128, START_LOCAL] {
         assert_eq!(policy.check_remembered(1., slow), None);
         assert_eq!(policy.n, workers);

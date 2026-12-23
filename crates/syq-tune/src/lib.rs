@@ -855,12 +855,16 @@ impl Policy {
     /// Start over from the active count, judged by its next files, by
     /// doubling or halving it, or from the usual one if this one no longer
     /// delivers what it did.
-    fn search_again(&mut self) {
+    fn search_again(&mut self, became_slow: bool) {
         self.first_files = true;
         self.state = State::Initial;
         self.startup_doubling = true;
         self.local_discovery = true;
-        self.remembered = self.found.take();
+        self.remembered = self.found.clone();
+        if became_slow {
+            // If the count stays all the same, this is its speed from now on.
+            self.found = None;
+        }
         self.points.clear();
         self.fails = [0; 2];
     }
@@ -2230,7 +2234,7 @@ pub fn run_with_interval<S: WorkSource>(
                 && gate.measurement_ready(active)
                 && first_files::still_slow(gate.now(), slow)
             {
-                policy.search_again();
+                policy.search_again(false);
                 first_files = Some(FirstFiles::new(gate.now(), delivered()));
             }
             if first_files.is_some() {
@@ -2491,7 +2495,7 @@ pub fn run_with_interval<S: WorkSource>(
                 let slow = (sched.slow_reads())
                     .is_some_and(|slow| first_files::slow_within(gate.now(), slow, time));
                 if slow && next_search.is_some() && policy.became_slow(&observations.scored) {
-                    policy.search_again();
+                    policy.search_again(true);
                     first_files = Some(FirstFiles::new(gate.now(), delivered()));
                     next_search = None;
                     continue;
