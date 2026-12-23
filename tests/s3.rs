@@ -43,6 +43,9 @@ mod recovery;
 #[path = "s3/file_body.rs"]
 mod file_body;
 
+#[path = "s3/held_up.rs"]
+mod held_up;
+
 #[path = "s3/directory_permissions.rs"]
 mod directory_permissions;
 
@@ -402,6 +405,18 @@ fn serve(
             first.split_whitespace().nth(1).unwrap(),
             &headers,
             &gate,
+        );
+        return;
+    }
+    if fault.starts_with("held-up-") {
+        held_up::serve(
+            &mut socket,
+            fault,
+            method,
+            first.split_whitespace().nth(1).unwrap(),
+            &headers,
+            &gate,
+            source,
         );
         return;
     }

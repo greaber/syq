@@ -448,6 +448,14 @@ impl Progress {
             .saturating_sub(self.bytes_in_unchanged_files.load(Relaxed))
     }
 
+    /// Planned bytes neither copied nor found unchanged so far.
+    pub(crate) fn bytes_left(&self) -> u64 {
+        self.bytes_total
+            .load(Relaxed)
+            .saturating_sub(self.bytes_done.load(Relaxed))
+            .saturating_sub(self.bytes_unchanged.load(Relaxed))
+    }
+
     pub fn add_bytes(&self, n: u64) {
         let done = self.bytes_done.fetch_add(n, Relaxed).saturating_add(n);
         self.tuning_high_water.fetch_max(done, Relaxed);
