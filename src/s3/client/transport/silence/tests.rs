@@ -11,7 +11,9 @@ enum System {
     /// Tells what is not confirmed, of which there is some.
     Confirmations,
     /// The same, when all is confirmed.
-    Unknown,
+    Confirmed,
+    /// The same, when the other end has no room for more.
+    Full,
 }
 /// A stream that takes 1000 bytes and then has no more room. What it brings, and what
 /// the system tells of it, is up to the test.
@@ -24,8 +26,9 @@ struct State {
     heard: Instant,
     unconfirmed: u64,
     answered: bool,
-    /// Whether something is on its way to the other end.
+    /// Whether something is on its way to the other end, and whether it owes an answer.
     sends: bool,
+    owes: bool,
 }
 impl Fake {
     fn new(system: System) -> Self {
@@ -37,6 +40,7 @@ impl Fake {
             unconfirmed: 0,
             answered: false,
             sends: true,
+            owes: true,
         })))
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -60,7 +64,7 @@ impl Write for Fake {
             return Poll::Pending;
         }
         state.room -= taken;
-        if state.system != System::Unknown {
+        if state.system != System::Confirmed {
             state.unconfirmed += taken as u64;
         }
         Poll::Ready(Ok(taken))
@@ -88,8 +92,15 @@ impl Tell for Fake {
     fn tell(&self) -> Told {
         let state = self.state();
         match state.system {
-            System::Packets => Told::Packet(state.heard.elapsed(), state.sends),
-            _ => Told::Unconfirmed(state.unconfirmed),
+            System::Packets => Told::Packet {
+                ago: state.heard.elapsed(),
+                owes: state.owes,
+                sends: state.sends,
+            },
+            system => Told::Unconfirmed {
+                bytes: state.unconfirmed,
+                room: system != System::Full,
+            },
         }
     }
     fn from(&self) -> Option<IpAddr> {
@@ -199,6 +210,26 @@ async fn a_dead_connection_ends() {
     }
 }
 
+/// Long silence is fine while nothing is owed. If that is so at a single look, there was
+/// just no time yet for the answer.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_owes_nothing_goes_on() {
+    let (service, stream) = (Service::new(), Fake::new(System::Packets));
+    stream.state().owes = false;
+    let mut waiting = tokio::spawn(until_it_ends(service.connect(&stream), false));
+    assert!(tokio::time::timeout(LONG, &mut waiting).await.is_err());
+    let _new = service.connect(&Fake::new(System::Packets));
+    stream.state().owes = true;
+    sleep(LOOK).await;
+    stream.state().owes = false;
+    assert!(tokio::time::timeout(LONG, &mut waiting).await.is_err());
+
+    stream.state().owes = true;
+    let dead = Instant::now();
+    waiting.await.unwrap();
+    assert!((MINUTE - LOOK..=MINUTE + LOOK).contains(&dead.elapsed()));
+}
+
 /// If the network is away for a while, connections wait for it. Then they have as much
 /// time to go on, up to two minutes, unless this end has another address now.
 #[tokio::test(start_paused = true)]
@@ -301,29 +332,46 @@ async fn only_connections_from_before_show_that_the_path_works() {
 #[tokio::test(start_paused = true)]
 async fn a_connection_shares_the_fate_of_others_if_nothing_is_known() {
     let seconds = Duration::from_secs;
-    for (from, made, answered, ends) in [
-        (1, seconds(0), None, true),
-        (2, seconds(0), None, false),
-        (1, seconds(15), None, false),
-        (1, seconds(0), Some(seconds(50)), false),
-    ] {
-        let (service, unknown) = (Service::new(), Fake::new(System::Unknown));
-        unknown.state().from = from;
-        let dead = service.connect(&Fake::new(System::Confirmations));
-        let mut dead = tokio::spawn(until_it_ends(dead, false));
-        sleep(made).await;
-        let mut waiting = tokio::spawn(until_it_ends(service.connect(&unknown), false));
-        if let Some(answered) = answered {
-            sleep(answered).await;
-            unknown.state().answered = true;
-        }
-        // That is from before, and shows that the path works.
-        let longer = answered.unwrap_or_default();
-        assert!((&mut dead).await.unwrap() <= longer + MINUTE + 3 * LOOK);
-        let soon = tokio::time::timeout(LOOK, &mut waiting).await;
-        assert_eq!(soon.is_ok(), ends, "{from} {made:?} {answered:?}");
-        if !ends {
-            assert!(tokio::time::timeout(LONG, waiting).await.is_err());
+    for system in [System::Confirmed, System::Full] {
+        for (from, made, answered, ends) in [
+            (1, seconds(0), None, true),
+            // They look at different times.
+            (1, seconds(3), None, true),
+            (2, seconds(0), None, false),
+            (1, seconds(15), None, false),
+            (1, seconds(0), Some(seconds(17)), false),
+            (1, seconds(0), Some(seconds(50)), false),
+        ] {
+            let (service, unknown) = (Service::new(), Fake::new(system));
+            unknown.state().from = from;
+            let stream = Fake::new(System::Confirmations);
+            let mut dead = tokio::spawn(until_it_ends(service.connect(&stream), false));
+            tokio::spawn({
+                let unknown = unknown.clone();
+                async move {
+                    sleep(seconds(5)).await;
+                    stream.hear();
+                    unknown.hear();
+                    if let Some(answered) = answered {
+                        sleep(answered - seconds(5)).await;
+                        unknown.state().answered = true;
+                    }
+                }
+            });
+            sleep(made).await;
+            let mut waiting = tokio::spawn(until_it_ends(service.connect(&unknown), false));
+            // That is from before, and shows that the path works.
+            let longer = answered.unwrap_or_default();
+            assert!((&mut dead).await.unwrap() <= longer + MINUTE + 3 * LOOK);
+            let soon = tokio::time::timeout(2 * LOOK, &mut waiting).await;
+            assert_eq!(
+                soon.is_ok(),
+                ends,
+                "{system:?} {from} {made:?} {answered:?}"
+            );
+            if !ends {
+                assert!(tokio::time::timeout(LONG, waiting).await.is_err());
+            }
         }
     }
 }
@@ -362,51 +410,54 @@ async fn linux_tells_since_when_nothing_was_heard() {
     if !crate::test_support::in_own_network(name) {
         return;
     }
-    let told = |stream: &TokioIo<TcpStream>| match stream.tell() {
-        Told::Packet(ago, sends) => (ago, sends),
-        told => panic!("{told:?}"),
-    };
-    for sends in [false, true] {
+    let seconds = Duration::from_secs;
+    for part in [false, true] {
         let (stream, other_end) = connected().await;
-        let begun = Instant::now();
-        while begun.elapsed() < Duration::from_secs(2) {
-            let (ago, sends) = told(&stream);
-            // An answer may take a moment.
-            assert!(ago < Duration::from_millis(500) && !sends);
-            sleep(Duration::from_millis(20)).await;
+        let told = || match stream.tell() {
+            Told::Packet { ago, owes, sends } => (ago, owes, sends),
+            told => panic!("{told:?}"),
+        };
+        // It is asked every second, and answers. That may take a moment.
+        for _ in 0..3 {
+            sleep(seconds(1)).await;
+            until(|| matches!(told(), (ago, false, false) if ago < seconds(2))).await;
         }
         crate::test_support::drop_all(&other_end);
-        if sends {
+        if part {
             stream.inner().try_write(b"part").unwrap();
         }
-        until(|| told(&stream).0 > Duration::from_secs(2)).await;
-        assert_eq!(told(&stream).1, sends);
+        until(|| matches!(told(), (ago, true, sends) if ago > seconds(2) && sends == part)).await;
     }
 }
 
-/// It does not tell whether the other end is there while there is nothing to confirm.
+/// It does not tell whether the other end is there while there is nothing to confirm, or
+/// no room for more.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_tells_what_is_not_confirmed() {
     use std::io::{Read as _, Write as _};
     let (stream, mut other_end) = connected().await;
-    let unconfirmed = || match stream.tell() {
-        Told::Unconfirmed(bytes) => bytes,
+    let told = || match stream.tell() {
+        Told::Unconfirmed { bytes, room } => (bytes, room),
         told => panic!("{told:?}"),
     };
-    assert_eq!(unconfirmed(), 0);
+    assert_eq!(told(), (0, true));
     stream.inner().writable().await.unwrap();
     let mut written = 0;
     while let Ok(bytes) = stream.inner().try_write(&[0; 1 << 16]) {
         written += bytes;
     }
-    // Until the other end has no more room.
+    until(|| !told().1).await;
+    // What fits in the rest of the room comes a moment later.
+    sleep(Duration::from_secs(1)).await;
+    let full = told();
+    assert!(
+        full.0 > 0 && full.0 < written as u64 && !full.1,
+        "{full:?} of {written}"
+    );
     sleep(Duration::from_millis(500)).await;
-    let full = unconfirmed();
-    assert!(full > 0 && full < written as u64, "{full} of {written}");
-    sleep(Duration::from_millis(500)).await;
-    assert_eq!(unconfirmed(), full);
+    assert_eq!(told(), full);
     other_end.write_all(b"answer").unwrap();
     other_end.read_exact(&mut vec![0; written]).unwrap();
-    until(|| unconfirmed() == 0).await;
+    until(|| told() == (0, true)).await;
 }

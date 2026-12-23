@@ -12,6 +12,8 @@ const PARTS: usize = 12;
 const STUCK: usize = 5;
 /// For how long, unless it comes again.
 const HELD: Duration = Duration::from_secs(20);
+/// For how long a service only pauses. A dead connection would end in half the time.
+const PAUSED: Duration = Duration::from_secs(5);
 /// The size of a file that is read slowly. Buffers may take a few megabytes at once.
 const SLOW: u64 = 32 << 20;
 
@@ -130,14 +132,14 @@ pub(super) fn serve(
             let part = target.split("partNumber=").nth(1).unwrap();
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
             let held = stuck(part, gate);
-            if held {
-                // Elsewhere, a service that does not read cannot be told from one
-                // that is gone.
+            // The connection takes what fits in its buffers.
+            if held && fault == "held-up-paused" {
+                thread::sleep(PAUSED);
+            } else if held {
                 #[cfg(target_os = "linux")]
                 if fault == "held-up-dead" {
                     own_network::drop_all(socket);
                 }
-                // The connection takes what fits in its buffers.
                 hold(gate);
             }
             let mut body = vec![0; headers["content-length"].parse().unwrap()];
@@ -155,7 +157,8 @@ pub(super) fn serve(
             socket.read_exact(&mut parts).unwrap();
             let parts = String::from_utf8(parts).unwrap();
             assert_eq!(parts.matches("<PartNumber>").count(), PARTS, "{parts}");
-            assert!(!parts.contains("-held"), "{parts}");
+            let held = parts.contains("-held");
+            assert_eq!(held, fault == "held-up-paused", "{parts}");
             xml(
                 socket,
                 "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>",
@@ -194,19 +197,12 @@ fn a_request_stuck_on_its_connection_goes_again() {
     }
 }
 
-/// The other end of a connection is gone, as after a change of networks. Then its part
-/// is sent again on another one. With a fixed number of requests, being slower than the
-/// others would not be enough.
-#[test]
-fn a_part_on_a_dead_connection_goes_again() {
-    #[cfg(target_os = "linux")]
-    if !own_network::in_own_network("held_up::a_part_on_a_dead_connection_goes_again") {
-        return;
-    }
+/// Upload with a fixed number of requests. Then a part does not go again only because it
+/// is slower than the others. Returns whether it did.
+fn a_part_goes_again(fault: &'static str) -> bool {
     let temp = crate::test_support::tempdir().unwrap();
     std::fs::write(temp.path().join("file"), data(0, PARTS * PART)).unwrap();
-    let server = Server::start("held-up-dead");
-    let started = std::time::Instant::now();
+    let server = Server::start(fault);
     let output = server
         .command_with_part_size(temp.path(), 5, false)
         .env("SYQ_TEST_S3_LOOK_MS", "300")
@@ -216,8 +212,24 @@ fn a_part_on_a_dead_connection_goes_again() {
         .capture_output()
         .unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
-    assert!(server.gate.1.load(Ordering::SeqCst), "it did not go again");
-    assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
+    assert!(server.gate.0.load(Ordering::SeqCst), "no part got stuck");
+    server.gate.1.load(Ordering::SeqCst)
+}
+
+/// The other end of a connection is gone, as after a change of networks. Only on Linux
+/// can a test arrange that.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_part_on_a_dead_connection_goes_again() {
+    if own_network::in_own_network("held_up::a_part_on_a_dead_connection_goes_again") {
+        assert!(a_part_goes_again("held-up-dead"));
+    }
+}
+
+/// The other end is there, but reads nothing for a while.
+#[test]
+fn a_part_that_is_not_read_for_a_while_goes_on() {
+    assert!(!a_part_goes_again("held-up-paused"));
 }
 
 /// A file is found by its path again for each request that sends it, also if

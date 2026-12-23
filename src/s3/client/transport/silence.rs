@@ -109,13 +109,20 @@ pub(super) type Another =
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Told {
-    /// How long ago the other end sent the last packet, be it only to confirm
-    /// something or to answer the question for a sign of life, and whether something
-    /// is on its way there. If it owes no answer, that is as good as a packet now.
-    Packet(Duration, bool),
-    /// How many bytes the other end has not confirmed. While there are none, nobody
-    /// knows whether that is there.
-    Unconfirmed(u64),
+    /// How long ago the last packet came, be it only to confirm something. Whether the
+    /// other end owes one, since it was sent something again, or asked for a sign of life.
+    /// And whether something is on its way to it.
+    Packet {
+        ago: Duration,
+        owes: bool,
+        sends: bool,
+    },
+    /// How many bytes the other end has not confirmed, and whether it has room for more.
+    /// If not, it has confirmed what it got. Its other answers do not show.
+    Unconfirmed {
+        bytes: u64,
+        room: bool,
+    },
     Nothing,
 }
 pub(super) trait Tell {
@@ -143,18 +150,23 @@ impl Tell for TokioIo<TcpStream> {
         let info = ask::<libc::tcp_info>(self.inner(), libc::IPPROTO_TCP, libc::TCP_INFO, needed);
         info.map_or(Told::Nothing, |info| {
             let ago = info.tcpi_last_ack_recv.min(info.tcpi_last_data_recv);
-            // What was sent again, and questions, without an answer so far. There
-            // are none while a service just does not read.
-            let owed = info.tcpi_retransmits > 0 || info.tcpi_probes > 0;
-            let ago = Duration::from_millis(if owed { ago.into() } else { 0 });
-            Told::Packet(ago, info.tcpi_unacked > 0)
+            Told::Packet {
+                ago: Duration::from_millis(ago.into()),
+                owes: info.tcpi_retransmits > 0 || info.tcpi_probes > 0,
+                sends: info.tcpi_unacked > 0,
+            }
         })
     }
     #[cfg(target_os = "macos")]
     fn tell(&self) -> Told {
-        let needed = size_of::<libc::c_int>();
-        let bytes = ask::<libc::c_int>(self.inner(), libc::SOL_SOCKET, libc::SO_NWRITE, needed);
-        bytes.map_or(Told::Nothing, |bytes| Told::Unconfirmed(bytes as u64))
+        use libc::{tcp_connection_info as Info, TCP_CONNECTION_INFO as INFO};
+        // The library has the fields after these in the wrong places.
+        let needed = std::mem::offset_of!(Info, tcpi_snd_sbbytes) + size_of::<u32>();
+        let info = ask::<Info>(self.inner(), libc::IPPROTO_TCP, INFO, needed);
+        info.map_or(Told::Nothing, |info| Told::Unconfirmed {
+            bytes: info.tcpi_snd_sbbytes.into(),
+            room: info.tcpi_snd_wnd >= info.tcpi_maxseg,
+        })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn tell(&self) -> Told {
@@ -234,23 +246,25 @@ impl<S: Tell> Listening<S> {
         let looked = std::mem::replace(&mut self.looked, now);
         let told = self.stream.tell();
         let unconfirmed = match told {
-            Told::Unconfirmed(bytes) => bytes,
+            Told::Unconfirmed { bytes, .. } => bytes,
             _ => 0,
         };
         let moved = self.moved.saturating_sub(unconfirmed);
         let more = moved > self.moved_then;
         self.moved_then = moved.max(self.moved_then);
         let (known_now, moves) = match told {
-            Told::Packet(ago, sends) => {
+            Told::Packet { ago, owes, sends } => {
                 let then = now.checked_sub(ago).unwrap_or(self.heard.0);
-                self.heard = (then, then);
+                // To owe nothing is as good as an answer now.
+                let latest = if owes { then.max(self.heard.1) } else { now };
+                self.heard = (then, latest);
                 (true, more || sends)
             }
-            Told::Unconfirmed(_) => {
+            Told::Unconfirmed { bytes, room } => {
                 if more {
                     self.heard = (looked, now);
                 }
-                (more || unconfirmed > 0, more)
+                (more || bytes > 0 && room, more)
             }
             Told::Nothing => (false, false),
         };
@@ -295,7 +309,7 @@ impl<S: Tell> Listening<S> {
         // Another one may have been heard a look later than this one.
         if known.made.is_some_and(new) && ago(latest) >= silence && ago(moved) >= silence - look {
             // The others may have been looked at later.
-            let since = latest + 2 * look;
+            let since = latest + look;
             let dead = known.dead.entry(from).or_insert((before, since));
             *dead = (dead.0.max(before), dead.1.max(since));
             return true;
