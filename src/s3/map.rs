@@ -7,16 +7,16 @@
 //! order. Elsewhere its pages are read one at a time, each asked for with the
 //! continuation token of the one before.
 use super::listing::ordered::{Listing, Misordered, Object as Key};
-use super::{client, listing, local};
+use super::{
+    client, listing, local,
+    lookups::{Lookups, AHEAD},
+};
 use crate::cli::{Args, SourceSelection};
 use crate::native_map::{Emitter, Field, Options};
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use futures_util::{stream, StreamExt, TryStreamExt};
-use std::{collections::HashSet, io::Write, sync::Arc};
-
-/// Objects whose requested metadata is read at a time, ahead of the output.
-const LOOKUPS: usize = 32;
+use std::{collections::HashSet, io::Write};
 
 pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Result<()> {
     let mut storage = args.storage.options.clone().expect("S3 map options");
@@ -32,8 +32,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
         .enable_all()
         .build()?
         .block_on(async {
-            let (client, note) =
-                client::connect(&mut storage, Arc::default(), Arc::default()).await?;
+            let (client, note, lookups) = Lookups::connect(&mut storage, None).await?;
             if let Some(note) = note {
                 crate::output::diagnostic!("syq map: {note}");
             }
@@ -110,6 +109,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 options,
                 client: &client,
                 store: &store,
+                lookups: &lookups,
                 bucket: &storage.bucket,
                 concurrency: storage.concurrency.min(client::LISTING_REQUESTS),
                 base: &base,
@@ -258,6 +258,7 @@ struct Mapping<'a, W> {
     options: &'a Options,
     client: &'a aws_sdk_s3::Client,
     store: &'a listing::S3,
+    lookups: &'a Lookups,
     bucket: &'a str,
     /// The most listing requests at a time.
     concurrency: usize,
@@ -379,7 +380,14 @@ impl<W: Write> Mapping<'_, W> {
         claims: &mut Claims,
     ) -> Result<()> {
         let (args, client, bucket) = (self.args, self.client, self.bucket);
+        let (store, lookups) = (self.store, self.lookups);
         let details = self.details();
+        let selection = args.selection.expressions.requirements();
+        // Without lookups, entries are written as soon as they are listed.
+        let ahead = match details || selection.needs_s3_head {
+            true => AHEAD,
+            false => 1,
+        };
         let service_time = self.options.include.contains(&Field::S3LastModified)
             || args.selection.expressions.uses_source_s3_time();
         let source_path = local::key_path(&source.path)?;
@@ -463,11 +471,9 @@ impl<W: Write> Mapping<'_, W> {
                     return Ok(None);
                 }
                 let object = if details || selected.is_none() {
-                    Some(
-                        client::head(client, bucket, &entry.key)
-                            .await?
-                            .context("S3 source disappeared during mapping generation")?,
-                    )
+                    let head = lookups.head(store, &entry.key, None).await?;
+                    let head = head.context("S3 source disappeared during mapping generation")?;
+                    Some(client::from_head(&entry.key, &head)?)
                 } else {
                     None
                 };
@@ -493,7 +499,7 @@ impl<W: Write> Mapping<'_, W> {
                     marker,
                 }))
             })
-            .buffered(LOOKUPS);
+            .buffered(ahead);
         let mut records = std::pin::pin!(records);
         while let Some(record) = records.try_next().await? {
             if let Some(record) = record {

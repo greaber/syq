@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, sync::Mutex};
 /// first, and refuses a prefix that is neither empty nor ends with `/`.
 struct Bucket {
     address: String,
+    /// The `--s3-retries` that `run` passes.
+    retries: &'static str,
     requests: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -33,6 +35,12 @@ struct Faults {
     page: Option<usize>,
     /// Refuse a first page unless two directories are being listed together.
     wait_for_pair: bool,
+    /// Refuse the first HEAD and the first tagging request with HTTP 503 and
+    /// this `Retry-After`.
+    retry_after: Option<&'static str>,
+    /// Hold each HEAD request for an object until there were so many, and
+    /// refuse them if that takes too long.
+    heads_together: usize,
 }
 
 impl Bucket {
@@ -74,6 +82,7 @@ impl Bucket {
         });
         Self {
             address,
+            retries: "0",
             requests,
             stop,
             worker: Some(worker),
@@ -90,7 +99,7 @@ impl Bucket {
                 "--s3-region",
                 "us-east-1",
                 "--s3-retries",
-                "0",
+                self.retries,
                 "--s3-endpoint",
                 &self.address,
             ])
@@ -126,6 +135,13 @@ impl Drop for Bucket {
         self.stop.store(true, Ordering::Relaxed);
         self.worker.take().unwrap().join().unwrap();
     }
+}
+
+/// Log a lookup, and whether it is the first of its kind.
+fn first_lookup(observed: &Mutex<Vec<String>>, kind: &str, key: &str) -> bool {
+    let mut requests = observed.lock().unwrap();
+    requests.push(format!("{kind} {key}"));
+    count(&requests, kind) == 1
 }
 
 fn serve_bucket(
@@ -164,8 +180,13 @@ fn serve_bucket(
         reply(&mut socket, 200, &[], body.as_bytes(), false);
         return;
     }
+    let refusal = |seconds: &str| vec![("Retry-After".to_owned(), seconds.to_owned())];
     if method == "HEAD" {
-        observed.lock().unwrap().push(format!("HEAD {key}"));
+        let first = first_lookup(observed, "HEAD", key);
+        if let Some(seconds) = faults.retry_after.filter(|_| first) {
+            reply(&mut socket, 503, &refusal(seconds), b"", true);
+            return;
+        }
         if faults.list_only || faults.deny_head == Some(key) {
             reply(&mut socket, 403, &[], b"", true);
             return;
@@ -174,6 +195,19 @@ fn serve_bucket(
             reply(&mut socket, 404, &[], b"", true);
             return;
         };
+        pair.notify_all();
+        let (seen, timeout) = pair
+            .wait_timeout_while(
+                observed.lock().unwrap(),
+                Duration::from_secs(20),
+                |requests| count(requests, "HEAD") < faults.heads_together,
+            )
+            .unwrap();
+        drop(seen);
+        if timeout.timed_out() {
+            reply(&mut socket, 403, &[], b"", true);
+            return;
+        }
         let mut fields = vec![
             ("Content-Length".to_owned(), body.len().to_string()),
             ("ETag".into(), "\"tag\"".into()),
@@ -213,7 +247,12 @@ fn serve_bucket(
     }
     assert_eq!(method, "GET", "{request}");
     if query.contains_key("tagging") {
-        observed.lock().unwrap().push(format!("TAGS {key}"));
+        let first = first_lookup(observed, "TAGS", key);
+        if let Some(seconds) = faults.retry_after.filter(|_| first) {
+            let body = b"<Error><Code>SlowDown</Code></Error>";
+            reply(&mut socket, 503, &refusal(seconds), body, false);
+            return;
+        }
         // Slow enough that a listing not waiting for it would read ahead.
         thread::sleep(Duration::from_millis(200));
         if let Some(code) = faults.tagging_error {
@@ -1562,6 +1601,87 @@ fn a_limit_stops_listing_while_lookups_are_pending() {
     assert_eq!(printed(&output), ["k/00"]);
     let requests = bucket.take();
     assert_eq!(requests, ["LIST ", "TAGS k/00"], "{requests:?}");
+}
+
+/// `find` and `map` start with more lookups at a time than 32, and write what
+/// they find in the listed order.
+#[test]
+fn metadata_of_many_objects_is_read_together_and_written_in_order() {
+    let temp = test_support::tempdir().unwrap();
+    let keys: Vec<String> = (0..100).map(|i| format!("k/meta{i:03}")).collect();
+    let objects: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), "x")).collect();
+    for args in [
+        &["find", "--on", "s3://bucket", "k/", "--json", "--include"][..],
+        &[
+            "map",
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "k",
+            "--include",
+        ],
+    ] {
+        let bucket = Bucket::start(
+            &objects,
+            Faults {
+                heads_together: 60,
+                ..Faults::default()
+            },
+        );
+        let output = bucket.find(temp.path(), &[args, &["kind"]].concat());
+        let written = printed(&output);
+        assert_eq!(written.len(), keys.len());
+        for (line, key) in written.iter().zip(&keys) {
+            assert!(line.contains(key) && line.contains("file"), "{line}");
+        }
+        let requests = bucket.take();
+        assert!(count(&requests, "HEAD") <= keys.len() + 1, "{requests:?}");
+    }
+}
+
+/// A lookup that the service refuses is sent again within the request limit,
+/// which heeds the time the service names. The SDK alone would wait a second
+/// at most, as it ignores that time with HTTP 503.
+#[test]
+fn refused_lookups_wait_as_long_as_the_service_asks() {
+    let temp = test_support::tempdir().unwrap();
+    let mut bucket = Bucket::start(
+        &[("rawmeta", "x")],
+        Faults {
+            retry_after: Some("2"),
+            ..Faults::default()
+        },
+    );
+    bucket.retries = "2";
+    let start = std::time::Instant::now();
+    let output = bucket.find(
+        temp.path(),
+        &[
+            "find",
+            "--on",
+            "s3://bucket",
+            "--where",
+            "s3_meta('Project') = s3_tag('Project')",
+        ],
+    );
+    assert_eq!(printed(&output), ["rawmeta"]);
+    assert!(
+        start.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    let mut requests = bucket.take();
+    requests.sort();
+    assert_eq!(
+        requests,
+        [
+            "HEAD rawmeta",
+            "HEAD rawmeta",
+            "LIST ",
+            "TAGS rawmeta",
+            "TAGS rawmeta"
+        ]
+    );
 }
 
 #[test]

@@ -9,10 +9,15 @@
 //! rest of `--where` with `and` narrows those requests; the whole expression
 //! is still evaluated on every entry.
 //!
-//! Records stream while the listing runs. Objects that need a HEAD request
-//! queue for a bounded number of requests at a time; listing pauses while
+//! Records stream while the listing runs. Objects that need metadata or tags
+//! queue for a slot within the adaptive request limit that copies use
+//! (`tuning`), and print in the order they were listed. Listing pauses while
 //! the queue is full.
-use super::{client, listing, local};
+use super::{
+    client, listing, local,
+    lookups::{apart, Lookups, AHEAD},
+    tuning::Permit,
+};
 use crate::cli::Args;
 use crate::expression::{Facts, ListingFields, Need, PathToken, Policy};
 use crate::native_find::{Matches, Options, Record};
@@ -24,14 +29,12 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
-    sync::{atomic::AtomicUsize, Arc},
+    sync::atomic::AtomicUsize,
     task::{Poll, Waker},
 };
 
-/// Objects fetching metadata or tags at once.
-const HEADS: usize = 32;
-/// Objects waiting for metadata or tags before listing pauses.
-const QUEUED: usize = 4096;
+/// The most objects looked up under `--limit` beyond the matches still wanted.
+const LIMIT_AHEAD: usize = 32;
 /// Delimiter requests a filtered listing may spend looking past a first page
 /// in which every object is in an ignored directory, as copies do.
 const LOOKAHEAD_PROBES: usize = 4;
@@ -56,12 +59,11 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
             .or(options.cwd.as_deref())
             .unwrap_or(b"."),
     ))?;
-    let concurrency = args
+    let fixed = args
         .transfer
         .tuning_options
         .and_then(|tuning| tuning.s3_requests)
-        .unwrap_or(client::LISTING_REQUESTS)
-        .min(256);
+        .map(|requests| requests.min(256));
     let mut policy = Policy::compile_listing(options.where_expression.as_deref())?;
     policy.now = options.expression_now;
     let directories = policy.may_select_s3_directory();
@@ -79,13 +81,12 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
         .enable_all()
         .build()?
         .block_on(async {
-            let (client, note) =
-                client::connect(&mut storage, Arc::default(), Arc::default()).await?;
+            let (client, note, requests) = Lookups::connect(&mut storage, fixed).await?;
             if let Some(note) = note {
                 crate::output::diagnostic!("syq find: {note}");
             }
             let store = listing::S3 {
-                client: client.clone(),
+                client,
                 bucket: storage.bucket.as_str().into(),
                 divides: listing::lists_in_byte_order(storage.endpoint.as_deref(), &storage.bucket),
             };
@@ -111,8 +112,6 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 store.first_key(&directory_prefix(&base)).await?;
             }
             let finder = Finder {
-                client: &client,
-                bucket: &storage.bucket,
                 store: &store,
                 matches: RefCell::new(Matches::new(options, true)),
                 found: Cell::new(false),
@@ -121,7 +120,9 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 pushdown,
                 ignore,
                 depth: options.depth,
-                concurrency,
+                concurrency: fixed.unwrap_or(client::LISTING_REQUESTS),
+                fixed: fixed.is_some(),
+                requests,
                 heads,
                 lookups,
                 out: RefCell::new(out),
@@ -237,8 +238,6 @@ fn denied(error: &anyhow::Error) -> bool {
 }
 
 struct Finder<'a, W> {
-    client: &'a aws_sdk_s3::Client,
-    bucket: &'a str,
     store: &'a listing::S3,
     matches: RefCell<Matches>,
     found: Cell<bool>,
@@ -247,7 +246,12 @@ struct Finder<'a, W> {
     pushdown: Vec<Vec<PathToken>>,
     ignore: Option<ignore::gitignore::Gitignore>,
     depth: Option<u32>,
+    /// Listing requests at a time.
     concurrency: usize,
+    /// Whether the user fixed the number of requests, which then covers
+    /// listings and lookups together.
+    fixed: bool,
+    requests: Lookups,
     /// Whether every object needs a HEAD request for its output fields.
     heads: bool,
     /// Whether any object may need a HEAD or tagging request.
@@ -507,6 +511,8 @@ struct State<'a, 'f, W> {
     queue: RefCell<VecDeque<Queued>>,
     /// Objects taken off the queue whose lookups have not been printed.
     in_flight: Cell<usize>,
+    /// Objects that did not match once they were looked up.
+    missed: Cell<usize>,
     waker: RefCell<Option<Waker>>,
     room: tokio::sync::Notify,
     done: Cell<bool>,
@@ -524,6 +530,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             display,
             queue: RefCell::default(),
             in_flight: Cell::new(0),
+            missed: Cell::new(0),
             waker: RefCell::default(),
             room: tokio::sync::Notify::new(),
             done: Cell::new(false),
@@ -731,21 +738,26 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         )
     }
 
-    /// Wait until the lookup queue has room. Under a streaming limit, wait
-    /// while the objects queued or being looked up could reach it, so that
-    /// a slow lookup does not let the listing read ahead.
+    /// The most objects to have queued or looked up but not printed. Under a
+    /// streaming limit that is as many as are still wanted, so that neither
+    /// listing nor lookups go further than they must if all of them match,
+    /// and a few more once some did not.
+    fn ahead(&self) -> usize {
+        let limit = self.finder.matches.borrow().streaming_limit();
+        limit.map_or(AHEAD, |wanted| {
+            wanted
+                .saturating_add(self.missed.get().min(LIMIT_AHEAD))
+                .clamp(1, AHEAD)
+        })
+    }
+
+    /// Wait until the lookup queue has room.
     async fn room(&self) {
         loop {
             let notified = self.room.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let room = self
-                .finder
-                .matches
-                .borrow()
-                .streaming_limit()
-                .map_or(QUEUED, |remaining| remaining.clamp(1, QUEUED));
-            if self.queue.borrow().len() + self.in_flight.get() < room {
+            if self.queue.borrow().len() + self.in_flight.get() < self.ahead() {
                 return;
             }
             notified.await;
@@ -755,6 +767,11 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
     /// Fetch fields reached by queued objects and print the matches.
     async fn lookups(&self) -> Result<()> {
         let queued = futures_util::stream::poll_fn(|context| {
+            // The loop below polls again after each object it takes, which is
+            // the only thing that makes room here.
+            if self.in_flight.get() >= self.ahead() {
+                return Poll::Pending;
+            }
             if let Some(queued) = self.queue.borrow_mut().pop_front() {
                 self.in_flight.set(self.in_flight.get() + 1);
                 self.room.notify_waiters();
@@ -766,17 +783,20 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             *self.waker.borrow_mut() = Some(context.waker().clone());
             Poll::Pending
         });
-        let concurrency = self
-            .finder
-            .matches
-            .borrow()
-            .streaming_limit()
-            .unwrap_or(HEADS)
-            .clamp(1, HEADS);
-        let mut requests = queued.map(|item| self.load(item)).buffered(concurrency);
-        while let Some(result) = requests.try_next().await? {
-            if let Some((entry, path, object)) = result {
-                self.print_object(&path, &entry, object.as_ref())?;
+        // One object at a time waits for its first slot, ahead of `buffered`.
+        // Results wait there for those before them. It never fills, since
+        // `ahead` counts the waiting object too: if it did, a slot handed to
+        // that object would go unused.
+        let mut results = std::pin::pin!(queued
+            .then(|queued| async move { (queued, self.finder.requests.slot().await) })
+            .map(|(queued, slot)| self.load(queued, slot))
+            .buffered(AHEAD));
+        while let Some(result) = results.try_next().await? {
+            match result {
+                Some((entry, path, object)) => {
+                    self.print_object(&path, &entry, object.as_ref())?;
+                }
+                None => self.missed.set(self.missed.get() + 1),
             }
             self.in_flight.set(self.in_flight.get() - 1);
             self.room.notify_waiters();
@@ -784,16 +804,22 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         Ok(())
     }
 
+    /// Look up what `queued` needs, one request after another unless it needs
+    /// two in any case. `slot` is for the first.
     async fn load(
         &self,
         queued: Queued,
+        slot: Permit,
     ) -> Result<Option<(Entry, Vec<u8>, Option<client::Object>)>> {
-        use aws_sdk_s3::error::ProvideErrorMetadata;
         let Queued {
             entry,
             path,
             mut need,
         } = queued;
+        let Finder {
+            store, requests, ..
+        } = self.finder;
+        let mut first = Some(slot);
         // User metadata is read from the HEAD response as sent. syq's stored
         // Unix metadata is decoded only when a field or the output needs it,
         // so that metadata syq cannot decode does not stop `s3_meta`.
@@ -802,17 +828,11 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         let mut tags = None;
         let no_metadata = HashMap::new();
         loop {
+            // An object removed after it was listed ends its lookups.
             match need {
                 Need::Head if head.is_none() => {
-                    let Some(output) = client::head_output(
-                        self.finder.client,
-                        self.finder.bucket,
-                        &entry.key,
-                        None,
-                    )
-                    .await?
-                    else {
-                        return Ok(None); // Removed after listing.
+                    let Some(output) = requests.head(store, &entry.key, first.take()).await? else {
+                        return Ok(None);
                     };
                     head = Some(output);
                 }
@@ -827,34 +847,27 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
                         .map(|head| client::from_head(&entry.key, head))
                         .transpose()?;
                 }
-                Need::Tags => {
-                    let result = self
-                        .finder
-                        .client
-                        .get_object_tagging()
-                        .bucket(self.finder.bucket)
-                        .key(&entry.key)
-                        .send()
-                        .await;
-                    let output = match result {
-                        Ok(output) => output,
-                        // Removed after listing. Other errors, including a
-                        // missing bucket, fail the listing.
-                        Err(error) if error.code() == Some("NoSuchKey") => return Ok(None),
-                        Err(error) => {
-                            let detail = client::failure("S3 GetObjectTagging", &error);
-                            return Err(anyhow::Error::new(error.into_service_error())
-                                .context(detail)
-                                .context(format!("read S3 tags for {:?}", entry.key)));
-                        }
-                    };
-                    tags = Some(
-                        output
-                            .tag_set
-                            .into_iter()
-                            .map(|tag| (tag.key, tag.value))
-                            .collect(),
+                Need::HeadAndTags if head.is_none() => {
+                    let (output, found) = tokio::join!(
+                        requests.head(store, &entry.key, first.take()),
+                        self.tags(&entry.key, None)
                     );
+                    // Without the object, an error about its tags does not
+                    // matter.
+                    let Some(output) = output? else {
+                        return Ok(None);
+                    };
+                    let Some(found) = found? else {
+                        return Ok(None);
+                    };
+                    (head, tags) = (Some(output), Some(found));
+                }
+                // Stored metadata may still have to be decoded after this.
+                Need::Tags | Need::HeadAndTags => {
+                    let Some(found) = self.tags(&entry.key, first.take()).await? else {
+                        return Ok(None);
+                    };
+                    tags = Some(found);
                 }
                 Need::Xattr(_) | Need::HasXattr(_) => unreachable!("filesystem attribute on S3"),
             }
@@ -879,6 +892,38 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
                 Ok(true) if self.finder.heads && object.is_none() => need = Need::Head,
                 Ok(true) => return Ok(Some((entry, path, object))),
                 Err(error) => need = error.downcast::<Need>()?,
+            }
+        }
+    }
+
+    /// The object's tags, as [`Lookups::head`] gives its metadata.
+    async fn tags(
+        &self,
+        key: &str,
+        slot: Option<Permit>,
+    ) -> Result<Option<HashMap<String, String>>> {
+        use aws_sdk_s3::error::ProvideErrorMetadata;
+        let slot = match slot {
+            Some(slot) => slot,
+            None => self.finder.requests.slot().await,
+        };
+        let listing::S3 { client, bucket, .. } = self.finder.store;
+        let request = client.get_object_tagging().bucket(&**bucket).key(key);
+        match apart(async move { slot.run(request.send()).await }).await? {
+            Ok(output) => Ok(Some(
+                output
+                    .tag_set
+                    .into_iter()
+                    .map(|tag| (tag.key, tag.value))
+                    .collect(),
+            )),
+            // Other errors, including a missing bucket, fail the listing.
+            Err(error) if error.code() == Some("NoSuchKey") => Ok(None),
+            Err(error) => {
+                let detail = client::failure("S3 GetObjectTagging", &error);
+                Err(anyhow::Error::new(error.into_service_error())
+                    .context(detail)
+                    .context(format!("read S3 tags for {key:?}")))
             }
         }
     }
@@ -953,6 +998,10 @@ impl<W: Write> Store for Paced<'_, '_, '_, W> {
         self.state.room().await;
         self.state.finder.out.borrow_mut().flush()?;
         self.state.check()?;
+        let _slot = match self.state.finder.fixed {
+            true => Some(self.state.finder.requests.slot().await),
+            false => None,
+        };
         self.state
             .finder
             .store
@@ -996,4 +1045,40 @@ mod tests {
         assert!(check(Some(&meta), Some(&tags)).unwrap());
         assert!(!check(None, Some(&HashMap::new())).unwrap());
     }
+
+    #[test]
+    fn only_operands_that_are_always_read_ask_for_both_lookups() {
+        let entry = Entry {
+            key: "a".into(),
+            size: 3,
+            last_modified: None,
+            etag: None,
+            storage_class: None,
+        };
+        let need = |text: &str| {
+            let policy = Policy::compile_listing(Some(text)).unwrap();
+            let error = select_object(&policy, &entry, b"a", None, None, None).unwrap_err();
+            format!("{:?}", error.downcast::<Need>().unwrap())
+        };
+        for text in [
+            "s3_meta('a') = s3_tag('a')",
+            "size > 1B and not (s3_tag('a') != s3_meta('a'))",
+            "(s3_meta('a') = 'x') != has_s3_tag('a')",
+            "s3_tag('a') between s3_meta('a') and 'x'",
+        ] {
+            assert_eq!(need(text), "HeadAndTags", "{text}");
+        }
+        for (text, first) in [
+            ("s3_meta('a') = 'x' and has_s3_tag('a')", "Head"),
+            ("has_s3_tag('a') or s3_meta('a') = 'x'", "Tags"),
+            ("coalesce(s3_tag('a'), s3_meta('a')) = 'x'", "Tags"),
+            ("if(has_s3_tag('a'), s3_meta('a') = 'x', true)", "Tags"),
+            ("s3_meta('a') between 'x' and s3_tag('a')", "Head"),
+            ("s3_meta('a') = s3_meta('b')", "Head"),
+        ] {
+            assert_eq!(need(text), first, "{text}");
+        }
+    }
 }
+#[cfg(test)]
+mod lookup_tests;
