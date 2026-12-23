@@ -485,8 +485,8 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         let name = spelling(&source.name);
         let clear = name.is_some();
         let mut apart = name.map_or(numbers, |name| names.insert(name));
-        let leaf_stats = source.other_stats.as_ref().zip(leaf);
-        let leaf_found = leaf_stats.and_then(|(stats, leaf)| stats.get(&leaf.dst)?.as_ref());
+        let leaf_found = leaf.and(source.other_stats.as_ref());
+        let leaf_found = leaf_found.and_then(|found| found.first()?.as_ref());
         let dirs = source.dir_stats.as_deref().unwrap_or_default();
         let itself = leaf_found.or_else(|| dirs.first()?.as_ref());
         let is_directory = |entry: &&Entry| entry.kind == Kind::Dir;
@@ -638,8 +638,9 @@ pub(super) struct Mapped {
     pub(super) dst_root: PathBytes,
     pub(super) dirs: Vec<(PathBytes, PathBytes, Entry)>,
     pub(super) others: Vec<Planned>,
+    /// What was found for each of `dirs` and `others`.
     pub(super) dir_stats: Option<Vec<Option<Entry>>>,
-    pub(super) other_stats: Option<std::collections::HashMap<PathBytes, Option<Entry>>>,
+    pub(super) other_stats: Option<Vec<Option<Entry>>>,
 }
 
 impl Mapped {
@@ -666,16 +667,12 @@ impl Mapped {
             .extend(next.directory_expression_sources);
         self.dirs.extend(next.dirs);
         self.others.extend(next.others);
-        let dirs = self.dir_stats.take().zip(next.dir_stats);
-        self.dir_stats = dirs.map(|(mut stats, more)| {
+        let both = |(mut stats, more): (Vec<_>, Vec<_>)| {
             stats.extend(more);
             stats
-        });
-        let others = self.other_stats.take().zip(next.other_stats);
-        self.other_stats = others.map(|(mut stats, more)| {
-            stats.extend(more);
-            stats
-        });
+        };
+        self.dir_stats = self.dir_stats.take().zip(next.dir_stats).map(both);
+        self.other_stats = self.other_stats.take().zip(next.other_stats).map(both);
     }
 
     fn forget_stats(&mut self) {
@@ -2738,8 +2735,8 @@ impl Planner<'_> {
                 true => Some(&mut named),
                 false => others.as_mut(),
             };
-            let leaves = batch.others.iter().map(|leaf| leaf.dst.clone());
-            batch.other_stats = found.map(|found| leaves.zip(found).collect());
+            batch.other_stats =
+                found.map(|found| found.by_ref().take(batch.others.len()).collect());
         }
         Ok(true)
     }
@@ -2932,10 +2929,16 @@ impl Planner<'_> {
     fn leaf_entries(
         &mut self,
         mut others: Vec<Planned>,
-        mut other_stats: Option<std::collections::HashMap<PathBytes, Option<Entry>>>,
+        other_stats: Option<Vec<Option<Entry>>>,
         root_entry: Option<&Entry>,
         dst_root: &[u8],
     ) -> Result<Vec<(Planned, Option<Entry>)>> {
+        if let Some(stats) = other_stats.filter(|_| !self.destination_children_known_missing) {
+            anyhow::ensure!(stats.len() == others.len(), "a lookup left out files");
+            let leaves = others.into_iter().zip(stats);
+            let open = |(leaf, _): &(Planned, _)| !self.under_blocked_directory(&leaf.dst);
+            return Ok(leaves.filter(open).collect());
+        }
         if !self.blocked_directory_paths.is_empty() {
             others.retain(|p| !self.under_blocked_directory(&p.dst));
         }
@@ -2944,15 +2947,6 @@ impl Planner<'_> {
         }
         let stats = if self.destination_children_known_missing {
             self.stat_fresh_descendants(root_entry, others.iter().map(|planned| &planned.dst))?
-        } else if let Some(stats) = &mut other_stats {
-            others
-                .iter()
-                .map(|planned| {
-                    stats
-                        .remove(&planned.dst)
-                        .expect("batch plan covered every mapped leaf")
-                })
-                .collect()
         } else {
             self.stat_many_with_dry_run_overlay(
                 others.iter().map(|p| p.dst.clone()).collect(),
@@ -5216,9 +5210,7 @@ impl Planner<'_> {
             };
         if let Some(stats) = self.batch_stats(response, directories.len(), others.len())? {
             mapped.dir_stats = Some(stats.dirs);
-            if let Some(stats) = stats.others {
-                mapped.other_stats = Some(others.into_iter().zip(stats).collect());
-            }
+            mapped.other_stats = stats.others;
         }
         Ok(())
     }
@@ -8518,8 +8510,7 @@ mod joined_source_tests {
                 })
             });
             if source.dirs.is_empty() {
-                let leaves = source.others.iter().map(|leaf| leaf.dst.clone());
-                source.other_stats = Some(leaves.zip(found).collect());
+                source.other_stats = Some(found.collect());
             } else {
                 source.dir_stats = Some(found.collect());
             }
