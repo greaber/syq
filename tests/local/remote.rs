@@ -7152,40 +7152,59 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_copy_that_leaves_the_shortcut_stays_in_its_directory() {
-    for (missing, moved) in [(true, true), (false, true), (true, false), (false, false)] {
-        let t = Tmp::new();
-        // Too much to go with the offer, so the source is read after it.
-        write(&t.path("src/file"), &prng(40 << 10, 1));
-        if !missing {
-            fs::create_dir(t.path("dst")).unwrap();
-        }
-        let (ready, continuation) = (t.path("ready"), t.path("continue"));
-        let mut child = named_file_push(&t, &["file".into()])
-            .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
-            .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &continuation)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .start()
-            .unwrap();
-        wait_for_confinement_marker(&mut child, &ready, "the offer");
-        let changed = prng(50 << 10, 2);
-        write(&t.path("src/file"), &changed);
-        if moved {
-            fs::rename(t.path("dst"), t.path("moved")).unwrap();
-            fs::create_dir(t.path("dst")).unwrap();
-        }
-        release_confinement_barrier(&continuation);
-        let out = child.wait_with_output().unwrap();
-        if moved {
-            assert!(!out.status.success());
-            assert!(
-                stderr_of(&out).contains("changed while resolving it"),
-                "{out:?}"
-            );
-            assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
-        } else {
-            assert_output_ok(&out);
-            assert_eq!(read(&t.path("dst/file")), changed);
+    for placement in ["--into", "--as"] {
+        for (missing, replaced) in [
+            (true, "moved"),
+            (false, "moved"),
+            (true, "deleted"),
+            (false, "deleted"),
+            (true, ""),
+            (false, ""),
+        ] {
+            let t = Tmp::new();
+            // Too much to go with the offer, so the source is read after it.
+            write(&t.path("src/file"), &prng(40 << 10, 1));
+            if !missing {
+                fs::create_dir(t.path("dst")).unwrap();
+            }
+            let target = if placement == "--as" {
+                t.path("dst/file")
+            } else {
+                t.path("dst")
+            };
+            let (ready, continuation) = (t.path("ready"), t.path("continue"));
+            let mut child = named_file_push_with(&t, &["file".into()], &[placement], &target)
+                .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
+                .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &continuation)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "the offer");
+            let changed = prng(50 << 10, 2);
+            write(&t.path("src/file"), &changed);
+            match replaced {
+                "moved" => fs::rename(t.path("dst"), t.path("moved")).unwrap(),
+                "deleted" => fs::remove_dir(t.path("dst")).unwrap(),
+                _ => {}
+            }
+            if !replaced.is_empty() {
+                fs::create_dir(t.path("dst")).unwrap();
+            }
+            release_confinement_barrier(&continuation);
+            let out = child.wait_with_output().unwrap();
+            let case = format!("{placement} {missing} {replaced}: {out:?}");
+            if replaced.is_empty() {
+                assert!(out.status.success(), "{case}");
+                assert_eq!(read(&t.path("dst/file")), changed);
+            } else {
+                assert!(!out.status.success(), "{case}");
+                assert!(
+                    stderr_of(&out).contains("changed while resolving it"),
+                    "{case}"
+                );
+                assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+            }
         }
     }
 }

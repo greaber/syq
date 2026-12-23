@@ -2574,7 +2574,7 @@ fn attempt_small_copy(
                     .then(|| display_plan_target(dst, &operator_dst_root, args)),
                 target: display_plan_target(
                     dst,
-                    if targets.len() == 1 {
+                    if targets.len() + excluded == 1 {
                         &targets[0].0
                     } else {
                         &operator_dst_root
@@ -4752,8 +4752,10 @@ fn run_transfer(
         }
     }
     drop(planning);
-    // The directory of a small copy that was not finished.
+    // The directory of a small copy that was not finished, and the session
+    // that keeps it open, so that its inode number stays its own.
     let mut offered_directory = None;
+    let mut offered_session = None;
     // The bounded offer replaces the destination configuration turn. Its
     // selected payloads use this control connection without data workers.
     if small_copy_candidate {
@@ -4782,7 +4784,8 @@ fn run_transfer(
             SmallCopy::Reconnect(directory) if args.receiver.restricted_grant.is_none() => {
                 offered_directory = directory;
                 let _setup = progress.clock.setup.begin();
-                dst_ctl = copy_control(&dst_ep, &args)?;
+                let session = copy_control(&dst_ep, &args)?;
+                offered_session = Some(std::mem::replace(&mut dst_ctl, session));
             }
             // A restricted receiver's session is as it was before the
             // shortcut, so its copy goes on over its one control connection.
@@ -5296,6 +5299,9 @@ fn run_transfer(
             "destination directory {} changed while resolving it",
             display_plan_target(dst, &operator_directory, &args)
         );
+    }
+    if let Some(mut session) = offered_session {
+        session.detach();
     }
     // `--into-new` found its directory missing. One that another program
     // created since is not adopted: the copy refuses it, as the check would
