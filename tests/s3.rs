@@ -3453,32 +3453,38 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     }
 }
 
-/// All parts of `file` arrive in the first run, but it fails at the end. So the
-/// second run, before which `change` is called, gets no part again and leaves
-/// nothing but the file.
-fn a_second_run_only_finishes(
-    server: &Server,
-    temp: &Path,
-    args: &[&str],
-    file: &Path,
-    change: impl FnOnce(&Path, serde_json::Value),
-) {
+/// The first run gets all parts of `data/file`, but fails at the end.
+fn first_run_fails(server: &Server, temp: &Path, args: &[&str]) {
     let first = server.cp(temp, args);
     assert!(!first.status.success(), "{}", output_text(&first));
-    let (record, saved) = recovery_record(temp);
-    let partial = file.with_file_name(saved["partial"].as_str().unwrap());
-    assert!(partial.exists(), "{saved}");
-    change(&record, saved);
     server.requests.store(0, Ordering::Relaxed);
+}
+
+/// The second run gets no part again, and leaves nothing but the `file`.
+fn second_run_only_finishes(server: &Server, temp: &Path, args: &[&str], file: &Path) {
     let second = server.cp(temp, args);
     assert!(second.status.success(), "{}", output_text(&second));
     assert_eq!(server.requests.load(Ordering::Relaxed), 4);
     assert_eq!(std::fs::read(file).unwrap(), vec![b'x'; SIZE]);
     let beside = std::fs::read_dir(file.parent().unwrap()).unwrap();
     assert_eq!(beside.count(), 1);
-    let cache = std::fs::read_dir(record.parent().unwrap()).unwrap();
+    let cache = std::fs::read_dir(temp.join("cache/syq/s3")).unwrap();
     let mut left = cache.map(|entry| entry.unwrap().path());
     assert!(!left.any(|path| path.extension().is_some_and(|name| name == "json")));
+}
+
+/// The record of a download of `data/file` as `path` below `directory`.
+fn record_name(server: &Server, directory: &Path, path: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let directory = directory.metadata().unwrap();
+    let identity = format!(
+        "syq.s3.v1\n{}\nus-east-1\nbucket\ndata/file\n{}\ndownload:{}:{}:{path}",
+        server.address,
+        blake3::hash(b"x-tigris-consistent\0true\0"),
+        directory.dev(),
+        directory.ino(),
+    );
+    format!("{}.json", blake3::hash(identity.as_bytes()))
 }
 
 /// The first run creates the directories of the file, and the second finds
@@ -3494,41 +3500,61 @@ fn s3_multipart_download_into_a_new_directory_goes_on_after_an_interruption() {
         let temp = crate::test_support::tempdir().unwrap();
         let options = ["--integrity-checking=transfer=blake3", "--into", target];
         let args = [&["--from", "s3://bucket"], source, &options].concat();
-        let file = temp.path().join(file);
-        a_second_run_only_finishes(&server, temp.path(), &args, &file, |_, _| {});
+        first_run_fails(&server, temp.path(), &args);
+        second_run_only_finishes(&server, temp.path(), &args, &temp.path().join(file));
     }
 }
 
-/// By the directory where the copy begins, instead of that of the file.
+/// 0.12 named a record by the directory where the copy begins, and the path of
+/// the file and of its partial file below that.
 #[test]
 fn s3_multipart_download_goes_on_with_a_record_as_0_12_named_it() {
-    use std::os::unix::fs::MetadataExt;
     let server = Server::start("prefix-recovery-all-in-turn");
     let temp = crate::test_support::tempdir().unwrap();
     let target = temp.path().join("download");
     std::fs::create_dir(&target).unwrap();
     let options = ["--integrity-checking=transfer=blake3", "--into", "download"];
     let args = [&["--from", "s3://bucket", "data"][..], &options].concat();
-    let name = |directory: &Path, path: &str| {
-        let directory = directory.metadata().unwrap();
-        let identity = format!(
-            "syq.s3.v1\n{}\nus-east-1\nbucket\ndata/file\n{}\ndownload:{}:{}:{path}",
-            server.address,
-            blake3::hash(b"x-tigris-consistent\0true\0"),
-            directory.dev(),
-            directory.ino(),
-        );
-        format!("{}.json", blake3::hash(identity.as_bytes()))
-    };
-    let rename = |record: &Path, mut saved: serde_json::Value| {
-        assert!(record.ends_with(name(&target.join("data"), "file")));
-        let partial = format!("data/{}", saved["partial"].as_str().unwrap());
-        saved["partial"] = partial.into();
-        std::fs::write(record, saved.to_string()).unwrap();
-        std::fs::rename(record, record.with_file_name(name(&target, "data/file"))).unwrap();
-    };
-    let file = target.join("data/file");
-    a_second_run_only_finishes(&server, temp.path(), &args, &file, rename);
+    first_run_fails(&server, temp.path(), &args);
+    let (record, mut saved) = recovery_record(temp.path());
+    let old = record.with_file_name(record_name(&server, &target, "data/file"));
+    saved["partial"] = format!("data/{}", saved["partial"].as_str().unwrap()).into();
+    std::fs::write(&record, saved.to_string()).unwrap();
+    std::fs::rename(&record, old).unwrap();
+    second_run_only_finishes(&server, temp.path(), &args, &target.join("data/file"));
+}
+
+/// Such a record says nothing if its partial file is gone.
+#[test]
+fn s3_multipart_download_does_not_go_by_an_old_record_without_its_partial_file() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let server = Server::start("prefix-recovery-all-in-turn");
+    let temp = crate::test_support::tempdir().unwrap();
+    let cache = temp.path().join("cache/syq/s3");
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700).create(&cache).unwrap();
+    let old = cache.join(record_name(&server, temp.path(), "new/data/file"));
+    let mut create = std::fs::OpenOptions::new();
+    let mut file = create
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&old)
+        .unwrap();
+    let saved = serde_json::json!({
+        "schema": 2, "etag": "etag", "version": null, "size": SIZE, "part_size": 5 << 20,
+        "partial": "new/data/.syq-s3-0.partial", "dev": 1, "ino": 1, "parts": {},
+    });
+    file.write_all(saved.to_string().as_bytes()).unwrap();
+    let options = ["--integrity-checking=transfer=blake3", "--into", "new"];
+    let args = [&["--from", "s3://bucket", "data"][..], &options].concat();
+    first_run_fails(&server, temp.path(), &args);
+    let directory = temp.path().join("new/data");
+    assert!(cache
+        .join(record_name(&server, &directory, "file"))
+        .exists());
+    std::fs::remove_file(old).unwrap();
+    second_run_only_finishes(&server, temp.path(), &args, &directory.join("file"));
 }
 
 #[test]

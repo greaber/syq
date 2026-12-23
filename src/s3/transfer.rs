@@ -4814,25 +4814,38 @@ impl Engine {
             let extra = format!("download:{dev}:{ino}:{path}");
             self.identity(key, &extra)
         };
+        let beside = |partial: &str| {
+            let name = partial.rsplit('/').next().unwrap_or_default();
+            local::join(parent, name)
+        };
         // 0.12 named a record by the root and the path below it, which is the
-        // same without a directory in between. Go on with one that is left.
-        let mut record = identity(
-            root.identity().dev,
-            root.identity().ino,
-            &local::join(parent, name),
-        );
-        if !parent.is_empty() && State::peek::<DownloadState>(&record).is_none() {
-            let directory = RelativePath::new(parent.as_bytes())?;
-            let directory = pruning::metadata_optional(root, &directory)?.filter(|m| m.is_dir());
-            let Some(directory) = directory else {
-                return Ok(None);
+        // same without a directory in between. Go on with one whose partial
+        // file is still there.
+        let root_identity = root.identity();
+        let path = local::join(parent, name);
+        let mut record = identity(root_identity.dev, root_identity.ino, &path);
+        if !parent.is_empty() {
+            let left = match State::peek::<DownloadState>(&record) {
+                Some(old) => {
+                    let partial = RelativePath::new(beside(&old.partial).as_bytes())?;
+                    pruning::metadata_optional(root, &partial)?
+                        .is_some_and(|m| (m.dev, m.ino) == (old.dev, old.ino))
+                }
+                None => false,
             };
-            record = identity(directory.dev, directory.ino, name);
+            if !left {
+                let directory = RelativePath::new(parent.as_bytes())?;
+                let directory = pruning::metadata_optional(root, &directory)?;
+                let Some(directory) = directory.filter(|m| m.is_dir()) else {
+                    return Ok(None);
+                };
+                record = identity(directory.dev, directory.ino, name);
+            }
         }
         let state = State::open_or_put_off(&record)?;
         let mut saved: Option<DownloadState> = state.load()?;
         if let Some(DownloadState { partial, .. }) = &mut saved {
-            *partial = local::join(parent, partial.rsplit('/').next().unwrap_or_default());
+            *partial = beside(partial);
         }
         Ok(Some((state, saved)))
     }
