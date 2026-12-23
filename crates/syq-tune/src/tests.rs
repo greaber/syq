@@ -569,6 +569,7 @@ fn short_ssh_copies_prepare_their_first_doubling_only_while_it_can_pay_off() {
         Policy::refine(8, MIN, MAX).with_transport(TransportProfile::Ssh),
         ssh(1),
         ssh(17),
+        ssh(8).remembering(&taught(8), 4),
         probing,
     ] {
         assert_eq!(prepares(&policy, work, 600), None);

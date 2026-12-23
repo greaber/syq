@@ -540,7 +540,7 @@ mod integration_tests {
                     // A failed login is tried again only if it is still
                     // needed after a poll or more.
                     std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(400));
+                        std::thread::sleep(Duration::from_millis(300));
                         if gate.connection_needed(id) {
                             gate.mark_ready(id);
                         } else {
@@ -554,9 +554,9 @@ mod integration_tests {
             assert_eq!(policy.peak, peak);
         };
         std::thread::scope(|scope| {
-            // At the initial rate, 6.5 or 8.5 seconds are left.
+            // At the initial rate, 6.5 or 8 seconds are left.
             scope.spawn(|| check(416, false, &[2, 3], 4));
-            scope.spawn(|| check(544, false, &[2, 3], 4));
+            scope.spawn(|| check(512, false, &[2, 3], 4));
             // Enough for a regular probe after a full measurement.
             scope.spawn(|| check(800, false, &[2, 3], 2));
             // Five seconds are too few, and TCP keeps the usual timing.
