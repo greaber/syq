@@ -159,7 +159,7 @@ impl Service {
                         let mut state = connection.state();
                         (state.heard, state.asked) = (Instant::now(), 0);
                         state.answers += 1;
-                        state.brings = state.answers % many == 0;
+                        state.brings = state.answers.is_multiple_of(many);
                         pause = system.first;
                     }
                 }
@@ -174,8 +174,8 @@ impl Service {
                     Network::Works | Network::Changed => true,
                     Network::Silent => std::future::pending().await,
                     Network::Down => false,
-                    Network::Partly if tried % 2 == 0 => true,
-                    Network::Mostly if tried % 4 == 0 => true,
+                    Network::Partly if tried.is_multiple_of(2) => true,
+                    Network::Mostly if tried.is_multiple_of(4) => true,
                     Network::Partly | Network::Mostly => std::future::pending().await,
                 }
             }) as Pin<Box<_>>

@@ -37,7 +37,7 @@ use tokio::{
 const LOOK: Duration = Duration::from_secs(10);
 /// A connection can end once nothing was heard on it for this many looks, a minute.
 const SILENCE: u32 = 6;
-/// And for so many times as long as any that then went on.
+/// But if others went on after a silence, only after so many times as long.
 const LONGER: u32 = 2;
 /// The system itself ends a connection after this many questions for a sign of life in
 /// vain, a quarter of an hour. Linux goes on for as long with what it has to send.
@@ -61,7 +61,7 @@ struct Known {
     /// When one was last made, and when one was last begun, only to see if that works.
     made: Option<Instant>,
     tried: Option<Instant>,
-    /// The longest time for which nothing was heard on one that then went on.
+    /// The longest silence after which an old one went on.
     longest: Duration,
 }
 impl Default for Reach {
@@ -121,8 +121,8 @@ impl System for TokioIo<TcpStream> {
     fn asked(&self, _: Duration) -> Option<u32> {
         None
     }
-    /// The system ends it by itself, after a shorter time if it seems to be dead. That it
-    /// is not then only shows there.
+    /// Only the system knows if something was heard. So it ends the connection itself, and
+    /// after a minute if that seems to be `dead`.
     fn ends(&self, dead: bool) -> bool {
         let questions = if dead { SILENCE - 1 } else { PATIENCE };
         let limit = socket2::TcpKeepalive::new().with_retries(questions);
@@ -190,8 +190,8 @@ impl<S: System> Listening<S> {
         let mut known = self.reach.known();
         if asked == 0 {
             self.heard = now;
-            // If there was no look for long, or the system does not tell, it may have
-            // heard something all the time.
+            // Without a look for long, or if the system does not tell, something may
+            // have been heard all the time.
             if told.is_some() && lately < 2 * look {
                 known.longest = known.longest.max(silent);
             }
