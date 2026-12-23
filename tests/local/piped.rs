@@ -29,6 +29,11 @@ if [ "$master" = yes ]; then
     while ls $root/session-* >/dev/null 2>&1; do sleep 0.02; done
 elif [ -e $root/broken ]; then
     exit 127
+elif [ -e $root/fails-once ]; then
+    rm $root/fails-once
+    sleep 0.3
+    echo failed >> $root/log
+    exit 255
 elif [ -e "$socket" ]; then
     echo session >> $root/log
     : > $root/session-$$
@@ -44,14 +49,14 @@ fi
     ssh
 }
 
-/// A copy over SSH. Descriptor 7 is the file `FILE`, if that is set.
+/// A copy over SSH. With `SEVEN` set, descriptor 7 is its standard input.
 fn command(t: &Tmp, arguments: &[&str]) -> Command {
     let _ = fs::remove_file(t.path("log"));
     fs::create_dir_all(t.runtime()).unwrap();
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
-        .arg(r#"[ -z "$FILE" ] || exec 7< "$FILE"; exec "$@""#)
+        .arg(r#"[ -z "$SEVEN" ] || exec 7<&0 </dev/null; exec "$@""#)
         .args(["sh", env!("CARGO_BIN_EXE_syq")])
         .args(["cp", "--no-tcp", "--no-progress", "--syq-path"])
         .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
@@ -185,11 +190,12 @@ fn a_stream_that_one_worker_keeps_up_with_needs_no_other() {
 #[test]
 fn a_stream_that_one_worker_cannot_keep_up_with_gets_others() {
     let t = Tmp::new();
-    // In pieces of any size.
-    for piece in [5 << 20, 10_000] {
+    // In pieces of any size, and also if few bytes fit into the queue.
+    let small = ["--performance-tuning", "request-size=32K"];
+    for (piece, options) in [(5 << 20, &[][..]), (10_000, &[]), (5 << 20, &small)] {
         let data = prng(5 << 20, 4);
         let (input, go) = (data.clone(), go_at(&t, 9));
-        let mut log = upload(&t, &[], "target", move |mut pipe| {
+        let mut log = upload(&t, options, "target", move |mut pipe| {
             for piece in input.chunks(piece) {
                 pipe.write_all(piece).unwrap();
             }
@@ -262,14 +268,57 @@ fn no_ssh_inherits_the_input() {
         write(&t.path("source"), &data);
         let place = ["--src-fd", "7", "--to", "server", "--as", &target];
         let output = command(&t, &place)
-            .env("FILE", t.path("source"))
-            .run()
+            .env("SEVEN", "yes")
+            .stdin(fs::File::open(t.path("source")).unwrap())
+            .start()
+            .and_then(|child| child.wait_with_output())
             .unwrap();
         assert_output_ok(&output);
         assert_eq!(read(&t.path("target")), data);
         let log = logged(&t);
         assert!(!log.contains(&"inherits the input".into()), "{log:?}");
     }
+}
+
+#[test]
+fn no_ssh_inherits_an_input_that_failed() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    write(&t.path("fails-once"), b"");
+    let (mut input, other) = std::os::unix::net::UnixStream::pair().unwrap();
+    input.write_all(b"unread").unwrap();
+    let place = ["--src-fd", "7", "--to", "server", "--as", &t.s("target")];
+    let child = command(&t, &place)
+        .env("SEVEN", "yes")
+        .stdin(std::os::fd::OwnedFd::from(input))
+        .start()
+        .unwrap();
+    wait_until("a worker that connects", || !t.path("fails-once").exists());
+    // Reading from a socket fails once its other end closes with data unread.
+    drop(other);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!t.path("target").exists());
+    // It connects once more, though the copy has failed.
+    assert_eq!(logged(&t), ["login", "failed", "login"], "{output:?}");
+}
+
+#[test]
+fn the_tuning_history_has_the_workers_there_are() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let history = t.path("history.sqlite");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &t.s("target")];
+    let output = command(&t, &place)
+        .env("SYQ_TUNING_HISTORY", &history)
+        .stdin(Stdio::null())
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let most = "SELECT max(json_extract(data, '$.data.active')) FROM events";
+    let history = rusqlite::Connection::open(history).unwrap();
+    let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
+    assert_eq!(most, 1);
 }
 
 #[test]

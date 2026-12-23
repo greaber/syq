@@ -175,19 +175,44 @@ impl Retirement {
     }
 }
 
+/// Keeps the caller's own descriptor from the programs syq starts, for as long
+/// as anyone holds this.
+pub(crate) struct NotInherited {
+    fd: i32,
+    flags: i32,
+}
+impl NotInherited {
+    fn new(fd: i32) -> Result<Self> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        // The standard ones are never inherited as they are.
+        if fd > 2 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("protect stream descriptor inheritance");
+        }
+        Ok(Self { fd, flags })
+    }
+}
+impl Drop for NotInherited {
+    fn drop(&mut self) {
+        if self.fd > 2 {
+            unsafe { libc::fcntl(self.fd, libc::F_SETFD, self.flags) };
+        }
+    }
+}
+
 pub(crate) struct Descriptor {
     file: File,
     retired: Arc<Retirement>,
     metadata: Option<std::fs::Metadata>,
-    original: i32,
-    descriptor_flags: i32,
+    /// Only for a descriptor of the caller.
+    not_inherited: Option<Arc<NotInherited>>,
     cancelled: Arc<AtomicBool>,
 }
 impl Descriptor {
     /// For a pipe/socket whose open-file description is exclusively owned by
     /// syq (including SDK payload ends). Caller-owned FDs use `open` instead.
     pub(crate) fn owned(file: File, upload: bool, cancelled: Arc<AtomicBool>) -> Result<Self> {
-        let mut result = Self::open(file.as_raw_fd(), upload, cancelled)?;
+        let result = Self::duplicate(file.as_raw_fd(), upload, cancelled)?;
         if result.metadata.is_none() {
             let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
             if flags < 0
@@ -198,15 +223,21 @@ impl Descriptor {
                     .context("make owned stream cancellable");
             }
         }
-        // The original is now ours to close, not a caller descriptor whose
-        // close-on-exec flags must be restored when the duplicate is dropped.
-        result.original = -1;
         Ok(result)
     }
     pub(crate) fn retirement(&self) -> Option<Arc<Retirement>> {
-        (self.original == -1).then(|| self.retired.clone())
+        let owned = self.not_inherited.is_none();
+        owned.then(|| self.retired.clone())
+    }
+    pub(crate) fn not_inherited(&self) -> Option<Arc<NotInherited>> {
+        self.not_inherited.clone()
     }
     pub fn open(fd: i32, upload: bool, cancelled: Arc<AtomicBool>) -> Result<Self> {
+        let mut result = Self::duplicate(fd, upload, cancelled)?;
+        result.not_inherited = Some(Arc::new(NotInherited::new(fd)?));
+        Ok(result)
+    }
+    fn duplicate(fd: i32, upload: bool, cancelled: Arc<AtomicBool>) -> Result<Self> {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0 {
             bail!("descriptor {fd} is not open");
@@ -233,22 +264,13 @@ impl Descriptor {
         if kind.is_fifo() {
             enlarge_pipe(&file);
         }
-        let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        let result = Self {
+        Ok(Self {
             file,
             retired: Arc::default(),
             metadata: kind.is_file().then_some(metadata),
-            original: fd,
-            descriptor_flags,
+            not_inherited: None,
             cancelled,
-        };
-        if fd > 2
-            && unsafe { libc::fcntl(fd, libc::F_SETFD, descriptor_flags | libc::FD_CLOEXEC) } < 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("protect stream descriptor inheritance");
-        }
-        Ok(result)
+        })
     }
     pub(crate) fn remaining_len(&self) -> Result<Option<u64>> {
         let Some(metadata) = &self.metadata else {
@@ -427,11 +449,6 @@ impl Drop for Descriptor {
             .done
             .store(true, std::sync::atomic::Ordering::Release);
         self.retired.changed.notify_waiters();
-        unsafe {
-            if self.original > 2 {
-                libc::fcntl(self.original, libc::F_SETFD, self.descriptor_flags);
-            }
-        }
     }
 }
 
