@@ -112,6 +112,7 @@ jobs:
       # first failure ends the job, because the merge gate does not see a failure
       # in a job that is still running.
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        id: lint
       - name: Native tests
         id: native-tests
         if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.components.outcome == 'success' }}
@@ -213,11 +214,14 @@ jobs:
           env -u PYTHONPATH uv run --isolated --python "$UV_PYTHON" \
             --with "$1" \
             python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
-      # Saved once the native tests have run, even if a later step failed.
+      # Saved once the lint has shown that everything compiles and the native
+      # tests have run, even if a test or a later step failed: a saved entry is
+      # never replaced.
       - name: Save Cargo dependencies and build output
         if: >-
           !cancelled() &&
           github.ref == 'refs/heads/master' &&
+          steps.lint.outcome == 'success' &&
           (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure') &&
           steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

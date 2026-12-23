@@ -174,6 +174,7 @@ jobs:
       # branch the first failure ends the job, because the merge gate does not
       # see a failure in a job that is still running.
       - name: Lint every Rust target
+        id: lint
         if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       # Tests bind-mount directories in a user namespace of their own, which
@@ -275,13 +276,15 @@ jobs:
             "cargo-deny $CARGO_DENY_VERSION"
           "$RUNNER_TEMP/$directory/cargo-deny" --locked check
       # Full-suite runs on master (nightly and manual) save the entry, so it
-      # holds every target's dependencies. It is saved once the native tests
-      # have run, even if a test or a later check failed.
+      # holds every target's dependencies. It is saved once the lint has shown
+      # that everything compiles and the native tests have run, even if a test or
+      # a later check failed: a saved entry is never replaced.
       - name: Save Cargo dependencies and build output
         if: >-
           !cancelled() &&
           github.ref == 'refs/heads/master' &&
           needs.scope.outputs.full_suite == 'true' &&
+          steps.lint.outcome == 'success' &&
           (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure') &&
           steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

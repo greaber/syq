@@ -83,7 +83,7 @@ def main():
                         if status:
                             failed.append(name)
                             stop([(child, group, begin)])  # what it left running
-                        print(f'S3 {name} {"failed" if status else "passed"} '
+                        print(f'S3 {name} {f"failed ({status})" if status else "passed"} '
                               f'in {time.monotonic() - begin:.2f}s', flush=True)
                         children.remove((child, group, begin))
                     elif time.monotonic() - started >= timeout:
