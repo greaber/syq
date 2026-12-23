@@ -817,6 +817,8 @@ pub struct Opts {
     /// For a move between local paths, the devices of its ends that show what
     /// they hold with no other device number, wherever they are mounted.
     pub local_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
+    /// Files of a move that can be their own destinations (`Opts::moved_file`).
+    pub doubtful: Mutex<Vec<source_removal::Doubtful>>,
 }
 
 impl Opts {
@@ -3938,6 +3940,7 @@ fn run_transfer(
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
         local_devices: Default::default(),
+        doubtful: Default::default(),
     };
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
@@ -7429,6 +7432,12 @@ fn run_transfer(
     if !aborted && scan_err.is_none() && !collision {
         if let Err(error) = st.complete_hardlinks(&mut *src_ctl) {
             progress.error(&format!("syq: hardlink preservation: {error:#}"));
+        }
+        if opts.moving {
+            if let Err(error) = opts.tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
+            {
+                progress.error(&format!("syq: look at the moved files again: {error:#}"));
+            }
         }
     }
     sched.clear_finished_work();

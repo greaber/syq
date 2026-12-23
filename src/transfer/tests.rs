@@ -684,6 +684,7 @@ fn pipeline_worker(
         moving: false,
         numbered_devices: Default::default(),
         local_devices: Default::default(),
+        doubtful: Default::default(),
         inplace_update: false,
     });
     Worker {

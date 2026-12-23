@@ -3867,7 +3867,10 @@ impl Planner<'_> {
         } else {
             ("create_special", "special")
         };
-        let itself = |found: &&Entry| opts.moving && opts.is_itself(&e, found);
+        // The copy can have replaced a link of it, which changes its change time.
+        // Hard links of these are too rare for others to have its number by chance.
+        let relinked = |found: &Entry| found.ino == e.ino && found.nlink != e.nlink;
+        let itself = |found: &&Entry| opts.moving && (opts.is_itself(&e, found) || relinked(found));
         if let Some(found) = dst_entry.as_ref().filter(itself) {
             self.skip_itself(&rel, &e, found);
             return;
