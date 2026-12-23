@@ -58,7 +58,7 @@ struct State {
     unlisted_key: Mutex<Option<&'static str>>,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
-    /// The most keys on a page, unless it is 0.
+    /// The keys on a page, unless it is 0. It names all directories.
     page: AtomicUsize,
     /// When the answer to a request may come, and whether later pages are
     /// refused then.
@@ -199,9 +199,12 @@ fn respond(
     if let Some(held) = held {
         let from = query.get("continuation-token").map(|n| n.parse().unwrap());
         let until = std::time::Instant::now() + Duration::from_secs(10);
+        let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+        state.most.fetch_max(active, Ordering::Relaxed);
         while !held(state, &request, from) && std::time::Instant::now() < until {
             thread::sleep(Duration::from_millis(2));
         }
+        state.active.fetch_sub(1, Ordering::Relaxed);
         let refuses = from.is_some() && state.refuses.load(Ordering::Relaxed);
         if refuses || !held(state, &request, from) {
             let text = b"<Error><Code>AccessDenied</Code></Error>";
@@ -231,14 +234,11 @@ fn respond(
         "LIST" => {
             let text = |name: &str| query.get(name).cloned().unwrap_or_default();
             let (prefix, delimiter) = (text("prefix"), text("delimiter"));
-            let most: usize = match delimiter.is_empty() {
-                true => text("max-keys").parse().unwrap_or(1000),
+            let most: usize = match (delimiter.is_empty(), state.page.load(Ordering::Relaxed)) {
+                (true, 0) => text("max-keys").parse().unwrap_or(1000),
+                (true, page) => page,
                 // No test has a thousand directories.
-                false => 100_000,
-            };
-            let most = match state.page.load(Ordering::Relaxed) {
-                0 => most,
-                page => most.min(page),
+                (false, _) => 100_000,
             };
             let only = *state.only.lock().unwrap();
             if only.is_some_and(|only| only != prefix) {

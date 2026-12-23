@@ -116,50 +116,57 @@ fn a_download_that_goes_on_copies_what_is_missing_from_the_first_page() {
     store.holds("out", &KEYS);
 }
 
+/// The same without directories, which are listed by themselves.
+const FLAT: [&str; 7] = ["d/a", "d/b", "d/c", "d/e", "d/g", "d/h", "d/j"];
+
+/// Whether so many pages of objects have been asked for.
+fn pages(state: &State, count: usize) -> bool {
+    let log = state.log.lock().unwrap();
+    let pages = log.iter().filter(|entry| entry.starts_with("LIST d/"));
+    pages.filter(|entry| entry.ends_with('*')).count() >= count
+}
+
 /// Where a copy lists beside asking whether its source is an object, the answer to
 /// that can come last. Everything that was listed by then is copied.
 #[test]
 fn a_download_copies_everything_if_its_source_is_confirmed_last() {
-    let store = listed(&KEYS, 3);
-    let copy = || store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
-    copy();
-    for key in &KEYS[1..] {
-        std::fs::remove_file(store.path("out").join(&key[2..])).unwrap();
+    for keys in [FLAT, KEYS] {
+        let store = listed(&keys, 3);
+        let copy = || store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+        copy();
+        for key in &keys[1..] {
+            std::fs::remove_file(store.path("out").join(&key[2..])).unwrap();
+        }
+        // Three pages show them all, however they are listed.
+        store.hold_all(|state, request, _| request != "HEAD d" || pages(state, 3));
+        assert_eq!(asked(&copy(), "GET"), keys.len() - 1);
+        let log = store.log();
+        let asked = log.iter().position(|entry| entry == "HEAD d");
+        let listed = log.iter().rposition(|entry| entry.starts_with("LIST"));
+        assert!(listed < asked, "{log:?}");
+        store.holds("out", &keys);
     }
-    store.hold_all(|state, request, _| {
-        let log = state.log.lock().unwrap();
-        let pages = log.iter().filter(|entry| *entry == "LIST d/*").count();
-        request != "HEAD d" || pages == 3
-    });
-    assert_eq!(asked(&copy(), "GET"), KEYS.len() - 1);
-    let log = store.log();
-    let asked = log.iter().position(|entry| entry == "HEAD d");
-    let listed = log.iter().rposition(|entry| entry == "LIST d/*");
-    assert!(listed < asked, "{log:?}");
-    store.holds("out", &KEYS);
 }
 
 /// A name turns out to be an object's while what lies beneath it is listed, as
 /// where the destination is a directory. None of that is copied.
 #[test]
 fn what_lies_beneath_an_object_that_is_copied_is_not() {
-    let store = listed(&KEYS, 3);
-    store.put("d", b"an object", &[]);
-    std::fs::create_dir_all(store.path("out/d")).unwrap();
-    std::fs::write(store.path("out/d/old"), "").unwrap();
-    // The answer comes once two pages are there.
-    store.hold_all(|state, request, _| {
-        let log = state.log.lock().unwrap();
-        let pages = log.iter().filter(|entry| *entry == "LIST d/*").count();
-        request != "HEAD d" || pages >= 2
-    });
-    let output = store.run(&["--from", "s3://bucket", "d", "--into", "out"]);
-    let text = output_text(&output);
-    assert!(!output.status.success(), "{text}");
-    assert!(text.contains("refusing to replace a directory"), "{text}");
-    assert!(!store.log().iter().any(|entry| entry.starts_with("GET")));
-    let left = std::fs::read_dir(store.path("out/d")).unwrap();
-    assert_eq!(left.count(), 1);
+    for (keys, count) in [(FLAT, 2), (FLAT, 3), (KEYS, 3)] {
+        let store = listed(&keys, 3);
+        store.put("d", b"an object", &[]);
+        std::fs::create_dir_all(store.path("out/d")).unwrap();
+        std::fs::write(store.path("out/d/old"), "").unwrap();
+        // The answer comes once so many pages are there.
+        store.hold_all(move |state, request, _| request != "HEAD d" || pages(state, count));
+        let output = store.run(&["--from", "s3://bucket", "d", "--into", "out"]);
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(text.contains("refusing to replace a directory"), "{text}");
+        assert!(!store.log().iter().any(|entry| entry.starts_with("GET")));
+        let left = std::fs::read_dir(store.path("out/d")).unwrap();
+        assert_eq!(left.count(), 1);
+    }
 }
 
 /// A key that no copy can place ends a download that has begun. What has been
@@ -320,6 +327,12 @@ fn a_request_limit_holds_for_listings_of_directories_beside_copies() {
     let keys: Vec<_> = keys.iter().map(String::as_str).collect();
     let store = listed(&keys, 0);
     store.state.slow.store(10, Ordering::Relaxed);
+    // All directories but the first few take long, until those are copied.
+    store.hold_all(|state, request, _| {
+        let log = state.log.lock().unwrap();
+        let reads = log.iter().filter(|entry| entry.starts_with("GET")).count();
+        !request.starts_with("LIST d/e") || request.starts_with("LIST d/e0") || reads >= 8
+    });
     // The first few of each directory.
     let some = "--where=src.path glob '**/0[0-7]'";
     let limit = "--resource-limits=s3-requests=4";
@@ -349,7 +362,7 @@ fn a_download_that_knows_its_directories_begins_before_they_are_listed() {
     });
     assert_eq!(asked(&copy("two"), "GET"), 21);
     let log = store.log();
-    assert!(log[..3].contains(&"LIST d/".to_owned()), "{log:?}");
+    assert!(!log.contains(&"LIST d/*".to_owned()), "{log:?}");
     let copied: Vec<_> = keys
         .iter()
         .filter(|key| key.ends_with("00"))
