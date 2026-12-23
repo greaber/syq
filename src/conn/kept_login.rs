@@ -270,18 +270,18 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
         add(&device.to_be_bytes());
         add(&inode.to_be_bytes());
     }
-    // The same goes for the keys.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // The same goes for the keys, and the certificates that ssh finds next to
+    // them.
+    let home = crate::agent_broker::ssh_home();
     let keys = crate::ssh_config::entries(config)
         .filter(|(name, _)| matches!(*name, "identityfile" | "certificatefile"))
-        .map(|(_, path)| match path.strip_prefix("~/") {
-            Some(path) => home.as_ref().map(|home| home.join(path)),
-            None => Some(PathBuf::from(path)),
+        .flat_map(|(_, path)| [path.to_owned(), format!("{path}-cert.pub")])
+        .map(|path| match (path.strip_prefix("~/"), &home) {
+            (Some(path), Some(home)) => home.join(path),
+            _ => PathBuf::from(path),
         });
     for key in keys {
-        let found = key
-            .filter(|key| key.is_absolute())
-            .and_then(|key| std::fs::metadata(key).ok());
+        let found = std::fs::metadata(key).ok();
         let of = |key: std::fs::Metadata| {
             let changed = [key.mtime() as u64, key.mtime_nsec() as u64];
             [key.dev(), key.ino(), changed[0], changed[1]]
@@ -336,14 +336,18 @@ fn can_outlast_command(
         "xauthlocation",
     ];
     const FILES: &[&str] = &["globalknownhostsfile", "userknownhostsfile"];
+    // Where a `%` in it leads, only ssh knows.
     let absolute =
-        |path: &str| path.starts_with(['/', '~']) || path.starts_with("%d/") || path == "none";
-    // Only this setting knows such a value. For another one it is a file.
+        |path: &str| (path.starts_with('/') || path.starts_with("~/")) && !path.contains('%');
+    // Only these settings know such a value. For another one it is a file.
     let special = |name: &str, value: &str| match name {
         "forwardagent" => matches!(value, "yes" | "no"),
-        "identityagent" => value == "SSH_AUTH_SOCK",
+        "identityagent" => matches!(value, "none" | "SSH_AUTH_SOCK"),
         "securitykeyprovider" => {
             value == "internal" || value.strip_prefix('$') == Some(SECURITY_KEYS)
+        }
+        "identityfile" | "pkcs11provider" | "globalknownhostsfile" | "userknownhostsfile" => {
+            value == "none"
         }
         _ => false,
     };
@@ -394,7 +398,9 @@ fn can_outlast_command(
             "loglevel" => !value.starts_with("DEBUG") && value != "VERBOSE",
             "logverbose" => value == "none",
             name if FILE.contains(&name) => absolute(value) || special(name, value),
-            name if FILES.contains(&name) => value.split(' ').all(absolute),
+            name if FILES.contains(&name) => {
+                special(name, value) || value.split(' ').all(absolute)
+            }
             _ => true,
         })
 }
@@ -600,7 +606,6 @@ securitykeyprovider internal
 forwardagent yes
 identityagent ~/Library/Group Containers/agent.sock
 identityfile ~/.ssh/id_ed25519
-identityfile %d/.ssh/key
 userknownhostsfile /home/alice/.ssh/known_hosts /home/alice/.ssh/known_hosts2
 globalknownhostsfile none
 sendenv LANG
@@ -659,7 +664,14 @@ sendenv LANG
         let none = ("", "");
         assert!(kept("ssh", "", none));
         assert!(kept("/usr/bin/ssh -A -i ~/key", "", none));
-        assert!(kept("ssh", "securitykeyprovider $SSH_SK_PROVIDER", none));
+        for line in [
+            "securitykeyprovider $SSH_SK_PROVIDER",
+            "identityfile none",
+            "identityagent none",
+            "userknownhostsfile none",
+        ] {
+            assert!(kept("ssh", line, none), "{line}");
+        }
         for set in [
             ("SSH_ASKPASS", "askpass"),
             ("SSH_SK_PROVIDER", "libsk.so"),
@@ -682,10 +694,16 @@ sendenv LANG
         for line in [
             "identityfile key",
             "identityfile %h/key",
+            "identityfile %d/key",
+            "identityfile ~/.ssh/%n",
+            "identityfile ~alice/key",
             "identityfile internal",
             "identityfile yes",
             "identityagent internal",
             "certificatefile SSH_AUTH_SOCK",
+            "certificatefile none",
+            "revokedhostkeys none",
+            "userknownhostsfile /known_hosts none",
             "securitykeyprovider no",
             "identityfile /keys/${KEY}",
             "identityagent $AGENT",
