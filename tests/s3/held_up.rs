@@ -225,7 +225,8 @@ fn a_file_that_moved_does_not_go_again() {
         .unwrap();
     let text = output_text(&output);
     assert_eq!(output.status.code(), Some(23), "{text}");
-    // It was found late, and then the file was not found any more.
+    // It was found slow, and then the file was not found any more. If the others are done
+    // by then, the slow one goes on.
     let mut events = text
         .lines()
         .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
@@ -233,9 +234,11 @@ fn a_file_that_moved_does_not_go_again() {
         .and_then(|report| report["events"].as_array().cloned())
         .into_iter()
         .flatten();
-    let late =
-        |event: serde_json::Value| event["phase"] == "request_late" && event["bytes"] == SLOW;
-    assert!(events.any(late), "{text}");
+    let slow = |event: serde_json::Value| {
+        let phases = ["request_overdue", "request_late"];
+        phases.iter().any(|phase| event["phase"] == *phase) && event["bytes"] == SLOW
+    };
+    assert!(events.any(slow), "{text}");
     let records = parsed_results(temp.path());
     let mut failed = records.iter().filter(|r| r["disposition"] == "failed");
     assert_eq!(
