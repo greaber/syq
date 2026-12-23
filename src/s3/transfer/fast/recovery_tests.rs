@@ -1168,6 +1168,7 @@ async fn get_small_and_remote_hash_verify_etag_without_if_match_and_retry_stalls
                 .build(),
         );
 
+        let engine = Arc::new(engine);
         let small = engine.get_small(&object, None, None).await;
         if mode == "stall" {
             assert_eq!(small.unwrap(), payload);
@@ -1387,5 +1388,69 @@ async fn an_overdue_range_goes_on_where_it_was() {
         assert_eq!((*slow[0], *slow[2]), (5 * PART, 5 * PART));
         assert!(*slow[1] > 5 * PART || direct, "{requests:?}");
         assert_eq!(engine.progress.bytes_left(), 0);
+    }
+}
+
+/// A comparison reads the ranges of a large object side by side. One of them is
+/// slow, goes on over another connection and starts over once that breaks off.
+/// The hash still is that of the whole object, and nothing counts as copied.
+#[tokio::test(start_paused = true)]
+async fn a_comparison_hashes_the_ranges_of_a_large_object() {
+    const PART: usize = 8 << 20;
+    let bytes = bytes::Bytes::from(data_sized(5 * PART + 123));
+    let expected = Digest::hash_bytes(HashAlgorithm::Blake3, &bytes).value;
+    for changed in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let connector = SlowRange {
+            object: bytes.clone(),
+            slow: 2 * PART,
+            requests: requests.clone(),
+        };
+        // One request at a time, if the first already fails.
+        let mut options = vec!["--s3-retries", "1"];
+        if changed {
+            options.extend(["--performance-tuning", "s3-requests=1"]);
+        }
+        let mut engine = super::buffer_tests::planning_engine(&options);
+        engine.client = crate::s3::client::throttling_tests::client(connector);
+        engine.tuning.observe_control(Duration::from_millis(20));
+        engine.tuning.configure(12, 64, false);
+        let progress = engine.progress.clone();
+        progress.bytes_total.store(bytes.len() as u64, Relaxed);
+        let left = progress.clone();
+        engine.tuning.follow_requests(move || left.bytes_left());
+        let object = Object {
+            key: "object".into(),
+            size: bytes.len() as u64,
+            etag: if changed {
+                "\"other\""
+            } else {
+                "\"fixture-v1\""
+            }
+            .into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 0,
+        };
+        let started = Instant::now();
+        let hash = Arc::new(engine)
+            .remote_hash_as(&object, HashAlgorithm::Blake3)
+            .await;
+        let requests = requests.lock().unwrap();
+        if changed {
+            // The range that failed says why, and no other is asked for.
+            let error = format!("{:#}", hash.unwrap_err());
+            assert!(error.contains("ETag differs"), "{error}");
+            assert_eq!(*requests, [0]);
+        } else {
+            assert_eq!(hash.unwrap(), expected);
+            let mut starts: Vec<_> = requests.iter().map(|start| start / PART).collect();
+            starts.sort_unstable();
+            assert_eq!(starts, [0, 1, 2, 2, 2, 3, 4, 5], "{requests:?}");
+            // The slow connection alone would have needed a minute.
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+        assert_eq!(progress.bytes_left(), bytes.len() as u64);
     }
 }

@@ -105,6 +105,8 @@ impl RangeRamp {
 pub(super) enum DownloadSink<'a> {
     Writer(&'a writer::Writer),
     Memory(&'a mut Vec<bytes::Bytes>),
+    /// Only the hash is wanted, to compare the object. Nothing is copied.
+    Nowhere,
 }
 
 impl DownloadSink<'_> {
@@ -118,6 +120,7 @@ impl DownloadSink<'_> {
                 chunks.push(bytes);
                 Ok(())
             }
+            Self::Nowhere => Ok(()),
         }
     }
     async fn write_batch(&mut self, batch: Vec<bytes::Bytes>, offset: u64) -> Result<()> {
@@ -127,12 +130,13 @@ impl DownloadSink<'_> {
                 chunks.extend(batch);
                 Ok(())
             }
+            Self::Nowhere => Ok(()),
         }
     }
     async fn flush(&self) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.flush().await,
-            Self::Memory(_) => Ok(()),
+            Self::Memory(_) | Self::Nowhere => Ok(()),
         }
     }
     fn reset(&mut self) {
@@ -652,7 +656,7 @@ impl Engine {
         let mut batch_size = 0;
         let batch_limit = match &output {
             DownloadSink::Writer(writer) => writer.batch_size(),
-            DownloadSink::Memory(_) => writer::BUFFERED_CHUNK,
+            DownloadSink::Memory(_) | DownloadSink::Nowhere => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
         // Settled for all attempts. Direct writes need an alignment that an
@@ -841,7 +845,9 @@ impl Engine {
                 }
                 let writer = match &output {
                     DownloadSink::Writer(writer) => *writer,
-                    DownloadSink::Memory(_) => unreachable!("memory sink is never direct"),
+                    DownloadSink::Memory(_) | DownloadSink::Nowhere => {
+                        unreachable!("only a file is written directly")
+                    }
                 };
                 let _range = writer.range();
                 let mut body = body.into_async_read();
@@ -898,7 +904,9 @@ impl Engine {
                     );
                     crate::s3::diagnostics::elapsed(started, "download_range", attempt_length);
                     slot.completed(length);
-                    self.progress.add_bytes(length);
+                    if !matches!(output, DownloadSink::Nowhere) {
+                        self.progress.add_bytes(length);
+                    }
                     self.outage.responded();
                     return Ok(hash.map(RangeHasher::finish).unwrap_or_default());
                 }

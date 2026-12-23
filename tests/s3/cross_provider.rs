@@ -48,7 +48,9 @@ struct Request {
 
 impl Request {
     fn reads_object(&self) -> bool {
-        self.method == "GET" && !self.key.is_empty() && self.query.is_empty()
+        // The SDK names the operation in the query.
+        let plain = self.query.keys().all(|name| name == "x-id");
+        self.method == "GET" && !self.key.is_empty() && plain
     }
     fn writes(&self) -> bool {
         matches!(self.method.as_str(), "PUT" | "POST" | "DELETE")

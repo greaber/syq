@@ -257,6 +257,62 @@ fn a_new_time_alone_resends_only_an_object_without_a_hash() {
     }
 }
 
+/// Without a stored hash, a comparison has to read the object. It asks for
+/// ranges, as a download does, in both directions.
+#[test]
+fn a_comparison_reads_a_large_object_in_ranges() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let file = temp.path().join("large");
+    let data = contents(0);
+    let mut other = data.clone();
+    other[3 * PART + 5] ^= 1;
+    let store = Store::start("key", &[]);
+    let compare = |args: &[&str]| {
+        store.clear_log();
+        let output = syq(temp.path())
+            .env("AWS_ACCESS_KEY_ID", "key")
+            .env("AWS_SECRET_ACCESS_KEY", "secret")
+            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args(["--s3-endpoint", &store.address])
+            .args(["--performance-tuning", "s3-part-size=5M"])
+            .args(["--compare", "hash"])
+            .args(args)
+            .capture_output()
+            .unwrap();
+        succeeds(output);
+        let log = store.log();
+        let reads = log.iter().filter(|request| request.reads_object());
+        let mut ranges: Vec<_> = reads
+            .map(|request| request.headers.get("range").cloned())
+            .collect();
+        ranges.sort();
+        ranges
+    };
+    let mut ranges: Vec<_> = (0..data.len())
+        .step_by(PART)
+        .map(|start| (start, data.len().min(start + PART) - 1))
+        .map(|(start, last)| Some(format!("bytes={start}-{last}")))
+        .collect();
+    ranges.sort();
+    // Once to compare and once to copy.
+    let twice: Vec<_> = ranges.iter().flat_map(|r| [r.clone(), r.clone()]).collect();
+
+    let up = ["large", "--to", "s3://bucket"];
+    store.put("bucket", "large", &data);
+    std::fs::write(&file, &data).unwrap();
+    assert_eq!(compare(&up), ranges);
+    assert!(parts_sent(&store).is_empty());
+    std::fs::write(&file, &other).unwrap();
+    assert_eq!(compare(&up), ranges);
+    assert_stored(&store, "large", &other);
+
+    let down = ["--from", "s3://bucket", "large", "--into", "."];
+    store.put("bucket", "large", &data);
+    assert_eq!(compare(&down), twice);
+    assert!(std::fs::read(&file).unwrap() == data);
+    assert_eq!(compare(&down), ranges);
+}
+
 /// Parts from slow storage are read ahead of their requests, a few at a time.
 /// All of them get their turn, even with a single slot for requests.
 #[test]

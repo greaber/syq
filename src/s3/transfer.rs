@@ -36,7 +36,7 @@ use aws_sdk_s3::{
     Client,
 };
 use discovery::{Discovery, Listed};
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::{
@@ -4402,7 +4402,7 @@ impl Engine {
         }
     }
     async fn verify_expected_remote(
-        &self,
+        self: &Arc<Self>,
         object: &Object,
         expected: Option<&Digest>,
     ) -> Result<()> {
@@ -4774,7 +4774,7 @@ impl Engine {
     /// and return its digest if they match, with the file as it was before
     /// it was read. For a mismatch, return the body if we kept it.
     async fn verify_download(
-        &self,
+        self: &Arc<Self>,
         root: &Root,
         path: &RelativePath,
         object: &Object,
@@ -4977,16 +4977,25 @@ impl Engine {
                     .map(|sha256| (ComparisonAlgorithm::Hash(HashAlgorithm::Sha256), sha256))
             })
     }
-    async fn remote_hash_as(&self, object: &Object, algorithm: HashAlgorithm) -> Result<String> {
+    async fn remote_hash_as(
+        self: &Arc<Self>,
+        object: &Object,
+        algorithm: HashAlgorithm,
+    ) -> Result<String> {
         Ok(self.read_for_hash(object, algorithm, false).await?.0)
     }
 
     async fn read_for_hash(
-        &self,
+        self: &Arc<Self>,
         object: &Object,
         algorithm: HashAlgorithm,
         retain: bool,
     ) -> Result<(String, Option<SingleBody>)> {
+        // The hash of any range that starts at a whole MiB fits in the tree.
+        let range = self.part_size(object.size).next_multiple_of(1 << 20);
+        if algorithm == HashAlgorithm::Blake3 && object.size > range {
+            return Ok((self.blake3_in_ranges(object, range).await?, None));
+        }
         let mut slot = self.tuning.requests.acquire().await;
         let mut attempt = 0;
         loop {
@@ -5057,6 +5066,57 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The hash of an object whose ranges are read side by side, as in a
+    /// download, so that neither one connection nor one processor sets the
+    /// pace.
+    async fn blake3_in_ranges(self: &Arc<Self>, object: &Object, range: u64) -> Result<String> {
+        let (size, object) = (object.size, Arc::new(object.clone()));
+        let siblings = Arc::new(fast::Siblings::default());
+        let mut subtrees: Vec<_> = stream::iter((0..size).step_by(range as usize))
+            .map(|offset| {
+                let (engine, object, siblings) = (self.clone(), object.clone(), siblings.clone());
+                async move {
+                    // On more than one executor thread, and aborted with the
+                    // comparison.
+                    let mut task = tokio::task::JoinSet::new();
+                    task.spawn(async move {
+                        let length = range.min(size - offset);
+                        let mut tree = subtrees::Part::new(offset, length);
+                        engine
+                            .download_fast_range_into(
+                                &object,
+                                fast::DownloadSink::Nowhere,
+                                offset,
+                                length,
+                                None,
+                                None,
+                                None,
+                                Some(&mut tree),
+                                None,
+                                Some(&siblings),
+                            )
+                            .await?;
+                        Ok::<_, anyhow::Error>(tree.finish())
+                    });
+                    task.join_next().await.expect("one range")?
+                }
+            })
+            .buffer_unordered(self.part_workers())
+            // The range that failed reports why.
+            .filter(|result| {
+                let stopped = matches!(result, Err(error) if error.is::<fast::Stopped>());
+                std::future::ready(!stopped)
+            })
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+        subtrees.sort_unstable_by_key(|subtree| subtree.offset);
+        let hash = subtrees::merge(&subtrees, size);
+        Ok(Digest::from_hash(HashAlgorithm::Blake3, &hash).value)
     }
 }
 async fn next_body_chunk(body: &mut ByteStream) -> Result<Option<bytes::Bytes>> {
