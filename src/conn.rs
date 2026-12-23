@@ -2397,6 +2397,10 @@ impl Drop for RemoteConn {
 /// SSH worker claims than this, even when tuning warms a larger candidate set.
 pub(crate) const MAX_CONCURRENT_CONNECTS: usize = 32;
 const MIN_CONCURRENT_CONNECTS: usize = 4;
+/// How often a worker tries to connect, and how long it waits after the first
+/// attempt. The wait doubles each time.
+pub(crate) const CONNECT_ATTEMPTS: usize = 6;
+pub(crate) const CONNECT_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 static CONNECT_LIMIT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(MAX_CONCURRENT_CONNECTS);
 static CONNECTS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
@@ -2658,7 +2662,7 @@ impl Drop for SetupWatch {
 
 /// A data connect failed in a way that looks like the server shedding load:
 /// halve how many we attempt at once. Returns the new limit.
-fn tighten_connect_limit() -> usize {
+pub(crate) fn tighten_connect_limit() -> usize {
     let _g = CONNECTS.lock().unwrap();
     let cur = CONNECT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
     let new = (cur / 2).max(MIN_CONCURRENT_CONNECTS);
@@ -3568,12 +3572,12 @@ impl RemoteSpec {
         classify_ssh_failure: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
-        let mut delay = std::time::Duration::from_millis(200);
+        let mut delay = CONNECT_RETRY;
         let mut last = None;
         // Initial control failures should surface after one SSH invocation.
         // Backoff serves concurrent worker admission (sshd MaxStartups), not
         // repeated authentication or deterministic local configuration errors.
-        let attempts = if limited { 6 } else { 1 };
+        let attempts = if limited { CONNECT_ATTEMPTS } else { 1 };
         for attempt in 0..attempts {
             let _slot = limited.then(|| connect_slot(setups)).transpose()?;
             let ssh_connection = self.ssh_connection(limited, first_worker);

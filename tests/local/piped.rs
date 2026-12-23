@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 /// Stands in for OpenSSH: logs each login and each session on one. A session
 /// waits for the file `go`. As with `ControlPersist=no`, a login ends only
 /// after its sessions. The remote command runs here. It waits for nothing longer
-/// than half a minute, in case its test was killed. The files `refuses` and
-/// `hangs` are for every login, or only for those after as many logged lines as
-/// they say.
+/// than half a minute, in case its test was killed. The files `refuses`, `hangs`
+/// and `fails-once` are for every login, or only for those after as many logged
+/// lines as they say.
 fn ssh(t: &Tmp) -> PathBuf {
     let ssh = t.path("bin/ssh");
     let script = r#"#!/bin/sh
@@ -31,6 +31,12 @@ while [ "$1" != -- ]; do
     esac
     shift
 done
+lines=$(wc -l 2>/dev/null < $root/log || echo 0)
+is_for_this() {
+    after=0
+    [ -s $root/$1 ] && read after < $root/$1
+    [ -e $root/$1 ] && [ $lines -ge $after ]
+}
 if [ "$master" = yes ]; then
     echo login >> $root/log
     : > "$socket"
@@ -38,7 +44,7 @@ if [ "$master" = yes ]; then
     while ls $root/session-* >/dev/null 2>&1 && later; do :; done
 elif [ -e $root/broken ]; then
     exit 127
-elif [ -e $root/fails-once ]; then
+elif is_for_this fails-once; then
     rm $root/fails-once
     sleep 0.3
     echo failed >> $root/log
@@ -54,12 +60,6 @@ elif [ -e "$socket" ]; then
     /bin/sh -c "$3"
     rm $root/session-$$
 else
-    lines=$(wc -l < $root/log)
-    is_for_this() {
-        after=0
-        [ -s $root/$1 ] && read after < $root/$1
-        [ -e $root/$1 ] && [ $lines -ge $after ]
-    }
     # What a test changes once it sees this login is only for the next one.
     is_for_this refuses && refused=yes
     echo login >> $root/log
@@ -574,13 +574,17 @@ fn the_tuning_history_has_the_workers_there_are() {
     assert_eq!(most, 1);
 }
 
-/// If the tuner wants to see whether more workers are faster, they stay.
+/// If the tuner wants to see whether more workers are faster, they stay. A
+/// server may drop one of so many logins.
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_can_get_more_workers_than_it_starts_with() {
     let t = Tmp::new();
     write(&t.path("go"), b"");
     let (history, log) = (t.path("history.sqlite"), t.path("log"));
+    let first = all_workers().len();
+    let after_one_more = format!("{}\n", first + 1);
+    write(&t.path("fails-once"), after_one_more.as_bytes());
     let target = t.s("target");
     let place = ["--src-fd", "0", "--to", "server", "--as", &target];
     let steady = ["--resource-limits", "bandwidth=30M"];
@@ -595,9 +599,9 @@ fn a_stream_can_get_more_workers_than_it_starts_with() {
     while enough.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(1)) {
         assert!(start.elapsed() < Duration::from_secs(20), "no more workers");
         pipe.write_all(&[7; 1 << 20]).unwrap();
-        let logins = fs::read_to_string(&log).map_or(0, |log| log.lines().count());
-        // It starts with eight workers, and there is one more login.
-        if logins >= 17 {
+        let logged = fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+        // Eight more, one of which has failed before.
+        if logged > first + 8 {
             enough.get_or_insert_with(Instant::now);
         }
     }
@@ -607,6 +611,12 @@ fn a_stream_can_get_more_workers_than_it_starts_with() {
     let history = rusqlite::Connection::open(history).unwrap();
     let most: i64 = history.query_row(most, [], |row| row.get(0)).unwrap();
     assert!(most > 8, "{most}");
+    assert!(logged(&t).contains(&"failed".into()));
+    let given_up = "
+        SELECT count(*) FROM events
+        WHERE json_extract(data, '$.data.reason') = 'candidate_setup_failed'";
+    let given_up: i64 = history.query_row(given_up, [], |row| row.get(0)).unwrap();
+    assert_eq!(given_up, 0);
 }
 
 /// As other copies, it leaves some open files for everything else.

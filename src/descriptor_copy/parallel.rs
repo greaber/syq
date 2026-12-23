@@ -346,7 +346,22 @@ impl Workers {
             () = self.has_ended() => return Ok(Joining::Unneeded),
             turn = first.lock() => turn,
         };
-        Ok(match self.after_first(turn, self.log_in(id)).await? {
+        let mut login = self.after_first(turn, self.log_in(id)).await?;
+        // If the first one worked, there may have been too many at once.
+        let mut wait = conn::CONNECT_RETRY;
+        for _ in 1..conn::CONNECT_ATTEMPTS {
+            let worked = *first.lock().await == Some(true);
+            if !matches!(login, Login::Failed) || !worked || !self.gate.connection_needed(id) {
+                break;
+            }
+            conn::tighten_connect_limit();
+            tokio::select! {
+                () = self.has_ended() => return Ok(Joining::Unneeded),
+                () = tokio::time::sleep(wait) => wait *= 2,
+            }
+            login = self.log_in(id).await?;
+        }
+        Ok(match login {
             Login::Made(conn) => Joining::Joined(Connection::New(conn)),
             Login::Failed => Joining::Refused,
             Login::Unneeded => Joining::Unneeded,
