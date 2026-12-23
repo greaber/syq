@@ -1655,7 +1655,10 @@ mod tests {
                     std::thread::yield_now();
                 }
                 inside.fetch_sub(1, Relaxed);
-                (entry.ino % 3 != 0).then_some(Ok(entry.ino % 3 == 1))
+                match entry.ino % 3 {
+                    0 => None,
+                    left => Some(Ok(left == 1)),
+                }
             };
             let reading = Reading {
                 ignore: ignore.clone().map(Arc::new),

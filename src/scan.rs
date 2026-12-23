@@ -135,6 +135,12 @@ enum ScanEvent {
 
 type ScanChunk = Vec<ScanEvent>;
 
+/// `Reading::selects` for an entry of a directory that is open.
+type SelectsListed<'a> = dyn Fn(&RootDirectoryEntry, &Entry) -> Selected + Sync + 'a;
+
+/// An entry, its metadata as it was seen, and what `SelectsListed` says of it.
+type Inspected = (Entry, RootMetadata, Selected);
+
 /// Whether `inspect_descriptor_entries` makes system calls for `entry`.
 fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool) -> bool {
     entry
@@ -156,8 +162,8 @@ pub(crate) fn inspect_descriptor_entries(
     entries: &[RootDirectoryEntry],
     parallel: bool,
     read_symlink_target: bool,
-    selects: Option<&(dyn Fn(&RootDirectoryEntry, &Entry) -> Selected + Sync)>,
-) -> Vec<(PathBytes, Result<(Entry, RootMetadata, Selected)>)> {
+    selects: Option<&SelectsListed<'_>>,
+) -> Vec<(PathBytes, Result<Inspected>)> {
     let needs_syscall = parallel
         && entries
             .iter()
