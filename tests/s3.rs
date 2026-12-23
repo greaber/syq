@@ -3553,7 +3553,7 @@ fn s3_multipart_download_does_not_go_by_an_old_record_without_its_partial_file()
     assert!(cache
         .join(record_name(&server, &directory, "file"))
         .exists());
-    std::fs::remove_file(old).unwrap();
+    assert!(!old.exists());
     second_run_only_finishes(&server, temp.path(), &args, &directory.join("file"));
 }
 

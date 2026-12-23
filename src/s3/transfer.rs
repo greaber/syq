@@ -4810,44 +4810,39 @@ impl Engine {
     ) -> Result<Option<(State, Option<DownloadState>)>> {
         let (parent, name) = path.leaf()?;
         let (parent, name) = (std::str::from_utf8(parent)?, std::str::from_utf8(name)?);
-        let identity = |dev: u64, ino: u64, path: &str| {
+        let open = |dev: u64, ino: u64, path: &str| -> Result<(State, Option<DownloadState>)> {
             let extra = format!("download:{dev}:{ino}:{path}");
-            self.identity(key, &extra)
-        };
-        let beside = |partial: &str| {
-            let name = partial.rsplit('/').next().unwrap_or_default();
-            local::join(parent, name)
-        };
-        // 0.12 named a record by the root and the path below it, which is the
-        // same without a directory in between. Go on with one whose partial
-        // file is still there.
-        let root_identity = root.identity();
-        let path = local::join(parent, name);
-        let mut record = identity(root_identity.dev, root_identity.ino, &path);
-        if !parent.is_empty() {
-            let left = match State::peek::<DownloadState>(&record) {
-                Some(old) => {
-                    let partial = RelativePath::new(beside(&old.partial).as_bytes())?;
-                    pruning::metadata_optional(root, &partial)?
-                        .is_some_and(|m| (m.dev, m.ino) == (old.dev, old.ino))
-                }
-                None => false,
-            };
-            if !left {
-                let directory = RelativePath::new(parent.as_bytes())?;
-                let directory = pruning::metadata_optional(root, &directory)?;
-                let Some(directory) = directory.filter(|m| m.is_dir()) else {
-                    return Ok(None);
-                };
-                record = identity(directory.dev, directory.ino, name);
+            let state = State::open_or_put_off(&self.identity(key, &extra))?;
+            let mut saved: Option<DownloadState> = state.load()?;
+            if let Some(DownloadState { partial, .. }) = &mut saved {
+                *partial = local::join(parent, partial.rsplit('/').next().unwrap_or_default());
             }
+            Ok((state, saved))
+        };
+        let above = root.identity();
+        if parent.is_empty() {
+            return open(above.dev, above.ino, name).map(Some);
         }
-        let state = State::open_or_put_off(&record)?;
-        let mut saved: Option<DownloadState> = state.load()?;
-        if let Some(DownloadState { partial, .. }) = &mut saved {
-            *partial = beside(partial);
+        let directory = pruning::metadata_optional(root, &RelativePath::new(parent.as_bytes())?)?;
+        let Some(directory) = directory.filter(|m| m.is_dir()) else {
+            return Ok(None);
+        };
+        let found = open(directory.dev, directory.ino, name)?;
+        if found.1.is_some() {
+            return Ok(Some(found));
         }
-        Ok(Some((state, saved)))
+        // 0.12 named a record by the root and the path below it. Go on with one
+        // whose partial file is still there.
+        let (state, saved) = open(above.dev, above.ino, &local::join(parent, name))?;
+        if let Some(old) = &saved {
+            let partial = RelativePath::new(old.partial.as_bytes())?;
+            let partial = pruning::metadata_optional(root, &partial)?;
+            if partial.is_some_and(|m| (m.dev, m.ino) == (old.dev, old.ino)) {
+                return Ok(Some((state, saved)));
+            }
+            state.clear()?;
+        }
+        Ok(Some(found))
     }
     fn new_download_state(
         &self,
