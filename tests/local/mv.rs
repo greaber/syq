@@ -1825,18 +1825,7 @@ fn mv_renames_more_sources_than_it_may_open_files() {
     args.extend(names.iter().map(String::as_str));
     args.extend(["--into", "dest"]);
     let mut command = verb(&t, &args);
-    unsafe {
-        command.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 256,
-                rlim_max: 256,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    set_child_nofile_limit(&mut command, 256);
     let output = command.run().unwrap();
     assert_output_ok(&output);
     assert_eq!(inode(&t.path("dest/f0")), first);
@@ -1873,4 +1862,58 @@ fn mv_refuses_a_destination_that_holds_a_source_through_a_mount() {
             assert_eq!(read(&t.path("x/new")), b"new");
         }
     }
+}
+
+/// With few descriptors left, a move still either renames its sources or
+/// refuses to go on. It never passes over the check that a destination holds
+/// a source, whose contents the copy would then overwrite.
+#[test]
+fn mv_checks_every_source_with_few_descriptors() {
+    let t = Tmp::new();
+    let deep: String = (0..24).map(|index| format!("deep{index}/")).collect();
+    let deep = deep.trim_end_matches('/');
+    let mut args = vec!["mv".to_owned(), "-C".into(), deep.into()];
+    for index in 0..120 {
+        let inbox = format!("project{index}/inbox");
+        write(&t.path(&format!("{deep}/{inbox}/f{index}")), b"f");
+        args.extend(["--srcs-in".into(), inbox]);
+    }
+    write(&t.path(&format!("{deep}/project0/inbox/note")), b"original");
+    write(
+        &t.path(&format!("{deep}/project1/inbox/inbox/note")),
+        b"other",
+    );
+    let run = |destination: String, limit| {
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend(["--into", &destination]);
+        let mut command = verb(&t, &args);
+        set_child_nofile_limit(&mut command, limit);
+        command.run().unwrap()
+    };
+    for limit in [160, 200, 256] {
+        let output = run(format!("{deep}/project0"), limit);
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{limit}: {stderr}");
+        assert!(
+            stderr.contains("so it would remove the copy too")
+                || stderr.contains("Too many open files"),
+            "{limit}: {stderr}"
+        );
+        for (path, contents) in [
+            ("project0/inbox/note", b"original" as &[u8]),
+            ("project1/inbox/inbox/note", b"other"),
+        ] {
+            assert_eq!(
+                read(&t.path(&format!("{deep}/{path}"))),
+                contents,
+                "{limit}"
+            );
+        }
+    }
+    let first = inode(&t.path(&format!("{deep}/project0/inbox/f0")));
+    let output = run("dest".into(), 256);
+    assert_output_ok(&output);
+    assert_eq!(inode(&t.path("dest/f0")), first);
+    assert_eq!(read(&t.path("dest/note")), b"original");
+    assert_eq!(read(&t.path("dest/inbox/note")), b"other");
 }

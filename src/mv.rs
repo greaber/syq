@@ -104,8 +104,9 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
             .all(|location| !location.is_remote());
     // A base directory that cannot be resolved is the copy's to report.
     if let Some(local) = local.then(|| Local::new(copy)).flatten() {
-        let sources = local.find_sources();
-        let checked = local.check_overlap(&sources)?;
+        let landing = local.landing()?;
+        let sources = local.find_sources()?;
+        let checked = local.check_overlap(landing, &sources)?;
         if let Some(plan) = local.plan_renames(sources, checked, request.asks_for_metadata()) {
             if plan.copied.is_empty() {
                 if let Some(code) = rename(plan, copy)? {
@@ -273,13 +274,44 @@ fn id(metadata: RootMetadata) -> Id {
     (metadata.dev, metadata.ino)
 }
 
+/// None for a path that does not resolve, which the copy reports, but an
+/// error where this process may open no more files: the checks must not pass
+/// over what they could not look at.
+fn unless_exhausted<T>(found: Result<T>) -> Result<Option<T>> {
+    let exhausted = |error: &anyhow::Error| {
+        error.chain().any(|cause| {
+            let cause = cause.downcast_ref::<io::Error>();
+            matches!(
+                cause.and_then(io::Error::raw_os_error),
+                Some(libc::EMFILE | libc::ENFILE)
+            )
+        })
+    };
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if exhausted(&error) => Err(error).context("check the move"),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Look up each of `items`, overlapping where that is slow. Lookups that
+/// found no descriptor left while others ran are repeated one at a time.
+fn look_up<T: Sync, R: Send>(
+    items: &[T],
+    find: impl Fn(&T) -> Result<Option<R>> + Sync,
+) -> Result<Vec<Option<R>>> {
+    crate::fsops::look_up_scoped(items, &find)
+        .into_iter()
+        .zip(items)
+        .map(|(found, item)| found.or_else(|_| find(item)))
+        .collect()
+}
+
 /// The directories from `directory` up to `/`, by identity; the first is
 /// `directory` itself. Climbing stops early where a parent cannot be opened.
-fn ancestry(directory: &File) -> Vec<Id> {
+fn ancestry(directory: &File) -> Result<Vec<Id>> {
     let mut ids = Vec::new();
-    let Ok(mut current) = directory.try_clone() else {
-        return ids;
-    };
+    let mut current = directory.try_clone()?;
     loop {
         let Ok(metadata) = crate::rooted::metadata_at(current.as_raw_fd(), c".") else {
             break;
@@ -289,12 +321,13 @@ fn ancestry(directory: &File) -> Vec<Id> {
             break;
         }
         ids.push(id(metadata));
-        match crate::rooted::open_operator_directory_at(&current, b"..") {
-            Ok(parent) => current = parent,
-            Err(_) => break,
+        let parent = crate::rooted::open_operator_directory_at(&current, b"..");
+        match unless_exhausted(parent)? {
+            Some(parent) => current = parent,
+            None => break,
         }
     }
-    ids
+    Ok(ids)
 }
 
 /// A directory that holds sources, opened once for all of them.
@@ -445,31 +478,23 @@ impl<'a> Local<'a> {
 
     /// Resolve a source path as the copy and the removal do. None where the
     /// copy decides what the path means or reports it.
-    fn resolve(&self, path: &[u8], last: OperatorFinalComponent) -> Option<PinnedPath> {
-        match &self.base {
+    fn resolve(&self, path: &[u8], last: OperatorFinalComponent) -> Result<Option<PinnedPath>> {
+        let hops = &mut Vec::new();
+        unless_exhausted(match &self.base {
             Some((directory, confined)) if !path.starts_with(b"/") => {
                 OperatorResolver::beneath(directory, *confined, self.source_policy)
-                    .ok()?
-                    .resolve(path, last, false, &mut Vec::new())
-                    .ok()
+                    .and_then(|resolver| resolver.resolve(path, last, false, hops))
             }
-            Some((_, true)) => None,
-            _ => OperatorResolver::resolve_process(
-                path,
-                self.source_policy,
-                last,
-                false,
-                &mut Vec::new(),
-            )
-            .ok(),
-        }
+            Some((_, true)) => return Ok(None),
+            _ => OperatorResolver::resolve_process(path, self.source_policy, last, false, hops),
+        })
     }
 
     /// Find every source, in order. Named sources in one directory share its
     /// resolution, which costs several calls for every component of a path,
     /// and its descriptor. None where the copy decides what the path means
     /// or reports it.
-    fn find_sources(&self) -> Vec<Option<Source>> {
+    fn find_sources(&self) -> Result<Vec<Option<Source>>> {
         let paths: Vec<_> = self
             .sources()
             .iter()
@@ -492,71 +517,73 @@ impl<'a> Local<'a> {
             .collect();
         // Each is climbed by itself: a directory that is mounted in two
         // places has one identity and different directories above it.
-        let resolved = crate::fsops::look_up_scoped(&parents, |path| {
-            match self.resolve(path, OperatorFinalComponent::Directory)? {
-                PinnedPath::Directory(found) => {
-                    let (directory, _) = found.into_parts();
-                    let above = Arc::new(ancestry(&directory));
-                    Some((Parent::new(directory), above))
-                }
-                _ => None,
-            }
-        });
+        let resolved = look_up(&parents, |path| {
+            let last = OperatorFinalComponent::Directory;
+            let Some(PinnedPath::Directory(found)) = self.resolve(path, last)? else {
+                return Ok(None);
+            };
+            let (directory, _) = found.into_parts();
+            let above = Arc::new(ancestry(&directory)?);
+            Ok(Some((Parent::new(directory), above)))
+        })?;
         let parents: HashMap<_, _> = parents.into_iter().zip(resolved).collect();
-        crate::fsops::look_up_scoped(&paths, |(path, contents)| {
+        look_up(&paths, |(path, contents)| {
             let named = if *contents { None } else { split(path) };
             let Some((parent, name)) = named else {
                 return self.find_whole(path, *contents);
             };
-            let (parent, above) = parents.get(&parent)?.clone()?;
-            let metadata = crate::rooted::metadata_at(parent.directory.as_raw_fd(), &name).ok()?;
-            Some(Source {
+            let Some(Some((parent, above))) = parents.get(&parent).cloned() else {
+                return Ok(None);
+            };
+            let metadata = crate::rooted::metadata_at(parent.directory.as_raw_fd(), &name);
+            Ok(metadata.ok().map(|metadata| Source {
                 metadata,
                 name,
                 above,
                 parent: Some(parent),
                 contents: None,
-            })
+            }))
         })
     }
 
     /// Find a source whose contents are selected, or whose path does not end
     /// in a name.
-    fn find_whole(&self, path: &[u8], contents: bool) -> Option<Source> {
+    fn find_whole(&self, path: &[u8], contents: bool) -> Result<Option<Source>> {
         let last = OperatorFinalComponent::UnpinnedEntry {
             follow_symlink: false,
         };
         let (metadata, entry, directory) = match self.resolve(path, last)? {
-            PinnedPath::Leaf(leaf) => (leaf.metadata(), Some(leaf), None),
-            PinnedPath::Directory(found) => {
+            Some(PinnedPath::Leaf(leaf)) => (leaf.metadata(), Some(leaf), None),
+            Some(PinnedPath::Directory(found)) => {
                 let metadata = found.metadata();
                 let (directory, entry) = found.into_parts();
                 (metadata, entry, Some(directory))
             }
-            _ => return None,
+            _ => return Ok(None),
         };
         let (above, name) = match (entry, &directory) {
             (Some(entry), _) => {
                 let (parent, name, _, _) = entry.into_parts();
-                (ancestry(&parent), name)
+                (ancestry(&parent)?, name)
             }
             (None, Some(directory)) => {
-                let above = ancestry(directory).into_iter().skip(1).collect();
+                let above = ancestry(directory)?.into_iter().skip(1).collect();
                 (above, CString::default())
             }
-            (None, None) => return None,
+            (None, None) => return Ok(None),
         };
-        let contents = directory.filter(|_| contents).and_then(|directory| {
-            let names = list_directory(&directory).ok()?;
-            Some((Parent::new(directory), names))
-        });
-        Some(Source {
+        let contents = match directory.filter(|_| contents) {
+            Some(directory) => unless_exhausted(list_directory(&directory).map_err(Into::into))?
+                .map(|names| (Parent::new(directory), names)),
+            None => None,
+        };
+        Ok(Some(Source {
             metadata,
             name,
             above: Arc::new(above),
             parent: None,
             contents,
-        })
+        }))
     }
 
     fn landing(&self) -> Result<Option<Landing>> {
@@ -565,34 +592,35 @@ impl<'a> Local<'a> {
             let entry = OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: false,
             };
-            let Ok(resolved) = OperatorResolver::resolve_process(
+            let Some(resolved) = unless_exhausted(OperatorResolver::resolve_process(
                 &target,
                 self.destination_policy,
                 entry,
                 true,
                 &mut Vec::new(),
-            ) else {
+            ))?
+            else {
                 return Ok(None);
             };
             let held_entry = |parent: File, metadata, name: &CString| {
-                let above = ancestry(&parent);
+                let above = ancestry(&parent)?;
                 let entry = (
                     id(metadata),
                     above.first().copied(),
                     name.to_bytes().to_vec(),
                 );
-                (above, Some(entry), Some(parent))
+                anyhow::Ok((above, Some(entry), Some(parent)))
             };
             let (above, entry, directory) = match resolved {
                 PinnedPath::Missing(missing) => {
                     let (parent, components) = missing.into_parts();
                     check_missing(&self.target_label(), &components)?;
-                    (ancestry(&parent), None, None)
+                    (ancestry(&parent)?, None, None)
                 }
                 PinnedPath::Leaf(leaf) => {
                     let metadata = leaf.metadata();
                     let (parent, name, _, _) = leaf.into_parts();
-                    held_entry(parent, metadata, &name)
+                    held_entry(parent, metadata, &name)?
                 }
                 PinnedPath::Directory(directory) => {
                     let metadata = directory.metadata();
@@ -600,10 +628,10 @@ impl<'a> Local<'a> {
                     match entry {
                         Some(entry) => {
                             let (parent, name, _, _) = entry.into_parts();
-                            held_entry(parent, metadata, &name)
+                            held_entry(parent, metadata, &name)?
                         }
                         None => {
-                            let above = ancestry(&directory).into_iter().skip(1).collect();
+                            let above = ancestry(&directory)?.into_iter().skip(1).collect();
                             (above, Some((id(metadata), None, Vec::new())), None)
                         }
                     }
@@ -616,20 +644,21 @@ impl<'a> Local<'a> {
                 above,
             }));
         }
-        let Ok(resolved) = OperatorResolver::resolve_process(
+        let Some(resolved) = unless_exhausted(OperatorResolver::resolve_process(
             &target,
             self.destination_policy,
             OperatorFinalComponent::Directory,
             true,
             &mut Vec::new(),
-        ) else {
+        ))?
+        else {
             return Ok(None);
         };
         Ok(match resolved {
             PinnedPath::Directory(directory) => {
                 let (directory, _) = directory.into_parts();
                 Some(Landing::Inside {
-                    above: ancestry(&directory),
+                    above: ancestry(&directory)?,
                     directory: Some(directory),
                 })
             }
@@ -637,7 +666,7 @@ impl<'a> Local<'a> {
                 let (parent, components) = missing.into_parts();
                 check_missing(&self.target_label(), &components)?;
                 Some(Landing::Inside {
-                    above: ancestry(&parent),
+                    above: ancestry(&parent)?,
                     directory: None,
                 })
             }
@@ -648,8 +677,11 @@ impl<'a> Local<'a> {
     /// Refuse a move whose copy could land where its removal then deletes,
     /// before anything changes. Paths that do not resolve are left to the
     /// copy, which reports them and so removes nothing.
-    fn check_overlap(&self, sources: &[Option<Source>]) -> Result<Checked> {
-        let landing = self.landing()?;
+    fn check_overlap(
+        &self,
+        landing: Option<Landing>,
+        sources: &[Option<Source>],
+    ) -> Result<Checked> {
         let follow = self.copy.follows_native_source_paths();
         let mut roots = Vec::new();
         let mut names = Vec::new();
@@ -848,7 +880,10 @@ impl<'a> Local<'a> {
             return false;
         };
         let starts = std::iter::once(&working).chain(self.base.iter().map(|(base, _)| base));
-        let above: HashSet<Id> = starts.flat_map(ancestry).collect();
+        let Ok(above) = starts.map(ancestry).collect::<Result<Vec<_>>>() else {
+            return false;
+        };
+        let above: HashSet<Id> = above.into_iter().flatten().collect();
         !renames
             .iter()
             .any(|rename| above.contains(&id(rename.source)))
@@ -961,9 +996,7 @@ impl<'a> Local<'a> {
             || (exact && existence == Existence::New);
         // --in-place=update writes into the existing file instead.
         let may_replace = !strict && !copy.copy_policy.in_place_update;
-        let device = crate::rooted::metadata_at(nearest.as_raw_fd(), c".")
-            .ok()?
-            .dev;
+        let here = crate::rooted::metadata_at(nearest.as_raw_fd(), c".").ok()?;
         let destination_mount = mount(&nearest);
         let mut names = HashSet::new();
         let mut renames: Vec<Rename> = Vec::new();
@@ -972,8 +1005,7 @@ impl<'a> Local<'a> {
         // Not a directory that took the destination's name since.
         let there = match &checked.destination {
             Some((directory, there)) if exists && !exact => {
-                let nearest = crate::rooted::metadata_at(nearest.as_raw_fd(), c".").ok()?;
-                if id(nearest) != *directory {
+                if id(here) != *directory {
                     return None;
                 }
                 Some(there)
@@ -995,7 +1027,7 @@ impl<'a> Local<'a> {
             };
             // Whether to rename it, and which entry that replaces, if any.
             let replaces = match existing {
-                _ if source.dev != device || parent.mount != destination_mount => None,
+                _ if source.dev != here.dev || parent.mount != destination_mount => None,
                 None if exact && existence == Existence::Existing => None,
                 None => Some(None),
                 Some(there)
