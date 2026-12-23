@@ -20,13 +20,13 @@ fn temporary_checksum_readers_cannot_displace_retained_sources() {
     }
 }
 
-fn new_budget(fixed: Option<usize>, ceiling: Option<usize>) -> Arc<Budget> {
+pub(super) fn new_budget(fixed: Option<usize>, ceiling: Option<usize>) -> Arc<Budget> {
     Arc::new(Budget::new(fixed, ceiling))
 }
 
 /// Have the service answer `permit`'s request with `status`, as the client's
 /// response interceptor reports it.
-fn answer(permit: &Permit, status: u16) {
+pub(super) fn answer(permit: &Permit, status: u16) {
     permit
         .run(async { attempted(Some(status), Duration::ZERO) })
         .now_or_never()

@@ -496,6 +496,12 @@ impl Seen {
     pub fn open_in(directory: &std::path::Path, identity: &str) -> Self {
         Self::open_at(Some(directory.join("seen")), identity, None)
     }
+    /// As if the copy had started so many seconds later.
+    #[cfg(test)]
+    pub fn later(mut self, seconds: i64) -> Self {
+        self.opened.1 += seconds;
+        self
+    }
     fn open_at(directory: Option<PathBuf>, identity: &str, plan: Option<usize>) -> Self {
         let most = plan.map_or(usize::MAX, |plan| plan.saturating_mul(64));
         let mut place = directory.map(|directory| Place {
