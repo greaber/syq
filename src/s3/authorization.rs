@@ -1068,7 +1068,10 @@ impl Authorization {
             .unwrap();
         // Preparation that failed must not count as finished.
         state.ended(self.started_elsewhere)?;
-        if let Some(mut stream) = state.connection.take() {
+        let connection = state.connection.take();
+        // Requests that are signed already may be sent meanwhile.
+        drop(state);
+        if let Some(mut stream) = connection {
             crate::destination::storage::finish(&mut stream)?;
         }
         Ok(())

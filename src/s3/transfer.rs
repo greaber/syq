@@ -198,14 +198,14 @@ impl Directories {
         Ok(())
     }
 
-    /// The directories to give the usual permissions of a new one, unless
-    /// their markers ask for others. One whose marker has not been read stays
-    /// private, since the marker may ask for that.
-    fn to_open(&self) -> Vec<Vec<u8>> {
+    /// The new directories to give the usual permissions, unless their markers
+    /// ask for others, and those that stay private, since their markers have
+    /// not been read and may ask for that.
+    fn by_marker(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let settled = self.settled.lock().unwrap();
         let created = self.created.lock().unwrap();
-        let known = |path: &&Vec<u8>| !self.markers.contains(*path) || settled.contains(*path);
-        created.iter().filter(known).cloned().collect()
+        let known = |path: &Vec<u8>| !self.markers.contains(path) || settled.contains(path);
+        created.iter().cloned().partition(known)
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
@@ -680,10 +680,13 @@ impl Engine {
             _ = outage.stopped() => None,
             _ = source_stopped => None,
         };
+        // Its requests fail together where the copy has ended by itself.
+        let ended = self.cancelled.load(Relaxed);
         self.cancel();
         // Drain started requests before exit.
-        let _ = work.await;
+        let result = work.await;
         match interrupted {
+            None if ended && result.is_err() => result,
             Some(interrupted) => bail!("S3 copy {interrupted}; rerun the command to continue"),
             None => bail!("{}", super::outage::Outage::message()),
         }
@@ -960,16 +963,12 @@ impl Engine {
             self.progress.scan_done.store(true, Relaxed);
             let report = !self.args.quiet || self.progress.results_writer().is_some();
             let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
-            // Where another machine signs, each object is looked up first, and
-            // is copied while others are still looked up. Pruning before the
-            // copy waits for them all: what fails until then deletes nothing.
-            let signs = self.authorization.is_some();
-            if signs {
-                // An object that was looked up shows its time itself.
+            let overlaps = self.copies_during_lookups();
+            if self.authorization.is_some() {
+                // Each object is looked up first, and shows its time itself.
                 service_times.clear();
             }
-            let overlaps = signs && !self.args.copy_policy.prune_before;
-            if signs && !overlaps {
+            if self.authorization.is_some() && !overlaps {
                 let (ready, mut signed) = tokio::sync::mpsc::channel(plan.len().max(1));
                 self.authorize_downloads(plan, ready).await?;
                 plan = Vec::with_capacity(signed.len());
@@ -1127,8 +1126,12 @@ impl Engine {
                 .await;
             // The destination's ancestors are restored last.
             let restored = path_access.restore();
-            finished?;
+            if let (Err(_), Err(error)) = (&transferred, &finished) {
+                // The copy ended for another reason, which it returns.
+                self.progress.error(&format!("{error:#}"));
+            }
             transferred?;
+            finished?;
             restored?;
         }
         Ok(())
@@ -1159,8 +1162,20 @@ impl Engine {
                 .collect::<Result<_>>()?
         };
         if !aborted {
-            for path in directories.to_open() {
+            let (open, private) = directories.by_marker();
+            for path in open {
                 entries.entry(path).or_insert(None);
+            }
+            if let Some(first) = private.first() {
+                self.progress.warning(&format!(
+                    "{} stays private (mode 0700), because its directory marker could not be read{}",
+                    crate::output::display_name(first),
+                    match private.len() - 1 {
+                        0 => String::new(),
+                        1 => "; so does 1 other new directory".into(),
+                        others => format!("; so do {others} other new directories"),
+                    }
+                ));
             }
         }
         for path in widened.keys() {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::s3::{
     authorization::{Unsigned, EXCHANGE_REQUESTS},
-    tuning::Budget,
+    tuning::{small_object_capacity, Budget},
 };
 use futures_util::future::Either;
 use tokio::sync::mpsc;
@@ -134,6 +134,33 @@ impl Engine {
         }
         requests
     }
+    /// Whether a download that another machine signs may copy objects while it
+    /// looks others up. Then both have requests of their own in flight, and hold
+    /// connections and files. So it looks all of them up first where the user
+    /// limits requests or objects, which covers both, and where few files can
+    /// be open. Large objects would also hold lookups up within a limit that
+    /// both share, and with them the moment when the signing machine may
+    /// disconnect. Pruning before the copy waits for all of them as well: what
+    /// fails until then deletes nothing.
+    pub(super) fn copies_during_lookups(&self) -> bool {
+        // The usual ceilings of downloads in parts, on requests and on files,
+        // take half of the files that this leaves room for.
+        const ROOM: usize = 256;
+        self.authorization.is_some()
+            && !self.args.copy_policy.prune_before
+            && self.request_limits() == (None, None)
+            && self.object_limit().is_none()
+            && small_object_capacity(1).is_ok_and(|room| room >= ROOM)
+    }
+    /// The number of requests that the user fixed, and the most they allow.
+    fn request_limits(&self) -> (Option<usize>, Option<usize>) {
+        let transfer = &self.args.transfer;
+        let limits = transfer.resource_limits.as_ref();
+        (
+            transfer.tuning_options.and_then(|t| t.s3_requests),
+            limits.and_then(|limits| limits.s3_requests),
+        )
+    }
     /// Looks up the objects of `jobs`, has the GET of each signed, and sends
     /// each on as `ready` to be copied, in order. Where the bucket has
     /// versions, that GET names the one that was looked up.
@@ -150,43 +177,51 @@ impl Engine {
         ready: mpsc::Sender<Download>,
     ) -> Result<()> {
         type LookedUp = (Download, Result<()>);
-        let requests = self.lookup_requests();
+        let (fixed, ceiling) = self.request_limits();
+        let requests = Budget::new(fixed, ceiling).retries(self.options.retries);
+        requests.configure_lookups(self.tuning.far());
+        let requests = Arc::new(requests);
+        // Each step ends when the one after it has.
+        let (known, mut to_look_up) = mpsc::unbounded_channel::<Download>();
         let (found, looked_up) = mpsc::unbounded_channel::<LookedUp>();
+        let signing_lookups = async {
+            let known = known;
+            let mut jobs = jobs.into_iter();
+            loop {
+                let group: Vec<_> = jobs.by_ref().take(EXCHANGE_REQUESTS).collect();
+                if group.is_empty() {
+                    break;
+                }
+                self.check_cancelled()?;
+                self.authorize_requests(self.lookups_of(&group)).await?;
+                if group.into_iter().any(|job| known.send(job).is_err()) {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
         let looking_up = async {
             let found = found;
-            let mut jobs = jobs.into_iter();
-            let groups = std::iter::from_fn(|| {
-                let group: Vec<_> = jobs.by_ref().take(EXCHANGE_REQUESTS).collect();
-                (!group.is_empty()).then_some(group)
+            let jobs = stream::poll_fn(move |cx| to_look_up.poll_recv(cx));
+            let lookups = jobs.map(|mut job| {
+                // An object named by its key was looked up to plan the copy.
+                if job.source_object.is_some() {
+                    return Either::Left(Ok((job, Ok(()))));
+                }
+                let (engine, requests) = (self.clone(), requests.clone());
+                Either::Right(async move {
+                    engine.check_cancelled()?;
+                    let found = engine
+                        .source_head_within(&requests, &job.key, false)
+                        .await
+                        .and_then(|found| Ok(found.ok_or_else(disappeared)?.0))
+                        .map(|object| job.source_object = Some(Box::new(object)));
+                    Ok::<LookedUp, anyhow::Error>((job, found))
+                })
             });
-            let lookups = stream::iter(groups)
-                .then(|group| async {
-                    self.check_cancelled()?;
-                    self.authorize_requests(self.lookups_of(&group)).await?;
-                    Ok(group)
-                })
-                .flat_map(|group: Result<Vec<Download>>| match group {
-                    Ok(group) => stream::iter(group.into_iter().map(Ok)).left_stream(),
-                    Err(error) => stream::iter([Err(error)]).right_stream(),
-                })
-                .map(|job| match job {
-                    // An object named by its key was looked up to plan the copy.
-                    Ok(job) if job.source_object.is_some() => Either::Left(Ok((job, Ok(())))),
-                    Ok(mut job) => {
-                        let (engine, requests) = (self.clone(), requests.clone());
-                        Either::Right(async move {
-                            engine.check_cancelled()?;
-                            let found = engine
-                                .source_head_within(&requests, &job.key, false)
-                                .await
-                                .and_then(|found| Ok(found.ok_or_else(disappeared)?.0))
-                                .map(|object| job.source_object = Some(Box::new(object)));
-                            Ok::<LookedUp, anyhow::Error>((job, found))
-                        })
-                    }
-                    Err(error) => Either::Left(Err(error)),
-                });
-            let most = self.object_limit().unwrap_or(usize::MAX);
+            // With a limit on objects, no more connections than there used to be.
+            let most = self.object_limit();
+            let most = most.map_or(usize::MAX, |most| most.max(self.options.concurrency));
             let results = crate::s3::admission::in_order(lookups, requests.clone(), most);
             let mut results = std::pin::pin!(results);
             while let Some(result) = results.next().await {
@@ -197,7 +232,6 @@ impl Engine {
             Ok::<_, anyhow::Error>(())
         };
         let signing = async {
-            // Once copying has stopped, dropping this ends the lookups too.
             let mut looked_up = looked_up;
             let ready = ready;
             let mut group = Vec::new();
@@ -233,7 +267,7 @@ impl Engine {
             }
             Ok::<_, anyhow::Error>(true)
         };
-        let ((), signed) = tokio::try_join!(looking_up, signing)?;
+        let ((), (), signed) = tokio::try_join!(signing_lookups, looking_up, signing)?;
         if signed {
             self.check_cancelled()?;
             self.finish_authorization().await?;
@@ -252,21 +286,6 @@ impl Engine {
                 }
             })
             .collect()
-    }
-    /// The limit on lookups beside the copies of what they found. They have one
-    /// of their own, or large objects under way would hold them up, and with
-    /// them the moment when the signing machine may disconnect. A limit that
-    /// the user set covers both together.
-    fn lookup_requests(&self) -> Arc<Budget> {
-        let transfer = &self.args.transfer;
-        let fixed = transfer.tuning_options.and_then(|t| t.s3_requests);
-        let ceiling = transfer.resource_limits.as_ref();
-        if fixed.or(ceiling.and_then(|l| l.s3_requests)).is_some() {
-            return self.tuning.requests.clone();
-        }
-        let requests = Budget::new(None, None).retries(self.options.retries);
-        requests.configure_lookups(self.tuning.far());
-        Arc::new(requests)
     }
 }
 

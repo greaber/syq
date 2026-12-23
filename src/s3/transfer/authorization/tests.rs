@@ -34,8 +34,10 @@ struct Bucket {
     objects: usize,
     /// More keys. Those that end in a slash are directory markers.
     others: Vec<&'static str>,
-    /// An object that takes an hour to read.
+    /// An object that takes an hour to read, and one that takes an hour to
+    /// look up.
     slow: Option<&'static str>,
+    slow_lookup: Option<&'static str>,
     /// A listed object that is gone when it is looked up.
     gone: Option<String>,
     /// The method, key and version of each request, in the order they came.
@@ -43,9 +45,6 @@ struct Bucket {
     versions: Mutex<BTreeMap<String, String>>,
     in_flight: AtomicUsize,
     most: AtomicUsize,
-    /// The same for lookups alone.
-    looking_up: AtomicUsize,
-    most_looked_up: AtomicUsize,
     /// The copy is interrupted when so many requests have come.
     interrupt: Option<usize>,
     interrupted: OnceLock<Arc<AtomicBool>>,
@@ -120,21 +119,27 @@ impl HttpConnector for Service {
                 response
             }
         };
-        let slow = method == "GET" && bucket.slow.is_some_and(|slow| url.path().ends_with(slow));
+        let slow = match method.as_str() {
+            "HEAD" => bucket.slow_lookup,
+            _ => bucket.slow,
+        };
+        let slow = slow.is_some_and(|slow| url.path().ends_with(slow));
         HttpConnectorFuture::new(async move {
-            let lookup = usize::from(method == "HEAD");
             let now = bucket.in_flight.fetch_add(1, Relaxed) + 1;
             bucket.most.fetch_max(now, Relaxed);
-            let lookups = bucket.looking_up.fetch_add(lookup, Relaxed) + lookup;
-            bucket.most_looked_up.fetch_max(lookups, Relaxed);
             tokio::time::sleep(if slow { 3600 * SECOND } else { ANSWER }).await;
             bucket.in_flight.fetch_sub(1, Relaxed);
-            bucket.looking_up.fetch_sub(lookup, Relaxed);
             Ok(response)
         })
     }
 }
 impl Bucket {
+    /// Whether every lookup came before the first object was read.
+    fn looks_up_first(&self) -> bool {
+        let requests = self.requests.lock().unwrap();
+        let first = requests.iter().position(|r| r.0 == "GET").unwrap();
+        requests[first..].iter().all(|r| r.0 == "GET")
+    }
     fn holding(objects: usize) -> Self {
         Self {
             objects,
@@ -161,6 +166,7 @@ enum Signer {
     Unasked,
     Signs,
     Refuses(&'static str),
+    RefusesLookup(&'static str),
     Leaves(&'static str),
 }
 use Signer::*;
@@ -172,6 +178,8 @@ async fn copy(
     signs: Signer,
 ) -> (Arc<Engine>, Arc<Authorization>, Result<()>) {
     use aws_sdk_s3::config::{Builder, Credentials, Region};
+    // Copies overlap with lookups only where enough files can be open.
+    crate::raise_nofile();
     let mut engine = engine(argv);
     let display = crate::s3::CopyDisplay::new(engine.args.dry_run);
     let progress = Arc::get_mut(&mut engine.progress).unwrap();
@@ -188,11 +196,17 @@ async fn copy(
             return write_message(&mut remote, &"Finished").unwrap();
         };
         let batch: Vec<Unsigned> = serde_json::from_value(batch.clone()).unwrap();
-        let asks = |key: &str| batch.iter().any(|r| r.method == "GET" && r.key == key);
-        if matches!(signs, Leaves(key) if asks(key)) {
-            return;
-        }
-        let reply = if matches!(signs, Refuses(key) if asks(key)) {
+        let asks = |method: &str, key: &str| {
+            let asked = |r: &Unsigned| r.method == method && r.key == key;
+            batch.iter().any(asked)
+        };
+        let refuses = match signs {
+            Leaves(key) if asks("GET", key) => return,
+            Refuses(key) => asks("GET", key),
+            RefusesLookup(key) => asks("HEAD", key),
+            _ => false,
+        };
+        let reply = if refuses {
             serde_json::json!({ "Error": "outside the approved paths" })
         } else {
             let urls: Vec<_> = batch.iter().map(|r| signer.sign(r).unwrap()).collect();
@@ -278,27 +292,27 @@ async fn signed_downloads_begin_while_other_objects_are_looked_up() {
     let most = bucket.most.load(Relaxed);
     assert!(most >= 256, "{most}");
     assert!(rounds < 20, "{rounds}");
-    let requests = bucket.requests.lock().unwrap();
-    let first = requests.iter().position(|r| r.0 == "GET").unwrap();
-    let last = requests.iter().rposition(|r| r.0 == "HEAD").unwrap();
-    assert!(first < last, "copying waited for every lookup");
+    assert!(!bucket.looks_up_first(), "copying waited for every lookup");
     // Signing goes on in few exchanges.
     let exchanges = authorization.exchanges_so_far();
     assert!(exchanges < OBJECTS / 20, "{exchanges}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_request_limit_covers_lookups_and_downloads_together() {
+async fn a_limit_of_the_user_covers_lookups_which_come_first() {
     for option in ["--performance-tuning", "--resource-limits"] {
-        let temp = crate::test_support::tempdir().unwrap();
-        let into = temp.path().join("into");
-        let argv = ["cp", "--from", "s3://fixture", "--srcs-in", "tree"];
-        let limit = [option, "s3-requests=3", "--into", into.to_str().unwrap()];
-        let bucket = Arc::new(Bucket::holding(40));
-        let (_, _, result) = copy(&bucket, &[&argv[..], &limit].concat(), Signs).await;
-        result.unwrap();
-        assert_eq!(copied(&into), 40);
-        assert_eq!(bucket.most.load(Relaxed), 3, "{option}");
+        for (limit, most) in [("s3-requests=3", 3), ("s3-objects=5", 64)] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let into = temp.path().join("into");
+            let argv = ["cp", "--from", "s3://fixture", "--srcs-in", "tree"];
+            let limit = [option, limit, "--into", into.to_str().unwrap()];
+            let bucket = Arc::new(Bucket::holding(200));
+            let (_, _, result) = copy(&bucket, &[&argv[..], &limit].concat(), Signs).await;
+            result.unwrap();
+            assert_eq!(copied(&into), 200);
+            assert_eq!(bucket.most.load(Relaxed), most, "{limit:?}");
+            assert!(bucket.looks_up_first(), "{limit:?}");
+        }
     }
 }
 
@@ -493,19 +507,31 @@ async fn an_interrupted_copy_ends_while_objects_are_looked_up_and_copied() {
     assert!(looked_up < 3000 && read > 0, "{looked_up}, {read}");
 }
 
+/// The lookups of a large plan are signed in groups. A refusal of a later one
+/// does not wait for the results of the first.
 #[tokio::test(start_paused = true)]
-async fn an_object_limit_covers_lookups() {
-    for option in ["--performance-tuning", "--resource-limits"] {
-        let temp = crate::test_support::tempdir().unwrap();
-        let into = temp.path().join("into");
-        let argv = ["cp", "--from", "s3://fixture", "--srcs-in", "tree"];
-        let limit = [option, "s3-objects=5", "--into", into.to_str().unwrap()];
-        let bucket = Arc::new(Bucket::holding(100));
-        let (_, _, result) = copy(&bucket, &[&argv[..], &limit].concat(), Signs).await;
-        result.unwrap();
-        assert_eq!(copied(&into), 100);
-        assert_eq!(bucket.most_looked_up.load(Relaxed), 5, "{option}");
-    }
+async fn a_refused_lookup_ends_the_copy_while_others_are_under_way() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let into = temp.path().join("into");
+    let argv = [
+        "cp",
+        "--from",
+        "s3://fixture",
+        "--srcs-in",
+        "tree",
+        "--into",
+    ];
+    let argv = [&argv[..], &[into.to_str().unwrap()]].concat();
+    let bucket = Arc::new(Bucket {
+        slow_lookup: Some("tree/00000"),
+        ..Bucket::holding(EXCHANGE_REQUESTS + 1)
+    });
+    let started = tokio::time::Instant::now();
+    let (_, _, result) = copy(&bucket, &argv, RefusesLookup("tree/16384")).await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("outside the approved paths"), "{error}");
+    assert!(started.elapsed() < 10 * SECOND, "{:?}", started.elapsed());
+    assert_eq!(copied(&into), 0);
 }
 
 #[tokio::test(start_paused = true)]
