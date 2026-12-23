@@ -246,9 +246,9 @@ impl FsOps {
             || self.inode_preservation.crtimes;
         let (minimum, threads) = match readers {
             Readers::ThisThread => (usize::MAX, 1),
-            // Threads that open files on local storage mostly wait for the
-            // process's descriptor table: more of them take little less time
-            // and several times the CPU time. Below the minimum, waking the
+            // On local storage more threads take little less time and more CPU
+            // time, several times as much where they open files and wait for
+            // the process's descriptor table. Below the minimum, waking the
             // pool takes longer than the reads.
             Readers::Local => (256, LOCAL_READERS),
             // Each thread holds a directory and an entry open.
@@ -544,6 +544,6 @@ fn inode_metadata_of(
         "{} changed before reading inode metadata",
         resolve(path).display()
     );
-    crate::inode_metadata::capture(file, preservation, entry.atime)
+    crate::inode_metadata::capture(file, &opened, preservation, entry.atime)
         .with_context(|| format!("read inode metadata: {}", resolve(path).display()))
 }

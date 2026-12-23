@@ -3245,7 +3245,9 @@ fn acl_and_xattr_writes_follow_held_file_and_directory_handles_after_rename() {
             xattrs: true,
             ..Default::default()
         };
-        capture(&File::open(path).unwrap(), selection, Default::default())
+        let file = File::open(path).unwrap();
+        let opened = file.metadata().unwrap();
+        capture(&file, &opened, selection, Default::default())
             .unwrap()
             .unwrap()
     };
@@ -3336,6 +3338,101 @@ fn the_mode_is_set_where_setting_an_acl_leaves_it_alone() {
         }
     }
     assert!(wrong.is_empty(), "the requested 640 was not set: {wrong:?}");
+}
+
+/// Where a directory has not changed for a while, scans, lookups and plans read
+/// the attributes of its entries by name. They find what they find in opened
+/// files.
+#[cfg(target_os = "linux")]
+#[test]
+fn attributes_in_settled_directories_are_read_without_opening_files() {
+    use crate::inode_metadata::{Selection, CAPTURED_ENTRIES, SECOND};
+    let temporary = crate::test_support::tempdir().unwrap();
+    let at = |name: &str| temporary.path().join(name);
+    fs::create_dir(at("directory")).unwrap();
+    for name in ["file", "directory/one", "directory/two"] {
+        fs::write(at(name), name).unwrap();
+    }
+    std::os::unix::fs::symlink("one", at("directory/link")).unwrap();
+    let acl = acl_for_mode(0o640);
+    for name in ["file", "directory/two"] {
+        if !set_acl_or_skip(&at(name), c"system.posix_acl_access", &acl) {
+            return;
+        }
+        let path = CString::new(at(name).as_os_str().as_bytes()).unwrap();
+        let (attribute, value) = (c"user.syq".as_ptr(), name.as_ptr().cast());
+        let set = unsafe { libc::setxattr(path.as_ptr(), attribute, value, name.len(), 0) };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+    }
+    let names = [
+        "file",
+        "directory",
+        "directory/one",
+        "directory/two",
+        "directory/link",
+    ];
+    let paths = names.map(|name| name.as_bytes().to_vec());
+    let selection = Selection {
+        acls: true,
+        xattrs: true,
+        ..Default::default()
+    };
+    let (mut source, selections, _control) = registered_source_worker(&[temporary.path()]);
+    source.inode_preservation = selection;
+    let mut destination = FsOps::test_destination(temporary.path());
+    destination.inode_preservation = selection;
+    let mut look = || {
+        let mut scanned: Vec<_> = names
+            .iter()
+            .map(|name| lstat_entry(name.as_bytes().to_vec(), &at(name)).unwrap())
+            .collect();
+        source
+            .capture_scan_metadata(b"", Some(&selections[0]), false, &mut scanned)
+            .unwrap();
+        let found = destination.stat_many_request(&paths, None, false).unwrap();
+        let mut planned = destination.stat_many(&paths, false);
+        assert!(destination.capture_plan_entries(&paths, &mut planned, &mut 0));
+        [
+            scanned,
+            found.into_iter().flatten().collect(),
+            planned.into_iter().flatten().collect(),
+        ]
+        .map(|entries: Vec<Entry>| {
+            let metadata = entries.into_iter().map(|entry| entry.inode_metadata);
+            metadata.map(Option::unwrap).collect::<Vec<_>>()
+        })
+    };
+    let changed = |name: &str| fs::metadata(at(name)).unwrap().ctime();
+    let facts = file_system_of(&File::open(temporary.path()).unwrap()).unwrap();
+    let mut expected = None;
+    for (second, captured) in [
+        (changed("").min(changed("directory")), 0),
+        (
+            changed("").max(changed("directory")) + 1000,
+            3 * names.len(),
+        ),
+    ] {
+        SECOND.set(Some(second));
+        CAPTURED_ENTRIES.set(0);
+        let metadata = look();
+        SECOND.set(None);
+        let shows = facts.facts().directories_show_changes;
+        assert_eq!(CAPTURED_ENTRIES.get(), if shows { captured } else { 0 });
+        let expected = expected.get_or_insert_with(|| metadata[0].clone());
+        for metadata in &metadata {
+            assert_eq!(metadata, expected);
+        }
+    }
+    let expected = expected.unwrap();
+    for (name, metadata) in names.iter().zip(&expected) {
+        let has = ["file", "directory/two"].contains(name);
+        let access = metadata.acls.as_ref().and_then(|acls| acls.access.as_ref());
+        assert_eq!(access.is_some(), has, "{name}");
+        let attributes = &metadata.xattrs.as_ref().unwrap().values;
+        let kept = attributes.iter().find(|(name, _)| name == b"user.syq");
+        let kept = kept.map(|(_, value)| value.as_slice());
+        assert_eq!(kept, has.then_some(name.as_bytes()), "{name}");
+    }
 }
 
 #[cfg(target_os = "linux")]
