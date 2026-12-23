@@ -42,24 +42,37 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
 
-pub(in crate::s3) fn http_client() -> SharedHttpClient {
-    with_trust(crate::tls::client_config())
+mod ahead;
+pub(in crate::s3) use ahead::Ahead;
+
+/// Requests take the connections that are opened `ahead` of them.
+pub(in crate::s3) fn http_client(ahead: Arc<Ahead>) -> SharedHttpClient {
+    with_trust(crate::tls::client_config(), ahead)
 }
 
-fn with_trust(mut config: rustls::ClientConfig) -> SharedHttpClient {
+fn with_trust(mut config: rustls::ClientConfig, ahead: Arc<Ahead>) -> SharedHttpClient {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
-    tcp.set_nodelay(true);
+    let looked_up = LookedUp::default();
+    let names = Names(CoalescingDns::default(), looked_up.clone());
+    let mut connector = TcpConnector::new_with_resolver(names);
+    connector.set_nodelay(true);
     // The TLS connector handles both kinds of addresses.
-    tcp.enforce_http(false);
+    connector.enforce_http(false);
+    let tcp = Tcp {
+        connector,
+        looked_up,
+        ahead: ahead.clone(),
+    };
+    let connector = HttpsConnector::from((tcp, config));
     let client = legacy::Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
-        .build(Connect(HttpsConnector::from((tcp, config))));
+        .build(Connect { connector, ahead });
     SharedHttpClient::new(Transport(client))
 }
 
@@ -151,37 +164,89 @@ impl std::fmt::Display for ConnectTimedOut {
 }
 impl Error for ConnectTimedOut {}
 
-/// Connects within `CONNECT_TIMEOUT`, TLS included.
+type Stream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
+
+/// Connects within `CONNECT_TIMEOUT`, TLS included, unless there is a connection
+/// that was opened ahead.
 #[derive(Clone, Debug)]
-struct Connect(HttpsConnector<TcpConnector<Names>>);
-type Connecting<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
+struct Connect {
+    connector: HttpsConnector<Tcp>,
+    ahead: Arc<Ahead>,
+}
+fn open(mut connector: HttpsConnector<Tcp>, uri: http::Uri) -> Connecting<Stream> {
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connector.call(uri));
+    Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
+}
 impl Service<http::Uri> for Connect {
-    type Response = MaybeHttpsStream<TokioIo<TcpStream>>;
+    type Response = Stream;
     type Error = BoxError;
-    type Future = Connecting<Self::Response, Self::Error>;
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0.poll_ready(cx)
+    type Future = Connecting<Stream>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.connector.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let connected = tokio::time::timeout(CONNECT_TIMEOUT, self.0.call(uri));
-        Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
+        let ahead = self.ahead.take(&uri, || {
+            let (connector, uri) = (self.connector.clone(), uri.clone());
+            Box::new(move || open(connector.clone(), uri.clone()))
+        });
+        let new = open(self.connector.clone(), uri);
+        let Some(ahead) = ahead else {
+            return new;
+        };
+        Box::pin(async move {
+            match ahead.await {
+                Ok(Ok(stream)) => Ok(stream),
+                _ => new.await,
+            }
+        })
+    }
+}
+
+/// Connects without TLS, and tells how far away the service is.
+#[derive(Clone, Debug)]
+struct Tcp {
+    connector: TcpConnector<Names>,
+    looked_up: LookedUp,
+    ahead: Arc<Ahead>,
+}
+/// When the last name was looked up.
+type LookedUp = Arc<Mutex<Option<Instant>>>;
+impl Service<http::Uri> for Tcp {
+    type Response = TokioIo<TcpStream>;
+    type Error = BoxError;
+    type Future = Connecting<TokioIo<TcpStream>>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.connector.poll_ready(cx).map_err(Into::into)
+    }
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let began = Instant::now();
+        let connected = self.connector.call(uri);
+        let (looked_up, ahead) = (self.looked_up.clone(), self.ahead.clone());
+        Box::pin(async move {
+            let stream = connected.await?;
+            let looked_up = looked_up.lock().unwrap().unwrap_or(began);
+            ahead.connected(looked_up.max(began).elapsed());
+            Ok(stream)
+        })
     }
 }
 
 /// Looks up the names of services.
 #[derive(Clone, Debug)]
-struct Names(CoalescingDns);
+struct Names(CoalescingDns, LookedUp);
 impl Service<Name> for Names {
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = BoxError;
-    type Future = Connecting<Self::Response, Self::Error>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    type Future = Connecting<Self::Response>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, name: Name) -> Self::Future {
-        let dns = self.0.clone();
+        let (dns, looked_up) = (self.0.clone(), self.1.clone());
         Box::pin(async move {
             let found = dns.resolve_dns(name.as_str()).await?;
+            *looked_up.lock().unwrap() = Some(Instant::now());
             // The connector sets the port.
             let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
             Ok(addresses.collect::<Vec<_>>().into_iter())

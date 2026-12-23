@@ -347,7 +347,7 @@ async fn sdk() -> (aws_sdk_s3::Client, tokio::task::JoinHandle<()>) {
             });
         }
     });
-    let http = crate::s3::client::http_client();
+    let http = crate::s3::client::http_client(Default::default());
     let client =
         aws_sdk_s3::Client::from_conf(
             aws_sdk_s3::config::Builder::new()

@@ -5913,6 +5913,55 @@ mod tests {
         assert!(engine.tuning.retain_upload_file().is_some());
     }
 
+    /// There is one for each file that may be sent, while the copy looks at what is
+    /// there already.
+    #[tokio::test]
+    async fn uploads_open_their_connections_ahead() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let (source, records) = (temp.path().join("source"), temp.path().join("records"));
+        std::fs::create_dir(&source).unwrap();
+        let add = |names: std::ops::Range<usize>, size| {
+            for name in names {
+                let file = std::fs::File::create(source.join(name.to_string())).unwrap();
+                file.set_len(size).unwrap();
+            }
+        };
+        let (source, records) = (source.to_str().unwrap(), &records);
+        let expected = |extra: &'static str| async move {
+            let to = ["--to", "s3://bucket", "--into", "tree"];
+            let engine = engine(&[&["cp", "--srcs-in", source][..], &to, &[extra]].concat());
+            let plan = local::upload_plan(&engine.args).unwrap().sources;
+            if records.exists() {
+                let seen = super::super::seen::Seen::open_in(records, "bucket");
+                assert!(engine.seen.set(seen).is_ok());
+            }
+            assert!(!engine.recall_uploads(&plan).await.unwrap());
+            (engine.tuning.expected(), plan)
+        };
+        add(0..10, 1);
+        assert_eq!(expected("--no-progress").await.0, 10);
+        assert_eq!(expected("--dry-run").await.0, 0);
+        add(10..300, 1);
+        let (all, plan) = expected("--no-progress").await;
+        assert_eq!(all, 256);
+        let fixed = "--performance-tuning=s3-requests=40";
+        assert_eq!(expected(fixed).await.0, 40);
+
+        // An earlier copy has sent most of them. Pruning lists everything later.
+        let seen = super::super::seen::Seen::open_in(records, "bucket");
+        for source in &plan[..280] {
+            let stored = source.metadata(None);
+            seen.uploaded(&source.key, 1, Some("etag"), &stored, 1000..=1001);
+        }
+        seen.save();
+        assert_eq!(expected("--prune").await.0, 20);
+        std::fs::remove_dir_all(records).unwrap();
+
+        // Fewer larger files are in progress at once.
+        add(300..301, 20 << 20);
+        assert_eq!(expected("--no-progress").await.0, 32);
+    }
+
     /// Parts of other files may be ahead of it for as long as their storage
     /// takes.
     #[tokio::test]

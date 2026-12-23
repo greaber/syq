@@ -21,7 +21,7 @@ use super::super::{
     seen::{Seen, FEW},
     Route,
 };
-use super::{discovery::predecessor, Download, Engine, Object, ObjectKind};
+use super::{discovery::predecessor, fast, Download, Engine, Object, ObjectKind};
 use crate::cli::{CopyCompare, IfExists, Location};
 use anyhow::{ensure, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -89,25 +89,14 @@ impl Engine {
     /// Look for the objects that an upload expects to need nothing. Returns
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
-        if !self.remembers() || plan.len() < FEW {
-            return Ok(false);
-        }
-        let prefix = &self.destination_prefixes()?[0];
-        let seen = self
-            .seen
-            .get_or_init(|| self.open_seen(prefix, Some(plan.len())));
+        let recalled = self.recalled(plan)?;
+        let known = recalled.as_ref().map_or(0, |(.., keys)| keys.len());
+        self.expect_uploads(plan, plan.len() - known);
         // Pruning lists the whole destination, which shows them too.
-        if seen.is_empty() || self.args.delete {
+        let useful = |_: &(_, _, _)| known >= FEW && !self.args.delete;
+        let Some((prefix, seen, mut keys)) = recalled.filter(useful) else {
             return Ok(false);
-        }
-        let mut keys: Vec<&str> = plan
-            .iter()
-            .filter(|source| self.upload_matches(source, |key, m| seen.object(key, m)))
-            .map(|source| source.key.as_str())
-            .collect();
-        if keys.len() < FEW {
-            return Ok(false);
-        }
+        };
         keys.sort_unstable();
         let requests = self
             .destination_listing_concurrency()
@@ -125,7 +114,7 @@ impl Engine {
         };
         let store = Pages { store, most };
         let stop = &self.cancelled;
-        let Err(error) = read(&store, prefix, &keys, seen, (most, requests, stop)).await else {
+        let Err(error) = read(&store, &prefix, &keys, seen, (most, requests, stop)).await else {
             return Ok(true);
         };
         let warning = format!(
@@ -134,6 +123,34 @@ impl Engine {
         self.optional_listing(Err(error))?;
         self.progress.warning(&warning);
         Ok(false)
+    }
+    /// The destination, its records, and the keys of the files that need nothing
+    /// according to them, if this copy uses them.
+    fn recalled<'a>(&self, plan: &'a [Source]) -> Result<Option<(String, &Seen, Vec<&'a str>)>> {
+        if !self.remembers() || plan.len() < FEW {
+            return Ok(None);
+        }
+        let prefix = self.destination_prefixes()?[0].clone();
+        let open = || self.open_seen(&prefix, Some(plan.len()));
+        let seen = self.seen.get_or_init(open);
+        if seen.is_empty() {
+            return Ok(None);
+        }
+        let keys = plan
+            .iter()
+            .filter(|source| self.upload_matches(source, |key, m| seen.object(key, m)))
+            .map(|source| source.key.as_str())
+            .collect();
+        Ok(Some((prefix, seen, keys)))
+    }
+    /// Open a connection for each of the `changed` files of `plan`, as far as they are
+    /// sent at once.
+    fn expect_uploads(&self, plan: &[Source], changed: usize) {
+        let small = |source: &Source| source.meta.len <= fast::SMALL_UPLOAD;
+        let most = if plan.iter().all(small) { 256 } else { 32 };
+        if !self.args.dry_run {
+            self.tuning.expect(changed.min(most));
+        }
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.
     fn upload_matches(

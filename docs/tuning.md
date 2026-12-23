@@ -73,7 +73,9 @@ syq cp data --to s3://backups --into archive \
 The request count includes checks for whether an object needs copying.
 Other metadata requests count only for individual objects in copies between
 buckets. Each request in flight has an HTTP/1.1 connection of its own, also
-with services that offer HTTP/2. Idle connections don't count.
+with services that offer HTTP/2. Idle connections don't count. An upload to a
+distant service opens some while it looks at what is there already, up to 256
+for small files, so that it can then send many at once.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that

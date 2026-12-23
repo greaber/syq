@@ -28,7 +28,10 @@ fn connector(client: &SharedHttpClient) -> SharedHttpConnector {
     client.http_connector(&settings, &components)
 }
 
-async fn get(client: &SharedHttpClient, url: &str) -> Result<HttpResponse, ConnectorError> {
+pub(super) async fn get(
+    client: &SharedHttpClient,
+    url: &str,
+) -> Result<HttpResponse, ConnectorError> {
     let request = http::Request::get(url).body(SdkBody::empty()).unwrap();
     let request = HttpRequest::try_from(request).unwrap();
     connector(client).call(request).await
@@ -90,7 +93,7 @@ async fn each_request_in_flight_has_a_connection_of_its_own() {
         }
     });
 
-    let client = with_trust(trust);
+    let client = with_trust(trust, Default::default());
     let fetch = || async {
         let response = get(&client, &url).await.unwrap();
         let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body());
@@ -125,7 +128,7 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
             });
         }
     });
-    let connector = connector(&http_client());
+    let connector = connector(&http_client(Default::default()));
     // Which connection a request took, which is then given up or not.
     let send = |give_up: bool| {
         let request = http::Request::head(&url).body(SdkBody::empty()).unwrap();
@@ -156,7 +159,7 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
 /// Whether the SDK and syq try a request again depends on the kind of error.
 #[tokio::test(start_paused = true)]
 async fn errors_are_told_apart() {
-    let client = http_client();
+    let client = http_client(Default::default());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
 
@@ -184,7 +187,9 @@ async fn a_connection_that_closes_without_an_answer_may_be_replaced() {
             request(&mut socket.unwrap());
         }
     });
-    let error = get(&http_client(), &url).await.unwrap_err();
+    let error = get(&http_client(Default::default()), &url)
+        .await
+        .unwrap_err();
     assert_eq!(
         error.as_other(),
         Some(ErrorKind::TransientError),

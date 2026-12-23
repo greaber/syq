@@ -31,7 +31,7 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
-pub(super) use transport::http_client;
+pub(super) use transport::{http_client, Ahead};
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -773,7 +773,7 @@ async fn connect_with(
     fixed_region: bool,
 ) -> Result<Connection> {
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = super::cancel::client(http_client(), uploads);
+    let transport = super::cancel::client(http_client(control.ahead.clone()), uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,

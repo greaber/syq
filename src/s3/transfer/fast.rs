@@ -3,7 +3,7 @@ use super::*;
 use crate::s3::{admission::Concurrency, tuning, writer};
 
 /// Maximum file size for the small-upload worker calculation.
-const SMALL_UPLOAD: u64 = 1 << 20;
+pub(super) const SMALL_UPLOAD: u64 = 1 << 20;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
 const MULTIPART_OBJECTS: usize = 32;
