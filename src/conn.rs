@@ -220,8 +220,8 @@ pub trait Conn: Send {
     fn is_dead(&self) -> bool {
         false
     }
-    /// What this connection was asked for and did not answer is about to be asked for
-    /// over others. The receiver is not to carry it out any more by then.
+    /// Others are about to do again what this connection has not answered. From
+    /// their next request on, the receiver changes nothing more for this one.
     fn give_up(&self) {}
     /// Close without waiting for the peer to exit. Every reply has been
     /// consumed, so waiting would only delay the caller by a round trip.
@@ -2932,7 +2932,7 @@ pub struct RemoteSpec {
     /// that every payload is a fresh small file.
     pub(crate) ssh_multiplexer: Option<std::sync::Arc<SshMultiplexer>>,
     pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
-    /// Shared across clones, for every connection to name them.
+    /// Shared across clones, since every connection has to name them.
     pub(crate) given_up: std::sync::Arc<given_up::GivenUp>,
     /// The option that would keep data off UDP. Without one, it is.
     pub(crate) no_udp_option: Option<&'static str>,

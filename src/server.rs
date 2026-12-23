@@ -2668,7 +2668,8 @@ fn is_kind_for_test(variable: &str, request: &Request) -> bool {
     }
 }
 
-/// Hold the first request of a kind before it takes effect, as slow storage does.
+/// Hold the first request of a kind before it takes effect, as slow storage
+/// does.
 #[cfg(debug_assertions)]
 fn hold_for_test(request: &Request) -> Result<()> {
     static LATER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -1621,9 +1621,10 @@ pub(crate) enum WireRequest<Data> {
     StopReadStream,
     /// No filesystem operation: fence replies to preceding streaming writes.
     WriteStreamFence,
-    /// One-way: the client gave up these worker connections of its copy, by the numbers
-    /// in their `HelloOk`, and will do again what they left unanswered. Once the next
-    /// request is carried out, nothing that arrived on them takes effect any more.
+    /// One-way: the client gave up these worker connections of its copy, by the
+    /// numbers in their `HelloOk`, and will do again what they left unanswered.
+    /// By the time the next request is carried out, nothing that arrived on them
+    /// takes effect any more.
     GaveUp(Vec<u64>),
     /// One-way, monotonic reduction of an active source stream's read limit.
     /// Keep original frame boundaries: a final block may straddle this limit.

@@ -1,12 +1,12 @@
 //! Worker connections that the client has given up.
 //!
-//! When a connection breaks, the client does the work it has no answer for again, over
-//! other connections. This process may not know of the break yet, and still has what
-//! arrived before it. On slow storage, a write can take longer than the others take to
-//! finish the file. It would then put old bytes into the finished file, or at least
-//! give it a wrong modification time. So before the client asks for anything else, it
-//! names the connections it gave up (`Request::GaveUp`): the server waits for what
-//! they are changing, and changes nothing more for them.
+//! When a connection breaks, the client does again, over others, what it has no
+//! answer for. This process may not know of the break yet, and still have what
+//! arrived before it. On slow storage a write can take longer than the others
+//! take to finish the file. It would then put old bytes into the finished file,
+//! or at least give it a wrong modification time. So before the client asks for
+//! anything else, it names the connections it gave up (`Request::GaveUp`). The
+//! server waits for what they are changing, and changes nothing more for them.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,8 +44,8 @@ impl Worker {
         self.key.1
     }
 
-    /// Hold the result while a request takes effect. None once the client has given the
-    /// connection up: then none may.
+    /// Hold the result while a request takes effect. None once the client has
+    /// given the connection up: then none may.
     pub(super) fn turn(&self) -> Option<MutexGuard<'_, ()>> {
         let turn = lock(&self.state.changing);
         (!self.state.given_up.load(Ordering::SeqCst)).then_some(turn)
@@ -58,8 +58,8 @@ impl Drop for Worker {
     }
 }
 
-/// Wait for what these connections of a copy are changing, and let them change nothing
-/// more. Those that have ended are not known any more.
+/// Wait for what these connections of a copy are changing, and let them change
+/// nothing more. Those that have ended are not known any more.
 pub(super) fn give_up(copy: u64, numbers: &[u64]) {
     for number in numbers {
         let worker = lock(&WORKERS).get(&(copy, *number)).cloned();

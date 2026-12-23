@@ -3903,16 +3903,16 @@ fn shared_ssh_upload_retries_a_lost_companion_batch_reply() {
     assert_eq!(read(&t.path("dst/note")), b"small");
 }
 
-/// The receiver can still be busy with a request when its connection fails. By the time
-/// that takes effect, the file has been sent again.
+/// The receiver can still be busy with a request when its connection fails. By
+/// the time that takes effect, the file has been sent again.
 #[cfg(debug_assertions)]
 #[test]
 fn a_request_of_a_lost_connection_leaves_the_finished_file_alone() {
     for (request, size) in [("write", 5 << 20), ("put-small-batch", 30_000)] {
         let t = Tmp::new();
         let rsh = t.path("rsh");
-        // The second login is the worker's. It goes through two processes that the
-        // test can end.
+        // The second login is the worker's. It goes through two processes that
+        // the test can end.
         executable(
             &rsh,
             br#"#!/bin/sh

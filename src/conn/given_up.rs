@@ -1,7 +1,7 @@
-//! Worker connections to a receiver that were given up. Whatever they were asked for
-//! and did not answer is done again over other connections, but the receiver may still
-//! have it, or be busy with it. So each of the others first names those that were given
-//! up (`Request::GaveUp`), and the receiver changes nothing more for them.
+//! Worker connections to a receiver that were given up. What they were asked for
+//! and did not answer is done again over others, but the receiver may still have
+//! it, or be busy with it. So each of the others first names those that were
+//! given up (`Request::GaveUp`), and the receiver changes nothing more for them.
 
 use crate::proto::Request;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -346,8 +346,8 @@ impl Worker {
         }
     }
 
-    /// Whether a connection failed. Ask before handing work back for that: the receiver
-    /// must not go on with what this worker asked for while others do it again.
+    /// Whether a connection failed. Ask before handing work back for that: the
+    /// receiver must not go on with it while others do it again.
     pub(super) fn transport_dead(&self) -> bool {
         let dead = self.src.is_dead() || self.dst.is_dead();
         if dead {
