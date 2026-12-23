@@ -842,10 +842,13 @@ fn another_build_on_the_server_is_refused_before_anything_is_signed() {
 fn a_server_that_cannot_reach_storage_says_what_to_check() {
     let lab = Lab::start("ok");
     // An address nothing listens on: this machine signs for it without
-    // contacting it, and only the server tries to.
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    // contacting it, and only the server tries to. The port stays taken, or the
+    // server of another test could get it.
+    let silent = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let any_port = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    silent.bind(&any_port.into()).unwrap();
+    let port = silent.local_addr().unwrap().as_socket().unwrap().port();
+    let address = format!("http://127.0.0.1:{port}");
     let output = lab
         .command_at(Path::new(env!("CARGO_BIN_EXE_syq")), &address)
         .args(UPLOAD)
