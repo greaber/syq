@@ -572,7 +572,8 @@ permissions of files inside the root, including set-ID bits and write access
 for others, and give them any group you belong to. A copy with
 `--widen-dirs all`, or one that replaces the root directory itself, still asks.
 Choose an inbox whose contents are not automatically executed or loaded as
-trusted configuration.
+trusted configuration, and keep nothing secret in it: those servers can also
+[learn what is in it](#copying-from-a-server-you-dont-trust).
 
 Copies to your laptop can't write your `~/.ssh`, or syq's own programs and
 state. These include the directory of the `syq` receiving was started from,

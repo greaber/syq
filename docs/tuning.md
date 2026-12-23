@@ -45,8 +45,8 @@ ranges. The two streaming modes conflict with `pipeline-depth`.
 A [bandwidth limit](resource-limits.md#bandwidth) can reduce `request-size`
 for local copies and filesystem descriptor copies. It caps the setting at
 one eighth of the per-second rate, with a minimum of 512 bytes. For comparing
-with existing files on another machine, and for writing to a restricted receiver,
-the minimum is 64 KiB.
+with existing files on another machine, the minimum is 64 KiB. Requests to a
+restricted receiver are multiples of 64 KiB.
 
 Syq adds workers while that makes a copy clearly faster. When it copies
 small files from slow storage, such as a network mount, to a disk of
