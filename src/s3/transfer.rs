@@ -2370,10 +2370,10 @@ impl Engine {
                     saved: tokio::time::Instant::now(),
                     dirty: false,
                 });
-                let save = |parts: &BTreeMap<i32, UploadedPart>| {
+                let record = |parts: &BTreeMap<i32, UploadedPart>| {
                     let mut record = upload.clone();
                     record.completed = parts.clone();
-                    state.save(&record)
+                    record
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = Failed::default();
@@ -2401,7 +2401,7 @@ impl Engine {
                     let upload = &upload;
                     let uploaded = &uploaded;
                     let acknowledged = &acknowledged;
-                    let save = &save;
+                    let (state, record) = (&state, &record);
                     let failed = &failed;
                     let parts = &parts;
                     let (sent_before, sending) = (&sent_before, &sending);
@@ -2545,15 +2545,12 @@ impl Engine {
                                     length,
                                 },
                             );
-                            acknowledged.dirty = true;
-                            // The record grows with each part. Saving at most
-                            // once a second bounds its rewrites; an unsaved
-                            // acknowledgment only uploads that part again.
-                            if acknowledged.saved.elapsed() >= Duration::from_secs(1) {
-                                save(&acknowledged.parts)?;
-                                acknowledged.saved = tokio::time::Instant::now();
-                                acknowledged.dirty = false;
-                            }
+                            let Acknowledged {
+                                parts,
+                                saved,
+                                dirty,
+                            } = &mut *acknowledged;
+                            *dirty = !state.save_progress(saved, || record(parts))?;
                         }
                         slot.completed(length);
                         self.progress.add_bytes(length);
@@ -2586,7 +2583,7 @@ impl Engine {
                     let acknowledged = acknowledged.lock().await;
                     if acknowledged.dirty {
                         // Keep the part failure as the reported error.
-                        let _ = save(&acknowledged.parts);
+                        let _ = state.save(&record(&acknowledged.parts));
                     }
                 }
                 let completed = results.into_iter().collect::<Result<Vec<_>>>()?;
@@ -4318,15 +4315,12 @@ impl Engine {
                     if let Some(hash) = second {
                         record.state.parts.insert(index + 1, hash);
                     }
-                    record.dirty = true;
-                    // The record grows with each part. Saving at most once a
-                    // second bounds its rewrites; an unsaved part only
-                    // downloads again on resume.
-                    if record.saved.elapsed() >= Duration::from_secs(1) {
-                        state.save(&record.state)?;
-                        record.saved = tokio::time::Instant::now();
-                        record.dirty = false;
-                    }
+                    let DownloadRecord {
+                        state: parts,
+                        saved,
+                        dirty,
+                    } = &mut *record;
+                    *dirty = !state.save_progress(saved, || &*parts)?;
                     Ok((index, pieces))
                 }
             })

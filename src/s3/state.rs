@@ -9,9 +9,11 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc,
+        Arc, Mutex,
     },
+    time::Duration,
 };
+use tokio::time::Instant;
 
 // Keep the lock even after a checkpoint fails: another process must not reuse
 // an older checkpoint while this transfer is still writing the same partial.
@@ -108,6 +110,29 @@ impl State {
         }
         Ok(())
     }
+    /// Save the progress of a transfer if that is due, and say whether it was.
+    /// The record grows with each part, so it is rewritten a second after it
+    /// was last `saved` at the earliest. Whatever is not saved when syq is
+    /// killed is only transferred again.
+    pub fn save_progress<T: Serialize>(
+        &self,
+        saved: &mut Instant,
+        value: impl FnOnce() -> T,
+    ) -> Result<bool> {
+        static SHARE: Mutex<Share> = Mutex::new(Share { next: None });
+        if saved.elapsed() < Duration::from_secs(1) {
+            return Ok(false);
+        }
+        // If another transfer is saving now, this one would wait for it.
+        let Some(mut share) = SHARE.try_lock().ok().filter(|share| share.due()) else {
+            return Ok(false);
+        };
+        let began = Instant::now();
+        self.save(&value())?;
+        *saved = Instant::now();
+        share.spent(*saved - began);
+        Ok(true)
+    }
     pub fn clear(&self) -> Result<()> {
         self.recorded.store(false, Relaxed);
         if let Some(state) = self
@@ -123,6 +148,22 @@ impl State {
     }
     pub fn has_record(&self) -> bool {
         self.recorded.load(Relaxed)
+    }
+}
+
+/// Lets all transfers of the process together spend a twentieth of the time at
+/// most on saving progress. ext4 and Btrfs write a file out before they rename
+/// it over another, and lock the directory meanwhile. On a disk that is busy
+/// with the copy itself that takes long, and every other record waits for it.
+struct Share {
+    next: Option<Instant>,
+}
+impl Share {
+    fn due(&self) -> bool {
+        self.next.is_none_or(|next| Instant::now() >= next)
+    }
+    fn spent(&mut self, time: Duration) {
+        self.next = Some(Instant::now() + time * 20);
     }
 }
 // A recovery problem the user should resolve rather than have syq bypass.
@@ -332,6 +373,28 @@ mod tests {
         assert!(!state.has_record());
         state.clear().unwrap();
         assert_eq!(std::fs::read(blocked).unwrap(), b"not a directory");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_is_saved_once_a_second_and_less_often_where_that_takes_long() {
+        use tokio::time::advance;
+        let temp = crate::test_support::tempdir().unwrap();
+        let state = State::open_at(temp.path().join("cache"), b"download").unwrap();
+        let mut saved = Instant::now();
+        let mut save = |value: u32| state.save_progress(&mut saved, || value).unwrap();
+        assert!(!save(1));
+        advance(Duration::from_secs(1)).await;
+        assert!(save(2));
+        assert!(!save(3));
+        assert_eq!(state.load::<u32>().unwrap(), Some(2));
+
+        let mut share = Share { next: None };
+        assert!(share.due());
+        share.spent(Duration::from_millis(50));
+        advance(Duration::from_millis(999)).await;
+        assert!(!share.due());
+        advance(Duration::from_millis(1)).await;
+        assert!(share.due());
     }
 
     #[test]
