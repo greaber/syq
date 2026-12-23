@@ -139,6 +139,10 @@ pub(super) fn serve(
                 #[cfg(target_os = "linux")]
                 if fault == "held-up-dead" {
                     own_network::drop_all(socket);
+                    hold(gate);
+                    // It would also go again once this end is closed.
+                    assert!(gate.1.load(Ordering::SeqCst), "syq did not notice");
+                    return;
                 }
                 hold(gate);
             }
