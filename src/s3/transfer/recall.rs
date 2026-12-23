@@ -572,22 +572,19 @@ impl Engine {
                 () = tokio::time::sleep(LOOK) => self.check_cancelled()?,
             }
             let shown = seen.shown();
-            match &planned {
-                None if shown > 4 * sources.shown() + FAR_MORE => {
-                    seen.forget_unknown();
+            if shown > 4 * sources.shown() + FAR_MORE {
+                seen.forget_unknown();
+                break Ok(());
+            }
+            if let Some(planned) = planned.as_ref().filter(|_| shown >= enough.max(1)) {
+                // Some of them tell about the others.
+                let step = planned.jobs.len().div_ceil(LOOKS).max(1);
+                let some = planned.jobs.iter().step_by(step);
+                let copied = some.filter(|job| job.shown(self)).count() * step;
+                if copied * 2 < shown.min(UNKNOWN) {
                     break Ok(());
                 }
-                Some(planned) if shown >= enough.max(1) => {
-                    // Some of them tell about the others.
-                    let step = planned.jobs.len().div_ceil(LOOKS).max(1);
-                    let some = planned.jobs.iter().step_by(step);
-                    let copied = some.filter(|job| job.shown(self)).count() * step;
-                    if copied * 2 < shown.min(UNKNOWN) {
-                        break Ok(());
-                    }
-                    enough = shown * 2;
-                }
-                _ => {}
+                enough = shown * 2;
             }
         };
         // Its requests count against the limit that the source's need.
