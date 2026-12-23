@@ -22,6 +22,8 @@ pub(crate) use batch_progress::BatchProgress;
 pub(crate) use batch_progress::BatchReceipts;
 mod bootstrap;
 mod data_socket;
+mod given_up;
+pub(crate) use given_up::Replaced;
 mod local;
 mod replies;
 mod reverse_tcp;
@@ -183,6 +185,10 @@ pub trait Conn: Send {
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
+    /// What `take_timed_round_trip` has to give, which it still does.
+    fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
+        None
+    }
     fn call(&mut self, req: Request) -> Result<Response> {
         let expected = reply_shape(&req);
         self.send(req)?;
@@ -219,6 +225,12 @@ pub trait Conn: Send {
     fn is_dead(&self) -> bool {
         false
     }
+    /// This connection, if it goes to a receiver and others can do its work.
+    fn replaced(&self) -> Option<Replaced> {
+        None
+    }
+    /// If this one fails, others do again what `partner` was asked for.
+    fn set_partner(&mut self, _partner: Option<Replaced>) {}
     /// Close without waiting for the peer to exit. Every reply has been
     /// consumed, so waiting would only delay the caller by a round trip.
     fn detach(&mut self) {}
@@ -277,12 +289,15 @@ pub trait Conn: Send {
     /// registers, unless it is a directory and the caller `refuses_directory`.
     /// Once it is registered the caller says which source it is
     /// (`registered_scan_is_of`) and scans it next, or abandons the
-    /// connection. A connection that cannot does nothing.
+    /// connection. The scan puts the contents of the files, if they take no
+    /// more bytes than this, where it is told. A connection that cannot does
+    /// nothing.
     fn scan_registered(
         &mut self,
         _root: &[u8],
         _follow_root: bool,
         _refuses_directory: bool,
+        _contents: Option<(u32, ListedContents)>,
     ) -> Result<()> {
         Ok(())
     }
@@ -296,6 +311,22 @@ pub trait Conn: Send {
         _left_out: crate::scan::LeftOut<'_>,
     ) -> Result<()> {
         Ok(())
+    }
+    /// Start the scan of `root` that `scan_ahead` is likely to be asked for
+    /// next, with these patterns. If the copy ends before that, nobody waits
+    /// for what is being read.
+    fn scan_in_advance(&mut self, _root: ScanRoot, _ignore: &[String]) -> Result<()> {
+        bail!("this connection scans nothing in advance")
+    }
+    /// The root of `scan_in_advance` and all that it holds, if that is no more
+    /// than `most` entries. This waits for it until `until`. The scan gives it
+    /// nonetheless.
+    fn peek_scan(
+        &mut self,
+        _most: usize,
+        _until: std::time::Instant,
+    ) -> crate::scan::Peeked<Vec<&Entry>> {
+        crate::scan::Peeked::No
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
@@ -504,7 +535,7 @@ fn assemble_reply(
     if let Some((operation, expected)) = expected {
         let actual = match &response {
             Response::Stats(values) => Some(values.len()),
-            Response::Applied(values) => Some(values.len()),
+            Response::Applied(values) | Response::AppliedInTurns(values, _) => Some(values.len()),
             Response::WidenedDirectories(values) => Some(values.len()),
             _ => None,
         };
@@ -563,6 +594,12 @@ enum Deferred {
     },
 }
 
+/// The contents of small files that came along with the listing of a source,
+/// by their paths in its registered root (`Request::ScanRegistered`).
+pub(crate) type ListedContents = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<PathBytes, crate::proto::SmallBlock>>,
+>;
+
 /// A scan requested before the caller asks for it.
 struct QueuedScan {
     root: PathBytes,
@@ -572,6 +609,8 @@ struct QueuedScan {
     /// The registration of its source, which it was sent along with, has not
     /// succeeded yet.
     registering: bool,
+    /// Where to put the contents of its files that were asked for.
+    contents: Option<(u32, ListedContents)>,
 }
 
 impl From<ScanRoot> for QueuedScan {
@@ -581,6 +620,7 @@ impl From<ScanRoot> for QueuedScan {
             source,
             follow_root: false,
             registering: false,
+            contents: None,
         }
     }
 }
@@ -975,6 +1015,7 @@ pub struct RemoteConn {
     reader: Option<std::thread::JoinHandle<()>>,
     label: String,
     dead: bool,
+    given_up: given_up::Membership,
     peer: Option<PeerInfo>,
     data_socket: Option<DataSocket>,
     /// For one over UDP, or in place of one.
@@ -1236,6 +1277,7 @@ impl RemoteConn {
         session: crate::session_pool::PooledSession,
         compress: bool,
         label: String,
+        given_up: &std::sync::Arc<given_up::GivenUp>,
     ) -> Result<Self> {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
@@ -1266,6 +1308,7 @@ impl RemoteConn {
             reader: Some(reader),
             label,
             dead: false,
+            given_up: given_up::Membership::new(given_up),
             rpc_observation: None,
             write_stream: None,
             peer: None,
@@ -1307,7 +1350,7 @@ impl RemoteConn {
     /// Give the connection up after a failure, without waiting for an answer. Its
     /// peer may neither read nor answer any more.
     fn abandon(&mut self) {
-        self.dead = true;
+        self.die();
         // The watchers may signal the child too.
         self.approved_login.take();
         self.worker_setup.take();
@@ -1348,9 +1391,15 @@ impl RemoteConn {
         }
     }
 
+    /// This connection failed. Its peer may not know yet.
+    fn die(&mut self) {
+        self.dead = true;
+        self.given_up.failed();
+    }
+
     /// Note that `error` ended this connection.
     fn lost(&mut self, error: &anyhow::Error) {
-        self.dead = true;
+        self.die();
         // Stopping the copy cuts its connections short as well.
         let stop = self.transport_stop.as_ref();
         let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
@@ -1750,6 +1799,12 @@ impl Conn for RemoteConn {
         self.deferred.sent += 1;
         // The peer may have to send replies before it reads this request.
         let _sending = self.rx.as_ref().and_then(Replies::sending);
+        // It does not know this connection before the Hello.
+        let news = self.peer.as_ref().and_then(|_| self.given_up.news());
+        if let Some(news) = news {
+            let sent = self.w.write_request(news);
+            sent.map_err(|e| self.io_err(e.into()))?;
+        }
         self.w.write_request(req).map_err(|e| self.io_err(e.into()))
     }
     fn capacity(&self) -> crate::resources::Capacity {
@@ -1782,6 +1837,10 @@ impl Conn for RemoteConn {
         Ok(None)
     }
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
+        self.timed_round_trip();
+        self.deferred.round_trip.take()
+    }
+    fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
         // Read the timed reply if it has arrived, without waiting for it,
         // and nothing behind it. A failure is kept for the next reply that
         // is read.
@@ -1809,7 +1868,7 @@ impl Conn for RemoteConn {
                 }
             }
         }
-        self.deferred.round_trip.take()
+        self.deferred.round_trip
     }
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);
@@ -1901,6 +1960,12 @@ impl Conn for RemoteConn {
     fn is_dead(&self) -> bool {
         self.dead
     }
+    fn replaced(&self) -> Option<Replaced> {
+        self.given_up.itself()
+    }
+    fn set_partner(&mut self, partner: Option<Replaced>) {
+        self.given_up.set_partner(partner);
+    }
     fn reply_queue(&self) -> Option<usize> {
         Some(self.replies)
     }
@@ -1964,7 +2029,7 @@ impl Conn for RemoteConn {
             .take()
             .context("no streaming writes are active")?;
         if let Err(error) = fence {
-            self.dead = true;
+            self.die();
             return Err(error);
         }
         let response = self.receive_next_response()?.into_inner();
@@ -1974,7 +2039,7 @@ impl Conn for RemoteConn {
             || !state.fenced
             || state.count != sent
         {
-            self.dead = true;
+            self.die();
             self.streaming_outcome(state.error)?;
             bail!("streaming write completion fence/count mismatch");
         }
@@ -1994,17 +2059,20 @@ impl Conn for RemoteConn {
         root: &[u8],
         follow_root: bool,
         refuses_directory: bool,
+        contents: Option<(u32, ListedContents)>,
     ) -> Result<()> {
         self.send(Request::ScanRegistered {
             root: root.to_vec(),
             follow_root,
             refuses_directory,
+            contents: contents.as_ref().map_or(0, |(bytes, _)| *bytes),
         })?;
         self.deferred.scans.push_back(QueuedScan {
             root: root.to_vec(),
             source: None,
             follow_root,
             registering: true,
+            contents,
         });
         self.deferred.scans_ignore = Default::default();
         #[cfg(debug_assertions)]
@@ -2092,6 +2160,7 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
+        let mut contents = None;
         if let Some(scan) = self.deferred.scans.front() {
             let (patterns, reported) = &self.deferred.scans_ignore;
             anyhow::ensure!(
@@ -2103,7 +2172,7 @@ impl Conn for RemoteConn {
                     && report_ignored == *reported,
                 "scan does not match the queued selection"
             );
-            self.deferred.scans.pop_front();
+            contents = self.deferred.scans.pop_front().unwrap().contents;
         } else {
             self.send(Request::Scan {
                 root: root.to_vec(),
@@ -2180,6 +2249,21 @@ impl Conn for RemoteConn {
                 Response::ScanIgnored(v) => ignored(v)?,
                 Response::ScanIgnoredCount(count) => ignored_count = count,
                 Response::ScanWarnAt(w) => warn(w),
+                Response::ScanContents(files) if contents.is_some() && !saw_root => {
+                    let source = source.context("contents of an unregistered source")?;
+                    let (most, contents) = contents.take().unwrap();
+                    let bytes = files.iter().map(|(_, block)| block.bytes_with_attributes());
+                    anyhow::ensure!(
+                        bytes.sum::<u64>() <= u64::from(most),
+                        "{}: remote scan sent more contents than it was asked for",
+                        self.label
+                    );
+                    let files: Vec<_> = files
+                        .into_iter()
+                        .map(|(path, block)| Ok((source.join(&path)?.relative().to_vec(), block)))
+                        .collect::<Result<_>>()?;
+                    contents.lock().unwrap().extend(files);
+                }
                 Response::ScanDone if saw_root => return Ok(ignored_count),
                 Response::ScanDone => bail!("{}: remote scan returned no root entry", self.label),
                 Response::Err(e) => {
@@ -2910,6 +2994,8 @@ pub struct RemoteSpec {
     /// that every payload is a fresh small file.
     pub(crate) ssh_multiplexer: Option<std::sync::Arc<SshMultiplexer>>,
     pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
+    /// Shared across clones, since every connection has to name them.
+    pub(crate) given_up: std::sync::Arc<given_up::GivenUp>,
     /// The option that would keep data off UDP. Without one, it is.
     pub(crate) no_udp_option: Option<&'static str>,
     /// `-q`: suppress the "falling back to ssh" notice.
@@ -2975,6 +3061,7 @@ impl RemoteSpec {
             helper_install: Default::default(),
             ssh_multiplexer: None,
             connections: Default::default(),
+            given_up: Default::default(),
             no_udp_option: None,
             quiet: false,
             pacing: Default::default(),
@@ -3296,7 +3383,7 @@ impl RemoteSpec {
         }
         let program = self.program_command(&["--server".into()]);
         let session = crate::session_pool::take(&multiplexer.path, &program)?;
-        let conn = RemoteConn::from_pooled(session, compress, self.label()).ok()?;
+        let conn = RemoteConn::from_pooled(session, compress, self.label(), &self.given_up).ok()?;
         match receive_hello(conn, false) {
             Ok(conn) => {
                 if crate::output::debug() {
@@ -4698,6 +4785,7 @@ impl RemoteSpec {
             reader: Some(reader),
             label: transport.label,
             dead: false,
+            given_up: given_up::Membership::new(&self.given_up),
             rpc_observation: None,
             write_stream: None,
             peer: None,
@@ -5401,7 +5489,9 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
             platform,
             supports_confined_socket_nodes,
             ssh_worker_ticket,
+            number,
         }) => {
+            conn.given_up.set_number(number);
             conn.peer = Some(PeerInfo {
                 descriptors,
                 platform,

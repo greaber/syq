@@ -106,9 +106,11 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
-pub(crate) use small_batch::reproduces_basis;
+pub(crate) use small_batch::{reproduces_basis, PARALLEL_WRITES};
 mod source_selection;
 mod stages;
+mod stop;
+pub(crate) use stop::Stop;
 pub(crate) mod vouch;
 #[cfg(target_os = "linux")]
 mod writeback;
@@ -179,6 +181,19 @@ impl Drop for StageScope {
     fn drop(&mut self) {
         release_stages(self.0);
     }
+}
+
+/// The most files, and bytes of their sources, that are hashed before the
+/// sender asks for it (`FsOps::hash_differing`). With more, the workers would
+/// still have to wait for the others.
+const HASHED_AHEAD_FILES: usize = 64;
+const HASHED_AHEAD_BYTES: u64 = 4 << 20;
+
+/// What `FsOps::look_in_operator_directory` finds.
+pub(crate) enum FoundThere {
+    NoDirectory,
+    Nothing,
+    Something,
 }
 
 /// Compare at the decimal precision suggested by the destination timestamp.
@@ -659,6 +674,9 @@ pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     prepared_small_copy: Option<PreparedSmallCopy>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
+    /// How the current batch's turns in directories went, if they are on a
+    /// network filesystem.
+    directory_turns: Option<crate::proto::DirectoryTurns>,
     /// The patch whose new data is arriving in pieces, between `PatchBegin`
     /// and `PatchEnd`.
     patch_stream: Option<Box<small_batch::PatchStream>>,
@@ -697,6 +715,7 @@ pub struct FsOps {
     /// This connection's number, which the files it publishes are
     /// remembered by (`stages`).
     stage_connection: u64,
+    stop: Stop,
     /// A Finalize was answered as one that already published its file,
     /// since `take_finalize_repeated`.
     finalize_repeated: bool,
@@ -1029,6 +1048,16 @@ impl FsOps {
         self.stage_scope
     }
 
+    /// This connection's number, which no other in this process has.
+    pub(crate) fn stage_connection(&self) -> u64 {
+        self.stage_connection
+    }
+
+    /// Set this to end what this connection is doing.
+    pub(crate) fn stop(&self) -> Stop {
+        self.stop.clone()
+    }
+
     /// Whether a Finalize was answered as one that already published its
     /// file since this was last asked: it changed nothing.
     pub(crate) fn take_finalize_repeated(&mut self) -> bool {
@@ -1125,6 +1154,7 @@ impl FsOps {
             snapshot_links: Default::default(),
             stage_scope: 0,
             stage_connection: stages::new_connection(),
+            stop: Stop::default(),
             finalize_repeated: false,
             comparison_window: None,
             small_read_limit: None,
@@ -1141,6 +1171,7 @@ impl FsOps {
             inherited_acls: Default::default(),
             prepared_small_copy: None,
             small_writers: OnceLock::new(),
+            directory_turns: None,
             patch_stream: None,
             compared_files: Default::default(),
             operator_selection: None,
@@ -1383,6 +1414,182 @@ impl FsOps {
         })
     }
 
+    /// Look up `names` in the destination just selected, unless nothing can
+    /// be there. None leaves the sender to ask, which reports any error, and
+    /// which can take what is found, such as very long links, in parts.
+    fn look_up_in_root(
+        &mut self,
+        names: &PlannedNames,
+        selected: &SelectedDestination,
+    ) -> Option<FoundEntries> {
+        let filesystem = selected.filesystem.as_ref().and_then(Option::as_ref);
+        if !selected.is_root
+            || selected.ticket.is_none()
+            || filesystem.is_some_and(|filesystem| filesystem.empty == Some(true))
+        {
+            return None;
+        }
+        // As `handle` does for the paths of a request of its own.
+        let beneath = |paths: &[PathBytes]| -> Option<Vec<_>> {
+            let paths = paths.iter().map(|path| self.destination_relative(path));
+            paths.collect::<Result<_>>().ok()
+        };
+        let (mut directories, mut others) = (beneath(&names.directories)?, beneath(&names.others)?);
+        if names.preview {
+            directories.append(&mut others);
+        }
+        match self.plan_batch(&directories, &others, names.strict_metadata) {
+            Ok(Response::BatchPlan {
+                directories,
+                others: found_others,
+            }) => {
+                let found = directories.iter().chain(found_others.iter().flatten());
+                let bytes: usize = found.flatten().map(Entry::size_hint).sum();
+                if bytes > METADATA_REPLY_BYTES {
+                    return None;
+                }
+                // Such times tell the sender less, which knows how to compare
+                // them. Here they would make most files look different.
+                let rounded = filesystem
+                    .and_then(|filesystem| filesystem.filesystem.as_ref())
+                    .is_some_and(|filesystem| kind_has_two_second_mtimes(&filesystem.kind));
+                let hashes = found_others
+                    .as_ref()
+                    .filter(|_| !rounded)
+                    .map_or_else(Vec::new, |found| self.hash_differing(names, &others, found));
+                Some(FoundEntries {
+                    directories,
+                    others: found_others,
+                    hashes,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Hash those small files among `paths`, `names`' others, that the copy is
+    /// going to replace, as the sender would ask next.
+    fn hash_differing(
+        &mut self,
+        names: &PlannedNames,
+        paths: &[PathBytes],
+        found: &[Option<Entry>],
+    ) -> Vec<(u32, ExistingHashes)> {
+        // Tests hold the request of its own, and count what it hashes.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_SMALL_HASHED_READY_FILE").is_some() {
+            return Vec::new();
+        }
+        let Some(hashing) = names.hashing else {
+            return Vec::new();
+        };
+        let files = paths.iter().zip(&names.files).zip(found).enumerate();
+        let reads: Vec<_> = files
+            .filter_map(|(index, ((path, source), found))| {
+                let (Some((size, mtime, nsec)), Some(found)) = (*source, found) else {
+                    return None;
+                };
+                let same = found.size == size
+                    && found.mtime == mtime
+                    && destination_fraction_matches(nsec, found.mtime_nsec);
+                let kept =
+                    same || hashing.keeps_newer && (found.mtime, found.mtime_nsec) > (mtime, nsec);
+                // It holds none of the source's only block (`compares_first`).
+                let whole = found.size != size && size <= hashing.block;
+                // Comparing a larger one may take a lease, which belongs to
+                // the connection and the batch of a request.
+                let large = size.max(found.size) >= leases::LEASE_MIN_BYTES;
+                if found.kind != Kind::File || kept || whole || large {
+                    return None;
+                }
+                let condition = TargetCondition::Matches {
+                    dev: found.dev,
+                    ino: found.ino,
+                };
+                let read = ExistingRead {
+                    path: path.clone(),
+                    len: size,
+                    condition,
+                };
+                Some((index as u32, read))
+            })
+            .collect();
+        let bytes: u64 = reads.iter().map(|(_, read)| read.len).sum();
+        if reads.len() > HASHED_AHEAD_FILES || bytes > HASHED_AHEAD_BYTES {
+            return Vec::new();
+        }
+        let began = std::time::Instant::now();
+        let mut buffer = Vec::new();
+        let mut hashes = Vec::new();
+        for (done, (index, read)) in reads.iter().enumerate() {
+            // Several workers read slow storage faster than this. Give up
+            // soon if it will take too long at this pace.
+            let spent = began.elapsed();
+            let slow =
+                spent.saturating_mul(reads.len() as u32) > hashing.most.saturating_mul(done as u32);
+            if spent > hashing.most || spent > hashing.most / 4 && slow {
+                break;
+            }
+            if let Ok(hashed) = self.hash_existing(hashing.block, read, &mut buffer, false) {
+                hashes.push((*index, hashed));
+            }
+        }
+        hashes
+    }
+
+    /// `PlanBatch`.
+    fn plan_batch(
+        &mut self,
+        directories: &[PathBytes],
+        others: &[PathBytes],
+        strict_metadata: bool,
+    ) -> Result<Response> {
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_DESTINATION_LOOKUPS",
+            format_args!(
+                "batch {} {} {strict_metadata}",
+                directories.len(),
+                others.len()
+            ),
+        )?;
+        let mut dir_entries = if strict_metadata {
+            self.prune_lookup(directories)?
+        } else {
+            self.stat_many(directories, false)
+        };
+        let mut bytes = 0;
+        if self.preserving_inode_metadata()
+            && !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes)
+        {
+            return Ok(Response::BatchPlanDeferred);
+        }
+        let safe_to_stat_others = dir_entries.iter().all(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
+        });
+        let others = if safe_to_stat_others {
+            let mut entries = if strict_metadata {
+                self.prune_lookup(others)?
+            } else {
+                self.stat_many(others, false)
+            };
+            if self.preserving_inode_metadata()
+                && !self.capture_plan_entries(others, &mut entries, &mut bytes)
+            {
+                return Ok(Response::BatchPlanDeferred);
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        Ok(Response::BatchPlan {
+            directories: dir_entries,
+            others,
+        })
+    }
+
     /// The directory a copy to a root found as `entry` writes into, or None
     /// if that is for the sender to decide.
     fn select_destination(
@@ -1421,6 +1628,7 @@ impl FsOps {
             filesystem,
             ticket,
             created: None,
+            found: None,
         }))
     }
 
@@ -2519,6 +2727,7 @@ impl FsOps {
         roots: Vec<crate::proto::ScanRoot>,
         left_out: crate::scan::LeftOut<'_>,
         batches: crate::scan::Batching,
+        in_advance: bool,
     ) -> Result<crate::scan::NamedRoots> {
         let resolve = |(path, source): crate::proto::ScanRoot| {
             let scan = match &source {
@@ -2536,7 +2745,7 @@ impl FsOps {
             Ok(((path, source), scan))
         };
         let roots = roots.into_iter().map(resolve).collect::<Result<_>>()?;
-        crate::scan::NamedRoots::look_up(roots, left_out, batches)
+        crate::scan::NamedRoots::look_up(roots, left_out, batches, in_advance)
     }
 
     /// A destination mutation needs an authority before it may touch the
@@ -2772,6 +2981,36 @@ impl FsOps {
         })
     }
 
+    /// Look at what the operator's directory at `path` holds, or whether it
+    /// holds `name`. An error if anything else is there, or if links on the
+    /// way are refused. `name` itself is not followed.
+    pub(crate) fn look_in_operator_directory(
+        path: &[u8],
+        name: Option<&[u8]>,
+        symlink_policy: OperatorSymlinkPolicy,
+    ) -> Result<FoundThere> {
+        let (selection, _) = select_operator_directory(path, true, symlink_policy)?;
+        if !selection.missing.is_empty() {
+            return Ok(FoundThere::NoDirectory);
+        }
+        let directory = selection.directory;
+        let empty = match name {
+            Some(name) => {
+                let name = RelativePath::new(name)?;
+                anyhow::ensure!(!name.is_empty(), "no name");
+                let found = Root::from_directory(directory)?.metadata_optional(&name)?;
+                found.is_none()
+            }
+            None => {
+                Self::selected_directory_empty(&directory).context("read the selected directory")?
+            }
+        };
+        Ok(match empty {
+            true => FoundThere::Nothing,
+            false => FoundThere::Something,
+        })
+    }
+
     /// Inspect emptiness through the retained directory itself. The result can
     /// become stale like every unlocked capacity preflight observation, but a
     /// namespace replacement cannot redirect the read outside the capability.
@@ -3001,6 +3240,7 @@ impl FsOps {
             | Request::CopySmallFiles(_)
             | Request::ReadStream(_)
             | Request::WriteStreamFence
+            | Request::GaveUp(_)
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::ConfigurePreservation { .. }

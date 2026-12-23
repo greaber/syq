@@ -33,6 +33,8 @@ env:
   # CI builds start from a clean checkout, so incremental compilation data
   # only costs build time and cache space.
   CARGO_INCREMENTAL: "0"
+  # Plain local runs leave out the S3 tests; see .config/nextest.toml.
+  NEXTEST_PROFILE: full
 
 jobs:
   scope:

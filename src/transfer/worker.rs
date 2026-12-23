@@ -83,6 +83,19 @@ impl ChangedWrites {
     }
 }
 
+/// How a worker copies a file it took from the queue: looked up in a
+/// snapshot, previewed, kept by its expected hash, or compared, in groups;
+/// whole, in a batch; or by itself.
+enum Way {
+    Snapshot,
+    Preview,
+    Digest,
+    HashAhead,
+    Compare,
+    Whole,
+    Alone,
+}
+
 /// A read of small files that stops at the end of one after a while.
 #[derive(Clone, Copy)]
 struct Portion {
@@ -110,6 +123,11 @@ pub(super) struct Worker {
     /// a reusable APFS clone staging directory until explicitly flushed.
     pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
+    /// The current batch goes in one request if its size allows that, however
+    /// long it takes.
+    pub(super) one_request: bool,
+    /// When the current batch began, or its last request was answered.
+    pub(super) answered: std::time::Instant,
     pub(super) batch_budget: WorkBudget,
     /// The small-file batch being copied, whose unread files others can take.
     pub(super) sharing: Option<crate::sched::FastBatchHandle>,
@@ -344,6 +362,12 @@ impl Worker {
         } else {
             self.batch_budget.latency_target()
         }
+    }
+
+    /// Pair the connections, whenever one of them is new. If the source's fails,
+    /// others do again what this worker has asked the receiver for.
+    pub(super) fn pair_connections(&mut self) {
+        self.src.set_partner(self.dst.replaced());
     }
 
     pub(super) fn transport_dead(&self) -> bool {
@@ -625,6 +649,7 @@ impl Worker {
                 std::mem::replace(old, new).detach();
             }
         }
+        self.pair_connections();
         // A session that closed before its setup reply was read gives no
         // round trip. The allowance then starts from the other side's alone
         // and is checked again like any that proves too small.
@@ -750,82 +775,92 @@ impl Worker {
                 }
                 let progress = self.progress.clone();
                 let _copying = progress.copying_interval();
-                if self.snapshot_candidate(idx) {
-                    self.snapshot_batch(idx)?;
-                } else if self.previews_in_group(idx) {
-                    self.preview_batch(idx)?;
-                } else if self.digest_candidate(idx) {
-                    self.keep_by_digest(idx)?;
-                } else if self.look_ahead_hash(idx) {
-                    self.compare_whole_files(idx)?;
-                } else if self.compare_candidate(idx) {
-                    self.compare_small_batch(idx)?;
-                } else if self.fast_eligible(idx) {
-                    let first_bytes = self.job(idx).entry.size;
-                    // The whole-file batch may be in flight at once. Size
-                    // it when claiming work, before reading any payload.
-                    let upload = self.upload_window();
-                    let mut batch_bytes = self.opts.tuning.batch_bytes();
-                    if let Some(upload) = &upload {
-                        batch_bytes = batch_bytes.min(upload.window());
-                    }
-                    // A shared upload has at most one startup batch of
-                    // companions. Don't split it into more round trips for
-                    // senders that are still busy with the large file.
-                    let peers = if self.sched.is_upload_companion(idx) {
-                        1
-                    } else {
-                        self.gate.active()
-                    };
-                    let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
-                    // Share at most one normal write window across active
-                    // workers, even at high rates. A larger first file
-                    // still goes alone.
-                    if let Some(limit) = &self.bwlimit {
-                        let window = FAST_GROUP_BYTES
-                            * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
-                        let share = limit.burst_bytes().min(window) / peers.max(1) as u64;
-                        batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
-                    }
-                    let mut batch = vec![idx];
-                    // A worker-paced push must not accumulate data locally
-                    // and then hit the network in a burst.
-                    if self.bwlimit.is_none() || (self.opts.same_host && first_bytes < batch_bytes)
-                    {
-                        batch.extend(self.sched.take_small_near(
-                            idx,
-                            fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
-                            target - batch.len(),
-                            batch_bytes.saturating_sub(first_bytes),
-                        ));
-                    }
-                    let (fast, mut slow): (Vec<usize>, Vec<usize>) =
-                        batch.into_iter().partition(|&i| self.fast_eligible(i));
-                    // A fresh file can lead a batch of existing neighbours.
-                    // Give those that are compared, checked or looked up in a
-                    // snapshot in groups back while the leader still holds
-                    // its probe, so that they can go together.
-                    slow.retain(|&i| {
-                        if self.compare_candidate(i)
-                            || self.digest_candidate(i)
-                            || self.snapshot_candidate(i)
-                        {
-                            self.sched.return_unstarted(Item::File(i));
-                            false
-                        } else {
-                            true
+                let way = self.way(idx);
+                let mut directory = self.sched.in_directory(idx);
+                if !matches!(way, Way::Whole) {
+                    // Comparing files leaves room for others.
+                    directory = None;
+                }
+                match way {
+                    Way::Snapshot => self.snapshot_batch(idx)?,
+                    Way::Preview => self.preview_batch(idx)?,
+                    Way::Digest => self.keep_by_digest(idx)?,
+                    Way::HashAhead => self.compare_whole_files(idx)?,
+                    Way::Compare => self.compare_small_batch(idx)?,
+                    Way::Whole => {
+                        let first_bytes = self.job(idx).entry.size;
+                        // The whole-file batch may be in flight at once. Size
+                        // it when claiming work, before reading any payload.
+                        let upload = self.upload_window();
+                        let mut batch_bytes = self.opts.tuning.batch_bytes();
+                        if let Some(upload) = &upload {
+                            batch_bytes = batch_bytes.min(upload.window());
                         }
-                    });
-                    self.sched.mark_fast(fast.len() - 1);
-                    self.copy_claimed(fast, slow, upload)?;
-                } else {
-                    let res = if self.opts.dry_run {
-                        self.preview_file(idx)
-                    } else {
-                        self.handle_file(idx)
-                    };
-                    if let Err(e) = res {
-                        self.file_error(idx, e)?;
+                        // A shared upload has at most one startup batch of
+                        // companions. Don't split it into more round trips for
+                        // senders that are still busy with the large file.
+                        let peers = if self.sched.is_upload_companion(idx) {
+                            1
+                        } else {
+                            self.gate.active()
+                        };
+                        let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
+                        let share = self.sched.directory_batch(idx, peers);
+                        self.one_request = share.is_some();
+                        let target = share.map_or(target, |files| files.min(self.fast_batch_files));
+                        // Share at most one normal write window across active
+                        // workers, even at high rates. A larger first file
+                        // still goes alone.
+                        if let Some(limit) = &self.bwlimit {
+                            let window = FAST_GROUP_BYTES
+                                * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
+                            let share = limit.burst_bytes().min(window) / peers.max(1) as u64;
+                            batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
+                        }
+                        let mut batch = vec![idx];
+                        // A worker-paced push must not accumulate data locally
+                        // and then hit the network in a burst.
+                        if self.bwlimit.is_none()
+                            || (self.opts.same_host && first_bytes < batch_bytes)
+                        {
+                            batch.extend(self.sched.take_small_near(
+                                idx,
+                                fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
+                                target - batch.len(),
+                                batch_bytes.saturating_sub(first_bytes),
+                            ));
+                        }
+                        let (fast, mut slow): (Vec<usize>, Vec<usize>) =
+                            batch.into_iter().partition(|&i| self.fast_eligible(i));
+                        // A fresh file can lead a batch of existing neighbours.
+                        // Give those that are compared, checked or looked up in a
+                        // snapshot in groups back while the leader still holds
+                        // its probe, so that they can go together.
+                        slow.retain(|&i| {
+                            if self.compare_candidate(i)
+                                || self.digest_candidate(i)
+                                || self.snapshot_candidate(i)
+                            {
+                                self.sched.return_unstarted(Item::File(i));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        self.sched.mark_fast(fast.len() - 1);
+                        let copied = self.copy_claimed(fast, slow, upload, directory);
+                        self.one_request = false;
+                        copied?;
+                    }
+                    Way::Alone => {
+                        let res = if self.opts.dry_run {
+                            self.preview_file(idx)
+                        } else {
+                            self.handle_file(idx)
+                        };
+                        if let Err(e) = res {
+                            self.file_error(idx, e)?;
+                        }
                     }
                 }
             }
@@ -873,6 +908,25 @@ impl Worker {
         Ok(())
     }
 
+    /// How to copy a file taken from the queue.
+    fn way(&self, idx: usize) -> Way {
+        if self.snapshot_candidate(idx) {
+            Way::Snapshot
+        } else if self.previews_in_group(idx) {
+            Way::Preview
+        } else if self.digest_candidate(idx) {
+            Way::Digest
+        } else if self.look_ahead_hash(idx) {
+            Way::HashAhead
+        } else if self.compare_candidate(idx) {
+            Way::Compare
+        } else if self.fast_eligible(idx) {
+            Way::Whole
+        } else {
+            Way::Alone
+        }
+    }
+
     /// Copy files claimed together: `fast` as one batch, whose claims are
     /// marked as such, then each of `slow` on its own.
     fn copy_claimed(
@@ -880,11 +934,13 @@ impl Worker {
         mut fast: Vec<usize>,
         slow: Vec<usize>,
         upload: Option<crate::sched::Upload>,
+        directory: Option<crate::sched::InDirectory>,
     ) -> Result<()> {
         if !fast.is_empty() {
             let fast_result = self.fast_batch(&mut fast);
-            // A slower neighbour can start its own upload below.
-            drop(upload);
+            // A slower neighbour can start its own upload below, and leaves
+            // room for others in its directory.
+            drop((upload, directory));
             let requeue = fast_result.is_err() && self.transport_dead();
             if requeue && !self.keeps_confirmed() {
                 for &i in &fast {
@@ -1225,11 +1281,24 @@ impl Worker {
         results: &mut [Option<SmallPutOutcome>],
         early: Option<&crate::conn::BatchProgress>,
     ) -> Result<bool> {
-        let response = self.dst.recv()?;
+        let (response, turns) = match self.dst.recv()? {
+            Response::AppliedInTurns(results, turns) => (Response::Applied(results), Some(turns)),
+            response => (response, None),
+        };
         let completed = match early {
             Some(early) => early.consume()?,
             None => std::time::Instant::now(),
         };
+        if self.sched.spreads_over_directories() {
+            // The receiver takes this worker's requests one after another.
+            let took = completed.saturating_duration_since(self.answered);
+            self.answered = completed;
+            if let Some(turns) = turns {
+                let busy = took.saturating_sub(turns.waited);
+                self.sched
+                    .note_directory_turns(sent.len(), busy, turns.held);
+            }
+        }
         let valid = Self::record_small_batch_reply(&sent, response, results);
         // A valid reply can still report a full destination. Stop local
         // workers before refilling the window. Already issued writes drain
@@ -1285,6 +1354,9 @@ impl Worker {
         if self.opts.same_host {
             self.settle_publications(true)?;
         }
+        if self.sched.spreads_over_directories() {
+            self.answered = std::time::Instant::now();
+        }
         let early = self.dst.track_small_batches(self.progress.clone())?;
         let window = if self.compact_windows {
             2
@@ -1327,6 +1399,8 @@ impl Worker {
             usize,
             std::time::Instant,
             Option<Portion>,
+            // By file, what came with the listing (`early_contents`).
+            Vec<Option<std::result::Result<SmallBlock, WireError>>>,
         )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
         let result = (|| -> Result<()> {
@@ -1378,8 +1452,13 @@ impl Worker {
                             started = std::time::Instant::now();
                         }
                     }
+                    let listed =
+                        early_contents::take(&self.opts.listed_contents, &jobs[group.clone()]);
                     let mut requests = Vec::new();
-                    for job in &jobs[group.clone()] {
+                    for (i, job) in jobs[group.clone()].iter().enumerate() {
+                        if listed.get(i).is_some_and(Option::is_some) {
+                            continue;
+                        }
                         requests.push(SmallRead {
                             path: job.src(),
                             source: self.source_reference(job),
@@ -1407,9 +1486,10 @@ impl Worker {
                         self.sched
                             .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
-                    reads.push_back((group.clone(), count, started, portion));
+                    reads.push_back((group.clone(), count, started, portion, listed));
                 }
-                let Some((mut group, count, mut started, portion)) = reads.pop_front() else {
+                let Some((mut group, count, mut started, portion, listed)) = reads.pop_front()
+                else {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
@@ -1464,11 +1544,12 @@ impl Worker {
                     read_window = 1;
                 }
                 let mut blocks = blocks.into_iter();
+                let mut listed = listed.into_iter();
                 let mut puts = Vec::new();
                 let mut sent = Vec::new();
                 for idx in group {
                     let job = &jobs[idx];
-                    let block = match blocks.next() {
+                    let block = match listed.next().flatten().or_else(|| blocks.next()) {
                         Some(Ok(block)) if block.data.len() as u64 == job.entry.size => Ok(block),
                         Some(Ok(_)) => Err(anyhow::anyhow!("block size mismatch on read")),
                         Some(Err(error)) => Err(endpoint_error(error).context("read")),
@@ -1581,13 +1662,19 @@ impl Worker {
 
     /// How many small files to claim for one request.
     fn claim_limit(&self) -> WorkSize {
-        let mut limit = if self.adaptive_batches() {
+        let mut limit = if self.adaptive_batches() && !self.one_request {
             self.batch_budget.limit()
         } else {
             WorkSize::UNLIMITED
         };
         if self.sched.read_portion().is_some() {
             limit.files = limit.files.min(self.batch_budget.portion);
+        }
+        if self.sched.fills_requests() {
+            // Fewer files would take as long.
+            let least = crate::fsops::PARALLEL_WRITES;
+            limit.files = limit.files.max(least);
+            limit.bytes = limit.bytes.max(least as u64 * LOCAL_FAST_FILE_BYTES);
         }
         limit
     }

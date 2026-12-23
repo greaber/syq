@@ -51,6 +51,13 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
+      # Plain local runs leave out the S3 tests; see .config/nextest.toml. An
+      # older revision leaves out nothing and has no such profile.
+      - name: Include the tests that plain local runs leave out
+        run: |
+          if grep -qxF '[profile.full]' .config/nextest.toml; then
+            echo NEXTEST_PROFILE=full >> "$GITHUB_ENV"
+          fi
       - name: Match the Intel CI test profile
         if: inputs.runner == 'macos-intel'
         run: |
