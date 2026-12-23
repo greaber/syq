@@ -56,7 +56,7 @@ pub(super) const COMPARED: u64 = 128 << 10;
 /// are taken to be something else than MD5s.
 const MISSES: usize = 16;
 const MATCHED: usize = usize::MAX;
-/// Listed objects to keep for that at the most, which take up to 35 MB.
+/// Listed objects to keep for that at the most, which take up to 40 MB.
 const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;

@@ -4028,7 +4028,7 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
                 unchanged = checked.is_some();
-                if unchanged && !same_time && self.compares_contents(None) {
+                if unchanged && !same_time {
                     self.found_same(&job.key, shown(&object), &m);
                 }
             }
@@ -6254,9 +6254,29 @@ mod tests {
             default.stored_comparison_hash(&crc_only),
             Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
         );
+        // Nor does anything else take an ETag for the MD5 it can be. That comes last.
+        let etag = "0123456789abcdef0123456789abcdef";
+        let with_etag = |object: &Object, etag: &str| Object {
+            etag: format!("\"{etag}\""),
+            ..object.clone()
+        };
+        let (plain, crc) = (make_object(None, None, None), with_etag(&crc_only, etag));
+        let md5 = Some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), etag));
+        assert_eq!(default.comparison_hash(&with_etag(&plain, etag)), md5);
+        assert_eq!(
+            default.comparison_hash(&crc),
+            Some((ComparisonAlgorithm::Crc64Nvme, "c64"))
+        );
+        let parts = with_etag(&plain, &format!("{etag}-2"));
+        assert_eq!(default.comparison_hash(&parts), None);
         for engine in strict {
             assert_eq!(engine.stored_comparison_hash(&sha_and_crc), None);
             assert_eq!(engine.stored_comparison_hash(&crc_only), None);
+            assert_eq!(engine.comparison_hash(&crc), None);
+            assert_eq!(
+                engine.comparison_hash(&with_etag(&both, etag)),
+                engine.stored_comparison_hash(&both)
+            );
         }
     }
 }

@@ -313,7 +313,7 @@ impl Engine {
             return None;
         }
         let file = root.open_regular_read(path).ok()?;
-        if !is_copy(self.seen.get()?, &file, &listed)? {
+        if !is_copy(seen, &file, &listed)? {
             return None;
         }
         self.found_same(&job.key, Some(listed), &existing);

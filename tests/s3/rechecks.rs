@@ -763,6 +763,28 @@ fn equal_contents_are_left_alone_however_syq_finds_out() {
     }
 }
 
+/// The same with an object that another tool uploaded in one piece, though syq
+/// would send its file in several.
+#[test]
+fn equal_contents_larger_than_a_part_are_left_alone() {
+    let store = Store::new();
+    let bytes = vec![b'x'; 11 << 20];
+    for tree in ["tree", "out"] {
+        std::fs::create_dir(store.path(tree)).unwrap();
+        std::fs::write(store.path(&format!("{tree}/large")), &bytes).unwrap();
+    }
+    let object = Stored {
+        bytes,
+        modified: 1_600_000_000,
+        metadata: BTreeMap::new(),
+    };
+    let key = "backup/tree/large".to_owned();
+    store.state.objects.lock().unwrap().insert(key, object);
+    let up = store.upload(&["--performance-tuning", "s3-part-size=5M"]);
+    assert_eq!(up.keys().collect::<Vec<_>>(), ["HEAD"], "{up:?}");
+    assert_eq!(asked(&store.download(), "GET"), 0);
+}
+
 /// A file with another time than its object is read again only if it changed.
 #[test]
 fn a_comparison_is_remembered_for_the_file_it_was_about() {
