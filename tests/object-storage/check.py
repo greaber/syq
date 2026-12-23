@@ -11,20 +11,25 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import hmac
+import http.client
+import io
 import json
 import os
 from pathlib import Path
 import signal
 import selectors
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 
 ENDPOINT = os.environ['AWS_ENDPOINT_URL_S3'].rstrip('/')
 BUCKET = os.environ['SYQ_TEST_BUCKET']
@@ -34,21 +39,97 @@ SYQ = str(Path(sys.argv[1]).resolve())
 HEADERS = json.loads(os.environ.get('SYQ_TEST_HEADERS', '{}'))
 OWNED_UPLOADS = set()
 
+_LOCAL = threading.local()
+_SSL_LOCK = threading.Lock()
+_SSL_CONTEXT = None
+_WRITE_IDLE_LIMIT = 5.0
+_STALE_CONNECTION_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
+)
+
+
+def _ssl_context():
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def _uses_proxy(parsed):
+    proxies = urllib.request.getproxies()
+    if parsed.scheme not in proxies:
+        return False
+    host = parsed.netloc.rsplit('@', 1)[-1]
+    return not (host and urllib.request.proxy_bypass(host))
+
+
+class _ConnectionSlot:
+    def __init__(self, key, conn):
+        self.key = key
+        self.conn = conn
+        self.last_used = 0.0
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            finally:
+                self.conn = None
+
+    def __del__(self):
+        self.close()
+
+
+def _connection(parsed, timeout, *, safe_read=True):
+    key = (parsed.scheme, parsed.hostname, parsed.port)
+    slot = getattr(_LOCAL, 'slot', None)
+    if slot is not None and slot.key == key and slot.conn is not None:
+        # Proactively open a fresh socket before writes if the pooled socket
+        # has been idle long enough that a server or middlebox may have closed
+        # it, since writes are never automatically replayed after a lost reply.
+        if safe_read or (time.monotonic() - slot.last_used) <= _WRITE_IDLE_LIMIT:
+            slot.conn.timeout = timeout
+            if slot.conn.sock is not None:
+                slot.conn.sock.settimeout(timeout)
+            return slot, True
+    if slot is not None:
+        slot.close()
+        _LOCAL.slot = None
+    if parsed.scheme == 'https':
+        conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout,
+                                           context=_ssl_context())
+    elif parsed.scheme == 'http':
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+    else:
+        raise ValueError(f'unsupported S3 endpoint scheme: {parsed.scheme}')
+    slot = _ConnectionSlot(key, conn)
+    _LOCAL.slot = slot
+    return slot, False
+
 
 def request(method, key='', data=b'', query=None, headers=None, *, timeout=60):
+    raw_query = query or {}
     path = '/' + urllib.parse.quote(BUCKET, safe='') + '/' + urllib.parse.quote(key, safe='/~')
-    query = urllib.parse.urlencode(sorted((query or {}).items()), quote_via=urllib.parse.quote)
+    encoded_query = urllib.parse.urlencode(sorted(raw_query.items()), quote_via=urllib.parse.quote)
+    parsed = urllib.parse.urlsplit(ENDPOINT)
     now = datetime.datetime.now(datetime.timezone.utc)
     date = now.strftime('%Y%m%d')
     stamp = now.strftime('%Y%m%dT%H%M%SZ')
     digest = hashlib.sha256(data).hexdigest()
-    hdr = {'host': urllib.parse.urlsplit(ENDPOINT).netloc, 'x-amz-date': stamp, 'x-amz-content-sha256': digest}
+    hdr = {'host': parsed.netloc, 'x-amz-date': stamp, 'x-amz-content-sha256': digest}
     hdr.update({k.lower(): v for k, v in HEADERS.items()})
     hdr.update({k.lower(): v for k, v in (headers or {}).items()})
     if os.environ.get('AWS_SESSION_TOKEN'):
         hdr['x-amz-security-token'] = os.environ['AWS_SESSION_TOKEN']
     names = ';'.join(sorted(hdr))
-    canonical = '\n'.join([method, path, query, ''.join(k + ':' + ' '.join(hdr[k].split()) + '\n' for k in sorted(hdr)), names, digest])
+    canonical = '\n'.join([method, path, encoded_query, ''.join(k + ':' + ' '.join(hdr[k].split()) + '\n' for k in sorted(hdr)), names, digest])
     scope = date + '/' + REGION + '/s3/aws4_request'
     signed = '\n'.join(['AWS4-HMAC-SHA256', stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()])
     secret = ('AWS4' + os.environ['AWS_SECRET_ACCESS_KEY']).encode()
@@ -56,10 +137,47 @@ def request(method, key='', data=b'', query=None, headers=None, *, timeout=60):
         secret = hmac.new(secret, item.encode(), hashlib.sha256).digest()
     signature = hmac.new(secret, signed.encode(), hashlib.sha256).hexdigest()
     hdr['authorization'] = f'AWS4-HMAC-SHA256 Credential={os.environ["AWS_ACCESS_KEY_ID"]}/{scope}, SignedHeaders={names}, Signature={signature}'
-    url = ENDPOINT + path + ('?' + query if query else '')
-    req = urllib.request.Request(url, method=method, headers=hdr, data=data if method in ('PUT', 'POST') else None)
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        return dict(response.headers.items()), response.read()
+    base_path = parsed.path.rstrip('/')
+    target = base_path + path + ('?' + encoded_query if encoded_query else '')
+    url = ENDPOINT + path + ('?' + encoded_query if encoded_query else '')
+    body = data if method in ('PUT', 'POST') else None
+    if _uses_proxy(parsed):
+        req = urllib.request.Request(url, method=method, headers=hdr, data=body)
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return dict(response.headers.items()), response.read()
+    # Only replay safe reads on a stale pooled socket; never replay writes
+    # (PUT/DELETE/POST), which could create duplicate versions or delete markers.
+    safe_read = method in ('GET', 'HEAD')
+    for _ in range(2):
+        slot, reused = _connection(parsed, timeout, safe_read=safe_read)
+        try:
+            slot.conn.request(method, target, body=body, headers=hdr)
+            response = slot.conn.getresponse()
+        except _STALE_CONNECTION_ERRORS:
+            slot.close()
+            _LOCAL.slot = None
+            if reused and safe_read:
+                continue
+            raise
+        except BaseException:
+            slot.close()
+            _LOCAL.slot = None
+            raise
+        try:
+            payload = response.read()
+        except BaseException:
+            slot.close()
+            _LOCAL.slot = None
+            raise
+        if response.will_close:
+            slot.close()
+            _LOCAL.slot = None
+        else:
+            slot.last_used = time.monotonic()
+        if response.status < 200 or response.status >= 300:
+            raise urllib.error.HTTPError(url, response.status, response.reason, response.headers,
+                                         io.BytesIO(payload))
+        return dict(response.headers.items()), payload
 
 
 def create_fixture_bucket(timeout, check_cancelled=None):
@@ -116,6 +234,12 @@ def listing(prefix=PREFIX + '/', uploads=False):
             query['continuation-token'] = tree.findtext('NextContinuationToken')
 
 
+def _xml_safe(key):
+    """Characters XML 1.0 preserves literally without CR normalization."""
+    return all(ch in '\t\n' or (0x20 <= ord(ch) <= 0xD7FF) or (0xE000 <= ord(ch) <= 0xFFFD)
+               or (0x10000 <= ord(ch) <= 0x10FFFF) for ch in key)
+
+
 def clean():
     for key, upload in OWNED_UPLOADS:
         assert key.startswith(PREFIX + '/')
@@ -127,12 +251,48 @@ def clean():
         request('DELETE', key, query={'uploadId': upload})
     keys = listing()
     print(f'Removing {len(keys)} owned objects', flush=True)
-    def remove(key):
+    for key in keys:
         assert key.startswith(PREFIX + '/')
-        request('DELETE', key)
-    with ThreadPoolExecutor(max_workers=16) as workers:
-        for count, _ in enumerate(workers.map(remove, keys), 1):
-            if count % 100 == 0: print(f'Removed {count}/{len(keys)} owned objects', flush=True)
+    batchable = [key for key in keys if _xml_safe(key)]
+    singles = [key for key in keys if not _xml_safe(key)]
+
+    def remove_batch(batch):
+        submitted = set(batch)
+        data = ('<Delete><Quiet>true</Quiet>'
+                + ''.join(f'<Object><Key>{escape(k)}</Key></Object>' for k in batch)
+                + '</Delete>').encode()
+        md5 = base64.b64encode(hashlib.md5(data).digest()).decode()
+        try:
+            _, body = request('POST', data=data, query={'delete': ''}, headers={'Content-MD5': md5})
+        except urllib.error.HTTPError as error:
+            if error.code == 501:
+                error.close()
+                return list(batch)
+            raise
+        tree = ET.fromstring(body)
+        failed = []
+        for node in tree:
+            if node.tag.rsplit('}', 1)[-1] == 'Error':
+                key = None
+                for child in node:
+                    if child.tag.rsplit('}', 1)[-1] == 'Key':
+                        key = child.text
+                if not key or key not in submitted or not key.startswith(PREFIX + '/'):
+                    raise AssertionError(f'DeleteObjects reported unexpected error key: {key!r}')
+                failed.append(key)
+        return failed
+
+    if batchable:
+        batches = [batchable[i:i + 1000] for i in range(0, len(batchable), 1000)]
+        with ThreadPoolExecutor(max_workers=min(8, len(batches))) as workers:
+            for failed in workers.map(remove_batch, batches):
+                singles.extend(failed)
+    if singles:
+        def remove_single(key):
+            assert key.startswith(PREFIX + '/')
+            request('DELETE', key)
+        with ThreadPoolExecutor(max_workers=min(16, len(singles))) as workers:
+            list(workers.map(remove_single, singles))
     assert not listing(), 'owned test objects remain'
     assert not listing(uploads=True), 'owned multipart uploads remain'
 
