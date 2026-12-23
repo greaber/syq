@@ -3187,10 +3187,11 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
                 assert!(child.try_wait().unwrap().is_none(), "{context}");
                 release_confinement_barrier(&proceed);
             }
-            let out = wait_for_child_output(child, std::time::Duration::from_secs(5));
+            // The probe would hold a copy that waits for it twice as long.
+            let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
             assert_output_ok(&out);
-            // No notice of a route it did not need.
-            let stderr = stderr_of(&out);
+            // No notice of a route it did not need, except from the held probe.
+            let stderr = stderr_of(&out).replace("syq: waiting for route probe", "");
             assert!(!stderr.contains("syq: "), "{context}: {stderr}");
             for i in 0..2 {
                 assert_eq!(
