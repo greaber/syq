@@ -329,8 +329,7 @@ struct UploadedPart {
 }
 impl UploadState {
     fn part_check(&self) -> PartCheck {
-        let hash = PartCheck::Hash(HashAlgorithm::Blake3);
-        self.part_key.map_or(hash, PartCheck::Key)
+        PartCheck::new(self.part_key, HashAlgorithm::Blake3)
     }
     fn acknowledged_part(&self, number: i32, etag: &str, checksum: &str, length: u64) -> bool {
         self.completed
@@ -441,8 +440,7 @@ struct DownloadState {
 }
 impl DownloadState {
     fn part_check(&self) -> PartCheck {
-        let hash = PartCheck::Hash(self.hash_algorithm);
-        self.part_key.map_or(hash, PartCheck::Key)
+        PartCheck::new(self.part_key, self.hash_algorithm)
     }
 }
 
@@ -2418,14 +2416,11 @@ impl Engine {
                 let sent_before = |index: u64| {
                     let number = index as i32 + 1;
                     let length = part_size.min(size - index * part_size);
-                    unread
-                        && uploaded.get(&number).is_some_and(|(etag, _, listed)| {
-                            *listed == Some(length)
-                                && upload
-                                    .completed
-                                    .get(&number)
-                                    .is_some_and(|part| part.etag == *etag && part.length == length)
-                        })
+                    let (etag, _, listed) = uploaded.get(&number).filter(|_| unread)?;
+                    let same = |part: &&UploadedPart| {
+                        part.etag == *etag && part.length == length && *listed == Some(length)
+                    };
+                    upload.completed.get(&number).filter(same)
                 };
                 // Both streams below can send parts of this file.
                 let sending = tokio::sync::Semaphore::new(self.part_workers());
@@ -2458,12 +2453,12 @@ impl Engine {
                                 // part from this exact source/recovery record.
                                 Algorithm::Md5 | Algorithm::None => {
                                     let now;
-                                    let checksum = if sent_before(index) {
+                                    let checksum = if let Some(part) = sent_before(index) {
                                         now = self
                                             .part_sum(
                                                 payload.as_ref(),
                                                 source,
-                                                upload.part_check().sum(index),
+                                                upload.part_check().again(&part.checksum),
                                                 (offset, length),
                                                 failed,
                                             )
@@ -2526,8 +2521,8 @@ impl Engine {
                                                 )
                                                 .await?;
                                             }
-                                            let sent = unread
-                                                .then(|| SentSum::new(upload.part_check(), index));
+                                            let sent =
+                                                unread.then(|| SentSum::new(upload.part_check()));
                                             let body =
                                                 upload_body(payload, offset, length, sent.clone());
                                             let body = report.on(body);
@@ -2594,7 +2589,7 @@ impl Engine {
                 };
                 // Check the parts sent before while the others are sent.
                 let (check, send) =
-                    (0..size.div_ceil(part_size)).partition(|&index| sent_before(index));
+                    (0..size.div_ceil(part_size)).partition(|&index| sent_before(index).is_some());
                 let results =
                     stream::select(run(send, self.part_workers()), run(check, PART_CHECKS))
                         .inspect(|result| {
@@ -2871,12 +2866,13 @@ impl Engine {
                 .context("create multipart upload")?;
             let record = UploadState {
                 schema: algorithm.schema(),
+                // Only the parts of a file that was not read before have sums.
+                part_key: Key::random().filter(|_| is_unread(&digest)),
                 digest,
                 part_size,
                 metadata: metadata.clone(),
                 upload_id: output.upload_id().context("S3 omitted upload ID")?.into(),
                 algorithm,
-                part_key: Key::random()?.filter(|_| !algorithm.is_sha256()),
                 completed: BTreeMap::new(),
             };
             if let Err(error) = state.save(&record) {
@@ -4175,11 +4171,11 @@ impl Engine {
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
-            let (parts, checks) = (old.parts.clone(), (old.part_check(), record.part_check()));
+            let (parts, check) = (old.parts.clone(), old.part_check());
             let downloaded = recorded_bytes(&parts, size, part_size);
             let output = file.try_clone()?;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(&donor, &output, (size, part_size), &parts, checks)
+                seed_download_parts(&donor, &output, (size, part_size), &parts, check)
             })
             .await
             .map_err(anyhow::Error::from)
@@ -4212,8 +4208,11 @@ impl Engine {
                 }
             };
             // Only keep the previous boundaries if verified parts survived.
+            // Then their sums stay as they are, too.
             if !copied.is_empty() {
                 record.part_size = part_size;
+                record.hash_algorithm = old.hash_algorithm;
+                record.part_key = old.part_key.or(record.part_key);
             }
             for (index, hash) in copied {
                 record.parts.insert(index, hash);
@@ -4327,8 +4326,9 @@ impl Engine {
                     let previous = record.lock().await.parts.get(&index).cloned();
                     if let Some(hash) = previous {
                         let f = file.clone();
-                        let actual = tokio::task::spawn_blocking(move || {
-                            sum_range(&f, offset, length, part_check.sum(index))
+                        let (actual, hash) = tokio::task::spawn_blocking(move || {
+                            sum_range(&f, offset, length, part_check.again(&hash))
+                                .map(|sum| (sum, hash))
                         })
                         .await??;
                         if actual == hash {
@@ -4769,7 +4769,7 @@ impl Engine {
             ino: m.ino(),
             parts: BTreeMap::new(),
             hash_algorithm: self.args.hashing.algorithm,
-            part_key: Key::random()?,
+            part_key: Key::random(),
         };
         if let Err(error) = file.set_len(object.size) {
             let _ = remove_partial(root, &record);
@@ -5425,6 +5425,9 @@ fn upload_body(payload: &Payload, offset: u64, length: u64, hash: Option<SentSum
 fn unread_identity(size: u64, part_size: u64) -> String {
     format!("unread:{size}:{part_size}")
 }
+fn is_unread(identity: &str) -> bool {
+    identity.starts_with("unread:")
+}
 fn upload_identity(
     algorithm: Algorithm,
     size: u64,
@@ -5496,8 +5499,8 @@ fn sum_range(file: &File, offset: u64, length: u64, mut sum: PartSum) -> Result<
 const SEED_THREADS: usize = 4;
 
 /// Copy into the new partial `output` the parts of an earlier run's partial
-/// `donor` that its record vouches for, and return the sum of each kept part
-/// for the new record. The donor is only a hint: each part is hashed as the new
+/// `donor` that its record vouches for, and return those parts with their
+/// sums. The donor is only a hint: each part is hashed as the new
 /// partial now holds it, in bounded pieces, and one that does not match its
 /// record is not kept, so that a download overwrites it. The donor is cloned
 /// where the filesystem can, and its parts are otherwise copied in the
@@ -5508,7 +5511,7 @@ fn seed_download_parts(
     output: &File,
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
-    (recorded, new): (PartCheck, PartCheck),
+    check: PartCheck,
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
     if let Some(fault) = std::env::var_os("SYQ_TEST_FAIL_DOWNLOAD_SEED") {
@@ -5534,16 +5537,15 @@ fn seed_download_parts(
         if !cloned {
             crate::fsops::copy_donor_range(donor, output, offset, offset + length)?;
         }
-        let (mut recorded, mut new) = (recorded.sum(index), new.sum(index));
+        let mut sum = check.again(hash);
         let mut done = 0;
         while done < length {
             let piece = (length - done).min(buffer.len() as u64) as usize;
             output.read_exact_at(&mut buffer[..piece], offset + done)?;
-            recorded.update(&buffer[..piece]);
-            new.update(&buffer[..piece]);
+            sum.update(&buffer[..piece]);
             done += piece as u64;
         }
-        Ok((recorded.finish() == *hash).then(|| new.finish()))
+        Ok((sum.finish() == *hash).then(|| hash.clone()))
     };
     let mut copied = std::thread::scope(|scope| -> Result<Vec<(u64, String)>> {
         let workers: Vec<_> = (0..threads)
@@ -5966,7 +5968,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let failed = Failed::default();
         let check = || async {
-            let sum = PartCheck::Hash(HashAlgorithm::Blake3).sum(0);
+            let sum = PartCheck::from(HashAlgorithm::Blake3).sum();
             let sum = engine.part_sum(None, &source, sum, (0, 8), &failed).await;
             sum.unwrap_err().to_string()
         };
@@ -6030,8 +6032,9 @@ mod tests {
     /// `State::add` relies on it.
     #[test]
     fn records_end_with_their_parts() {
-        let upload: UploadState =
+        let mut upload: UploadState =
             serde_json::from_str(include_str!("../../tests/fixtures/s3-upload-v1.json")).unwrap();
+        upload.part_key = Some(Key::of(7));
         let download = DownloadState {
             schema: 2,
             etag: "etag".into(),
@@ -6042,7 +6045,7 @@ mod tests {
             dev: 1,
             ino: 1,
             hash_algorithm: HashAlgorithm::Blake3,
-            part_key: Key::random().unwrap(),
+            part_key: upload.part_key,
             parts: BTreeMap::new(),
         };
         let upload = serde_json::to_string(&upload).unwrap();

@@ -182,7 +182,7 @@ impl Opened {
         self.source.check(&self.file)?;
         Ok(hash.finish())
     }
-    /// The sum that a body of `length` bytes from `offset` would leave in its
+    /// The `sum` that a body of `length` bytes from `offset` would leave in its
     /// [`SentSum`].
     pub fn part_sum(
         &self,
@@ -203,14 +203,12 @@ impl Opened {
 #[derive(Clone)]
 pub(super) struct SentSum {
     check: PartCheck,
-    part: u64,
     sum: Arc<Mutex<Option<String>>>,
 }
 impl SentSum {
-    pub fn new(check: PartCheck, part: u64) -> Self {
+    pub fn new(check: PartCheck) -> Self {
         Self {
             check,
-            part,
             sum: Arc::default(),
         }
     }
@@ -411,7 +409,7 @@ impl Chunks {
     /// Leave the sum of all chunks in `result`.
     fn hashed(mut self, result: Option<SentSum>) -> Self {
         self.hashing = result.map(|result| Hashing {
-            state: result.check.sum(result.part),
+            state: result.check.sum(),
             result,
         });
         self

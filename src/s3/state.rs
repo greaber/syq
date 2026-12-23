@@ -369,6 +369,11 @@ impl PersistentState {
     }
     pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
         let tmp = self.temporary()?;
+        // It can hold a key. The mode alone does not keep it private on macOS,
+        // where a file also gets the permissions that its directory passes on.
+        #[cfg(target_os = "macos")]
+        let mut file = self.root.create_private_file(&tmp)?;
+        #[cfg(not(target_os = "macos"))]
         let mut file = self.root.create_file(&tmp, 0o600)?;
         // One write: serializing straight to the file costs a syscall per token.
         let mut text = serde_json::to_vec(value)?;

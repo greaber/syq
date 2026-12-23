@@ -167,19 +167,16 @@ impl DownloadSink<'_> {
 struct RangeHasher {
     check: PartCheck,
     part_size: u64,
-    part: u64,
     current: PartSum,
     first: Option<String>,
 }
 
 impl RangeHasher {
-    fn new((check, part_size): (PartCheck, u64), offset: u64) -> Self {
-        let part = offset.checked_div(part_size).unwrap_or(0);
+    fn new((check, part_size): (PartCheck, u64)) -> Self {
         Self {
             check,
             part_size,
-            part,
-            current: check.sum(part),
+            current: check.sum(),
             first: None,
         }
     }
@@ -188,7 +185,7 @@ impl RangeHasher {
         if self.first.is_none() && done + bytes.len() as u64 > self.part_size {
             let (end, rest) = bytes.split_at((self.part_size - done) as usize);
             self.current.update(end);
-            let first = std::mem::replace(&mut self.current, self.check.sum(self.part + 1));
+            let first = std::mem::replace(&mut self.current, self.check.sum());
             self.first = Some(first.finish());
             bytes = rest;
         }
@@ -720,7 +717,7 @@ impl Engine {
         // Hold the process-local recovery slot until the retried range finishes.
         let mut recovery = None;
         let mut done = 0;
-        let mut hash = hashing.map(|hashing| RangeHasher::new(hashing, offset));
+        let mut hash = hashing.map(RangeHasher::new);
         let mut batch = Vec::new();
         let mut batch_size = 0;
         let batch_limit = match &output {
@@ -1004,7 +1001,7 @@ impl Engine {
                         // Only our own slow-read decision trusts the prefix.
                         // Errors from the response/transport restart the range.
                         done = 0;
-                        hash = hashing.map(|hashing| RangeHasher::new(hashing, offset));
+                        hash = hashing.map(RangeHasher::new);
                         if let Some(tree) = &mut tree {
                             **tree = subtrees::Part::new(offset, length);
                         }

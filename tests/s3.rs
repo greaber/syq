@@ -3199,6 +3199,7 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             ("prefix-recovery-all", false),
             ("prefix-recovery-all", true),
             ("prefix-recovery-first", false),
+            ("prefix-recovery-first", true),
         ] {
             let server = Server::start(fault);
             let temp = crate::test_support::tempdir().unwrap();
@@ -3239,6 +3240,7 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             assert_eq!(saved["parts"].as_object().unwrap().len(), 2);
             if fault == "prefix-recovery-first" {
                 saved["parts"].as_object_mut().unwrap().remove("1").unwrap();
+                std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             }
             if recorded_by_0_12 {
                 saved.as_object_mut().unwrap().remove("part_key");
@@ -3248,8 +3250,8 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
                     let part = vec![b'x'; part_size.min(SIZE - start)];
                     *sum = blake3::hash(&part).to_hex().as_str().into();
                 }
+                std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             }
-            std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             server.requests.store(0, Ordering::Relaxed);
             let retry = server.cp(temp.path(), &args);
             assert!(retry.status.success(), "{fault}: {}", output_text(&retry));

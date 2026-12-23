@@ -83,6 +83,22 @@ fn interrupted(temp: &Path, store: &Store, data: &[u8]) {
     store.clear_log();
 }
 
+/// Change the record of the interrupted upload.
+fn change_record(temp: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let records: Vec<_> = std::fs::read_dir(temp.join("cache/syq/s3"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|name| name == "json"))
+        .collect();
+    let [record] = &records[..] else {
+        panic!("{records:?}");
+    };
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    change(&mut state);
+    std::fs::write(record, state.to_string()).unwrap();
+}
+
 #[test]
 fn files_in_several_parts_store_a_hash_only_on_request() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -148,22 +164,32 @@ fn a_rerun_sends_a_part_again_that_only_the_service_knows() {
     let temp = crate::test_support::tempdir().unwrap();
     let store = Store::start("key", &[]);
     interrupted(temp.path(), &store, &contents(0));
-    let records: Vec<_> = std::fs::read_dir(temp.path().join("cache/syq/s3"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|name| name == "json"))
-        .collect();
-    let [record] = &records[..] else {
-        panic!("{records:?}");
-    };
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
-    let parts = state["completed"].as_object_mut().unwrap();
-    assert!(parts.remove("3").is_some(), "{parts:?}");
-    std::fs::write(record, state.to_string()).unwrap();
+    change_record(temp.path(), |state| {
+        let parts = state["completed"].as_object_mut().unwrap();
+        assert!(parts.remove("3").is_some(), "{parts:?}");
+    });
     succeeds(upload(temp.path(), &store, &["large"]));
     assert_eq!(parts_sent(&store), ["3", "4"]);
     assert_stored(&store, "large", &contents(0));
+}
+
+/// As from a processor for which hashes are faster than sums with a key.
+#[test]
+fn a_rerun_goes_on_with_parts_that_have_a_hash() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let store = Store::start("key", &[]);
+    let data = contents(0);
+    interrupted(temp.path(), &store, &data);
+    change_record(temp.path(), |state| {
+        state.as_object_mut().unwrap().remove("part_key");
+        let parts = state["completed"].as_object_mut().unwrap();
+        for (part, data) in parts.values_mut().zip(data.chunks(PART)) {
+            part["checksum"] = blake3::hash(data).to_hex().as_str().into();
+        }
+    });
+    succeeds(upload(temp.path(), &store, &["large"]));
+    assert_eq!(parts_sent(&store), ["4"]);
+    assert_stored(&store, "large", &data);
 }
 
 /// A hash is stored only by starting again.
