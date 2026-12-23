@@ -23,7 +23,8 @@ if arguments[0] == '-G':
         print('proxyusefdpass yes')
     if '-S' in arguments:
         print('controlpath', arguments[arguments.index('-S') + 1])
-        print('controlmaster', 'true' if 'ControlMaster=yes' in arguments else 'auto')
+        master = 'ControlMaster=yes' in arguments or '-M' in arguments
+        print('controlmaster', 'true' if master else 'auto')
     print('''{config}
 hostname 127.0.0.1
 port {port}

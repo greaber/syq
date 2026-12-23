@@ -538,7 +538,8 @@ fn open_session(
     ));
     let connections = crate::ssh_connect::Connections::default();
     let directory = Some(temporary.path());
-    let offered = connections.offer(&command, &[], directory, &|| false);
+    let ending = crate::process::termination::is_terminating;
+    let offered = connections.offer(&command, &[], directory, &ending);
     // The questions about its configuration wrote there as well.
     let _ = fs::remove_file(&trace_path);
     // In this process's group, the login gets this process's signals and
@@ -550,7 +551,7 @@ fn open_session(
     // takes its own group, since syq asks for a PIN once SSH has
     // authenticated.
     let mut group = connections
-        .start(offered, &mut command, &|| false, |command| {
+        .start(offered, &mut command, &ending, |command| {
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
