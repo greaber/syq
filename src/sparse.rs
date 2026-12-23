@@ -719,10 +719,10 @@ mod tests {
         let path = directory.path().join("file");
         let len = 64 * UNIT;
         for (data, written) in [
-            (vec![], 0),
-            (vec![9 * UNIT + 4096..9 * UNIT + 8192], UNIT),
-            (vec![0..1, 5 * UNIT - 1..7 * UNIT + 1], 5 * UNIT),
-            (vec![0..3 * UNIT, len - 1..len], 4 * UNIT),
+            ([0..0, 0..0], 0),
+            ([0..0, 9 * UNIT + 4096..9 * UNIT + 8192], UNIT),
+            ([0..1, 5 * UNIT - 1..7 * UNIT + 1], 5 * UNIT),
+            ([0..3 * UNIT, len - 1..len], 4 * UNIT),
         ] {
             let mut expected = vec![0; len];
             for range in &data {
