@@ -469,9 +469,8 @@ impl Walk {
         };
         let Segment { prefix, range } = &self.segments[self.segment];
         let end = range.end;
-        let page = store
-            .page(prefix, false, token, token.is_none().then_some(after))
-            .await?;
+        let page = store.page(prefix, false, token, token.is_none().then_some(after));
+        let page = Page::shown(page.await)?;
         for entry in &page.entries {
             ensure!(
                 entry.key.starts_with(prefix.as_str()),
@@ -569,7 +568,8 @@ impl Walk {
             let mut found = 0;
             // Never spend as many LIST requests as checking each key with HEAD.
             for _ in 0..range.len().saturating_sub(1).min(pages) {
-                let page = store.page(prefix, false, token.as_deref(), None).await?;
+                let page = store.page(prefix, false, token.as_deref(), None).await;
+                let page = Page::shown(page)?;
                 self.keys.tell(&page);
                 for entry in &page.entries {
                     ensure!(
@@ -786,7 +786,7 @@ impl Discovery {
         // one short request. When the prefix holds at most one object, that
         // request lists it completely.
         let prefix = walk.segments[0].prefix.clone();
-        let first = store.first_key(&prefix).await?;
+        let first = Page::shown(store.first_key(&prefix).await)?;
         walk.keys.tell(&first);
         for entry in &first.entries {
             ensure!(

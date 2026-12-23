@@ -1,7 +1,7 @@
 //! Explicit S3 removal. Resolve every selector before issuing any DELETE.
 use super::{
     authorization::{exchanges, Authorization, Unsigned, EXCHANGE_REQUESTS},
-    client, delete, local, tuning,
+    client, delete, listing, local, tuning,
 };
 use crate::{
     cli::{Args, Location, SourceSelection},
@@ -132,7 +132,11 @@ async fn versions(
                 selector: 0,
             });
         }
-        if output.is_truncated() != Some(true) {
+        // Versions that are not listed would stay behind unnoticed.
+        let goes_on = output.is_truncated().ok_or(listing::InvalidPagination::new(
+            "incomplete S3 version listing: the service did not say whether more versions follow. Try again, and tell the storage provider if it keeps happening",
+        ))?;
+        if !goes_on {
             anyhow::ensure!(
                 output.next_key_marker().is_none_or(str::is_empty)
                     && output.next_version_id_marker().is_none_or(str::is_empty),
@@ -665,7 +669,8 @@ pub(super) fn run(args: Args) -> Result<i32> {
             }
             let endpoint = options.endpoint.as_deref();
             let lookup = Lookup::new(&args, &client, endpoint, authorization.as_ref())?;
-            let mut entries = plan(&lookup, &progress, &mut summary).await?;
+            let planned = plan(&lookup, &progress, &mut summary).await;
+            let mut entries = planned.map_err(listing::before_deleting)?;
             if let Some(listed) = &listed {
                 let (remove, new) = split_listed(entries, listed);
                 entries = remove;

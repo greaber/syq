@@ -401,7 +401,8 @@ async fn walk(
     for _ in 0..keys.len().div_ceil(dense) {
         ensure!(!stop.load(Relaxed), "S3 copy cancelled");
         let start = after.as_deref().filter(|_| token.is_none());
-        let page = store.page(prefix, false, token.as_deref(), start).await?;
+        let page = store.page(prefix, false, token.as_deref(), start).await;
+        let page = Page::shown(page)?;
         let mut found = 0;
         for entry in &page.entries {
             let expected = keys.binary_search(&entry.key.as_str()).is_ok();

@@ -785,17 +785,24 @@ impl Engine {
     ) -> Result<()> {
         // Size the copy's concurrency from its first jobs.
         let mut first = Vec::new();
+        let mut more = false;
         if let Some(work) = receiver.recv().await {
             first.push(work);
+            more = true;
             let deadline = tokio::time::Instant::now() + SAMPLE_WAIT;
-            while first.len() < SAMPLE {
+            while more && first.len() < SAMPLE {
                 match tokio::time::timeout_at(deadline, receiver.recv()).await {
                     Ok(Some(work)) => first.push(work),
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => more = false,
+                    Err(_) => break,
                 }
             }
         }
         let workers = self.object_workers(first.iter().map(|work| work.job.size))?;
+        if more {
+            // Only what is all of a small copy is divided further.
+            self.tuning.usual_parts();
+        }
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
             let engine = self.clone();
             let started = started.clone();

@@ -325,8 +325,9 @@ async fn multipart_aborts_still_go_out_for_a_while_after_cancellation() {
 }
 
 /// A service can ask for a wait before the next attempt. Cancellation ends it,
-/// and the request is not sent again. An abort still goes out when it should,
-/// but its grace ends the waits of one that is refused time and again.
+/// and the request is not sent again, even one that may go on if it is under
+/// way. An abort still goes out when it should, but its grace ends the waits of
+/// one that is refused time and again.
 #[tokio::test(start_paused = true)]
 async fn cancellation_ends_waits_between_attempts() {
     #[derive(Clone, Debug, Default)]
@@ -355,16 +356,19 @@ async fn cancellation_ends_waits_between_attempts() {
     let sdk =
         crate::s3::client::throttling_tests::cancellable(service.clone(), cancellation.clone());
     let head = sdk.head_object().bucket("bucket").key("once").send();
+    let create = sdk.create_multipart_upload().bucket("bucket").key("once");
+    let create = to_its_end(create.send());
     let once = abort_upload(&sdk, "bucket", "once", "upload");
     let always = abort_upload(&sdk, "bucket", "always", "upload");
-    tokio::pin!(head, once, always);
-    let all = async { tokio::join!(&mut head, &mut once, &mut always) };
+    tokio::pin!(head, create, once, always);
+    let all = async { tokio::join!(&mut head, &mut create, &mut once, &mut always) };
     let waited = tokio::time::timeout(Duration::from_secs(1), all).await;
     assert!(waited.is_err());
 
     let cancelled = tokio::time::Instant::now();
     cancellation.cancel();
     assert!(head.await.is_err());
+    assert!(create.await.is_err());
     assert_eq!(cancelled.elapsed(), Duration::ZERO);
     // One of the three seconds had passed.
     let once = async {
@@ -386,7 +390,8 @@ async fn cancellation_ends_waits_between_attempts() {
             "DELETE always",
             "DELETE once",
             "DELETE once",
-            "HEAD once"
+            "HEAD once",
+            "POST once"
         ]
     );
 }
