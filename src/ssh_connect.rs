@@ -77,7 +77,8 @@ pub(crate) struct Connections {
 struct Known {
     /// ssh had to connect for one login, so it does for the ones after it.
     left_to_ssh: bool,
-    /// By the arguments of a login, whether ssh `waits_for_good`.
+    /// By the arguments of a login, whether ssh `waits_for_good`. The first
+    /// login is the one that sessions join.
     asked: Vec<(Vec<OsString>, bool)>,
     recent: Vec<Direct>,
     /// Holds the socket of each offer, unless the multiplexer has a private
@@ -146,8 +147,8 @@ impl Connections {
                 .known()
                 .prepare(login, directory, &program, cancelled)?;
             let Some((mut route, socket)) = prepared else {
-                let mut options = options.to_vec();
-                options.extend(self.signs_of_life(login, cancelled));
+                let waits = self.known().waits_for_good(login, cancelled);
+                let options = [options, &self.signs_of_life(waits)].concat();
                 return Some((with_options(login, &options), None));
             };
             route.as_patient_as_ssh = self.as_patient_as_ssh;
@@ -203,15 +204,26 @@ impl Connections {
         login: &Command,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<(Command, Option<Offer>)> {
-        let options = self.signs_of_life(login, cancelled);
+        let waits = self.known().waits_for_good(login, cancelled);
+        self.asking(waits, login)
+    }
+
+    /// The same for a `session` that joins a login. If the server refuses it, ssh
+    /// makes a connection of its own.
+    pub(crate) fn joining(&self, session: &Command) -> Option<(Command, Option<Offer>)> {
+        let login = self.known().asked.first().map(|(_, waits)| *waits);
+        self.asking(login == Some(true), session)
+    }
+
+    fn asking(&self, waits: bool, login: &Command) -> Option<(Command, Option<Offer>)> {
+        let options = self.signs_of_life(waits);
         (!options.is_empty()).then(|| (with_options(login, &options), None))
     }
 
-    /// Have ssh do over its own connection what the system does over those that
-    /// syq makes (`conn::ask_for_signs_of_life`), unless the user has chosen
-    /// something.
-    fn signs_of_life(&self, login: &Command, cancelled: &dyn Fn() -> bool) -> Vec<String> {
-        if self.as_patient_as_ssh || !self.known().waits_for_good(login, cancelled) {
+    /// Have an ssh that would `wait` for good do over its own connection what the
+    /// system does over those that syq makes (`conn::ask_for_signs_of_life`).
+    fn signs_of_life(&self, wait: bool) -> Vec<String> {
+        if self.as_patient_as_ssh || !wait {
             return Vec::new();
         }
         let options = [
@@ -467,12 +479,9 @@ impl Known {
                     return None;
                 }
                 let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
-                let (config, same) = configuration(login, &connected, cancelled)?;
-                self.asked
-                    .push((arguments.clone(), waits_for_good(&config)));
-                if !same {
-                    return None;
-                }
+                let answer = configuration(login, &connected, cancelled);
+                self.note(&arguments, answer.as_ref().map(|(config, _)| &**config));
+                let (config, _) = answer.filter(|(_, same)| *same)?;
                 self.recent.push(Direct {
                     arguments,
                     found: Instant::now(),
@@ -485,29 +494,33 @@ impl Known {
         self.recent.get_mut(index)
     }
 
-    /// Whether ssh `waits_for_good` if it connects by itself for `login`. No if
-    /// it does not say.
+    /// Whether ssh `waits_for_good` if it connects by itself for `login`.
     fn waits_for_good(&mut self, login: &Command, cancelled: &dyn Fn() -> bool) -> bool {
         let mut asked = self.asked.iter();
         if let Some((_, waits)) = asked.find(|(same, _)| login.get_args().eq(same)) {
             return *waits;
         }
         let arguments: Vec<_> = login.get_args().map(OsString::from).collect();
-        // Even an option that asks for what is usual anyway is a choice.
-        let is_choice = |argument: &OsString| {
+        let deadline = Instant::now() + CONFIGURATION;
+        let config = is_openssh(login.get_program())
+            .then(|| ask(login, "/dev/null", deadline, cancelled))
+            .flatten();
+        self.note(&arguments, config.as_deref())
+    }
+
+    /// Note what `config` says about a login with these `arguments`. If ssh does
+    /// not say, or if they are about this themselves, it is left alone, even if
+    /// they ask for what is usual anyway.
+    fn note(&mut self, arguments: &[OsString], config: Option<&str>) -> bool {
+        let chooses = |argument: &OsString| {
             let argument = argument.to_string_lossy().to_ascii_lowercase();
             argument.contains("serveralive")
         };
-        let waits = !arguments.iter().any(is_choice)
-            && is_openssh(login.get_program())
-            && ask(
-                login,
-                "/dev/null",
-                Instant::now() + CONFIGURATION,
-                cancelled,
-            )
-            .is_some_and(|config| waits_for_good(&config));
-        self.asked.push((arguments, waits));
+        let waits = config.is_some_and(waits_for_good) && !arguments.iter().any(chooses);
+        match self.asked.iter_mut().find(|(same, _)| same == arguments) {
+            Some((_, known)) => *known = waits,
+            None => self.asked.push((arguments.to_vec(), waits)),
+        }
         waits
     }
 }
@@ -1179,7 +1192,9 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
         assert_eq!(asks_after(&connection), Some(crate::conn::ASKS_EVERY));
         route.as_patient_as_ssh = true;
         let connection = route.connect(&mut || false).unwrap();
-        assert!(asks_after(&connection).unwrap() > crate::conn::ASKS_EVERY);
+        let untouched = TcpStream::connect(connection.peer_addr().unwrap()).unwrap();
+        let usual = socket2::SockRef::from(&untouched).tcp_keepalive_time();
+        assert_eq!(asks_after(&connection), Some(usual.unwrap()));
         route.keepalive = false;
         let connection = route.connect(&mut || false).unwrap();
         assert_eq!(asks_after(&connection), None);

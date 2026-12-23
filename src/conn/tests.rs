@@ -3279,6 +3279,10 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         .windows(2)
         .any(|pair| pair[0] == "-S" && pair[1] == control_path));
     assert!(control.iter().any(|arg| arg == "ControlPersist=300"));
+    // If the server refuses a session, ssh makes a connection of its own.
+    for login in [control, args(SshConnection::Worker)] {
+        assert!(login.iter().any(|arg| arg == "ServerAliveInterval=15"));
+    }
     // Worker data channels never ride a cross-run master, even when the
     // small-file path asks for in-run multiplexing.
     spec.set_ssh_multiplexing(true);
