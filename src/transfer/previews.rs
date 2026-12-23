@@ -20,17 +20,18 @@ impl Worker {
     /// Whether a dry run compares a file in a group. On the same host a round
     /// trip costs nothing, and more workers can share files taken one by one.
     pub(super) fn previews_in_group(&self, idx: usize) -> bool {
-        if !self.opts.dry_run || self.opts.same_host {
+        if !self.opts.dry_run || self.opts.same_host || self.opts.tuning.force_ranges() {
             return false;
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let job = &jobs[idx];
+        // A hard link's preview waits for no comparison when its size
+        // and time match.
+        if self.opts.hardlinks && job.entry.nlink > 1 {
+            return false;
+        }
         !job.compare_per_file
-            && !self.opts.tuning.force_ranges()
             && job.entry.size <= GROUP_BYTES
-            // A hard link's preview waits for no comparison when its size
-            // and time match.
-            && !(self.opts.hardlinks && job.entry.nlink > 1)
             && jobs.destination(idx).is_some_and(|existing| {
                 existing.kind() == Kind::File && existing.size() == job.entry.size
             })
