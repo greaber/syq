@@ -123,6 +123,9 @@ pub(super) struct Source {
 }
 
 impl Source {
+    pub fn place(&self) -> &Url {
+        &self.place
+    }
     /// `None` when the server does not offer ranges of a version that they can
     /// be held to.
     pub fn new(

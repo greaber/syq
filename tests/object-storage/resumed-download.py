@@ -24,6 +24,8 @@ class Case:
     """What a server has under one name, and what it has sent."""
     def __init__(self):
         self.content, self.version, self.pace, self.ranges, self.down = CONTENT, '"one"', PACE, True, False
+        # The query of the place that it redirects to, if it does.
+        self.leads_to = None
         # All of it, and what was asked for in ranges.
         self.sent, self.ranged, self.requests = 0, 0, []
 
@@ -35,7 +37,14 @@ class Source(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        case, asked = self.server.cases[self.path[1:]], self.headers['Range']
+        name, _, query = self.path[1:].partition('?')
+        case, asked = self.server.cases[name], self.headers['Range']
+        if case.leads_to and not query:
+            self.send_response(302)
+            self.send_header('Location', f'/{name}?{case.leads_to}')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         with self.server.lock:
             case.requests.append(asked)
         if case.down:
@@ -186,6 +195,25 @@ def changed(download):
     assert 'Resuming' not in output and sent >= SIZE, (sent, output)
 
 
+def moved(download):
+    """The URL leads to another file now, whose server calls its version the same."""
+    download.case.leads_to = 'file=1.0&sig=a'
+    download.stop()
+    download.case.content, download.case.leads_to = OTHER, 'file=1.1&sig=a'
+    sent, output = download.finish(OTHER)
+    assert 'Resuming' not in output and sent >= SIZE, (sent, output)
+
+
+def signed(download):
+    """It leads to the same file, with a link that is signed anew."""
+    download.case.leads_to = 'file=1.0&se=10%3A00&sig=a'
+    before = kept(download.stop())
+    download.case.leads_to = 'file=1.0&se=11%3A00&sig=b'
+    _, output = download.finish()
+    assert 'Resuming' in output, output
+    only_the_rest(download, before)
+
+
 def damaged(download):
     """Someone wrote into the partial file, so that a part of it is wrong."""
     download.stop()
@@ -327,7 +355,7 @@ def together(download):
 
 
 def check(binary, directory, server):
-    cases = [interrupted, twice, killed, disconnected, changed, damaged, removed, replaced, whole,
+    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, removed, replaced, whole,
              full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
     if 'release' in binary.parts:
         # Only a debug build records sooner than after ten seconds, or fails on demand.

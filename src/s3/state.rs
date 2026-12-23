@@ -182,16 +182,16 @@ impl State {
         }
     }
     /// Add a finished part to the map that ends the record. It replaces one of
-    /// the same number.
-    pub fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
-        if let Some(state) = self
+    /// the same number. Returns whether the record has it now.
+    pub fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<bool> {
+        let Some(state) = self
             .persistent
             .get()
             .filter(|_| self.writable.load(Relaxed))
-        {
-            self.optional(state.add(number, part))?;
-        }
-        Ok(())
+        else {
+            return Ok(false);
+        };
+        Ok(self.optional(state.add(number, part))?.is_some())
     }
     pub fn clear(&self) -> Result<()> {
         self.recorded.store(false, Relaxed);
@@ -764,6 +764,19 @@ mod tests {
             Some(original)
         );
         assert!(reopened.has_record());
+    }
+
+    #[test]
+    fn adding_a_part_says_whether_the_record_has_it() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let state = State::open_at(temp.path().join("cache"), b"download").unwrap();
+        state.save(&serde_json::json!({"parts": {}})).unwrap();
+        assert!(state.add(0, &"zero").unwrap());
+        // As when the disk is full.
+        *state.persistent.get().unwrap().end.lock().unwrap() = None;
+        assert!(!state.add(1, &"one").unwrap());
+        assert!(!state.add(2, &"two").unwrap());
+        assert!(state.has_record());
     }
 
     #[test]

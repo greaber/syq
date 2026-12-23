@@ -49,8 +49,8 @@ began with, or if the file arrives at a different length than announced.
 
 If a download stops, run the same command again. Syq keeps what it has in a
 hidden partial file beside the destination, and downloads only the rest. It
-starts over if the URL differs, if the file has changed on the server, or if
-the server doesn't send parts of a file or doesn't say which version it has.
+starts over if the URL differs or now leads elsewhere, if the file has changed
+on the server, or if the server doesn't send parts of a file or doesn't say which version it has.
 For a moment, resuming needs room for a second copy of what is already there.
 If you don't want to finish the download, remove the partial file with
 [`syq clean-partials`](commands/clean-partials.md).

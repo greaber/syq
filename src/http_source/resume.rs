@@ -46,6 +46,27 @@ fn worth_keeping() -> Duration {
     Duration::from_secs(10)
 }
 
+/// Which file `url` names, as a hash, because the URL can hold a secret. Servers
+/// that redirect to a signed link sign a new one each time. What signs such a
+/// link and limits its time says nothing about the file, and does not count.
+fn named(url: &Url) -> String {
+    const SIGNATURES: [&str; 4] = ["x-amz-signature", "x-goog-signature", "signature", "sig"];
+    // Of CloudFront and older S3 links, of Azure, and of GitHub.
+    const PASSING: [&str; 7] = ["expires", "policy", "se", "st", "ske", "skt", "jwt"];
+    let signs = |name: &str| SIGNATURES.contains(&name.to_ascii_lowercase().as_str());
+    let passes = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        let provider = ["x-amz-", "x-goog-"].iter().any(|of| name.starts_with(of));
+        provider || SIGNATURES.contains(&&*name) || PASSING.contains(&&*name)
+    };
+    let mut file = url.clone();
+    if url.query_pairs().any(|(name, _)| signs(&name)) {
+        let kept = url.query_pairs().filter(|(name, _)| !passes(name));
+        file.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    blake3::hash(file.as_str().as_bytes()).to_hex().to_string()
+}
+
 /// The bytes of a file that are written, as ranges that do not touch.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Written(BTreeMap<u64, u64>);
@@ -87,6 +108,9 @@ impl Written {
 #[derive(Serialize, Deserialize)]
 struct Record {
     schema: u32,
+    /// Where the file came from in the end, see `named`. A version belongs to
+    /// that place: another one can call another file the same.
+    place: String,
     /// What the server called this version of the file.
     version: (String, String),
     size: u64,
@@ -180,6 +204,9 @@ impl Recovery {
             state,
             record: Record {
                 schema: 1,
+                place: source
+                    .map(|source| named(source.place()))
+                    .unwrap_or_default(),
                 version,
                 size,
                 block: BLOCK * size.div_ceil(BLOCK * BLOCKS).max(1),
@@ -200,6 +227,7 @@ impl Recovery {
     pub fn donor(&mut self, stage: &File) -> Option<Donor> {
         let old = self.earlier.take()?;
         let same = old.schema == 1
+            && old.place == self.record.place
             && (&old.version, old.size) == (&self.record.version, self.record.size)
             && old.block >= BLOCK
             && old.block.is_multiple_of(BLOCK);
@@ -264,16 +292,9 @@ impl Recovery {
 
     /// Remove the partial file that `record` names, if it is still that one.
     fn remove(&self, record: &Record) {
-        let Ok(path) = record.path(&self.parent) else {
-            return;
-        };
-        let same = |file: &File| file.metadata().is_ok_and(|metadata| record.is(&metadata));
-        if self
-            .root
-            .open_regular_read(&path)
-            .is_ok_and(|file| same(&file))
-        {
-            let _ = self.root.unlink(&path);
+        if let Ok(path) = record.path(&self.parent) {
+            self.root
+                .unlink_if_same_regular(&path, (record.dev, record.ino));
         }
     }
     fn forget(&self, record: &Record) {
@@ -308,8 +329,9 @@ impl Recovery {
                 at += piece as u64;
             }
             let sum = sum.finish();
-            if recorded {
-                self.state.add(block, &sum)?;
+            // What is not in the record is not kept.
+            if recorded && !self.state.add(block, &sum)? {
+                break;
             }
             self.record.blocks.insert(block, sum);
         }
