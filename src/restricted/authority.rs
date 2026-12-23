@@ -2858,6 +2858,10 @@ impl RestrictedAuthority {
             bail!("the small-copy shortcut replaces existing files, which this grant does not");
         }
         self.require_publication_mode(false, "small-copy publication")?;
+        // Contents are checked against what their preparation asked for.
+        if !request.payloads.is_empty() {
+            bail!("a restricted small copy sends contents only once they are requested");
+        }
         if request.hash_policy != self.hash_policy() {
             bail!("hash policy differs from the authorized copy");
         }
@@ -4058,7 +4062,8 @@ impl RestrictedAuthority {
             | Request::CheckOperatorDirectoryAncestry { .. }
             | Request::RegisterSourceRoots { .. }
             | Request::CreateOperatorDirectory { .. }
-            | Request::AnchorDestination { .. } => {
+            | Request::AnchorDestination { .. }
+            | Request::PrepareDestination { .. } => {
                 bail!("destination-anchor management is not valid on a root-confined receiver")
             }
             Request::NativeMap(_) => {

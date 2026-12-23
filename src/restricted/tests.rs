@@ -13865,6 +13865,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
                 meta: plain_meta(),
             })
             .collect(),
+        payloads: Vec::new(),
     };
     let payloads = |sizes_off_by: usize| -> Vec<proto::SmallCopyPayload> {
         contents
@@ -13892,6 +13893,20 @@ fn small_copies_publish_through_a_restricted_receiver() {
         error.contains("other than the signed destination"),
         "{error}"
     );
+
+    // Nor with contents that nothing has asked for yet.
+    let error = execute_on_connection(
+        &mut gate,
+        &mut ops,
+        Request::PrepareSmallFiles(proto::SmallCopyRequest {
+            payloads: payloads(0),
+            ..offer(&target)
+        }),
+    )
+    .unwrap_err();
+    assert!(error.contains("only once they are requested"), "{error}");
+    assert_eq!(in_flight(), 0);
+    assert!(!target.join("one").exists());
 
     // A preparation waits for its payloads, which must be the ones it
     // asked for; refused payloads end it with nothing changed.
@@ -13958,7 +13973,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     );
     let results = finish_results(&authority, &mut reader);
     assert_eq!(results.totals.files_transferred, 3);
-    assert_eq!((results.totals.refused, results.totals.failed), (2, 0));
+    assert_eq!((results.totals.refused, results.totals.failed), (3, 0));
     for name in names {
         assert!(
             results.has("transfer_file", name.as_bytes(), "succeeded"),
@@ -14604,6 +14619,7 @@ fn a_small_copy_counts_its_files_when_prepared() {
             size: 1,
             meta: plain_meta(),
         }],
+        payloads: Vec::new(),
     };
     let payload = || {
         Request::CopySmallFiles(vec![proto::SmallCopyPayload {
@@ -14722,6 +14738,7 @@ fn a_small_copy_without_payloads_counts_its_metadata_changes() {
                     ..plain_meta()
                 },
             }],
+            payloads: Vec::new(),
         })
     };
     for (count, wanted) in [(1, 0o644), (2, 0o600)] {

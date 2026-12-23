@@ -95,6 +95,12 @@ impl FileSystem {
         self.0.f_flags
     }
 
+    /// Whether the filesystem is anything but a local one.
+    #[cfg(target_os = "macos")]
+    pub fn is_network(&self) -> bool {
+        self.flags() & libc::MNT_LOCAL as u32 == 0
+    }
+
     /// The filesystem ID the kernel reports, all zero where it has none.
     pub fn fsid(&self) -> &[u8] {
         // SAFETY: fsid_t is plain data; its fields are not public in libc.

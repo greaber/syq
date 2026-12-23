@@ -1342,6 +1342,19 @@ pub enum WireRequest<Data> {
         check_empty: bool,
         target: Option<DestinationFilesystemTarget>,
     },
+    /// Look up the destination `root`. If that settles which directory the
+    /// copy writes into, also select it, inspect its filesystem and register
+    /// it, in one round trip instead of one after another
+    /// (`CheckOperatorDirectory`, `DestinationFilesystemInfo` and
+    /// `AnchorDestination`). None of it changes a file.
+    PrepareDestination {
+        root: PathBytes,
+        /// The directory to retain, which is also the prefix of later
+        /// requests: `root` itself, or its parent for an exact placement.
+        directory: PathBytes,
+        symlink_policy: OperatorSymlinkPolicy,
+        require_search: bool,
+    },
     Apply {
         ops: Vec<Op>,
     },
@@ -1599,7 +1612,9 @@ pub enum WireRequest<Data> {
     NativeMap(crate::native_map::Options),
     /// List entries for `syq find` and `syq ls`.
     NativeFind(crate::native_find::Options),
-    /// Configure and select a bounded small push without reading its payloads.
+    /// Configure and select a bounded small push. A sender reads payloads only
+    /// once it hears which are needed, unless they are small enough to come
+    /// with the offer, which then publishes them.
     PrepareSmallFiles(SmallCopyRequest),
     /// Stage a private basis without reading source data or hashing the whole file.
     StageBasis {
@@ -1966,6 +1981,11 @@ pub struct SmallCopyRequest {
     /// Publication metadata flags, as for `SmallPut`.
     pub flags: u8,
     pub files: Vec<SmallCopyFile>,
+    /// The contents of every file, when there are so few bytes that waiting
+    /// to hear which are needed would take longer than sending them all. The
+    /// receiver drops the ones it does not need and answers as to
+    /// `CopySmallFiles`. Otherwise empty.
+    pub payloads: Vec<SmallCopyPayload>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1980,7 +2000,7 @@ pub enum SmallCopyOutcome {
     /// Nothing was written and the session is untouched; the engine repeats
     /// the preflight and reports the shortage itself.
     CapacityShort,
-    /// Staging failed before any final file was published. Sidecars may
+    /// The offer or its staging failed before any final file was published. Sidecars may
     /// remain for resume, and the session now holds the destination root,
     /// so the engine needs a fresh control session to continue.
     StagingFailed(WireError),
@@ -2089,6 +2109,7 @@ impl Request {
                 | Request::RegisterSourceRoots { .. }
                 | Request::CreateOperatorDirectory { .. }
                 | Request::AnchorDestination { .. }
+                | Request::PrepareDestination { .. }
                 | Request::PrepareSmallFiles(_)
                 | Request::CopySmallFiles(_)
                 | Request::PruneLookup { .. }
@@ -2286,6 +2307,8 @@ pub enum WireResponse<Data> {
         anchor: DirectoryAnchor,
         created: bool,
     },
+    /// Boxed, so that it does not make every queued reply larger.
+    DestinationPrepared(Box<PreparedDestination>),
     /// Reply to ReceiverUser: the receiving process's effective user ID.
     ReceiverUser(u32),
     /// A scan warning with its path.
@@ -2342,7 +2365,8 @@ pub struct FilesystemHint {
     pub identity: String,
     pub kind: String,
     pub device: u64,
-    /// As in `DestinationFilesystemInfo`.
+    /// As in `DestinationFilesystemInfo`, and on macOS any mount that is not
+    /// local.
     pub network: bool,
 }
 
@@ -2362,6 +2386,32 @@ pub struct DestinationFilesystemInfo {
     /// The directory's filesystem reports link counts and inode numbers the
     /// receiver trusts (`fsops::Profile::link_counts_trusted`).
     pub link_counts_trusted: bool,
+    /// Each file and directory there also keeps its inode number while it is
+    /// not in use, as on FAT it does not.
+    pub inode_numbers_trusted: bool,
+}
+
+/// Reply to `PrepareDestination`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PreparedDestination {
+    /// What is at the destination root, as `PruneLookup` reports it.
+    pub entry: Option<Entry>,
+    /// None when the lookup leaves the directory open, as a symlink does, or
+    /// when a step failed. The sender then asks for each step by itself,
+    /// which reports such a failure in the step's own words.
+    pub selected: Option<SelectedDestination>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SelectedDestination {
+    /// As `CheckOperatorDirectory` returns it: None for a missing directory.
+    pub selection: Option<DirectoryAnchor>,
+    /// For a root that is missing or is itself the directory: what
+    /// `DestinationFilesystemInfo` found, if anything.
+    pub filesystem: Option<Option<DestinationFilesystemInfo>>,
+    /// The registered directory, unless it is missing or the root is another
+    /// directory within it.
+    pub ticket: Option<crate::descriptor_broker::DescriptorTicket>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
