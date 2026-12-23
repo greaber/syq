@@ -199,6 +199,39 @@ impl Writer {
         }
         Ok(())
     }
+    /// Write this part of a file that does not go there in blocks to the disk,
+    /// if the disk has nothing better to do and the copy would have to wait for
+    /// it later. By itself, Linux starts once a tenth of memory is unwritten,
+    /// and holds writers up from 15% on. The last tenth of a copy is left to it.
+    pub async fn write_back_early(
+        &self,
+        part: std::ops::Range<u64>,
+        left: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.direct.is_none() {
+            static TENTH: OnceLock<u64> = OnceLock::new();
+            let tenth = *TENTH.get_or_init(|| cache_room() / 5);
+            let turn = (left() > tenth).then(|| PIECES.try_acquire());
+            let Some(Ok(turn)) = turn else { return Ok(()) };
+            let file = self.file.clone();
+            let write = move || {
+                let _turn = turn;
+                let mut start = part.start;
+                while start < part.end && left() > tenth && crate::fsops::on_local_disk(&file) {
+                    let bytes = PIECE.min(part.end - start);
+                    crate::fsops::write_out(&file, start, bytes)?;
+                    start += bytes;
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            let written = tokio::task::spawn_blocking(write).await?;
+            written.context("write S3 destination to disk")?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop((part, left));
+        Ok(())
+    }
     pub async fn finish(&self) -> Result<()> {
         self.flush().await?;
         if self.direct.is_some() {
@@ -241,7 +274,6 @@ impl Blocks<'_> {
         if fits && !load.cached() {
             turn = Some(DIRECT_WRITES.acquire().await?);
         }
-        let waited = asked.elapsed();
         // The copy can have changed over during that wait.
         let cached = fits && load.cached();
         let file = if cached {
@@ -253,16 +285,15 @@ impl Blocks<'_> {
         let buffer = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let bytes = length as u64;
-            let trace = super::diagnostics::start();
-            let write = || file.write_all_at(&buffer.bytes()[..length], offset);
+            let started = super::diagnostics::start();
+            file.write_all_at(&buffer.bytes()[..length], offset)?;
+            let now = Instant::now();
             if cached {
-                write()?;
-                super::diagnostics::elapsed(trace, "buffered_write", bytes);
-                load.count(Instant::now(), |window| window.arrived += bytes);
+                super::diagnostics::elapsed(started, "buffered_write", bytes);
+                load.count(now, |window| window.arrived += bytes);
             } else {
-                let took = waited + disk_time(write)?;
-                super::diagnostics::elapsed(trace, "direct_write", bytes);
-                load.count(Instant::now(), |window| window.written(bytes, took));
+                super::diagnostics::elapsed(started, "direct_write", bytes);
+                load.count(now, |window| window.written(bytes, now - asked));
             }
             Ok::<_, anyhow::Error>(buffer)
         })
@@ -299,20 +330,6 @@ impl Drop for Blocks<'_> {
         self.write_back();
         self.writer.load.ranges.fetch_sub(1, Relaxed);
     }
-}
-
-/// How long a write took, without the time in which this thread ran or waited
-/// for a processor. That can be most of it on a busy machine.
-fn disk_time(write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Duration> {
-    let processor = || {
-        let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
-        let nanoseconds = times.split(' ').take(2).flat_map(str::parse::<u64>);
-        Duration::from_nanos(nanoseconds.sum())
-    };
-    let (started, before) = (Instant::now(), processor());
-    write()?;
-    let took = started.elapsed();
-    Ok(took.saturating_sub(processor().saturating_sub(before)))
 }
 
 /// Enough of 1 MiB each to keep a fast disk busy. The first write to the page
@@ -449,7 +466,7 @@ impl Window {
                 return true;
             }
             self.again = Some(now + self.wait);
-            self.wait *= 2;
+            self.wait = (self.wait * 2).min(Duration::from_secs(10));
             return false;
         }
         if self.took.as_secs_f64() < 0.75 * seconds * f64::from(ranges) {
@@ -540,6 +557,21 @@ impl Writeback {
             .and(tokio::task::spawn_blocking(checked).await?)
             .context("write S3 destination to disk")
     }
+}
+
+/// How long a write took, without the time in which this thread ran or waited
+/// for a processor. That can be most of it on a busy machine.
+#[cfg(target_os = "linux")]
+fn disk_time(write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Duration> {
+    let processor = || {
+        let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let nanoseconds = times.split(' ').take(2).flat_map(str::parse::<u64>);
+        Duration::from_nanos(nanoseconds.sum())
+    };
+    let (started, before) = (Instant::now(), processor());
+    write()?;
+    let took = started.elapsed();
+    Ok(took.saturating_sub(processor().saturating_sub(before)))
 }
 
 /// Write a sequence of chunks to `file` starting at offset 0, in batches of
