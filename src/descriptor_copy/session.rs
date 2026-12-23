@@ -44,6 +44,12 @@ impl Drop for LocalSession {
         self.0.close();
     }
 }
+/// What a worker already has when it starts.
+pub(super) enum Connection {
+    New(Box<dyn Conn>),
+    /// Of an earlier worker, whose entry it still serves.
+    Idle(Box<dyn Conn>),
+}
 pub(crate) struct Resources {
     workers: Arc<Semaphore>,
     pub budget: Arc<Semaphore>,
@@ -243,24 +249,21 @@ impl Session {
         ticket: DescriptorTicket,
         settings: Settings,
         first: bool,
-        login: Option<Box<dyn Conn>>,
+        given: Option<Connection>,
         cancelled: &AtomicBool,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Worker> {
         anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
-        let cached = match &login {
-            Some(_) => None,
-            None => self.connections.lock().unwrap().pop(),
-        };
+        let given = given.or_else(|| self.idle_connection().map(Connection::Idle));
         let mut worker = Worker {
             session: self.clone(),
             connection: None,
             reusable: false,
             _permit: permit,
         };
-        worker.connection = Some(if let Some(login) = login {
-            login
-        } else if let Some(mut connection) = cached {
+        worker.connection = Some(if let Some(Connection::New(connection)) = given {
+            connection
+        } else if let Some(Connection::Idle(mut connection)) = given {
             // Release was sent after the previous entry's checked fence. Send
             // the new bind before draining both replies, costing just one RTT.
             connection.send(Request::BindStream(Some((ticket, settings))))?;
@@ -277,8 +280,8 @@ impl Session {
         });
         Ok(worker)
     }
-    pub fn has_idle_connection(&self) -> bool {
-        !self.connections.lock().unwrap().is_empty()
+    pub(super) fn idle_connection(&self) -> Option<Box<dyn Conn>> {
+        self.connections.lock().unwrap().pop()
     }
     pub fn resources(&self) -> Arc<Resources> {
         self.resources.clone()
