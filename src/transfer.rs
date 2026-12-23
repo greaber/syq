@@ -255,13 +255,16 @@ const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
 /// How much file data that worker may copy. A new TCP stream takes several
 /// round trips to carry more, and at some size other workers save as many.
 /// Measured at 60 ms, that was at about 512 KiB sent over the shared login,
-/// more than that received over it, and 32 KiB over TCP, where each worker
-/// has a stream of its own.
+/// more than that received over it, and 32 KiB sent over TCP, where each
+/// worker has a stream of its own. One worker receives new files this small
+/// in one batch even over TCP, whose new stream only delays them: from 0.3 to
+/// 120 ms, 256 KiB came sooner over the login, and 512 KiB sometimes later.
+/// So did an update of 256 KiB, which over TCP starts up to sixteen workers.
 fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
     match (tcp, download) {
-        (true, _) => 32 << 10,
+        (true, false) => 32 << 10,
+        (true, true) | (false, false) => SMALL_UPDATE_BYTES / 2,
         (false, true) => SMALL_UPDATE_BYTES,
-        (false, false) => SMALL_UPDATE_BYTES / 2,
     }
 }
 
@@ -283,6 +286,10 @@ fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -
 /// took 18 s to update 128 files and eight 7 s. FUSE and some NFS mounts
 /// cannot be identified at all.
 fn may_be_network(filesystem: Option<&FilesystemHint>) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_NETWORK_SOURCE").is_some() {
+        return true;
+    }
     filesystem.is_none_or(|filesystem| filesystem.network)
 }
 
@@ -1851,9 +1858,19 @@ fn small_blocks(
     }
 }
 
+/// The most that an offered small copy sends with its files' contents. It
+/// fits in the ten packets that TCP sends before it waits for a first reply,
+/// so an offer whose files turn out not to be needed takes no more round trips.
+const OFFER_WITH_CONTENTS_BYTES: u64 = 13 << 10;
+
+/// About what the offer says of each file besides its path. The rest of the
+/// offer, besides its two paths, takes about twice that.
+const OFFERED_FILE_BYTES: u64 = 128;
+
 /// Offer source metadata during receiver configuration, then read and send
-/// only requested payloads. The same control session retains the destination
-/// and publishes through the ordinary staged path, without data workers.
+/// only requested payloads, or offer very small files with their contents.
+/// The same control session retains the destination and publishes through the
+/// ordinary staged path, without data workers.
 #[allow(clippy::too_many_arguments)]
 fn attempt_small_copy(
     args: &Args,
@@ -2000,7 +2017,7 @@ fn attempt_small_copy(
             }
         })
         .collect();
-    let request = SmallCopyRequest {
+    let mut request = SmallCopyRequest {
         reuse_block_size: opts
             .transfer_strategy
             .reuse_destination_blocks(opts.same_host)
@@ -2025,6 +2042,7 @@ fn attempt_small_copy(
         },
         flags,
         files,
+        payloads: Vec::new(),
     };
     if debug() {
         crate::output::diagnostic!(
@@ -2044,6 +2062,98 @@ fn attempt_small_copy(
         .map(|actor| actor.span(crate::transfer_observations::Stage::Work));
     let mut copying = None;
     let mut source_reader = None;
+    // When contents that went out with the offer began to be read.
+    let mut sent_since = None;
+    // The contents of the `wanted` files, read through the engine's
+    // source-worker path, or None if one is no longer as it was listed.
+    let read_payloads =
+        |reader: &mut dyn Conn, wanted: &[bool]| -> Result<Option<Vec<SmallCopyPayload>>> {
+            let reads: Vec<SmallRead> = srcs
+                .iter()
+                .zip(roots)
+                .zip(&entries)
+                .zip(wanted)
+                .filter(|(_, wanted)| **wanted)
+                .map(|(((source, root), entry), _)| SmallRead {
+                    path: source.path.clone(),
+                    source: Some(root.selection.clone()),
+                    attempt: 0,
+                    len: entry.size as u32,
+                })
+                .collect();
+            let mut blocks = if reads.is_empty() {
+                Vec::new()
+            } else {
+                let count = reads.len();
+                reader.send(Request::ReadSmallBatch(reads))?;
+                small_blocks(reader.recv()?, count)?
+            }
+            .into_iter();
+            let mut payloads = Vec::new();
+            for (i, entry) in entries.iter().enumerate().filter(|(i, _)| wanted[*i]) {
+                let (data, hash) = match blocks.next() {
+                    Some(Ok(block))
+                        if block.data.len() as u64 == entry.size
+                            && !source_changed(entry, block.source.as_ref()) =>
+                    {
+                        (block.data, block.hash)
+                    }
+                    _ => return Ok(None),
+                };
+                payloads.push(SmallCopyPayload {
+                    index: i as u32,
+                    data,
+                    hash,
+                });
+            }
+            Ok(Some(payloads))
+        };
+    // Contents this small go out with the offer. A source that cannot be read
+    // now is offered alone, since the receiver may not need it, and so is one
+    // on what may be a network filesystem, where reading files that turn out
+    // to be unchanged can take longer than the round trip it saves. `--copy-if`
+    // and `--if-exists` can still refuse a file at the receiver, whose contents
+    // are then not to be sent. A restricted receiver and a bandwidth cap both
+    // settle first what is to be sent, and `--stats` observes the two ends in
+    // between.
+    let described: u64 = [&request.directory, &request.request_prefix]
+        .into_iter()
+        .chain(&request.identity.dst_leaf)
+        .chain(request.files.iter().map(|file| &file.path))
+        .map(|path| path.len() as u64 + OFFERED_FILE_BYTES)
+        .sum();
+    if total + described <= OFFER_WITH_CONTENTS_BYTES
+        && args.selection.copy_if.is_none()
+        && matches!(
+            args.copy_policy.if_exists,
+            None | Some(crate::cli::IfExists::Update)
+        )
+        && !roots
+            .iter()
+            .any(|root| may_be_network(root.filesystem.as_ref()))
+        && pacing.is_none()
+        && native_actor.is_none()
+        && args.receiver.restricted_grant.is_none()
+    {
+        let began = std::time::Instant::now();
+        let read = src_ep
+            .connect_with_sources(args.compress, roots.to_vec(), true, None)
+            .and_then(|mut reader| {
+                configure_hashing(&mut *reader, opts.hash_policy)?;
+                let payloads = read_payloads(&mut *reader, &vec![true; entries.len()])?;
+                Ok(payloads.map(|payloads| (reader, payloads)))
+            });
+        if let Ok(Some((reader, payloads))) = read {
+            #[cfg(debug_assertions)]
+            crate::fsops::record_test_event(
+                "SYQ_TEST_OFFERED_CONTENTS",
+                format_args!("{}", payloads.len()),
+            )?;
+            request.payloads = payloads;
+            source_reader = Some(reader);
+            sent_since = Some(began);
+        }
+    }
     // Preparation selects the destination directory on the receiver. After
     // that, a rejected copy leaves the session changed, so it cannot decline.
     let mut prepared = false;
@@ -2084,19 +2194,6 @@ fn attempt_small_copy(
             else {
                 return Ok(SmallCopy::Reconnect);
             };
-            let reads: Vec<SmallRead> = srcs
-                .iter()
-                .zip(roots)
-                .zip(&entries)
-                .enumerate()
-                .filter(|(i, _)| needed[*i])
-                .map(|(_, ((source, root), entry))| SmallRead {
-                    path: source.path.clone(),
-                    source: Some(root.selection.clone()),
-                    attempt: 0,
-                    len: entry.size as u32,
-                })
-                .collect();
             configure_hashing(&mut *reader, opts.hash_policy)?;
             if let Some(actor) = &native_actor {
                 if reader
@@ -2116,34 +2213,12 @@ fn attempt_small_copy(
                 }
             }
             drop(setup);
-            copying = (!reads.is_empty()).then(|| progress.copying_interval());
-            let mut blocks = if reads.is_empty() {
-                Vec::new()
-            } else {
-                let count = reads.len();
-                reader.send(Request::ReadSmallBatch(reads))?;
-                small_blocks(reader.recv()?, count)?
-            }
-            .into_iter();
-            let mut payloads = Vec::new();
-            for (i, entry) in entries.iter().enumerate().filter(|(i, _)| needed[*i]) {
-                let (data, hash) = match blocks.next() {
-                    Some(Ok(block))
-                        if block.data.len() as u64 == entry.size
-                            && !source_changed(entry, block.source.as_ref()) =>
-                    {
-                        (block.data, block.hash)
-                    }
-                    // Reconnect before falling back to the engine: preparation
-                    // retained the receiver directory, but no payload was sent.
-                    _ => return Ok(SmallCopy::Reconnect),
-                };
-                payloads.push(SmallCopyPayload {
-                    index: i as u32,
-                    data,
-                    hash,
-                });
-            }
+            copying = needed.contains(&true).then(|| progress.copying_interval());
+            // Reconnect before falling back to the engine: preparation
+            // retained the receiver directory, but no payload was sent.
+            let Some(payloads) = read_payloads(&mut *reader, &needed)? else {
+                return Ok(SmallCopy::Reconnect);
+            };
             if debug() {
                 crate::output::diagnostic!(
                     "syq: small copy: sending {} selected files ({} bytes)",
@@ -2212,6 +2287,10 @@ fn attempt_small_copy(
             outcome: SmallCopyOutcome::StagingFailed(error),
             ..
         }) => {
+            // The engine's attempt is a retry of the one that ended here.
+            if let Some(began) = sent_since {
+                drop(progress.copying_interval_since(began));
+            }
             if debug() {
                 crate::output::diagnostic!(
                     "syq: small copy: staging failed ({}); using the ordinary engine on {}",
@@ -2255,6 +2334,17 @@ fn attempt_small_copy(
         }
         other => bail!("unexpected response {other:?}"),
     };
+    // Whether that was file work as well as planning shows only now.
+    let any_needed = results.iter().any(|result| {
+        !matches!(
+            result.disposition,
+            SmallCopyDisposition::QuickChecked | SmallCopyDisposition::Excluded
+        )
+    });
+    if let Some(began) = sent_since.filter(|_| any_needed) {
+        drop(planning.take());
+        copying = Some(progress.copying_interval_since(began));
+    }
     if debug() {
         crate::output::diagnostic!(
             "syq: small copy: published at {:.2}s",
@@ -4722,14 +4812,42 @@ fn run_transfer(
             other => bail!("unexpected response {other:?}"),
         }
     }
+    // The directory a copy to a remote destination is likely to write into.
+    // Its receiver looks the destination up and prepares that directory in
+    // one round trip. Placements that require a new or existing target settle
+    // it between the two, and so does `--existing`.
+    let prepared_directory = (args.receiver.restricted_grant.is_none()
+        && dst.is_remote()
+        && !srcs[0].is_remote()
+        && !expand_exact_home
+        && !args.existing
+        && args.native.target_existence == Existence::Any)
+        .then(|| match args.native.placement {
+            Placement::Into | Placement::Rsync => operator_dst_root.clone(),
+            Placement::As => parent_path(&operator_dst_root),
+        });
+    let mut prepared_destination = None;
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
         (canonical.as_os_str().as_bytes().to_vec(), entry)
     } else {
         // Only a missing entry establishes a fresh destination. In particular,
         // permission denial must not bypass existing-file selection policies.
-        let entry = inspect_placement_target(&mut *dst_ctl, &operator_dst_root)
-            .map_err(|error| with_failure_hint(&opts, error))?;
+        let entry = match &prepared_directory {
+            Some(directory) => prepare_destination(
+                &mut *dst_ctl,
+                &operator_dst_root,
+                directory,
+                opts.operator_symlink_policy,
+                opts.widen_dirs != WidenDirs::All,
+            )
+            .map(|prepared| {
+                prepared_destination = prepared.selected;
+                prepared.entry
+            }),
+            None => inspect_placement_target(&mut *dst_ctl, &operator_dst_root),
+        }
+        .map_err(|error| with_failure_hint(&opts, error))?;
         // Rsync retains its destination-directory compatibility rule. Native
         // container placement follows links only under the destination policy;
         // exact placement preserves the final directory entry. A restricted
@@ -4915,27 +5033,35 @@ fn run_transfer(
         // authoritative here, so its operator path is not resolved again.
         // Named symlinks are reported together, as a glob can name several.
         let mut links = Vec::new();
-        stat_native_selectors(
-            &mut *src_ctl,
-            srcs,
-            source_roots.get().expect("source roots registered"),
-            &args,
-            &opts,
-            |source, entry| {
-                match entry? {
-                    Some(entry) if refuses_named_symlink(source.selection, entry.kind) => {
-                        links.push(source.path.as_slice())
-                    }
-                    Some(entry) => {
-                        validate_native_source_type(&source.path, source.selection, entry.kind)?
-                    }
-                    None => bail!("source {} does not exist", display(&source.path)),
-                }
-                Ok(())
-            },
-        )?;
+        for (source, root) in srcs
+            .iter()
+            .zip(source_roots.get().expect("source roots registered"))
+        {
+            let kind = registered_kind(root);
+            if refuses_named_symlink(source.selection, kind) {
+                links.push(source.path.as_slice());
+            } else {
+                validate_native_source_type(&source.path, source.selection, kind)?;
+            }
+        }
         if !links.is_empty() {
             return Err(named_symlink_sources_error(&links, srcs.len()));
+        }
+        // Once a directory that must be new exists, the same command fails.
+        // So confirm the source before creating it, unless that waits for
+        // the scan anyway. A source directory is held open, so nothing can
+        // take its place.
+        let roots = source_roots.get().expect("source roots registered");
+        if args.native.placement == Placement::Into
+            && args.native.target_existence == Existence::New
+            && !defer_destination_mutations
+            && roots.iter().any(|root| root.expected_leaf.is_some())
+        {
+            stat_registered_sources(&mut *src_ctl, srcs, roots, &args, |source, entry| {
+                entry?
+                    .with_context(|| format!("source {} does not exist", display(&source.path)))?;
+                Ok(())
+            })?;
         }
     }
     hold_after_target_precondition_for_test(&args)?;
@@ -4986,7 +5112,28 @@ fn run_transfer(
     // has just created open: every request reaches that very directory.
     let mut new_root = None;
     let mut prepared_filesystem = None;
-    let mut directory_selection = if prepare_existing {
+    let mut directory_selection = if let Some(prepared) = prepared_destination.filter(|_| {
+        // rsync's single file goes beside, not into, a missing directory.
+        prepared_directory.as_ref() == Some(&operator_directory)
+            && request_prefix == operator_directory
+    }) {
+        prepared_filesystem = prepared.filesystem;
+        if let Some(ticket) = prepared.ticket {
+            let selection = prepared
+                .selection
+                .as_ref()
+                .context("the registered destination was not selected")?;
+            prepared_anchor = Some(DestinationAnchor {
+                destination: RegisteredDestinationRoot {
+                    ticket,
+                    request_prefix: request_prefix.clone(),
+                },
+                dev: selection.dev,
+                ino: selection.ino,
+            });
+        }
+        prepared.selection
+    } else if prepare_existing {
         let (selection, filesystem, anchor) = prepare_existing_destination(
             &mut *dst_ctl,
             &operator_directory,
@@ -5185,9 +5332,9 @@ fn run_transfer(
         opts.destination_link_counts_trusted.store(false, Relaxed);
     }
     // Not known when it was not looked up, as under --existing.
-    let inode_numbers_trusted = initial_destination_filesystem
+    let mut inode_numbers_trusted = initial_destination_filesystem
         .as_ref()
-        .is_some_and(|info| info.link_counts_trusted);
+        .is_some_and(|info| info.inode_numbers_trusted);
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
@@ -5554,6 +5701,7 @@ fn run_transfer(
                 private_root = None;
                 dst_initially_missing = false;
                 fresh_destination = false;
+                inode_numbers_trusted = false;
                 container_access = selected_container_access(
                     widen_container,
                     &request_prefix,
@@ -7591,60 +7739,12 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
     )
 }
 
-/// Look the sources up together. If any fails, look fewer up at a time and the
-/// last few one by one: the first problem in argument order can be one that
-/// only shows once the entry is known, as with a selector for another type.
-fn stat_native_selectors<'a>(
-    conn: &mut dyn Conn,
-    mut sources: &'a [Location],
-    mut roots: &[RegisteredSourceRoot],
-    args: &Args,
-    opts: &Opts,
-    mut visit: impl FnMut(&'a Location, Result<Option<Entry>>) -> Result<()>,
-) -> Result<()> {
-    let batch = args.native.interface == Interface::NativeCp
-        && (!opts.src_remote || !opts.dst_remote && !opts.restricted_source)
-        && !opts.inode_preservation.any()
-        && !args.follows_native_source_paths()
-        && sources.len() == roots.len();
-    if !batch {
-        return stat_registered_sources(conn, sources, roots, args, visit);
-    }
-    let mut most = MAX_NAMED_SCANS;
-    while !sources.is_empty() {
-        let mut bytes = 0;
-        let fits = |(source, root): &(&Location, &RegisteredSourceRoot)| {
-            bytes += source_request_bytes(&source.path, Some(&root.selection));
-            bytes <= SOURCE_BATCH_PATH_BYTES
-        };
-        let window = sources.iter().zip(roots).take(most).take_while(fits);
-        let window = window.count().max(1);
-        let (group, rest) = sources.split_at(window);
-        let (registered, rest_roots) = roots.split_at(window);
-        let paths = group.iter().map(|source| source.path.clone()).collect();
-        let selections = registered.iter().map(|root| root.selection.clone());
-        match stat_many_registered(conn, paths, Some(selections.collect()), false) {
-            Ok(entries) => {
-                anyhow::ensure!(
-                    entries.len() == group.len(),
-                    "stat reply count {} does not match request count {}",
-                    entries.len(),
-                    group.len()
-                );
-                for (source, entry) in group.iter().zip(entries) {
-                    visit(source, Ok(entry))?;
-                }
-            }
-            Err(_) if window > crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH => {
-                most = window / 2;
-                continue;
-            }
-            Err(_) => stat_registered_sources(conn, group, registered, args, &mut visit)?,
-        }
-        sources = rest;
-        roots = rest_roots;
-    }
-    Ok(())
+/// The type of the source that registration selected and holds: a directory,
+/// or the exact entry it names.
+fn registered_kind(root: &RegisteredSourceRoot) -> Kind {
+    root.expected_leaf
+        .as_ref()
+        .map_or(Kind::Dir, |leaf| crate::fsops::entry_kind(leaf.file_type))
 }
 
 /// Pipeline a bounded number of lookups, one request per argument. Each
@@ -7892,6 +7992,29 @@ fn destination_filesystem_info(
         // capacity. Absence of the optimization must not block the copy.
         Response::EndpointError(_) | Response::Err(_) => Ok(None),
         other => bail!("unexpected response {other:?}"),
+    }
+}
+
+/// Look the destination up and prepare the directory it is written into, if
+/// the lookup settles which one that is (`Request::PrepareDestination`).
+fn prepare_destination(
+    conn: &mut dyn Conn,
+    root: &[u8],
+    directory: &[u8],
+    symlink_policy: OperatorSymlinkPolicy,
+    require_search: bool,
+) -> Result<PreparedDestination> {
+    match ok(
+        conn.call(Request::PrepareDestination {
+            root: root.to_vec(),
+            directory: directory.to_vec(),
+            symlink_policy,
+            require_search,
+        })?,
+        "inspect placement target",
+    )? {
+        Response::DestinationPrepared(prepared) => Ok(*prepared),
+        other => bail!("unexpected destination inspection response {other:?}"),
     }
 }
 
