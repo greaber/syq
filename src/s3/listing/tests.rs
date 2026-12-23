@@ -1119,8 +1119,6 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
     for (ending, next, complete) in [
         (None, None, true),
         (Some("<IsTruncated>false</IsTruncated>"), None, true),
-        // IsTruncated left out.
-        (Some(""), None, false),
         (
             Some("<IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken>"),
             Some("1"),
@@ -1139,6 +1137,38 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
             assert_eq!(page.complete, complete, "{ending:?}");
         }
     }
+}
+
+/// Every page comes from the store, so no listing gets one that does not say
+/// whether it goes on, unless it asks for what the page shows.
+#[tokio::test]
+async fn a_response_that_does_not_say_whether_it_goes_on_is_an_error() {
+    let served = Served::new(["p/a".to_owned(), "p/b/c".to_owned()], Some(""));
+    let store = S3 {
+        client: served.client(),
+        bucket: "bucket".into(),
+        divides: false,
+    };
+    for delimiter in [false, true] {
+        let read = || store.page("p/", delimiter, None, None);
+        let error = before_deleting(read().await.unwrap_err());
+        assert!(
+            format!("{error:#}").starts_with("nothing was deleted: incomplete S3 listing: "),
+            "{error:#}"
+        );
+        let page = Page::shown(read().await).unwrap();
+        assert_eq!(page.entries.len() + page.prefixes.len(), 2);
+        assert!(page.next.is_none() && !page.complete);
+        assert!(page.ensure_decided().is_err());
+    }
+    // Other failures show nothing.
+    let error = Page::shown(Err(InvalidPagination::new("contradiction").into())).unwrap_err();
+    assert_eq!(
+        before_deleting(error).root_cause().to_string(),
+        "contradiction"
+    );
+    let error = before_deleting(anyhow::anyhow!("another failure"));
+    assert_eq!(format!("{error:#}"), "another failure");
 }
 
 #[tokio::test]
