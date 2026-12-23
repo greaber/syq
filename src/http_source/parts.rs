@@ -688,6 +688,7 @@ impl Plan {
         whole: bool,
         now: Instant,
     ) -> (Vec<Range<u64>>, bool) {
+        self.follow_trial(now);
         let (mut wanted, mut at) = (Vec::new(), bytes.start);
         loop {
             let claimed = self.claim(id, at, bytes.end - at, whole, now);
@@ -838,7 +839,9 @@ impl Plan {
     fn allowed(&self, now: Instant) -> usize {
         let silence = SILENT.max(self.setup * 4);
         let silent = |part: &Part| part.left() > 0 && now - part.heard >= silence;
-        let help = self.limit < self.most && self.parts.values().any(silent);
+        // Not while the server has yet to send a range.
+        let more = self.limit < self.most && (self.ranged || self.limit == 1);
+        let help = more && self.parts.values().any(silent);
         self.limit + usize::from(help)
     }
 
@@ -926,7 +929,6 @@ pub(super) fn download(
         let before = plan.limit;
         let mut pause = POLL;
         plan.recover(now);
-        plan.follow_trial(now);
         // Do not ask for even more while the server has yet to send a range.
         if plan.running > 0 && (plan.ranged || plan.limit == 1) {
             tuner.lower(plan.limit, plan.reached, now);

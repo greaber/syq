@@ -190,7 +190,6 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
         now += STEP;
         let time = zero + seconds(now);
         assert!(now < 1000.0, "{link:?}, {size} bytes: {plan:?}");
-        plan.follow_trial(time);
         if plan.ranged || plan.limit == 1 {
             tuner.lower(plan.limit, plan.reached, time);
             if plan.running > plan.limit {
@@ -318,7 +317,7 @@ impl Comparison {
             };
             let fills = link.rate <= link.each.min(RECEIVE_WINDOW / round_trip);
             for size in SIZES.map(|size| size * MIB) {
-                if fills != fill || size as f64 / link.rate > 30.0 {
+                if fills != fill || size as f64 / link.rate > 60.0 {
                     continue;
                 }
                 let (seconds, twice) = several(&link, size);

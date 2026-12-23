@@ -230,9 +230,8 @@ def check(binary, directory, server):
     assert len(results['limited'][1]) < 40, len(results['limited'][1])
     for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong'):
         whole, ranged, _ = results[name]
-        # Each of up to 15 further connections is refused once, and one that helps after a
-        # silence. A redirect takes two requests.
-        most = 16 * (2 if name in ('moved', 'queried') else 1)
+        # Each of up to 15 further connections is refused once. A redirect takes two requests.
+        most = 15 * (2 if name in ('moved', 'queried') else 1)
         assert len(whole) == 1 and 1 <= len(ranged) <= most, (name, len(whole), len(ranged))
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 4)
     # The first response goes on after its address has expired.

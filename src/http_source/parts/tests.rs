@@ -532,10 +532,9 @@ fn try_out(limit: usize, together: u64) -> usize {
     let joined = start + Duration::from_millis(500);
     plan.arrived(FIRST, 0..MIB, true, joined);
     plan.joined(joined);
-    plan.arrived(other, range, false, joined + TRIED);
     plan.try_out(joined + Duration::from_secs(9));
     assert_eq!(plan.limit, limit);
-    plan.follow_trial(joined);
+    plan.arrived(other, range, false, joined);
     plan.done = together;
     plan.try_out(joined + TRIED / 2);
     assert_eq!(plan.limit, limit);
