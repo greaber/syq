@@ -2296,6 +2296,151 @@ fn final_metadata_requests(t: &Tmp) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// An upload of a few files sends the final metadata of their directories
+/// behind the last of them, without waiting for the reply to these. The
+/// receiver applies that only if it could write them all.
+#[cfg(debug_assertions)]
+#[test]
+fn directories_get_their_metadata_right_behind_a_few_files() {
+    let t = Tmp::new();
+    let directories = ["", "/a", "/a/b", "/c"];
+    let settle = |second: i64| {
+        for (index, directory) in directories.iter().enumerate() {
+            set_mtime(&t.path(&format!("src{directory}")), second + index as i64);
+        }
+    };
+    for directory in directories {
+        for file in 0..3 {
+            write(
+                &t.path(&format!("src{directory}/f{file}")),
+                format!("contents of {directory}/{file}").as_bytes(),
+            );
+        }
+    }
+    fs::set_permissions(t.path("src/a"), fs::Permissions::from_mode(0o750)).unwrap();
+    let rsh = fake_rsh(&t);
+    let copy = |env: &[(&str, &str)]| {
+        let _ = fs::remove_file(t.path("behind"));
+        let output = compat_command()
+            .args(["-a", "--no-progress", "--syq-no-tcp", "-e"])
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args([t.s("src/"), format!("host:{}", t.s("dst/"))])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_METADATA_BEHIND_FILES", t.path("behind"))
+            .envs(env.iter().copied())
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        for directory in directories {
+            let of = |side: &str| fs::metadata(t.path(&format!("{side}{directory}"))).unwrap();
+            let (wanted, found) = (of("src"), of("dst"));
+            assert_eq!(found.mtime(), wanted.mtime(), "{directory}");
+            assert_eq!(found.mode(), wanted.mode(), "{directory}");
+        }
+        fs::read_to_string(t.path("behind")).unwrap_or_default()
+    };
+    settle(1_500_000_000);
+    assert_eq!(copy(&[]), "used\n");
+    // Nothing was sent, so there is nothing to follow.
+    assert_eq!(copy(&[]), "");
+
+    // As many as such a copy can have, which go in several requests.
+    for file in 0..100 {
+        write(&t.path(&format!("src/a/b/more{file}")), &prng(1000, file));
+    }
+    settle(1_505_000_000);
+    assert_eq!(copy(&[]), "used\n");
+
+    // One that is replaced, one with other contents of the same size, and one
+    // with another time only.
+    write(
+        &t.path("src/a/b/f0"),
+        b"longer contents than before, so it is copied whole",
+    );
+    write(&t.path("src/a/f1"), b"contents of /A/1");
+    set_mtime(&t.path("src/a/f1"), 1_600_000_000);
+    set_mtime(&t.path("src/c/f2"), 1_600_000_000);
+    settle(1_510_000_000);
+    assert_eq!(copy(&[]), "used\n");
+    assert_eq!(read(&t.path("dst/a/f1")), b"contents of /A/1");
+
+    // A file that changes as it is read is copied again, after the rest, whose
+    // replies are then not the last.
+    write(&t.path("src/c/new"), b"new");
+    write(&t.path("src/c/changes"), b"old");
+    settle(1_520_000_000);
+    let (ready, resume) = (t.s("ready"), t.s("continue"));
+    let behind = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for("the contents", std::time::Duration::from_secs(30), || {
+                t.path("ready").exists()
+            });
+            fs::write(t.path("src/c/changes"), "changed since").unwrap();
+            set_mtime(&t.path("src/c"), 1_520_000_003);
+            release_confinement_barrier(&t.path("continue"));
+        });
+        copy(&[
+            ("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready),
+            ("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &resume),
+        ])
+    });
+    assert_eq!(behind, "");
+    assert_eq!(read(&t.path("dst/c/changes")), b"changed since");
+
+    // A directory that takes no files once it has its mode.
+    write(&t.path("src/c/f0"), b"changed once more");
+    settle(1_530_000_000);
+    fs::set_permissions(t.path("src/c"), fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(copy(&[]), "used\n");
+    fs::set_permissions(t.path("dst/c"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(t.path("src/c"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `syq mv` can have to look at files again at the end.
+#[cfg(debug_assertions)]
+#[test]
+fn a_directory_stays_searchable_until_the_end() {
+    for (mode, behind) in [(0o500, "used\n"), (0o600, "")] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"contents");
+        fs::create_dir(t.path("src/closed")).unwrap();
+        fs::set_permissions(t.path("src/closed"), fs::Permissions::from_mode(mode)).unwrap();
+        let mapping = [
+            entry_line("closed", "directory", Some("dir")),
+            entry_line("file", "directory/file", Some("file")),
+        ];
+        write(&t.path("mapping"), (mapping.join("\n") + "\n").as_bytes());
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--mapping", &t.s("mapping")])
+            .args(["--copy-metadata=permissions", "--no-tcp", "--rsh"])
+            .arg(fake_rsh(&t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "-C", &t.s("src")])
+            .args(["--to", "fake", "--into", &t.s("dst")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_METADATA_BEHIND_FILES", t.path("behind"))
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(
+            fs::read_to_string(t.path("behind")).unwrap_or_default(),
+            behind,
+            "{mode:o}"
+        );
+        let directory = t.path("dst/directory");
+        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, mode);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read(&directory.join("file")), b"contents");
+    }
+}
+
 /// `count` empty directories `dNNNNN` below `root`, each with its own time.
 #[cfg(debug_assertions)]
 fn timed_directories(t: &Tmp, root: &str, count: i64, first_time: i64) {

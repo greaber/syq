@@ -2290,3 +2290,109 @@ fn input_must_repeat_the_hello_of_the_command_line() {
     );
     assert_eq!(skip(b"hel").unwrap_err().kind(), ErrorKind::UnexpectedEof);
 }
+
+/// Whoever asks for the changes behind its files does not know yet whether
+/// these could be written. If not, they may be sent again, and need their
+/// directory as it is.
+#[test]
+fn changes_that_follow_files_are_only_made_if_these_were_written() {
+    use crate::proto::{flags, Meta, Op, OperatorSymlinkPolicy, SmallPut, TargetCondition};
+    let tree = crate::test_support::tempdir().unwrap();
+    let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || {
+        serve(
+            server.try_clone().unwrap(),
+            server,
+            ServeSession {
+                over_ssh: true,
+                ..ServeSession::new(DescriptorSessionSlot::default())
+            },
+        )
+    });
+    let mut writer = FrameWriter::new(client.try_clone().unwrap(), false);
+    let mut reader = FrameReader::new(client);
+    let mut ask = |request: Request| {
+        writer.write_msg(&request).unwrap();
+        reader.read_msg::<Response>().unwrap()
+    };
+    let hello = ask(Request::Hello {
+        compress: false,
+        debug: false,
+        token: Vec::new(),
+        role: ConnectionRole::Control,
+    });
+    assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
+    let selected = ask(Request::CheckOperatorDirectory {
+        path: bytes(tree.path()),
+        allow_missing: false,
+        symlink_policy: OperatorSymlinkPolicy::Refuse,
+        require_search: false,
+    });
+    let Response::DirectorySelection(Some(root)) = selected else {
+        panic!("{selected:?}");
+    };
+    let anchored = ask(Request::AnchorDestination {
+        expected: Some((root.dev, root.ino)),
+        request_prefix: bytes(tree.path()),
+    });
+    assert!(
+        matches!(anchored, Response::DestinationRegistered(_)),
+        "{anchored:?}"
+    );
+    let meta = |mode| Meta {
+        mode,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+        inode_metadata: None,
+    };
+    let put = |name: &str| {
+        Request::PutSmallBatch(vec![SmallPut {
+            path: bytes(&tree.path().join(name)),
+            copy_id: [1; 16],
+            data: b"new".to_vec(),
+            hash: fsops::content_digest(b"new"),
+            meta: meta(0o600),
+            flags: 0,
+            inplace: false,
+            condition: TargetCondition::Any,
+            replaces: false,
+            scanned: crate::proto::ScannedDestination::Unknown,
+            expected_hash: None,
+        }])
+    };
+    let change = |mode| Request::ApplyAfterFiles {
+        ops: vec![Op::SetMeta {
+            path: bytes(tree.path()),
+            meta: meta(mode),
+            flags: flags::MODE,
+            condition: TargetCondition::Any,
+            directory: true,
+        }],
+    };
+    let mode = || {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(tree.path()).unwrap();
+        metadata.permissions().mode() & 0o7777
+    };
+    let written = ask(put("file"));
+    assert!(written.wrote_every_file(), "{written:?}");
+    let changed = ask(change(0o750));
+    assert!(
+        matches!(&changed, Response::Applied(results) if results[0].is_ok()),
+        "{changed:?}"
+    );
+    assert_eq!(mode(), 0o750);
+    let failed = ask(put("missing/file"));
+    assert!(!failed.wrote_every_file(), "{failed:?}");
+    // A later batch does not make up for it.
+    assert!(ask(put("other")).wrote_every_file());
+    let kept = ask(change(0o700));
+    assert!(matches!(kept, Response::NotApplied), "{kept:?}");
+    assert_eq!(mode(), 0o750);
+    writer.write_msg(&Request::Shutdown).unwrap();
+    drop((writer, reader));
+    served.join().unwrap().unwrap();
+}

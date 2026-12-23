@@ -4,6 +4,7 @@
 use super::*;
 use crate::s3::{
     cancel::{Cancellation, Sleep},
+    outage::{Outage, LIMIT},
     tuning::{Budget, Peers},
 };
 use aws_smithy_runtime_api::client::{
@@ -97,6 +98,15 @@ pub(in crate::s3) fn cancellable(
     service: impl HttpConnector + Clone + 'static,
     cancellation: Arc<Cancellation>,
 ) -> Client {
+    observed(service, cancellation, Arc::default())
+}
+
+/// The same for requests whose failures can stop a batch.
+fn observed(
+    service: impl HttpConnector + Clone + 'static,
+    cancellation: Arc<Cancellation>,
+    outage: Arc<Outage>,
+) -> Client {
     let transport = http_client_fn(move |_, _| SharedHttpConnector::new(service.clone()));
     Client::from_conf(
         aws_sdk_s3::config::Builder::new()
@@ -111,7 +121,7 @@ pub(in crate::s3) fn cancellable(
             .sleep_impl(aws_sdk_s3::config::SharedAsyncSleep::new(Sleep(
                 cancellation.clone(),
             )))
-            .interceptor(ObserveOutage(Arc::default()))
+            .interceptor(ObserveOutage(outage))
             .http_client(crate::s3::cancel::client(transport, cancellation))
             .build(),
     )
@@ -151,6 +161,62 @@ async fn requests_the_sdk_retries_take_turns() {
     // The first 32 arrive at once. Few are refused after that.
     let refused = service.refused.load(Relaxed);
     assert!((28..60).contains(&refused), "{refused}");
+}
+
+/// A service that refuses some requests may accept others. One that fails is down.
+#[tokio::test(start_paused = true)]
+async fn only_failures_that_are_no_refusals_stop_a_batch_at_once() {
+    for (refusal, stops) in [(429, false), (503, false), (500, true)] {
+        let service = Limited {
+            refusal,
+            ..Default::default()
+        };
+        let outage = Arc::new(Outage::new(10));
+        let client = observed(service, Arc::default(), outage.clone());
+        let fail = async || {
+            let head = client.head_object().bucket("bucket").key("key");
+            let once = aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled());
+            assert!(head.customize().config_override(once).send().await.is_err());
+        };
+        let stopped = async || {
+            let stops = tokio::time::timeout(Duration::from_secs(1), outage.stopped());
+            stops.await.is_ok()
+        };
+        for _ in 0..LIMIT {
+            fail().await;
+        }
+        assert_eq!(stopped().await, stops, "{refusal}");
+        if !stops {
+            // Only for so long.
+            tokio::time::sleep(Duration::from_secs(65)).await;
+            fail().await;
+            assert!(stopped().await, "{refusal}");
+        }
+    }
+}
+
+/// A service may limit some kinds of requests only.
+#[tokio::test(start_paused = true)]
+async fn a_slot_knows_what_its_request_does() {
+    let client = client(Limited {
+        refusal: 503,
+        ..Default::default()
+    });
+    let slot = Arc::new(Budget::new(None, None)).acquire().await;
+    macro_rules! kind {
+        ($operation:ident) => {{
+            let request = client.$operation().bucket("bucket").key("key");
+            let once = aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled());
+            let request = request.customize().config_override(once);
+            assert!(slot.run(request.send()).await.is_err());
+            slot.kind()
+        }};
+    }
+    assert_eq!(kind!(head_object), "Head");
+    assert_eq!(kind!(get_object), "Get");
+    assert_eq!(kind!(put_object), "Put");
+    assert_eq!(kind!(create_multipart_upload), "Post");
+    assert_eq!(kind!(delete_object), "Delete");
 }
 
 #[tokio::test(start_paused = true)]
