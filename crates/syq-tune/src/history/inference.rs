@@ -417,7 +417,8 @@ pub(super) fn starting_count(
                 let searches = searches.into_iter().rev();
                 for search in searches.filter(|search| search.counts(default_start)) {
                     if !pooled.runs.is_empty() {
-                        // Newer comparisons began where this search ended.
+                        // Newer comparisons decide. Most of them began where
+                        // this search ended.
                         break 'runs;
                     }
                     let limit = !search.rejected.is_empty();
@@ -654,7 +655,7 @@ impl Search {
     /// Whether storage serves only so few requests at once. Small copies begin
     /// with fewer workers than usual. If more did not pay then, a pause can be
     /// the reason, or files so large that a few workers fill the bandwidth. On
-    /// crowded storage every larger count is slower, and the largest clearly.
+    /// crowded storage even the next count is slower, and the largest clearly.
     fn crowded(&self) -> bool {
         let mut shares = self.rejected.values().map(|rate| rate / self.rate);
         let (fewest, most) = (shares.next(), shares.next_back());

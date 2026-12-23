@@ -2297,49 +2297,61 @@ fn tuning_history_infers_start_from_measurements_and_honors_explicit_controls() 
 
 #[cfg(debug_assertions)]
 #[test]
-fn a_small_update_starts_only_the_learned_workers_that_it_has_files_for() {
-    let t = Tmp::new();
-    let write_all = |seed: u64| {
-        for n in 0..100 {
-            write(&t.path(&format!("source/file-{n}")), &prng(4096, seed + n));
+fn a_small_copy_starts_only_the_learned_workers_that_it_has_files_for() {
+    // An update, and named files for a new directory, whose workers start from
+    // another plan if one file is too large for a batch.
+    for named in [false, true] {
+        let t = Tmp::new();
+        let source = |n: u64| format!("source/file-{n}");
+        let write_all = |seed: u64| {
+            for n in 0..100 {
+                let len = if n == 0 { 100 << 10 } else { 4096 };
+                write(&t.path(&source(n)), &prng(len, seed + n));
+            }
+        };
+        let copy = |named: bool| {
+            let mut command = history_command(&t);
+            command.arg("cp");
+            if named {
+                command.args((0..100).map(|n| t.s(&source(n))));
+                command.args(["--into", &t.s("new")]);
+            } else {
+                command.args(["--srcs-in", &t.s("source"), "--into", &t.s("copy")]);
+            }
+            // However little memory this machine has.
+            command.env("SYQ_TEST_FULL_SSH_CAPACITY", "1");
+            assert_output_ok(&command.arg("--no-progress").run().unwrap());
+        };
+        write_all(0);
+        copy(false);
+        let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+        db.execute("DELETE FROM measurements", []).unwrap();
+        db.execute("UPDATE runs SET eligible=4", []).unwrap();
+        // This copy taught 256 workers.
+        for (sequence, workers, rate) in [
+            (1, 128, 50.0),
+            (2, 128, 50.0),
+            (3, 256, 100.0),
+            (4, 256, 100.0),
+        ] {
+            db.execute(
+                "INSERT INTO measurements VALUES(1,?1,?2,0,?3,2.5,?4,1)",
+                rusqlite::params![sequence, sequence * 2_500_000, workers, rate],
+            )
+            .unwrap();
         }
-    };
-    let copy = || {
-        let mut command = history_command(&t);
-        command.args(["cp", "--srcs-in", &t.s("source"), "--into", &t.s("copy")]);
-        // However little memory this machine has.
-        command.env("SYQ_TEST_FULL_SSH_CAPACITY", "1");
-        assert_output_ok(&command.arg("--no-progress").run().unwrap());
-    };
-    write_all(0);
-    copy();
-    let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
-    db.execute("DELETE FROM measurements", []).unwrap();
-    db.execute("UPDATE runs SET eligible=4", []).unwrap();
-    // This copy taught 256 workers.
-    for (sequence, workers, rate) in [
-        (1, 128, 50.0),
-        (2, 128, 50.0),
-        (3, 256, 100.0),
-        (4, 256, 100.0),
-    ] {
-        db.execute(
-            "INSERT INTO measurements VALUES(1,?1,?2,0,?3,2.5,?4,1)",
-            rusqlite::params![sequence, sequence * 2_500_000, workers, rate],
-        )
-        .unwrap();
+        write_all(1000);
+        copy(named);
+        let workers = |kind: &str| -> i64 {
+            let query = format!(
+                "SELECT json_extract(data,'$.data.workers') FROM events
+                 WHERE run=2 AND json_extract(data,'$.kind')='{kind}'"
+            );
+            db.query_row(&query, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(workers("starting_count"), 256, "named: {named}");
+        assert_eq!(workers("workers_start"), 100, "named: {named}");
     }
-    write_all(1000);
-    copy();
-    let workers = |kind: &str| -> i64 {
-        let query = format!(
-            "SELECT json_extract(data,'$.data.workers') FROM events
-             WHERE run=2 AND json_extract(data,'$.kind')='{kind}'"
-        );
-        db.query_row(&query, [], |row| row.get(0)).unwrap()
-    };
-    assert_eq!(workers("starting_count"), 256);
-    assert_eq!(workers("workers_start"), 100);
 }
 
 #[cfg(debug_assertions)]

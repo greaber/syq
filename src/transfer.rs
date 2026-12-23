@@ -6728,6 +6728,15 @@ fn run_transfer(
     }
     let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
+    // The most workers to start for a complete plan.
+    let planned_start = |files, bytes| {
+        let workers = connections.get();
+        if learned_start.get() && opts.same_host {
+            start_rule(workers).learned_for_small_plan(files, bytes, sched.min_split)
+        } else {
+            workers
+        }
+    };
     if scan_err.is_none() && !st.collision {
         match st.assess_fresh_capacity() {
             Ok(assessment) => fresh_capacity_assessment = assessment,
@@ -6760,7 +6769,7 @@ fn run_transfer(
                     }
                     start_rule(connections.get()).batched(files, bytes)
                 } else {
-                    connections.get()
+                    planned_start(files, bytes)
                 }
             })
         } else {
@@ -6953,14 +6962,9 @@ fn run_transfer(
                             let jobs = sched.jobs.lock().unwrap();
                             jobs.len() == 1
                         };
-                    let rule = start_rule(connections.get());
-                    let most = if learned_start.get() && opts.same_host {
-                        rule.learned_for_small_plan(file_jobs, file_bytes, sched.min_split)
-                    } else {
-                        connections.get()
-                    };
+                    let most = planned_start(file_jobs, file_bytes);
                     let mut initial = if multiplex_small_files {
-                        rule.batched(file_jobs, file_bytes)
+                        start_rule(connections.get()).batched(file_jobs, file_bytes)
                     } else {
                         most
                     };
