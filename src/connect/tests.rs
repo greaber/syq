@@ -138,17 +138,51 @@ fn an_address_that_stops_answering_is_given_up() {
     assert!(began.elapsed() < LONG / 4);
 }
 
-/// One address refuses, and the other one is silent.
+/// One address refuses, and the other one is silent, or runs out of time.
 #[test]
 fn a_reason_is_told_rather_than_the_time() {
     let (first, second) = (address(1, true), address(2, false));
-    let raced = race(&[first, second], Some(NEXT), NEXT, move |address, _| {
-        if address == second {
-            std::thread::sleep(LONG);
-        }
-        Err::<(), _>(refused())
-    });
-    assert!(matches!(raced, Err(Error::Io(_))));
+    for wait in [LONG, NEXT / 2] {
+        let raced = race(&[first, second], Some(NEXT), NEXT, move |address, _| {
+            if address == first {
+                return Err(refused());
+            }
+            std::thread::sleep(wait);
+            Err::<(), _>(Error::Timeout(ureq::Timeout::Connect))
+        });
+        assert!(matches!(raced, Err(Error::Io(_))));
+    }
+}
+
+/// The first address accepts a connection, but no TLS handshake follows. With
+/// one address after another, the second one would never be tried.
+#[test]
+fn hosts_that_need_no_proxy_race_too() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    for exception in ["several.test", "other.test"] {
+        let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+            .host("127.0.0.1")
+            .port(silent.local_addr().unwrap().port())
+            .no_proxy(exception)
+            .build()
+            .unwrap();
+        let config = crate::tls::config_builder()
+            .proxy(Some(proxy))
+            .timeout_connect(Some(NEXT * 2))
+            .build();
+        let agent = agent_with(config, Fixed(vec![silent.local_addr().unwrap(), gone]));
+        let error = agent.get("https://several.test/").call().unwrap_err();
+        let refused = matches!(error, Error::Io(_));
+        assert_eq!(
+            refused,
+            exception == "several.test",
+            "{exception}: {error:?}"
+        );
+    }
 }
 
 /// Two hosts with the same addresses, of which each serves only one.
@@ -198,18 +232,10 @@ fn an_agent_downloads_from_the_address_that_answers() {
             stream.write_all(answer).unwrap();
         }
     });
-    let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
-        .host("127.0.0.1")
-        .port(gone.port())
-        .no_proxy("several.test")
-        .build()
-        .unwrap();
-    for proxy in [None, Some(proxy)] {
-        let config = Config::builder().proxy(proxy).build();
-        let agent = agent_with(config, Fixed(vec![gone, good]));
-        for _ in 0..3 {
-            let mut response = agent.get("http://several.test/").call().unwrap();
-            assert_eq!(response.body_mut().read_to_string().unwrap(), "hi");
-        }
+    let config = Config::builder().proxy(None).build();
+    let agent = agent_with(config, Fixed(vec![gone, good]));
+    for _ in 0..3 {
+        let mut response = agent.get("http://several.test/").call().unwrap();
+        assert_eq!(response.body_mut().read_to_string().unwrap(), "hi");
     }
 }

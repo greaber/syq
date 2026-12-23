@@ -120,7 +120,7 @@ impl Race {
            + 'static {
         let one = self.one.clone();
         let (uri, config) = (details.uri.clone(), details.config.clone());
-        let (request_level, now, timeout) = (details.request_level, details.now, details.timeout);
+        let (request_level, timeout) = (details.request_level, details.timeout);
         let current_time = details.current_time.clone();
         let run_connector = details.run_connector.clone();
         let register_shutdown = details.register_shutdown.clone();
@@ -136,7 +136,8 @@ impl Race {
                 config: &config,
                 request_level,
                 resolver: &resolver,
-                now,
+                // The time that is left counts from here.
+                now: current_time(),
                 timeout,
                 current_time: current_time.clone(),
                 run_connector: run_connector.clone(),
@@ -207,11 +208,13 @@ fn race<T: Send + 'static>(
             }
             Ok((_, Err(error))) => {
                 running -= 1;
-                if running == 0 && waiting.len() == 0 {
-                    return Err(error);
+                // Any other reason says more than that one was silent.
+                if failed.is_none() || !matches!(error, Error::Timeout(_)) {
+                    failed = Some(error);
                 }
-                // It says more than that others were silent.
-                failed = Some(error);
+                if running == 0 && waiting.len() == 0 {
+                    return failed.map_or(Ok(None), Err);
+                }
             }
             Err(_) if left().is_some_and(|left| left.is_zero()) => {
                 return failed.map_or(Ok(None), Err);
