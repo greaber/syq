@@ -95,6 +95,12 @@ requests at once and reduce how much data a failed request has to resend.
 Part size grows when needed to stay within S3's limit of 10,000 parts per
 upload. See [Retries](object-storage.md#retries).
 
+With objects in several parts, syq copies 32 at a time if each has many
+parts, and up to 256 if most have only one or a few. A folder of small files
+with a few larger ones can then take a few hundred megabytes of memory and
+more than a hundred connections. Use `--resource-limits s3-objects=32` for
+less of both.
+
 One object usually has at most 64 parts in progress. When only one to three
 large objects are being copied, they share up to 256 requests instead, as long
 as more requests keep making the copy faster. That can take a few hundred
@@ -153,9 +159,9 @@ With automatic tuning, a small copy between this machine and a server
 usually opens no further connections. One worker copies the files over the
 connection that planned the copy, and `--stats` reports no data connections.
 Small means up to 128 files, of which up to 16 replace existing ones, with a
-few hundred KiB of data at most and less when data would travel over TCP. On
-Linux, copies from or to a network filesystem keep their workers, since each
-file can take a while there.
+few hundred KiB of data at most, and less when uploading over TCP. Copies from
+a network filesystem keep their workers, since each file can take a while
+there, and so do copies to one on Linux.
 
 When a larger copy's data travels over SSH, several workers can share a login
 during the copy. Those of a small update usually do, in either direction, and fewer

@@ -52,10 +52,13 @@ compares [small files](object-storage.md#filesystem-differences) that it
 doesn't remember with the MD5 that a bucket listing shows, instead of asking
 about the object. With
 `--compare hash`, it compares every file whose size matches, downloading any
-object without a stored BLAKE3 hash. Naming another digest uses the stored
-hash only when its algorithm matches. In these copies, digest comparisons and
-`--if-exists=error-if-different` never rely on checksums S3 reports, because
-an S3-compatible service need not have checked them against the data.
+object without a stored BLAKE3 hash. For large objects, that can take hundreds
+of requests and a few hundred megabytes of memory. It counts toward a
+[bandwidth limit](resource-limits.md#bandwidth). Naming another digest uses
+the stored hash only when its algorithm matches. In these copies, digest
+comparisons and `--if-exists=error-if-different` never rely on checksums S3
+reports, because an S3-compatible service need not have checked them against
+the data.
 
 ## Payload checks
 

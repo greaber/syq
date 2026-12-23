@@ -332,11 +332,14 @@ impl Progress {
     /// Start with the first selected file operation.
     /// Retries and reconnects after this point remain part of the transfer.
     pub fn begin_transfer(&self) {
+        self.begin_transfer_at(Instant::now());
+    }
+
+    fn begin_transfer_at(&self, start: Instant) {
         let mut term = self.term.lock().unwrap();
         if self.transfer_start.get().is_none() {
-            let now = Instant::now();
-            let _ = self.transfer_start.set(now);
-            term.samples = VecDeque::from([(now, self.bytes_done.load(Relaxed))]);
+            let _ = self.transfer_start.set(start);
+            term.samples = VecDeque::from([(start, self.bytes_done.load(Relaxed))]);
         }
     }
 
@@ -426,6 +429,13 @@ impl Progress {
         CopyingInterval(self)
     }
 
+    /// `copying_interval` for file work that began at `start`, before it was
+    /// known to be needed.
+    pub fn copying_interval_since(&self, start: Instant) -> CopyingInterval<'_> {
+        self.begin_transfer_at(start);
+        CopyingInterval(self)
+    }
+
     pub fn copying_elapsed_ms(&self) -> Option<u64> {
         // Preserve the tuning-history convention: no measurement until bytes
         // have transferred and at least one file-work operation has completed.
@@ -458,6 +468,15 @@ impl Progress {
             .saturating_sub(self.bytes_done.load(Relaxed))
             .saturating_sub(self.bytes_unchanged.load(Relaxed))
             .saturating_sub(self.bytes_skipped.load(Relaxed))
+    }
+
+    /// Planned files neither copied nor found unchanged so far. Those that were
+    /// skipped still count.
+    pub(crate) fn files_left(&self) -> u64 {
+        self.files_total
+            .load(Relaxed)
+            .saturating_sub(self.files_done.load(Relaxed))
+            .saturating_sub(self.files_unchanged.load(Relaxed))
     }
 
     pub fn add_bytes(&self, n: u64) {

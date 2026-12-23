@@ -189,6 +189,11 @@ jobs:
       - name: Lint every Rust target
         if: needs.scope.outputs.native == 'true'
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # Tests bind-mount directories in a user namespace of their own, which
+      # Ubuntu's AppArmor policy otherwise denies.
+      - name: Allow mounts in user namespaces
+        if: needs.scope.outputs.native == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test native targets
         id: native-tests
         if: needs.scope.outputs.native == 'true'

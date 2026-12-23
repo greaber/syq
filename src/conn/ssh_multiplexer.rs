@@ -6,7 +6,7 @@ pub(crate) struct SshMultiplexer {
     /// signal ends the run; None in persistent mode, where the socket lives
     /// in the shared per-user runtime directory and deliberately outlives
     /// this process.
-    pub(super) _directory: Option<crate::private_broker::SignalCleanedDir>,
+    pub(super) directory: Option<crate::private_broker::SignalCleanedDir>,
     pub(super) path: PathBuf,
     pub(super) domain: Option<crate::persistence::Domain>,
     /// A managed persistence scope keeps its control master alive, so later
@@ -24,6 +24,7 @@ pub(crate) struct SshMultiplexer {
     pub(super) session_pool: bool,
     pub(super) reuse_for_workers: AtomicBool,
     pub(super) workers_rejected: AtomicBool,
+    pub(super) connections: crate::ssh_connect::Connections,
     /// A control session ran when no persistent master was live, so it became
     /// the master, which keeps running after this command.
     pub(super) starting_master: AtomicBool,
@@ -382,20 +383,24 @@ pub(super) fn background_notice(
     format!("persistence keeps {these} running in the background: {list}. `{stop}` stops {them}.")
 }
 
+/// A directory for this run's SSH sockets.
+pub(crate) fn private_ssh_directory() -> Result<crate::private_broker::SignalCleanedDir> {
+    // An operation that cancels gracefully on a signal keeps it; its
+    // directory goes only if something else ends the process on one.
+    if crate::process::signals::operation_cancels_on_signals() {
+        crate::private_broker::SignalCleanedDir::when_signals_are_handled("syq-ssh-")
+    } else {
+        crate::private_broker::SignalCleanedDir::new("syq-ssh-")
+    }
+}
+
 impl SshMultiplexer {
     pub(crate) fn new() -> Result<Self> {
-        // An operation that cancels gracefully on a signal keeps it; its
-        // directory goes only if something else ends the process on one.
-        let directory = if crate::process::signals::operation_cancels_on_signals() {
-            crate::private_broker::SignalCleanedDir::when_signals_are_handled("syq-ssh-")
-        } else {
-            crate::private_broker::SignalCleanedDir::new("syq-ssh-")
-        }
-        .context("create private SSH control directory")?;
+        let directory = private_ssh_directory().context("create private SSH control directory")?;
         let path = directory.path().join("socket");
         crate::persistence::validate_openssh_socket_path(&path)?;
         Ok(Self {
-            _directory: Some(directory),
+            directory: Some(directory),
             path,
             domain: None,
             persistent: false,
@@ -406,6 +411,7 @@ impl SshMultiplexer {
             session_pool: false,
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
+            connections: Default::default(),
             starting_master: AtomicBool::new(false),
         })
     }
@@ -425,7 +431,7 @@ impl SshMultiplexer {
         let domain = scope.domain().clone();
         let global = domain.is_default();
         Ok(Self {
-            _directory: None,
+            directory: None,
             path,
             domain: Some(domain),
             persistent: true,
@@ -436,6 +442,7 @@ impl SshMultiplexer {
             session_pool: ssh.is_none(),
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
+            connections: Default::default(),
             starting_master: AtomicBool::new(false),
         })
     }
@@ -447,7 +454,7 @@ impl SshMultiplexer {
         workers: Option<std::sync::Arc<crate::destination::ssh::workers::Authorization>>,
     ) -> Self {
         Self {
-            _directory: None,
+            directory: None,
             path: control.into(),
             domain: None,
             persistent: true,
@@ -458,6 +465,7 @@ impl SshMultiplexer {
             session_pool: true,
             reuse_for_workers: AtomicBool::new(false),
             workers_rejected: AtomicBool::new(false),
+            connections: Default::default(),
             starting_master: AtomicBool::new(false),
         }
     }

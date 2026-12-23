@@ -123,8 +123,8 @@ If 8 requests in a row still fail, syq stops; rerun the command once the
 service is back. In an upload or a download, one object that the service can't
 store or read doesn't stop the others by itself, however many parts it has.
 
-On a crowded network, a few requests can get stuck at a small part of the
-others' speed. If the copy would end up waiting for one, syq sends it again. A
+A few requests can be much slower than the others, for example on a crowded
+network. If the copy would end up waiting for one, syq sends it again. A
 download goes on from about where it was. An upload starts its part over, or
 its file if that takes only one request, so a copy can send up to an eighth
 more data. The service counts it as another request, which some charge for,
@@ -303,14 +303,20 @@ with one HEAD request for the bucket itself.
   another machine, with the MD5 checksums that most services show in a
   listing. It does so if the files are in memory and yours, and checks the
   others with a request each, as it does with `--copy-metadata`,
-  `--compare hash` or `--compare size`. A file or object with the same contents stays as
-  it is, also when another tool uploaded the object and no file time is stored
-  with it. Some checksums are not of the contents, as after a multipart upload
-  or with some kinds of encryption; syq checks those objects with requests. So
-  it does for files under 4 KiB that don't end with a line break, since they
-  could be the target of a symlink.
+  `--compare hash` or `--compare size`. A file or object with the same
+  contents stays as it is, also when another tool uploaded the object and no
+  file time is stored with it. Some checksums are not of the contents, as
+  after a multipart upload or with some kinds of encryption; syq checks those
+  objects with requests. So it does for files under 4 KiB that don't end with
+  a line break, since they could be the target of a symlink.
 
-  A repeated copy therefore doesn't notice an object that someone else
+  To save time over long distances, a repeated copy of a directory with 500
+  objects or more asks for its directories' listings at the same time. It
+  sends up to one LIST request for each 250 objects, or two where the
+  directories' names have little in common, instead of one for each 1,000.
+  The first repeat of a download on another machine can send up to 30 more.
+
+  Since it goes by the listing, it doesn't notice an object that someone else
   replaces after syq has listed it, or that the listing doesn't show as
   replaced yet; the next copy does. If someone else stores the same contents
   with other metadata within seconds of syq's own upload, later copies can

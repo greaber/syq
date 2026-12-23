@@ -118,6 +118,124 @@ fn request_and_object_ceilings_apply_to_checks_and_transfers_alike() {
     }
 }
 
+/// An object holds no request while it is started or completed, so more
+/// objects are in progress where each has few parts.
+#[test]
+fn objects_in_progress_have_enough_parts_together() {
+    const MIB: u64 = 1 << 20;
+    crate::raise_nofile();
+    // Objects and requests that a batch starts with, and the most objects.
+    let plan = |engine: &Engine, sizes: &[u64]| {
+        let workers = engine.object_workers(sizes.iter().copied()).unwrap();
+        (
+            workers.limit(),
+            engine.tuning.request_limit(),
+            workers.objects,
+        )
+    };
+    let (upload, _temp) = route_engine("upload", &[]);
+    // Two, three, five and seven parts of 16 MiB.
+    for (size, objects) in [
+        (17, 128),
+        (40, 85),
+        (80, 51),
+        (100, 36),
+        (200, 32),
+        (6000, 32),
+    ] {
+        let expected = (objects, 64, objects);
+        assert_eq!(plan(&upload, &[size * MIB; 1000]), expected, "{size}");
+    }
+    // One larger file hardly changes how a batch of others is copied. They are
+    // read ahead of their requests only as far as memory is set aside for it,
+    // which goes by whole chunks.
+    let mut files = [4 * MIB + 1; 400];
+    assert_eq!(plan(&upload, &files), (51, 32, 256));
+    files[7] = 20 * MIB;
+    assert_eq!(plan(&upload, &files), (51, 37, 255));
+    // More of them have parts for as many requests as usual.
+    files[..8].fill(20 * MIB);
+    assert_eq!(plan(&upload, &files), (64, 64, 250));
+    // A large file with a few small ones gets all requests.
+    let mut files = [1024; 41];
+    files[7] = 500 * MIB;
+    assert_eq!(plan(&upload, &files).1, 64);
+    assert_eq!(upload.part_size(500 * MIB), 8 * MIB);
+
+    // The documentation names this for copies that should take less.
+    let (fewer, _temp) = route_engine("upload", &["--resource-limits", "s3-objects=32"]);
+    let mut files = [4 * MIB + 1; 400];
+    files[7] = 20 * MIB;
+    assert_eq!(plan(&fewer, &files), (32, 37, 32));
+
+    // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
+    let (download, _temp) = route_engine("download", &[]);
+    assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
+    let mut files = [4 * MIB; 32];
+    files[7] = 100 * MIB;
+    assert_eq!(plan(&download, &files).1, 32 + 1 + 25);
+
+    // Nearby, objects hardly wait for an answer.
+    for engine in [upload, download] {
+        engine.tuning.observe_control(Duration::from_millis(1));
+        assert_eq!(plan(&engine, &[100 * MIB; 1000]), (32, 64, 32));
+    }
+}
+
+/// Files that are read in full before they are sent take turns for that, unless
+/// the user set how many objects are in progress.
+#[tokio::test]
+async fn whole_files_are_read_in_turn() {
+    let (engine, _temp) = route_engine("upload", &[]);
+    let mut turns = Vec::new();
+    for _ in 0..MULTIPART_OBJECTS {
+        turns.push(engine.turn_to_read_first().await.unwrap().unwrap());
+    }
+    let next = engine.turn_to_read_first();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    let (fixed, _temp) = route_engine("upload", &["--performance-tuning", "s3-objects=40"]);
+    assert!(fixed.turn_to_read_first().await.unwrap().is_none());
+    turns.pop();
+    turns.extend(next.await.unwrap());
+
+    engine.cancelled.store(true, Relaxed);
+    assert!(engine.turn_to_read_first().await.is_err());
+}
+
+/// Where memory or open files are scarce, and between two services, objects of
+/// few parts are in progress in the same number as those of many.
+#[test]
+fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
+    if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
+        return;
+    }
+    let sizes = || std::iter::repeat_n(17u64 << 20, 1000);
+    let objects = |engine: &Engine| engine.object_workers(sizes()).unwrap().objects;
+    crate::raise_nofile();
+    let (mut upload, _temp) = route_engine("upload", &[]);
+    assert_eq!(objects(&upload), 128);
+    let tight = || (512 << 20) - 1;
+    upload.tuning =
+        tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
+    assert_eq!(objects(&upload), MULTIPART_OBJECTS);
+
+    let mut relay = planning_engine(&[]);
+    relay.options.route = Route::Relay {
+        source_bucket: "source".into(),
+    };
+    assert_eq!(objects(&relay), MULTIPART_OBJECTS);
+
+    let (download, _temp) = route_engine("download", &[]);
+    assert_eq!(objects(&download), 85);
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    for descriptors in [1024, 64] {
+        limits.rlim_cur = descriptors;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        assert_eq!(objects(&download), MULTIPART_OBJECTS, "{descriptors}");
+    }
+}
+
 #[test]
 fn tight_uploads_budget_the_chunks_held_from_hashing_to_sending() {
     crate::raise_nofile();
@@ -344,26 +462,34 @@ fn only_files_the_upload_buffers_hold_wait_for_room_in_them() {
     assert_eq!(in_progress(12 << 20), 128);
 }
 
+/// Runs a test of this file again in its own process, where it may lower the
+/// open-file limit without affecting other tests. Returns whether this is that
+/// process.
+fn in_own_process(test: &str) -> bool {
+    const CHILD: &str = "SYQ_TEST_LOW_NOFILE_OBJECT_WORKERS";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let name = format!("s3::transfer::fast::buffer_tests::{test}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    false
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
 /// sockets and opens, only small uploads fail; other copies keep the usual
 /// ceiling.
 #[test]
 fn a_low_open_file_limit_fails_only_small_uploads() {
-    const CHILD: &str = "SYQ_TEST_LOW_NOFILE_OBJECT_WORKERS";
-    if std::env::var_os(CHILD).is_none() {
-        // Only the child lowers its limit; other tests are unaffected.
-        let name =
-            "s3::transfer::fast::buffer_tests::a_low_open_file_limit_fails_only_small_uploads";
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
+    if !in_own_process("a_low_open_file_limit_fails_only_small_uploads") {
         return;
     }
     let mut limits = crate::fsops::nofile_limits().unwrap();
