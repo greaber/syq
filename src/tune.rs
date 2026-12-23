@@ -54,6 +54,10 @@ impl WorkSource for Sched {
         Sched::take_batch_start(self, active)
     }
 
+    fn slow_reads(&self) -> Option<syq_tune::SlowReads> {
+        Sched::slow_reads(self)
+    }
+
     fn needs_worker_capacity(&self) -> bool {
         Sched::needs_worker_capacity(self)
     }
