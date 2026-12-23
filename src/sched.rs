@@ -2715,6 +2715,18 @@ impl Sched {
         self.wake_takers(g, added);
     }
 
+    /// When fewer than two files per worker remain, taking them back
+    /// early can leave a slow connection alone with the last few files.
+    /// Keep filling the ordinary read windows while there is enough work
+    /// in the queue for another doubling.
+    pub fn download_tail(&self, active: usize) -> bool {
+        if active < 2 {
+            return false;
+        }
+        let g = self.inner.lock().unwrap();
+        g.files.len() + g.patches.len() < active.saturating_mul(2)
+    }
+
     /// Take back a streamed patch that the comparison batch `compared_in`
     /// shared and no other worker has taken. That batch still holds the
     /// file, so it is not counted as claimed. A patch left by a batch that
