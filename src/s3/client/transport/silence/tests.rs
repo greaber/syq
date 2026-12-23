@@ -328,20 +328,6 @@ async fn a_connection_shares_the_fate_of_others_if_nothing_is_known() {
     }
 }
 
-/// Nobody may want what a connection brings for a while. That comes first then.
-#[tokio::test(start_paused = true)]
-async fn a_connection_that_nobody_waited_for_is_not_dead_at_once() {
-    let (service, stream) = (Service::new(), Fake::new(System::Packets));
-    let connection = service.connect(&stream);
-    tokio::time::advance(LONG).await;
-    let _new = service.connect(&Fake::new(System::Packets));
-    let waiting = tokio::spawn(until_it_ends(connection, false));
-    sleep(LOOK / 2).await;
-    stream.hear();
-    hears(&stream, LONG).await;
-    assert!(!waiting.is_finished());
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn connected() -> (TokioIo<TcpStream>, std::net::TcpStream) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -376,26 +362,25 @@ async fn linux_tells_since_when_nothing_was_heard() {
     if !crate::test_support::in_own_network(name) {
         return;
     }
-    let owed = |stream: &TokioIo<TcpStream>| match stream.tell() {
-        Told::Packet(ago, _) => ago,
+    let told = |stream: &TokioIo<TcpStream>| match stream.tell() {
+        Told::Packet(ago, sends) => (ago, sends),
         told => panic!("{told:?}"),
     };
-    for waits in [false, true] {
+    for sends in [false, true] {
         let (stream, other_end) = connected().await;
-        assert_eq!(owed(&stream), Duration::ZERO);
-        if waits {
-            let begun = Instant::now();
-            while begun.elapsed() < Duration::from_secs(2) {
-                // An answer may take a moment.
-                assert!(owed(&stream) < Duration::from_millis(500));
-                sleep(Duration::from_millis(20)).await;
-            }
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(2) {
+            let (ago, sends) = told(&stream);
+            // An answer may take a moment.
+            assert!(ago < Duration::from_millis(500) && !sends);
+            sleep(Duration::from_millis(20)).await;
         }
         crate::test_support::drop_all(&other_end);
-        if !waits {
+        if sends {
             stream.inner().try_write(b"part").unwrap();
         }
-        until(|| owed(&stream) > Duration::from_secs(2)).await;
+        until(|| told(&stream).0 > Duration::from_secs(2)).await;
+        assert_eq!(told(&stream).1, sends);
     }
 }
 

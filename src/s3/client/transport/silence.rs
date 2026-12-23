@@ -284,10 +284,8 @@ impl<S: Tell> Listening<S> {
             self.works_again = (worked, worked - self.worked);
         }
         self.worked = worked.max(self.worked);
-        // An answer to the question for a sign of life may take a moment. If nobody
-        // has waited for anything for some time, what came meanwhile is read first.
-        let lately = 2 * look;
-        if ago(latest) < lately || ago(moved) < lately || ago(looked) > lately {
+        // An answer to the question for a sign of life may take a moment.
+        if ago(latest.max(moved)) < 2 * look {
             return false;
         }
         let (again, away) = self.works_again;

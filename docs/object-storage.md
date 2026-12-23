@@ -118,12 +118,14 @@ With the default of 10, one request can keep retrying for several minutes if
 the service stops answering. A request other than an upload counts as failed,
 and is retried, when the service sends nothing for 60 seconds; a copy inside
 the service, or the request that completes a multipart upload, may take 10
-minutes to answer. The service may take any time to answer an upload. But if an
-upload's connection is dead for about a minute while new ones work, for example
-because your computer changed networks, syq sends that part again. A transfer
-that keeps making progress has no time limit. If 8 requests in a row still
-fail, syq stops; rerun the command once the service is back. In an upload or a
-download, one object that the service can't store or read doesn't stop the
+minutes to answer. The service may take any time to answer an upload. But an
+upload's connection can be dead, for example because your computer changed
+networks. When syq hears nothing on it for a minute, but can make a new one, it
+sends that part again. After an outage, it first gives the old connection up to
+two minutes to go on. On a Mac, it can take three minutes until syq notices. A
+transfer that keeps making progress has no time limit. If 8 requests in a row
+still fail, syq stops; rerun the command once the service is back. In an upload
+or a download, one object that the service can't store or read doesn't stop the
 others by itself, however many parts it has.
 
 A few requests can be much slower than the others, for example on a crowded
