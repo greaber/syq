@@ -1436,9 +1436,14 @@ impl FsOps {
         if let Some(declared) = &mut declared {
             declared.declare(patch.len);
         }
-        if self.whole_unit_writes && patch.reuse.last().is_some_and(Option::is_none) {
-            // It carries the new end of the file.
-            clear_end_in_place(target, file, patch.len)?;
+        let writes_end = patch.reuse.last().is_some_and(Option::is_none);
+        if self.whole_unit_writes {
+            if writes_end {
+                clear_end_in_place(target, file, patch.len)?;
+            } else {
+                // The file may have grown since its blocks were checked.
+                reuses_own_end(patch, file.metadata()?.len())?;
+            }
         }
         let written = write_new_blocks(file, patch, self.sparse, &target.label, |_off, _len| {
             #[cfg(debug_assertions)]
@@ -1451,9 +1456,9 @@ impl FsOps {
         writing.bytes(written);
         drop(writing);
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        // It wrote the new end, or reused it from a file that ends there.
+        let written_end = writes_end.then_some(patch.len);
         let current =
-            self.finish_update_length(target, file, file.metadata()?, patch.len, Some(patch.len))?;
+            self.finish_update_length(target, file, file.metadata()?, patch.len, written_end)?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
         if patch.condition != TargetCondition::Any
             || target.root.link_counts_trusted_on(current.dev(), file)

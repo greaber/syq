@@ -12232,3 +12232,58 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
     );
     assert!(ops.destination_root.is_none());
 }
+
+/// Seeding a stage returns the hashes of what the stage holds, also when the
+/// file it is seeded from grows meanwhile: after its last block was read, or
+/// before.
+#[cfg(debug_assertions)]
+#[test]
+fn seeding_from_a_growing_file_hashes_what_the_stage_keeps() {
+    let unit = MIN_HASH_BLOCK_BYTES as usize;
+    for (len, hashed) in [(100, 1), (2 * unit + 100, 2)] {
+        let tree = crate::test_support::tempdir().unwrap();
+        let path = tree.path().join("file");
+        let old: Vec<u8> = (0..len).map(|at| (at % 251 + 1) as u8).collect();
+        fs::write(&path, &old).unwrap();
+        // Held after the first block was read and hashed.
+        let (ready, resume) = (tree.path().join("ready"), tree.path().join("resume"));
+        std::env::set_var("SYQ_TEST_REUSE_READY_FILE", &ready);
+        std::env::set_var("SYQ_TEST_REUSE_CONTINUE_FILE", &resume);
+        let mut ops = destination_ops(tree.path());
+        ops.require_whole_unit_writes();
+        let reply = std::thread::scope(|scope| {
+            let seeding = scope.spawn(|| {
+                ops.handle(&Request::SeedBasis {
+                    path: path_bytes(&path),
+                    copy_id: [7; 16],
+                    len: len as u64,
+                    final_ranges: None,
+                    block: MIN_HASH_BLOCK_BYTES,
+                    attempt: 0,
+                    clone_final: false,
+                })
+            });
+            while !ready.exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut growing = File::options().append(true).open(&path).unwrap();
+            growing.write_all(b"more").unwrap();
+            fs::write(&resume, b"").unwrap();
+            seeding.join().unwrap()
+        });
+        let Response::SeededBasis(basis) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(basis.hashes.len(), hashed);
+        let stage = fs::read_dir(tree.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains(PARTIAL_MARKER))
+            .unwrap();
+        let held = fs::read(stage).unwrap();
+        assert_eq!(held.len(), len);
+        for (hash, block) in basis.hashes.iter().zip(held.chunks(unit)) {
+            assert_eq!(*hash, ops.hash_policy.algorithm.hash(block), "{len}");
+        }
+    }
+}

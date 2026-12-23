@@ -1664,6 +1664,10 @@ impl FsOps {
             };
         #[cfg(not(target_os = "linux"))]
         let cloned = false;
+        if cloned && donor_changed()? {
+            // Before anything is hashed: the hashes tell what the stage keeps.
+            shorten(&output, unit_start(reusable))?;
+        }
         if basis_size.unwrap_or(0) == 0 && !cloned {
             self.preallocate_new_partial(&output, len)?;
         }
@@ -1728,9 +1732,6 @@ impl FsOps {
                     hashes.push(hash);
                 }
             }
-        }
-        if donor_changed()? {
-            shorten(&output, unit_start(reusable))?;
         }
         shorten(&output, len)?;
         ensure_copy_length(&output, len)?;
@@ -3160,10 +3161,14 @@ impl FsOps {
                         }
                         Ok(())
                     };
-                    if ends_short(n as u64, block) {
-                        self.read_end(&file, &metadata, end, read)?;
+                    let ended = if ends_short(n as u64, block) {
+                        self.read_end(&file, &metadata, end, read)?.is_some()
                     } else {
                         read()?;
+                        true
+                    };
+                    if !ended {
+                        got = 0;
                     }
                     reading.bytes(got as u64);
                 }
