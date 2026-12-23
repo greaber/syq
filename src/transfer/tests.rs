@@ -611,6 +611,7 @@ fn pipeline_worker(
         capacity: Default::default(),
         ssh_channels: Default::default(),
         hash_policy: Default::default(),
+        listed_contents: Default::default(),
         mapping_metadata: Default::default(),
         mapping_expected_hashes: Default::default(),
         hardlink_expected_hashes: Default::default(),
@@ -703,6 +704,8 @@ fn pipeline_worker(
         lent: None,
         cached_clone_staging: false,
         fast_batch_files: 1,
+        one_request: false,
+        answered: std::time::Instant::now(),
         batch_budget: WorkBudget::default(),
         sharing: None,
         range_budget: None,
@@ -785,6 +788,27 @@ fn a_move_tells_two_local_filesystems_apart() {
             .collect::<std::collections::HashSet<_>>()
             .into();
         let case = format!("{moving} {same_host} {local:?}");
+        // The copy can have replaced a link of a symlink in between.
+        let link = |entry: &Entry, target: &str| Entry {
+            kind: Kind::Symlink,
+            link: Some(target.into()),
+            ..entry.clone()
+        };
+        let relinked = |target| Entry {
+            ctime: source.ctime + 1,
+            nlink: source.nlink + 1,
+            ..link(&elsewhere, target)
+        };
+        if moving {
+            let symlink = link(&source, "a");
+            assert_eq!(
+                opts.is_itself_relinked(&symlink, &relinked("a")),
+                itself,
+                "{case}"
+            );
+            assert!(!opts.is_itself_relinked(&symlink, &relinked("b")), "{case}");
+            assert!(!opts.is_itself_relinked(&source, &relinked("a")), "{case}");
+        }
         assert_eq!(opts.is_itself(&source, &elsewhere), itself, "{case}");
         assert_eq!(
             opts.is_itself(&source, &source),
@@ -3150,6 +3174,243 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
         assert_eq!(worker.progress.files_done.load(Relaxed), 130);
         sched.complete_fast_batch(batch.len());
         assert!(sched.finished());
+    }
+}
+
+#[test]
+fn replies_tell_how_many_workers_a_directory_can_use() {
+    use std::time::{Duration, Instant};
+    const LONG: Duration = Duration::from_secs(3600);
+    let millis = Duration::from_millis;
+    // How long the receiver stands in line for the directory, how long it is
+    // busy elsewhere, and how long it says that it held the directory.
+    for (waits, works, held, all) in [
+        (millis(0), millis(30), Some(LONG), false),
+        (millis(0), millis(30), Some(Duration::from_nanos(1)), true),
+        // Time in line does not speak for more workers.
+        (millis(400), millis(0), Some(millis(200)), false),
+        // It may not say, as with hard links.
+        (millis(0), millis(30), None, false),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, true);
+        sched.release_preflighted_work();
+        for i in 0..80 {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(32),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new(move |request| {
+                let Request::PutSmallBatch(puts) = request else {
+                    panic!("unexpected request {request:?}")
+                };
+                let asked = Instant::now();
+                std::thread::sleep(waits);
+                let waited = asked.elapsed();
+                std::thread::sleep(works);
+                let results = vec![Ok(Applied::Done); puts.len()];
+                match held {
+                    Some(held) => {
+                        let turns = crate::proto::DirectoryTurns { waited, held };
+                        Response::AppliedInTurns(results, turns)
+                    }
+                    None => Response::Applied(results),
+                }
+            })),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        worker.fast_batch_files = 8;
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(worker.progress.files_done.load(Relaxed), 8);
+        // The worker is done with its batch, so its place is free.
+        let taken = std::iter::from_fn(|| sched.try_next()).count();
+        assert_eq!(
+            taken,
+            if all { 72 } else { 1 },
+            "{waits:?} {works:?} {held:?}"
+        );
+    }
+}
+
+#[test]
+fn requests_to_a_slow_destination_hold_what_it_does_at_once() {
+    use std::time::Duration;
+    for (reads_fast, busy, expected) in [
+        (true, true, vec![12]),
+        // They can grow from there.
+        (true, false, vec![8, 8, 16, 8]),
+        (false, false, vec![1, 4, 16, 19]),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, reads_fast);
+        let second = Duration::from_secs(1);
+        sched.note_directory_turns(8, second * if busy { 1 } else { 9 }, second);
+        sched.release_preflighted_work();
+        // The last few files of a directory go together.
+        for i in 0..if busy { 12 } else { 40 } {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        let endpoint = || {
+            Arc::new(Mutex::new(PipelineState {
+                synchronous: true,
+                auto_small_size: Some(32),
+                ..Default::default()
+            }))
+        };
+        let (src, dst) = (endpoint(), endpoint());
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        worker.fast_batch_files = 2048;
+        if busy {
+            worker.gate = Gate::new(2);
+        }
+        // As after a request that took long.
+        worker.batch_budget.start_with_one_file();
+        worker.process_item(sched.next()).unwrap();
+        let sizes: Vec<usize> = (dst.lock().unwrap().requests.iter())
+            .filter_map(|request| match request {
+                Request::PutSmallBatch(puts) => Some(puts.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, expected, "reads_fast={reads_fast} busy={busy}");
+    }
+}
+
+#[test]
+fn only_whole_files_count_as_changes_to_their_directory() {
+    for (whole, room) in [(true, false), (false, true)] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, true);
+        sched.release_preflighted_work();
+        for i in 0..40 {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        // The others were tried before, and are copied one by one.
+        for i in 1..40 {
+            sched.jobs.lock().unwrap()[i].attempt = 1;
+        }
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(32),
+            ..Default::default()
+        }));
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new({
+                let (sched, found) = (sched.clone(), found.clone());
+                move |request| {
+                    // Another worker looks for work meanwhile.
+                    let item = sched.try_next();
+                    found.lock().unwrap().push(item.is_some());
+                    item.into_iter()
+                        .for_each(|item| sched.return_unstarted(item));
+                    match request {
+                        Request::PutSmallBatch(puts) => {
+                            Response::Applied(vec![Ok(Applied::Done); puts.len()])
+                        }
+                        _ => Response::Err("denied".into()),
+                    }
+                }
+            })),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        if !whole {
+            opts.tuning.copy_path = Some(crate::transfer_tuning::CopyPath::Ranges);
+        }
+        worker.gate = Gate::new(2);
+        worker.fast_batch_files = 64;
+        worker.process_item(sched.next()).unwrap();
+        let found = found.lock().unwrap();
+        assert_eq!(found[0], room, "whole={whole}");
+        // The worker leaves room as soon as it copies the others.
+        assert!(!whole || found.len() > 1);
+        assert!(found[1..].iter().all(|&room| room), "{found:?}");
+    }
+}
+
+/// Real workers copy files that were changed since the scan. Each hands its
+/// first file back while it is still in the directory, and others take it.
+#[test]
+fn no_worker_stays_counted_when_files_change_during_the_copy() {
+    // A failed assertion ends the copy instead of stalling it.
+    struct Stop(Arc<Sched>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.abort();
+            }
+        }
+    }
+    let changed = |read: &SmallRead| {
+        let data = vec![42; read.len as usize];
+        let mut entry = pipeline_job(&read.path, 32).data.entry.to_entry();
+        entry.mtime += 7;
+        Ok(SmallBlock {
+            source: Some(entry),
+            hash: content_digest(&data),
+            data,
+        })
+    };
+    for _ in 0..20 {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, false);
+        for i in 0..64 {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        sched.scan_done();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let _stop = Stop(sched.clone());
+                    let endpoint = |answer: Box<dyn FnMut(Request) -> Response + Send>| {
+                        Arc::new(Mutex::new(PipelineState {
+                            synchronous: true,
+                            answer: Some(answer),
+                            ..Default::default()
+                        }))
+                    };
+                    let src = endpoint(Box::new(move |request| match request {
+                        Request::ReadSmallBatch(reads) => {
+                            Response::SmallBlocks(reads.iter().map(changed).collect())
+                        }
+                        other => panic!("unexpected request {other:?}"),
+                    }));
+                    let dst = endpoint(Box::new(|_| Response::Err("denied".into())));
+                    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+                    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+                    (opts.same_host, opts.block) = (true, 4 << 20);
+                    worker.gate = Gate::new(8);
+                    worker.fast_batch_files = 8;
+                    loop {
+                        match sched.next() {
+                            Item::Exit => break,
+                            Item::File(idx) if worker.job(idx).attempt == 0 => {
+                                worker.process_item(Item::File(idx)).unwrap()
+                            }
+                            Item::File(idx) => {
+                                // Copied by itself the second time.
+                                drop(sched.in_directory(idx));
+                                assert!(sched.ranges_ready(idx, Vec::new()).is_none());
+                            }
+                            _ => panic!("unexpected work"),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(sched.workers_in_directories(), 0);
     }
 }
 

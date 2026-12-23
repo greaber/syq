@@ -109,6 +109,17 @@ impl Opts {
             && same_file(self.same_host, source, destination)
     }
 
+    /// Whether a symlink or special file of a move is what was `found` at its
+    /// destination, but for its change time and number of links: the copy can have
+    /// replaced a link of it, and so changed both. Hard links of these are too rare
+    /// for another one with the same number to have such.
+    pub(super) fn is_itself_relinked(&self, source: &Entry, found: &Entry) -> bool {
+        source.nlink != found.nlink
+            && (source.ino, source.kind, source.rdev) == (found.ino, found.kind, found.rdev)
+            && source.link == found.link
+            && !self.are_apart(source.dev, found.dev)
+    }
+
     /// Whether these are the devices of two local filesystems, which hold nothing
     /// together. But they can number what they hold alike, and two directories
     /// can have been made at one time.
@@ -151,8 +162,9 @@ impl Opts {
     ///
     /// What was there with the file's inode number can be the file itself, even if
     /// `is_itself` said no: something can have changed the file before that was
-    /// looked at, as the copy does by replacing a link of it, or an NFS client can
-    /// still have shown an older change time. So look again at the end.
+    /// looked at, as the copy does by replacing a link of it. So look again at the
+    /// end. An NFS client that then shows the present state helps as well, but it
+    /// can show the old one for a minute.
     pub(super) fn moved_file(
         &self,
         progress: &crate::progress::Progress,
@@ -163,7 +175,7 @@ impl Opts {
         found: Option<(u64, u64)>,
     ) {
         let doubtful = |(dev, ino)| ino == source.1 && !self.are_apart(source.0, dev);
-        if self.moving && found.is_some_and(doubtful) {
+        if found.is_some_and(doubtful) {
             let (from, to) = ends();
             let mut files = self.doubtful.lock().unwrap();
             files.push((path, from, to, source));
@@ -178,8 +190,6 @@ impl Opts {
     }
 
     /// Tell of those of the `doubtful` files that are not their own destinations.
-    /// Each was read since it was first looked for there, so that the end shows its
-    /// present state by now.
     pub(super) fn tell_of_doubtful_files(
         &self,
         progress: &crate::progress::Progress,

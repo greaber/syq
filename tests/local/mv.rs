@@ -2418,6 +2418,9 @@ fn mv_keeps_its_own_destination_on_a_server_after_changing_it() {
         let output = remote_verb(&t, &[&args[..], &ends].concat()).run().unwrap();
         let said = format!("{kind}: {}", stderr_of(&output));
         assert!(fs::symlink_metadata(t.path("tree/it")).is_ok(), "{said}");
+        if kind == "file" {
+            assert_eq!(read(&t.path("tree/it")), b"file", "{said}");
+        }
         assert!(
             said.contains("tree/it") || said.contains("skipping it"),
             "{said}"

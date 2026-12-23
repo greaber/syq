@@ -82,7 +82,9 @@ impl BatchReceipts {
             Response::PublishedBatch(results) if results.len() == sizes.len() => {
                 totals(&sizes, results.iter().map(Result::is_ok))
             }
-            Response::Applied(errors) if errors.len() == sizes.len() => {
+            Response::Applied(errors) | Response::AppliedInTurns(errors, _)
+                if errors.len() == sizes.len() =>
+            {
                 totals(&sizes, errors.iter().map(Result::is_ok))
             }
             // Invalid or rejected replies are still consumed by the worker,

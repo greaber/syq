@@ -635,14 +635,16 @@ impl Root {
 
     /// Whether replacing files beneath this root is bounded per filesystem.
     /// XFS frees inodes per allocation group and replaced files faster with
-    /// every worker; the bound would cost it up to a fifth. Every other
-    /// filesystem is bounded: the collapse it prevents on ext4 costs more than
-    /// double, and no other measured filesystem lost anything to it.
+    /// every worker; the bound would cost it up to a fifth. On a network
+    /// filesystem each replacement waits a round trip, so that the bound would
+    /// keep most directories idle. Every other filesystem is bounded: the
+    /// collapse it prevents on ext4 costs more than double, and no other
+    /// measured filesystem lost anything to it.
     #[cfg(any(target_os = "linux", test))]
     fn bounds_replacement(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.type_facts().bounds_replacement
+            self.type_facts().bounds_replacement && !self.on_network_file_system()
         }
         #[cfg(not(target_os = "linux"))]
         false
@@ -1018,7 +1020,7 @@ impl Root {
         let (_parents, _) = path.leaf()?;
         Ok(MutationTurn {
             #[cfg(any(target_os = "linux", test))]
-            _turn: directory_gate::turn(self.identity, _parents),
+            _turn: directory_gate::turn(self.identity, _parents, self.on_network_file_system()),
         })
     }
 
