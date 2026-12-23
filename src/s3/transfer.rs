@@ -2093,8 +2093,8 @@ impl Engine {
             && !super::checksum::plain_http(self.options.endpoint.as_deref());
         // Comparing with a checksum of the service takes a read of its own, which
         // most often finds that there is nothing to send. A file that differs
-        // is read again as it is sent. Where the object has a stored hash, the
-        // one to compare is also the one to store.
+        // is read again as it is sent. Where the object has a stored hash, one
+        // read finds that and the one to store.
         let of_service = stored_hash.is_some()
             && comparable
                 .and_then(|object| object.metadata.as_ref()?.hash.as_ref())
