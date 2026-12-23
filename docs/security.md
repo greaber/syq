@@ -402,8 +402,9 @@ after the command ends, so that commands in a loop don't each log in. The next
 command uses it only if it would log in to the same account with the same SSH
 settings and the same agent. For those five seconds, your processes can use the
 connection as described above. If your SSH settings forward your agent, the
-server can use it for as long as commands keep the connection open. Port
-forwards in your SSH configuration don't apply to such a connection.
+server can use it until the connection closes. A server that keeps using the
+agent can hold the connection open longer, with or without these five seconds.
+Port forwards in your SSH configuration don't apply to such a connection.
 
 A connection through a jump host or another proxy closes with its command. So
 does one made with SSH debug output, with an `--rsh` command that asks for port

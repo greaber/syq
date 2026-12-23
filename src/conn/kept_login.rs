@@ -214,10 +214,10 @@ pub(super) fn key(rsh: &[String], config: &str) -> Option<String> {
             add(&agent.ino().to_be_bytes());
         }
     }
-    // Who the user is for Kerberos.
-    add(std::env::var_os("KRB5CCNAME")
-        .unwrap_or_default()
-        .as_bytes());
+    // Who the user is for Kerberos, and the display that a login forwards.
+    for name in ["KRB5CCNAME", "DISPLAY"] {
+        add(std::env::var_os(name).unwrap_or_default().as_bytes());
+    }
     Some(
         hasher.finalize()[..16]
             .iter()

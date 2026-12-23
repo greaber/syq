@@ -151,6 +151,7 @@ connecttimeout none
             .env("SYQ_NO_UPDATE_CHECK", "1")
             .env("SYQ_TEST_SSH_SCRIPT", "1")
             .env_remove("SSH_AUTH_SOCK")
+            .env_remove("DISPLAY")
             .current_dir(self.t.path(""));
         command
     }
@@ -223,6 +224,11 @@ fn a_command_with_other_settings_logs_in_itself() {
     assert_eq!(agent("agent1"), [KEPT]);
     assert_eq!(agent("agent2"), [KEPT]);
     assert_eq!(agent("agent1"), ["joins"]);
+    // OpenSSH forwards the display that the login was made with.
+    let display = server.copy(|syq| {
+        syq.env("DISPLAY", ":7");
+    });
+    assert_eq!(display, [KEPT]);
     server.configure("user bob");
     assert_eq!(server.copy(|_| ()), [KEPT]);
     // A link that leads to another agent than before.
