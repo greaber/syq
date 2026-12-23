@@ -3,6 +3,7 @@
 use crate::read_ahead::ADVICE_BYTES;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
 
 /// Try the exact planned range before scheduling any physical source reads.
 /// Both descriptors have already passed the local copy's identity checks.
@@ -35,17 +36,10 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     if length == 0 {
         return Ok(0);
     }
-    // No filesystem shares a single byte, so this is refused as invalid. Any
-    // other error means that these two files cannot share, and then nothing
-    // should be read for them.
-    match share_range(source, destination, 1, 1) {
-        Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => return Err(error),
-        _ => {}
-    }
     // OCFS2 shares whole clusters, even if the range that the kernel compared
     // ends inside one. The rest of that cluster would be replaced unseen. An
     // overlay does not show whether its files are on OCFS2.
-    let filesystem = syq_rooted::fs_caps::file_system_of(destination)?.magic();
+    let filesystem = file_system_of(destination)?.magic();
     if [
         libc::OCFS2_SUPER_MAGIC as u32,
         libc::OVERLAYFS_SUPER_MAGIC as u32,
@@ -54,6 +48,17 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     {
         return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
     }
+    // See whether the kernel refuses these two files, before anything is read
+    // for them. No filesystem shares a single byte, so that is invalid at
+    // best. Btrfs would first write out the start of a new file by itself. It
+    // can always share within one filesystem, which an empty range shows.
+    let trial = u64::from(filesystem != BTRFS_SUPER_MAGIC);
+    match share_range(source, destination, trial, trial) {
+        Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => return Err(error),
+        _ => {}
+    }
+    // Others may not say which device a place is on.
+    let exact_places = [XFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC].contains(&filesystem);
     let mut off = 0;
     let mut shared = 0;
     let mut next = FIRST;
@@ -63,7 +68,7 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
         // Look once for each of these ranges, and only after the kernel has
         // compared something, which shows that both files are on one
         // filesystem. Otherwise places on disk say nothing about each other.
-        if off > 0 && looked < end {
+        if exact_places && off > 0 && looked < end {
             looked = end;
             if share_extents(source, destination, off, end - off) {
                 shared += end - off;
@@ -162,7 +167,9 @@ fn share_range(
             return Err(error);
         }
         return match range.status {
-            0 if (1..=length).contains(&range.bytes_deduped) => Ok(Some(range.bytes_deduped)),
+            0 if (length.min(1)..=length).contains(&range.bytes_deduped) => {
+                Ok(Some(range.bytes_deduped))
+            }
             1 => Ok(None), // FILE_DEDUPE_RANGE_DIFFERS
             status if status < 0 => Err(io::Error::from_raw_os_error(-status)),
             _ => Err(io::Error::other("invalid FIDEDUPERANGE result")),
