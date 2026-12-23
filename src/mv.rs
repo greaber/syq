@@ -273,63 +273,53 @@ fn id(metadata: RootMetadata) -> Id {
     (metadata.dev, metadata.ino)
 }
 
-/// Pass `directory` and the directories above it to `each`, by identity,
-/// until it returns false. Climbing stops early where a parent cannot be
-/// opened.
-fn climb(directory: &File, mut each: impl FnMut(Id) -> bool) {
-    let Ok(mut current) = directory.try_clone() else {
-        return;
-    };
-    while let Ok(metadata) = crate::rooted::metadata_at(current.as_raw_fd(), c".") {
-        if !each(id(metadata)) {
-            return;
-        }
-        match crate::rooted::open_operator_directory_at(&current, b"..") {
-            Ok(parent) => current = parent,
-            Err(_) => return,
-        }
-    }
-}
-
 /// The directories from `directory` up to `/`, by identity; the first is
-/// `directory` itself.
+/// `directory` itself. Climbing stops early where a parent cannot be opened.
 fn ancestry(directory: &File) -> Vec<Id> {
     let mut ids = Vec::new();
-    climb(directory, |id| {
+    let Ok(mut current) = directory.try_clone() else {
+        return ids;
+    };
+    loop {
+        let Ok(metadata) = crate::rooted::metadata_at(current.as_raw_fd(), c".") else {
+            break;
+        };
         // `/` is its own parent.
-        if ids.last() == Some(&id) || ids.len() >= 4096 {
-            return false;
+        if ids.last() == Some(&id(metadata)) || ids.len() >= 4096 {
+            break;
         }
-        ids.push(id);
-        true
-    });
+        ids.push(id(metadata));
+        match crate::rooted::open_operator_directory_at(&current, b"..") {
+            Ok(parent) => current = parent,
+            Err(_) => break,
+        }
+    }
     ids
 }
 
 /// A directory that holds sources, opened once for all of them.
 struct Parent {
     directory: File,
-    id: Id,
     mount: Option<u64>,
 }
 
 impl Parent {
-    fn new(directory: File, id: Id) -> Arc<Self> {
+    fn new(directory: File) -> Arc<Self> {
         let mount = mount(&directory);
-        Arc::new(Self {
-            directory,
-            id,
-            mount,
-        })
+        Arc::new(Self { directory, mount })
     }
 }
 
 /// A source's final component, not followed, as `syq rm` selects it.
 struct Source {
-    /// The directory holding it and its name there, or None when the path
-    /// ended at its base, such as `.`.
-    entry: Option<(Arc<Parent>, CString)>,
     metadata: RootMetadata,
+    /// Its name in the directory that holds it, empty when the path ended at
+    /// its base, such as `.`.
+    name: CString,
+    /// The directories above it, nearest first.
+    above: Arc<Vec<Id>>,
+    /// The directory holding it, unless its contents are selected.
+    parent: Option<Arc<Parent>>,
     /// With `--srcs-in`, the directory itself and the names it holds, or
     /// None where it cannot be read.
     contents: Option<(Arc<Parent>, Vec<Vec<u8>>)>,
@@ -475,7 +465,7 @@ impl<'a> Local<'a> {
         }
     }
 
-    /// Find every source, in order. Sources in one directory share its
+    /// Find every source, in order. Named sources in one directory share its
     /// resolution, which costs several calls for every component of a path,
     /// and its descriptor. None where the copy decides what the path means
     /// or reports it.
@@ -485,7 +475,7 @@ impl<'a> Local<'a> {
             .iter()
             .map(|source| (expand(&source.path), source.copies_contents()))
             .collect();
-        // The directory part of each path that ends in a name.
+        // The directory part of a named source's path, and its last name.
         let split = |path: &[u8]| {
             let name = crate::cli::native_basename(path)?.len();
             let (parent, name) = path.split_at(path.len() - name);
@@ -495,81 +485,77 @@ impl<'a> Local<'a> {
         let mut known = HashSet::new();
         let parents: Vec<_> = paths
             .iter()
+            .filter(|(_, contents)| !contents)
             .filter_map(|(path, _)| split(path))
             .filter(|(parent, _)| known.insert(parent.clone()))
             .map(|(parent, _)| parent)
             .collect();
+        // Each is climbed by itself: a directory that is mounted in two
+        // places has one identity and different directories above it.
         let resolved = crate::fsops::look_up_scoped(&parents, |path| {
             match self.resolve(path, OperatorFinalComponent::Directory)? {
                 PinnedPath::Directory(found) => {
-                    let id = id(found.metadata());
                     let (directory, _) = found.into_parts();
-                    Some(Parent::new(directory, id))
+                    let above = Arc::new(ancestry(&directory));
+                    Some((Parent::new(directory), above))
                 }
                 _ => None,
             }
         });
         let parents: HashMap<_, _> = parents.into_iter().zip(resolved).collect();
         crate::fsops::look_up_scoped(&paths, |(path, contents)| {
-            let (entry, metadata, directory) = if let Some((parent, name)) = split(path) {
-                let parent = parents.get(&parent)?.clone()?;
-                let metadata =
-                    crate::rooted::metadata_at(parent.directory.as_raw_fd(), &name).ok()?;
-                (Some((parent, name)), metadata, None)
-            } else {
-                let last = OperatorFinalComponent::UnpinnedEntry {
-                    follow_symlink: false,
-                };
-                let shared = |parent: File| {
-                    let id = id(crate::rooted::metadata_at(parent.as_raw_fd(), c".").ok()?);
-                    Some(Parent::new(parent, id))
-                };
-                match self.resolve(path, last)? {
-                    PinnedPath::Leaf(leaf) => {
-                        let (parent, name, metadata, _) = leaf.into_parts();
-                        (Some((shared(parent)?, name)), metadata, None)
-                    }
-                    PinnedPath::Directory(found) => {
-                        let metadata = found.metadata();
-                        let (directory, entry) = found.into_parts();
-                        let entry = match entry {
-                            Some(entry) => {
-                                let (parent, name, _, _) = entry.into_parts();
-                                Some((shared(parent)?, name))
-                            }
-                            None => None,
-                        };
-                        (entry, metadata, Some(directory))
-                    }
-                    _ => return None,
-                }
+            let named = if *contents { None } else { split(path) };
+            let Some((parent, name)) = named else {
+                return self.find_whole(path, *contents);
             };
-            let contents = (*contents && metadata.is_dir())
-                .then(|| {
-                    let directory = match (directory, &entry) {
-                        (Some(directory), _) => directory,
-                        (None, Some((parent, name))) => crate::rooted::open_operator_directory_at(
-                            &parent.directory,
-                            name.to_bytes(),
-                        )
-                        .ok()?,
-                        (None, None) => return None,
-                    };
-                    let id = id(metadata);
-                    // Not a directory that took the name since.
-                    let opened = crate::rooted::metadata_at(directory.as_raw_fd(), c".").ok()?;
-                    if self::id(opened) != id {
-                        return None;
-                    }
-                    let names = list_directory(&directory).ok()?;
-                    Some((Parent::new(directory, id), names))
-                })
-                .flatten();
+            let (parent, above) = parents.get(&parent)?.clone()?;
+            let metadata = crate::rooted::metadata_at(parent.directory.as_raw_fd(), &name).ok()?;
             Some(Source {
-                entry,
                 metadata,
-                contents,
+                name,
+                above,
+                parent: Some(parent),
+                contents: None,
             })
+        })
+    }
+
+    /// Find a source whose contents are selected, or whose path does not end
+    /// in a name.
+    fn find_whole(&self, path: &[u8], contents: bool) -> Option<Source> {
+        let last = OperatorFinalComponent::UnpinnedEntry {
+            follow_symlink: false,
+        };
+        let (metadata, entry, directory) = match self.resolve(path, last)? {
+            PinnedPath::Leaf(leaf) => (leaf.metadata(), Some(leaf), None),
+            PinnedPath::Directory(found) => {
+                let metadata = found.metadata();
+                let (directory, entry) = found.into_parts();
+                (metadata, entry, Some(directory))
+            }
+            _ => return None,
+        };
+        let (above, name) = match (entry, &directory) {
+            (Some(entry), _) => {
+                let (parent, name, _, _) = entry.into_parts();
+                (ancestry(&parent), name)
+            }
+            (None, Some(directory)) => {
+                let above = ancestry(directory).into_iter().skip(1).collect();
+                (above, CString::default())
+            }
+            (None, None) => return None,
+        };
+        let contents = directory.filter(|_| contents).and_then(|directory| {
+            let names = list_directory(&directory).ok()?;
+            Some((Parent::new(directory), names))
+        });
+        Some(Source {
+            metadata,
+            name,
+            above: Arc::new(above),
+            parent: None,
+            contents,
         })
     }
 
@@ -689,36 +675,19 @@ impl<'a> Local<'a> {
             if let Some((_, inside)) = &found.contents {
                 names.extend(inside.iter().cloned());
             }
-            let (parent, name) = match &found.entry {
-                Some((parent, name)) => {
-                    if !source.copies_contents() {
-                        if let Some(name) = crate::cli::native_basename(&source.path) {
-                            names.push(name.to_vec());
-                        }
-                    }
-                    // Whatever is above a directory that an earlier source
-                    // is beneath was recorded for that one.
-                    climb(&parent.directory, |ancestor| {
-                        let new = !containing.contains_key(&ancestor);
-                        containing.entry(ancestor).or_insert(index);
-                        new
-                    });
-                    (Some(parent.id), name.to_bytes().to_vec())
+            if !source.copies_contents() {
+                if let Some(name) = crate::cli::native_basename(&source.path) {
+                    names.push(name.to_vec());
                 }
-                // The path ended at its base, such as `.`.
-                None => {
-                    let above = self.above_base(&source.path);
-                    for ancestor in &above {
-                        containing.entry(*ancestor).or_insert(index);
-                    }
-                    (above.first().copied(), Vec::new())
-                }
-            };
+            }
+            for ancestor in found.above.iter() {
+                containing.entry(*ancestor).or_insert(index);
+            }
             roots.push(Root {
                 id: id(found.metadata),
                 label: path,
-                parent,
-                name,
+                parent: found.above.first().copied(),
+                name: found.name.to_bytes().to_vec(),
                 contents: source.copies_contents(),
             });
         }
@@ -858,20 +827,6 @@ impl<'a> Local<'a> {
         Ok(checked)
     }
 
-    /// The directories above a source path that ends at its base, such as
-    /// `.`, nearest first.
-    fn above_base(&self, path: &[u8]) -> Vec<Id> {
-        let last = OperatorFinalComponent::Directory;
-        match self.resolve(&expand(path), last) {
-            Some(PinnedPath::Directory(directory)) => {
-                let mut above = ancestry(&directory.into_parts().0);
-                above.drain(..above.len().min(1));
-                above
-            }
-            _ => Vec::new(),
-        }
-    }
-
     /// Whether the paths given still lead to the other sources after these
     /// renames: none takes along the directory that relative paths start
     /// from, and no path leaves a directory it names with `..`. Paths through
@@ -924,9 +879,11 @@ impl<'a> Local<'a> {
         for (argument, source) in self.sources().iter().zip(sources) {
             let path = &argument.path;
             let Source {
-                entry,
                 metadata,
+                name,
+                parent,
                 contents,
+                ..
             } = source?;
             let label = label(path);
             if argument.copies_contents() {
@@ -959,9 +916,8 @@ impl<'a> Local<'a> {
             if !allowed {
                 return None;
             }
-            let (parent, name) = entry?;
             let target = CString::new(crate::cli::native_basename(path)?).ok()?;
-            found.push((parent, name, metadata, label, target, argument));
+            found.push((parent?, name, metadata, label, target, argument));
         }
 
         // The directory that receives the renamed entries.

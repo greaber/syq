@@ -1845,3 +1845,32 @@ fn mv_renames_more_sources_than_it_may_open_files() {
         assert_eq!(read(&t.path("dest").join(file)), name.as_bytes());
     }
 }
+
+/// A directory that is mounted in two places has different directories
+/// above it in each. A destination that holds a source through one of them
+/// is refused, whichever source comes first.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_refuses_a_destination_that_holds_a_source_through_a_mount() {
+    for sources in [["real/a", "dest/x/view/b"], ["dest/x/view/b", "real/a"]] {
+        for source in [["x", sources[0], sources[1]], [sources[0], sources[1], "x"]] {
+            let t = Tmp::new();
+            write(&t.path("real/a/file"), b"a");
+            write(&t.path("real/b/file"), b"b");
+            write(&t.path("x/new"), b"new");
+            fs::create_dir_all(t.path("dest/x/view")).unwrap();
+            let args = [&["mv"], &source[..], &["--into", "dest"]].concat();
+            let mounts = [("real", "dest/x/view")];
+            let Some(output) = super::data_safety::syq_with_mounts(&t, &mounts, &args) else {
+                return;
+            };
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let stderr = stderr_of(&output);
+            assert!(stderr.contains("which contains it"), "{args:?}: {stderr}");
+            for (path, contents) in [("real/a/file", b"a" as &[u8]), ("real/b/file", b"b")] {
+                assert_eq!(read(&t.path(path)), contents, "{args:?}");
+            }
+            assert_eq!(read(&t.path("x/new")), b"new");
+        }
+    }
+}
