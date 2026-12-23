@@ -7168,7 +7168,13 @@ fn aged_batch_requests_drain_before_refill_at_slow_destination() {
 
 fn aged_batch_requests_drain_before_refill(slow_source: bool) {
     let size = 1024;
-    let delay = std::time::Duration::from_millis(600);
+    // Lower the budget's latency target from 250 ms to 50 ms (overdue after
+    // 100 ms, leaving ample scheduling headroom) with a 125 ms simulated delay
+    // (same 2.5x ratio as 600 ms / 250 ms) and just enough jobs beyond the
+    // initial 4- or 7-batch window to issue shrunk batches after the drain.
+    let target = std::time::Duration::from_millis(50);
+    let delay = std::time::Duration::from_millis(125);
+    let job_count = if slow_source { 288 } else { 480 };
     let src = Arc::new(Mutex::new(PipelineState {
         auto_small_size: Some(size),
         latency: slow_source.then_some(delay),
@@ -7180,8 +7186,9 @@ fn aged_batch_requests_drain_before_refill(slow_source: bool) {
         ..Default::default()
     }));
     let mut worker = pipeline_worker(&Arc::new(Sched::new(4 << 20, 32 << 20)), &src, &dst, false);
+    worker.batch_budget.set_latency_target(target);
     Arc::get_mut(&mut worker.opts).unwrap().tuning = Default::default();
-    let jobs: Vec<_> = (0..512)
+    let jobs: Vec<_> = (0..job_count)
         .map(|i| pipeline_snapshot(pipeline_job(format!("file{i}").as_bytes(), size)))
         .collect();
     let mut next = 0;

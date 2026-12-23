@@ -407,7 +407,9 @@ fn capped_batches_provide_continuous_tuning_activity_no_tcp_pull() {
 #[cfg(debug_assertions)]
 fn capped_batches_provide_continuous_tuning_activity(mode: u8, pull: bool) {
     let t = Tmp::new();
-    for n in 0..8192 {
+    // 2,048 × 8 KiB = 16 MiB at 4 MiB/s (~4 s) yields ~35-40 observations at
+    // 100 ms sampling, well above the 20-observation assertion.
+    for n in 0..2048 {
         write(&t.path(&format!("src/{n}")), &prng(8192, 8000 + n));
     }
     let history = t.path("history.sqlite");

@@ -6609,17 +6609,21 @@ fn a_server_refusing_remote_forwarding_is_not_redialed() {
 /// less often, rather than every half minute: it may only be an agent still
 /// locked after sleep. The status says why meanwhile.
 #[test]
-fn a_server_rejecting_the_login_is_redialed_less_often() {
-    for ssh_error in [
+fn a_server_rejecting_the_login_is_redialed_less_often_permission_denied() {
+    refused_receiving_is_not_redialed(
         "syq@test-server: Permission denied (publickey).",
+        "cannot log in to test-server",
+        " s, or run syq persist connect test-server to try now",
+    );
+}
+
+#[test]
+fn a_server_rejecting_the_login_is_redialed_less_often_host_key() {
+    refused_receiving_is_not_redialed(
         "Host key verification failed.",
-    ] {
-        refused_receiving_is_not_redialed(
-            ssh_error,
-            "cannot log in to test-server",
-            " s, or run syq persist connect test-server to try now",
-        );
-    }
+        "cannot log in to test-server",
+        " s, or run syq persist connect test-server to try now",
+    );
 }
 
 /// Other commands that connect to the server try a rejected login again too,
@@ -6664,7 +6668,7 @@ fn commands_retry_a_rejected_login_no_more_than_once_a_while() {
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("FAKE_FORWARD_LOG", t.path("forward.log"))
-            .env("SYQ_TEST_COMMAND_RETRY_MS", "8000")
+            .env("SYQ_TEST_COMMAND_RETRY_MS", "3000")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", t.path("refusing-bin").display()),
@@ -6733,11 +6737,16 @@ fn commands_retry_a_rejected_login_no_more_than_once_a_while() {
     assert_eq!(dials(), 1);
     // persist connect tries again at once, starting over.
     connect();
+    let after_second_connect = std::time::Instant::now();
     assert_eq!(dials(), 2);
     assert!(retry_in().is_some_and(|seconds| seconds <= 30));
     // Once the interval has passed, a copy wakes the connection, which
     // tries at once and then waits longer than it did before.
-    std::thread::sleep(std::time::Duration::from_secs(9));
+    if let Some(remaining) =
+        std::time::Duration::from_millis(3200).checked_sub(after_second_connect.elapsed())
+    {
+        std::thread::sleep(remaining);
+    }
     copy("second");
     wait_for(
         "the woken retry",
@@ -6909,8 +6918,9 @@ fn refused_receiving_is_not_redialed(ssh_error: &str, reason: &str, detail: &str
             "connect waited for its whole timeout: {stderr}"
         );
         // A redial on the reconnecting schedule would come one second
-        // after the refusal, then two more.
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        // after the refusal, then two more. Two seconds gives a full second
+        // of margin past that first reconnect without stalling the test.
+        std::thread::sleep(std::time::Duration::from_secs(2));
         assert_eq!(read(&t.path("forward.log")), dials, "{ssh_error}");
         let status = run(&["receive", "status", "--json"]);
         assert_output_ok(&status);

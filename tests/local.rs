@@ -126,7 +126,7 @@ impl Drop for Tmp {
                             fix(&e.path());
                         }
                     }
-                } else if md.is_file() {
+                } else if md.is_file() && !is_cached_bootstrap_inode(&md) {
                     let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
                 }
             }
@@ -303,6 +303,13 @@ fn transferred(stdout: &str) -> u64 {
 fn write(p: &Path, data: &[u8]) {
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).unwrap();
+    }
+    if let Ok(md) = fs::symlink_metadata(p) {
+        if md.is_file() && is_cached_bootstrap_inode(&md) {
+            // Break the hard link before creating a private replacement so a
+            // test overwriting a bootstrap archive never mutates the shared cache.
+            fs::remove_file(p).unwrap();
+        }
     }
     File::create(p).unwrap().write_all(data).unwrap();
 }
@@ -848,14 +855,60 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// On-disk cached bytes loaded lazily only by tests that inspect the raw
+/// archive contents in memory.
+struct CachedBytes {
+    path: PathBuf,
+    bytes: OnceLock<Vec<u8>>,
+}
+
+impl CachedBytes {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            bytes: OnceLock::new(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.bytes.get_or_init(|| fs::read(&self.path).unwrap())
+    }
+}
+
+impl std::ops::Deref for CachedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl<I: std::slice::SliceIndex<[u8]>> std::ops::Index<I> for CachedBytes {
+    type Output = I::Output;
+
+    fn index(&self, index: I) -> &Self::Output {
+        &self.as_slice()[index]
+    }
+}
+
 struct ReleaseBootstrapFixture {
-    archive: Vec<u8>,
+    archive_path: PathBuf,
+    archive_id: (u64, u64),
+    zstd_archive_path: PathBuf,
+    zstd_archive_id: (u64, u64),
     manifest: Vec<u8>,
-    zstd_archive: Vec<u8>,
+    zstd_archive: CachedBytes,
     /// The release's signed listing of its zstd archives.
     zstd_manifest: Vec<u8>,
     public_key: String,
     asset: &'static str,
+}
+
+fn is_cached_bootstrap_inode(md: &fs::Metadata) -> bool {
+    RELEASE_BOOTSTRAP_FIXTURE.get().is_some_and(|fixture| {
+        let id = (md.dev(), md.ino());
+        id == fixture.archive_id || id == fixture.zstd_archive_id
+    })
 }
 
 /// Sign a release document as the release workflow does: Ed25519 over its
@@ -893,16 +946,174 @@ fn signed_zstd_listing(asset: &str, archive: &[u8]) -> Vec<u8> {
     sign_release_document(&SigningKey::from_bytes(&RELEASE_BOOTSTRAP_KEY), listing)
 }
 
+/// Directory holding on-disk cached release bootstrap archives shared across
+/// separate nextest processes. Kept under `temp_dir()` so hard links into
+/// `Tmp` stay on the same filesystem, falling back next to the built binary
+/// if the temporary root cannot hold a private owner-only cache directory.
+fn release_bootstrap_cache_root() -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let uid = unsafe { libc::geteuid() };
+    let candidate = temp_dir().join(format!("syq-test-bootstrap-cache-{uid}"));
+    let _ = fs::DirBuilder::new().mode(0o700).create(&candidate);
+    if let Ok(md) = fs::symlink_metadata(&candidate) {
+        if md.is_dir() && md.uid() == uid && (md.mode() & 0o077) == 0 {
+            return candidate;
+        }
+    }
+    let fallback = Path::new(env!("CARGO_BIN_EXE_syq"))
+        .parent()
+        .unwrap()
+        .join("test-fixtures")
+        .join("bootstrap-cache");
+    fs::create_dir_all(&fallback).unwrap();
+    fallback
+}
+
+fn release_bootstrap_stat_key(binary: &Path, target: &str) -> String {
+    let md = fs::metadata(binary).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(b"syq-bootstrap-stat-v1\0");
+    hasher.update(target.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(RELEASE_BOOTSTRAP_KEY);
+    for value in [
+        md.dev(),
+        md.ino(),
+        md.len(),
+        md.mtime() as u64,
+        md.mtime_nsec() as u64,
+        md.ctime() as u64,
+        md.ctime_nsec() as u64,
+    ] {
+        hasher.update(value.to_le_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .take(12)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn release_bootstrap_content_key(binary: &Path, target: &str) -> String {
+    let mut file = File::open(binary).unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"syq-bootstrap-fixture-v1\0");
+    hasher.update(target.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&RELEASE_BOOTSTRAP_KEY);
+    hasher.update_reader(&mut file).unwrap();
+    let digest: String = hasher
+        .finalize()
+        .as_bytes()
+        .iter()
+        .take(12)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{target}-{}-{digest}", env!("CARGO_PKG_VERSION"))
+}
+
+fn write_stat_hint(cache_root: &Path, stat_name: &str, content_key: &str) {
+    let tmp = cache_root.join(format!(
+        "{stat_name}.tmp.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    if fs::write(&tmp, content_key.as_bytes()).is_ok()
+        && fs::rename(&tmp, cache_root.join(stat_name)).is_err()
+    {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn prune_stale_bootstrap_caches(cache_root: &Path, keep_key: &str, keep_stat: &str) {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let Ok(entries) = fs::read_dir(cache_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == keep_key || name == format!("{keep_key}.lock") || name == keep_stat {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let modified = if md.is_dir() {
+            fs::metadata(path.join("ready"))
+                .and_then(|ready| ready.modified())
+                .or_else(|_| md.modified())
+        } else {
+            md.modified()
+        };
+        let Ok(modified) = modified else {
+            continue;
+        };
+        if modified >= cutoff {
+            continue;
+        }
+        if md.is_dir() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+            if let Ok(files) = fs::read_dir(&path) {
+                for file in files.flatten() {
+                    let _ = fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600));
+                }
+            }
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn load_cached_bootstrap_fixture(
+    entry_dir: &Path,
+    asset: &'static str,
+) -> Option<ReleaseBootstrapFixture> {
+    let ready = entry_dir.join("ready");
+    let ready_md = fs::metadata(&ready).ok()?;
+    if !ready_md.is_file() {
+        return None;
+    }
+    if ready_md
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(60 * 60))
+    {
+        let _ = fs::write(&ready, b"ok");
+    }
+    let archive_path = entry_dir.join("release.gz");
+    let zstd_archive_path = entry_dir.join("release.zst");
+    let archive_md = fs::metadata(&archive_path).ok()?;
+    let zstd_md = fs::metadata(&zstd_archive_path).ok()?;
+    let manifest = fs::read(entry_dir.join("manifest.json")).ok()?;
+    let zstd_manifest = fs::read(entry_dir.join("zstd-manifest.json")).ok()?;
+    let public_key = fs::read_to_string(entry_dir.join("public-key")).ok()?;
+    Some(ReleaseBootstrapFixture {
+        archive_path,
+        archive_id: (archive_md.dev(), archive_md.ino()),
+        zstd_archive_id: (zstd_md.dev(), zstd_md.ino()),
+        zstd_archive: CachedBytes::new(zstd_archive_path.clone()),
+        zstd_archive_path,
+        manifest,
+        zstd_manifest,
+        public_key,
+        asset,
+    })
+}
+
 fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
     RELEASE_BOOTSTRAP_FIXTURE.get_or_init(|| {
-        let binary_bytes = fs::read(env!("CARGO_BIN_EXE_syq")).unwrap();
-        // Compression level is not part of the bootstrap contract. Build one
-        // fast archive for the whole test process instead of compressing the
-        // large debug binary independently in every parallel test.
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&binary_bytes).unwrap();
-        let archive = encoder.finish().unwrap();
-        let zstd_archive = zstd::bulk::compress(&binary_bytes, 1).unwrap();
+        let binary = Path::new(env!("CARGO_BIN_EXE_syq"));
         let target = helper_target();
         let asset = match target {
             "linux-x86_64" => "syq-linux-x86_64",
@@ -911,7 +1122,59 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
             "macos-arm64" => "syq-macos-arm64",
             other => panic!("unsupported release target {other}"),
         };
-        let manifest = serde_json::json!({
+        let cache_root = release_bootstrap_cache_root();
+        let stat_name = format!("by-stat-{}", release_bootstrap_stat_key(binary, target));
+        if let Ok(hint) = fs::read_to_string(cache_root.join(&stat_name)) {
+            let hint = hint.trim();
+            if !hint.is_empty() && !hint.contains('/') && hint != "." && hint != ".." {
+                if let Some(loaded) = load_cached_bootstrap_fixture(&cache_root.join(hint), asset) {
+                    return loaded;
+                }
+            }
+        }
+
+        // Content-key the fixture so repeated test runs reuse it even when
+        // Cargo re-copies `CARGO_BIN_EXE_syq` across filesystems (changing its
+        // inode and mtime without changing its contents).
+        let key = release_bootstrap_content_key(binary, target);
+        let entry_dir = cache_root.join(&key);
+        if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, asset) {
+            write_stat_hint(&cache_root, &stat_name, &key);
+            return loaded;
+        }
+
+        let lock_path = cache_root.join(format!("{key}.lock"));
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+        if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, asset) {
+            write_stat_hint(&cache_root, &stat_name, &key);
+            return loaded;
+        }
+
+        let binary_bytes = fs::read(binary).unwrap();
+        // Compression level is not part of the bootstrap contract. Compress
+        // gzip and zstd in parallel once per built binary and share the
+        // resulting files across separate nextest test processes on disk.
+        let (binary_sha, (archive, archive_sha), zstd_archive) = std::thread::scope(|scope| {
+            let gz = scope.spawn(|| {
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(&binary_bytes).unwrap();
+                let archive = encoder.finish().unwrap();
+                let sha = sha256_hex(&archive);
+                (archive, sha)
+            });
+            let zst = scope.spawn(|| zstd::bulk::compress(&binary_bytes, 1).unwrap());
+            let binary_sha = sha256_hex(&binary_bytes);
+            (binary_sha, gz.join().unwrap(), zst.join().unwrap())
+        });
+        let manifest_doc = serde_json::json!({
             "schema": 1,
             "repository": "https://github.com/greaber/syq",
             "version": env!("CARGO_PKG_VERSION"),
@@ -920,13 +1183,13 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
                 (target): {
                     "binary": {
                         "name": asset,
-                        "sha256": sha256_hex(&binary_bytes),
+                        "sha256": binary_sha,
                         "size": binary_bytes.len()
                     },
                     "archive": {
                         "name": format!("{asset}.gz"),
-                            "sha256": sha256_hex(&archive),
-                            "size": archive.len()
+                        "sha256": archive_sha,
+                        "size": archive.len()
                     }
                 }
             },
@@ -935,16 +1198,59 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
             "signature_scheme": "ed25519-jcs-v1"
         });
         let signing = SigningKey::from_bytes(&RELEASE_BOOTSTRAP_KEY);
-        ReleaseBootstrapFixture {
-            archive,
-            manifest: sign_release_document(&signing, manifest),
-            zstd_manifest: signed_zstd_listing(asset, &zstd_archive),
-            zstd_archive,
-            public_key: base64::engine::general_purpose::STANDARD
-                .encode(signing.verifying_key().to_bytes()),
-            asset,
+        let manifest = sign_release_document(&signing, manifest_doc);
+        let zstd_manifest = signed_zstd_listing(asset, &zstd_archive);
+        let public_key =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+
+        let staging = cache_root.join(format!(
+            "{key}.tmp.{}.{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir_all(&staging).unwrap();
+        let staged_gz = staging.join("release.gz");
+        let staged_zst = staging.join("release.zst");
+        fs::write(&staged_gz, &archive).unwrap();
+        fs::write(&staged_zst, &zstd_archive).unwrap();
+        // Keep shared hard-linked archives read-only so accidental in-place
+        // writes fail loudly instead of corrupting other concurrent tests.
+        fs::set_permissions(&staged_gz, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&staged_zst, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(staging.join("manifest.json"), &manifest).unwrap();
+        fs::write(staging.join("zstd-manifest.json"), &zstd_manifest).unwrap();
+        fs::write(staging.join("public-key"), public_key.as_bytes()).unwrap();
+        fs::write(staging.join("ready"), b"ok").unwrap();
+
+        if let Err(error) = fs::rename(&staging, &entry_dir) {
+            if entry_dir.join("ready").is_file() {
+                let _ = fs::set_permissions(&staged_gz, fs::Permissions::from_mode(0o600));
+                let _ = fs::set_permissions(&staged_zst, fs::Permissions::from_mode(0o600));
+                let _ = fs::remove_dir_all(&staging);
+            } else {
+                panic!(
+                    "publish cached release bootstrap fixture to {}: {error}",
+                    entry_dir.display()
+                );
+            }
         }
+        write_stat_hint(&cache_root, &stat_name, &key);
+        prune_stale_bootstrap_caches(&cache_root, &key, &stat_name);
+        load_cached_bootstrap_fixture(&entry_dir, asset)
+            .expect("cached release bootstrap fixture present after publish")
     })
+}
+
+fn link_or_copy_cached_archive(src: &Path, dst: &Path) {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(dst);
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst).unwrap();
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o644));
+    }
 }
 
 /// A release for this build, with gzip and zstd archives. The client reads
@@ -953,14 +1259,17 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
 /// when `FAKE_REMOTE_RELEASE_ZSTD_MANIFEST` is set.
 fn setup_release_bootstrap(t: &Tmp) {
     let fixture = release_bootstrap_fixture();
-    write(&t.path("release.gz"), &fixture.archive);
-    write(&t.path(&format!("{}.gz", fixture.asset)), &fixture.archive);
+    link_or_copy_cached_archive(&fixture.archive_path, &t.path("release.gz"));
+    link_or_copy_cached_archive(
+        &fixture.archive_path,
+        &t.path(&format!("{}.gz", fixture.asset)),
+    );
     write(&t.path("syq-release-manifest.json"), &fixture.manifest);
     write(&t.path("release-manifest.json"), &fixture.manifest);
-    write(&t.path("release.zst"), &fixture.zstd_archive);
-    write(
+    link_or_copy_cached_archive(&fixture.zstd_archive_path, &t.path("release.zst"));
+    link_or_copy_cached_archive(
+        &fixture.zstd_archive_path,
         &t.path(&format!("{}.zst", fixture.asset)),
-        &fixture.zstd_archive,
     );
     write(&t.path("syq-release-zstd.json"), &fixture.zstd_manifest);
     write(

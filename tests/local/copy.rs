@@ -45,7 +45,7 @@ fn live_warming_retirement_and_post_sample_recovery_stay_consistent() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     t.expose_remote_syq();
-    let data: Vec<u8> = (0..2 * 1024 * 1024)
+    let data: Vec<u8> = (0..1024 * 1024)
         .map(|offset| (offset % 251) as u8)
         .collect();
     fs::create_dir_all(t.path("src")).unwrap();

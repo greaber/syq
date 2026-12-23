@@ -5686,81 +5686,97 @@ fn one_object_that_cannot_be_read_does_not_stop_the_others() {
     assert_eq!(server.probes.load(Ordering::Relaxed), 8);
 }
 
-#[test]
-fn copies_stop_when_requests_keep_failing_after_their_retries() {
-    // Upload PUTs and download GETs are retried by syq; the HEADs that start
-    // server-side copies by the SDK, including with SDK retries disabled. A
-    // service-side timeout counts like a 503. Either way, eight
-    // requests in a row that exhaust their retries without an answer stop the
-    // copy before the remaining objects are tried, and each request counts
-    // once however many attempts it made.
-    for (fault, retries) in [
-        ("unavailable-put", 1),
-        ("unavailable-copy", 1),
-        ("unavailable-copy", 0),
-        ("timeout-get", 1),
-    ] {
-        let temp = crate::test_support::tempdir().unwrap();
-        std::fs::create_dir(temp.path().join("source")).unwrap();
-        for n in 0..40 {
-            std::fs::write(temp.path().join("source").join(format!("f{n}")), b"x").unwrap();
-        }
-        let server = Server::start(fault);
-        let mut command = server.command_with_retries(temp.path(), retries);
-        command
-            .args(["--s3-endpoint", &server.address])
-            .args(["--performance-tuning", "s3-objects=1"]);
-        let output = match fault {
-            "unavailable-copy" => command.args([
-                "--from",
-                "s3://source",
-                "--srcs-in",
-                "data",
-                "--to",
-                "s3://bucket",
-                "--into",
-                "prefix",
-            ]),
-            "timeout-get" => command.args([
-                "--from",
-                "s3://bucket",
-                "--srcs-in",
-                "data",
-                "--into",
-                "copy",
-            ]),
-            _ => command.args([
-                "--srcs-in",
-                "source",
-                "--to",
-                "s3://bucket",
-                "--into",
-                "prefix",
-            ]),
-        }
-        .capture_output()
-        .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{fault}: {}",
-            output_text(&output)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("8 S3 requests in a row failed after all their retries"),
-            "{fault}: {}",
-            output_text(&output)
-        );
-        // One object at a time: the copy stops at the eighth failed request,
-        // give or take the next object already started.
-        let failing = server.probes.load(Ordering::Relaxed) as u32;
-        let per_request = retries + 1;
-        assert!(
-            (8 * per_request..=9 * per_request).contains(&failing),
-            "{fault} with {retries} retries: {failing} failing attempts"
-        );
+/// Upload PUTs and download GETs are retried by syq; the HEADs that start
+/// server-side copies by the SDK, including with SDK retries disabled. A
+/// service-side timeout counts like a 503. Either way, eight requests in a
+/// row that exhaust their retries without an answer stop the copy before the
+/// remaining objects are tried, and each request counts once however many
+/// attempts it made.
+fn assert_copy_stops_after_repeated_failures(fault: &'static str, retries: u32) {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("source")).unwrap();
+    for n in 0..40 {
+        std::fs::write(temp.path().join("source").join(format!("f{n}")), b"x").unwrap();
     }
+    let server = Server::start(fault);
+    let mut command = server.command_with_retries(temp.path(), retries);
+    command
+        .args(["--s3-endpoint", &server.address])
+        .args(["--performance-tuning", "s3-objects=1"]);
+    let output = match fault {
+        "unavailable-copy" => command.args([
+            "--from",
+            "s3://source",
+            "--srcs-in",
+            "data",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "prefix",
+        ]),
+        "timeout-get" => command.args([
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "data",
+            "--into",
+            "copy",
+        ]),
+        _ => command.args([
+            "--srcs-in",
+            "source",
+            "--to",
+            "s3://bucket",
+            "--into",
+            "prefix",
+        ]),
+    }
+    .capture_output()
+    .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{fault}: {}",
+        output_text(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("8 S3 requests in a row failed after all their retries"),
+        "{fault}: {}",
+        output_text(&output)
+    );
+    // One object at a time: the copy stops at the eighth failed request,
+    // give or take the next object already started.
+    let failing = server.probes.load(Ordering::Relaxed) as u32;
+    let per_request = retries + 1;
+    assert!(
+        (8 * per_request..=9 * per_request).contains(&failing),
+        "{fault} with {retries} retries: {failing} failing attempts"
+    );
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_unavailable_put() {
+    assert_copy_stops_after_repeated_failures("unavailable-put", 1);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_unavailable_copy() {
+    assert_copy_stops_after_repeated_failures("unavailable-copy", 1);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_unavailable_copy_no_retries() {
+    assert_copy_stops_after_repeated_failures("unavailable-copy", 0);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_timeout_get() {
+    assert_copy_stops_after_repeated_failures("timeout-get", 1);
+}
+
+#[test]
+fn copies_stop_when_requests_keep_failing_after_their_retries_concurrent_objects() {
     // Objects still in flight when the copy stops share its one message.
     let temp = crate::test_support::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("source")).unwrap();
@@ -9254,103 +9270,127 @@ fn a_divided_listing_out_of_order_is_listed_again_whole() {
     }
 }
 
-#[test]
-fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency() {
-    // An ignored first directory makes a filtered copy probe with a
-    // delimiter (denied by one policy) and then list its other child
-    // (denied by the other).
-    for (command, ignore) in [("cp", false), ("cp", true), ("rm", false)] {
-        for fault in [
-            "parallel-prefix-policy",
-            "parallel-delimiter-policy",
-            "parallel-serial",
-        ] {
-            // S3 removal has no discovery-concurrency override. One request
-            // slot still lets a filtered copy probe past ignored directories.
-            if (command == "rm" || ignore) && fault == "parallel-serial" {
-                continue;
-            }
-            let temp = crate::test_support::tempdir().unwrap();
-            let server = Server::start(fault);
-            let template = server.command_for(temp.path(), command);
-            let mut process = Command::new(template.get_program());
-            process.current_dir(temp.path());
-            for (name, value) in template.get_envs() {
-                if let Some(value) = value {
-                    process.env(name, value);
-                } else {
-                    process.env_remove(name);
-                }
-            }
-            process.args(template.get_args().map(|arg| {
-                if fault == "parallel-serial" && arg == "s3-parts-per-object=3" {
-                    std::ffi::OsStr::new("s3-parts-per-object=1")
-                } else {
-                    arg
-                }
-            }));
-            process.args([
-                "--s3-endpoint",
-                &server.address,
-                "--dry-run",
-                "--results",
-                "results.ndjson",
-            ]);
-            if command == "cp" {
-                process.args([
-                    "--from",
-                    "s3://bucket",
-                    "--srcs-in",
-                    "tree",
-                    "--into",
-                    "out",
-                ]);
-                if ignore {
-                    process.args(["--ignore", "a/"]);
-                }
-            } else {
-                process.args(["--on", "s3://bucket", "--srcs-in", "tree"]);
-            }
-            let output = process.capture_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{command}/{fault}: {}",
-                output_text(&output)
-            );
-            let records: Vec<serde_json::Value> =
-                std::fs::read_to_string(temp.path().join("results.ndjson"))
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-            let key = if command == "cp" { "src" } else { "path" };
-            let kind = if command == "cp" {
-                "trace"
-            } else {
-                "removal_trace"
-            };
-            let actual: Vec<_> = records
-                .iter()
-                .filter(|record| record["type"] == kind)
-                .map(|record| record[key]["value"].as_str().unwrap())
-                .collect();
-            let expected: std::collections::BTreeSet<_> = (if ignore { 2000 } else { 0 }..4000)
-                .map(|i| format!("tree/{}/{i:04}", if i < 2000 { "a" } else { "b" }))
-                .collect();
-            assert_eq!(actual.len(), expected.len());
-            if ignore {
-                let terminal = records.last().unwrap();
-                assert_eq!(terminal["files_excluded"], 1, "{fault}: {terminal}");
-            }
-            assert_eq!(
-                actual
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<std::collections::BTreeSet<_>>(),
-                expected
-            );
+/// An ignored first directory makes a filtered copy probe with a
+/// delimiter (denied by one policy) and then list its other child
+/// (denied by the other). S3 removal has no discovery-concurrency override,
+/// and one request slot still lets a filtered copy probe past ignored
+/// directories.
+fn assert_parallel_listing_policy(command: &str, ignore: bool, fault: &'static str) {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start(fault);
+    let template = server.command_for(temp.path(), command);
+    let mut process = Command::new(template.get_program());
+    process.current_dir(temp.path());
+    for (name, value) in template.get_envs() {
+        if let Some(value) = value {
+            process.env(name, value);
+        } else {
+            process.env_remove(name);
         }
     }
+    process.args(template.get_args().map(|arg| {
+        if fault == "parallel-serial" && arg == "s3-parts-per-object=3" {
+            std::ffi::OsStr::new("s3-parts-per-object=1")
+        } else {
+            arg
+        }
+    }));
+    process.args([
+        "--s3-endpoint",
+        &server.address,
+        "--dry-run",
+        "--results",
+        "results.ndjson",
+    ]);
+    if command == "cp" {
+        process.args([
+            "--from",
+            "s3://bucket",
+            "--srcs-in",
+            "tree",
+            "--into",
+            "out",
+        ]);
+        if ignore {
+            process.args(["--ignore", "a/"]);
+        }
+    } else {
+        process.args(["--on", "s3://bucket", "--srcs-in", "tree"]);
+    }
+    let output = process.capture_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command}/{fault}: {}",
+        output_text(&output)
+    );
+    let records: Vec<serde_json::Value> =
+        std::fs::read_to_string(temp.path().join("results.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let key = if command == "cp" { "src" } else { "path" };
+    let kind = if command == "cp" {
+        "trace"
+    } else {
+        "removal_trace"
+    };
+    let actual: Vec<_> = records
+        .iter()
+        .filter(|record| record["type"] == kind)
+        .map(|record| record[key]["value"].as_str().unwrap())
+        .collect();
+    let expected: std::collections::BTreeSet<_> = (if ignore { 2000 } else { 0 }..4000)
+        .map(|i| format!("tree/{}/{i:04}", if i < 2000 { "a" } else { "b" }))
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    if ignore {
+        let terminal = records.last().unwrap();
+        assert_eq!(terminal["files_excluded"], 1, "{fault}: {terminal}");
+    }
+    assert_eq!(
+        actual
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_prefix() {
+    assert_parallel_listing_policy("cp", false, "parallel-prefix-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_delimiter() {
+    assert_parallel_listing_policy("cp", false, "parallel-delimiter-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_serial() {
+    assert_parallel_listing_policy("cp", false, "parallel-serial");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_ignore_prefix() {
+    assert_parallel_listing_policy("cp", true, "parallel-prefix-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_cp_ignore_delimiter(
+) {
+    assert_parallel_listing_policy("cp", true, "parallel-delimiter-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_rm_prefix() {
+    assert_parallel_listing_policy("rm", false, "parallel-prefix-policy");
+}
+
+#[test]
+fn parallel_listing_preserves_exact_prefix_permissions_and_explicit_concurrency_rm_delimiter() {
+    assert_parallel_listing_policy("rm", false, "parallel-delimiter-policy");
 }
 
 #[test]

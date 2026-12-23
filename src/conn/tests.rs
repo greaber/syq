@@ -4577,6 +4577,7 @@ fn ending_worker_setups_ends_a_login_in_progress_and_later_retry_waits() {
     spec.local_process = false;
     spec.rsh = vec![script.to_string_lossy().into_owned()];
     let setups = std::sync::Arc::new(WorkerSetups::default());
+    setups.set_patience(std::time::Duration::from_millis(200));
     let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     setups.set_ended({
         let ended = ended.clone();
@@ -4749,17 +4750,18 @@ fn a_copy_waits_for_logins_for_a_time_that_suits_its_link() {
 #[test]
 fn closing_a_copys_setups_ends_a_login_left_behind() {
     let setups = std::sync::Arc::new(WorkerSetups::default());
+    let patience = std::time::Duration::from_millis(200);
+    setups.set_patience(patience);
     let mut child = std::process::Command::new("sleep")
         .arg("60")
         .spawn_guarded()
         .unwrap();
     let pid = child.id();
     let login = setups.begin().unwrap();
-    let patience = login_patience(std::time::Duration::ZERO);
     // Even one that takes longer to start than the wait for it is not
     // forgotten, and gets as much time as any other from then on.
     let starting = std::thread::spawn(move || {
-        std::thread::sleep(patience + std::time::Duration::from_millis(1500));
+        std::thread::sleep(patience + std::time::Duration::from_millis(100));
         login.started(pid, false);
         login
     });
