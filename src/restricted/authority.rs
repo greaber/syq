@@ -3458,6 +3458,10 @@ impl RestrictedAuthority {
                     bail!("hash policy differs from the authorized copy");
                 }
             }
+            // Files a grant expects a hash of are checked one by one.
+            Request::ValidateDigestBatch(_) => {
+                bail!("batched digest checks are not valid on a restricted destination")
+            }
             Request::ValidateDigest { path, expected } => {
                 self.check_observation_path(path)?;
                 if let Some(authorized) = self.expected_hash(path)? {

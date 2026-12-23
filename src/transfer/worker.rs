@@ -669,6 +669,8 @@ impl Worker {
                 let _copying = progress.copying_interval();
                 if self.snapshot_candidate(idx) {
                     self.snapshot_batch(idx)?;
+                } else if self.digest_candidate(idx) {
+                    self.keep_by_digest(idx)?;
                 } else if self.look_ahead_hash(idx) {
                     self.compare_whole_files(idx)?;
                 } else if self.compare_candidate(idx) {
@@ -715,10 +717,11 @@ impl Worker {
                     let (mut fast, mut slow): (Vec<usize>, Vec<usize>) =
                         batch.into_iter().partition(|&i| self.fast_eligible(i));
                     // A fresh file can lead a batch of existing neighbours.
-                    // Give comparable files back while the leader still holds
-                    // its probe so they can be compared together.
+                    // Give those that are compared or checked in groups back
+                    // while the leader still holds its probe, so that they
+                    // can go together.
                     slow.retain(|&i| {
-                        if self.compare_candidate(i) {
+                        if self.compare_candidate(i) || self.digest_candidate(i) {
                             self.sched.return_unstarted(Item::File(i));
                             false
                         } else {
@@ -854,7 +857,7 @@ impl Worker {
             // A source-change retry may have a completed partial to reuse,
             // even when the new source is small enough for a batch.
             && j.attempt == 0
-            && !self.opts.has_expected_for(j)
+            && self.batches_expected(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
             && j.entry.size <= fast_file_size_limit(&self.opts, self.bwlimit.as_deref())
             && !j.compare_per_file
@@ -988,7 +991,7 @@ impl Worker {
         !self.opts.snapshots.enabled() && !j.compared
             && !self.opts.dry_run
             && j.attempt == 0
-            && !self.opts.has_expected_for(j)
+            && self.batches_expected(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
             && j.entry.size
                 <= if j.inplace {
@@ -1017,6 +1020,15 @@ impl Worker {
                 // the per-file path copies it in the kernel.
                 (j.inplace || self.compares_first(j, existing)) && !self.probes_per_file()
             })
+    }
+
+    /// Whether a file's expected hash, if it has one, lets it go in a batch:
+    /// the receiver checks it there, and it does not first decide whether the
+    /// existing file is kept.
+    fn batches_expected(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
+        !self.opts.has_expected_for(job)
+            || (self.verifies_in_batch(job)
+                && !existing.is_some_and(|existing| self.digest_decides(job, existing)))
     }
 
     pub(super) fn fail_small_batch(
@@ -1331,6 +1343,7 @@ impl Worker {
                         condition: job.target_condition,
                         replaces: job.dst_entry.is_some(),
                         scanned: job.scanned,
+                        expected_hash: self.opts.expected_hashes_for(job),
                     });
                     sent.push(idx);
                 }
@@ -1591,19 +1604,22 @@ impl Worker {
             self.progress.files_done.fetch_add(1, Relaxed);
             self.note_replaced(j);
             if let Some(results) = self.progress.results_writer() {
-                results.emit_operation(&crate::results::OperationRecord {
-                    action: "transfer_file",
-                    dst: j.rel_bytes(),
-                    src: j.src_rel(),
-                    kind: "file",
-                    disposition: "succeeded",
-                    bytes: Some(j.entry.size),
-                    attempts: Some(u64::from(j.attempt) + 1),
-                    retryable: None,
-                    class: None,
-                    os_kind: None,
-                    message: None,
-                });
+                results.emit_operation_expected(
+                    &crate::results::OperationRecord {
+                        action: "transfer_file",
+                        dst: j.rel_bytes(),
+                        src: j.src_rel(),
+                        kind: "file",
+                        disposition: "succeeded",
+                        bytes: Some(j.entry.size),
+                        attempts: Some(u64::from(j.attempt) + 1),
+                        retryable: None,
+                        class: None,
+                        os_kind: None,
+                        message: None,
+                    },
+                    self.opts.expected_for(j.rel_bytes()),
+                );
             }
             self.opts.settled_source_job(j, j.dst_entry.as_deref());
             self.report_completion(j, None);
@@ -2425,7 +2441,7 @@ impl Worker {
 
     /// Whether `error` asks for the file at `idx` to be replaced rather than
     /// written in place, which it then will be once queued again.
-    fn replacing(&self, idx: usize, error: &anyhow::Error) -> bool {
+    pub(super) fn replacing(&self, idx: usize, error: &anyhow::Error) -> bool {
         let Some(reason) = crate::fsops::vouch::replace_reason(error) else {
             return false;
         };
@@ -4395,21 +4411,7 @@ impl Worker {
         // require the same destination inode observed by the planner.
         let response = change_ok(
             self.dst.call(Request::Apply {
-                ops: vec![Op::SetFileMetaIfSame {
-                    path: job.dst(),
-                    condition: match job.target_condition {
-                        TargetCondition::Any => target_identity(destination),
-                        condition => condition,
-                    },
-                    meta: self.opts.metadata_for(job.rel_bytes(), &job.entry),
-                    // A hard-link representative is to get new names: the
-                    // receiver checks its owner (`fsops::vouch`).
-                    flags: self
-                        .opts
-                        .metadata_fix_flags(job.rel_bytes(), &job.entry, destination)
-                        | self.opts.ownership_flags(job.rel_bytes())
-                        | (self.publication_flags(job) & flags::REPORT_IDENTITY),
-                }],
+                ops: vec![self.keep_by_digest_op(job, destination)],
             })?,
             "update metadata after expected digest match",
         )?;
@@ -4432,6 +4434,27 @@ impl Worker {
         let (dev, ino, ..) = destination.identity();
         self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
         Ok(Some(outcome))
+    }
+
+    /// The change that keeps `destination`, found to have its expected hash:
+    /// its metadata is set only while its name leads to the file the scan
+    /// found.
+    pub(super) fn keep_by_digest_op(&self, job: &WorkerJob, destination: &Destination) -> Op {
+        Op::SetFileMetaIfSame {
+            path: job.dst(),
+            condition: match job.target_condition {
+                TargetCondition::Any => target_identity(destination),
+                condition => condition,
+            },
+            meta: self.opts.metadata_for(job.rel_bytes(), &job.entry),
+            // A hard-link representative is to get new names: the
+            // receiver checks its owner (`fsops::vouch`).
+            flags: self
+                .opts
+                .metadata_fix_flags(job.rel_bytes(), &job.entry, destination)
+                | self.opts.ownership_flags(job.rel_bytes())
+                | (self.publication_flags(job) & flags::REPORT_IDENTITY),
+        }
     }
 
     pub(super) fn validate_expected_destination(&mut self, job: &WorkerJob) -> Result<()> {

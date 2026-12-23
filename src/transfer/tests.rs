@@ -5249,6 +5249,114 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
     }
 }
 
+/// New, changed and unchanged files with expected hashes, mixed in one tree,
+/// all go in groups: none is taken alone because a file of another kind led
+/// its batch.
+#[test]
+fn mixed_files_with_expected_hashes_all_go_in_groups() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    use std::os::unix::fs::MetadataExt;
+    for src_remote in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let algorithm = HashAlgorithm::Sha256;
+        let mut expected = std::collections::HashMap::new();
+        for n in 0..12u8 {
+            let name = format!("file-{n}");
+            let (path, contents) = (temp.path().join(&name), vec![n; 3000]);
+            std::fs::write(&path, &contents).unwrap();
+            let md = std::fs::metadata(&path).unwrap();
+            let mut job = pipeline_job(name.as_bytes(), md.len());
+            job.edit_paths(|paths| {
+                paths.src = path.as_os_str().as_bytes().to_vec();
+                paths.dst = target.join(&name).as_os_str().as_bytes().to_vec();
+                paths.rel_bytes = name.as_bytes().to_vec();
+            });
+            job.entry.mtime = md.mtime();
+            job.entry.mtime_nsec = md.mtime_nsec() as u32;
+            job.entry.dev = md.dev();
+            job.entry.ino = md.ino();
+            if n % 3 != 0 {
+                let changed = n % 3 == 1;
+                std::fs::write(
+                    target.join(&name),
+                    if changed { &contents[1..] } else { &contents },
+                )
+                .unwrap();
+                let existing = std::fs::metadata(target.join(&name)).unwrap();
+                job.dst_entry = Some(Entry {
+                    size: existing.len(),
+                    mtime: job.entry.mtime - i64::from(changed),
+                    dev: existing.dev(),
+                    ino: existing.ino(),
+                    ctime: existing.ctime(),
+                    ctime_nsec: existing.ctime_nsec() as u32,
+                    ..job.entry.to_entry()
+                });
+            }
+            let digest = Digest::from_hash(algorithm, &algorithm.hash(&contents));
+            expected.insert(name.into_bytes(), digest);
+            sched.push_file(job);
+        }
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        worker.fast_batch_files = 128;
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = src_remote;
+        opts.dst_remote = !src_remote;
+        opts.block = 4 << 20;
+        opts.flags = flags::TIMES;
+        opts.matching_flags = flags::TIMES;
+        opts.mapping_expected_hashes = expected;
+        worker.progress.files_total.store(12, Relaxed);
+        worker.progress.bytes_total.store(12 * 3000, Relaxed);
+        worker.src = Box::new(QueuingSource {
+            ops: crate::fsops::FsOps::new(),
+            replies: Default::default(),
+            in_process: !src_remote,
+            most: Default::default(),
+        });
+        let mut receiver = crate::fsops::FsOps::test_destination(&target);
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request| {
+                assert!(
+                    matches!(
+                        request,
+                        Request::ValidateDigestBatch(_)
+                            | Request::Apply { .. }
+                            | Request::PutSmallBatch(_)
+                            | Request::HashExistingBatch { .. }
+                            | Request::PatchSmallBatch(_)
+                    ),
+                    "a file was taken alone: {request:?}"
+                );
+                receiver.handle(&request)
+            },
+            replies: Default::default(),
+        });
+        loop {
+            match sched.next() {
+                Item::Exit => break,
+                item => worker.process_item(item).unwrap(),
+            }
+        }
+        let progress = &worker.progress;
+        assert_eq!(progress.errors.load(Relaxed), 0, "src_remote={src_remote}");
+        assert_eq!(
+            progress.files_done.load(Relaxed),
+            8,
+            "src_remote={src_remote}"
+        );
+        assert_eq!(progress.files_unchanged.load(Relaxed), 4);
+        for n in 0..12u8 {
+            let copied = std::fs::read(target.join(format!("file-{n}"))).unwrap();
+            assert!(copied == vec![n; 3000], "file-{n}");
+        }
+    }
+}
+
 #[test]
 fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
     for failure in ["none", "error", "disconnect", "regression", "oversize"] {

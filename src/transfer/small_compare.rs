@@ -1698,6 +1698,13 @@ impl Worker {
                     {
                         continue;
                     }
+                    // A streamed patch's file is not checked against an
+                    // expected hash.
+                    let has_expected = self.opts.has_expected_for(job);
+                    if streamed && has_expected {
+                        outcomes[i] = Some(Compared::ComparePerFile);
+                        continue;
+                    }
                     if streamed
                         && job.inplace
                         && (self.opts.restricted_receiver || !self.compact_windows)
@@ -1738,7 +1745,7 @@ impl Worker {
                     {
                         continue;
                     }
-                    let stream_inline = extra_streams > 0 && !data.is_empty();
+                    let stream_inline = extra_streams > 0 && !data.is_empty() && !has_expected;
                     let data = if stream_inline {
                         extra_streams -= 1;
                         // Keep the original payload hash for the second read.
@@ -1802,6 +1809,7 @@ impl Worker {
             // update in place (`Planner::enqueue_with`).
             update_in_place: job.inplace,
             keep_only: job.dst_entry.is_some() && self.opts.protects_existing_contents(),
+            expected_hash: self.opts.expected_hashes_for(job),
         }
     }
 

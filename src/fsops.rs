@@ -2794,6 +2794,11 @@ impl FsOps {
                     map(&mut put.path)?;
                 }
             }
+            Request::ValidateDigestBatch(files) => {
+                for (path, _) in files {
+                    map(path)?;
+                }
+            }
             Request::ConfigureHashing(_)
             | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }

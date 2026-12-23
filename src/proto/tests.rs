@@ -198,6 +198,7 @@ fn owned_messages_frame_as_borrowed_ones_do() {
                     condition: TargetCondition::Any,
                     replaces: false,
                     scanned: crate::proto::ScannedDestination::Unknown,
+                    expected_hash: None,
                 }])
             };
             for message in [request(), batch()] {
@@ -436,6 +437,7 @@ fn large_patches_are_written_directly_with_their_buffered_encoding() {
             condition: TargetCondition::Any,
             update_in_place: false,
             keep_only: false,
+            expected_hash: None,
         };
         let request = Request::PatchSmallBatch(vec![patch]);
         assert_eq!(request.direct_payload(), direct, "{len}");

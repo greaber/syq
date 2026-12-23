@@ -455,6 +455,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
         condition: TargetCondition::Any,
         update_in_place: false,
         keep_only: false,
+        expected_hash: None,
     };
     let new_data = new[..3 * block as usize].to_vec();
     let piece = |data: &[u8]| Request::PatchData {

@@ -2815,6 +2815,9 @@ impl FsOps {
         let mut flags = put.flags;
         let inplace = put.inplace;
         self.check_payload(data, hash)?;
+        if inplace && put.expected_hash.is_some() {
+            bail!("a file with an expected hash is staged, not written in place");
+        }
         let rooted = self.destination_mutation_target(target.path)?;
         self.uncache_rooted(&rooted.root, &rooted.relative);
         if inplace {
@@ -3389,7 +3392,7 @@ impl FsOps {
     /// alone, or, for one opened for writing only, as an existing file a
     /// same-machine copy writes in place is, through `relative`, which must
     /// still lead to it.
-    fn verify_expected_held(
+    pub(super) fn verify_expected_held(
         root: &Root,
         relative: &RelativePath,
         file: &File,
@@ -4003,6 +4006,15 @@ impl FsOps {
             Request::ValidateDigest { path, expected } => self
                 .validate_expected_path(path, expected)
                 .map(|_| Response::Ok),
+            Request::ValidateDigestBatch(files) => Ok(Response::DigestsValidated(
+                files
+                    .iter()
+                    .map(|(path, expected)| {
+                        self.validate_expected_path(path, expected)
+                            .map_err(|error| wire_error(&error))
+                    })
+                    .collect(),
+            )),
             Request::ListDir {
                 directory,
                 confined_root,

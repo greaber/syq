@@ -443,6 +443,9 @@ pub struct SmallPut {
     pub replaces: bool,
     /// What the sender's scan found at this path (see `ScannedDestination`).
     pub scanned: ScannedDestination,
+    /// The staged file must have this hash, read back from it, before it is
+    /// published. Not for a file written in place.
+    pub expected_hash: Option<crate::hashing::ExpectedHashes>,
 }
 
 /// What a sender's scan found at the path a file is published to. It spares
@@ -557,6 +560,9 @@ pub struct SmallPatch {
     /// reproduce (`--if-exists=error-if-different`): the receiver keeps it,
     /// or the patch fails with nothing written.
     pub keep_only: bool,
+    /// The whole file must have this hash, whether it is staged or kept, or
+    /// nothing is changed. Not for an update in place or a streamed patch.
+    pub expected_hash: Option<crate::hashing::ExpectedHashes>,
 }
 
 impl SmallPatch {
@@ -1586,6 +1592,8 @@ pub enum WireRequest<Data> {
         path: PathBytes,
         expected: crate::hashing::ExpectedHashes,
     },
+    /// Several `ValidateDigest` requests in one.
+    ValidateDigestBatch(Vec<(PathBytes, crate::hashing::ExpectedHashes)>),
     DescriptorCopy(crate::descriptor_copy::Operation),
     /// Reuse a drained stream worker within its original endpoint session.
     /// None releases its file before the control connection publishes it.
@@ -2230,6 +2238,8 @@ pub enum WireResponse<Data> {
         size: u64,
         hash: ContentDigest,
     },
+    /// Whether each file of a `ValidateDigestBatch` has its expected hash.
+    DigestsValidated(Vec<std::result::Result<(), WireError>>),
     Path(PathBytes),
     TransportStats(Box<TransportStatsReply>),
     /// One frame of a command-restricted receiver's results, sent

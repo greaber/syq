@@ -4543,6 +4543,7 @@ fn authority_rejects_scope_and_option_escalation() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     }]);
     authority.authorize(&mut small, false).unwrap();
 
@@ -5206,6 +5207,7 @@ fn small_put(path: &Path) -> Request {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     }])
 }
 
@@ -7493,6 +7495,7 @@ fn a_small_file_batch_with_links_reports_each_failed_write() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     };
     let mut batch = Request::PutSmallBatch(vec![put(&written), put(&failed)]);
     let settlement = authority.authorize(&mut batch, false).unwrap();
@@ -7553,6 +7556,7 @@ fn results_list_each_settled_change_in_ordinary_form() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     };
     let mut batch = Request::PutSmallBatch(vec![put(&copied), put(&failed)]);
     let settlement = authority.authorize(&mut batch, false).unwrap();
@@ -8565,6 +8569,7 @@ fn receiver_chosen_modes_keep_existing_objects_and_limit_new_ones() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     };
     let mut files =
         Request::PutSmallBatch(vec![put(&existing_file), put(&setuid_file), put(&new_file)]);
@@ -8972,6 +8977,7 @@ fn signed_read_only_modes_reject_every_destination_mutation() {
         condition: proto::TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
     }]);
     assert!(authority.authorize(&mut small, false).is_err());
 
@@ -10071,6 +10077,7 @@ fn small_patch(
         condition: proto::TargetCondition::Any,
         update_in_place: false,
         keep_only: false,
+        expected_hash: None,
     }
 }
 
@@ -11649,6 +11656,7 @@ fn parity_modes(preserve: bool, inplace: bool) -> [Vec<(String, u32)>; 2] {
                 condition: proto::TargetCondition::Any,
                 replaces: false,
                 scanned: crate::proto::ScannedDestination::Unknown,
+                expected_hash: None,
             };
             receiver.send(Request::PutSmallBatch(vec![
                 put("new-file", 0o755),
@@ -11811,6 +11819,7 @@ fn only_an_ordinary_receiver_takes_a_senders_word_for_what_a_file_replaces() {
                 condition: proto::TargetCondition::Any,
                 replaces: false,
                 scanned,
+                expected_hash: None,
             }]));
             let data = b"contents".to_vec();
             receiver.send(Request::Prepare {
