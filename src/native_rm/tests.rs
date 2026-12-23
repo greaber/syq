@@ -1335,6 +1335,37 @@ fn a_copy_calls_what_it_finds_what_a_listing_calls_it() {
     }
 }
 
+/// Where inode numbers do not last, a file is also known by its size and time, and
+/// a directory by its name.
+#[test]
+fn what_can_get_another_inode_number_has_a_key_without_it() {
+    let looks = (3, (4, 5));
+    let file = (1, 2, MODE_REGULAR | 0o644);
+    let key = |identity, looks, path: &[u8]| source_lookalike_key(b"tree", path, identity, looks);
+    let known = key(file, looks, b"file").unwrap();
+    for (same, identity) in [
+        (true, (1, 9, MODE_REGULAR | 0o644)),
+        (true, (1, 2, MODE_REGULAR | 0o400)),
+        (false, (9, 2, MODE_REGULAR | 0o644)),
+        (false, (1, 2, MODE_DIRECTORY | 0o755)),
+    ] {
+        let found = key(identity, looks, b"file").unwrap();
+        assert_eq!(found == known, same, "{identity:?}");
+    }
+    for looks in [(9, (4, 5)), (3, (9, 5)), (3, (4, 9))] {
+        assert_ne!(key(file, looks, b"file"), Some(known), "{looks:?}");
+        let directory = |looks| key((1, 2, MODE_DIRECTORY), looks, b"file");
+        assert_eq!(directory(looks), directory(Looks::default()), "{looks:?}");
+    }
+    assert_ne!(key(file, looks, b"other"), Some(known));
+    assert_ne!(source_key(b"tree", b"file", file), known);
+    let named = source_lookalike_key(b"tree/file", b"", file, looks);
+    assert_eq!(named, Some(known));
+    for file_type in [MODE_SYMLINK, crate::sys::MODE_FIFO] {
+        assert!(key((1, 2, file_type), looks, b"file").is_none());
+    }
+}
+
 /// A move removes only what it copied. What replaced it during the removal is
 /// kept, as what replaced it before is.
 #[test]

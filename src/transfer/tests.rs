@@ -683,6 +683,7 @@ fn pipeline_worker(
         source_removals: None,
         moving: false,
         numbered_devices: Default::default(),
+        local_devices: Default::default(),
         inplace_update: false,
     });
     Worker {
@@ -748,6 +749,48 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     assert_eq!(worker.compare_group_limits(), compact);
     worker.select_windows();
     assert_eq!(worker.compare_group_limits(), normal);
+}
+
+/// A file can show another device number elsewhere. Two filesystems that are local
+/// and known have none in common, but can number their files alike.
+#[test]
+fn a_move_tells_two_local_filesystems_apart() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let source = Entry {
+        dev: 7,
+        ino: 2,
+        ctime: 1_700_000_001,
+        ..pipeline_job(b"source", 4096).entry.to_entry()
+    };
+    let elsewhere = Entry {
+        dev: 8,
+        ..source.clone()
+    };
+    for (moving, same_host, local, itself) in [
+        (true, true, &[7, 8][..], false),
+        (true, true, &[7], true),
+        (true, true, &[8], true),
+        (true, false, &[], true),
+        (false, true, &[], false),
+        (false, false, &[], false),
+    ] {
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.moving, opts.same_host) = (moving, same_host);
+        opts.local_devices = local
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .into();
+        let case = format!("{moving} {same_host} {local:?}");
+        assert_eq!(opts.is_itself(&source, &elsewhere), itself, "{case}");
+        assert_eq!(
+            opts.is_itself(&source, &source),
+            moving || same_host,
+            "{case}"
+        );
+    }
 }
 
 /// A move removes the file that it has read. If that was renamed in the

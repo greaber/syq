@@ -22,7 +22,7 @@ use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
 use crate::native_rm::{source_key, source_lookalike_key, Looks};
-use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
+use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
@@ -93,6 +93,24 @@ impl SourceRemovals {
 }
 
 impl Opts {
+    /// Whether what a copy found at the destination of `source` is `source`
+    /// itself. A copy must not write that on one machine. A move would go on to
+    /// remove it, so it also has to notice another view of the same storage.
+    pub(super) fn is_itself(&self, source: &Entry, destination: &Entry) -> bool {
+        if self.same_host && (destination.dev, destination.ino) == (source.dev, source.ino) {
+            return true;
+        }
+        // Two local filesystems hold nothing together. But they can number what
+        // they hold alike, and two directories can have been made at one time.
+        let local = |entry: &Entry| {
+            let devices = self.local_devices.get();
+            devices.is_some_and(|devices| devices.contains(&entry.dev))
+        };
+        self.moving
+            && !(local(source) && local(destination))
+            && same_file(self.same_host, source, destination)
+    }
+
     /// `settled_source_file` for a queued file job, whose source paths are
     /// built only when the copy's source files are to be removed.
     pub(crate) fn settled_source_job(
@@ -102,15 +120,24 @@ impl Opts {
         destination: Option<&impl ScannedFile>,
     ) {
         if self.moving {
-            let source = &job.entry;
-            let (dev, ..) = source.identity();
-            // What was at the destination before can have been the source itself.
-            // If that got another inode number in between, only the number that it
-            // has when it is removed can still save it.
-            let another = destination.is_none_or(|found| found.identity().0 != dev);
-            let by_looks = another && !self.numbers_files(dev);
-            let looks = by_looks.then(|| (source.size(), source.mtime()));
-            moved_file(progress, &job.src(), source.identity(), looks);
+            // The planner cannot tell that a file is its own destination if
+            // something changed it before that was looked at. The copy finds out
+            // about that and starts again, or a link of the file was made or
+            // removed, as by the copy itself. Then the inode number is reason
+            // enough to keep the file.
+            let source = job.entry.identity();
+            let unsure = |found: u64| job.attempt > 0 || found != job.entry.nlink();
+            let itself =
+                destination.is_some_and(|it| it.identity().1 == source.1 && unsure(it.nlink()));
+            // Nor can it tell if a memory card gave the file another number before
+            // that. Then only the number that the file has when it is removed can
+            // still save it, so the move must not know it by its looks.
+            let apart = destination.is_none_or(|it| it.identity().0 != source.0);
+            let by_looks = apart && !self.numbers_files(source.0);
+            let looks = by_looks.then(|| (job.entry.size(), job.entry.mtime()));
+            if !itself {
+                moved_file(progress, &job.src(), source, looks);
+            }
         }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
@@ -286,13 +313,14 @@ fn remove_from(
 }
 
 /// Whether `destination`, as the destination's scan found it, is the
-/// source file itself. On one machine the device and inode say so. Through
-/// another view of the same storage, such as `localhost:`, an NFS or Lustre
-/// mount, or a second mount of one share on this machine, the device
-/// differs, but the inode, size and change time (or, where a scan reports
-/// no change time, modification time) match only for the same file.
+/// source file itself, or the source directory or symlink. On one machine the
+/// device and inode say so. Through another view of the same storage, such as
+/// `localhost:`, an NFS or Lustre mount, or a second mount of one share on this
+/// machine, the device differs, but the inode, size and change time (or, where
+/// a scan reports no change time, modification time) match only for the same
+/// file. SMB shows times in steps of 100 nanoseconds.
 fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl ScannedFile) -> bool {
-    if destination.kind() != Kind::File {
+    if destination.kind() != source.kind() {
         return false;
     }
     let (dev, ino, ctime, ctime_nsec) = source.identity();
@@ -301,12 +329,16 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
     if same_host && (destination_dev, destination_ino) == (dev, ino) {
         return true;
     }
+    if (source.link(), source.rdev()) != (destination.link(), destination.rdev()) {
+        return false;
+    }
     let source_ctime = (ctime, ctime_nsec);
     let destination_ctime = (destination_ctime, destination_ctime_nsec);
+    let step = |(seconds, nanoseconds): (i64, u32)| (seconds, nanoseconds / 100);
     let times_match = if source_ctime == (0, 0) || destination_ctime == (0, 0) {
-        destination.mtime() == source.mtime()
+        step(destination.mtime()) == step(source.mtime())
     } else {
-        destination_ctime == source_ctime
+        step(destination_ctime) == step(source_ctime)
     };
     (destination_ino, destination.size()) == (ino, source.size()) && times_match
 }
@@ -420,7 +452,7 @@ mod tests {
         assert!(!same_file(
             true,
             &source,
-            &file(2, 42, 10, (100, 6), (90, 1))
+            &file(2, 42, 10, (100, 105), (90, 1))
         ));
         // Another machine's view: its device differs.
         assert!(same_file(
@@ -441,7 +473,13 @@ mod tests {
         assert!(!same_file(
             false,
             &source,
-            &file(7, 42, 10, (100, 6), (90, 1))
+            &file(7, 42, 10, (100, 105), (90, 1))
+        ));
+        // SMB shows the same time in coarser steps.
+        assert!(same_file(
+            false,
+            &source,
+            &file(7, 42, 10, (100, 0), (90, 0))
         ));
         // Without change times, the modification time stands in.
         let untimed = file(1, 42, 10, (0, 0), (90, 1));
@@ -464,13 +502,21 @@ mod tests {
         let mut directory = file(1, 42, 10, (100, 5), (90, 1));
         directory.kind = Kind::Dir;
         assert!(!same_file(true, &source, &directory));
+        // Two symlinks can be as old and have one number on two machines.
+        let link = |target: &str| Entry {
+            kind: Kind::Symlink,
+            link: Some(target.as_bytes().to_vec()),
+            ..source.clone()
+        };
+        assert!(same_file(false, &link("a"), &link("a")));
+        assert!(!same_file(false, &link("a"), &link("b")));
         // What a queued job keeps of a source file decides as its scanned
         // entry does.
         let destinations = [
             file(1, 42, 99, (0, 0), (0, 0)),
             file(1, 43, 10, (100, 5), (90, 1)),
             file(2, 42, 10, (100, 5), (90, 1)),
-            file(2, 42, 10, (100, 6), (90, 1)),
+            file(2, 42, 10, (100, 105), (90, 1)),
             file(7, 42, 10, (0, 0), (90, 1)),
             file(7, 42, 10, (0, 0), (91, 1)),
             file(7, 42, 11, (100, 5), (90, 1)),
