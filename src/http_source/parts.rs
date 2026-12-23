@@ -81,9 +81,9 @@ const FLUSH: Duration = Duration::from_millis(20);
 /// On a link with so many bytes a second or more, several connections do no
 /// harm even if one would do. Where it is slower, what they fetch twice takes
 /// long.
-const SLOW: f64 = 8e6;
+const SLOW: f64 = 10e6;
 /// The least time that shows what several connections reach together.
-const TRIED: Duration = Duration::from_millis(100);
+const TRIED: Duration = Duration::from_millis(300);
 /// The most that TLS holds back until it is complete. The first of all come
 /// together with the headers, and do not show how fast the connection is.
 const RECORD: u64 = 16 << 10;
@@ -391,6 +391,10 @@ struct Plan {
     /// Others have joined the first connection, so that it is too late to see
     /// how fast it is alone.
     tried: bool,
+    /// Two moments before that, and how far the first connection was then. The
+    /// speed since the earlier one is about that of the last round trip.
+    /// Before, the connection was still far from it.
+    marks: [(Instant, u64); 2],
     /// Whether the server has sent something of another version.
     mixed: bool,
     /// Connections, whether they have a part or look for one.
@@ -432,6 +436,7 @@ impl Plan {
             trial: None,
             reached: 0.0,
             tried: false,
+            marks: [(now, 0); 2],
             mixed: false,
             running: 0,
             limit,
@@ -516,11 +521,12 @@ impl Plan {
             return;
         }
         let first = self.parts.get(&self.first);
-        // Without more than that there is nothing to compare with.
-        if let Some(part) = first.filter(|part| part.read > RECORD) {
-            let seconds = (now - part.began).as_secs_f64().max(1e-3);
+        let (since, from) = self.marks[0];
+        // Without that there is nothing to compare with.
+        if let Some(part) = first.filter(|part| part.next > from.max(RECORD)) {
+            let seconds = (now - since).as_secs_f64().max(1e-3);
             self.trial = Some(Trial {
-                alone: part.read as f64 / seconds,
+                alone: (part.next - from) as f64 / seconds,
                 from: now + self.setup,
                 together: None,
             });
@@ -544,18 +550,12 @@ impl Plan {
             return Some((since + least).max(now + TRIED / 10));
         }
         let together = bytes as f64 / passed.as_secs_f64();
-        // In so short a time the first one alone looks up to three times
-        // slower than it is. Where each connection is limited and the link has
-        // room for all of them, this was 5 to 14 with 16 connections.
-        let (ratio, most) = (together / trial.alone, self.limit as f64 * 0.8);
-        if together >= SLOW {
-            // They do no harm.
-        } else if ratio < most.min(2.5) {
+        // The first one was not yet up to speed. Where it could fill the link,
+        // all together were 1 to 4 times faster, and mostly less than 2.5.
+        // Where each connection was limited, 8 to 16 were 5 to 20 times faster.
+        let pays = (self.limit as f64 * 0.8).min(4.0);
+        if together < SLOW.min(trial.alone * pays) {
             self.limit = 1;
-        } else if ratio < most.min(4.5) && self.setup >= LOOK {
-            // Far away, the first one takes long to get up to speed. Three may
-            // be right. If not, more are tried again.
-            self.limit = self.limit.min(3);
         }
         self.reached = together;
         self.trial = None;
@@ -579,13 +579,14 @@ impl Plan {
         // A new connection also takes a few round trips to get up to speed.
         let needed = known.wait * if known.pace.is_some() { 1 } else { 3 };
         let worth = time > needed.as_secs_f64();
-        let piece = known.pace.map_or(TRIAL, |pace| (pace * time) as u64);
-        // The first parts can come faster than later ones. While it is not seen
-        // whether this connection should go on, it does not take much.
-        let piece = match self.trial {
-            Some(_) => piece.min(TRIAL * 4),
-            None => piece,
+        // While it is not seen whether this connection should go on, it soon
+        // has done what it takes.
+        let (time, least) = match self.trial {
+            Some(_) => (time.min(0.5), TRIAL),
+            None => (time, 0),
         };
+        let piece = known.pace.map_or(TRIAL, |pace| (pace * time) as u64);
+        let piece = piece.max(least);
         let range = if let Some((start, end)) = self.free.pop_last() {
             let from = end.saturating_sub(piece.max(LEAST)).max(start);
             // Leave nothing behind that is not worth a request.
@@ -679,6 +680,10 @@ impl Plan {
         whole: bool,
         now: Instant,
     ) -> (Vec<Range<u64>>, bool) {
+        let step = (self.setup / 4).max(LOOK);
+        if whole && !self.tried && now - self.marks[1].0 >= step {
+            self.marks = [self.marks[1], (now, bytes.end)];
+        }
         let (mut wanted, mut at) = (Vec::new(), bytes.start);
         loop {
             let claimed = self.claim(id, at, bytes.end - at, whole, now);
