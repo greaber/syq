@@ -107,8 +107,8 @@ pub(crate) type Rows = tokio::sync::mpsc::Sender<Result<Option<Vec<Entry>>>>;
 enum Hashes {
     None,
     All,
-    /// Those that the merge finds to matter.
-    OnRequest,
+    /// Those that the merge finds to matter, with a window of this size.
+    OnRequest(usize),
 }
 
 impl Operand {
@@ -128,16 +128,17 @@ impl Operand {
         let hashes = match (mode == Mode::Content && !s3, all) {
             (false, _) => Hashes::None,
             (true, true) => Hashes::All,
-            (true, false) => Hashes::OnRequest,
+            (true, false) if self.args.native.locations[0].is_remote() => {
+                Hashes::OnRequest(endpoint::REMOTE_WINDOW)
+            }
+            (true, false) => Hashes::OnRequest(endpoint::LOCAL_WINDOW),
         };
         // Digests come behind rows on one connection, so nothing may keep it
         // from being read. The scan itself then bounds the rows.
-        let on_request = hashes == Hashes::OnRequest;
-        let room = if on_request {
+        let (on_request, room) = match hashes {
             // Each batch has a row, and then there is the end.
-            endpoint::WINDOW + 1
-        } else {
-            4
+            Hashes::OnRequest(window) => (true, endpoint::window_rows(window) + 1),
+            Hashes::None | Hashes::All => (false, 4),
         };
         let (send, receive) = tokio::sync::mpsc::channel(room);
         let (questions, asked) = crate::s3::compare::questions();

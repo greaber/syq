@@ -2019,7 +2019,7 @@ impl Conn for RemoteConn {
     ) -> Result<()> {
         use crate::diff::Wanted;
         let matcher = crate::scan::build_ignore(&tree.ignore)?;
-        let on_request = tree.on_request;
+        let on_request = tree.on_request.is_some();
         self.send(Request::ReadTree(tree))?;
         if !on_request {
             return self.receive_tree(matcher.as_ref(), sink);

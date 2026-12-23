@@ -265,8 +265,8 @@ impl Sides<'_> {
     }
 }
 
-/// The halves of a comparison. If one fails, the other ends for that reason, so
-/// the first failure is the one to report.
+/// The halves of a comparison. If one fails, the other may fail for that reason,
+/// so the first failure is the one to report.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Half {
     Merging,
@@ -343,10 +343,11 @@ pub(super) fn with_digests<'scope>(
     let Reading {
         mut entries,
         mut asker,
-        mut digests,
         wanted,
+        ..
     } = tree;
-    if matches!(asker, Asker::Known) {
+    // Any other scan has hashed all files already.
+    if !matches!(asker, Asker::Objects(_)) {
         return Ok(Box::new(std::iter::from_fn(move || {
             entries.wait().transpose()
         })));
@@ -359,7 +360,6 @@ pub(super) fn with_digests<'scope>(
             loop {
                 let entry = match entries.ready() {
                     Ok(Poll::Pending) => {
-                        asker.flush();
                         if asked.flush().is_err() {
                             return;
                         }
@@ -379,11 +379,8 @@ pub(super) fn with_digests<'scope>(
                     Asked::new(entry, asks, &mut asker).map(Some)
                 });
                 let failed = entry.is_err();
-                if asked.push(entry) {
-                    asker.flush();
-                    if asked.flush().is_err() {
-                        return;
-                    }
+                if asked.push(entry) && asked.flush().is_err() {
+                    return;
                 }
                 if failed {
                     break;
@@ -391,7 +388,6 @@ pub(super) fn with_digests<'scope>(
             }
             // Only this says that there are no more.
             asked.push(Ok(None));
-            asker.flush();
             let _ = asked.flush();
         })?;
     let mut asked = receive.into_iter().flatten();
@@ -403,7 +399,7 @@ pub(super) fn with_digests<'scope>(
             return None;
         }
         let entry = match asked.next() {
-            Some(Ok(Some(asked))) => asked.wait(&mut digests),
+            Some(Ok(Some(asked))) => asked.wait(&mut None),
             Some(Ok(None)) => {
                 done = true;
                 return None;

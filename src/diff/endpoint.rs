@@ -31,8 +31,9 @@ pub struct Tree {
     pub expression_now: i128,
     /// Hash the selected regular files with this algorithm.
     pub digest: Option<HashAlgorithm>,
-    /// Not all of them, but only those that the reader asks for (`Wanted`).
-    pub on_request: bool,
+    /// Not all of them, but only those that the reader asks for (`Wanted`), with
+    /// a window of this size for it to do so (`REMOTE_WINDOW`).
+    pub on_request: Option<usize>,
 }
 
 /// An entry, and its digest when the tree asks for one.
@@ -60,11 +61,17 @@ pub(crate) enum Wanted {
 /// Waits for the reader up to the given time.
 pub(crate) type Wants<'a> = dyn FnMut(Duration) -> Result<Wanted> + Send + 'a;
 
-/// The rows that a reader may have yet to decide about or wait for digests of.
-/// It is sent no more until there are fewer. That bounds the memory on both
-/// sides, and so many files are compared per round trip at most. It takes long
-/// to list as many as this.
-pub(crate) const WINDOW: usize = if cfg!(test) { 1 << 12 } else { 1 << 16 };
+/// What the rows may take (`row_size`) that a reader has yet to decide about or
+/// waits for digests of. It is sent no more until there are fewer, which bounds
+/// the memory on both sides. Through a helper, about 80,000 files are compared
+/// per round trip at most. In this process there is none to make up for.
+pub(crate) const REMOTE_WINDOW: usize = 16 << 20;
+pub(crate) const LOCAL_WINDOW: usize = 2 << 20;
+
+/// The most rows that fit in a window.
+pub(crate) fn window_rows(window: usize) -> usize {
+    window / 192
+}
 
 /// About what a row takes in a reply.
 pub(crate) fn row_size((entry, digest): &Row) -> usize {
@@ -170,8 +177,11 @@ pub(crate) fn read(
         })
         .map(drop)
     };
-    if tree.on_request {
-        return hash_on_request(&queue, threads, &hash, walk, abandoned, wants, sink);
+    if let Some(window) = tree.on_request {
+        let undecided = Undecided::new(window);
+        return hash_on_request(
+            &queue, threads, &hash, walk, &undecided, abandoned, wants, sink,
+        );
     }
     std::thread::scope(|scope| {
         // Whichever way this returns, the hashing threads then stop at the
@@ -223,52 +233,68 @@ fn submit<'scope>(
 
 /// What the threads of `hash_on_request` tell the one that replies.
 enum Event {
-    Reply(Reply),
+    /// What to pass on, and how much room for more that makes.
+    Reply(Reply, usize),
     /// The reader has all that it asked for, and asks for no more.
     End,
     Failed(anyhow::Error),
 }
 
-/// The rows that the reader has yet to decide about, and how many it has not
-/// received everything for.
-#[derive(Default)]
+/// About what `entries` take as rows without digests.
+fn rows_size(entries: &[Entry]) -> usize {
+    entries.iter().map(|entry| entry.size_hint() + 1).sum()
+}
+
+/// The rows that the reader has yet to decide about, and what those take that it
+/// has not received everything for.
 struct Undecided {
+    window: usize,
     rows: Mutex<VecDeque<Entry>>,
     open: Mutex<usize>,
     fewer: Condvar,
 }
 
 impl Undecided {
+    fn new(window: usize) -> Self {
+        Self {
+            window,
+            rows: Mutex::default(),
+            open: Mutex::default(),
+            fewer: Condvar::new(),
+        }
+    }
     /// Wait for room for the rows and add them.
     fn add(&self, entries: &[Entry], ended: impl Fn() -> bool) -> Result<()> {
+        let size = rows_size(entries);
         let mut open = self.open.lock().unwrap();
-        while *open > 0 && *open + entries.len() > WINDOW {
+        while *open > 0 && *open + size > self.window {
             ensure!(!ended(), "comparison ended");
             open = self.fewer.wait_timeout(open, ATTENTION).unwrap().0;
         }
-        *open += entries.len();
+        *open += size;
         drop(open);
         self.rows.lock().unwrap().extend(entries.iter().cloned());
         Ok(())
     }
-    fn settle(&self, rows: usize) {
-        *self.open.lock().unwrap() -= rows;
+    fn settle(&self, size: usize) {
+        *self.open.lock().unwrap() -= size;
         self.fewer.notify_all();
     }
     /// Take the next rows, and return those that are `wanted`.
     fn decide(&self, wanted: Vec<bool>) -> Result<Vec<Entry>> {
         let mut rows = self.rows.lock().unwrap();
         ensure!(wanted.len() <= rows.len(), "a row was asked for too early");
-        let decided = rows.drain(..wanted.len()).zip(&wanted);
-        let files: Vec<_> = decided
-            .filter_map(|(entry, wanted)| wanted.then_some(entry))
-            .collect();
+        let decided = rows.drain(..wanted.len()).zip(wanted);
+        let (files, others): (Vec<_>, Vec<_>) = decided.partition(|(_, wanted)| *wanted);
         drop(rows);
+        let entries = |rows: Vec<(Entry, bool)>| rows.into_iter().map(|(entry, _)| entry);
+        let files: Vec<_> = entries(files).collect();
+        let others: Vec<_> = entries(others).collect();
         ensure!(
             files.iter().all(|entry| entry.kind == Kind::File),
             "only files have digests"
         );
-        self.settle(wanted.len() - files.len());
+        self.settle(rows_size(&others));
         Ok(files)
     }
 }
@@ -296,22 +322,23 @@ fn part<'scope>(
 
 /// Pass on the rows of `walk` at once, and the digests of those that the reader
 /// then asks for as they are ready.
+#[allow(clippy::too_many_arguments)]
 fn hash_on_request(
     queue: &Queue,
     threads: usize,
     hash: &(impl Fn() + Sync),
     walk: impl FnOnce(&mut dyn FnMut(Vec<Entry>) -> Result<()>) -> Result<()> + Send,
+    undecided: &Undecided,
     abandoned: &(dyn Fn() -> bool + Sync),
     wants: &mut Wants,
     sink: &mut dyn FnMut(Reply) -> Result<()>,
 ) -> Result<()> {
-    let undecided = &Undecided::default();
     let ended = move || queue.closed.load(Relaxed) || abandoned();
     std::thread::scope(|scope| {
         let _closed = Closed(queue);
         let (events, received) = channel();
-        let reply = |events: &Sender<Event>, reply| {
-            let sent = events.send(Event::Reply(reply));
+        let reply = |events: &Sender<Event>, reply, settles| {
+            let sent = events.send(Event::Reply(reply, settles));
             sent.map_err(|_| anyhow!("comparison ended"))
         };
         let rows = events.clone();
@@ -319,9 +346,9 @@ fn hash_on_request(
             walk(&mut |entries| {
                 undecided.add(&entries, ended)?;
                 let entries = entries.into_iter().map(|entry| (entry, None));
-                reply(&rows, Reply::Rows(entries.collect()))
+                reply(&rows, Reply::Rows(entries.collect()), 0)
             })?;
-            reply(&rows, Reply::Rows(Vec::new()))
+            reply(&rows, Reply::Rows(Vec::new()), 0)
         })?;
         // `None` says that no more are asked for.
         let (ask, asked) = channel::<Option<Arc<Batch>>>();
@@ -352,21 +379,18 @@ fn hash_on_request(
                     let _ = digests.send(Event::End);
                     break;
                 };
+                let size = rows_size(&batch.entries);
                 let hashed = batch.rows(&ended)?;
                 let hashed = hashed.into_iter().filter_map(|(_, digest)| digest);
-                reply(&digests, Reply::Digests(hashed.collect()))?;
+                reply(&digests, Reply::Digests(hashed.collect()), size)?;
             }
             Ok(())
         })?;
         loop {
             match received.recv_timeout(ATTENTION) {
-                Ok(Event::Reply(reply)) => {
-                    let settled = match &reply {
-                        Reply::Rows(_) => 0,
-                        Reply::Digests(digests) => digests.len(),
-                    };
+                Ok(Event::Reply(reply, settles)) => {
                     sink(reply)?;
-                    undecided.settle(settled);
+                    undecided.settle(settles);
                 }
                 Ok(Event::End) => return Ok(()),
                 Ok(Event::Failed(error)) => return Err(error),
@@ -590,7 +614,7 @@ mod tests {
             where_expression: None,
             expression_now: 0,
             digest,
-            on_request: false,
+            on_request: None,
         }
     }
 
@@ -871,12 +895,13 @@ mod tests {
     /// `patience` rows or all of them.
     fn on_request(
         root: &Path,
+        window: usize,
         patience: usize,
         wanted: impl Fn(&[u8]) -> bool + Send,
     ) -> Result<Read> {
         let (ops, sources, _session) = registered_source_worker(&[root]);
         let mut tree = tree(&sources[0], Some(HashAlgorithm::Sha256));
-        tree.on_request = true;
+        tree.on_request = Some(window);
         let (tell, told) = channel::<Option<Entry>>();
         let most = &AtomicUsize::new(0);
         let mut entries = VecDeque::new();
@@ -949,8 +974,10 @@ mod tests {
             digits.parse().unwrap()
         };
         for patience in [1, 700, usize::MAX] {
-            let (_, hashed) =
-                on_request(root.path(), patience, |path| number(path) % 3 != 0).unwrap();
+            let (_, hashed) = on_request(root.path(), LOCAL_WINDOW, patience, |path| {
+                number(path) % 3 != 0
+            })
+            .unwrap();
             assert_eq!(hashed.len(), 2000);
             assert!(hashed.is_sorted_by(|a, b| a.0 < b.0));
             for (path, digest) in hashed {
@@ -961,7 +988,8 @@ mod tests {
             }
         }
         if unsafe { libc::geteuid() } != 0 {
-            let error = on_request(root.path(), 1, |path| number(path) >= 6).unwrap_err();
+            let error =
+                on_request(root.path(), LOCAL_WINDOW, 1, |path| number(path) >= 6).unwrap_err();
             let error = format!("{error:#}");
             assert!(error.starts_with("hash f0006: "), "{error}");
         }
@@ -971,7 +999,8 @@ mod tests {
     #[test]
     fn a_walk_goes_only_so_far_ahead_of_the_reader() {
         let root = crate::test_support::tempdir().unwrap();
-        let files = 3 * WINDOW + 500;
+        // Such rows take 202 bytes each, so that 5 batches of 1000 fit.
+        let (window, files) = (1 << 20, 12_500);
         for index in 0..files {
             if index % 1000 == 0 {
                 fs::create_dir(root.path().join(format!("d{:03}", index / 1000))).unwrap();
@@ -979,9 +1008,9 @@ mod tests {
             let name = format!("d{:03}/f{:03}", index / 1000, index % 1000);
             fs::write(root.path().join(name), b"").unwrap();
         }
-        let (most, hashed) = on_request(root.path(), usize::MAX, |_| true).unwrap();
+        let (most, hashed) = on_request(root.path(), window, usize::MAX, |_| true).unwrap();
         assert_eq!(hashed.len(), files);
-        assert!((WINDOW / 2..=WINDOW).contains(&most), "{most}");
+        assert!((2000..=window_rows(window)).contains(&most), "{most}");
     }
 
     /// A reader that ends before the walk does keeps nothing running.
@@ -993,7 +1022,7 @@ mod tests {
         }
         let (ops, sources, _session) = registered_source_worker(&[root.path()]);
         let mut tree = tree(&sources[0], Some(HashAlgorithm::Blake3));
-        tree.on_request = true;
+        tree.on_request = Some(LOCAL_WINDOW);
         read(&ops, &tree, &|| false, &mut ask_nothing, &mut |_| Ok(())).unwrap();
         let mut too_many = |_| Ok(Wanted::Rows(vec![true; 5000]));
         let error = read(&ops, &tree, &|| false, &mut too_many, &mut |_| Ok(())).unwrap_err();

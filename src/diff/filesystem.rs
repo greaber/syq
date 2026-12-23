@@ -4,7 +4,10 @@ use crate::{
     proto::{ContentDigest, Kind},
 };
 use anyhow::{anyhow, bail, ensure, Context};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering::Relaxed},
+    mpsc::{Receiver, RecvTimeoutError, Sender},
+};
 
 /// Which files to hash, and how the merge asks for them.
 pub(super) struct Requests<'a> {
@@ -25,7 +28,10 @@ pub(super) fn scan(
         wanted,
         hashed,
     } = requests;
-    let on_request = hashes == Hashes::OnRequest;
+    let on_request = match hashes {
+        Hashes::OnRequest(window) => Some(window),
+        Hashes::None | Hashes::All => None,
+    };
     let args = &operand.args;
     let location = &args.native.locations[0];
     let endpoint = crate::transfer::endpoint(location, args)?;
@@ -59,9 +65,15 @@ pub(super) fn scan(
         ensure!(found, "the scan of {} is empty", display(&location.path));
         send(None)
     };
+    // Nothing here keeps a helper waiting, so it must keep to what it was asked.
+    let (undecided, awaited) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
     let mut wants = move |wait| {
         Ok(match wanted.recv_timeout(wait) {
-            Ok(wanted) => Wanted::Rows(wanted),
+            Ok(wanted) => {
+                undecided.fetch_sub(wanted.len(), Relaxed);
+                awaited.fetch_add(wanted.iter().filter(|wanted| **wanted).count(), Relaxed);
+                Wanted::Rows(wanted)
+            }
             Err(RecvTimeoutError::Timeout) => Wanted::Nothing,
             Err(RecvTimeoutError::Disconnected) => Wanted::End,
         })
@@ -69,13 +81,23 @@ pub(super) fn scan(
     ctl.read_tree(tree, &mut wants, &mut |reply| {
         let rows = match reply {
             Reply::Digests(digests) => {
+                let left = awaited.load(Relaxed).checked_sub(digests.len());
+                ensure!(left.is_some(), "more digests than were asked for");
+                awaited.fetch_sub(digests.len(), Relaxed);
                 let sent = hashed.send(Ok(digests));
                 return sent.map_err(|_| anyhow!("comparison ended"));
             }
-            Reply::Rows(rows) if on_request && rows.is_empty() => return end(found),
+            Reply::Rows(rows) if on_request.is_some() && rows.is_empty() => return end(found),
             Reply::Rows(rows) => rows,
         };
         found = true;
+        if let Some(window) = on_request {
+            let open = undecided.fetch_add(rows.len(), Relaxed) + rows.len();
+            ensure!(
+                open <= endpoint::window_rows(window),
+                "more entries than may be sent ahead"
+            );
+        }
         let row = |(entry, digest): Row| -> Result<Entry> {
             let hashed = hashes == Hashes::All && entry.kind == Kind::File;
             ensure!(
@@ -113,7 +135,7 @@ pub(super) fn scan(
         };
         send(Some(rows.into_iter().map(row).collect::<Result<_>>()?))
     })?;
-    if on_request {
+    if on_request.is_some() {
         return Ok(());
     }
     end(found)
