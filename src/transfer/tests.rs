@@ -6533,7 +6533,9 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
                 if failure == "error" {
                     Response::Err("injected copy failure".into())
                 } else {
-                    Response::Ok
+                    Response::CopiedLocal {
+                        earlier_partials: false,
+                    }
                 },
                 Response::Ok, // finalize
             ]);
@@ -6546,7 +6548,7 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
             .unwrap()
             .replies
             .push_back(Response::Stats(vec![Some(job.entry.to_entry())]));
-        let result = worker.try_copy_local(&job);
+        let result = worker.try_copy_local(0, &job);
         assert_eq!(result.is_ok(), failure == "none", "{failure}: {result:?}");
         if result.is_ok() {
             sched.ranges_ready(0, vec![]);
@@ -7526,7 +7528,9 @@ fn local_copy_dispatch_keeps_retirement_guard_through_progress_and_failures() {
         let dst = Arc::new(Mutex::new(PipelineState {
             replies: [
                 Response::CopyLocalProgress(64 << 10),
-                Response::Ok,
+                Response::CopiedLocal {
+                    earlier_partials: false,
+                },
                 Response::Ok,
             ]
             .into(),

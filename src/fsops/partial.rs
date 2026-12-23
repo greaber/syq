@@ -4803,8 +4803,15 @@ impl FsOps {
                 mode,
                 group,
                 update,
-            } => self
-                .copy_local(
+            } => {
+                // Looked for before this copy has a partial of its own there. A
+                // smaller file leaves none, and is not worth listing a directory.
+                let earlier_partials = !*inplace
+                    && *size >= RESUMABLE_PARTIAL_MIN
+                    && self.destination_mutation_target(dst).is_ok_and(|target| {
+                        self.descriptor_session.partials.contains(&target) == Some(true)
+                    });
+                self.copy_local(
                     source,
                     dst,
                     CopyLocalPolicy {
@@ -4821,9 +4828,10 @@ impl FsOps {
                     *mode,
                 )
                 .map(|outcome| match outcome {
-                    CopyLocalOutcome::Copied => Response::Ok,
+                    CopyLocalOutcome::Copied => Response::CopiedLocal { earlier_partials },
                     CopyLocalOutcome::Unsupported => Response::CopyLocalUnsupported,
-                }),
+                })
+            }
             Request::HashExistingBatch {
                 block,
                 files,

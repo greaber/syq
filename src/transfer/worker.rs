@@ -2325,7 +2325,7 @@ impl Worker {
                     .file_operation(job.entry.size)
                     == crate::copy_policy::FileOperation::ReceiverCopy
             {
-                if self.try_copy_local(&job)? {
+                if self.try_copy_local(idx, &job)? {
                     return Ok(Plan::Copied);
                 }
                 // Some local filesystems can fit more direct copies than
@@ -3086,7 +3086,7 @@ impl Worker {
     /// receiver cannot use its direct path, so the caller should stream;
     /// Err = real failure.
     /// The caller owns scheduler probing bookkeeping for every terminal result.
-    pub(super) fn try_copy_local(&mut self, job: &WorkerJob) -> Result<bool> {
+    pub(super) fn try_copy_local(&mut self, idx: usize, job: &WorkerJob) -> Result<bool> {
         // Write to a partial and let publication rename it, so that an
         // interrupted receiver-side copy never leaves a final-named file the
         // quick check could mistake for complete. Only --inplace writes the
@@ -3127,11 +3127,12 @@ impl Worker {
                 Ok(())
             },
         );
-        if !matches!(resp, Ok(Response::Ok)) {
+        if !matches!(resp, Ok(Response::CopiedLocal { .. })) {
             self.progress.bytes_done.fetch_sub(credited, Relaxed);
         }
         match resp? {
-            Response::Ok => {
+            Response::CopiedLocal { earlier_partials } => {
+                self.note_preparation(idx, job, earlier_partials);
                 self.benchmark.local_whole_files += 1;
                 if allow_sequential_local_fallback
                     && (cfg!(target_os = "macos") || self.opts.dst_remote)
@@ -3147,6 +3148,25 @@ impl Worker {
             Response::Err(e) => bail!("{e}"),
             other => bail!("unexpected response {other:?}"),
         }
+    }
+
+    /// Record that a file was prepared at the destination, and whether partials
+    /// were `found` for it. Only its first preparation tells an earlier copy's
+    /// from this copy's own: one repeated after a dropped connection or a source
+    /// change can find the partial this copy made.
+    fn note_preparation(&self, idx: usize, job: &WorkerJob, found: bool) {
+        {
+            let mut jobs = self.sched.jobs.lock().unwrap();
+            if !jobs.first_preparation(idx) || job.attempt > 0 || !found {
+                return;
+            }
+            jobs.found_earlier_partials(idx);
+        }
+        self.progress
+            .earlier_partials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(idx);
     }
 
     /// The group publication gives the file, when it sets one: a new
@@ -3300,26 +3320,9 @@ impl Worker {
             group: self.publication_group(job),
             update: self.in_place_update(job),
         });
-        // Only a file's first preparation tells an earlier copy's partials
-        // from this copy's own: one repeated after a dropped connection or a
-        // source change can find the partial this copy made. A first
-        // preparation whose reply was lost counts as finding none.
+        // A first preparation whose reply was lost counts as finding none.
         let found = matches!(&sent, Ok(Response::Prepared(prepared)) if prepared.has_candidates);
-        let first = {
-            let mut jobs = self.sched.jobs.lock().unwrap();
-            let first = jobs.first_preparation(idx);
-            if first && job.attempt == 0 && found {
-                jobs.found_earlier_partials(idx);
-            }
-            first
-        };
-        if first && job.attempt == 0 && found {
-            self.progress
-                .earlier_partials
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(idx);
-        }
+        self.note_preparation(idx, job, found);
         let reply = change_ok(sent?, "prepare");
         // A restricted receiver now holds the file unfinished, unless the
         // preparation only looked and found nothing of it, as the receiver

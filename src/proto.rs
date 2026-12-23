@@ -2457,6 +2457,11 @@ pub(crate) enum WireResponse<Data> {
     /// deliberately distinct from `Err`: filenames and other diagnostics are
     /// untrusted text and must never select a recovery path.
     CopyLocalUnsupported,
+    /// `CopyLocal` wrote the whole file. `earlier_partials` is what
+    /// `Preparation::has_candidates` says for a file that is prepared.
+    CopiedLocal {
+        earlier_partials: bool,
+    },
     SmallFilesCopied(SmallCopyResponse),
     /// The offer's directory was created and then lost. The copy ends, rather
     /// than going on in another way with what has taken its name.

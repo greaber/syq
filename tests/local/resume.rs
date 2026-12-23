@@ -167,12 +167,22 @@ fn retry_names_the_earlier_partials_it_leaves() {
 #[test]
 fn rerun_removes_the_partial_a_killed_copy_left() {
     // Where leases cannot show writers, the partial stays and the rerun says
-    // how to remove it.
-    for untrusted in [false, true] {
+    // how to remove it. A rerun without the limit is a direct copy, which reads
+    // nothing from the partial.
+    for (untrusted, direct, existing) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, true, true),
+    ] {
         let t = Tmp::new();
         let data = prng(6 * 1024 * 1024 + 7, 19);
         write(&t.path("src/big.bin"), &data);
         fs::create_dir_all(t.path("dst")).unwrap();
+        if existing {
+            write(&t.path("dst/big.bin"), b"an older version");
+        }
         let src = t.s("src/big.bin");
         let dst = t.s("dst/");
         let args = [
@@ -186,13 +196,22 @@ fn rerun_removes_the_partial_a_killed_copy_left() {
         // The copy is killed once its partial is prepared.
         let partial = interrupted_partial(&args, &t.path("dst"));
         let mut rerun = compat_command();
-        rerun.args(args).arg("--no-progress");
+        rerun.arg("--no-progress").env("SYQ_DEBUG", "1");
+        if direct {
+            rerun.args([&src, &dst]);
+        } else {
+            rerun.args(args);
+        }
         if untrusted {
             rerun.env("SYQ_TEST_LEASES", "unsupported");
         }
         let out = rerun.run().unwrap();
         assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst/big.bin")), data);
+        assert!(read(&t.path("dst/big.bin")) == data);
+        if cfg!(target_os = "linux") {
+            let copies = tuning_observed(&out)["local_whole_files"].clone();
+            assert_eq!(copies, u64::from(direct), "{out:?}");
+        }
         if untrusted {
             assert!(partial.exists());
         } else {
