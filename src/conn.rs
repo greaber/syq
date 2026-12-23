@@ -4744,6 +4744,55 @@ enum ProbeAnswer {
     NoAnswer,
 }
 
+/// Whether `address` accepts a connection within `wait`. The system sends a lost
+/// packet again only after a second, which is longer than probes wait. So they
+/// ask again themselves once an answer is overdue, and then once more.
+fn probe_address(address: SocketAddr, wait: std::time::Duration) -> ProbeAnswer {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let ask = || -> std::io::Result<Socket> {
+        let domain = Domain::for_address(address);
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        match socket.connect(&address.into()) {
+            Err(error) if error.raw_os_error() != Some(libc::EINPROGRESS) => Err(error),
+            _ => Ok(socket),
+        }
+    };
+    let begun = std::time::Instant::now();
+    let mut asked = Vec::new();
+    for until in [wait.mul_f64(0.4), wait.mul_f64(0.7), wait] {
+        match ask() {
+            Ok(socket) => asked.push(socket),
+            Err(_) if asked.is_empty() => return ProbeAnswer::Failed,
+            Err(_) => {}
+        }
+        loop {
+            let left = until.saturating_sub(begun.elapsed());
+            let mut waiting: Vec<_> = asked
+                .iter()
+                .map(|socket| libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                })
+                .collect();
+            let milliseconds = left.as_micros().div_ceil(1000) as i32;
+            unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, milliseconds) };
+            let answered = waiting.iter().position(|socket| socket.revents != 0);
+            if let Some(answered) = answered {
+                return match asked[answered].take_error() {
+                    Ok(None) => ProbeAnswer::Accepted,
+                    _ => ProbeAnswer::Failed,
+                };
+            }
+            if left.is_zero() {
+                break;
+            }
+        }
+    }
+    ProbeAnswer::NoAnswer
+}
+
 fn look_up(name: &str, port: u16) -> Vec<SocketAddr> {
     (name, port)
         .to_socket_addrs()
@@ -4863,16 +4912,10 @@ fn probe_resolved(
         let accepted = accepted.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let answer = match TcpStream::connect_timeout(&addr, wait) {
-                    Ok(_) => {
-                        accepted.lock().unwrap().push(addr);
-                        ProbeAnswer::Accepted
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                        ProbeAnswer::NoAnswer
-                    }
-                    Err(_) => ProbeAnswer::Failed,
-                };
+                let answer = probe_address(addr, wait);
+                if answer == ProbeAnswer::Accepted {
+                    accepted.lock().unwrap().push(addr);
+                }
                 let _ = tx.send((t, answer));
             })
             .map_err(crate::resources::allocation_error)
