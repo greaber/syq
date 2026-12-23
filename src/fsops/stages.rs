@@ -423,6 +423,25 @@ pub(super) fn declare(target: For<'_>, declared: u64) {
     }
 }
 
+/// Give the file held for `target` another length with `resize`, while no
+/// connection writes it or hashes its end, and declare it `size` bytes long.
+pub(super) fn resize(
+    target: For<'_>,
+    size: u64,
+    resize: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let in_use = registry()
+        .held
+        .get(&target.key())
+        .map(|held| held.in_use.clone());
+    let mut end = in_use.as_ref().map(|in_use| in_use.end());
+    resize()?;
+    if let Some(end) = &mut end {
+        **end = size;
+    }
+    Ok(())
+}
+
 /// Whether a file is held for `target` at `relative`.
 pub(super) fn holds(target: For<'_>, relative: &RelativePath) -> bool {
     registry()

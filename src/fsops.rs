@@ -87,6 +87,33 @@ fn shorten(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// `shorten` for an existing file at `target` that is updated in place: only
+/// while its name leads to it, and is the only one it has. Another name would
+/// lose the old end too.
+fn shorten_in_place(target: &RootedTarget, file: &File, len: u64) -> Result<()> {
+    let current = file.metadata()?;
+    if current.len() > len {
+        require_only_name(target, &current)?;
+        shorten(file, len)
+            .with_context(|| format!("resize confined file {}", target.label.display()))?;
+    }
+    Ok(())
+}
+
+/// Fail unless `target` names the file updated in place that has the metadata
+/// `current`, which has no other name.
+fn require_only_name(target: &RootedTarget, current: &fs::Metadata) -> Result<()> {
+    let named = target.root.metadata(&target.relative)?;
+    anyhow::ensure!(
+        (named.dev, named.ino) == (current.dev(), current.ino())
+            && named.nlink == 1
+            && named.len == current.len(),
+        "destination {} changed during update",
+        target.label.display()
+    );
+    Ok(())
+}
+
 /// Clone all of `input` into `output`, if the filesystem can.
 pub(crate) fn clone_donor(input: &File, output: &File, len: u64) -> bool {
     #[cfg(target_os = "linux")]

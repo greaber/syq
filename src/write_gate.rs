@@ -97,10 +97,11 @@ pub(crate) type InUse = std::sync::Arc<FileWrites>;
 #[derive(Debug, Default)]
 pub(crate) struct FileWrites {
     /// The size declared for the file now, whichever connection declared it.
-    /// Whoever writes or hashes the last bytes of the file, short of a whole
-    /// unit (`proto::MIN_HASH_BLOCK_BYTES`), holds this meanwhile, so that
-    /// the file does not grow and take older contents there.
-    end: std::sync::Mutex<u64>,
+    /// For a restricted receiver, writes of whole units
+    /// (`proto::MIN_HASH_BLOCK_BYTES`) share it. Whoever gives the file
+    /// another length, or writes or hashes its last bytes, short of a whole
+    /// unit, holds it alone, so that no older contents get there meanwhile.
+    end: std::sync::RwLock<u64>,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
 }
@@ -111,9 +112,17 @@ impl FileWrites {
         *self.end() = size;
     }
 
-    pub(crate) fn end(&self) -> std::sync::MutexGuard<'_, u64> {
+    /// The declared size, held alone.
+    pub(crate) fn end(&self) -> std::sync::RwLockWriteGuard<'_, u64> {
         self.end
-            .lock()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The declared size, shared with others that write whole units.
+    pub(crate) fn within(&self) -> std::sync::RwLockReadGuard<'_, u64> {
+        self.end
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }

@@ -1077,8 +1077,14 @@ impl FsOps {
             // seeding it. Give sparse stages their full length as on first
             // creation: a trailing hole need not write anything at EOF.
             if old_size > size || (self.sparse && old_size < size) {
-                shorten(&file, size)?;
-                self.set_copy_length(&file, size)?;
+                stages::resize(
+                    stages::of(self.stage_scope, &target, copy_id, false),
+                    size,
+                    || {
+                        shorten(&file, size)?;
+                        self.set_copy_length(&file, size)
+                    },
+                )?;
             }
         } else {
             self.preallocate_new_partial(&file, size)?;
@@ -1558,12 +1564,15 @@ impl FsOps {
                 "staged comparison basis",
             )?;
             // Never replace an existing partial with an older final-file donor.
-            if input.is_some_and(|donor| donor.metadata().is_ok_and(|now| now.len() != old_len)) {
-                // It changed meanwhile, and may not have ended there.
-                shorten(&output, unit_start(reusable))?;
-            }
-            shorten(&output, len)?;
-            ensure_copy_length(&output, len)?;
+            stages::resize(stages::of(scope, &target, copy_id, false), len, || {
+                if input.is_some_and(|donor| donor.metadata().is_ok_and(|now| now.len() != old_len))
+                {
+                    // It changed meanwhile, and may not have ended there.
+                    shorten(&output, unit_start(reusable))?;
+                }
+                shorten(&output, len)?;
+                ensure_copy_length(&output, len)
+            })?;
             let in_use = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, false),
                 &relative,
@@ -1677,8 +1686,10 @@ impl FsOps {
                 }
             }
         }
-        shorten(&output, len)?;
-        ensure_copy_length(&output, len)?;
+        stages::resize(stages::of(scope, &target, copy_id, false), len, || {
+            shorten(&output, len)?;
+            ensure_copy_length(&output, len)
+        })?;
         #[cfg(target_os = "linux")]
         if let Some(mut pending) = copied {
             pending.finish(&output)?;
@@ -3135,7 +3146,7 @@ impl FsOps {
         let short = ends_short(u64::from(len), block);
         let declared = writes.as_ref().filter(|_| short).map(|writes| writes.end());
         anyhow::ensure!(
-            !short || declared.as_deref() == Some(&end),
+            !short || (declared.as_deref() == Some(&end) && file.metadata()?.len() == end),
             "invalid hash window"
         );
         let mut buffer = vec![0; block.min(u64::from(len)) as usize];
@@ -3380,15 +3391,13 @@ impl FsOps {
             "sparse write offset overflow"
         );
         self.check_sparse_payload(len, extents, hash)?;
+        let whole_pages;
+        let mut extents = extents;
         if self.whole_unit_writes && !crate::proto::gaps_are_pages(len, extents) {
             // The gaps are cleared one by one. A sender that chose tiny ones
             // would leave a few old bytes between its own meanwhile.
-            let mut data = vec![0; len as usize];
-            for extent in extents {
-                let start = extent.off as usize;
-                data[start..start + extent.data.len()].copy_from_slice(&extent.data);
-            }
-            return self.write_range_bytes(target, inplace, attempt, off, &data, false);
+            whole_pages = crate::proto::whole_page_extents(len, extents);
+            extents = &whole_pages;
         }
         let sparse = self.sparse;
         self.write_held_range(target, inplace, attempt, off, len, |file| {
@@ -3456,22 +3465,38 @@ impl FsOps {
             }
             let whole = off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
                 && len.is_multiple_of(MIN_HASH_BLOCK_BYTES);
-            let end = file
-                .writes()
-                .filter(|_| whole_units_only && !whole)
-                .map(|writes| writes.end());
-            if whole_units_only && !whole {
-                if !off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
-                    || end.as_deref() != off.checked_add(len).as_ref()
-                {
+            let writes = file.writes().filter(|_| whole_units_only);
+            let (within, end) = if whole {
+                (writes.map(|writes| writes.within()), None)
+            } else {
+                (None, writes.map(|writes| writes.end()))
+            };
+            if whole_units_only {
+                let stop = off.checked_add(len);
+                let fits = match (&within, &end) {
+                    (Some(declared), _) => stop.is_some_and(|stop| stop <= **declared),
+                    (_, Some(declared)) => {
+                        off.is_multiple_of(MIN_HASH_BLOCK_BYTES) && stop == Some(**declared)
+                    }
+                    _ => false,
+                };
+                if !fits {
                     return Ok(Err(anyhow!(
-                        "write {} @{off} does not cover whole blocks",
+                        "write {} @{off} does not cover whole blocks of the file",
                         label.display()
                     )));
                 }
-                // An existing file updated in place can go on here.
-                shorten(file.file(), off + len)
-                    .with_context(|| format!("resize confined file {}", label.display()))?;
+            }
+            if let Some(end) = &end {
+                // What the file holds past its new end goes first.
+                let cut = if inplace {
+                    shorten_in_place(&rooted, file.file(), **end)
+                } else {
+                    shorten(file.file(), **end).map_err(Into::into)
+                };
+                if let Err(error) = cut {
+                    return Ok(Err(error));
+                }
             }
             let writing = operation.span(crate::transfer_observations::Stage::DestinationWrite);
             #[cfg(debug_assertions)]
@@ -3722,14 +3747,7 @@ impl FsOps {
         );
         // Checking the writes can block. Read the name and link count
         // together afterwards, immediately before resizing.
-        let named = target.root.metadata(&target.relative)?;
-        anyhow::ensure!(
-            (named.dev, named.ino) == (current.dev(), current.ino())
-                && named.nlink == 1
-                && named.len == current.len(),
-            "destination {} changed during update",
-            target.label.display()
-        );
+        require_only_name(target, &current)?;
         file.set_len(size)
             .with_context(|| format!("resize confined file {}", target.label.display()))?;
         Ok(file.metadata()?)

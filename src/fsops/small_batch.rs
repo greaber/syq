@@ -1425,8 +1425,7 @@ impl FsOps {
             .span(crate::transfer_observations::Stage::DestinationWrite);
         if self.whole_unit_writes && patch.reuse.last().is_some_and(Option::is_none) {
             // It carries the new end of a file that gets shorter.
-            shorten(file, patch.len)
-                .with_context(|| format!("resize confined file {}", target.label.display()))?;
+            shorten_in_place(target, file, patch.len)?;
         }
         let written = write_new_blocks(file, patch, self.sparse, &target.label, |_off, _len| {
             #[cfg(debug_assertions)]
@@ -3048,7 +3047,7 @@ mod tests {
     fn a_shorter_file_copies_only_the_blocks_it_can_reuse() {
         // A patch for a file shorter than the one it replaces, as with an
         // explicit block-reuse strategy, copies or clones the old file only
-        // up to the new length, rounded up to a whole block.
+        // up to the last whole unit of the new one.
         let block = MIN_HASH_BLOCK_BYTES;
         for cloning in [true, false] {
             let temporary = crate::test_support::tempdir().unwrap();
@@ -3081,7 +3080,7 @@ mod tests {
             );
             assert_eq!(
                 super::super::basis_copy::SEEDED.get(),
-                21 * block,
+                20 * block,
                 "cloning {cloning}"
             );
         }

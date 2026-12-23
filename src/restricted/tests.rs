@@ -16607,6 +16607,33 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         );
     }
 
+    // One that knows a longer one writes no unit past the new end, which
+    // would then be hashed for its first bytes.
+    {
+        let (authority, mut ops, path) = fresh(false);
+        let mut other = authority.test_ops();
+        call(&authority, &mut other, stage(&path, 2 * UNIT)).unwrap();
+        call(
+            &authority,
+            &mut other,
+            write(&path, false, 0, &vec![0; UNIT]),
+        )
+        .unwrap();
+        let compare = window(&path, true, UNIT, UNIT, UNIT);
+        call(&authority, &mut other, compare).unwrap();
+        call(&authority, &mut ops, stage(&path, cut)).unwrap();
+        let reuse = Request::ReuseComparedRange {
+            path: path_bytes(&path),
+            copy_id: id,
+            attempt: 0,
+            off: UNIT as u64,
+            len: UNIT as u32,
+        };
+        assert!(call(&authority, &mut other, reuse).is_err());
+        let request = window(&path, false, UNIT, 1, UNIT);
+        assert_eq!(hashes(call(&authority, &mut ops, request).unwrap()), [zero]);
+    }
+
     // A file updated in place holds no unit of both either, before it is
     // finished: writing a new end cuts it there.
     {
@@ -16646,6 +16673,95 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
             let error = finished.unwrap_err().to_string();
             assert!(error.contains("was not written"), "{error}");
             assert_eq!(fs::metadata(&path).unwrap().len(), secret.len() as u64);
+        }
+    }
+}
+
+/// An existing file updated in place is cut where its new end comes. Once it
+/// has another name, or its own leads elsewhere, the cut would take the old
+/// end from a file that the copy does not own.
+#[test]
+fn an_in_place_update_cuts_no_file_that_has_another_name() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    for renamed in [false, true] {
+        for patched in [false, true] {
+            let case = format!("renamed={renamed} patched={patched}");
+            let temporary = crate::test_support::tempdir().unwrap();
+            let root = temporary.path().join("root");
+            let target = root.join("target");
+            fs::create_dir_all(&target).unwrap();
+            let (path, other) = (target.join("file"), root.join("other"));
+            let old = vec![7; 3 * UNIT];
+            fs::write(&path, &old).unwrap();
+            let mut authority = in_place_update_test_authority_for(&root, 100);
+            set_hash_block(&mut authority, UNIT as u64);
+            let mut ops = authority.test_ops();
+            let mut run = |mut request: Request| {
+                let settlement = authority.authorize(&mut request, false).unwrap();
+                let response = ops.handle(&request);
+                authority.settle(settlement, &response);
+                response
+            };
+            let give_name = || {
+                if renamed {
+                    fs::rename(&path, &other).unwrap();
+                    fs::write(&path, &old).unwrap();
+                } else {
+                    fs::hard_link(&path, &other).unwrap();
+                }
+            };
+            let end = vec![1; 100];
+            let response = if patched {
+                give_name();
+                let mut patch = small_patch(
+                    &path,
+                    2 * UNIT as u64 + 100,
+                    UNIT as u64,
+                    vec![None; 3],
+                    &vec![1; 2 * UNIT + 100],
+                );
+                patch.update_in_place = true;
+                run(Request::PatchSmallBatch(vec![patch]))
+            } else {
+                let prepared = run(Request::Prepare {
+                    path: path_bytes(&path),
+                    size: 2 * UNIT as u64 + 100,
+                    inplace: true,
+                    copy_id: [7; 16],
+                    mode: 0o600,
+                    flags: 0,
+                    acl: false,
+                    scanned: proto::ScannedDestination::Unknown,
+                    attempt: 0,
+                    create_if_missing: true,
+                    group: None,
+                    update: Some(Box::new(proto::InPlaceUpdate {
+                        meta: plain_meta(),
+                        flags: 0,
+                        only: None,
+                    })),
+                });
+                assert!(matches!(prepared, proto::Response::Prepared(_)), "{case}");
+                give_name();
+                let response = run(Request::WriteRange {
+                    path: path_bytes(&path),
+                    inplace: true,
+                    copy_id: [7; 16],
+                    attempt: 0,
+                    off: 2 * UNIT as u64,
+                    hash: crate::fsops::content_digest(&end),
+                    data: end.into(),
+                });
+                assert!(
+                    matches!(
+                        response,
+                        proto::Response::Err(_) | proto::Response::EndpointError(_)
+                    ),
+                    "{case}: {response:?}"
+                );
+                response
+            };
+            assert!(fs::read(&other).unwrap() == old, "{case}: {response:?}");
         }
     }
 }

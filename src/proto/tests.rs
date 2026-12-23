@@ -1281,3 +1281,40 @@ fn comparison_scan_and_file_hash_share_a_connection() {
         Request::FileHash { path, source: None } if path == b"tree/file"
     ));
 }
+
+#[test]
+fn extents_grow_to_whole_pages_and_leave_whole_gaps() {
+    let extent = |off: u32, data: &[u8]| SparseExtent {
+        off,
+        data: data.to_vec(),
+    };
+    // Tiny gaps close, a page two extents share is written once, and the gap
+    // of whole pages stays. The range ends inside a page.
+    let len = 40_960 + 100;
+    let given = [
+        extent(1, &[1; 10]),
+        extent(12, &[2; 4000]),
+        extent(5000, &[3; 100]),
+        extent(32_768, &[4; 4096]),
+        extent(40_960, &[5; 50]),
+    ];
+    assert!(!gaps_are_pages(len, &given));
+    let grown = whole_page_extents(len, &given);
+    validate_sparse_extents(len as u32, &grown).unwrap();
+    assert!(gaps_are_pages(len, &grown));
+    let flat = |extents: &[SparseExtent]| {
+        let mut bytes = vec![0; len as usize];
+        for extent in extents {
+            let start = extent.off as usize;
+            bytes[start..start + extent.data.len()].copy_from_slice(&extent.data);
+        }
+        bytes
+    };
+    assert!(flat(&grown) == flat(&given));
+    let data: usize = grown.iter().map(|extent| extent.data.len()).sum();
+    assert_eq!(data, 3 * 4096 + 100);
+    // Whole pages are left as they are.
+    let whole = [extent(4096, &[1; 4096])];
+    assert!(gaps_are_pages(16_384, &whole));
+    assert_eq!(whole_page_extents(16_384, &whole), whole);
+}
