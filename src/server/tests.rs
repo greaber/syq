@@ -368,6 +368,92 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
     assert!(!target.exists(), "revoked writes must not publish the file");
 }
 
+/// What arrived on it before is done again over another connection.
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
+    let root = crate::test_support::tempdir().unwrap();
+    let markers = crate::test_support::tempdir().unwrap();
+    let (ready, go_on) = (markers.path().join("ready"), markers.path().join("go-on"));
+    std::env::set_var("SYQ_TEST_FIRST_WRITE_READY_FILE", &ready);
+    std::env::set_var("SYQ_TEST_FIRST_WRITE_CONTINUE_FILE", &go_on);
+    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
+    let connect = || {
+        let (socket, served) = tcp_test_pair();
+        let authority = authority.clone();
+        let server = std::thread::spawn(move || {
+            serve(
+                served.try_clone().unwrap(),
+                served.try_clone().unwrap(),
+                ServeSession {
+                    data_socket: Some(served.into()),
+                    checker: Some(Checker::Destination(authority)),
+                    ..ServeSession::new(DescriptorSessionSlot::default())
+                },
+            )
+        });
+        let mut reader = FrameReader::new(socket.try_clone().unwrap());
+        let mut writer = FrameWriter::new(socket, true);
+        writer.write_msg(&tcp_test_hello(b"")).unwrap();
+        let hello = reader.read_msg::<Response>().unwrap();
+        let Response::HelloOk { number, .. } = hello else {
+            panic!("{hello:?}");
+        };
+        (reader, writer, number.unwrap(), server)
+    };
+    let target = root.path().join("target");
+    let path = target.as_os_str().as_bytes().to_vec();
+    let copy_id = CopyId::default();
+    let write = |off, data: &[u8]| Request::WriteRange {
+        path: path.clone(),
+        inplace: false,
+        copy_id,
+        attempt: 0,
+        off,
+        hash: fsops::content_digest(data),
+        data: data.to_vec().into(),
+    };
+
+    let (mut reader, mut writer, number, slow) = connect();
+    writer
+        .write_msg(&Request::Prepare {
+            path: path.clone(),
+            size: 8,
+            inplace: false,
+            copy_id,
+            mode: 0o600,
+            flags: 0,
+            acl: false,
+            scanned: crate::proto::ScannedDestination::Unknown,
+            attempt: 0,
+            create_if_missing: true,
+            group: None,
+            update: None,
+        })
+        .unwrap();
+    let prepared = reader.read_msg::<Response>().unwrap();
+    assert!(matches!(prepared, Response::Prepared(_)), "{prepared:?}");
+    writer.write_msg(&write(0, b"old!")).unwrap();
+    writer.write_msg(&write(4, b"old!")).unwrap();
+    while !ready.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let (mut reader, mut writer, _, _server) = connect();
+    writer.write_msg(&Request::GaveUp(vec![number])).unwrap();
+    writer.write_msg(&write(0, b"new!")).unwrap();
+    while !given_up::is_given_up(number) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let partial = fsops::partial_path(&target, &copy_id).unwrap();
+    assert_eq!(std::fs::read(&partial).unwrap(), [0; 8]);
+    std::fs::write(&go_on, b"").unwrap();
+    let written = reader.read_msg::<Response>().unwrap();
+    assert!(matches!(written, Response::Ok), "{written:?}");
+    slow.join().unwrap().unwrap();
+    assert_eq!(std::fs::read(&partial).unwrap(), b"new!\0\0\0\0");
+}
+
 #[test]
 fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
     let root = crate::test_support::tempdir().unwrap();

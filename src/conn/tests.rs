@@ -3713,6 +3713,42 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
     receive_hello(conn, false).unwrap()
 }
 
+#[test]
+fn a_connection_names_those_that_were_given_up_before_its_next_request() {
+    let shared = Default::default();
+    let connect = |number| {
+        let mut conn = connection_replaying(&[]);
+        conn.given_up = given_up::Membership::new(&shared);
+        conn.given_up.set_number(number);
+        let (sent, output) = std::io::pipe().unwrap();
+        conn.w = FrameWriter::new(Box::new(output), false);
+        (conn, FrameReader::new(sent))
+    };
+    let named_before_next = |conn: &mut RemoteConn, sent: &mut FrameReader<_>| {
+        conn.send(Request::TransportStats).unwrap();
+        let mut named = Vec::new();
+        loop {
+            match sent.read_msg::<Request>().unwrap() {
+                Request::GaveUp(numbers) => named.push(numbers),
+                Request::TransportStats => return named,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let (mut control, mut from_control) = connect(None);
+    let (mut lost, _) = connect(Some(5));
+    let (mut other, mut from_other) = connect(Some(6));
+    assert!(named_before_next(&mut other, &mut from_other).is_empty());
+    lost.lost(&anyhow!("no route"));
+    lost.give_up();
+    assert_eq!(named_before_next(&mut other, &mut from_other), [[5]]);
+    assert!(named_before_next(&mut other, &mut from_other).is_empty());
+    // The copy ends with its control, so nobody takes over from it.
+    control.give_up();
+    other.give_up();
+    assert_eq!(named_before_next(&mut control, &mut from_control), [[5, 6]]);
+}
+
 /// Scans of named sources of this machine come from what was looked up when
 /// they were queued, unless they are scanned in another way.
 #[test]
