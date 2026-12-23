@@ -60,7 +60,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// The least that a connection costs, in seconds. A few microseconds are too few to
 /// tell.
 const LITTLE: f64 = 0.00001;
-/// The bytes that a request sends besides the file, and about those of a new connection.
+/// The bytes that a request sends besides the file, and about those of a new connection. One
+/// way, certificates make that up to twice as many. But if too few requests start, there
+/// soon are more, and too many overflow a queue that has little room.
 const HEADERS: f64 = 1500.0;
 const HANDSHAKE: f64 = 2500.0;
 /// If fewer of the requests upload something, most files are only checked.
