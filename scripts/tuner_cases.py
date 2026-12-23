@@ -42,6 +42,9 @@ def suite(name, samples, first_seed):
     bottleneck = local(read_slots=32, read_us=125_000, jitter_pct=10,
                        setup_us=80_000, contention_pct=50)
     interrupted = local(read_us=130_000, jitter_pct=10)
+    # Nothing at the destination yet.
+    first = local(4096, read_us=60_000, new=True)
+    crowds = first | {"read_us": 20_000, "contention_pct": 60}
     recovery = {
         "limited": [bottleneck],
         "reopened": [bottleneck | {"change": [4_500_000, 128]}],
@@ -77,6 +80,26 @@ def suite(name, samples, first_seed):
             "loss": [local(change=[1_400_000, 12], contention_pct=25)],
             "lift": [local(read_slots=36, change=[4_000_000, 192])],
             "intermittent": [local(stalls=[[i, i + 400_000] for i in range(900_000, 16_000_000, 2_200_000)])],
+            "first-copy": [first],
+            "first-crowded": [first | {"read_slots": 8, "contention_pct": 60}],
+            "first-few": [first | {"files": 300, "read_slots": 2, "contention_pct": 60}],
+            "first-then-update": [first, first | {"new": False}],
+            # The first copy ends just after it found that 16 workers beat 5.
+            "first-small-then-update": [first | {"files": 565, "read_us": 8_000},
+                                        first | {"files": 8_192, "read_us": 8_000, "new": False}],
+            # Storage that serves two requests at once, and with larger files a
+            # few workers that fill the bandwidth.
+            "first-few-then-update": [first | {"files": 300, "read_slots": 2, "contention_pct": 40},
+                                      first | {"files": 1_000, "read_slots": 2, "contention_pct": 40, "new": False}],
+            "first-large-then-update": [
+                first | {"files": 300, "sizes": [32 * KIB], "read_us": 5_000, "read_bps": 10 * MIB},
+                first | {"sizes": [KIB], "read_us": 5_000, "read_bps": 10 * MIB, "new": False}],
+            # Storage pauses while the first copy tries more workers.
+            "first-paused-then-update": [first | {"files": 30_000, "stalls": [[250_000, 750_000]]},
+                                         first | {"new": False}],
+            # The next copies find storage that serves less.
+            "first-stale-high": [crowds, crowds | {"files": 32_768, "read_slots": 32},
+                                 crowds | {"new": False, "read_slots": 32}],
             "repeat": [fast, fast],
             "stale-high": [fast, constrained, constrained],
             "stale-low": [constrained, fast, fast],

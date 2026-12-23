@@ -102,9 +102,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/cargo
-          key: cargo-rsync-compat-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rsync-compat-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-rsync-compat-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            cargo-rsync-compat-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Test compatibility harness
         run: python tests/rsync-compat/harness_test.py
       # The root-only protected-regular case skips when this sysctl is off,

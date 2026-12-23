@@ -1,11 +1,12 @@
 //! One bounded queue per destination keeps range downloads from competing on
 //! the same inode's buffered-write locks. Errors cross the completion barrier.
+//! Ranges of files that can be written directly write their own [`Blocks`].
 use anyhow::{Context, Result};
 use std::{
     fs::File,
     os::unix::fs::FileExt,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -62,12 +63,12 @@ impl Writer {
             parallel_ranges: false,
         })
     }
-    /// As on a disk that is known to fall behind, with this much room for a
-    /// copy.
+    /// As on a disk that stays behind, with this much room for a copy.
     #[cfg(test)]
     pub fn with_cache_room(mut self, bytes: u64) -> Self {
-        static BEHIND: DiskLoad = DiskLoad::new(true);
-        self.load = &BEHIND;
+        let mut load = DiskLoad::new();
+        load.settled = true;
+        self.load = Box::leak(Box::new(load));
         self.cache_room = bytes;
         self
     }
@@ -97,8 +98,6 @@ impl Writer {
             let file = self.file.clone();
             // Queue at most 1 MiB per destination, including when parallel
             // ranges send larger batches. Chunks can share SDK allocations.
-            // Blocks of ranges that changed over are not limited by this, but
-            // each range has only one.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
             tokio::spawn(async move {
                 let mut error = None;
@@ -151,66 +150,24 @@ impl Writer {
             send
         })
     }
-    /// Whether to write directly while `left` bytes of the copy are not
-    /// finished. Direct writes take the least processor time, and keep a long
-    /// copy from filling memory with unwritten data. But once the disk holds
-    /// the ranges back and what is left fits in the page cache, nothing has to
-    /// wait for the disk any more: the network alone sets the pace, and a
-    /// program that opens the file next finds that data in memory.
-    pub fn direct(&self, left: u64) -> bool {
-        self.direct.is_some() && !(self.fits(left) && self.load.behind())
-    }
-    fn fits(&self, left: u64) -> bool {
-        self.cache_room > 0 && left <= self.cache_room
+    /// Whether ranges are written in aligned blocks, with [`Self::blocks`].
+    pub fn direct(&self) -> bool {
+        self.direct.is_some()
     }
     /// Always write directly where that is possible.
     pub fn without_page_cache(mut self) -> Self {
         self.cache_room = 0;
         self
     }
-    /// Count a range whose data is arriving, until this is dropped, if the
-    /// file can change over.
-    pub fn range(&self) -> Option<Counted> {
-        (self.cache_room > 0).then(|| Counted::new(self.load, |load| &mut load.ranges))
-    }
-    /// Write a block of a range that started out with direct writes. It goes
-    /// through the page cache as soon as other ranges do, since each kind of
-    /// write to a file makes the other kind wait. Returns a buffer for the
-    /// next block.
-    pub async fn write_block(
-        &self,
-        buffer: Aligned,
-        offset: u64,
-        length: usize,
-        left: u64,
-    ) -> Result<Aligned> {
-        // The first write to the page cache has to wait for all direct writes
-        // under way. Once a copy fits it has few of them at a time, so that a
-        // slow disk is soon done with those.
-        let slot = match self.direct(left) && self.fits(left) {
-            true => Some(DIRECT_WRITES.acquire().await?),
-            false => None,
-        };
-        // The copy can have changed over during that wait.
-        let Some(file) = self.direct.clone().filter(|_| self.direct(left)) else {
-            drop(slot);
-            let block = bytes::Bytes::from_owner(Block(buffer, length));
-            self.write(block, offset).await?;
-            // Each range has one block at a time, as with direct writes.
-            self.flush().await?;
-            return Aligned::pooled();
-        };
-        let load = self.load;
-        tokio::task::spawn_blocking(move || {
-            // Only what the disk has counts, not what waits for a thread.
-            let _writing = slot.map(|slot| (Counted::new(load, |load| &mut load.writing), slot));
-            let started = super::diagnostics::start();
-            file.write_all_at(&buffer.bytes()[..length], offset)?;
-            load.change(Instant::now(), |load| load.bytes += length as u64);
-            super::diagnostics::elapsed(started, "direct_write", length as u64);
-            Ok(buffer)
-        })
-        .await?
+    /// Begin a range whose data is arriving.
+    pub fn blocks(&self) -> Blocks<'_> {
+        if self.cache_room > 0 {
+            self.load.ranges.fetch_add(1, Relaxed);
+        }
+        Blocks {
+            writer: self,
+            kept: 0..0,
+        }
     }
     pub async fn write(&self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         self.sender()
@@ -226,17 +183,6 @@ impl Writer {
             .send(Message::WriteBatch(bytes, offset))
             .await
             .context("S3 destination writer stopped")
-    }
-    /// Have the disk start on a finished range of a file that changed over.
-    pub fn write_back(&self, offset: u64, length: u64) {
-        #[cfg(target_os = "linux")]
-        if let Some(writeback) = &self.writeback {
-            if self.cache_room > 0 && self.load.behind() {
-                writeback.start(&self.file, offset, length);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (offset, length);
     }
     /// Drain buffered writes already submitted to this writer without
     /// truncating a direct-I/O file to its final length.
@@ -267,107 +213,349 @@ impl Writer {
     }
 }
 
-/// Notices when the disk holds a copy back: it then has nearly as many direct
-/// writes under way as it is given, all the time, while the data of the other
-/// ranges waits in the sockets. All large downloads of a process count
-/// together, from when the rest of the copy fits in the page cache.
-///
-/// A fast disk can look the same. Before Linux 6.3, ext4 lets only one direct
-/// write at a time into the space that was reserved for a file. But the page
-/// cache would not be faster than such a disk.
-pub(super) struct DiskLoad {
-    load: std::sync::Mutex<Load>,
-    /// Final, since no direct writes are left then to learn from.
-    behind: AtomicBool,
+/// Writes one range of a file, until this is dropped. Blocks go through the
+/// page cache where that is faster and the rest of the copy fits there. Then
+/// nothing has to wait for the disk: the network alone sets the pace, and a
+/// program that opens the file next finds its data in memory. Otherwise they
+/// are written directly, which takes the least processor time and keeps a long
+/// copy from filling memory with unwritten data.
+pub(super) struct Blocks<'a> {
+    writer: &'a Writer,
+    /// Where the last blocks start and end, if they are in the page cache and
+    /// the disk was not asked for them yet.
+    kept: std::ops::Range<u64>,
 }
-static DISK_LOAD: DiskLoad = DiskLoad::new(false);
-/// Enough of 1 MiB each to keep a fast disk busy.
-const MOST_WRITES: u32 = 16;
-static DIRECT_WRITES: Semaphore = Semaphore::const_new(MOST_WRITES as usize);
+impl Blocks<'_> {
+    /// Write the next block, with `left` bytes of the copy not finished, and
+    /// return its buffer.
+    pub async fn write(
+        &mut self,
+        buffer: Aligned,
+        offset: u64,
+        length: usize,
+        left: u64,
+    ) -> Result<Aligned> {
+        let writer = self.writer;
+        let load = writer.load;
+        let fits = writer.cache_room > 0 && left <= writer.cache_room;
+        let (cached, turn, asked) = loop {
+            let cached = fits && load.cached();
+            let asked = Instant::now();
+            let turn = match cached {
+                true => Some(CACHED_WRITES.acquire().await?),
+                false if fits => Some(DIRECT_WRITES.acquire().await?),
+                false => None,
+            };
+            // The copy can have changed over during that wait.
+            if !fits || cached == load.cached() {
+                break (cached, turn, asked);
+            }
+        };
+        if !cached {
+            // No more blocks will join those that are kept.
+            self.write_back();
+        }
+        let file = match cached {
+            true => writer.file.clone(),
+            false => writer.direct.clone().context("no direct file")?,
+        };
+        let buffer = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let bytes = length as u64;
+            let started = super::diagnostics::start();
+            file.write_all_at(&buffer.bytes()[..length], offset)?;
+            let now = Instant::now();
+            if cached {
+                super::diagnostics::elapsed(started, "buffered_write", bytes);
+                load.count(now, bytes, Done::Arrived);
+            } else {
+                super::diagnostics::elapsed(started, "direct_write", bytes);
+                if fits {
+                    load.count(now, bytes, Done::Direct(now - asked));
+                }
+            }
+            Ok::<_, anyhow::Error>(buffer)
+        })
+        .await??;
+        if cached {
+            self.keep(offset..offset + length as u64);
+        }
+        Ok(buffer)
+    }
+    /// Ask the disk for a block at once if it has nothing better to do, and
+    /// otherwise for several together. That is easier for a spinning disk.
+    fn keep(&mut self, block: std::ops::Range<u64>) {
+        if self.kept.end != block.start {
+            self.write_back();
+            self.kept.start = block.start;
+        }
+        self.kept.end = block.end;
+        if self.kept.end - self.kept.start >= PIECE || PIECES.available_permits() > 0 {
+            self.write_back();
+        }
+    }
+    fn write_back(&mut self) {
+        let kept = std::mem::take(&mut self.kept);
+        #[cfg(target_os = "linux")]
+        if let Some(writeback) = self.writer.writeback.as_ref().filter(|_| !kept.is_empty()) {
+            writeback.start(&self.writer.file, self.writer.load, kept);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = kept;
+    }
+}
+impl Drop for Blocks<'_> {
+    fn drop(&mut self) {
+        if self.writer.cache_room > 0 {
+            self.writer.load.ranges.fetch_sub(1, Relaxed);
+        }
+        self.write_back();
+    }
+}
 
-struct Load {
-    /// Ranges under way, and direct writes that the disk has.
-    ranges: u32,
-    writing: u32,
-    changed: Option<Instant>,
-    /// Since the window began: how long any range was under way, the time of
-    /// all direct writes together, the most that could have been, and what
-    /// was written, also by writes from before the rest of the copy fit.
-    window: Duration,
-    written: Duration,
-    most: Duration,
+/// Enough of 1 MiB each to keep a fast disk busy. The first write to the page
+/// cache of a file has to wait for all direct writes under way, so once a copy
+/// can go over to it, a slow disk may not have many of them.
+static DIRECT_WRITES: Semaphore = Semaphore::const_new(16);
+/// More threads than one get more past Linux when it slows writers down, and
+/// many only compete for the lock of the file.
+static CACHED_WRITES: Semaphore = Semaphore::const_new(4);
+/// What the disk is asked for at a time, for all downloads together. That
+/// keeps a disk busy without holding up the end of a copy.
+static PIECES: Semaphore = Semaphore::const_new(AT_A_TIME);
+const AT_A_TIME: usize = 2;
+const PIECE: u64 = 4 << 20;
+
+/// Finds out whether data gets away faster through the page cache or directly
+/// to the disk. All large downloads of a process count together, from when the
+/// rest of the copy fits in the page cache.
+///
+/// They begin with the page cache. While data goes there, the disk is asked for
+/// it at once, and the time that it takes tells how much it could take. If that
+/// is clearly more than arrives, the page cache only costs processor time.
+/// While data is written directly, the page cache may be faster if many of the
+/// ranges wait for the disk. Trying it shows whether it is. To begin the other
+/// way would take longer: before the first write to the page cache of a file,
+/// all direct writes under way have to end.
+pub(super) struct DiskLoad {
+    cached: AtomicBool,
+    /// Ranges under way that can go either way.
+    ranges: AtomicU32,
+    #[cfg(target_os = "linux")]
+    pieces: std::sync::Mutex<Pieces>,
+    window: std::sync::Mutex<Window>,
+    /// Nothing that happens changes the way.
+    #[cfg(test)]
+    settled: bool,
+}
+static DISK_LOAD: DiskLoad = DiskLoad::new();
+
+/// What happened to some bytes.
+#[derive(Clone, Copy)]
+enum Done {
+    Arrived,
+    /// The disk took them from the page cache. It would have needed this time
+    /// if it had done nothing else.
+    #[cfg(any(target_os = "linux", test))]
+    Piece(Duration),
+    /// They were written directly in this time, waiting for a turn included.
+    Direct(Duration),
+}
+
+/// What happened since the first write of a short time, and before that.
+#[derive(Clone, Copy)]
+struct Window {
+    began: Option<Instant>,
+    last: Option<Instant>,
+    /// Bytes that arrived in the page cache or, while it is not used, that the
+    /// disk took directly.
     bytes: u64,
+    /// How long the direct writes took, summed up.
+    took: Duration,
+    /// How many seconds a piece took lately for a byte.
+    pace: f64,
+    /// The most that arrived in the page cache lately, in bytes a second. Less
+    /// arrives while Linux holds writers up.
+    most: f64,
+    /// Until when direct writes count as much slower than that.
+    slower: Option<Instant>,
+    /// When to try the page cache again, and how long to wait the next time.
+    again: Option<Instant>,
+    wait: Duration,
 }
 
 impl DiskLoad {
-    /// Long enough to even out the bursts in which ranges fill their blocks,
-    /// and most short pauses of a disk.
+    /// Long enough to see past the bursts in which ranges fill their blocks,
+    /// what some slow disks take at first, and most short pauses of a disk.
     const WINDOW: Duration = Duration::from_millis(100);
-    /// Bytes a second. The page cache took about 2.4 GB/s with 4 processors.
-    const FAST: f64 = 2e9;
+    /// After a pause, the next files can come over another network.
+    const PAUSE: Duration = Duration::from_secs(1);
 
-    const fn new(behind: bool) -> Self {
+    const fn new() -> Self {
         Self {
-            load: std::sync::Mutex::new(Load {
-                ranges: 0,
-                writing: 0,
-                changed: None,
-                window: Duration::ZERO,
-                written: Duration::ZERO,
-                most: Duration::ZERO,
-                bytes: 0,
-            }),
-            behind: AtomicBool::new(behind),
+            cached: AtomicBool::new(true),
+            ranges: AtomicU32::new(0),
+            #[cfg(target_os = "linux")]
+            pieces: std::sync::Mutex::new(Pieces::NONE),
+            window: std::sync::Mutex::new(Window::NEW),
+            #[cfg(test)]
+            settled: false,
         }
     }
-    /// Whether to use the page cache, for a copy that fits.
-    fn behind(&self) -> bool {
-        self.behind.load(Relaxed)
+    fn cached(&self) -> bool {
+        self.cached.load(Relaxed)
     }
-    fn change(&self, now: Instant, change: impl FnOnce(&mut Load)) {
-        let mut load = self.load.lock().unwrap_or_else(|e| e.into_inner());
-        let load = &mut *load;
-        if self.behind() {
+    /// Have the disk take a piece of the page cache.
+    #[cfg(target_os = "linux")]
+    fn write_out(&self, file: &File, piece: std::ops::Range<u64>) -> std::io::Result<()> {
+        let bytes = piece.end - piece.start;
+        let change = |by| {
+            let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+            pieces.change(Instant::now(), by)
+        };
+        let (began, two_before) = change(1);
+        let took = disk_time(|| crate::fsops::write_out(file, piece.start, bytes));
+        let (ended, two_after) = change(-1);
+        // Of the time in which the disk had two pieces, half counts for each.
+        let two = (two_after - two_before).as_secs_f64();
+        let two = two / (ended - began).as_secs_f64().max(1e-9);
+        let took = took?.mul_f64(1.0 - two / 2.0);
+        // No disk is that fast. Linux had written it before.
+        if took.as_secs_f64() > bytes as f64 / 40e9 {
+            self.count(ended, bytes, Done::Piece(took));
+        }
+        Ok(())
+    }
+    fn count(&self, now: Instant, bytes: u64, done: Done) {
+        #[cfg(test)]
+        if self.settled {
             return;
         }
-        // Another thread can have been here since this one took the time.
-        let now = load.changed.map_or(now, |changed| changed.max(now));
-        if let Some(changed) = load.changed.filter(|_| load.ranges > 0) {
-            let passed = now - changed;
-            load.window += passed;
-            load.written += passed * load.writing;
-            load.most += passed * load.ranges.min(MOST_WRITES);
+        let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        let window = &mut *window;
+        let paused = |last: Instant| now.saturating_duration_since(last) > Self::PAUSE;
+        if window.last.replace(now).is_some_and(paused) {
+            *window = Window::NEW;
+            window.last = Some(now);
+            self.cached.store(true, Relaxed);
         }
-        load.changed = Some(now);
-        change(load);
-        if load.window >= Self::WINDOW {
-            let fast = load.bytes as f64 >= Self::FAST * load.window.as_secs_f64();
-            if load.written > load.most * 3 / 4 && !fast {
-                self.behind.store(true, Relaxed);
-                super::diagnostics::record(serde_json::json!({"phase": "download_page_cache"}));
+        let cached = self.cached();
+        match done {
+            Done::Arrived if cached => window.bytes += bytes,
+            #[cfg(any(target_os = "linux", test))]
+            Done::Piece(took) if cached => window.piece(bytes, took),
+            Done::Direct(took) if !cached => {
+                window.bytes += bytes;
+                window.took += took;
             }
-            (load.window, load.written, load.most, load.bytes) = Default::default();
+            // It began before the last change, and tells about the other way.
+            _ => return,
         }
+        if window.bytes == 0 {
+            return;
+        }
+        let passed = now.saturating_duration_since(*window.began.get_or_insert(now));
+        if passed < Self::WINDOW {
+            return;
+        }
+        // With twice as many as may write at a time, enough tell.
+        let ranges = self.ranges.load(Relaxed).clamp(1, 32);
+        let next = window.decide(now, passed.as_secs_f64(), cached, ranges);
+        if next != cached {
+            self.cached.store(next, Relaxed);
+            super::diagnostics::record(serde_json::json!({
+                "phase": "download_page_cache", "used": next, "bytes": window.bytes,
+                "window_s": passed.as_secs_f64(), "disk_bytes_s": 1.0 / window.pace,
+                "direct_s": window.took.as_secs_f64(),
+            }));
+            window.pace = f64::INFINITY;
+        }
+        *window = Window {
+            began: None,
+            bytes: 0,
+            took: Duration::ZERO,
+            ..*window
+        };
+    }
+}
+/// The pieces that the disk has now, and for how long it has had two at once.
+#[cfg(target_os = "linux")]
+struct Pieces {
+    number: i32,
+    changed: Option<Instant>,
+    two: Duration,
+}
+#[cfg(target_os = "linux")]
+impl Pieces {
+    const NONE: Self = Self {
+        number: 0,
+        changed: None,
+        two: Duration::ZERO,
+    };
+    fn change(&mut self, now: Instant, by: i32) -> (Instant, Duration) {
+        if let Some(changed) = self.changed.replace(now).filter(|_| self.number > 1) {
+            self.two += now.saturating_duration_since(changed);
+        }
+        self.number += by;
+        (now, self.two)
+    }
+}
+impl Window {
+    const NEW: Self = Self {
+        began: None,
+        last: None,
+        bytes: 0,
+        took: Duration::ZERO,
+        pace: f64::INFINITY,
+        most: 0.0,
+        slower: None,
+        again: None,
+        wait: Duration::from_millis(400),
+    };
+    #[cfg(any(target_os = "linux", test))]
+    fn piece(&mut self, bytes: u64, took: Duration) {
+        let pace = took.as_secs_f64() / bytes as f64;
+        // The last few pieces count, which tell more than a first burst.
+        let weight = (bytes as f64 / 16e6).min(1.0);
+        self.pace = match self.pace {
+            f64::INFINITY => pace,
+            before => before + weight * (pace - before),
+        };
+    }
+    /// Whether to use the page cache next. Neither way is tried again soon after
+    /// it proved no faster, or two that are equally fast would alternate.
+    fn decide(&mut self, now: Instant, seconds: f64, cached: bool, ranges: u32) -> bool {
+        const LONG: Duration = Duration::from_secs(10);
+        let (rate, writes) = (
+            self.bytes as f64 / seconds,
+            self.took.as_secs_f64() / seconds,
+        );
+        // Later, the network can bring less.
+        self.most *= 0.98;
+        if cached {
+            self.most = self.most.max(rate);
+            let could = 1.0 / self.pace;
+            if could < 1.3 * self.most || self.slower.is_some_and(|until| now < until) {
+                return true;
+            }
+            self.again = Some(now + self.wait);
+            self.wait = (self.wait * 2).min(LONG);
+            return false;
+        }
+        if writes < 0.5 * f64::from(ranges) {
+            return false;
+        }
+        if rate < 0.8 * self.most {
+            self.slower = Some(now + LONG);
+            return true;
+        }
+        self.again.is_none_or(|again| now >= again)
     }
 }
 
-/// A range or a direct write under way, until this is dropped.
-pub(super) struct Counted(&'static DiskLoad, fn(&mut Load) -> &mut u32);
-impl Counted {
-    fn new(load: &'static DiskLoad, count: fn(&mut Load) -> &mut u32) -> Self {
-        load.change(Instant::now(), |load| *count(load) += 1);
-        Self(load, count)
-    }
-}
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.0.change(Instant::now(), |load| *self.1(load) -= 1);
-    }
-}
-
-/// Writes finished ranges to the disk behind a download, which would
-/// otherwise idle until Linux decides to start. The download does not wait for
-/// more than the piece in progress when it ends, and leaves the rest to Linux.
+/// Writes what is in the page cache of a file to the disk, which would
+/// otherwise idle until Linux decides to start. A download does not wait for
+/// more than the pieces in progress when it ends, and leaves the rest to Linux.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Writeback {
@@ -377,65 +565,66 @@ struct Writeback {
 }
 #[cfg(target_os = "linux")]
 struct WritebackTask {
-    ranges: mpsc::UnboundedSender<(u64, u64)>,
+    pieces: mpsc::UnboundedSender<std::ops::Range<u64>>,
     done: tokio::task::JoinHandle<std::io::Result<()>>,
 }
-/// All downloads together have two short pieces in progress, enough to keep a
-/// disk busy without holding up the end of the copy.
-#[cfg(target_os = "linux")]
-static PIECES: Semaphore = Semaphore::const_new(2);
 #[cfg(target_os = "linux")]
 impl Writeback {
-    const PIECE: u64 = 8 * 1024 * 1024;
-
-    fn start(&self, file: &Arc<File>, offset: u64, length: u64) {
+    fn start(&self, file: &Arc<File>, load: &'static DiskLoad, piece: std::ops::Range<u64>) {
         let mut task = self.task.lock().unwrap();
+        // A range can still be dropped when the download has ended or, with the
+        // runtime, when all of them have.
+        let runtime = tokio::runtime::Handle::try_current();
+        let Some(runtime) = runtime.ok().filter(|_| !*self.stopped.borrow()) else {
+            return;
+        };
         let task = task.get_or_insert_with(|| {
-            let (ranges, queue) = mpsc::unbounded_channel();
-            let done = tokio::spawn(Self::run(file.clone(), queue, self.stopped.subscribe()));
-            WritebackTask { ranges, done }
+            let (pieces, queue) = mpsc::unbounded_channel();
+            let stopped = self.stopped.subscribe();
+            let done = runtime.spawn(Self::run(file.clone(), load, queue, stopped));
+            WritebackTask { pieces, done }
         });
         // The task has ended only after an error, which `stop` returns.
-        let _ = task.ranges.send((offset, length));
+        let _ = task.pieces.send(piece);
     }
     async fn run(
         file: Arc<File>,
-        ranges: mpsc::UnboundedReceiver<(u64, u64)>,
+        load: &'static DiskLoad,
+        pieces: mpsc::UnboundedReceiver<std::ops::Range<u64>>,
         stopped: watch::Receiver<bool>,
     ) -> std::io::Result<()> {
         use futures_util::{stream, StreamExt, TryStreamExt};
-        let ranges = stream::unfold(ranges, |mut ranges| async {
-            ranges.recv().await.map(|range| (range, ranges))
+        let pieces = stream::unfold(pieces, |mut pieces| async {
+            pieces.recv().await.map(|piece| (piece, pieces))
         });
-        let pieces = ranges.flat_map(|(offset, length)| {
-            let end = offset + length;
-            let starts = (offset..end).step_by(Self::PIECE as usize);
-            stream::iter(starts.map(move |start| (start, Self::PIECE.min(end - start))))
-        });
-        let write = |(start, length)| {
+        let write = |piece: std::ops::Range<u64>| {
             let (file, mut stopped) = (file.clone(), stopped.clone());
             async move {
-                let piece = tokio::select! {
+                let turn = tokio::select! {
                     biased;
                     _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
-                    piece = PIECES.acquire() => piece.expect("never closed"),
+                    turn = PIECES.acquire() => turn.expect("never closed"),
                 };
                 tokio::task::spawn_blocking(move || {
-                    let _piece = piece;
-                    crate::fsops::write_out(&file, start, length)
+                    let _turn = turn;
+                    load.write_out(&file, piece)
                 })
                 .await?
             }
         };
-        pieces.map(write).buffer_unordered(2).try_collect().await
+        pieces
+            .map(write)
+            .buffer_unordered(AT_A_TIME)
+            .try_collect()
+            .await
     }
     /// Fails with any disk error met so far, here or by Linux itself.
     async fn stop(&self, file: &Arc<File>) -> Result<()> {
         self.stopped.send_replace(true);
         let task = self.task.lock().unwrap().take();
         let mut written = Ok(());
-        if let Some(WritebackTask { ranges, done }) = task {
-            drop(ranges);
+        if let Some(WritebackTask { pieces, done }) = task {
+            drop(pieces);
             written = done.await?;
         }
         let file = file.clone();
@@ -444,6 +633,21 @@ impl Writeback {
             .and(tokio::task::spawn_blocking(checked).await?)
             .context("write S3 destination to disk")
     }
+}
+
+/// How long a write took, without the time in which this thread ran or waited
+/// for a processor. That can be most of it on a busy machine.
+#[cfg(target_os = "linux")]
+fn disk_time(write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Duration> {
+    let processor = || {
+        let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let nanoseconds = times.split(' ').take(2).flat_map(str::parse::<u64>);
+        Duration::from_nanos(nanoseconds.sum())
+    };
+    let (before, started) = (processor(), Instant::now());
+    write()?;
+    let took = started.elapsed();
+    Ok(took.saturating_sub(processor().saturating_sub(before)))
 }
 
 /// Write a sequence of chunks to `file` starting at offset 0, in batches of
@@ -559,18 +763,12 @@ pub(super) fn allocate(file: &File, size: u64) -> Result<()> {
     Ok(())
 }
 
-/// A quarter of the available memory. By default Linux slows writers down once
-/// 15 to 20% is unwritten, so more would mostly wait for the disk again. With
-/// one processor there is none: writes then take long because it is busy, and
-/// the page cache takes more of its time than direct writes.
+/// Half of the available memory. By default Linux slows writers down once 15 to
+/// 20% is unwritten, and the disk takes some of it meanwhile. More would only
+/// wait for the disk, and take more processor time than direct writes.
 #[cfg(target_os = "linux")]
 fn cache_room() -> u64 {
-    match std::thread::available_parallelism() {
-        Ok(processors) if processors.get() > 1 => {
-            crate::resources::Capacity::available_memory().unwrap_or(0) / 4
-        }
-        _ => 0,
-    }
+    crate::resources::Capacity::available_memory().unwrap_or(0) / 2
 }
 
 // Direct writes are used only when the filesystem explicitly advertises an
@@ -709,13 +907,6 @@ impl AlignedPool {
 pub(super) struct Aligned {
     raw: Option<RawAligned>,
     pool: Option<&'static AlignedPool>,
-}
-/// The part of a buffer that is to be written.
-struct Block(Aligned, usize);
-impl AsRef<[u8]> for Block {
-    fn as_ref(&self) -> &[u8] {
-        &self.0.bytes()[..self.1]
-    }
 }
 impl Aligned {
     #[cfg(any(target_os = "linux", test))]
@@ -906,35 +1097,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocks_use_the_page_cache_once_the_rest_of_the_copy_fits() {
+    async fn blocks_use_the_page_cache_while_it_is_faster_and_the_rest_fits() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let create = |name| Arc::new(File::create_new(dir.path().join(name)).unwrap());
+        let writer = Writer::with_readback(create("cached"), 16384, false)
+            .unwrap()
+            .with_direct(create("direct"))
+            .with_cache_room(100);
+        let mut blocks = writer.blocks();
+        let mut block = Aligned::new(4096).unwrap();
+        let steps = [(101, true), (100, true), (100, false), (100, true)];
+        for (index, (left, faster)) in steps.into_iter().enumerate() {
+            writer.load.cached.store(faster, Relaxed);
+            block.bytes_mut().fill(index as u8 + 1);
+            let offset = 4096 * index as u64;
+            block = blocks.write(block, offset, 4096, left).await.unwrap();
+        }
+        assert_eq!(writer.load.ranges.load(Relaxed), 1);
+        drop(blocks);
+        assert_eq!(writer.load.ranges.load(Relaxed), 0);
+        writer.finish().await.unwrap();
+        let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+        let blocks = |bytes: [u8; 4]| bytes.map(|byte| [byte; 4096]).concat();
+        assert_eq!(read("direct"), blocks([1, 0, 3, 0])[..3 * 4096]);
+        assert_eq!(read("cached"), blocks([0, 2, 0, 4]));
+    }
+    #[tokio::test]
+    async fn a_block_that_waits_to_be_written_directly_follows_the_copy_to_the_page_cache() {
         let dir = crate::test_support::tempdir().unwrap();
         let create = |name| Arc::new(File::create_new(dir.path().join(name)).unwrap());
         let writer = Writer::with_readback(create("cached"), 8192, false)
             .unwrap()
             .with_direct(create("direct"))
             .with_cache_room(100);
-        let mut block = Aligned::new(4096).unwrap();
-        for (index, left) in [101, 100].into_iter().enumerate() {
-            block.bytes_mut().fill(index as u8 + 1);
-            let offset = 4096 * index as u64;
-            assert_eq!(writer.direct(left), index == 0);
-            block = writer.write_block(block, offset, 4096, left).await.unwrap();
-        }
-        writer.finish().await.unwrap();
-        let read = |name| std::fs::read(dir.path().join(name)).unwrap();
-        assert_eq!(read("direct"), [1; 4096]);
-        assert_eq!(read("cached"), [[0; 4096], [2; 4096]].concat());
-    }
-    #[tokio::test]
-    async fn a_block_that_waits_to_be_written_directly_follows_the_copy_to_the_page_cache() {
-        static LOAD: DiskLoad = DiskLoad::new(false);
-        let dir = crate::test_support::tempdir().unwrap();
-        let create = |name| Arc::new(File::create_new(dir.path().join(name)).unwrap());
-        let mut writer = Writer::with_readback(create("cached"), 8192, false)
-            .unwrap()
-            .with_direct(create("direct"))
-            .with_cache_room(100);
-        writer.load = &LOAD;
+        writer.load.cached.store(false, Relaxed);
+        #[cfg(target_os = "linux")]
+        let busy = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
         let all = DIRECT_WRITES.available_permits() as u32;
         let others = DIRECT_WRITES.acquire_many(all).await.unwrap();
         let block = |byte| {
@@ -942,78 +1140,198 @@ mod tests {
             block.bytes_mut().fill(byte);
             block
         };
+        let mut blocks = writer.blocks();
         // A copy that cannot change over yet does not wait for others.
-        writer.write_block(block(1), 0, 4096, 101).await.unwrap();
-        let mut waiting = std::pin::pin!(writer.write_block(block(2), 4096, 4096, 100));
+        blocks.write(block(1), 0, 4096, 101).await.unwrap();
+        let mut waiting = Box::pin(blocks.write(block(2), 4096, 4096, 100));
         tokio::select! {
             biased;
             _ = &mut waiting => panic!("wrote more directly than allowed at a time"),
             () = std::future::ready(()) => {}
         }
-        #[cfg(target_os = "linux")]
-        let writes_back = || {
-            writer.write_back(0, 8192);
-            writer
-                .writeback
-                .as_ref()
-                .unwrap()
-                .task
-                .lock()
-                .unwrap()
-                .is_some()
-        };
-        #[cfg(target_os = "linux")]
-        assert!(!writes_back());
-        LOAD.behind.store(true, Relaxed);
+        writer.load.cached.store(true, Relaxed);
         drop(others);
         waiting.await.unwrap();
         #[cfg(target_os = "linux")]
-        assert!(writes_back());
+        {
+            // The disk is not asked for the last blocks of a range until that
+            // ends, if it is busy.
+            let writeback = writer.writeback.as_ref().unwrap();
+            let started = || writeback.task.lock().unwrap().is_some();
+            assert!(!started());
+            drop(busy);
+            drop(blocks);
+            assert!(started());
+        }
         writer.finish().await.unwrap();
         let read = |name| std::fs::read(dir.path().join(name)).unwrap();
         assert_eq!(read("direct"), [1; 4096]);
         assert_eq!(read("cached"), [[0; 4096], [2; 4096]].concat());
     }
-    #[test]
-    fn a_disk_is_behind_while_it_has_nearly_all_the_writes_it_is_given() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        // So many ranges, and so many direct writes for so many of every
-        // 10 ms, with so many MB in all.
-        for (ranges, writes, writing, mb, behind) in [
-            (4, 4, 1, 2, false),
-            (4, 4, 7, 2, false),
-            (4, 4, 8, 2, true),
-            (4, 2, 10, 2, false),
-            (64, 16, 8, 2, true),
-            (64, 11, 10, 2, false),
-            (64, 13, 10, 2, true),
-            (64, 16, 10, 19, true),
-            (64, 16, 10, 20, false),
-        ] {
-            let load = DiskLoad::new(false);
-            let name =
-                format!("{writes} writes of {ranges} ranges for {writing} of 10 ms, {mb} MB");
-            let mut now = 0;
-            for _ in 0..2 {
-                load.change(at(now), |load| load.ranges = ranges);
-                for _ in 0..DiskLoad::WINDOW.as_millis() / 10 {
-                    load.change(at(now), |load| load.writing = writes);
-                    load.change(at(now + writing), |load| {
-                        load.writing = 0;
-                        load.bytes += mb * 1_000_000;
-                    });
-                    now += 10;
+    /// It asks for each block while the disk has nothing else to do, and
+    /// otherwise for the blocks of a range together.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_busy_disk_gets_larger_pieces() {
+        const BLOCK: u64 = PIECE / 4;
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        let writer = Writer::with_readback(file.clone(), 1 << 30, false)
+            .unwrap()
+            .with_direct(file)
+            .with_cache_room(u64::MAX);
+        let mut blocks = writer.blocks();
+        let mut keep = |block: u64| {
+            blocks.keep(block * BLOCK..(block + 1) * BLOCK);
+            (blocks.kept.start / BLOCK, blocks.kept.end / BLOCK)
+        };
+        assert_eq!(keep(0), (0, 0));
+        let busy = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
+        assert_eq!([1, 2, 3].map(&mut keep), [(1, 2), (1, 3), (1, 4)]);
+        assert_eq!(keep(4), (0, 0));
+        // What a range starts over is a piece of its own.
+        assert_eq!([8, 0].map(&mut keep), [(8, 9), (0, 1)]);
+        drop(blocks);
+        drop(busy);
+        writer.finish().await.unwrap();
+    }
+    /// What happens in a tenth of a second.
+    #[derive(Clone, Copy)]
+    enum Tenth {
+        /// MB a second that arrive in the page cache, and MB a second that the
+        /// disk can take.
+        Cache(u64, u64),
+        /// MB a second that the disk takes directly, and in how many writes at
+        /// a time.
+        Direct(u64, u64),
+    }
+    struct Disk {
+        load: DiskLoad,
+        now: Instant,
+    }
+    impl Disk {
+        fn new(ranges: u32) -> Self {
+            let (load, now) = (DiskLoad::new(), Instant::now());
+            load.ranges.store(ranges, Relaxed);
+            Self { load, now }
+        }
+        /// Whether the page cache is used next.
+        fn after(&mut self, tenth: Tenth) -> bool {
+            const TENTH: Duration = Duration::from_millis(100);
+            // The first bytes begin it, and the first ones after it end it.
+            for (passed, half) in [(1, 0), (50, 1), (49, 1), (1, 0)] {
+                self.now += Duration::from_millis(passed);
+                let count = |bytes, done| self.load.count(self.now, bytes, done);
+                match tenth {
+                    Tenth::Cache(arrives, takes) => {
+                        count(1 + half * arrives * 50_000, Done::Arrived);
+                        // It cannot write more than there is.
+                        let bytes = half * arrives.min(takes) * 50_000;
+                        if bytes > 0 {
+                            let took = bytes as f64 / (takes * 1_000_000) as f64;
+                            count(bytes, Done::Piece(Duration::from_secs_f64(took)));
+                        }
+                    }
+                    Tenth::Direct(takes, at_a_time) => {
+                        let took = TENTH / 2 * (half * at_a_time) as u32;
+                        count(1 + half * takes * 50_000, Done::Direct(took));
+                    }
                 }
-                load.change(at(now), |load| load.ranges = 0);
-                // A pause between two files says nothing.
-                now += 1000;
             }
-            assert_eq!(load.behind(), behind, "{name}");
-            // Once the page cache is in use, there are no direct writes.
-            load.change(at(now), |load| load.ranges = ranges);
-            load.change(at(now + 1000), |_| ());
-            assert_eq!(load.behind(), behind, "{name}, later");
+            self.load.cached()
+        }
+    }
+    use Tenth::{Cache, Direct};
+
+    #[test]
+    fn the_page_cache_is_used_where_data_gets_away_faster() {
+        for (name, ranges, tenths) in [
+            (
+                "a slow disk, also while Linux holds the writers up",
+                64,
+                &[(Cache(1200, 500), true), (Cache(500, 500), true)][..],
+            ),
+            (
+                "a fast disk, which never holds the ranges up",
+                64,
+                &[(Cache(1200, 3000), false), (Direct(2000, 10), false)],
+            ),
+            (
+                // As when the network was slow at first, or the disk was
+                // faster. After that, direct writes from before the change
+                // tell nothing, nor does the speed that the disk seems to have.
+                "a disk that turns out to be too slow",
+                64,
+                &[
+                    (Cache(300, 500), false),
+                    (Direct(100, 60), true),
+                    (Direct(100, 60), true),
+                    (Cache(1200, 5000), true),
+                ],
+            ),
+            (
+                "a disk that holds a few ranges up",
+                4,
+                &[
+                    (Cache(300, 500), false),
+                    (Direct(100, 1), false),
+                    (Direct(100, 2), true),
+                ],
+            ),
+        ] {
+            let mut disk = Disk::new(ranges);
+            for (n, &(tenth, cached)) in tenths.iter().enumerate() {
+                assert_eq!(disk.after(tenth), cached, "{name}, {n}");
+            }
+        }
+    }
+    #[test]
+    fn a_network_that_becomes_slower_makes_a_disk_fast_enough() {
+        let mut disk = Disk::new(64);
+        assert!(disk.after(Cache(2400, 2600)));
+        let tenths = (1..).take_while(|_| disk.after(Cache(800, 2600))).count();
+        assert!((5..20).contains(&tenths), "{tenths}");
+        // After a pause, nothing is known any more.
+        disk.now += Duration::from_secs(2);
+        assert!(disk.after(Direct(800, 1)));
+        assert!(disk.after(Cache(800, 900)));
+
+        // What arrived at first is also forgotten while data is written
+        // directly. So a disk that hesitates does not count as too slow.
+        let mut disk = Disk::new(64);
+        assert!(!disk.after(Cache(2400, 4000)));
+        assert!((0..60).all(|_| !disk.after(Direct(800, 8))));
+        assert!(disk.after(Direct(700, 40)));
+        assert!(!disk.after(Cache(800, 4000)));
+    }
+    /// Two pieces at once take longer than one after the other would.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn it_is_known_how_long_the_disk_had_two_pieces() {
+        let (start, mut pieces) = (Instant::now(), Pieces::NONE);
+        let changes = [(0, 1), (10, 1), (40, -1), (60, 1), (65, -1), (90, -1)];
+        let two = changes.map(|(at, by)| {
+            let (_, two) = pieces.change(start + Duration::from_millis(at), by);
+            two.as_millis()
+        });
+        assert_eq!(two, [0, 0, 30, 30, 35, 35]);
+    }
+    /// It tries again soon at first, and then less and less often, also if both
+    /// are about as fast.
+    #[test]
+    fn a_page_cache_that_was_no_faster_is_rarely_tried_again() {
+        for direct in [900, 1100, 1400] {
+            let mut disk = Disk::new(64);
+            let mut tried = Vec::new();
+            for tenth in 0..64 {
+                if disk.load.cached() {
+                    tried.push(tenth);
+                    disk.after(Cache(1000, 1400));
+                } else {
+                    disk.after(Direct(direct, 60));
+                }
+            }
+            assert_eq!(tried, [0, 5, 14, 31], "{direct}");
         }
     }
     /// Also one that is only met after the download has asked to stop.
@@ -1030,7 +1348,7 @@ mod tests {
             let writer = Writer::with_readback(file.clone(), 4, false)
                 .unwrap()
                 .with_direct(file);
-            let (ranges, _) = mpsc::unbounded_channel();
+            let (pieces, _) = mpsc::unbounded_channel();
             let mut stopped = writer.writeback.as_ref().unwrap().stopped.subscribe();
             let done = tokio::spawn(async move {
                 if late {
@@ -1039,7 +1357,7 @@ mod tests {
                 result.map_err(std::io::Error::from_raw_os_error)
             });
             *writer.writeback.as_ref().unwrap().task.lock().unwrap() =
-                Some(WritebackTask { ranges, done });
+                Some(WritebackTask { pieces, done });
             let finished = writer.finish().await;
             let code = finished.err().map(|error| {
                 let cause = error.downcast_ref::<std::io::Error>().unwrap();
@@ -1052,15 +1370,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_download_does_not_wait_for_pieces_that_have_not_started() {
+        static LOAD: DiskLoad = DiskLoad::new();
         let dir = crate::test_support::tempdir().unwrap();
         let file = Arc::new(File::create(dir.path().join("output")).unwrap());
         let writeback = Writeback::default();
-        writeback.start(&file, 0, 3 * Writeback::PIECE);
+        let start = |piece: u64| {
+            writeback.start(&file, &LOAD, piece * PIECE..(piece + 1) * PIECE);
+        };
+        (0..3).for_each(start);
         let task = writeback.task.lock().unwrap().take().unwrap();
-        drop(task.ranges);
+        drop(task.pieces);
         task.done.await.unwrap().unwrap();
-        let others = PIECES.acquire_many(2).await.unwrap();
-        writeback.start(&file, 0, 10 * Writeback::PIECE);
+        let others = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
+        (0..10).for_each(start);
         // The task and the two pieces that wait each hold the file.
         while Arc::strong_count(&file) < 4 {
             tokio::task::yield_now().await;

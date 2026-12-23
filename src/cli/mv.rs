@@ -3,11 +3,13 @@
 //! by the same parser before anything runs.
 use super::{
     diagnostics, parse_native_copy_with_env, reject_detached_dash_native_values,
-    validate_native_copy_argument_order, Args, CoordinateAt, IfExists, NativeCopyCommand, PeerAuth,
+    validate_native_copy_argument_order, Args, CoordinateAt, IfExists, Location, NativeCopyCommand,
+    PeerAuth, SourceSelection,
 };
 use anyhow::{bail, Result};
 use clap::{parser::ValueSource, CommandFactory, ValueEnum};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 
 /// Copy options that `syq mv` refuses: each would leave out sources that the
 /// removal would delete, or would end the copy before its result is known.
@@ -50,7 +52,7 @@ const NAMED: &[&str] = &["src", "srcs", "sources"];
 pub(crate) fn command() -> clap::Command {
     let mut command = NativeCopyCommand::command()
         .name("syq mv")
-        .long_about("Move files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nWhen the sources and the destination are on the same local filesystem and no destination entry exists yet, syq renames each source, keeping everything about it. Otherwise syq copies as syq cp does, with the same options, and then removes the sources. It removes nothing unless the whole copy succeeded with nothing left out; after a failure, fix the problem and run the same command again. It removes only what the sources held when the move began: entries added while the copy runs stay where they are.\n\nPlacement works as in syq cp: --into DIR puts selected names inside DIR; --as PATH moves one named object to that exact path. Existing destination files are replaced when their contents differ, which syq checks by comparing contents; --if-exists=error or error-if-different refuses that. Name S3 sources with --src-dir, --src-non-dir, or --srcs-in.")
+        .long_about("Move files and directories locally, over SSH, or to, from, and between S3 buckets.\n\nSyq renames each source that is on the same local filesystem as the destination, keeping everything about it and replacing an existing file. Otherwise, and to merge a directory into an existing one, syq copies as syq cp does, with the same options, and then removes the sources. It removes nothing unless the whole copy succeeded with nothing left out; after a failure, fix the problem and run the same command again. It removes only what the sources held when the move began: entries added while the copy runs stay where they are.\n\nPlacement works as in syq cp: --into DIR puts selected names inside DIR; --as PATH moves one named object to that exact path. Existing destination files are replaced; --if-exists=error or error-if-different refuses that. Name S3 sources with --src-dir, --src-non-dir, or --srcs-in.")
         .before_long_help("Examples:\n  syq mv report.txt --into archive\n  syq mv photos --to nas --into /backup\n  syq mv --from nas --src-dir old-logs --into logs\n  syq mv results --to s3://bucket --into runs")
         .override_usage("syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]");
     command = command.mut_arg("compare", |arg| {
@@ -97,6 +99,44 @@ pub(crate) struct Request {
 impl Request {
     pub(crate) fn from(&self) -> Option<&str> {
         self.matches.get_one::<String>("from").map(String::as_str)
+    }
+
+    /// Whether the options ask for metadata, which a copy sets and a rename
+    /// keeps as it is.
+    pub(crate) fn asks_for_metadata(&self) -> bool {
+        self.matches.value_source("copy_metadata") == Some(ValueSource::CommandLine)
+    }
+
+    /// The arguments for the same move of `sources` alone.
+    pub(crate) fn arguments_for(&self, sources: &[Location]) -> Vec<OsString> {
+        let options: Vec<(&str, &str)> = self
+            .command
+            .get_arguments()
+            .filter(|arg| super::source_selector(arg.get_id().as_str()).is_none())
+            .filter_map(|arg| Some((arg.get_id().as_str(), arg.get_long()?)))
+            .collect();
+        // The parser wants sources before the destination.
+        let mut arguments: Vec<OsString> = sources
+            .iter()
+            .map(|source| {
+                let mut argument = OsString::from(match source.selection {
+                    SourceSelection::Contents => "--srcs-in=",
+                    SourceSelection::Directory => "--src-dir=",
+                    SourceSelection::File => "--src-non-dir=",
+                    SourceSelection::Named
+                    | SourceSelection::NamedNoFollow
+                    | SourceSelection::Rsync => "--src=",
+                });
+                argument.push(OsStr::from_bytes(&source.path));
+                argument
+            })
+            .collect();
+        arguments.extend(super::forward_options(
+            &self.command,
+            &self.matches,
+            &options,
+        ));
+        arguments
     }
 }
 
@@ -393,6 +433,41 @@ mod tests {
             .into_iter()
             .map(|argument| argument.into_string().unwrap())
             .collect()
+    }
+
+    /// A move of some sources keeps every option, also those given several
+    /// times and values that look like options.
+    #[test]
+    fn a_move_of_some_sources_keeps_the_other_arguments() {
+        let whole = request(&[
+            "-C",
+            "base",
+            "--src=-odd",
+            "tree",
+            "--srcs-in",
+            "in",
+            "--src-non-dir",
+            "link",
+            "--into-existing=-dest",
+            "--copy-metadata=xattrs,acls",
+            "--copy-metadata=mtime",
+            "--if-exists=error",
+            "--widen-dirs=all",
+            "--resource-limits=bandwidth=5M",
+            "--no-progress",
+            "-vv",
+            "-n",
+        ])
+        .unwrap();
+        let (_, sources) = whole.copy.native.locations.split_last().unwrap();
+        let again = parse(&whole.arguments_for(sources)).unwrap();
+        // Each parse notes the time that expressions compare with.
+        let mut expected = whole.copy.clone();
+        expected.selection.expressions = again.copy.selection.expressions.clone();
+        assert_eq!(format!("{expected:?}"), format!("{:?}", again.copy));
+
+        let some = parse(&whole.arguments_for(&sources[..1])).unwrap();
+        assert_eq!(some.copy.native.locations.len(), 2);
     }
 
     /// `--auth-from @NAME` names the SSH access to a server, except toward a
