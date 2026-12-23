@@ -103,7 +103,7 @@ fn named_file_pull(t: &Tmp) -> Command {
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_file_pulls_validate_only_regular_operands_in_batches() {
+fn named_pulls_validate_all_operands_in_one_request() {
     for directory in [false, true] {
         let t = Tmp::new();
         let names: Vec<_> = (0..if directory { 8 } else { 65 })
@@ -124,16 +124,7 @@ fn named_file_pulls_validate_only_regular_operands_in_batches() {
             .unwrap();
         assert_output_ok(&out);
         let stats = fs::read_to_string(t.path("stats")).unwrap();
-        assert_eq!(
-            stats,
-            if directory {
-                // The first window includes name3. The four remaining files
-                // can share the next reply.
-                "1\n1\n1\n1\n4\n"
-            } else {
-                "31\n31\n3\n"
-            }
-        );
+        assert_eq!(stats, if directory { "8\n" } else { "65\n" });
         assert!(!t.path("dst").exists());
     }
 }
@@ -176,7 +167,7 @@ fn named_file_pulls_keep_the_first_selector_error_before_a_later_stat_failure() 
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_file_pulls_resume_individual_selector_checks_after_a_batch() {
+fn named_pulls_find_the_first_wrong_operand_in_a_few_requests() {
     let t = Tmp::new();
     let mut command = named_file_pull(&t);
     for i in 0..15 {
@@ -202,7 +193,7 @@ fn named_file_pulls_resume_individual_selector_checks_after_a_batch() {
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(stderr_of(&out).contains("--src-dir selector"), "{out:?}");
-    // Drain the issued window without looking up the remaining files.
+    // Fewer at a time, until the first problem is found.
     assert_eq!(
         fs::read_to_string(t.path("stats")).unwrap(),
         "7\n1\n1\n1\n1\n"
@@ -289,7 +280,7 @@ fn pull_scans_queue_only_independent_selected_roots() {
         if filtered {
             assert!(!t.path("windows").exists());
         } else {
-            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n4\n2\n");
+            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "10\n");
         }
     }
 }
@@ -437,10 +428,7 @@ fn overlapping_pull_list_stops_and_restarts_windows_at_every_related_root() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(
-            fs::read_to_string(t.path("windows")).unwrap(),
-            "3\n2\n4\n2\n"
-        );
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "3\n2\n6\n");
         for path in list.lines() {
             assert_eq!(read(&t.path(&format!("dst/{path}/file"))), path.as_bytes());
         }
@@ -582,7 +570,7 @@ fn check_partial_pull_list(list: &[u8]) {
 fn named_file_pulls_scan_in_bounded_groups_across_parents() {
     for native in [true, false] {
         let t = Tmp::new();
-        let paths: Vec<_> = (0..131)
+        let paths: Vec<_> = (0..261)
             .map(|i| {
                 let path = t.path(&format!("src/set{}/file{i}", i % 8));
                 write(&path, format!("contents {i}").as_bytes());
@@ -606,10 +594,7 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(
-            fs::read_to_string(t.path("windows")).unwrap(),
-            "64\n64\n3\n"
-        );
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "256\n5\n");
         for i in 0..paths.len() {
             assert_eq!(
                 read(&t.path(&format!("dst/file{i}"))),
@@ -621,7 +606,7 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
+fn pull_scans_of_files_directories_and_symlinks_go_together() {
     for native in [true, false] {
         let t = Tmp::new();
         let mut paths = Vec::new();
@@ -662,8 +647,7 @@ fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        // The 65th file has an ordinary scan before the tree.
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n3\n2\n");
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "72\n");
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         assert_eq!(
             fs::read_link(t.path("dst/link")).unwrap(),
@@ -680,7 +664,7 @@ fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
+fn mixed_pull_scans_stop_at_a_replaced_file() {
     let t = Tmp::new();
     let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
     for path in [
@@ -717,7 +701,7 @@ fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
         stderr_of(&out).contains("registered source leaf changed identity"),
         "{out:?}"
     );
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
@@ -753,7 +737,7 @@ fn mixed_pull_scans_batch_long_sibling_runs_on_both_sides_of_a_directory() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n4\n7\n");
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "75\n");
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         for i in 0..74 {
             assert_eq!(
@@ -783,7 +767,7 @@ fn mixed_pull_scans_keep_sibling_windows_around_isolated_files() {
         .run()
         .unwrap();
     assert_output_ok(&out);
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n2\n");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
     assert_eq!(read(&t.path("dst/c")), b"file");
     assert_eq!(read(&t.path("dst/third/child")), b"nested");
 }

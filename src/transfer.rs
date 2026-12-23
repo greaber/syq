@@ -7580,9 +7580,9 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
     )
 }
 
-/// Look the sources up together, and again one by one if any fails: the first
-/// problem in argument order can be one that only shows once the entry is
-/// known, as with a selector for another type.
+/// Look the sources up together. If any fails, look fewer up at a time and the
+/// last few one by one: the first problem in argument order can be one that
+/// only shows once the entry is known, as with a selector for another type.
 fn stat_native_selectors<'a>(
     conn: &mut dyn Conn,
     mut sources: &'a [Location],
@@ -7591,55 +7591,47 @@ fn stat_native_selectors<'a>(
     opts: &Opts,
     mut visit: impl FnMut(&'a Location, Result<Option<Entry>>) -> Result<()>,
 ) -> Result<()> {
-    let local = !opts.src_remote;
     let batch = args.native.interface == Interface::NativeCp
-        && (local || !opts.dst_remote && !opts.restricted_source)
+        && (!opts.src_remote || !opts.dst_remote && !opts.restricted_source)
         && !opts.inode_preservation.any()
         && !args.follows_native_source_paths()
         && sources.len() == roots.len();
     if !batch {
         return stat_registered_sources(conn, sources, roots, args, visit);
     }
+    let mut most = MAX_NAMED_SCANS;
     while !sources.is_empty() {
         let mut bytes = 0;
-        let fitting =
-            sources
-                .iter()
-                .zip(roots)
-                .take(MAX_NAMED_SCANS)
-                .take_while(|(source, root)| {
-                    bytes += source_request_bytes(&source.path, Some(&root.selection));
-                    bytes <= SOURCE_BATCH_PATH_BYTES
-                });
-        let window = fitting.count().max(1);
+        let fits = |(source, root): &(&Location, &RegisteredSourceRoot)| {
+            bytes += source_request_bytes(&source.path, Some(&root.selection));
+            bytes <= SOURCE_BATCH_PATH_BYTES
+        };
+        let window = sources.iter().zip(roots).take(most).take_while(fits);
+        let window = window.count().max(1);
         let (group, rest) = sources.split_at(window);
         let (registered, rest_roots) = roots.split_at(window);
+        let paths = group.iter().map(|source| source.path.clone()).collect();
+        let selections = registered.iter().map(|root| root.selection.clone());
+        match stat_many_registered(conn, paths, Some(selections.collect()), false) {
+            Ok(entries) => {
+                anyhow::ensure!(
+                    entries.len() == group.len(),
+                    "stat reply count {} does not match request count {}",
+                    entries.len(),
+                    group.len()
+                );
+                for (source, entry) in group.iter().zip(entries) {
+                    visit(source, Ok(entry))?;
+                }
+            }
+            Err(_) if window > crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH => {
+                most = window / 2;
+                continue;
+            }
+            Err(_) => stat_registered_sources(conn, group, registered, args, &mut visit)?,
+        }
         sources = rest;
         roots = rest_roots;
-        let entries = stat_many_registered(
-            conn,
-            group.iter().map(|source| source.path.clone()).collect(),
-            Some(
-                registered
-                    .iter()
-                    .map(|root| root.selection.clone())
-                    .collect(),
-            ),
-            false,
-        );
-        let Ok(entries) = entries else {
-            stat_registered_sources(conn, group, registered, args, &mut visit)?;
-            continue;
-        };
-        anyhow::ensure!(
-            entries.len() == group.len(),
-            "stat reply count {} does not match request count {}",
-            entries.len(),
-            group.len()
-        );
-        for (source, entry) in group.iter().zip(entries) {
-            visit(source, Ok(entry))?;
-        }
     }
     Ok(())
 }

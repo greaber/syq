@@ -3333,7 +3333,7 @@ fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
         (b"two".to_vec(), second.clone()),
     ])
     .unwrap();
-    assert_eq!(conn.requests_sent(), Some(sent + 2));
+    assert_eq!(conn.requests_sent(), Some(sent + 1));
     let mut scan = |root: &[u8], source: &RegisteredPath| {
         let mut entries = 0;
         conn.scan(
@@ -3361,7 +3361,7 @@ fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
         error.to_string().contains("unsafe remote scan"),
         "{error:#}"
     );
-    assert_eq!(conn.requests_sent(), Some(sent + 2));
+    assert_eq!(conn.requests_sent(), Some(sent + 1));
 }
 
 #[test]

@@ -267,22 +267,42 @@ fn read(source: Option<RegisteredPath>, length: u32) -> Request {
     }
 }
 
+/// Several scans in one request are each held to what one alone is, and the
+/// first that fails ends them.
 #[test]
-fn file_scans_require_an_ordinary_control_and_exact_regular_selections() {
+fn several_scans_are_answered_in_turn_until_one_fails() {
     let dir = crate::test_support::tempdir().unwrap();
     let file = dir.path().join("file");
     fs::write(&file, b"data").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/other"), b"more").unwrap();
+    let scans = |sources: Vec<RegisteredPath>, ignore: &[&str]| Request::Scans {
+        roots: sources
+            .into_iter()
+            .map(|source| (b"source".to_vec(), Some(source)))
+            .collect(),
+        ignore: ignore.iter().map(ToString::to_string).collect(),
+        report_ignored: false,
+    };
+    let sizes = |response: Response| match response {
+        Response::ScanBatch(batch) => batch
+            .into_iter()
+            .map(|entry| (entry.path, entry.size))
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
     let policy = source_policy(&file);
-    let mut restricted = SourceServer::new(policy.clone());
-    let registered = restricted.register(registration(&policy));
-    let request = Request::ScanFiles(vec![registered[0].selection.clone()]);
+    let mut approved = SourceServer::new(policy.clone());
+    let registered = approved.register(registration(&policy));
+    let exact = registered[0].selection.clone();
+    let request = scans(vec![exact.clone(), exact.join(b"extra").unwrap()], &[]);
     assert!(request.control_only());
     assert!(!request.allowed_on_source_worker());
-    assert!(matches!(
-        restricted.control.request(request),
-        Response::Err(_)
-    ));
-    restricted.control.shutdown();
+    assert_eq!(sizes(approved.control.request(request)), [(vec![], 4)]);
+    let next = |control: &mut Channel| control.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(next(&mut approved.control), Response::ScanDone));
+    assert!(matches!(next(&mut approved.control), Response::Err(_)));
+    approved.control.shutdown();
 
     let (client, server) = UnixStream::pair().unwrap();
     let thread = std::thread::spawn(move || {
@@ -308,31 +328,33 @@ fn file_scans_require_an_ordinary_control_and_exact_regular_selections() {
         panic!("source registration failed");
     };
     let exact = &roots[0].selection;
-    let directory = &roots[1].selection;
-    for rejected in [
-        vec![],
-        vec![exact.clone(); MAX_FILE_SCANS + 1],
-        vec![directory.clone()],
-        vec![directory.join(b"file").unwrap()],
-        vec![exact.join(b"extra").unwrap()],
-    ] {
+    let sub = roots[1].selection.join(b"sub").unwrap();
+    for rejected in [vec![], vec![exact.clone(); MAX_SCANS + 1]] {
         assert!(matches!(
-            control.request(Request::ScanFiles(rejected)),
+            control.request(scans(rejected, &[])),
             Response::Err(_)
         ));
     }
-    // A later refusal neither loses the first result nor sends the third.
-    let files = vec![exact.clone(), directory.clone(), exact.clone()];
-    assert!(matches!(control.request(Request::ScanFiles(files)),
-        Response::ScanBatch(batch) if batch.len() == 1 && batch[0].path.is_empty() && batch[0].size == 4));
-    assert!(matches!(
-        control.reader.read_msg::<Response>().unwrap(),
-        Response::ScanDone
-    ));
-    assert!(matches!(
-        control.reader.read_msg::<Response>().unwrap(),
-        Response::Err(_)
-    ));
+    // One for the destination, which this session has none of.
+    let destination = Request::Scans {
+        roots: vec![(b"dst".to_vec(), None)],
+        ignore: vec![],
+        report_ignored: true,
+    };
+    assert!(matches!(control.request(destination), Response::Err(_)));
+    // A later refusal neither loses the first results nor sends the last one.
+    let gone = roots[1].selection.join(b"gone").unwrap();
+    let request = scans(
+        vec![exact.clone(), sub.clone(), gone, exact.clone()],
+        &["other"],
+    );
+    assert_eq!(sizes(control.request(request)), [(vec![], 4)]);
+    assert!(matches!(next(&mut control), Response::ScanDone));
+    let found = sizes(next(&mut control));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(matches!(next(&mut control), Response::ScanIgnoredCount(1)));
+    assert!(matches!(next(&mut control), Response::ScanDone));
+    assert!(matches!(next(&mut control), Response::Err(_)));
     assert!(matches!(
         control.request(Request::ConfigureHashing(crate::hashing::HashPolicy {
             algorithm: Default::default(),
