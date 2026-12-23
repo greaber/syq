@@ -1411,6 +1411,24 @@ fn prune_walk_keeps_shields_recovery_and_nested_scopes() {
 }
 
 #[test]
+fn prune_refuses_a_source_and_everything_beneath_it() {
+    for (source, root, path, refused) in [
+        ("dst/m", "dst", "dst/m", true),
+        ("dst/m", "dst", "dst/m/a/b", true),
+        ("dst/m", "dst", "dst/mm", false),
+        ("dst/m/a", "dst", "dst/m", false),
+        ("dst", "dst", "dst/a", true),
+        ("dst", "dst/a", "dst/a/b", true),
+        ("/", "/", "/a", true),
+        ("", "", "a", true),
+    ] {
+        let sources = [source.into()].into_iter().collect();
+        let result = refuse_pruning_source(&sources, root.as_bytes(), path.as_bytes());
+        assert_eq!(result.is_err(), refused, "{source:?} {root:?} {path:?}");
+    }
+}
+
+#[test]
 fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     let directory = crate::test_support::tempdir().unwrap();
     let file = directory.path().join("file");
@@ -3780,6 +3798,88 @@ fn fresh_download_leaves_large_jobs_for_the_next_worker() {
         worker.process_item(sched.next()).unwrap();
         assert_eq!(worker.benchmark.compared_files, expected);
         assert!(worker.progress.files_done.load(Relaxed) > 0);
+    }
+}
+
+#[test]
+fn fresh_download_leaves_the_next_file_available_until_it_needs_the_read_ahead() {
+    use std::os::unix::fs::MetadataExt;
+    // The test source queues four replies. A lone downloader takes
+    // back file two as soon as the first piece makes room for file
+    // one's recheck. With a peer it waits until two MiB remain.
+    // A relay has the same queued reads but keeps the original
+    // timing. An upload reads one piece at a time before its recheck.
+    for (src_remote, dst_remote, workers, available_pieces) in [
+        (true, false, 2, 2),
+        (true, false, 1, 1),
+        (true, true, 2, 1),
+        (false, true, 2, 4),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        for (name, value) in [("one", 1), ("two", 2)] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, vec![value; 4 << 20]).unwrap();
+            let md = std::fs::metadata(&path).unwrap();
+            let mut job = pipeline_job(name.as_bytes(), md.len());
+            job.edit_paths(|paths| {
+                paths.src = path.as_os_str().as_bytes().to_vec();
+                paths.dst = target.join(name).as_os_str().as_bytes().to_vec();
+            });
+            job.entry.mtime = md.mtime();
+            job.entry.mtime_nsec = md.mtime_nsec() as u32;
+            job.entry.dev = md.dev();
+            job.entry.ino = md.ino();
+            sched.push_file(job);
+        }
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = src_remote;
+        opts.dst_remote = dst_remote;
+        opts.block = 4 << 20;
+        worker.fast_batch_files = 2;
+        worker.src = Box::new(QueuingSource {
+            ops: crate::fsops::FsOps::new(),
+            replies: Default::default(),
+            in_process: !src_remote,
+            most: Default::default(),
+        });
+        let available = Arc::new(Mutex::new(Vec::new()));
+        let seen = available.clone();
+        let gate = worker.gate.clone();
+        let queue = sched.clone();
+        let mut dest = crate::fsops::FsOps::test_destination(&target);
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request| {
+                // Change the worker count after both files have been
+                // compared. Leave the second file for this worker to
+                // reclaim and observe when a peer could have taken it.
+                if matches!(request, Request::PatchBegin { .. }) {
+                    gate.set_active(workers);
+                }
+                if matches!(request, Request::PatchData { .. }) {
+                    seen.lock().unwrap().push(queue.needs_worker_capacity());
+                }
+                dest.handle(&request)
+            },
+            replies: Default::default(),
+        });
+        worker.process_item(sched.next()).unwrap();
+        assert_eq!(worker.benchmark.compared_files, 2);
+        assert_eq!(
+            *available.lock().unwrap(),
+            (0..8).map(|i| i < available_pieces).collect::<Vec<_>>(),
+            "src_remote={src_remote}, dst_remote={dst_remote}, workers={workers}"
+        );
+        for name in ["one", "two"] {
+            assert!(
+                std::fs::read(target.join(name)).unwrap()
+                    == std::fs::read(temp.path().join(name)).unwrap()
+            );
+        }
     }
 }
 

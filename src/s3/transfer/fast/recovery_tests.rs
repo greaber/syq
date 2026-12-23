@@ -1339,7 +1339,9 @@ async fn an_overdue_range_goes_on_where_it_was() {
         let progress = engine.progress.clone();
         progress.bytes_total.store(12 * PART as u64, Relaxed);
         let left = progress.clone();
-        engine.tuning.follow_requests(move || left.bytes_left());
+        engine
+            .tuning
+            .follow_requests(move || (left.bytes_left(), left.files_left()));
         let object = Object {
             key: "object".into(),
             size: size as u64,
