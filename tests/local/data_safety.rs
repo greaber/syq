@@ -288,11 +288,11 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
             whole,
             "dst/m",
         ),
-        // A file named as a source, beside a directory.
+        // The directory of a file named as a source, beside another source.
         (
             &[("above", "dst/src/m")],
             &["src", "above/named", "--into", "dst"],
-            "dst/src/m/named",
+            "dst/src/m",
         ),
     ];
     for (mounts, copied, shown) in cases {
@@ -323,7 +323,7 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
                 return;
             };
             assert_eq!(out.status.code(), Some(23), "{mounts:?} {args:?}: {out:?}");
-            let message = format!("{shown:?} is also part of the source");
+            let message = format!("the copy also reads from {shown:?}");
             assert!(
                 stderr_of(&out).contains(&message),
                 "{mounts:?} {args:?}: {out:?}"
@@ -334,6 +334,29 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
             assert!(t.path("dst/empty").is_dir(), "{mounts:?} {args:?}");
             assert_eq!(read(&t.path("dst/extra")), b"extra", "{mounts:?} {args:?}");
         }
+    }
+}
+
+/// `syq rsync` prunes the same way, here in one source's copy inside another's.
+#[cfg(target_os = "linux")]
+#[test]
+fn rsync_delete_refuses_a_mounted_source_in_a_nested_copy() {
+    let t = Tmp::new();
+    for path in ["src/sub/file", "named/file", "dst/named/extra", "dst/extra"] {
+        write(&t.path(path), path.as_bytes());
+    }
+    fs::create_dir(t.path("dst/named/m")).unwrap();
+    let args = ["rsync", "-a", "--delete", "named", "src/", "dst/"];
+    let Some(out) = syq_with_mounts(&t, &[("src/sub", "dst/named/m")], &args) else {
+        return;
+    };
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert!(
+        stderr_of(&out).contains("the copy also reads from \"dst/named/m\""),
+        "{out:?}"
+    );
+    for path in ["src/sub/file", "dst/named/extra", "dst/extra"] {
+        assert_eq!(read(&t.path(path)), path.as_bytes(), "{path}");
     }
 }
 
@@ -374,7 +397,7 @@ fn prune_refuses_a_mounted_source_when_both_paths_are_on_one_ssh_host() {
     };
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert!(
-        stderr_of(&out).contains("dst/m\" is also part of the source"),
+        stderr_of(&out).contains(&format!("the copy also reads from {:?}", t.s("dst/m"))),
         "{out:?}"
     );
     assert_eq!(read(&t.path("src/sub/file")), b"source");
