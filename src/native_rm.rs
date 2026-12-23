@@ -24,6 +24,7 @@ use crate::sys::{
     MODE_SYMLINK, MODE_TYPE_MASK,
 };
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io;
@@ -114,6 +115,8 @@ struct PinnedName {
 
 enum PinnedParent {
     File(File),
+    /// One that several selectors name an entry in.
+    Shared(Arc<File>),
     Directory(Arc<DirectoryJob>),
 }
 
@@ -121,6 +124,7 @@ impl PinnedParent {
     fn file(&self) -> &File {
         match self {
             Self::File(file) => file,
+            Self::Shared(file) => file,
             Self::Directory(job) => &job.directory,
         }
     }
@@ -158,6 +162,25 @@ struct Resolver {
     symlink_policy: OperatorSymlinkPolicy,
 }
 
+/// A directory that several selectors name an entry in, resolved once for all.
+struct SharedParent {
+    directory: Arc<File>,
+    /// Begins at `directory`.
+    resolver: OperatorResolver,
+    /// The symlinks followed on the way there.
+    hops: Vec<OperatorSymlinkHop>,
+}
+
+/// The directory `path` names an entry in, and the entry's name, unless the
+/// last component leads elsewhere.
+fn split_entry(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = path.iter().rposition(|&byte| byte != b'/')? + 1;
+    let path = &path[..end];
+    let start = path.iter().rposition(|&byte| byte == b'/');
+    let (parent, name) = path.split_at(start.map_or(0, |slash| slash + 1));
+    (name != b"." && name != b"..").then_some((parent, name))
+}
+
 impl Resolver {
     fn new(base: &File, confined: bool, follow: bool) -> Result<Self> {
         let symlink_policy = if follow {
@@ -172,34 +195,132 @@ impl Resolver {
         })
     }
 
+    /// Resolve every selection, in order, each with what it has to trace,
+    /// several at a time where that takes a while.
+    fn resolve_all<'a>(
+        &'a self,
+        selections: &'a [NativeRemoveSelection],
+    ) -> impl Iterator<Item = (Result<ResolvedSelection>, Vec<String>)> + 'a {
+        let parents = self.shared_parents(selections);
+        let resolve = move |(index, selection): (usize, &NativeRemoveSelection)| {
+            let mut traces = Vec::new();
+            let resolved = self.resolve(index as u64, selection, &parents, &mut traces);
+            (resolved, traces)
+        };
+        let selections = selections.iter().enumerate();
+        let found = crate::fsops::look_up_each(selections.clone(), &resolve);
+        found
+            .into_iter()
+            .zip(selections)
+            .map(move |(found, selection)| {
+                // Each holds descriptors on its way, so together they can need
+                // more than there are.
+                match &found.0 {
+                    Err(error) if crate::resources::exhausted(error) => resolve(selection),
+                    _ => found,
+                }
+            })
+    }
+
+    /// The directories that more than one of `selections` names an entry in.
+    /// One that cannot be resolved is left out, for each selector to say why.
+    fn shared_parents(
+        &self,
+        selections: &[NativeRemoveSelection],
+    ) -> HashMap<Vec<u8>, SharedParent> {
+        let mut named = HashMap::<Vec<u8>, usize>::new();
+        if selections.len() > 1 {
+            for selection in selections {
+                if validate_selector(&selection.path, self.confined).is_err() {
+                    continue;
+                }
+                let path = crate::fsops::resolve(&selection.path);
+                if let Some((parent, _)) = split_entry(path.as_os_str().as_bytes()) {
+                    match named.get_mut(parent) {
+                        Some(names) => *names += 1,
+                        None => drop(named.insert(parent.to_vec(), 1)),
+                    }
+                }
+            }
+        }
+        named.retain(|_, names| *names > 1);
+        let found = crate::fsops::look_up_each(named, |(parent, _)| {
+            let mut hops = Vec::new();
+            let directory = OperatorFinalComponent::Directory;
+            let resolved = self
+                .resolve_path(&parent, directory, false, &mut hops)
+                .ok()?;
+            let PinnedPath::Directory(directory) = resolved else {
+                return None;
+            };
+            let (directory, _) = directory.into_parts();
+            let resolver =
+                OperatorResolver::beneath(&directory, self.confined, self.symlink_policy).ok()?;
+            let directory = Arc::new(directory);
+            Some((
+                parent,
+                SharedParent {
+                    directory,
+                    resolver,
+                    hops,
+                },
+            ))
+        });
+        found.into_iter().flatten().collect()
+    }
+
+    fn resolve_path(
+        &self,
+        path: &[u8],
+        final_component: OperatorFinalComponent,
+        allow_missing: bool,
+        hops: &mut Vec<OperatorSymlinkHop>,
+    ) -> Result<PinnedPath> {
+        if path.starts_with(b"/") {
+            OperatorResolver::resolve_process(
+                path,
+                self.symlink_policy,
+                final_component,
+                allow_missing,
+                hops,
+            )
+        } else {
+            self.resolver
+                .resolve(path, final_component, allow_missing, hops)
+        }
+    }
+
     fn resolve(
         &self,
         selector: u64,
         selection: &NativeRemoveSelection,
+        parents: &HashMap<Vec<u8>, SharedParent>,
         traces: &mut Vec<String>,
     ) -> Result<ResolvedSelection> {
         validate_selector(&selection.path, self.confined)?;
         let label = selection.path.clone();
         let path = crate::fsops::resolve(&selection.path);
+        let path = path.as_os_str().as_bytes();
         let mut hops = Vec::new();
         let final_component = OperatorFinalComponent::Entry {
             follow_symlink: false,
         };
-        let resolved = if path.is_absolute() {
-            OperatorResolver::resolve_process(
-                path.as_os_str().as_bytes(),
-                self.symlink_policy,
-                final_component,
-                true,
-                &mut hops,
-            )
+        let shared =
+            split_entry(path).and_then(|(parent, name)| Some((parents.get(parent)?, name)));
+        let resolved = if let Some((parent, name)) = shared {
+            hops.clone_from(&parent.hops);
+            parent
+                .resolver
+                .resolve(name, final_component, true, &mut hops)
         } else {
-            self.resolver.resolve(
-                path.as_os_str().as_bytes(),
-                final_component,
-                true,
-                &mut hops,
-            )
+            self.resolve_path(path, final_component, true, &mut hops)
+        };
+        let pinned_name = |leaf| {
+            let (mut name, object) = pinned_name_from_root(leaf);
+            if let Some((parent, _)) = shared {
+                name.parent = PinnedParent::Shared(parent.directory.clone());
+            }
+            (name, object)
         };
         append_selector_hops(&selection.path, &hops, traces);
         let resolved = resolved.with_context(|| {
@@ -231,7 +352,7 @@ impl Resolver {
                     identity.dev,
                     identity.ino
                 ));
-                let (name, object) = pinned_name_from_root(leaf);
+                let (name, object) = pinned_name(leaf);
                 Ok(ResolvedSelection::Leaf(PinnedLeaf {
                     selector,
                     name,
@@ -246,7 +367,7 @@ impl Resolver {
                 let remove_selected_directory =
                     !partials_only && selection.kind != NativeRemoveKind::Contents;
                 let (directory, name) = directory.into_parts();
-                let name = name.map(|name| pinned_name_from_root(name).0);
+                let name = name.map(|name| pinned_name(name).0);
                 if remove_selected_directory && name.is_none() {
                     bail!(
                         "selector {:?} resolves to a directory without a removable name; select its contents explicitly instead",
@@ -584,9 +705,12 @@ pub(crate) fn remove_listed(
     // has already changed the namespace.
     let mut resolved = Vec::with_capacity(selections.len());
     let mut selection_outcomes = Vec::with_capacity(selections.len());
-    for (index, selection) in selections.iter().enumerate() {
+    let resolutions = resolver.resolve_all(selections);
+    for ((index, selection), (resolution, traced)) in selections.iter().enumerate().zip(resolutions)
+    {
         let selector = index as u64;
-        let resolution = match resolver.resolve(selector, selection, &mut traces) {
+        traces.extend(traced);
+        let resolution = match resolution {
             Ok(resolution) => resolution,
             Err(error) => {
                 if !traces.is_empty() {

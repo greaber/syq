@@ -4003,6 +4003,17 @@ pub(crate) fn look_up_from<T: Sync, R: Send>(
     parallel_map_init_in(lookups, minimum, items, || (), |_, item| f(item))
 }
 
+/// `f` for each of `items`, in order, with what `init` gives for each thread's
+/// share, on the metadata pool as `look_up_from` does.
+pub(crate) fn share_from<T: Sync, R: Send, S>(
+    minimum: usize,
+    items: &[T],
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R> {
+    parallel_map_init_in(Parallelism::PoolForLookups, minimum, items, init, f)
+}
+
 /// `f`, which looks an item up, for each of `items`, in order. When that takes
 /// a while, the metadata pool does the rest.
 pub(crate) fn look_up_each<T: Send, R: Send>(

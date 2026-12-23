@@ -500,6 +500,30 @@ fn native_rm_overlapping_pinned_selections_are_idempotent() {
     assert!(!t.path("tree").exists());
 }
 
+/// Every named entry is held open until all have been found, but a directory
+/// that many are in only a few times, however many threads look them up.
+#[test]
+fn native_rm_of_many_names_needs_one_descriptor_for_each() {
+    let t = Tmp::new();
+    let mut names = Vec::new();
+    for index in 0..180 {
+        let directory = match index % 3 {
+            0 => format!("many/a/b/c{index}"),
+            _ => "one/a/b".to_owned(),
+        };
+        names.push(format!("{directory}/f{index}"));
+        write(&t.path(names.last().unwrap()), b"data");
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.arg("rm").args(&names).current_dir(t.path(""));
+    // 60 names have a directory of their own, and 120 are in one.
+    set_child_nofile_limit(&mut command, 2 * 60 + 120 + 30);
+    assert_output_ok(&command.run().unwrap());
+    for name in &names {
+        assert!(!t.path(name).exists(), "{name}");
+    }
+}
+
 #[test]
 fn native_rm_overlapping_dry_run_does_not_deduplicate() {
     let t = Tmp::new();

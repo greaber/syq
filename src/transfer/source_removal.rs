@@ -11,17 +11,24 @@
 //! reports an error, as rsync does for a file that changed. So does a file
 //! whose destination is the source file itself, reached by another name or
 //! through another view of the same storage (`same_file`).
+//!
+//! Where that takes a while, several threads do it, and what became of each
+//! file is still reported in the order of their paths. A thread keeps the
+//! directory it found one file in open for the next ones there.
 
 use super::Opts;
+use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
 use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
-use crate::rooted::{RelativePath, Root};
+use crate::rooted::{RelativePath, Root, RootMetadata};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
-use std::ffi::CString;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// How many files are removed before what became of them is reported. A
+/// directory's descriptor is not kept for longer than that either.
+const ROUND: usize = 4096;
 
 /// The source files a copy settled, and the source directories to remove
 /// them from.
@@ -35,7 +42,7 @@ pub(crate) struct SourceRemovals {
 /// parent.
 struct PinnedRoot {
     id: RegisteredRootId,
-    root: Root,
+    root: Arc<Root>,
 }
 
 /// A source file the copy settled, as it was when the copy read it.
@@ -69,7 +76,8 @@ impl SourceRemovals {
             roots.push(PinnedRoot {
                 id: registered.selection.root(),
                 root: Root::from_directory(directory)
-                    .context("pin a source directory for removal")?,
+                    .context("pin a source directory for removal")?
+                    .into(),
             });
         }
         if self.roots.set(roots).is_err() {
@@ -141,36 +149,56 @@ impl Opts {
         settled.sort_by(|a, b| a.path.cmp(&b.path));
         settled.dedup_by(|later, earlier| later.path == earlier.path);
         let roots = removals.roots.get().map(Vec::as_slice).unwrap_or_default();
-        for file in settled {
-            let shown = crate::output::display_name(&file.path);
-            let result = if file.same_file {
-                Err(Refusal::SameFile)
-            } else {
-                match roots.iter().find(|root| root.id == file.source.root()) {
-                    Some(pinned) => remove(&pinned.root, &file),
-                    None => Err(Refusal::Io(io::Error::other(
-                        "its source directory was not pinned",
-                    ))),
-                }
-            };
-            match result {
-                Ok(()) => {
-                    if self.verbose > 1 {
-                        progress.println(&format!("removed source {shown}"));
+        for files in settled.chunks(ROUND) {
+            for (file, result) in files.iter().zip(remove_all(roots, files)) {
+                let shown = crate::output::display_name(&file.path);
+                match result {
+                    Ok(()) => {
+                        if self.verbose > 1 {
+                            progress.println(&format!("removed source {shown}"));
+                        }
                     }
-                }
-                Err(Refusal::Changed) => progress.error(&format!(
-                    "syq: not removing source {shown}: it changed after it was copied"
-                )),
-                Err(Refusal::SameFile) => progress.error(&format!(
-                    "syq: not removing source {shown}: the destination is the same file"
-                )),
-                Err(Refusal::Io(error)) => {
-                    progress.error(&format!("syq: remove source {shown}: {error}"))
+                    Err(Refusal::Changed) => progress.error(&format!(
+                        "syq: not removing source {shown}: it changed after it was copied"
+                    )),
+                    Err(Refusal::SameFile) => progress.error(&format!(
+                        "syq: not removing source {shown}: the destination is the same file"
+                    )),
+                    Err(Refusal::Io(error)) => {
+                        progress.error(&format!("syq: remove source {shown}: {error}"))
+                    }
                 }
             }
         }
     }
+}
+
+/// Remove `files` from the directories they were read from, and say what
+/// became of each, in order. If two of them are one entry, by paths spelled
+/// differently, either can be the one that is no longer there.
+fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal>> {
+    let network = roots.iter().any(|root| root.root.on_network_file_system());
+    let minimum = crate::fsops::parallel_minimum(network);
+    let remove = |batch: &mut DirectoryBatch, file: &Settled| {
+        if file.same_file {
+            return Err(Refusal::SameFile);
+        }
+        match roots.iter().find(|root| root.id == file.source.root()) {
+            Some(pinned) => remove(batch, &pinned.root, file),
+            None => Err(Refusal::Io(io::Error::other(
+                "its source directory was not pinned",
+            ))),
+        }
+    };
+    let mut results = crate::fsops::share_from(minimum, files, DirectoryBatch::default, remove);
+    for (file, result) in files.iter().zip(&mut results) {
+        // Each thread holds a directory, so together they can need more
+        // descriptors than there are.
+        if matches!(result, Err(Refusal::Io(error)) if crate::resources::is_shortage(error)) {
+            *result = remove(&mut DirectoryBatch::default(), file);
+        }
+    }
+    results
 }
 
 /// Whether `destination`, as the destination's scan found it, is the
@@ -199,59 +227,39 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
     (destination_ino, destination.size()) == (ino, source.size()) && times_match
 }
 
+#[derive(Debug)]
 enum Refusal {
     Changed,
     SameFile,
     Io(io::Error),
 }
 
-impl From<io::Error> for Refusal {
-    fn from(error: io::Error) -> Self {
-        Refusal::Io(error)
+fn remove(batch: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Result<(), Refusal> {
+    let relative = RelativePath::new(file.source.relative())
+        .map_err(|_| Refusal::Io(io::ErrorKind::InvalidInput.into()))?;
+    let unchanged = |found: RootMetadata| {
+        found.is_file()
+            && (found.dev, found.ino, found.len) == (file.dev, file.ino, file.size)
+            && (found.mtime, found.mtime_nsec) == file.mtime
+    };
+    match batch.remove_if(root, &relative, file.size, unchanged) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Refusal::Changed),
+        Err(error) => Err(
+            match error
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+            {
+                // The directory the file is in is found beneath the pinned
+                // source directory and without following a symlink: one
+                // replaced by a symlink since the copy read it is a change.
+                Some(libc::ELOOP | libc::ENOTDIR) => Refusal::Changed,
+                Some(code) => Refusal::Io(io::Error::from_raw_os_error(code)),
+                None => Refusal::Io(io::Error::other(format!("{error:#}"))),
+            },
+        ),
     }
-}
-
-fn remove(root: &Root, file: &Settled) -> Result<(), Refusal> {
-    let invalid = |_| io::Error::from(io::ErrorKind::InvalidInput);
-    let relative = RelativePath::new(file.source.relative()).map_err(invalid)?;
-    let (_, name) = relative.leaf().map_err(invalid)?;
-    let name = CString::new(name).map_err(io::Error::from)?;
-    // The directory the file is in, beneath the pinned source directory and
-    // without following a symlink: a directory replaced by a symlink since
-    // the copy read it is a change.
-    let directory = root.parent_directory(&relative).map_err(|error| {
-        match error
-            .root_cause()
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::raw_os_error)
-        {
-            Some(libc::ELOOP | libc::ENOTDIR) => Refusal::Changed,
-            Some(code) => Refusal::Io(io::Error::from_raw_os_error(code)),
-            None => Refusal::Io(io::Error::other(format!("{error:#}"))),
-        }
-    })?;
-    // Check and remove the entry through the same directory descriptor, so
-    // only a rename within that directory can come between them.
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    crate::sys::retry_zero(|| unsafe {
-        libc::fstatat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    })?;
-    let stat = unsafe { stat.assume_init() };
-    let unchanged = stat.st_mode & libc::S_IFMT == libc::S_IFREG
-        && crate::sys::stat_dev(&stat) == file.dev
-        && stat.st_ino == file.ino
-        && stat.st_size as u64 == file.size
-        && (stat.st_mtime, stat.st_mtime_nsec as u32) == file.mtime;
-    if !unchanged {
-        return Err(Refusal::Changed);
-    }
-    crate::sys::retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) })?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -369,5 +377,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Files are removed by several threads, each still only as the copy read
+    /// it, and what became of them is told in their order.
+    #[test]
+    fn files_removed_together_are_each_checked_and_told_in_order() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let temp = crate::test_support::tempdir().unwrap();
+        let base = temp.path();
+        let id = |number: u64| serde_json::from_value::<RegisteredRootId>(number.into()).unwrap();
+        let root = || Arc::new(Root::open(base).unwrap());
+        let roots = [
+            PinnedRoot {
+                id: id(1),
+                root: root(),
+            },
+            PinnedRoot {
+                id: id(2),
+                root: root(),
+            },
+        ];
+        let mut files = Vec::new();
+        for index in 0..200 {
+            let relative = format!("d{}/f{index:03}", index / 40);
+            let path = base.join(&relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            // Some are too large to wait for others in their directory.
+            let size = if index % 10 == 0 { 200_000 } else { index };
+            std::fs::write(&path, vec![1; size]).unwrap();
+            let seen = std::fs::metadata(&path).unwrap();
+            files.push(Settled {
+                path: relative.clone().into_bytes(),
+                source: RegisteredPath::new(id(1 + index as u64 % 2), relative.into_bytes())
+                    .unwrap(),
+                dev: seen.dev(),
+                ino: seen.ino(),
+                size: seen.len(),
+                mtime: (seen.mtime(), seen.mtime_nsec() as u32),
+                same_file: index == 7,
+            });
+        }
+        let path = |index: usize| base.join(format!("d{}/f{index:03}", index / 40));
+        // One edited, one replaced by a file like it, one by a symlink to such
+        // a file, one gone, and a directory replaced by a symlink to itself.
+        std::fs::write(path(11), b"edited since the copy").unwrap();
+        let replace = |index: usize| {
+            let seen = std::fs::metadata(path(index)).unwrap();
+            std::fs::rename(path(index), base.join(format!("old{index}"))).unwrap();
+            let new = std::fs::File::create(path(index)).unwrap();
+            new.set_len(seen.len()).unwrap();
+            new.set_modified(seen.modified().unwrap()).unwrap();
+        };
+        replace(12);
+        std::fs::rename(path(13), base.join("old13")).unwrap();
+        symlink("../old13", path(13)).unwrap();
+        std::fs::remove_file(path(14)).unwrap();
+        std::fs::rename(base.join("d3"), base.join("moved")).unwrap();
+        symlink("moved", base.join("d3")).unwrap();
+        for network in [false, true] {
+            if network {
+                roots[0].root.assume_network_file_system_for_test();
+            }
+            let results = remove_all(&roots, &files);
+            assert_eq!(results.len(), files.len());
+            for (index, result) in results.iter().enumerate() {
+                let as_expected = match (index, result) {
+                    (7, Err(Refusal::SameFile)) => true,
+                    (11..=13 | 120..160, Err(Refusal::Changed)) => true,
+                    (7 | 11..=13 | 120..160, _) => false,
+                    // These were removed the first time, or had gone before.
+                    (_, Err(Refusal::Io(error))) => {
+                        (network || index == 14) && error.kind() == io::ErrorKind::NotFound
+                    }
+                    (_, Ok(())) => !network && index != 14,
+                    _ => false,
+                };
+                assert!(as_expected, "{network} {index}: {result:?}");
+            }
+        }
+        let left = |path: &str| std::fs::read_dir(base.join(path)).unwrap().count();
+        assert_eq!(
+            ["d0", "d1", "d2", "moved", "d4"].map(left),
+            [4, 0, 0, 40, 0]
+        );
+        assert_eq!(std::fs::read(path(11)).unwrap(), b"edited since the copy");
+        assert!(base.join("old12").exists() && base.join("old13").exists());
     }
 }
