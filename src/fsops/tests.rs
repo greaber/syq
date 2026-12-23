@@ -6078,6 +6078,43 @@ fn partial_cache_production_limits_stay_intact() {
 }
 
 #[test]
+fn partial_discovery_does_not_truncate_large_or_multi_buffer_directories() {
+    // Preserve coverage for the historical 256-entry candidate truncation
+    // boundary (255/256/257) and for multi-buffer directory reads (>64 KiB of
+    // dirents on Linux via getdents64) under the production cache limits.
+    let dir = crate::test_support::tempdir().unwrap();
+    let ops = destination_ops(dir.path());
+    let sizes = [255, 256, 257, 2048];
+    let mut total = 0;
+    for n in sizes {
+        let folder = dir.path().join(n.to_string());
+        fs::create_dir(&folder).unwrap();
+        for i in 0..n {
+            fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
+        }
+        let absent = ops
+            .destination_mutation_target(format!("{n}/absent").as_bytes())
+            .unwrap();
+        assert_eq!(
+            ops.descriptor_session.partials.contains(&absent),
+            Some(false)
+        );
+        for i in 0..n {
+            let target = ops
+                .destination_mutation_target(format!("{n}/f{i}").as_bytes())
+                .unwrap();
+            assert_eq!(
+                ops.candidate_partials(&target),
+                [format!("{n}/.f{i}.syq-tmp.abcdefghijklmnop").into_bytes()]
+            );
+        }
+        total += n;
+    }
+    assert_eq!(ops.descriptor_session.partials.scans(), sizes.len());
+    assert_eq!(ops.descriptor_session.partials.size(), (sizes.len(), total));
+}
+
+#[test]
 fn partial_cache_evicts_directories_without_truncating_discovery() {
     let dir = crate::test_support::tempdir().unwrap();
     let ops = destination_ops(dir.path());

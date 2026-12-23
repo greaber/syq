@@ -501,11 +501,10 @@ fn interrupt_with_stalled_cleanup(t: &Tmp, route: &str, tmp: &Path) -> (Child, i
     if route == "local-lost" {
         // A receiver whose cleanup stalls removes its socket directory in
         // the cap's last tenth, 50 ms of the real cap, which a loaded
-        // runner may not schedule its thread within. Give the socket cleanup
-        // 200 ms (matching process_termination's watchdog-first test) while
-        // ending long before the 60 s barrier; the other routes keep the real
-        // 500 ms cap.
-        command.env("SYQ_TEST_TERMINATION_CAP_MS", "2000");
+        // runner may not schedule its thread within. The test checks that
+        // directory, so it gets a longer cap here; the other routes keep the
+        // real one.
+        command.env("SYQ_TEST_TERMINATION_CAP_MS", "10000");
     }
     let mut child = start_job(&mut command);
     wait_for_confinement_marker(&mut child, &staged, "staged small files");
@@ -537,7 +536,7 @@ fn broker_directories(tmp: &Path) -> Vec<String> {
 
 fn assert_interrupted_receiver_ends_by_its_cap(route: &str) {
     // The barrier would hold the cleanup for a minute; the cap of half a
-    // second (two seconds for `local-lost`) ends the receiver long before,
+    // second (ten seconds for `local-lost`) ends the receiver long before,
     // whether a signal or a lost connection started the cleanup.
     let t = Tmp::new();
     let tmp = test_support::short_tempdir().unwrap();

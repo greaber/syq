@@ -2690,9 +2690,9 @@ fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
     for name in &list {
         write(&t.path(&format!("src/{name}")), name.as_bytes());
     }
-    // Exceeds the 4 MiB small-file batch limit; at 4 MiB/s (twelve 512 KiB
-    // requests over ~1.5 s), the worker's own login is ready well before the
-    // copy ends.
+    // Exceeds the 4 MiB small-file batch limit; transport-paced remote SSH
+    // transfers it in 1 MiB adaptive ranges, taking ~3 s at 2 MiB/s so the
+    // worker's own login finishes well before the copy ends.
     let large = prng(6 << 20, 9124);
     write(&t.path("src/large"), &large);
     list.push("large".into());
@@ -2701,7 +2701,7 @@ fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
         &fake_ssh(&t),
         &list,
         true,
-        &["--resource-limits", "bandwidth=4M"],
+        &["--resource-limits", "bandwidth=2M"],
     );
     assert_eq!(read(&t.path("dst/large")), large);
     assert_eq!(read(&t.path("dst/f4095")), b"f4095");
@@ -2769,7 +2769,7 @@ exec '{}' "$@"
         &ssh,
         &list,
         true,
-        &["--resource-limits", "bandwidth=4M"],
+        &["--resource-limits", "bandwidth=2M"],
     );
     assert_eq!(read(&t.path("dst/large")), large);
     assert_eq!(read(&t.path("dst/f4095")), b"f4095");
@@ -4695,7 +4695,10 @@ fn assert_lost_finalize_reply_in_place(mode: &str, existing: bool, tcp: bool, pu
     for name in ["a", "b"] {
         write(&t.path(&format!("src/{name}")), &data);
         if existing {
-            write(&t.path(&format!("dst/{name}")), &prng(data.len(), 11));
+            let dst = t.path(&format!("dst/{name}"));
+            write(&dst, &prng(data.len(), 11));
+            // Backdate mtime so equal-size updates cannot match src on coarse clocks.
+            set_mtime(&dst, 1);
         }
     }
     let marker = t.path("drop-finalize-once");

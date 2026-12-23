@@ -402,15 +402,11 @@ mod integration_tests {
         use crate::progress::Progress;
         use std::net::{TcpListener, TcpStream};
 
-        // Two steady readings take 1.0 s; keep ample headroom before a full
-        // sample completes while still shortening wall-clock waits.
-        let sample = Duration::from_millis(1800);
         struct Copy {
             sched: Arc<Sched>,
             gate: Arc<Gate>,
             progress: Arc<Progress>,
             start: Instant,
-            sample: Duration,
             scores: Mutex<Vec<usize>>,
         }
         impl Meter for Copy {
@@ -436,25 +432,24 @@ mod integration_tests {
             }
             fn sample_congestion(&self, n: usize) -> Option<CongestionSignal> {
                 self.scores.lock().unwrap().push(n);
-                if n == 4 || self.start.elapsed() >= self.sample {
+                if n == 4 || self.start.elapsed() >= SAMPLE {
                     self.sched.abort();
                 }
                 self.progress.sample_congestion(n)
             }
         }
 
-        // At 8 MiB/s, 36 MiB is 4.5 s of work: above a 2-sample ready probe
-        // (3.6 s) so an immediate doubling is admitted, and below an ordinary
-        // 3-sample probe (5.4 s).
+        // At the initial rate six seconds are left. That admits an
+        // immediate doubling, but excludes an ordinary 7.5-second probe.
         let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
         for i in 0..files {
             sched.push_file(crate::sched::tests::test_job(
                 format!("file{i}").as_bytes(),
-                (36 << 20) / files - FILE_CREDIT,
+                (48 << 20) / files - FILE_CREDIT,
             ));
         }
         sched.scan_done();
-        assert_eq!(sched.work_left_for(4, 36 << 20, FILE_CREDIT), files == 16);
+        assert_eq!(sched.work_left_for(4, 48 << 20, FILE_CREDIT), files == 16);
         let progress = Progress::new(false, false, None);
         let _receiver = tcp.then(|| {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -474,7 +469,6 @@ mod integration_tests {
             gate: gate.clone(),
             progress,
             start: Instant::now(),
-            sample,
             scores: Mutex::new(Vec::new()),
         });
         let policy = run_with_interval(
@@ -483,7 +477,7 @@ mod integration_tests {
             sched,
             copy.clone(),
             |_| panic!("opening another connection before evaluating the probe"),
-            sample,
+            SAMPLE,
         );
         assert_eq!(policy.peak, if double { 4 } else { 2 });
         assert_eq!(
