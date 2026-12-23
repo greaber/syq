@@ -2777,16 +2777,18 @@ impl Planner<'_> {
         }
         before_apply();
         // Nothing is looked up in a new or empty destination. But where names
-        // only differ in case, a later one may be there by then, unless this is
-        // a preview.
+        // count as one, a later one may be there by then, unless this is a
+        // preview. What the contents of a directory bring is not compared, so
+        // next to them new files count as well.
         if self.destination_children_known_missing && !self.opts.dry_run {
+            let contents = buffered.iter().any(|batch| batch.name.is_empty());
             let mut names = std::collections::HashMap::new();
             let mut named = buffered.iter().filter(|batch| {
                 batch.starts_named_source() && batch.destinations().next().is_some()
             });
             self.destination_children_known_missing = named.all(|batch| {
-                spelling(&batch.name)
-                    .is_none_or(|name| is_another(&mut names, name, batch.is_named_file()))
+                let new_file = batch.is_named_file() && !contents;
+                spelling(&batch.name).is_none_or(|name| is_another(&mut names, name, new_file))
             });
         }
         // Rather than remove a source because of a wrong number, go by names.

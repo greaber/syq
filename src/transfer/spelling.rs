@@ -46,7 +46,9 @@ pub(super) fn spelling(name: &[u8]) -> Option<PathBytes> {
     // For HFS+ the old Georgian capitals are those of the letters in use
     // today. Unicode has other small letters for them, and other capitals.
     let georgian = |letter: char| match letter {
-        '\u{2d00}'..='\u{2d2d}' => char::from_u32(letter as u32 - 0x2d00 + 0x10d0),
+        '\u{2d00}'..='\u{2d25}' | '\u{2d27}' | '\u{2d2d}' => {
+            char::from_u32(letter as u32 - 0x2d00 + 0x10d0)
+        }
         _ => Some(letter),
     };
     let folded = decomposed

@@ -2970,3 +2970,59 @@ fn exact_placement_onto_a_read_only_directory_is_named_in_previews() {
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert_eq!(stderr_of(&out).matches(&note).count(), 1, "{out:?}");
 }
+
+/// Sources whose names are one for the destination find what those before
+/// them left there, also if it was empty, and in no other order. The names
+/// differ in case, or in the order of marks of which one becomes a letter.
+#[cfg(target_os = "linux")]
+#[test]
+fn sources_with_one_name_find_each_other_where_case_is_ignored() {
+    let t = Tmp::new();
+    let script = r#"
+        mkdir folded && mount -t tmpfs -o casefold tmpfs folded && chattr +F folded &&
+            cd folded && : >x && [ -e X ] || { echo unsupported; exit 0; }
+        fresh() {
+            rm -rf ../s out; mkdir -p ../s/1 ../s/2 ../s/contents out
+            [ $1 = empty ] || : >out/other
+        }
+        copy() { "$syq" cp -q --no-progress --copy-if "$@" --into out || echo failed; }
+        for state in empty filled; do
+            for other in PHOTO "$5"; do
+                fresh $state; ln -s first "../s/contents/$other"
+                echo 1 >../s/1/Photo; echo 2 >../s/2/photo
+                [ "$other" = PHOTO ] || { rm ../s/?/*; echo 1 >"../s/1/$3"; echo 2 >"../s/2/$4"; }
+                copy 'not dst.exists' --srcs-in ../s/contents ../s/1/* ../s/2/*
+                readlink "out/$other"
+            done
+            fresh $state; echo 1 >../s/1/Photo; mkdir ../s/2/photo
+            copy dst.exists ../s/1/Photo ../s/2/photo; [ -d out/Photo ] && echo directory
+            fresh $state; mkdir "../s/1/$3" "../s/2/$4"
+            ln -s first "../s/1/$3/link"; ln -s second "../s/2/$4/link"
+            copy 'not dst.exists' "../s/1/$3" "../s/2/$4"; readlink "out/$4/link"
+        done
+    "#;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(format!("syq=$2; {script}"))
+        .args(["sh", "", env!("CARGO_BIN_EXE_syq")])
+        .args([
+            "\u{1fb3}\u{363}",
+            "\u{3b1}\u{3b9}\u{363}",
+            "\u{1fbc}\u{363}",
+        ])
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if stdout.is_empty() || stdout == "unsupported\n" {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    let expected = "first\nfirst\ndirectory\nfirst\n".repeat(2);
+    assert_eq!(stdout, expected, "{output:?}");
+}
