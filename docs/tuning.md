@@ -50,6 +50,11 @@ Syq adds workers while that makes a copy clearly faster. When it copies
 small files from slow storage, such as a network mount, to a disk of
 the same machine, it can reach 256 workers within a second or two.
 
+On a network mount, changes to one directory happen one after another. So
+when syq copies small files there, its workers spread over the directories.
+Thousands of files in a single directory take much longer than the same
+files in several, and more workers don't help.
+
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow
 receivers, use `--resource-limits workers=N`. Manual transfer settings
