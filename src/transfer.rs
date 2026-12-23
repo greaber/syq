@@ -1859,8 +1859,9 @@ fn small_blocks(
 const OFFERED_CONTENT_BYTES: u64 = 12 << 10;
 
 /// Offer source metadata during receiver configuration, then read and send
-/// only requested payloads, or offer very small files with their contents. The same control session retains the destination
-/// and publishes through the ordinary staged path, without data workers.
+/// only requested payloads, or offer very small files with their contents.
+/// The same control session retains the destination and publishes through the
+/// ordinary staged path, without data workers.
 #[allow(clippy::too_many_arguments)]
 fn attempt_small_copy(
     args: &Args,
