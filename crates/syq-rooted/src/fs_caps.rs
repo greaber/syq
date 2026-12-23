@@ -268,6 +268,12 @@ pub struct TypeFacts {
     /// process's atomic write and returns 0. Set it for each type by name,
     /// never through a shared base: overlayfs shares one with them.
     pub quiet_close: bool,
+    /// Listing a directory gives each entry the inode number that `stat`
+    /// reports for it, except at a mount point, where it is that of what the
+    /// mount covers and `stat` reports another device. FUSE servers can make
+    /// numbers up, SMB can stop using the server's, and overlayfs can list
+    /// others when its layers are on different filesystems.
+    pub listed_inodes: bool,
 }
 
 /// A filesystem type syq knows nothing about.
@@ -287,6 +293,7 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     direct_io_tested: false,
     bounds_replacement: true,
     quiet_close: false,
+    listed_inodes: false,
 };
 
 /// A filesystem whose rename handler refuses the flags it lacks, with
@@ -378,6 +385,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         measured_local_source: true,
         direct_io_tested: true,
         quiet_close: true,
+        listed_inodes: true,
         ..LOCAL_TYPE
     },
     // xfs_vn_rename. XFS frees inodes per allocation group and replaces
@@ -390,6 +398,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         direct_io_tested: true,
         bounds_replacement: false,
         quiet_close: true,
+        listed_inodes: true,
         ..LOCAL_TYPE
     },
     // btrfs_rename2
@@ -397,6 +406,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: BTRFS_SUPER_MAGIC,
         kind: "btrfs",
         quiet_close: true,
+        listed_inodes: true,
         ..LOCAL_TYPE
     },
     // shmem_rename2
@@ -405,6 +415,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         kind: "tmpfs",
         local_userspace_copy: true,
         quiet_close: true,
+        listed_inodes: true,
         ..LOCAL_TYPE
     },
     // ovl_rename_start
@@ -420,6 +431,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         kind: "zfs",
         serialized_writes: false,
         quiet_close: true,
+        listed_inodes: true,
         ..LOCAL_TYPE
     },
     TypeFacts {
@@ -427,6 +439,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         kind: "f2fs",
         leases_show_writers: false,
         quiet_close: true,
+        listed_inodes: true,
         ..LOCAL_TYPE
     },
     TypeFacts {
@@ -488,6 +501,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: NFS_SUPER_MAGIC,
         kind: "nfs",
         links: Links::TrustedWithout(b"nocto"),
+        listed_inodes: true,
         ..NETWORK_WITHOUT_RENAME_FLAGS
     },
     of_type(CIFS_SUPER_MAGIC, SMB_TYPE),
@@ -1629,6 +1643,22 @@ mod tests {
             _ => return false,
         };
         linux_profile(file_system_type, &file, FileSystemKey::Device(0)).symlink_times
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_types_known_to_list_real_inode_numbers_are_trusted_to() {
+        let mut trusted: Vec<_> = KNOWN_TYPES
+            .iter()
+            .filter(|facts| facts.listed_inodes)
+            .map(|facts| facts.kind)
+            .collect();
+        trusted.sort();
+        assert_eq!(
+            trusted,
+            ["btrfs", "ext", "f2fs", "nfs", "tmpfs", "xfs", "zfs"]
+        );
+        assert!(!type_facts(0x1234_5678).listed_inodes);
     }
 
     #[cfg(target_os = "linux")]

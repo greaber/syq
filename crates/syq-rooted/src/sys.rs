@@ -257,7 +257,7 @@ pub(crate) fn visit_directory_names(
     directory: File,
     mut visit: impl FnMut(&[u8]),
 ) -> io::Result<()> {
-    let each = |name: &[u8], _| {
+    let each = |name: &[u8], _, _| {
         visit(name);
         true
     };
@@ -265,6 +265,25 @@ pub(crate) fn visit_directory_names(
     return read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, each);
     #[cfg(not(target_os = "linux"))]
     read_directory_entries_until(directory, each)
+}
+
+/// Visit each entry but `.` and `..` with what the listing itself says of it:
+/// its name, its file type (`MODE_*` bits, if known) and its inode number.
+/// That number is the one `stat` reports only where the filesystem's type
+/// says so, and at a mount point it is that of the entry beneath the mount.
+/// Reads on from `directory`'s offset, which it moves.
+pub fn visit_directory_entries(
+    directory: &File,
+    mut visit: impl FnMut(&[u8], Option<u32>, u64),
+) -> io::Result<()> {
+    let each = |name: &[u8], file_type, ino| {
+        visit(name, file_type, ino);
+        true
+    };
+    #[cfg(target_os = "linux")]
+    return read_directory_in_steps(directory, DIRECTORY_READ_BUFFER, each);
+    #[cfg(not(target_os = "linux"))]
+    read_directory_entries_until(directory.try_clone()?, each)
 }
 
 /// Entry names and optional `d_type` file types of a directory, without `.`
@@ -279,7 +298,7 @@ pub(crate) fn directory_entries_up_to(
     most: usize,
 ) -> io::Result<Option<Vec<DirectoryEntry>>> {
     let mut entries = Vec::new();
-    let each = |name: &[u8], file_type| {
+    let each = |name: &[u8], file_type, _| {
         entries.push(DirectoryEntry {
             name: name.to_vec(),
             file_type,
@@ -320,7 +339,7 @@ pub(crate) fn add_directory_entries(
     }
     let mut buffer = vec![0u8; DIRECTORY_READ_BUFFER];
     while entries.len() < most {
-        let more = read_directory_step(directory, &mut buffer, &mut |name, file_type| {
+        let more = read_directory_step(directory, &mut buffer, &mut |name, file_type, _| {
             entries.push(DirectoryEntry {
                 name: name.to_vec(),
                 file_type,
@@ -743,7 +762,7 @@ fn parse_getattrlistbulk_buffer(
 /// than the first one. Takes over `directory` like [`directory_names`].
 pub fn directory_is_empty(directory: File) -> io::Result<bool> {
     let mut empty = true;
-    let stop = |_: &[u8], _: Option<u32>| {
+    let stop = |_: &[u8], _: Option<u32>, _: u64| {
         empty = false;
         false
     };
@@ -763,7 +782,7 @@ pub fn directory_is_empty(directory: File) -> io::Result<bool> {
 pub fn walk_directory_entries(directory: File, limit: usize) -> io::Result<bool> {
     let mut buffer = vec![0u8; limit.saturating_mul(32).clamp(8 << 10, 16 << 20)];
     let mut seen = 0;
-    let may_have_more = read_directory_step(&directory, &mut buffer, &mut |_, _| {
+    let may_have_more = read_directory_step(&directory, &mut buffer, &mut |_, _, _| {
         seen += 1;
         seen < limit
     })?;
@@ -789,7 +808,7 @@ pub fn walk_directory_entries(directory: File, limit: usize) -> io::Result<bool>
 fn read_directory_in_steps(
     directory: &File,
     step: usize,
-    mut each: impl FnMut(&[u8], Option<u32>) -> bool,
+    mut each: impl FnMut(&[u8], Option<u32>, u64) -> bool,
 ) -> io::Result<()> {
     let mut buffer = vec![0u8; step];
     while read_directory_step(directory, &mut buffer, &mut each)? {}
@@ -804,7 +823,7 @@ fn read_directory_in_steps(
 fn read_directory_step(
     directory: &File,
     buffer: &mut [u8],
-    each: &mut impl FnMut(&[u8], Option<u32>) -> bool,
+    each: &mut impl FnMut(&[u8], Option<u32>, u64) -> bool,
 ) -> io::Result<bool> {
     let read = loop {
         let read = unsafe {
@@ -842,13 +861,14 @@ fn read_directory_step(
             break;
         }
         let file_type = dirent_file_type(buffer[offset + 18]);
+        let ino = u64::from_ne_bytes(buffer[offset..offset + 8].try_into().unwrap());
         let field = &buffer[offset + 19..offset + length];
         let name = &field[..field
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(field.len())];
         offset += length;
-        if name != b"." && name != b".." && !each(name, file_type) {
+        if name != b"." && name != b".." && !each(name, file_type, ino) {
             return Ok(false);
         }
     }
@@ -860,7 +880,7 @@ fn read_directory_step(
 #[cfg(not(target_os = "linux"))]
 fn read_directory_entries_until(
     directory: File,
-    mut each: impl FnMut(&[u8], Option<u32>) -> bool,
+    mut each: impl FnMut(&[u8], Option<u32>, u64) -> bool,
 ) -> io::Result<()> {
     struct DirectoryStream(*mut libc::DIR);
     impl Drop for DirectoryStream {
@@ -892,7 +912,9 @@ fn read_directory_entries_until(
         let file_type = dirent_file_type(unsafe { (*entry).d_type });
         #[cfg(not(target_os = "macos"))]
         let file_type = None;
-        if name != b"." && name != b".." && !each(name, file_type) {
+        let ino = unsafe { (*entry).d_ino };
+        #[allow(clippy::unnecessary_cast)]
+        if name != b"." && name != b".." && !each(name, file_type, ino as u64) {
             break;
         }
     }
@@ -982,7 +1004,7 @@ mod tests {
         let empty = crate::test_support::tempdir().unwrap();
         assert!(directory_is_empty(File::open(empty.path()).unwrap()).unwrap());
         let mut names = Vec::new();
-        read_directory_in_steps(&open(), 8 << 10, |name, _| {
+        read_directory_in_steps(&open(), 8 << 10, |name, _, _| {
             names.push(name.to_vec());
             true
         })
@@ -1010,7 +1032,7 @@ mod tests {
         File::create(&file).unwrap();
         let opened = File::open(&path).unwrap();
         let mut names = Vec::new();
-        read_directory_in_steps(&opened, DIRECTORY_READ_BUFFER, |name, _| {
+        read_directory_in_steps(&opened, DIRECTORY_READ_BUFFER, |name, _, _| {
             names.push(name.to_vec());
             std::fs::remove_file(&file).unwrap();
             std::fs::remove_dir(&path).unwrap();
