@@ -24,7 +24,7 @@
 //! - How long the service takes shows from the first checks and the first uploads, which do
 //!   not wait in line. A usual one takes as long as half of them do at most, or longer if
 //!   fewer are answered yet. Some services answer a few of them much sooner than most. How
-//!   many of each kind have been sent tells what a usual request is.
+//!   many of each kind were sent last tells what a usual request is.
 //! - A service may refuse too many. So the limit stops at `MOST` for as long as an
 //!   answer usually takes, and goes on if none has been refused.
 //! - If as many as fit are in flight, and half of those that are sent then still take no
@@ -76,8 +76,9 @@ const SURE: (f64, f64) = (0.0006, 0.0003);
 const SLOW: f64 = 3.0;
 /// If fewer of the requests upload something, most files are only checked.
 const FEW: f64 = 0.2;
-/// How many requests show how long those take now that are sent, compared to the first ones.
-/// There is room for more if half of them take no more than this much longer.
+/// How many requests show what those are like that are sent now, and how long they take,
+/// compared to the first ones. There is room for more if half of them take no more than this
+/// much longer.
 const ENOUGH: usize = 128;
 const VARIES: f64 = 0.1;
 /// The next step if there is room.
@@ -98,8 +99,12 @@ pub(super) struct Opening {
     costs: Option<(f64, f64)>,
     checks: Kind,
     uploads: Kind,
-    /// The most requests in flight for which answers have shown that there is room.
+    /// The part of the last requests that upload something.
+    part: f64,
+    /// The most requests in flight for which answers have shown that there is room. And how
+    /// many times as many are known to fit as going by their costs.
     shown: f64,
+    more: f64,
     /// How many times in a row answers have taken much longer than all this explains.
     over: usize,
 }
@@ -199,7 +204,9 @@ impl Opening {
             costs: None,
             checks: Kind::default(),
             uploads: Kind::default(),
+            part: 1.0,
             shown: 0.0,
+            more: 1.0,
             over: 0,
         }
     }
@@ -217,16 +224,12 @@ impl Opening {
         (before, changed, most): (usize, Instant, usize),
         cost: Option<Cost>,
     ) -> usize {
-        // What a usual request is like, going by how many of them upload something.
-        let (checks, uploads) = (self.checks.sent, self.uploads.sent);
-        let part = match checks + uploads {
-            0 => 1.0,
-            all => uploads as f64 / all as f64,
-        };
-        let usual = |check: f64, upload: f64| check + part * (upload - check);
+        // What a usual request is like now.
+        let part = self.part;
+        let usual = |(check, upload): (f64, f64)| check + part * (upload - check);
         let wait = |kind: &Kind| kind.first.half(now).0.max(self.round);
-        let wait = usual(wait(&self.checks), wait(&self.uploads));
-        let Some((check, upload)) = self.costs else {
+        let wait = usual((wait(&self.checks), wait(&self.uploads)));
+        let Some(costs) = self.costs else {
             let Some(Cost { path, spaced, all }) = cost else {
                 return before;
             };
@@ -243,8 +246,9 @@ impl Opening {
             self.costs = all.map(costs);
             // If some connections get lost, this is known late, and answers may take longer
             // already.
-            let (check, upload) = costs(all.unwrap_or(path).min(SLOW * path));
-            let start = (self.round / usual(check, upload)) as usize;
+            let least = usual(costs(all.unwrap_or(path).min(SLOW * path)));
+            let start = (self.round / least) as usize;
+            self.more = self.costs.map_or(1.0, |costs| usual(costs) / least);
             self.look_anew();
             return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
         };
@@ -258,9 +262,9 @@ impl Opening {
         if left * wait <= 2.0 * self.round * limit {
             return before;
         }
-        let request = usual(check, upload);
+        let request = usual(costs);
         // One more request needs another connection, which costs about as much as a check.
-        let (fit, step) = (wait / request, STEP.as_secs_f64() / (check + request));
+        let (fit, step) = (wait / request, STEP.as_secs_f64() / (costs.0 + request));
         let goal = fit.min(MOST).max(self.shown);
         let after = most.min(goal.min(limit + step.max(1.0)) as usize);
         if after > before {
@@ -274,15 +278,26 @@ impl Opening {
         self.shown = self.shown.max(fit);
         let (first, last) = (ends.first.half(now), ends.last.half(now));
         if let ((usual, true), (took, true)) = (first, last) {
+            self.look_anew();
+            // Uploads may have come before, of which more fit than of checks. The limit goes
+            // back to as many as are known to fit now, once others wait in line.
+            let known = (self.more * fit).max(LEAST as f64);
+            if limit > MORE * known {
+                if took <= LONGER * usual {
+                    return before;
+                }
+                self.shown = 0.0;
+                return known as usize;
+            }
             // As many as before the last step have shown to fit. That one may have held these
             // up for a moment.
-            let room = fit.max(self.shown / MORE);
+            let room = fit * (self.more / MORE).max(1.0);
             let over = took > LONGER * usual * (limit / room).max(1.0);
             self.over = if over { self.over + 1 } else { 0 };
             if took <= (1.0 + VARIES) * usual {
                 self.shown = self.shown.max(MORE * limit);
+                self.more = self.more.max(MORE * limit / fit);
             }
-            self.look_anew();
         }
         before
     }
@@ -294,8 +309,10 @@ impl Opening {
     }
     /// A request is sent at `at` that `checks` a file, or else uploads one.
     fn sent(&mut self, at: Instant, checks: bool) -> Sent {
+        self.kind(checks).sent += 1;
+        let all = (self.checks.sent + self.uploads.sent).min(ENOUGH) as f64;
+        self.part += (f64::from(u8::from(!checks)) - self.part) / all;
         let kind = self.kind(checks);
-        kind.sent += 1;
         Sent {
             at,
             checks,

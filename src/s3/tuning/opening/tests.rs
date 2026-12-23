@@ -39,6 +39,8 @@ enum Needs {
     Upload,
     CheckAndUpload,
     Check,
+    /// So many files are only checked, then as many are uploaded, and so on.
+    InTurn(usize),
 }
 use Needs::*;
 /// What everything has to pass one after another.
@@ -111,7 +113,12 @@ async fn upload(budget: &Arc<Budget>, files: usize, service: Service) -> f64 {
                 }
             };
             tokio::spawn(async move {
-                if service.needs != Upload {
+                let needs = match service.needs {
+                    InTurn(files) if file / files % 2 == 0 => Check,
+                    InTurn(_) => Upload,
+                    needs => needs,
+                };
+                if needs != Upload {
                     let permit = budget.acquire().await;
                     let check = || async {
                         send(service.cost, 0.01).await;
@@ -119,7 +126,7 @@ async fn upload(budget: &Arc<Budget>, files: usize, service: Service) -> f64 {
                     };
                     permit.check(check).await.unwrap();
                 }
-                if service.needs != Check {
+                if needs != Check {
                     let permit = budget.acquire().await;
                     let sent = permit.upload(SIZE, None, |_| async {
                         send(service.request, answer).await;
@@ -170,6 +177,9 @@ const STEADY: (bool, Needs) = (false, Upload);
 const VARIES: (bool, Needs) = (true, Upload);
 const CHECKED: (bool, Needs) = (false, CheckAndUpload);
 const ONLY_CHECKED: (bool, Needs) = (false, Check);
+/// Uploads take longer than all the checks before them, or many of both come in turn.
+const FIRST_CHECKED: (bool, Needs) = (false, InTurn(20_000));
+const IN_TURN: (bool, Needs) = (false, InTurn(2000));
 
 /// No fixed number of requests is much faster, however far away the service is, how
 /// long it takes for a file, and how slow the path is.
@@ -214,6 +224,11 @@ async fn as_many_tiny_uploads_as_fit_are_in_flight() {
         (20_000, 0.03, 0.01, ONLY_CHECKED, free, 1.1),
         (20_000, 0.1, 0.01, ONLY_CHECKED, free, 1.2),
         (2000, 0.03, 0.01, ONLY_CHECKED, slower, 1.3),
+        (24_000, 0.03, 0.3, FIRST_CHECKED, free, 1.3),
+        (24_000, 0.03, 0.3, FIRST_CHECKED, slower, 1.1),
+        (12_000, 0.03, 0.1, IN_TURN, free, 1.2),
+        (12_000, 0.03, 0.3, IN_TURN, slower, 1.1),
+        (6000, 0.03, 0.3, IN_TURN, slowest, 1.1),
         // A queue with little room.
         (2000, 0.03, 0.01, STEADY, path(0.0004, 0.03), 1.1),
         (2000, 0.03, 0.01, STEADY, upward(0.0004, 0.05), 1.1),
@@ -281,6 +296,17 @@ async fn long_copies_recover_from_a_wrong_start() {
         let took = open(files, FREE, 4.0 * COST).await;
         assert!(took <= most * best, "{files}: {took} {best}");
     }
+    // Also on a slow path, where fewer seem to fit than start.
+    let service = Service {
+        cost: 0.00036,
+        request: 0.00045,
+        queue: 0.1,
+        ..FREE
+    };
+    let budget = new_budget(Some(128), None);
+    let best = upload(&budget, 8000, service).await;
+    let took = open(8000, service, 4.0 * service.cost).await;
+    assert!(took <= 1.2 * best, "{took} {best}");
     // Also if some answers take much longer than others.
     let service = Service {
         answer: 0.1,
@@ -512,31 +538,36 @@ fn the_number_follows_from_what_is_left_and_the_first_answers() {
 }
 
 /// A check costs less than most uploads, and may be answered sooner. What a usual request is
-/// like follows from how many of each have been sent.
+/// like follows from how many of each have been sent last.
 #[test]
 fn the_number_follows_from_what_the_requests_are() {
-    let limit = |size, path, (checks, uploads), usual: Option<(f64, f64)>| {
-        let mut opening = Opening::new(100_000, size, Duration::from_millis(400));
+    let limit = |sent: &[(usize, bool)], usual: Option<(f64, f64)>| {
+        let mut opening = Opening::new(100_000, 7500, Duration::from_millis(400));
         let began = opening.began;
-        (0..checks).for_each(|_| _ = opening.sent(began, true));
-        (0..uploads).for_each(|_| _ = opening.sent(began, false));
+        for (count, checks) in sent {
+            (0..*count).for_each(|_| _ = opening.sent(began, *checks));
+        }
         if let Some((check, upload)) = usual {
             took(&mut opening.checks.first, began, &[check]);
             took(&mut opening.uploads.first, began, &[upload]);
         }
-        opening.next(began, (LEAST, began, 4096), told(path, 0.001));
+        opening.next(began, (LEAST, began, 4096), told(0.001, 0.001));
         let step = |limit, _| opening.next(began, (limit, began, 4096), None);
         (0..1000).fold(LEAST, step)
     };
     // None has been sent, or only uploads, or only checks, or half of each.
-    let unknown = None;
-    let sent = |checks, uploads| limit(7500, 0.001, (checks, uploads), unknown);
-    assert_eq!((sent(0, 0), sent(0, 99), sent(99, 0)), (200, 200, 400));
-    assert_eq!(sent(99, 99), 266);
+    let (uploads, checks) = ([(99, false)], [(99, true)]);
+    let half = [(1, true), (1, false)].repeat(99);
+    let sent = |sent: &[_]| limit(sent, None);
+    assert_eq!((sent(&[]), sent(&uploads), sent(&checks)), (200, 200, 400));
+    assert_eq!(sent(&half), 266);
     // Uploads take 1.6 seconds, and checks no less than a round trip.
-    let known = Some((0.1, 1.6));
-    let sent = |checks, uploads| limit(7500, 0.001, (checks, uploads), known);
-    assert_eq!((sent(0, 99), sent(99, 0), sent(99, 99)), (800, 400, 666));
+    let sent = |sent: &[_]| limit(sent, Some((0.1, 1.6)));
+    assert_eq!((sent(&uploads), sent(&checks)), (800, 400));
+    assert_eq!(sent(&half) / 10, 66);
+    // How many there were of the other kind before does not matter.
+    assert_eq!(sent(&[(9000, true), (1000, false)]) / 10, 79);
+    assert_eq!(sent(&[(9000, false), (1000, true)]) / 10, 40);
     // An upload costs no less than a connection, however small it is. How large it is does
     // not matter if something else than the path may have held the connections up.
     let fits = |size, path, cost, spaced| {
@@ -603,7 +634,7 @@ fn the_number_grows_while_answers_take_no_longer() {
     let some = |steps: &[&[f64]]| limit(steps, 10_000, 0.0002, 200);
     assert_eq!((some(&[&[0.04]]), some(&[&[0.04], &[0.04]])), (250, 312));
     // A connection costs something in any case.
-    assert_eq!(limit(&[&[0.04]], 10_000, 0.0, 4000), 4096);
+    assert_eq!(limit(&[&[0.04]], 10_000, 0.0, 1000), 1250);
     // A path that is full takes longer. Later ones are compared with the first ones, also if
     // others were faster in between.
     assert_eq!((some(&[&[0.043]]), some(&[&[0.045]])), (250, 200));
@@ -653,32 +684,60 @@ fn answers_that_take_much_longer_end_it() {
             let seconds = Vec::from_iter(times.iter().map(|times| 0.04 * times));
             took(&mut opening.uploads.last, began, &seconds);
             let now = began + Duration::from_secs(1);
-            opening.next(now, (most.min(300), began, most), None);
+            opening.next(now, (most.min(240), began, most), None);
         }
         opening.over
     };
-    // The path takes half as long again to send 300 requests as one of them waits.
+    // The path takes a fifth longer to send 240 requests than one of them waits.
     let once = |times: &[f64]| over(&[times], 4096);
-    assert_eq!((once(&[3.01]), once(&[2.99])), (1, 0));
+    assert_eq!((once(&[2.41]), once(&[2.39])), (1, 0));
     // Fewer than half may have been lost on the path.
     assert_eq!((once(&[1.2, 25.0, 1.2]), once(&[1.2, 25.0, 25.0])), (0, 1));
     // Fewer requests than fit do not take less.
     assert_eq!((over(&[&[2.01]], 100), over(&[&[1.99]], 100)), (1, 0));
     // As many as were shown to fit take no longer.
-    assert_eq!(over(&[&[1.0], &[2.01]], 300), 1);
-    assert_eq!(over(&[&[1.2], &[2.01]], 300), 0);
+    assert_eq!(over(&[&[1.0], &[2.01]], 240), 1);
+    assert_eq!(over(&[&[1.2], &[2.01]], 240), 0);
     // It has to last. Also if no more are allowed.
-    assert_eq!(over(&[&[4.0], &[4.0]], 300), 2);
-    assert_eq!(over(&[&[4.0], &[1.0], &[4.0]], 300), 1);
+    assert_eq!(over(&[&[4.0], &[4.0]], 240), 2);
+    assert_eq!(over(&[&[4.0], &[1.0], &[4.0]], 240), 1);
     // Not while most of the first ones wait, which may take as long.
     let mut opening = Opening::new(10_000, 1000, Duration::from_millis(40));
     let (began, now) = (opening.began, opening.began + Duration::from_secs(1));
-    opening.next(began, (LEAST, began, 300), told(0.0002, 0.0002));
+    opening.next(began, (LEAST, began, 240), told(0.0002, 0.0002));
     let at = now - Duration::from_millis(50);
     (0..LEAST).for_each(|_| _ = opening.sent(at, false));
     took(&mut opening.uploads.last, began, &[0.2]);
-    opening.next(now, (300, began, 300), None);
+    opening.next(now, (240, began, 240), None);
     assert_eq!(opening.over, 0);
+}
+
+/// When checks follow uploads that took longer, fewer fit. The limit goes back to those once
+/// they take much longer than usual, without an end to the rule.
+#[test]
+fn the_number_goes_back_after_other_requests() {
+    let mut opening = Opening::new(100_000, 1000, Duration::from_millis(40));
+    let began = opening.began;
+    let at = |seconds| began + Duration::from_secs(seconds);
+    opening.next(began, (LEAST, began, 4096), told(0.0002, 0.0002));
+    took(&mut opening.checks.first, began, &[0.04]);
+    took(&mut opening.uploads.first, began, &[0.16]);
+    // 800 uploads fit, and a quarter more are shown to do so.
+    took(&mut opening.uploads.last, began, &[0.16]);
+    assert_eq!(opening.next(at(1), (800, began, 4096), None), 800);
+    assert_eq!(opening.next(at(1), (800, began, 4096), None), 825);
+    // Then only checks come. They may take less at first, as the uploads only wait.
+    (0..2000).for_each(|_| _ = opening.sent(began, true));
+    let mut limit = |times: f64| {
+        took(&mut opening.checks.last, began, &[0.04 * times]);
+        let limit = opening.next(at(2), (1000, began, 4096), None);
+        (limit, opening.over)
+    };
+    assert_eq!((limit(1.0), limit(1.9)), ((1000, 0), (1000, 0)));
+    // 200 of them fit, and also a quarter more.
+    assert_eq!(limit(2.1), (250, 0));
+    let next = opening.next(at(3), (250, began, 4096), None);
+    assert_eq!(next, 250);
 }
 
 /// It is known how long half of a group take at most once no other one can take less.
