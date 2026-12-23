@@ -397,21 +397,23 @@ connection, which persistence doesn't keep.
 
 <a id="after-a-command"></a>
 
-Without persistence, a command's SSH connection stays open for five seconds
-after the command ends, so that commands in a loop don't each log in. The next
-command uses it only if it would log in to the same account with the same SSH
-settings and the same agent. For those five seconds, your processes can use the
-connection as described above. If your SSH settings forward your agent, the
-server can use it until the connection closes. A server that keeps using the
-agent can hold the connection open longer, with or without these five seconds.
-Port forwards in your SSH configuration don't apply to such a connection.
+Without persistence, and for such an `--rsh` command, a command's SSH
+connection stays open for five seconds after the command ends, so that commands
+in a loop don't each log in. The next command uses it only if it would log in
+to the same account with the same SSH settings and the same agent, and only
+within a minute of the login. An interrupted command closes its connection at
+once. While the connection is open, your processes can use it as described
+above. If your SSH settings forward your agent, the server can use it until the
+connection closes. A server that keeps using the agent can hold the connection
+open longer, with or without these five seconds. Port forwards in your SSH
+configuration don't apply to such a connection.
 
 A connection through a jump host or another proxy closes with its command. So
-does one made with SSH debug output, with an `--rsh` command that asks for port
-or tunnel forwarding, or with SSH settings that name a file by a relative path.
-To close another connection with its command, add
-`--rsh 'ssh -o ControlPersist=no'` if the command takes `--rsh`. Each of its
-data connections over SSH then logs in separately.
+does one made with SSH debug output or a log file, with an `--rsh` command that
+asks for port or tunnel forwarding, or with SSH settings that name a file by a
+relative path. To close another connection with its command, add `--rsh 'ssh -o
+ControlPersist=no'` if the command takes `--rsh`. Each of its data connections
+over SSH then logs in separately.
 
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your

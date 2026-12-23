@@ -181,7 +181,7 @@ const RECEIVING_STATE_LABELS: [&str; 6] = [
     "receiving configuration directory",
     "persistence runtime directory",
     "socket directory of running copies",
-    "SSH connection directory",
+    "socket directory of running copies",
     "socket directory of running copies",
 ];
 
@@ -205,12 +205,10 @@ pub(super) fn server_receiving_state(
     let config = absolute(config_home)
         .unwrap_or_else(|| home.join(".config"))
         .join("syq");
-    let logins = if os == "Darwin" || tmpdir.is_empty() {
-        PathBuf::from("/tmp")
-    } else {
-        PathBuf::from(tmpdir)
-    }
-    .join(format!("syq-persist-{uid}"));
+    let logins = absolute(tmpdir)
+        .filter(|_| os != "Darwin")
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(format!("syq-persist-{uid}"));
     let runtime = absolute(runtime_dir).map_or_else(
         || logins.clone(),
         |runtime| runtime.join(format!("syq-persist-{uid}")),

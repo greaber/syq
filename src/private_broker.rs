@@ -49,6 +49,8 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
                 .cloned()
                 .collect();
             for path in paths {
+                // An SSH login in the background does not get the signal.
+                crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET));
                 let _ = std::fs::remove_dir_all(path);
             }
         })?;

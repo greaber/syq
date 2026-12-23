@@ -27,6 +27,7 @@ mod reverse_tcp;
 pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
 mod kept_login;
+pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
 mod tcp_socket;
 pub(crate) use replies::Replies;
@@ -2889,7 +2890,7 @@ impl RemoteSpec {
         let config = mux
             .connections
             .configuration(login, &self.host, directory.path(), &cancelled);
-        let key = config.and_then(|config| kept_login::key(&self.rsh, &config));
+        let key = config.and_then(|config| kept_login::key(&self.rsh, &self.host, &config));
         kept.take(key, &mux.path)
     }
 
@@ -3661,7 +3662,7 @@ impl RemoteSpec {
             (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
                 if let Some(mux) = &self.ssh_multiplexer {
                     if std::time::Instant::now() >= by {
-                        kept_login::end(&self.rsh[0], &mux.path);
+                        end_open_login(&mux.path);
                     }
                     mux.forget_login();
                 }

@@ -1041,7 +1041,10 @@ pub(crate) fn ensure_runtime_parent() -> Result<PathBuf> {
 }
 
 pub(crate) fn ensure_login_parent() -> Result<PathBuf> {
-    ensure_socket_directory(login_parent_path())
+    let path = login_parent_path();
+    // ssh does not always run in the current directory.
+    anyhow::ensure!(path.is_absolute(), "{} is relative", path.display());
+    ensure_socket_directory(path)
 }
 
 fn ensure_socket_directory(path: PathBuf) -> Result<PathBuf> {
@@ -1315,12 +1318,8 @@ fn socket_is_live(path: &Path) -> bool {
 /// stale, so native cleanup keeps its separate predicate above. Some systems
 /// (including Darwin) report refused for both full and abandoned sockets.
 pub(crate) fn socket_is_ready(path: &Path) -> std::io::Result<bool> {
-    let socket = crate::process::with_inheritance_guard(|| {
-        socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
-    })?;
-    socket.set_nonblocking(true)?;
-    match socket.connect(&socket2::SockAddr::unix(path)?) {
-        Ok(()) => Ok(true),
+    match connect_without_waiting(path) {
+        Ok(_) => Ok(true),
         Err(error)
             if matches!(
                 error.kind(),
@@ -1331,6 +1330,15 @@ pub(crate) fn socket_is_ready(path: &Path) -> std::io::Result<bool> {
         }
         Err(error) => Err(error),
     }
+}
+
+pub(crate) fn connect_without_waiting(path: &Path) -> std::io::Result<socket2::Socket> {
+    let socket = crate::process::with_inheritance_guard(|| {
+        socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+    })?;
+    socket.set_nonblocking(true)?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(socket)
 }
 
 /// How many clients are connected to the OpenSSH master listening at

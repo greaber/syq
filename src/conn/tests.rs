@@ -3994,6 +3994,7 @@ fn ssh_remote_shells_share_connections_unless_they_configure_sharing() {
         ("ssh -o ForwardAgent=yes", true),
         ("ssh -v", false),
         ("ssh -Av", false),
+        ("ssh -E /tmp/log", false),
         ("ssh -o LogLevel=DEBUG", false),
         ("ssh -A -R 8080:localhost:80", false),
         (

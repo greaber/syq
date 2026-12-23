@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 /// does. A control connection gets a byte for a session, unless the file
 /// `answers` says otherwise. The remote command runs here.
 const SSH: &str = r#"#!/usr/bin/env python3
-import os, socket, subprocess, sys, time
+import os, socket, struct, subprocess, sys, time
 arguments = sys.argv[1:]
 options, words, control = {}, [], None
 rest = iter(arguments)
@@ -18,7 +18,7 @@ for argument in rest:
         options.setdefault(name, value)
     elif argument == '-S':
         control = next(rest)
-    elif argument in ('-O', '-i', '-F'):
+    elif argument in ('-i', '-F'):
         words += [argument, next(rest)]
     elif argument == '--':
         break
@@ -48,12 +48,6 @@ def ask(request):
     except OSError:
         return b''
 
-if '-O' in words:
-    log('exit')
-    if 'FAKE_EXIT_FAILS' in os.environ:
-        sys.exit(255)
-    ask(b'exit')
-    sys.exit()
 forwards = options.get('ClearAllForwardings') != 'yes'
 master = options.get('ControlMaster')
 if master == 'no' and options.get('ProxyCommand') == 'false':
@@ -68,12 +62,20 @@ elif master == 'yes':
         theirs.close()
         assert socket.recv_fds(ours, 1, 1)[1]
     persist = options['ControlPersist']
-    log('logs in', persist, os.getcwd() if persist != 'no' else '', 'forwards' * forwards)
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(control)
     listener.listen()
-    if persist != 'no' and os.fork() == 0:
+    line = 'logs in', persist, os.getcwd() if persist != 'no' else '', 'forwards' * forwards
+    waits, ready = os.pipe()
+    if persist == 'no':
+        log(*line)
+    elif os.fork():
+        os.close(ready)
+        os.read(waits, 1)
+    else:
         os.setsid()
+        log(*line)
+        os.close(ready)
         null = os.open('/dev/null', os.O_RDWR)
         for descriptor in range(3):
             os.dup2(null, descriptor)
@@ -84,17 +86,20 @@ elif master == 'yes':
                 connection = listener.accept()[0]
             except TimeoutError:
                 os._exit(0)
-            request = connection.recv(16)
-            if request == b'exit':
-                os._exit(0)
+            request = connection.recv(64)
             try:
                 answer = open(root + '/answers').read()
             except FileNotFoundError:
                 answer = 'y'
+            # A hello of version 4 and a request to end, as in PROTOCOL.mux.
+            if request == struct.pack('>6I', 8, 1, 4, 8, 0x10000005, 0):
+                log('is told to end')
+                if answer != 'never':
+                    os._exit(0)
             if answer == 'never':
                 silent.append(connection)
-                listener.settimeout(30)
-            elif request and answer:
+                listener.settimeout(60)
+            elif request == b'session' and answer:
                 connection.sendall(answer.encode())
 else:
     log('another login')
@@ -293,16 +298,46 @@ fn a_command_that_cannot_use_the_login_makes_its_own() {
     assert_eq!(server.copy(|_| ()), ["joins"]);
 
     // The network has changed since, for instance. The command goes on even if
-    // the other login cannot be ended.
+    // the other login does not end.
     write(&server.t.path("answers"), b"never");
     let started = Instant::now();
-    let log = server.copy(|syq| {
-        syq.env("FAKE_EXIT_FAILS", "1");
-    });
-    assert_eq!(log, ["exit", KEPT]);
+    let mut log = server.copy(|_| ());
+    log.sort();
+    assert_eq!(log, ["is told to end", KEPT]);
     let took = started.elapsed();
-    // The other login would end after 30 seconds.
-    assert!((10..30).contains(&took.as_secs()), "{took:?}");
+    // The other login ends after 60 seconds.
+    assert!((20..60).contains(&took.as_secs()), "{took:?}");
+}
+
+/// By itself it would wait for the server to end the session.
+#[test]
+fn an_interrupted_command_ends_its_login() {
+    let server = Server::new();
+    let hangs = server.t.path("hangs");
+    executable(&hangs, b"#!/bin/sh\nexec sleep 60\n");
+    fs::create_dir_all(server.t.runtime()).unwrap();
+    write(&server.t.path("source"), b"payload");
+    let log = server.t.path("ssh.log");
+    let logged = |line: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !fs::read_to_string(&log).is_ok_and(|log| log.contains(line)) {
+            assert!(Instant::now() < deadline, "{line}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut syq = server
+        .syq(&["cp", "--no-tcp", "source", "--to", "server", "--as", "copy"])
+        .arg("--syq-path")
+        .arg(&hangs)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn_guarded()
+        .unwrap();
+    logged(KEPT);
+    unsafe { libc::kill(-(syq.id() as i32), libc::SIGINT) };
+    assert!(!syq.wait().unwrap().success());
+    logged("is told to end");
 }
 
 #[test]
@@ -313,10 +348,14 @@ fn a_login_nobody_uses_ends_by_itself() {
     assert_eq!(server.copy(|_| ()), [KEPT]);
 }
 
-/// Where commands' own logins are, except on macOS.
+/// Where commands' own logins are. macOS has no short temporary directory.
 fn directory(server: &Server) -> PathBuf {
-    let user = unsafe { libc::geteuid() };
-    server.t.runtime().join(format!("syq-persist-{user}"))
+    let parent = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        server.t.runtime()
+    };
+    parent.join(format!("syq-persist-{}", unsafe { libc::geteuid() }))
 }
 
 #[cfg(target_os = "linux")]

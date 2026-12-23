@@ -22,9 +22,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How long a login stays open for the next command.
 const KEPT: Duration = Duration::from_secs(5);
 
+/// How old a login may be when the next command takes it over. In a long loop,
+/// the host's name may lead to another machine after a while, or the account
+/// may have changed there.
+const OLDEST: Duration = Duration::from_secs(60);
+
 /// How long the remote syq may take to answer on another command's login
-/// before this command logs in itself. The network may have changed since.
-pub(super) const ANSWER: Duration = Duration::from_secs(10);
+/// before this command logs in itself. The network may have changed since. A
+/// server where syq takes longer than this to start would cost every command
+/// that time.
+pub(super) const ANSWER: Duration = Duration::from_secs(20);
+
+/// How long ending a login may take. It usually takes a few milliseconds, and
+/// an interrupted command has little time.
+const END: Duration = Duration::from_millis(200);
 
 /// The options of a login that may go on to another command: it stays open for
 /// `KEPT`. OpenSSH moves it to the background once it has logged in. Its port
@@ -46,6 +57,8 @@ struct State {
     /// The `key` of the login at this command's control socket, if that login
     /// can go on to another command.
     key: Option<String>,
+    /// When that login was made.
+    made: Duration,
     /// Another command's login did not work, so this one makes its own.
     own_only: bool,
 }
@@ -82,22 +95,27 @@ impl KeptLogin {
         let taken = key
             .as_ref()
             .filter(|_| !state.own_only)
-            .is_some_and(|key| self.claim(key, socket));
+            .and_then(|key| self.claim(key, socket));
         state.key = key;
-        taken
+        state.made = taken.as_ref().map_or_else(now, |login| login.made);
+        taken.is_some()
     }
 
-    fn claim(&self, key: &str, socket: &Path) -> bool {
+    fn claim(&self, key: &str, socket: &Path) -> Option<Waiting> {
         let now = now();
         let mut waiting: Vec<_> = self
             .waiting()
-            .filter(|login| login.key == key && login.since.abs_diff(now) < KEPT)
+            .filter(|login| {
+                login.key == key
+                    && login.since.abs_diff(now) < KEPT
+                    && login.made.abs_diff(now) < OLDEST
+            })
             .collect();
         waiting.sort_by_key(|login| std::cmp::Reverse(login.since));
-        waiting.iter().any(|login| {
+        waiting.into_iter().find(|login| {
             // Only one command can move it.
             std::fs::rename(&login.path, socket).is_ok()
-                && (crate::persistence::socket_is_ready(socket).unwrap_or(false) || {
+                && (is_ready(socket) || {
                     let _ = std::fs::remove_file(socket);
                     false
                 })
@@ -121,23 +139,31 @@ impl KeptLogin {
     /// The login at `socket` does not work for this command.
     pub(super) fn forget(&self, socket: &Path) {
         *self.state() = State {
-            key: None,
             own_only: true,
+            ..Default::default()
         };
         let _ = std::fs::remove_file(socket);
     }
 
-    /// This command ends: leave its login at `socket` to the next one.
+    /// This command ends: leave its login at `socket` to the next one, unless
+    /// a signal ends the command. That may have ended its ssh first, and this
+    /// be the result.
     pub(super) fn leave(&self, socket: &Path) {
-        let Some(key) = self.state().key.take().filter(|_| socket.exists()) else {
+        if crate::process::termination::is_terminating() {
+            return end(socket);
+        }
+        let mut state = self.state();
+        let made = state.made;
+        let Some(key) = state.key.take().filter(|_| is_ready(socket)) else {
             return;
         };
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&self.waiting);
         static LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let now = now();
         let name = format!(
-            "{key}-{}-{}-{}",
+            "{key}-{}-{}-{}-{}",
             now.as_millis(),
+            made.as_millis(),
             std::process::id(),
             LEFT.fetch_add(1, Ordering::Relaxed)
         );
@@ -158,9 +184,12 @@ impl KeptLogin {
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let mut parts = name.to_str()?.split('-');
+                let key = parts.next()?.to_owned();
+                let mut time = || Some(Duration::from_millis(parts.next()?.parse().ok()?));
                 Some(Waiting {
-                    key: parts.next()?.to_owned(),
-                    since: Duration::from_millis(parts.next()?.parse().ok()?),
+                    key,
+                    since: time()?,
+                    made: time()?,
                     path: entry.path(),
                 })
             })
@@ -173,7 +202,12 @@ struct Waiting {
     /// By the wall clock, which goes on while the computer sleeps. This can be
     /// later than when another command began to look.
     since: Duration,
+    made: Duration,
     path: PathBuf,
+}
+
+fn is_ready(socket: &Path) -> bool {
+    crate::persistence::socket_is_ready(socket).unwrap_or(false)
 }
 
 fn now() -> Duration {
@@ -182,13 +216,14 @@ fn now() -> Duration {
         .unwrap_or_default()
 }
 
-/// Names a login that `rsh` makes and whose settings are `config`, as
-/// `ssh -G` prints them. Two logins with the same name are as good as each
+/// Names a login that `rsh` makes to `host` and whose settings are `config`, as
+/// `ssh -G` prints them. Not every ssh prints the host as it was given, on
+/// which other settings can depend. Two logins with the same name are as good as each
 /// other: same account, same settings and same agent. None if the login
 /// should not outlast its command, because ssh cannot run in `/` for it. A
 /// login in the background would keep the user's current directory in use, so
 /// that its disk could not be unmounted.
-pub(super) fn key(rsh: &[String], config: &str) -> Option<String> {
+pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     if !same_anywhere(rsh, config, |name| std::env::var_os(name)) {
         return None;
@@ -198,6 +233,7 @@ pub(super) fn key(rsh: &[String], config: &str) -> Option<String> {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     };
+    add(host.as_bytes());
     for word in rsh {
         add(word.as_bytes());
     }
@@ -214,8 +250,9 @@ pub(super) fn key(rsh: &[String], config: &str) -> Option<String> {
             add(&agent.ino().to_be_bytes());
         }
     }
-    // Who the user is for Kerberos, and the display that a login forwards.
-    for name in ["KRB5CCNAME", "DISPLAY"] {
+    // Who the user is for Kerberos, the display that a login forwards, and what
+    // some builds of ssh print only the name of.
+    for name in ["KRB5CCNAME", "DISPLAY", SECURITY_KEYS] {
         add(std::env::var_os(name).unwrap_or_default().as_bytes());
     }
     Some(
@@ -225,6 +262,9 @@ pub(super) fn key(rsh: &[String], config: &str) -> Option<String> {
             .collect(),
     )
 }
+
+/// The variable that names a library for security keys.
+const SECURITY_KEYS: &str = "SSH_SK_PROVIDER";
 
 /// Whether ssh would do the same in any directory, and whatever variables
 /// other than those in `key` are set.
@@ -244,18 +284,16 @@ fn same_anywhere(
         "identityagent",
         "identityfile",
         "pkcs11provider",
+        "revokedhostkeys",
         "securitykeyprovider",
         "xauthlocation",
     ];
-    const FILES: &[&str] = &[
-        "globalknownhostsfile",
-        "revokedhostkeys",
-        "userknownhostsfile",
-    ];
+    const FILES: &[&str] = &["globalknownhostsfile", "userknownhostsfile"];
     let absolute = |path: &str| {
         path.starts_with(['/', '~'])
             || path.starts_with("%d/")
             || matches!(path, "none" | "yes" | "no" | "internal" | "SSH_AUTH_SOCK")
+            || path.strip_prefix('$') == Some(SECURITY_KEYS)
     };
     let program_is_absolute = if program.contains('/') {
         program.starts_with('/')
@@ -263,19 +301,35 @@ fn same_anywhere(
         variable("PATH")
             .is_some_and(|path| std::env::split_paths(&path).all(|path| path.is_absolute()))
     };
-    // ssh looks for a program without a `/` in its name in `PATH`.
     let variable_is_absolute = |name: &str| {
         variable(name).is_none_or(|value| {
-            let value = value.as_bytes();
-            value.starts_with(b"/") || (name != "SSH_AUTH_SOCK" && !value.contains(&b'/'))
+            let value = value.to_string_lossy();
+            let file = match name {
+                // Other kinds of credential caches are not files.
+                "KRB5CCNAME" => ["FILE:", "DIR:"]
+                    .iter()
+                    .find_map(|kind| value.strip_prefix(kind))
+                    .or((!value.contains(':')).then_some(&*value)),
+                // Without a `/` it is not looked for in this directory.
+                "SSH_ASKPASS" | SECURITY_KEYS => value.contains('/').then_some(&*value),
+                _ => Some(&*value),
+            };
+            file.is_none_or(|file| file.is_empty() || file.starts_with('/'))
         })
     };
     program_is_absolute
         // This refuses relative paths when it is given no directory.
         && persistent_ssh_options(options, None).is_some()
-        && ["SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_SK_HELPER", "SSH_PKCS11_HELPER"]
-            .iter()
-            .all(|name| variable_is_absolute(name))
+        && [
+            "SSH_AUTH_SOCK",
+            "SSH_ASKPASS",
+            "SSH_SK_HELPER",
+            "SSH_PKCS11_HELPER",
+            "KRB5CCNAME",
+            SECURITY_KEYS,
+        ]
+        .iter()
+        .all(|name| variable_is_absolute(name))
         && !config.contains("${")
         && crate::ssh_config::entries(config).all(|(name, value)| match name {
             "knownhostscommand" => value == "none",
@@ -307,20 +361,27 @@ impl Read for Answer {
     }
 }
 
-/// Ask OpenSSH to end the login at `socket`, which no longer answers. It would
-/// otherwise wait for the network for many minutes.
-pub(super) fn end(ssh: &str, socket: &Path) {
-    let mut exit = Command::new(ssh);
-    exit.args(["-q", "-F", "none", "-O", "exit", "-S"])
-        .arg(crate::persistence::openssh_control_path(socket))
-        .args(["--", "none"]);
-    let _ = crate::process::capture_output_bounded(
-        "ending an SSH login",
-        &mut exit,
-        std::time::Instant::now() + Duration::from_secs(1),
-        &|| false,
-        64 * 1024,
-    );
+/// Tell the ssh that has the login at `socket` to end it, as `ssh -O exit`
+/// does. By itself it would wait for its sessions to end, and so for a server
+/// that hangs or can no longer be reached.
+pub(crate) fn end(socket: &Path) {
+    // OpenSSH's PROTOCOL.mux: a hello with the version, and a request to end.
+    const REQUEST: [[u32; 3]; 2] = [[8, 1, 4], [8, 0x1000_0005, 0]];
+    if let Ok(mut ssh) = crate::persistence::connect_without_waiting(socket) {
+        let request: Vec<u8> = REQUEST
+            .iter()
+            .flatten()
+            .flat_map(|number| number.to_be_bytes())
+            .collect();
+        // It ignores the request of a client that is gone. Its own end closes
+        // the connection.
+        let by = std::time::Instant::now() + END;
+        let mut answer = [0; 64];
+        let _ = ssh.write_all(&request);
+        while crate::agent_socket::wait(&ssh, libc::POLLIN, by).is_ok()
+            && ssh.read(&mut answer).is_ok_and(|read| read > 0)
+        {}
+    }
 }
 
 #[cfg(test)]
@@ -383,18 +444,19 @@ mod tests {
         let (command, socket) = command(parent.path(), "command");
         let logins = parent.path().join("logins");
         std::fs::create_dir(&logins).unwrap();
-        let bind = |age: Duration| {
-            let since = (now() - age).as_millis();
-            UnixListener::bind(logins.join(format!("key-{since}-1-0"))).unwrap()
+        let bind = |waits: Duration, open: Duration| {
+            let [since, made] = [waits, open].map(|age| (now() - age).as_millis());
+            UnixListener::bind(logins.join(format!("key-{since}-{made}-1-0"))).unwrap()
         };
-        drop(bind(Duration::from_secs(1)));
+        let second = Duration::from_secs(1);
+        drop(bind(second, second));
         assert!(!command.take(some("key"), &socket));
         assert!(!socket.exists());
         assert!(waiting(parent.path()).is_empty());
 
-        let _old = bind(KEPT);
+        let _old = bind(KEPT, KEPT);
         assert!(!command.take(some("key"), &socket));
-        let _older = bind(3 * KEPT);
+        let _older = bind(3 * KEPT, 3 * KEPT);
         let name = |name: &str| std::fs::write(logins.join(name), "").unwrap();
         name("not_a_login");
         // From before the clock was set back.
@@ -405,6 +467,33 @@ mod tests {
         left.sort();
         assert_eq!(left.len(), 3, "{left:?}");
         assert_eq!(left[2], "not_a_login");
+
+        // In a loop, where each command takes it over in time.
+        let _open = bind(second, OLDEST - second);
+        assert!(command.take(some("key"), &socket));
+        command.leave(&socket);
+        let made = |name: &String| name.split('-').nth(2).unwrap().parse::<u128>().unwrap();
+        let oldest = waiting(parent.path())
+            .iter()
+            .filter(|name| *name != "not_a_login")
+            .map(made)
+            .min();
+        assert!(oldest.unwrap() <= (now() - OLDEST + second).as_millis());
+        for login in waiting(parent.path()) {
+            std::fs::remove_file(logins.join(login)).unwrap();
+        }
+        let _too_long = bind(second, OLDEST);
+        assert!(!command.take(some("key"), &socket));
+    }
+
+    #[test]
+    fn a_login_that_ended_is_not_left_to_the_next_command() {
+        let parent = crate::test_support::short_tempdir().unwrap();
+        let (command, socket) = command(parent.path(), "command");
+        command.take(some("key"), &socket);
+        drop(UnixListener::bind(&socket).unwrap());
+        command.leave(&socket);
+        assert!(!parent.path().join("logins").exists());
     }
 
     /// A command can leave its login after another one looked at the clock.
@@ -415,7 +504,8 @@ mod tests {
         let logins = parent.path().join("logins");
         std::fs::create_dir(&logins).unwrap();
         let ahead = (now() + Duration::from_secs(2)).as_millis();
-        let _ahead = UnixListener::bind(logins.join(format!("key-{ahead}-1-0"))).unwrap();
+        let name = format!("key-{ahead}-{ahead}-1-0");
+        let _ahead = UnixListener::bind(logins.join(name)).unwrap();
         assert!(!command.take(some("other"), &socket));
         let own = UnixListener::bind(&socket).unwrap();
         command.leave(&socket);
@@ -430,7 +520,8 @@ mod tests {
         let (command, socket) = command(parent.path(), "command");
         std::fs::create_dir(parent.path().join("logins")).unwrap();
         for since in [now(), now()] {
-            let name = format!("logins/key-{}-1-{}", since.as_millis(), since.as_nanos());
+            let (since, unique) = (since.as_millis(), since.as_nanos());
+            let name = format!("logins/key-{since}-{since}-1-{unique}");
             std::mem::forget(UnixListener::bind(parent.path().join(name)).unwrap());
         }
         assert!(command.take(some("key"), &socket));
@@ -460,7 +551,7 @@ sendenv LANG
 
     #[test]
     fn only_logins_with_the_same_settings_have_the_same_key() {
-        let of = |rsh: &str, config: &str| key(&words(rsh), config).unwrap();
+        let of = |rsh: &str, config: &str| key(&words(rsh), "box", config).unwrap();
         let ssh = of("/bin/ssh", CONFIG);
         assert_eq!(ssh.len(), 32);
         // Every command has its own control socket.
@@ -469,6 +560,22 @@ sendenv LANG
         assert_ne!(of("/bin/ssh", &CONFIG.replace("alice", "bob")), ssh);
         assert_ne!(of("/bin/ssh -i /key", CONFIG), ssh);
         assert_ne!(of("/usr/bin/ssh", CONFIG), ssh);
+        // Another name for it, which `%n` in a setting stands for.
+        assert_ne!(key(&words("/bin/ssh"), "alias", CONFIG), Some(ssh));
+    }
+
+    /// Whatever this system's ssh prints by default.
+    #[test]
+    fn a_login_with_default_settings_is_kept() {
+        let output = Command::new("ssh")
+            .args(["-G", "-F", "none", "example.invalid"])
+            .stdin(Stdio::null())
+            .capture_output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let config = String::from_utf8(output.stdout).unwrap();
+        let path = |name: &str| (name == "PATH").then(|| "/usr/bin:/bin".into());
+        assert!(same_anywhere(&words("ssh"), &config, path), "{config}");
     }
 
     #[test]
@@ -488,7 +595,17 @@ sendenv LANG
         let none = ("", "");
         assert!(kept("ssh", "", none));
         assert!(kept("/usr/bin/ssh -A -i ~/key", "", none));
-        assert!(kept("ssh", "", ("SSH_ASKPASS", "askpass")));
+        assert!(kept("ssh", "securitykeyprovider $SSH_SK_PROVIDER", none));
+        for set in [
+            ("SSH_ASKPASS", "askpass"),
+            ("SSH_SK_PROVIDER", "libsk.so"),
+            ("SSH_AUTH_SOCK", ""),
+            ("KRB5CCNAME", "FILE:/tmp/krb5cc"),
+            ("KRB5CCNAME", "/tmp/krb5cc"),
+            ("KRB5CCNAME", "KEYRING:persistent:1000"),
+        ] {
+            assert!(kept("ssh", "", set), "{set:?}");
+        }
         for rsh in [
             "./ssh",
             "ssh -i key",
@@ -517,6 +634,12 @@ sendenv LANG
             ("SSH_AUTH_SOCK", "run/agent"),
             ("SSH_AUTH_SOCK", "agent"),
             ("SSH_ASKPASS", "./askpass"),
+            ("SSH_SK_PROVIDER", "./libsk.so"),
+            ("SSH_SK_HELPER", "helper"),
+            ("SSH_PKCS11_HELPER", "helper"),
+            ("KRB5CCNAME", "krb5cc"),
+            ("KRB5CCNAME", "FILE:krb5cc"),
+            ("KRB5CCNAME", "DIR:cache"),
         ] {
             assert!(!kept("ssh", "", set), "{set:?}");
         }

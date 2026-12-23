@@ -71,8 +71,8 @@ pub(crate) struct SshSharing<'a> {
     /// commands that ask for either share connections only within the run.
     pub(crate) persist: bool,
     /// Whether a login may go on to the next command (`kept_login`). Only
-    /// commands that ask for debug output or for port or tunnel forwarding
-    /// rule that out.
+    /// commands that ask for debug output, a log file, or port or tunnel
+    /// forwarding rule that out.
     pub(crate) keep: bool,
 }
 
@@ -105,6 +105,8 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
                 b'A' => persist = false,
                 // Debug output, or port or tunnel forwarding.
                 b'v' | b'L' | b'R' | b'D' | b'w' => (persist, keep) = (false, false),
+                // A log file, which the login would keep open.
+                b'E' => keep = false,
                 _ => {}
             }
             if VALUED.contains(&letter) {
@@ -449,6 +451,9 @@ pub(super) fn background_notice(
     format!("persistence keeps {these} running in the background: {list}. `{stop}` stops {them}.")
 }
 
+/// The control socket in the directory for this run's SSH sockets.
+pub(crate) const LOGIN_SOCKET: &str = "socket";
+
 /// A directory in `parent` for this run's SSH sockets.
 pub(crate) fn private_ssh_directory(
     parent: &std::path::Path,
@@ -471,11 +476,6 @@ impl SshMultiplexer {
     /// on to the next one.
     pub(crate) fn handing_on() -> Result<Self> {
         let parent = crate::persistence::ensure_login_parent()?;
-        anyhow::ensure!(
-            parent.is_absolute(),
-            "{} is not an absolute path",
-            parent.display()
-        );
         Self::private(&parent, Some(kept_login::KeptLogin::new(&parent)))
     }
 
@@ -485,7 +485,7 @@ impl SshMultiplexer {
     ) -> Result<Self> {
         let directory =
             private_ssh_directory(parent).context("create private SSH control directory")?;
-        let path = directory.path().join("socket");
+        let path = directory.path().join(LOGIN_SOCKET);
         crate::persistence::validate_openssh_socket_path(&path)?;
         Ok(Self {
             directory: Some(directory),
