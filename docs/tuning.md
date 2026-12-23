@@ -72,7 +72,13 @@ syq cp data --to s3://backups --into archive \
 
 The request count includes checks for whether an object needs copying.
 Other metadata requests count only for individual objects in copies between
-buckets. Idle sockets don't count.
+buckets. Each request in flight has an HTTP/1.1 connection of its own, also
+with services that offer HTTP/2. Idle connections don't count.
+
+So uploading thousands of small files can open thousands of connections at
+once. That takes CPU time and memory, and if the server can't accept them that
+fast, some of them wait for a second. If such an upload is slow, try a lower
+limit, such as `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for
 each service. Use `--resource-limits s3-requests=N` for a single ceiling
@@ -88,6 +94,12 @@ Larger parts take fewer requests. Smaller ones let one object use more
 requests at once and reduce how much data a failed request has to resend.
 Part size grows when needed to stay within S3's limit of 10,000 parts per
 upload. See [Retries](object-storage.md#retries).
+
+With objects in several parts, syq copies 32 at a time if each has many
+parts, and up to 256 if most have only one or a few. A folder of small files
+with a few larger ones can then take a few hundred megabytes of memory and
+more than a hundred connections. Use `--resource-limits s3-objects=32` for
+less of both.
 
 One object usually has at most 64 parts in progress. When only one to three
 large objects are being copied, they share up to 256 requests instead, as long

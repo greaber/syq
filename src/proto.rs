@@ -1084,6 +1084,8 @@ pub struct DirectoryAncestryCheck {
 pub struct SourceDirectoryRelations {
     pub relations: Vec<DirectoryRelation>,
     pub shared: DirectoryRelation,
+    /// Device and inode of the source directory, or of an exact file's parent.
+    pub directory: (u64, u64),
 }
 
 /// Relationship of one effective destination directory to its source root.

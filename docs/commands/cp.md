@@ -213,9 +213,11 @@ first. S3 destinations do not support `--in-place`. See
 
 Before pruning, keep the source outside the destination and let other copies
 into it finish; otherwise pruning can delete files you want. Syq refuses to
-prune a destination that it can see contains the source, but different SSH
-aliases for one server, or shared storage, can hide the overlap. Pruning never
-removes ignored paths, partial files, or
+prune a destination that it can see contains the source, even through another
+mount. It can't see an overlap through different SSH aliases for one server,
+shared storage, or an overlay or similar stacked mount, nor one where a single
+file, or a source directory the copy ignores, is mounted. Pruning never removes
+ignored paths, partial files, or
 [recovery entries](clean-partials.md#which-files-are-removed).
 
 ## Filename and type conflicts

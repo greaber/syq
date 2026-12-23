@@ -24,6 +24,9 @@
 //!   they had chosen.
 //! - A long request that would hold the copy up goes again (`overdue`), with
 //!   one fewer in flight from then on.
+//! - The limit no longer grows once the last long requests will soon have a slot
+//!   anyway. They end sooner on connections that are up to speed than on new
+//!   ones.
 //!
 //! A refused request gives its slot up and waits in line for another, rather
 //! than sleep through a backoff of its own in it. The backoffs of requests
@@ -125,11 +128,11 @@ pub(super) const OBJECT_PARTS: usize = 64;
 /// The usual upload part, which is also the largest file sent in one
 /// request, and the smallest part S3 accepts.
 pub(super) const UPLOAD_PART: u64 = 16 << 20;
-const MIN_UPLOAD_PART: u64 = 5 << 20;
+pub(super) const MIN_UPLOAD_PART: u64 = 5 << 20;
 /// The usual download part, and the smallest. Smaller ones shorten only
 /// downloads faster than about 15 Gbit/s.
 pub(super) const DOWNLOAD_PART: u64 = 8 << 20;
-const MIN_DOWNLOAD_PART: u64 = 4 << 20;
+pub(super) const MIN_DOWNLOAD_PART: u64 = 4 << 20;
 
 /// The largest file kept in memory between hashing and a single PUT.
 pub(super) const HELD_UPLOAD_LIMIT: u64 = 8 << 20;
@@ -319,9 +322,9 @@ impl Tuning {
     pub fn tigris(&self) -> bool {
         self.tigris
     }
-    /// Send long requests again that hold the copy up, which still has as many
-    /// bytes to move as `left` returns.
-    pub fn follow_requests(&self, left: impl Fn() -> u64 + Send + Sync + 'static) {
+    /// Send long requests again that hold the copy up. `left` returns the bytes
+    /// and the files that it still has to move.
+    pub fn follow_requests(&self, left: impl Fn() -> (u64, u64) + Send + Sync + 'static) {
         self.requests.follow(self.control.clone(), left);
     }
     /// Start a batch at `initial` requests, whose memory and descriptors
@@ -799,7 +802,14 @@ impl State {
             return;
         };
         window.response = response;
-        let after = control.policy.observe(limit, control.max, sample);
+        let slots = (self.active, limit);
+        let budget = &permit.turn.budget;
+        let max = if budget.too_late(&self.overdue, slots, response, now) {
+            limit
+        } else {
+            control.max
+        };
+        let after = control.policy.observe(limit, max, sample);
         super::diagnostics::request_window(
             limit,
             after,

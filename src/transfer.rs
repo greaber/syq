@@ -5184,6 +5184,10 @@ fn run_transfer(
     {
         opts.destination_link_counts_trusted.store(false, Relaxed);
     }
+    // Not known when it was not looked up, as under --existing.
+    let inode_numbers_trusted = initial_destination_filesystem
+        .as_ref()
+        .is_some_and(|info| info.link_counts_trusted);
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
@@ -5225,6 +5229,7 @@ fn run_transfer(
     let same_machine = (!srcs[0].is_remote() && !dst.is_remote())
         || (srcs[0].is_remote() && dst.is_remote() && srcs[0].same_host(dst));
     let mut prune_overlap_unsearchable = false;
+    let mut source_directories = (opts.delete && same_machine).then(SourceDirectories::default);
     if same_machine {
         let roots = source_roots.get().expect("source roots registered");
         let mut source_checks = Vec::new();
@@ -5321,6 +5326,7 @@ fn run_transfer(
                         .map(|&(_, suffixes)| SourceDirectoryRelations {
                             relations: vec![DirectoryRelation::Separate; suffixes],
                             shared: DirectoryRelation::Separate,
+                            directory: (0, 0),
                         })
                         .collect()
                 }
@@ -5343,6 +5349,9 @@ fn run_transfer(
                 );
             }
             let source = &srcs[source_index];
+            if let Some(read) = &mut source_directories {
+                read.insert(relations.directory);
+            }
             // The source's own effective paths check recursion; its relation
             // to the copied directory roots together decides whether pruning
             // could remove it.
@@ -6258,6 +6267,7 @@ fn run_transfer(
         // --existing, --inplace, --copy-if) need no per-entry lookup: each
         // makes the default decision for an absent destination.
         destination_children_known_missing: fresh_destination,
+        inode_numbers_trusted,
         destination_root_known_missing: dst_initially_missing,
         // A single local descriptor scan maps unique relative names under a
         // fixed prefix, and local `--files-from` maps unique relative names
@@ -6346,6 +6356,7 @@ fn run_transfer(
         use_operator_anchor,
         keep_dirs: args.files_from.is_some() || args.mapping.input.is_some(),
         delete_roots: Vec::new(),
+        source_directories,
         deletes: Deletes::default(),
         dry_run_changes: {
             let mut changes = DryRunChanges::default();
