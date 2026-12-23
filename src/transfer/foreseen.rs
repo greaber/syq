@@ -5,13 +5,17 @@
 //! destination is prepared: a round trip each. So the scan of the source
 //! starts before that. If it is done at once, as that of a small source is,
 //! the request to prepare the destination names what it found, and the
-//! receiver looks that up if there is something at the destination.
+//! receiver looks that up if there is something at the destination. It also
+//! hashes small files that differ in size or time from their source, which a
+//! worker would ask for next (`HashedAhead`).
 //!
 //! All that a small source holds is one batch, so the answers serve as an early
 //! lookup of the planner's first one (`EarlyLookup::answered`). Where a source
 //! goes is only a guess at that time. If the paths turn out to be others, or
 //! if something was sent to the destination meanwhile that may have changed
 //! what is there, the batch asks in its turn, as it would have without this.
+//! Hashes count as long as the file they are of has not changed, which the
+//! receiver checks as it patches it.
 
 use super::*;
 use crate::scan::Peeked;
@@ -27,12 +31,22 @@ const PATH_BYTES: usize = 64 << 10;
 /// as it is new, takes no more round trips.
 const SENT_BYTES: usize = 12 << 10;
 
+/// About what the size and time of a file take on the way. The times of files
+/// that were not made together do not compress.
+const STAMP_BYTES: usize = 12;
+
 /// How long the request that prepares the destination waits for the scan of
 /// the source, which goes on meanwhile and afterwards. No longer than a round
 /// trip takes, once the reply to an earlier request has shown that: there is
 /// no more to save.
 const WAIT: std::time::Duration = std::time::Duration::from_millis(4);
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_micros(250);
+
+/// The most time that the receiver spends on hashing, apart from finishing a
+/// file. It is no more than half of the round trip that this saves. That is
+/// often not known yet, and may then be short as well as long.
+const HASHING: std::time::Duration = std::time::Duration::from_millis(25);
+const HASHING_AT_FIRST: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The part of a source that a copy takes, and how it tells the receiver.
 pub(super) struct Telling<'a> {
@@ -41,6 +55,11 @@ pub(super) struct Telling<'a> {
     pub links: bool,
     pub specials: bool,
     pub compress: bool,
+    /// The receiver is to hash files that differ, in blocks of this size, but
+    /// not those that are newer if the copy keeps these. For that it is told
+    /// what each source is like, if there is room.
+    pub hash_block: Option<u64>,
+    pub keeps_newer: bool,
 }
 
 /// Start the scan of `source` for the planner to take later. If all that it
@@ -83,8 +102,36 @@ pub(super) fn scan_ahead(
         let target = join(telling.base, &entry.path);
         room = room.checked_sub(target.len())?;
         list.push(target);
+        if entry.kind != Kind::Dir {
+            let stamp = (entry.size, entry.mtime, entry.mtime_nsec);
+            let file = entry.kind == Kind::File;
+            names.files.push(file.then_some(stamp));
+        }
     }
-    (sent_bytes(&names, telling.compress) <= SENT_BYTES).then_some(names)
+    let stamps = telling
+        .hash_block
+        .map_or(0, |_| names.files.len() * STAMP_BYTES);
+    let room = SENT_BYTES.checked_sub(sent_bytes(&names, telling.compress, stamps))?;
+    names.hashing = telling
+        .hash_block
+        .filter(|_| stamps <= room)
+        .map(|block| HashingAhead {
+            block,
+            keeps_newer: telling.keeps_newer,
+            most: time_for_hashing(dst.timed_round_trip()),
+        });
+    if names.hashing.is_none() {
+        names.files = Vec::new();
+    }
+    Some(names)
+}
+
+fn time_for_hashing(round_trip: Option<std::time::Duration>) -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
+        return std::time::Duration::from_secs(60);
+    }
+    round_trip.map_or(HASHING_AT_FIRST, |time| HASHING.min(time / 2))
 }
 
 /// Whether the round trip that can be saved may still take longer than this has.
@@ -92,11 +139,12 @@ fn is_worth_waiting(waited: std::time::Duration, round_trip: Option<std::time::D
     waited < round_trip.map_or(WAIT, |time| time.min(WAIT))
 }
 
-/// About what the paths take on the way.
-fn sent_bytes(names: &PlannedNames, compress: bool) -> usize {
+/// About what the paths take on the way, or more than that if they fit anyway
+/// with this many `others`.
+fn sent_bytes(names: &PlannedNames, compress: bool, others: usize) -> usize {
     let paths = || names.directories.iter().chain(&names.others);
     let bytes = paths().map(|path| path.len() + 1).sum();
-    if !compress || bytes <= SENT_BYTES {
+    if !compress || bytes + others <= SENT_BYTES {
         return bytes;
     }
     let mut together = Vec::with_capacity(bytes);
@@ -108,6 +156,69 @@ fn sent_bytes(names: &PlannedNames, compress: bool) -> usize {
     match crate::compression::Compressor::new().encode(&together) {
         Ok(Some((_, sent))) => sent,
         _ => bytes,
+    }
+}
+
+/// The hashes that came with the answers, by path.
+#[derive(Debug, Default)]
+pub(super) struct HashedAhead(Mutex<std::collections::HashMap<PathBytes, ExistingHashes>>);
+
+impl HashedAhead {
+    pub(super) fn keep(&self, names: &PlannedNames, hashes: Vec<(u32, ExistingHashes)>) {
+        let named = hashes.into_iter().filter_map(|(index, hashes)| {
+            let path = names.others.get(index as usize)?;
+            Some((path.clone(), hashes))
+        });
+        self.0.lock().unwrap().extend(named);
+    }
+
+    /// Take those of `files` among `jobs` out whose hashes are known, with
+    /// what the receiver would reply if asked for these. They are given out
+    /// once: a file that is compared again has changed.
+    pub(super) fn take(
+        &self,
+        jobs: &[WorkerJob],
+        files: &mut Vec<usize>,
+    ) -> Option<(Vec<usize>, Response)> {
+        let mut kept = self.0.lock().unwrap();
+        if kept.is_empty() {
+            return None;
+        }
+        let (mut known, mut replies) = (Vec::new(), Vec::new());
+        files.retain(|&i| {
+            let Some(hashes) = kept.remove(&jobs[i].dst()) else {
+                return true;
+            };
+            // Of the file that the plan is about, which can be another one if
+            // it was looked up again.
+            let of = hashes.fingerprint.map(|file| (file.dev, file.ino));
+            let expected = match jobs[i].target_condition {
+                TargetCondition::Any => true,
+                TargetCondition::Matches { dev, ino } => of == Some((dev, ino)),
+                _ => false,
+            };
+            if expected {
+                known.push(i);
+                replies.push(Ok(hashes));
+            }
+            !expected
+        });
+        drop(kept);
+        if known.is_empty() {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_FORESEEN_LOOKUPS",
+            format_args!("hashed {} of {}", known.len(), known.len() + files.len()),
+        );
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::test_race_barrier(
+            "SYQ_TEST_HASHED_AHEAD_READY_FILE",
+            "SYQ_TEST_HASHED_AHEAD_CONTINUE_FILE",
+            "comparison with hashes that came early",
+        );
+        Some((known, Response::ExistingHashes(replies)))
     }
 }
 
@@ -128,6 +239,13 @@ mod tests {
             assert!(is_worth_waiting(Duration::ZERO, round_trip));
             assert!(is_worth_waiting(just_before(most), round_trip));
             assert!(!is_worth_waiting(most, round_trip), "{round_trip:?}");
+        }
+        for (round_trip, most) in [
+            (None, HASHING_AT_FIRST),
+            (Some(Duration::from_millis(100)), HASHING),
+            (Some(Duration::from_millis(1)), Duration::from_micros(500)),
+        ] {
+            assert_eq!(time_for_hashing(round_trip), most, "{round_trip:?}");
         }
     }
 }
