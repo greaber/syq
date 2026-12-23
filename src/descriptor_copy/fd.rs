@@ -77,6 +77,19 @@ fn stream_ready(fd: i32, events: i16, timeout_ms: i32) -> i32 {
     unsafe { libc::poll(&mut poll, 1, timeout_ms) }
 }
 
+/// How a read that has some bytes goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum More {
+    /// Read more, however long that takes.
+    Read,
+    /// Read what is there, or wait a little and ask again.
+    Wait,
+    /// Read what is there, and stop.
+    Stop,
+}
+
+const WAIT_MS: i32 = 5;
+
 /// A caller-owned descriptor, or an explicitly selected local FIFO.
 #[derive(Clone, Debug)]
 pub(crate) enum Source {
@@ -320,7 +333,17 @@ impl Descriptor {
         &mut self,
         size: usize,
         fill: bool,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.read_while(size, bytes, |_| if fill { More::Read } else { More::Stop })
+    }
+    /// Read up to `size` bytes. Once there are some, `more` says how to go on,
+    /// from how many there are.
+    pub(crate) fn read_while(
+        &mut self,
+        size: usize,
         mut bytes: Vec<u8>,
+        more: impl Fn(usize) -> More,
     ) -> Result<Vec<u8>> {
         bytes.clear();
         bytes
@@ -328,9 +351,18 @@ impl Descriptor {
             .context("allocate stream part")?;
         while bytes.len() < size {
             self.check_cancelled()?;
-            if !bytes.is_empty() && !fill {
-                let ready = stream_ready(self.file.as_raw_fd(), libc::POLLIN, 0);
+            let how = if bytes.is_empty() {
+                More::Read
+            } else {
+                more(bytes.len())
+            };
+            if how != More::Read {
+                let wait = if how == More::Wait { WAIT_MS } else { 0 };
+                let ready = stream_ready(self.file.as_raw_fd(), libc::POLLIN, wait);
                 if ready == 0 {
+                    if how == More::Wait {
+                        continue;
+                    }
                     break;
                 }
                 if ready < 0 {

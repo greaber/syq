@@ -31,9 +31,9 @@ struct Job {
     data: Vec<u8>,
     _credit: OwnedSemaphorePermit,
 }
-/// A stream over SSH that ends before this needs only the login that is there
-/// already. It has two requests at most, and another login takes longer than
-/// it saves, also on a path that loses packets.
+/// How much of a stream over SSH waits for the one worker on the login that is
+/// there already before others log in. For less, a login takes longer than it
+/// saves, also on a path that loses packets.
 const ONE_LOGIN: u64 = 4 << 20;
 
 struct Prepared {
@@ -44,7 +44,7 @@ struct Prepared {
     workers: usize,
     worker_limit: usize,
     /// How many of the `workers` start at once. The others wait until the
-    /// input turns out longer than `ONE_LOGIN`.
+    /// first one cannot keep up with the input.
     first: usize,
 }
 fn prepare(
@@ -153,6 +153,8 @@ fn prepare(
     let first = if args.transfer.connections_default
         && plan.source.is_some()
         && over_ssh
+        // With a set depth, a worker waits for replies.
+        && args.transfer.tuning_options.is_none_or(|tuning| tuning.pipeline_depth.is_none())
         && length.is_none_or(|length| length <= ONE_LOGIN)
     {
         1
@@ -596,9 +598,10 @@ pub(crate) async fn execute(
     for id in gate.begin_warming(prepared.first) {
         spawn(&mut tasks, id);
     }
-    let reads_ahead = callback.is_none() && prepared.first < prepared.workers;
-    let long = Arc::new(tokio::sync::Notify::new());
-    let input_is_long = long.clone();
+    let alone = prepared.first < prepared.workers;
+    let reads_ahead = alone && callback.is_none();
+    let behind = Arc::new(tokio::sync::Notify::new());
+    let first_is_behind = behind.clone();
     let mut policy = tune::Policy::new(prepared.workers, 1, prepared.worker_limit);
     let mut trace = tune::trace::Trace::new(
         controls.progress.tuning_history.get().cloned(),
@@ -612,8 +615,8 @@ pub(crate) async fn execute(
     let transfer = async {
         // An entry must have a worker before reserving shared payload memory:
         // queued entries must not starve the entries holding the connections.
-        // A single stream has no others. Whether it is long decides how many
-        // workers it needs, so find that out meanwhile.
+        // A single stream has no others. How much of it there is decides how
+        // many workers it needs, so find that out meanwhile.
         if !reads_ahead {
             ready.notified().await;
         }
@@ -628,6 +631,8 @@ pub(crate) async fn execute(
             tokio::task::spawn_blocking(move || -> Result<u64> {
                 let mut off = 0u64;
                 let mut check = controls.expected.start();
+                // One worker is at it, and may get others.
+                let mut alone = alone;
                 loop {
                     // Reserve one request, not request-size times depth. Only
                     // bytes actually read become initialized buffer contents.
@@ -636,15 +641,33 @@ pub(crate) async fn execute(
                         controls.settings.request_size,
                         &cancelled,
                     ))?;
-                    let data = input.read_reusing(
+                    // How much waits for that worker shows whether it keeps up.
+                    // Small pieces would fill the queue before, and while
+                    // others wait, one can as well become larger.
+                    let unsent = |more: usize| {
+                        let sent = controls.progress.bytes_done.load(Relaxed);
+                        (off + more as u64).saturating_sub(sent)
+                    };
+                    let data = input.read_while(
                         controls.settings.request_size,
-                        false,
                         session.buffer(),
+                        |piece| {
+                            let others_wait = jobs_tx.capacity() < jobs_tx.max_capacity();
+                            if alone && others_wait && unsent(piece) <= ONE_LOGIN {
+                                fd::More::Wait
+                            } else {
+                                fd::More::Stop
+                            }
+                        },
                     )?;
                     if data.is_empty() {
                         break;
                     }
                     let len = data.len();
+                    if alone && unsent(len) > ONE_LOGIN {
+                        alone = false;
+                        first_is_behind.notify_one();
+                    }
                     check.add(&data)?;
                     jobs_tx
                         .blocking_send(Job {
@@ -654,13 +677,9 @@ pub(crate) async fn execute(
                             _credit: permit,
                         })
                         .map_err(|_| anyhow::anyhow!("stream workers stopped"))?;
-                    let before = off;
                     off = off
                         .checked_add(len as u64)
                         .context("stream length overflow")?;
-                    if before <= ONE_LOGIN && off > ONE_LOGIN {
-                        input_is_long.notify_one();
-                    }
                 }
                 check.finish()
             })
@@ -724,7 +743,7 @@ pub(crate) async fn execute(
             tokio::select! {
                 value = &mut transfer => break value?,
                 value = tasks.join_next(), if !tasks.is_empty() => { value.unwrap()??; }
-                _ = long.notified(), if prepared.first < prepared.workers => {
+                _ = behind.notified(), if alone => {
                     for id in gate.begin_warming(prepared.workers) { spawn(&mut tasks, id); }
                 }
                 _ = interval.tick(), if args.transfer.connections_default => {
