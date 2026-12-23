@@ -48,9 +48,9 @@ pub(super) struct Planner<'a> {
     /// The destination was missing or empty at preflight. Its root may
     /// still have metadata to preserve; only descendants are known absent.
     pub(super) destination_children_known_missing: bool,
-    /// Whether the file system there is known to give each file and directory
-    /// a number of its own, and always the same.
-    pub(super) inode_numbers_trusted: bool,
+    /// The device of the file system there, if it is known to give each file
+    /// and directory a number of its own, and always the same.
+    pub(super) numbered_device: Option<u64>,
     /// The destination root itself was missing at preflight. Until this copy
     /// creates it, planning treats it as absent without another lookup.
     pub(super) destination_root_known_missing: bool,
@@ -2792,7 +2792,7 @@ impl Planner<'_> {
             });
         }
         // Rather than remove a source because of a wrong number, go by names.
-        let numbers = self.inode_numbers_trusted && self.opts.source_removals.is_none();
+        let numbers = self.numbered_device.is_some() && self.opts.source_removals.is_none();
         let mut buffered = buffered.into_iter();
         let mut into = None;
         // How many of those that are left have been looked up, and how many to
@@ -4245,7 +4245,7 @@ impl Planner<'_> {
         self.destination_root_known_missing = false;
         self.destination_children_known_missing = false;
         // The file system was looked up without it.
-        self.inode_numbers_trusted = false;
+        self.numbered_device = None;
         // The root was missing, so the copy creates what goes into it.
         self.container_access =
             selected_container_access(self.widen_container, root, selection, 0o300);
