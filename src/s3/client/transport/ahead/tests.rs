@@ -1,5 +1,6 @@
-use super::super::{http_client, tests::get};
+use super::super::{super::super::dns::CoalescingDns, http_client, tests::get, Tcp};
 use super::*;
+use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, SharedDnsResolver};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -117,9 +118,10 @@ async fn connections_lead_to_where_the_last_request_went() {
     Service::settle(&other.open, 0).await;
 }
 
-/// A request opens its own if the service has closed the one that was opened ahead.
+/// A request opens its own if the one that was opened ahead failed, or if the service
+/// has closed it since.
 #[tokio::test]
-async fn connections_that_were_closed_are_not_used() {
+async fn connections_that_are_of_no_use_are_not_taken() {
     let (service, ahead) = (Service::start().await, ahead(ANY));
     let client = http_client(ahead.clone());
     ahead.expect(3);
@@ -127,9 +129,13 @@ async fn connections_that_were_closed_are_not_used() {
     tokio::join!(first, service.answer(1, 3)).0.unwrap();
     service.close.send(()).unwrap();
     Service::settle(&service.open, 0).await;
+    let failed = tokio::spawn(async { Err("no connection".into()) });
+    let unused = |ahead: &Ahead, one| ahead.state.lock().unwrap().unused.push_back(one);
+    unused(&ahead, (Instant::now(), failed));
     let others = futures_util::future::join_all((0..3).map(|_| get(&client, &service.url)));
     let (others, ()) = tokio::join!(others, service.answer(3, 6));
     assert!(others.into_iter().all(|other| other.is_ok()));
+    assert_eq!(ahead.unused(), 0);
 }
 
 /// The connections that `ahead` opens to `uri` while requests go there. They never get
@@ -168,6 +174,31 @@ async fn the_first_connection_tells_how_far_away_the_service_is() {
             (connections, connections)
         );
     }
+}
+
+/// The name of a service can take a while to look up, however near the service is.
+#[tokio::test]
+async fn looking_up_a_name_does_not_count() {
+    const TOOK: Duration = Duration::from_secs(1);
+    #[derive(Debug)]
+    struct Slow;
+    impl ResolveDns for Slow {
+        fn resolve_dns<'a>(&'a self, _: &'a str) -> DnsFuture<'a> {
+            DnsFuture::new(async {
+                tokio::time::sleep(TOOK).await;
+                Ok(vec![[127, 0, 0, 1].into()])
+            })
+        }
+    }
+    let (service, ahead) = (Service::start().await, ahead(ANY));
+    let url = service.url.replace("127.0.0.1", "storage.example");
+    let uri: http::Uri = url.parse().unwrap();
+    ahead.expect(1);
+    asked(&ahead, &uri);
+    let names = CoalescingDns::new(SharedDnsResolver::new(Slow));
+    let mut tcp = Tcp::new(names, &ahead);
+    tower_service::Service::call(&mut tcp, uri).await.unwrap();
+    assert!(ahead.state.lock().unwrap().round.unwrap() < TOOK);
 }
 
 /// Nothing may need them after all, and the service closes them sooner or later.

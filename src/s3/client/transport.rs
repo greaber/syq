@@ -58,17 +58,7 @@ pub(in crate::s3) fn http_client(ahead: Arc<Ahead>) -> SharedHttpClient {
 
 fn with_trust(mut config: rustls::ClientConfig, ahead: Arc<Ahead>) -> SharedHttpClient {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let looked_up = LookedUp::default();
-    let names = Names(CoalescingDns::default(), looked_up.clone());
-    let mut connector = TcpConnector::new_with_resolver(names);
-    connector.set_nodelay(true);
-    // The TLS connector handles both kinds of addresses.
-    connector.enforce_http(false);
-    let tcp = Tcp {
-        connector,
-        looked_up,
-        ahead: Arc::downgrade(&ahead),
-    };
+    let tcp = Tcp::new(CoalescingDns::default(), &ahead);
     let connector = HttpsConnector::from((tcp, config));
     let connect = Connect { connector, ahead };
     let client = legacy::Client::builder(TokioExecutor::new())
@@ -227,6 +217,20 @@ struct Tcp {
 }
 /// When the last name was looked up.
 type LookedUp = Arc<Mutex<Option<Instant>>>;
+impl Tcp {
+    fn new(names: CoalescingDns, ahead: &Arc<Ahead>) -> Self {
+        let looked_up = LookedUp::default();
+        let mut connector = TcpConnector::new_with_resolver(Names(names, looked_up.clone()));
+        connector.set_nodelay(true);
+        // The TLS connector handles both kinds of addresses.
+        connector.enforce_http(false);
+        Self {
+            connector,
+            looked_up,
+            ahead: Arc::downgrade(ahead),
+        }
+    }
+}
 impl Service<http::Uri> for Tcp {
     type Response = TokioIo<TcpStream>;
     type Error = BoxError;

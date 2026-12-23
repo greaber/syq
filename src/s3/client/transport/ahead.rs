@@ -11,16 +11,10 @@ use http::uri::{Authority, Scheme};
 use std::{
     collections::VecDeque,
     fmt,
-    future::Future,
-    pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    task::{JoinError, JoinHandle},
-    time::Instant,
-};
+use tokio::{task::JoinHandle, time::Instant};
 
 /// A round trip from which it is worth it.
 const FAR: Duration = Duration::from_millis(5);
@@ -60,20 +54,7 @@ struct State {
     unused: VecDeque<(Instant, Opening)>,
 }
 pub(super) type Open = Box<dyn Fn() -> Connecting<Stream> + Send>;
-
-/// A connection that is being opened, unless this is dropped.
-pub(super) struct Opening(JoinHandle<Result<Stream, BoxError>>);
-impl Drop for Opening {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-impl Future for Opening {
-    type Output = Result<Result<Stream, BoxError>, JoinError>;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
-    }
-}
+type Opening = JoinHandle<Result<Stream, BoxError>>;
 
 impl Ahead {
     /// So many requests will be sent at once when the next ones are answered.
@@ -87,7 +68,7 @@ impl Ahead {
     /// Add as many `connections`, which never get ready.
     #[cfg(test)]
     pub fn wait(&self, connections: usize) {
-        let opening = || Opening(tokio::spawn(std::future::pending()));
+        let opening = || tokio::spawn(std::future::pending());
         let added = (0..connections).map(|_| (Instant::now(), opening()));
         self.state.lock().unwrap().unused.extend(added);
     }
@@ -117,7 +98,6 @@ impl Ahead {
     pub(super) fn take(&self, to: &http::Uri) -> Option<Opening> {
         let mut state = self.state.lock().unwrap();
         state.lead(to);
-        state.retire();
         let unused = state.unused.pop_front();
         state.opened += usize::from(unused.is_none());
         unused.map(|(_, opening)| opening)
@@ -129,7 +109,7 @@ impl Ahead {
         };
         let now = Instant::now();
         let others = state.opened..state.wanted;
-        let opening = others.map(|_| (now, Opening(tokio::spawn(open()))));
+        let opening = others.map(|_| (now, tokio::spawn(open())));
         state.unused.extend(opening);
         state.opened = state.opened.max(state.wanted);
         // The copy may turn out not to need them.
@@ -137,7 +117,8 @@ impl Ahead {
         tokio::spawn(async move {
             tokio::time::sleep(KEPT).await;
             if let Some(ahead) = ahead.upgrade() {
-                ahead.state.lock().unwrap().retire();
+                let unused = &mut ahead.state.lock().unwrap().unused;
+                unused.retain(|(since, _)| since.elapsed() < KEPT);
             }
         });
     }
@@ -158,12 +139,6 @@ impl State {
                 to: to.scheme().cloned().zip(to.authority().cloned()),
                 ..Self::default()
             };
-        }
-    }
-    fn retire(&mut self) {
-        let old = |(since, _): &(Instant, Opening)| since.elapsed() >= KEPT;
-        while self.unused.front().is_some_and(old) {
-            self.unused.pop_front();
         }
     }
 }
