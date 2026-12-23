@@ -26,7 +26,8 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 }
 
 /// Share the regions of `destination` that equal `source`, and return how
-/// many bytes the two then share. The kernel alone decides what is equal.
+/// many bytes it found shared or shared itself. The kernel alone decides what
+/// is equal. After a difference, the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
     const MAX_RANGE: u64 = 16 << 20;
     let length = length.min(source.metadata()?.len());
@@ -319,21 +320,36 @@ mod tests {
         let tree = crate::test_support::tempdir().unwrap();
         let (donor, target) = (create(&tree, "donor"), create(&tree, "target"));
         let size = 256 << 10;
-        donor.write_all_at(&vec![37; size as usize], 0).unwrap();
-        if !try_clone(&donor, &target, size) {
-            eprintln!("skipped: filesystem cannot clone");
+        // Btrfs does not give the exact place of compressed data.
+        let mut state = 1u64;
+        let bytes: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .take(size as usize)
+        .collect();
+        donor.write_all_at(&bytes, 0).unwrap();
+        // ZFS clones files but does not support FIDEDUPERANGE.
+        let unsupported = |e: std::io::Error| e.raw_os_error() == Some(libc::EOPNOTSUPP);
+        if !try_clone(&donor, &target, size)
+            || share_range(&donor, &target, 1, 1).is_err_and(unsupported)
+        {
+            eprintln!("skipped: filesystem cannot clone and share");
             return;
         }
         donor.sync_all().unwrap();
         assert!(share_extents(&donor, &target, 0, size));
         // Still in the page cache, over an extent the two share.
-        target.write_all_at(b"x", 8).unwrap();
+        target.write_all_at(&[!bytes[8]], 8).unwrap();
         assert!(!share_extents(&donor, &target, 0, size));
         assert!(share_extents(&donor, &target, size / 2, size / 2));
-        assert_eq!(dedupe(&donor, &target, size).unwrap(), size / 2);
+        assert_eq!(dedupe(&donor, &target, size).unwrap(), 0);
+        target.write_all_at(&bytes[8..9], 8).unwrap();
+        assert_eq!(dedupe(&donor, &target, size).unwrap(), size);
+        assert!(share_extents(&donor, &target, 0, size));
         // Equal data written separately is not in the same place.
         let copy = create(&tree, "copy");
-        copy.write_all_at(&vec![37; size as usize], 0).unwrap();
+        copy.write_all_at(&bytes, 0).unwrap();
         copy.sync_all().unwrap();
         assert!(!share_extents(&donor, &copy, 0, size));
         assert_eq!(dedupe(&donor, &copy, size).unwrap(), size);
