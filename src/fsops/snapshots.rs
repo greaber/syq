@@ -279,12 +279,13 @@ impl FsOps {
         Err(error)
     }
 
+    /// Find a snapshot file to link for `path`. With `ahead`, the lookup of
+    /// one file among others, keep it open next to theirs.
     pub(super) fn try_snapshot(
         &mut self,
         path: &[u8],
         plan: &SnapshotPlan,
-        ahead: bool,
-        (reserved, ruled_out): (Option<(u64, u64)>, &[(u64, u64)]),
+        ahead: Option<&SnapshotLookup>,
     ) -> Result<SnapshotReply> {
         let snapshots = SNAPSHOTS
             .get()
@@ -292,7 +293,7 @@ impl FsOps {
         let target = self.destination_mutation_target(path)?;
         let mut extra = None;
         let mut partials = false;
-        if ahead {
+        if ahead.is_some() {
             // An unknown scan does not show that there are none.
             partials = self.descriptor_session.partials.contains(&target) != Some(false);
             let held = self.snapshot_links.len();
@@ -314,11 +315,12 @@ impl FsOps {
             }
         }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
-        let mut turn = match reserved {
-            Some(identity) => Turn::Reserved(identity),
+        let ruled_out = ahead.map_or(&[][..], |lookup| &lookup.ruled_out);
+        let mut turn = match ahead.map(|lookup| lookup.reserved) {
+            Some(Some(identity)) => Turn::Reserved(identity),
             // With overlapping snapshot roots even a single name can be
             // reached by two different relative paths.
-            None if ahead => Turn::Discover(if snapshots.roots.len() > 1 { 1 } else { 2 }),
+            Some(None) => Turn::Discover(if snapshots.roots.len() > 1 { 1 } else { 2 }),
             None => Turn::Alone,
         };
         // Notices for directories passed over, raised only if no later one
