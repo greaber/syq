@@ -1,30 +1,61 @@
 //! Stop a batch when S3 stops answering, instead of spending every object's
 //! retries on a service that is down.
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-    Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Mutex,
+    },
+    time::Duration,
 };
+use tokio::time::Instant;
 
 /// Requests that fail after their retries without an answer from the service,
 /// with none answered in between, before a batch stops. A partial outage or
 /// throttling that still lets some requests through never reaches this. Nor
 /// does one object, whose parts may all fail for a reason of its own: see
-/// [`Parts`].
+/// [`Parts`]. Nor do objects that the service refuses while it accepts others: see
+/// [`patience`].
 pub(crate) const LIMIT: u32 = 8;
+
+/// If the service refuses requests (HTTP 429 or 503), rather than fail or be out of
+/// reach, it must not have answered any for this long either: the time that one
+/// backs off for on average before it runs out of `retries`. It may refuse only some
+/// objects, and eight of them can fail between two answers for others that take
+/// long. Or a quota for each minute is used up.
+fn patience(retries: u32) -> Duration {
+    // The SDK waits for a random part of 1, 2, 4 seconds and so on, 20 at most.
+    let most = |retry: u32| 2f64.powi(retry.min(8) as i32).min(20.0);
+    Duration::from_secs_f64((0..retries).map(most).sum::<f64>() / 2.0)
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Outage {
     streak: Mutex<Streak>,
+    patience: Duration,
     stopped: AtomicBool,
     notify: tokio::sync::Notify,
 }
 
 /// The failures since a request was last answered.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Streak {
     failures: u32,
     /// The object they are all parts of, if they are and it is unanswered.
     object: Option<u64>,
+    /// Whether the service has refused a request since, and when it last answered
+    /// one, or the batch began.
+    refused: bool,
+    since: Instant,
+}
+impl Default for Streak {
+    fn default() -> Self {
+        Self {
+            failures: 0,
+            object: None,
+            refused: false,
+            since: Instant::now(),
+        }
+    }
 }
 
 /// The parts of one object. The service may be unable to read or store that
@@ -51,12 +82,20 @@ impl Parts {
 }
 
 impl Outage {
+    /// For a batch whose requests are sent again up to `retries` times.
+    pub(crate) fn new(retries: u32) -> Self {
+        Self {
+            patience: patience(retries),
+            ..Self::default()
+        }
+    }
+
     /// One that stops nothing before [`Self::start`], for a batch that plans
     /// first with requests whose failure ends it or does not matter.
-    pub(crate) fn not_started() -> Self {
+    pub(crate) fn not_started(retries: u32) -> Self {
         Self {
             stopped: AtomicBool::new(true),
-            ..Self::default()
+            ..Self::new(retries)
         }
     }
 
@@ -69,6 +108,11 @@ impl Outage {
     /// The service answered, even with an error such as 404 or 403.
     pub(crate) fn responded(&self) {
         *self.streak() = Streak::default();
+    }
+
+    /// The service refused a request, which may be sent again.
+    pub(crate) fn refused(&self) {
+        self.streak().refused = true;
     }
 
     fn streak(&self) -> std::sync::MutexGuard<'_, Streak> {
@@ -104,7 +148,8 @@ impl Outage {
                 streak.object = None;
             }
             streak.failures = streak.failures.saturating_add(1);
-            streak.failures >= LIMIT && streak.object.is_none()
+            let many = streak.failures >= LIMIT && streak.object.is_none();
+            many && (!streak.refused || streak.since.elapsed() >= self.patience)
         };
         if stop && !self.stopped.swap(true, Relaxed) {
             // The batch has one waiter; a stored permit covers a later wait.
@@ -171,9 +216,43 @@ mod tests {
         assert!(fail(&outage, Some(&object), 1));
     }
 
+    /// The service may refuse some objects while it works on others.
+    #[tokio::test(start_paused = true)]
+    async fn refused_objects_stop_a_batch_only_after_a_time_without_an_answer() {
+        let seconds = [0, 1, 3, 10].map(|retries| patience(retries).as_secs_f64());
+        assert_eq!(seconds, [0.0, 0.5, 3.5, 65.5]);
+        let fail = |outage: &Outage| {
+            (0..LIMIT).for_each(|_| outage.exhausted());
+            outage.stopped.load(Relaxed)
+        };
+        let outage = Outage::new(10);
+        let (short, rest) = (Duration::from_millis(1), patience(10));
+        for answered in [true, false] {
+            outage.refused();
+            for wait in [Duration::ZERO, rest - short] {
+                tokio::time::sleep(wait).await;
+                assert!(!fail(&outage));
+            }
+            if answered {
+                outage.responded();
+            }
+        }
+        tokio::time::sleep(short).await;
+        assert!(fail(&outage));
+        // Planning before the start may take as long.
+        let outage = Outage::not_started(10);
+        tokio::time::sleep(rest).await;
+        outage.start();
+        outage.refused();
+        assert!(!fail(&outage));
+        // Without a refusal since the last answer, there is nothing to wait for.
+        outage.responded();
+        assert!(fail(&outage));
+    }
+
     #[tokio::test]
     async fn failures_before_the_start_stop_nothing_then_or_later() {
-        let outage = Outage::not_started();
+        let outage = Outage::not_started(0);
         let stops = || tokio::time::timeout(std::time::Duration::from_millis(50), outage.stopped());
         for _ in 0..2 * LIMIT {
             outage.exhausted();

@@ -668,7 +668,7 @@ impl Engine {
         let control = Arc::<super::tuning::ControlSamples>::default();
         let uploads = Arc::new(super::cancel::Cancellation::default());
         let authorization = super::authorization::connect(&args, &options).await?;
-        let outage = Arc::new(super::outage::Outage::default());
+        let outage = Arc::new(super::outage::Outage::new(options.retries));
         let (client, note, discovered_region) = client::connect_authorized(
             &mut options,
             control.clone(),
