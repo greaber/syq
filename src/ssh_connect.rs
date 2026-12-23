@@ -58,24 +58,57 @@ pub(crate) struct Connections(Mutex<Known>);
 struct Known {
     /// ssh had to connect for one login, so it does for the ones after it.
     left_to_ssh: bool,
-    /// The recent routes, with the arguments of the login each is for. A
-    /// `Match` in ssh's configuration can depend on the remote command.
-    routes: Vec<(Vec<OsString>, Instant, Route)>,
+    recent: Vec<Direct>,
     /// Holds the socket of each offer, unless the multiplexer has a private
     /// directory for that.
     directory: Option<crate::private_broker::SignalCleanedDir>,
     offered: u64,
 }
 
+/// A login that goes straight to one of its host's addresses.
+#[derive(Debug)]
+struct Direct {
+    /// A `Match` in ssh's configuration can depend on the remote command.
+    arguments: Vec<OsString>,
+    found: Instant,
+    /// The whole configuration, as `ssh -G` prints it.
+    config: String,
+    /// Without addresses until a login needs them.
+    route: Route,
+}
+
 impl Connections {
+    /// What ssh says it would do for `login`, a complete ssh command for
+    /// `host`, if it would connect straight to one of the host's addresses.
+    /// `directory` is as for `offer`.
+    pub(crate) fn configuration(
+        &self,
+        login: &Command,
+        host: &str,
+        directory: &Path,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<String> {
+        let config = program().and_then(|program| {
+            let mut known = self.known();
+            let direct = known.direct(login, host, directory, &program, cancelled)?;
+            Some(direct.config.clone())
+        });
+        if config.is_none() {
+            self.leave_to_ssh();
+        }
+        config
+    }
+
     /// The command to start instead of `login`, a complete ssh command for
-    /// `host`, and the offer to `serve` it with. The offer's socket goes in
+    /// `host`, and the offer to `serve` it with. The command also gets
+    /// `options`, which take precedence. The offer's socket goes in
     /// `directory`, if there is a private one. None if ssh would do more
     /// than connect to one of the host's addresses, if anything here is
     /// unclear, or once `cancelled`. Then `login` does it all.
     pub(crate) fn offer(
         &self,
         login: &Command,
+        options: &[String],
         host: &str,
         directory: Option<&Path>,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -84,7 +117,7 @@ impl Connections {
             let (route, socket) = self
                 .known()
                 .prepare(login, host, directory, &program, cancelled)?;
-            let command = with_connection_from(&socket, &program, login)?;
+            let command = with_connection_from(&socket, &program, options, login)?;
             let listener =
                 crate::process::with_inheritance_guard(|| UnixListener::bind(&socket)).ok()?;
             let offer = Offer {
@@ -187,37 +220,72 @@ impl Known {
             return None;
         }
         if directory.is_none() && self.directory.is_none() {
-            self.directory = crate::conn::private_ssh_directory().ok();
+            self.directory = crate::conn::private_ssh_directory(&std::env::temp_dir()).ok();
         }
-        let directory = directory.or(self.directory.as_ref().map(|own| own.path()))?;
-        self.routes.retain(|(_, found, _)| found.elapsed() < ROUTE);
+        let directory = directory
+            .or(self.directory.as_ref().map(|own| own.path()))?
+            .to_owned();
+        let direct = self.direct(login, host, &directory, program, cancelled)?;
+        if direct.route.addresses.is_empty() {
+            direct.route.look_up(cancelled)?;
+        }
+        let route = direct.route.clone();
+        self.offered += 1;
+        Some((route, directory.join(self.offered.to_string())))
+    }
+
+    fn direct(
+        &mut self,
+        login: &Command,
+        host: &str,
+        directory: &Path,
+        program: &str,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<&mut Direct> {
+        if self.left_to_ssh {
+            return None;
+        }
+        self.recent.retain(|login| login.found.elapsed() < ROUTE);
         let arguments: Vec<OsString> = login.get_args().map(OsString::from).collect();
-        let route = match self.routes.iter().find(|(of, _, _)| *of == arguments) {
-            Some((_, _, route)) => route.clone(),
+        let known = self
+            .recent
+            .iter()
+            .position(|login| login.arguments == arguments);
+        let index = match known {
+            Some(index) => index,
             None => {
                 if !is_openssh(login.get_program()) || !Path::new(SHELL).exists() {
                     return None;
                 }
-                let connected = with_connection_from(&directory.join("0"), program, login)?;
-                let mut route = Route::direct(&configuration(login, &connected, host, cancelled)?)?;
-                route.look_up(cancelled)?;
-                self.routes.push((arguments, Instant::now(), route.clone()));
-                route
+                let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
+                let config = configuration(login, &connected, host, cancelled)?;
+                self.recent.push(Direct {
+                    arguments,
+                    found: Instant::now(),
+                    route: Route::direct(&config)?,
+                    config,
+                });
+                self.recent.len() - 1
             }
         };
-        self.offered += 1;
-        Some((route, directory.join(self.offered.to_string())))
+        self.recent.get_mut(index)
     }
 }
 
-/// `login`, fetching its connection from `socket`.
-fn with_connection_from(socket: &Path, program: &str, login: &Command) -> Option<Command> {
+/// `login` with `options`, fetching its connection from `socket`.
+fn with_connection_from(
+    socket: &Path,
+    program: &str,
+    options: &[String],
+    login: &Command,
+) -> Option<Command> {
     let socket = socket.to_str().filter(|path| plain(path))?;
     let mut command = Command::new(login.get_program());
     command
         // ssh keeps the first value it is given for an option.
         .args(["-o", "ProxyUseFdpass=yes", "-o"])
         .arg(format!("ProxyCommand={program} {FLAG} {socket}"))
+        .args(options)
         .args(login.get_args())
         .env("SHELL", SHELL);
     Some(command)
