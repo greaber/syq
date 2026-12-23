@@ -1231,6 +1231,34 @@ fn a_directory_replaced_before_its_turn_is_taken_as_it_is_then() {
     }
 }
 
+/// Not every filesystem tells the types of what it lists. A directory then
+/// turns up among the files, and is emptied like any other.
+#[test]
+fn a_directory_that_is_not_listed_as_one_is_emptied_as_well() {
+    for dry_run in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        fs::create_dir(temp.path().join("sub")).unwrap();
+        fs::write(temp.path().join("sub/inside"), b"x").unwrap();
+        let (mut pool, queued, sent) = pool_of(8, 4);
+        Arc::get_mut(&mut pool).unwrap().dry_run = dry_run;
+        let names = Arc::new(b"file\0sub\0".to_vec());
+        let entries = [0, 5].map(|name| Found {
+            name,
+            file_type: None,
+        });
+        let contents = Contents::new(scan_job(temp.path()), names, entries.into());
+        process_task(&pool, Task::Contents(contents));
+        for task in std::iter::from_fn(|| queued.try_recv().ok()) {
+            process_task(&pool, task);
+        }
+        let outcomes = sent.try_iter().filter_map(Result::unwrap).flatten();
+        let paths: Vec<_> = outcomes.map(|outcome| outcome.path).collect();
+        assert_eq!(paths, [&b"file"[..], b"sub/inside", b"sub"]);
+        assert_eq!(names_left(temp.path()).len(), if dry_run { 2 } else { 0 });
+    }
+}
+
 /// While a worker is busy with a large directory, others can run out of work.
 /// They get what it has set aside, but only then.
 #[test]
@@ -1607,6 +1635,29 @@ fn workers_stay_only_as_long_as_files_are_mostly_large() {
     // In a dry run they only look.
     Arc::get_mut(&mut pool).unwrap().dry_run = true;
     assert!(contents.step_in(&pool) && !contents.step_aside(&pool));
+}
+
+/// A worker that is one too many, now that the files are small, leaves after a
+/// turn. The others stay until nothing is left.
+#[test]
+fn a_worker_too_many_leaves_after_a_turn() {
+    for (workers, files_left) in [(DIRECTORY_WORKERS, 0), (DIRECTORY_WORKERS + 1, 4)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        for i in 0..5 {
+            fs::write(temp.path().join(format!("f{i}")), b"x").unwrap();
+        }
+        let _hook = hook_unlinks_in(temp.path(), |_| std::thread::sleep(2 * TURN));
+        let (pool, _queued, _sent) = pool_of(0, 8);
+        let job = scan_job(temp.path());
+        // The others are still at it.
+        job.remaining.store(workers, Ordering::SeqCst);
+        let contents = found_in(&job);
+        contents.workers.store(workers, Ordering::Relaxed);
+        work_through(&mut Worker::new(&pool), contents.clone());
+        assert_eq!(names_left(temp.path()).len(), files_left);
+        assert_eq!(contents.workers.load(Ordering::Relaxed), workers - 1);
+        assert_eq!(job.remaining.load(Ordering::SeqCst), workers - 1);
+    }
 }
 
 /// A worker takes only its share of a few slow entries. With all of them it
