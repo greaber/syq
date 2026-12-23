@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     cli::Args,
-    conn::{self, Conn, Endpoint},
+    conn::{self, Conn, Endpoint, OptionalLogin},
     descriptor_broker::DescriptorTicket,
     proto::{Request, Response},
     tune,
@@ -215,17 +215,75 @@ struct Workers {
     ready: Arc<tokio::sync::Notify>,
     upload: bool,
     runtime: tokio::runtime::Handle,
-    /// Any worker may start ssh for as long as it runs, also once the input
-    /// has been read or has failed, or the copy was cancelled.
-    _not_inherited: Arc<Vec<Arc<fd::NotInherited>>>,
+}
+/// How a worker gets its connection.
+enum Login {
+    /// It connects itself, as one of the first or not.
+    Connect {
+        first: bool,
+    },
+    Made(Box<dyn Conn>),
+    /// It has nothing left to do.
+    Unneeded,
 }
 impl Workers {
-    fn run(&self, id: usize, permit: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+    /// The login of a worker that joins the one there is. The copy does not wait
+    /// for a login that turns out to be unneeded.
+    async fn join(&self, id: usize) -> Result<Login> {
+        let (compress, settings) = (self.args.compress, self.controls.settings);
+        let endpoint = &self.session.endpoint;
+        let Some(login) = endpoint.separate_login(compress, self.ticket.clone(), settings) else {
+            return Ok(Login::Connect { first: id < 2 });
+        };
+        let (made, mut login_made) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name(format!("stream-login-{id}"))
+            .spawn(move || {
+                if let Err(Ok(OptionalLogin::Made(mut unneeded))) = made.send(login()) {
+                    unneeded.detach();
+                }
+            })
+            .context("start stream login")?;
+        loop {
+            tokio::select! {
+                login = &mut login_made => {
+                    return Ok(match login.context("stream login stopped")?? {
+                        OptionalLogin::Made(conn) => Login::Made(conn),
+                        OptionalLogin::Failed => Login::Connect { first: true },
+                        OptionalLogin::MayAsk => Login::Connect { first: id < 2 },
+                    });
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                    if self.none_left() {
+                        return Ok(Login::Unneeded);
+                    }
+                }
+            }
+        }
+    }
+    /// Whether all of the stream has gone to a worker, or the copy has failed.
+    fn none_left(&self) -> bool {
+        // A worker that waits for a job holds the lock.
+        let taken = || self.jobs.try_lock().is_ok_and(|jobs| jobs.is_empty());
+        self.cancelled.load(Relaxed) || (self.draining.load(Relaxed) && taken())
+    }
+    fn run(
+        &self,
+        id: usize,
+        login: Login,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let (first, login) = match login {
+            Login::Connect { first } => (first, None),
+            Login::Made(login) => (false, Some(login)),
+            Login::Unneeded => return Ok(()),
+        };
         self.gate.mark_warming(id);
         let mut worker = self.session.worker(
             self.ticket.clone(),
             self.controls.settings,
-            self.args.transfer.connections_default && id < 2,
+            self.args.transfer.connections_default && first,
+            login,
             &self.cancelled,
             permit,
         )?;
@@ -536,12 +594,6 @@ pub(crate) async fn execute(
         .map(fd::Descriptor::metadata_file)
         .transpose()?
         .flatten();
-    let not_inherited: Vec<_> = input
-        .iter()
-        .chain(output.iter())
-        .chain(commit.iter())
-        .filter_map(fd::Descriptor::not_inherited)
-        .collect();
     let budget = session.budget.clone();
     let (jobs_tx, jobs_rx) = mpsc::channel(QUEUE);
     let (results_tx, mut results_rx) = mpsc::channel(64);
@@ -583,9 +635,11 @@ pub(crate) async fn execute(
         ready: ready.clone(),
         upload: input.is_some(),
         runtime: tokio::runtime::Handle::current(),
-        _not_inherited: Arc::new(not_inherited),
     };
     let mut tasks = tokio::task::JoinSet::new();
+    let alone = prepared.first < prepared.workers;
+    // Later workers join the first one, if it was alone.
+    let first = if alone { prepared.first } else { usize::MAX };
     // How many workers no longer care whether the stream drains.
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let spawn = |tasks: &mut tokio::task::JoinSet<Result<()>>, id| {
@@ -601,6 +655,11 @@ pub(crate) async fn execute(
                     return Ok(());
                 };
                 started.fetch_add(1, Relaxed);
+                let login = if id < first {
+                    Login::Connect { first: id < 2 }
+                } else {
+                    worker.join(id).await?
+                };
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let running = worker.clone();
                 // Reserve shared capacity before creating a thread. Workers
@@ -608,7 +667,7 @@ pub(crate) async fn execute(
                 let thread = std::thread::Builder::new()
                     .name(format!("stream-{id}"))
                     .spawn(move || {
-                        let _ = result_tx.send(running.run(id, permit));
+                        let _ = result_tx.send(running.run(id, login, permit));
                     })
                     .context("start stream data worker")?;
                 let result = result_rx.await;
@@ -625,7 +684,6 @@ pub(crate) async fn execute(
     for id in gate.begin_warming(prepared.first) {
         spawn(&mut tasks, id);
     }
-    let alone = prepared.first < prepared.workers;
     // The queue may hold less, if the requests are small.
     let one_login = ONE_LOGIN.min((QUEUE / 2 * controls.settings.request_size) as u64);
     let behind = Arc::new(tokio::sync::Notify::new());

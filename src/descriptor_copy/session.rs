@@ -99,6 +99,15 @@ pub(crate) struct Session {
     #[cfg(test)]
     pub connections_created: AtomicU64,
 }
+impl Drop for Session {
+    fn drop(&mut self) {
+        // They are done, and end by themselves. To wait for one after the other
+        // would take a round trip each.
+        for connection in self.connections.get_mut().unwrap() {
+            connection.detach();
+        }
+    }
+}
 impl Session {
     pub fn connect(args: &Args, location: &Location) -> Result<Arc<Self>> {
         Self::connect_shared(args, location, Resources::new(args))
@@ -243,18 +252,24 @@ impl Session {
         ticket: DescriptorTicket,
         settings: Settings,
         first: bool,
+        login: Option<Box<dyn Conn>>,
         cancelled: &AtomicBool,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Worker> {
         anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
-        let cached = self.connections.lock().unwrap().pop();
+        let cached = match &login {
+            Some(_) => None,
+            None => self.connections.lock().unwrap().pop(),
+        };
         let mut worker = Worker {
             session: self.clone(),
             connection: None,
             reusable: false,
             _permit: permit,
         };
-        worker.connection = Some(if let Some(mut connection) = cached {
+        worker.connection = Some(if let Some(login) = login {
+            login
+        } else if let Some(mut connection) = cached {
             // Release was sent after the previous entry's checked fence. Send
             // the new bind before draining both replies, costing just one RTT.
             connection.send(Request::BindStream(Some((ticket, settings))))?;

@@ -6,14 +6,20 @@ use std::time::{Duration, Instant};
 
 /// Stands in for OpenSSH: logs each login and each session on one. A session
 /// waits for the file `go`. As with `ControlPersist=no`, a login ends only
-/// after its sessions. The remote command runs here.
+/// after its sessions. The remote command runs here. The bound address keeps
+/// syq from connecting for ssh. It waits for nothing longer than half a minute,
+/// in case its test was killed.
 fn ssh(t: &Tmp) -> PathBuf {
     let ssh = t.path("bin/ssh");
     let script = r#"#!/bin/sh
 root=ROOT
+later() {
+    waited=$((${waited:-0} + 1))
+    [ $waited -lt 1500 ] && sleep 0.02
+}
 [ -e /dev/fd/7 ] && echo "inherits the input" >> $root/log
 for argument; do
-    [ "$argument" = -G ] && exit 255
+    [ "$argument" = -G ] && printf 'hostname server\nbindaddress 10.0.0.1\n' && exit
 done
 master=no
 while [ "$1" != -- ]; do
@@ -27,7 +33,7 @@ if [ "$master" = yes ]; then
     echo login >> $root/log
     : > "$socket"
     /bin/sh -c "$3"
-    while ls $root/session-* >/dev/null 2>&1; do sleep 0.02; done
+    while ls $root/session-* >/dev/null 2>&1 && later; do :; done
 elif [ -e $root/broken ]; then
     exit 127
 elif [ -e $root/fails-once ]; then
@@ -38,12 +44,15 @@ elif [ -e $root/fails-once ]; then
 elif [ -e "$socket" ]; then
     echo session >> $root/log
     : > $root/session-$$
-    while [ ! -e $root/go ]; do sleep 0.02; done
+    while [ ! -e $root/go ] && later; do :; done
     /bin/sh -c "$3"
     rm $root/session-$$
 else
     echo login >> $root/log
-    exec /bin/sh -c "$3"
+    [ -e $root/refuses ] && exit 255
+    while [ -e $root/hangs ] && later; do :; done
+    /bin/sh -c "$3"
+    echo finished >> $root/finished
 fi
 "#;
     executable(&ssh, script.replace("ROOT", &t.s("")).as_bytes());
@@ -138,9 +147,9 @@ fn go_at(t: &Tmp, count: usize) -> impl FnOnce() + Send + 'static {
     }
 }
 
-/// Seven logins besides the first one, on which two workers run.
+/// Seven workers with logins of their own besides the one on the first login.
 fn all_workers() -> Vec<&'static str> {
-    [&["login"; 7][..], &["session"; 2]].concat()
+    [&["login"; 8][..], &["session"]].concat()
 }
 
 #[test]
@@ -261,6 +270,44 @@ fn a_burst_after_a_pause_gets_other_workers() {
     });
     assert_eq!(read(&t.path("into/target")), data);
     assert!(log.len() > 2, "{log:?}");
+}
+
+/// They go on to finish by themselves, and keep nothing of the copy's open.
+#[test]
+fn a_copy_does_not_wait_for_logins_it_does_not_need() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    write(&t.path("hangs"), b"");
+    let log = t.path("log");
+    let log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(b"data").unwrap();
+        wait_until("the logins", || {
+            fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 9)
+        });
+    });
+    assert_eq!(read(&t.path("target")), b"data");
+    assert_eq!(log.len(), 9, "{log:?}");
+    assert!(!t.path("finished").exists());
+    assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+    fs::remove_file(t.path("hangs")).unwrap();
+    wait_until("the end of the logins", || {
+        fs::read_to_string(t.path("finished")).is_ok_and(|log| log.lines().count() == 7)
+    });
+}
+
+#[test]
+fn workers_share_the_first_login_if_the_server_refuses_more() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    let data = prng(5 << 20, 9);
+    let (input, go) = (data.clone(), go_at(&t, 16));
+    let mut log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(&input).unwrap();
+        go();
+    });
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    assert_eq!(log, [&["login"; 8][..], &["session"; 8]].concat());
 }
 
 #[test]
