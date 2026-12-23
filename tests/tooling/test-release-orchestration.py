@@ -594,6 +594,7 @@ exec "$SYQ_TEST_REAL_GIT" "$@"
 
 FAKE_PREFLIGHT_GH = """#!{python}
 import json, os, sys
+from urllib.parse import parse_qs, urlsplit
 args = sys.argv[1:]
 if args[:2] == ["api", "--paginate"]:
     args = ["api"] + args[3:]
@@ -614,7 +615,10 @@ elif key == "api:user":
     print("greaber")
 elif args[:1] == ["api"]:
     if "/commits/" in joined and "/check-runs" in joined.split("/commits/", 1)[1]:
-        print(env["SYQ_TEST_CHECKS_JSON"])
+        # As GitHub does: the runs of the name asked for, 100 to a page.
+        name = parse_qs(urlsplit(args[-1]).query).get("check_name")
+        runs = json.loads(env["SYQ_TEST_CHECKS_JSON"])["check_runs"]
+        print(json.dumps({{"check_runs": [run for run in runs if not name or run["name"] in name][:100]}}))
     elif "/attempts/" in joined and "/jobs?" in joined.split("/attempts/", 1)[1]:
         print('[{{"jobs":[{{"name":"release-certification","status":"completed","conclusion":"success"}}]}}]')
     elif "/actions/workflows/" in joined and "/runs?" in joined.split("/actions/workflows/", 1)[1]:
@@ -759,6 +763,13 @@ class PreflightTests(Scratch):
         nightly["workflow_runs"][0]["event"] = "schedule"
         self.assertPasses(self.tool(SCRIPTS / "verify-release-ci.py", "greaber/syq", self.head,
                                     SYQ_TEST_WORKFLOW_RUNS_JSON=json.dumps(nightly)))
+
+    def test_required_checks_are_found_among_many(self):
+        others = [f"other {number}" for number in range(100)]
+        required = ["rust", "sdks", "macos", "linux-arm64", "conformance"]
+        self.assertPasses(self.preflight(SYQ_TEST_CHECKS_JSON=check_runs(*others, *required)))
+        self.assertFails(self.preflight(SYQ_TEST_CHECKS_JSON=check_runs(*others, *required[:-1])),
+                         "required check conformance is missing")
 
     def test_rotated_repository_key_must_update_source_key(self):
         # Rotating the repository key must also update the embedded source-build key.
