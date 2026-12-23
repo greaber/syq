@@ -679,12 +679,14 @@ mod tests {
     #[test]
     fn a_connection_that_is_not_answered_in_time_ends() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let connect = || TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let ended = |mut stream: TcpStream| {
+        let connect = || {
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            // macOS refuses to set this once the connection has ended.
             let wait = Some(Duration::from_millis(300));
             stream.set_read_timeout(wait).unwrap();
-            stream.read(&mut [0]).is_ok_and(|count| count == 0)
+            stream
         };
+        let ended = |mut stream: TcpStream| stream.read(&mut [0]).is_ok_and(|count| count == 0);
         let stream = connect();
         drop(end_unless_dropped(&stream, Duration::from_millis(1)).unwrap());
         assert!(!ended(stream));
