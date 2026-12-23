@@ -470,6 +470,15 @@ impl Progress {
             .saturating_sub(self.bytes_skipped.load(Relaxed))
     }
 
+    /// Planned files neither copied nor found unchanged so far. Those that were
+    /// skipped still count.
+    pub(crate) fn files_left(&self) -> u64 {
+        self.files_total
+            .load(Relaxed)
+            .saturating_sub(self.files_done.load(Relaxed))
+            .saturating_sub(self.files_unchanged.load(Relaxed))
+    }
+
     pub fn add_bytes(&self, n: u64) {
         let done = self.bytes_done.fetch_add(n, Relaxed).saturating_add(n);
         self.tuning_high_water.fetch_max(done, Relaxed);
