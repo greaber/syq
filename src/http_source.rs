@@ -329,7 +329,19 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
         || check_cancelled(&cancelled),
         |stage, place| {
             recovery = resume::Recovery::open(&plan.url, place, source.as_ref());
+            let anew = |why: &str| {
+                if !args.quiet {
+                    let name = plan.destination_name();
+                    crate::output::diagnostic!("Starting {name} over: {why}");
+                }
+            };
             let Some(source) = source else {
+                if recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.has_earlier())
+                {
+                    anew("the server does not offer the rest alone any more");
+                }
                 return copy_whole(&agent, &url, response, length, stage, &cancelled);
             };
             let size = source.size();
@@ -338,13 +350,17 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
             let mut body = Some(body);
             let mut before = resume::Written::default();
             if let Some(recovery) = &mut recovery {
-                if let Some(donor) = recovery.donor(stage) {
-                    // It would bring the whole file once more.
-                    body = None;
-                    let seeded = recovery.seed(stage, donor, &check);
-                    kept = recovery.kept();
-                    place.keep.set(recovery.keeps_stage());
-                    before = seeded?;
+                match recovery.donor(stage) {
+                    Some(Ok(donor)) => {
+                        // It would bring the whole file once more.
+                        body = None;
+                        let seeded = recovery.seed(stage, donor, &check);
+                        kept = recovery.kept();
+                        place.keep.set(recovery.keeps_stage());
+                        before = seeded?;
+                    }
+                    Some(Err(why)) => anew(why),
+                    None => {}
                 }
             }
             if before.bytes() > 0 && !args.quiet {
@@ -355,7 +371,13 @@ pub(crate) fn download(plan: Plan, args: &Args) -> Result<i32> {
                     human(size)
                 );
             }
-            crate::fsops::preallocate_download(stage, size)?;
+            if let Err(error) = crate::fsops::preallocate_download(stage, size) {
+                // It can have got a part of the room.
+                if let Some(recovery) = &recovery {
+                    recovery.trim(stage);
+                }
+                return Err(error);
+            }
             let (began, resumed) = (Instant::now(), before.bytes() > 0);
             let written = Arc::new(Mutex::new(before));
             // Writing it all to the disk can take long. A signal during that ends

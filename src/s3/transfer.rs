@@ -5963,15 +5963,15 @@ async fn content_md5(
 /// The most threads seeding a new partial.
 const SEED_THREADS: usize = 4;
 
-/// Copy into the new partial `output` the parts of an earlier run's partial
-/// `donor` that its record vouches for, and return the sum of each kept part
-/// for the new record. The donor is only a hint: each part is hashed as the new
-/// partial now holds it, in bounded pieces, and one that does not match its
-/// record is not kept, so that a download overwrites it. The donor is cloned
-/// where the filesystem can, and its parts are otherwise copied in the
-/// kernel or through a bounded buffer. A few threads share the parts, as
-/// the parallel downloads that checked them in place used to. It ends early
-/// when `check` fails.
+/// Copy into the new partial `output`, which has its length already, the parts
+/// of an earlier run's partial `donor` that its record vouches for, and return
+/// the sum of each kept part for the new record. The donor is only a hint: each
+/// part is hashed as the new partial now holds it, in bounded pieces, and one
+/// that does not match its record is not kept, so that a download overwrites
+/// it. The donor is cloned where the filesystem can, and its parts are
+/// otherwise copied in the kernel or through a bounded buffer. A few threads
+/// share the parts, as the parallel downloads that checked them in place used
+/// to. It ends early when `check` fails.
 pub(crate) fn seed_download_parts(
     donor: &File,
     output: &File,
@@ -6015,13 +6015,7 @@ pub(crate) fn seed_download_parts(
         let mut done = 0;
         while done < length {
             let piece = (length - done).min(buffer.len() as u64) as usize;
-            match output.read_exact_at(&mut buffer[..piece], offset + done) {
-                // The donor ends before this part does.
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Ok(None);
-                }
-                result => result?,
-            }
+            output.read_exact_at(&mut buffer[..piece], offset + done)?;
             sum.update(&buffer[..piece]);
             if let Some(converted) = &mut converted {
                 converted.update(&buffer[..piece]);

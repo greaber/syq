@@ -250,9 +250,9 @@ impl Recovery {
         })
     }
 
-    /// The partial file that an earlier run left of the same version, if it can
-    /// be used for `stage`.
-    pub fn donor(&mut self, stage: &File) -> Option<Donor> {
+    /// The partial file that an earlier run left, or why it cannot be used for
+    /// `stage`.
+    pub fn donor(&mut self, stage: &File) -> Option<Result<Donor, &'static str>> {
         let old = self.earlier.take()?;
         let blocks = old.size.div_ceil(old.block.max(1));
         let owner = stage.metadata().ok().map(|stage| stage.uid());
@@ -273,9 +273,13 @@ impl Recovery {
         });
         let Some(file) = donor else {
             self.forget(&old);
-            return None;
+            return Some(Err(if same {
+                "its partial file is gone or was replaced"
+            } else {
+                "the server has another version of it, or sends it from another place"
+            }));
         };
-        Some(Donor { file, record: old })
+        Some(Ok(Donor { file, record: old }))
     }
 
     /// Copy what `donor` has into the new `stage`, and return what that is.
@@ -293,7 +297,11 @@ impl Recovery {
         } = donor;
         let checks = (old.check(), old.check());
         let sizes = (old.size, old.block);
-        match seed_download_parts(&file, stage, sizes, &old.blocks, checks, check) {
+        // Of what is copied, zeros at the end do not make a file longer.
+        let sized = stage.set_len(old.size).map_err(Into::into);
+        match sized
+            .and_then(|()| seed_download_parts(&file, stage, sizes, &old.blocks, checks, check))
+        {
             Ok(blocks) => {
                 (self.record.block, self.record.key) = (old.block, old.key);
                 self.record.blocks = blocks.into_iter().collect();

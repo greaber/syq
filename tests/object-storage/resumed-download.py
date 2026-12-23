@@ -198,7 +198,7 @@ def changed(download):
     download.stop()
     download.case.content, download.case.version = OTHER, '"two"'
     sent, output = download.finish(OTHER)
-    assert 'Resuming' not in output and sent >= SIZE, (sent, output)
+    assert 'over: the server has another version' in output and sent >= SIZE, (sent, output)
 
 
 def moved(download):
@@ -207,7 +207,7 @@ def moved(download):
     download.stop()
     download.case.content, download.case.leads_to = OTHER, 'file=a%20b&sv=1&se=2&sig=b'
     sent, output = download.finish(OTHER)
-    assert 'Resuming' not in output and sent >= SIZE, (sent, output)
+    assert 'or sends it from another place' in output and sent >= SIZE, (sent, output)
 
 
 def signed(download):
@@ -229,6 +229,14 @@ def damaged(download):
             file.seek(block + 1000)
             file.write(b'damage')
     download.finish()
+
+
+def zeros(download):
+    """They count too where they are not copied but left out."""
+    content = download.case.content = CONTENT[:4 * MIB] + bytes(SIZE - 4 * MIB)
+    before = kept(download.stop(after=12 * MIB))
+    download.finish(content)
+    only_the_rest(download, before)
 
 
 def truncated(download):
@@ -261,7 +269,7 @@ def removed(download):
     [partial] = download.partials()
     partial.unlink()
     sent, output = download.finish()
-    assert 'Resuming' not in output and sent >= SIZE
+    assert 'over: its partial file is gone' in output and sent >= SIZE, (sent, output)
 
 
 def replaced(download):
@@ -282,7 +290,8 @@ def whole(download):
     """The server does not send ranges any more, but still the same file."""
     download.stop()
     download.case.ranges = False
-    download.finish()
+    _, output = download.finish()
+    assert 'over: the server does not offer the rest' in output, output
 
 
 def dated(download):
@@ -439,7 +448,7 @@ def together(download):
 
 
 def check(binary, directory, server):
-    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, truncated,
+    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, zeros, truncated,
              locked, homeless, removed, replaced, whole,
              dated, refused, flushed, resuming, full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
     if 'release' in binary.parts:
