@@ -1783,6 +1783,29 @@ fn small_push_refusals_and_failures_match_the_engine() {
         assert_eq!(partial_files(&t.path(dir)).len(), 1, "{dir}");
     }
 
+    // The engine goes on in a directory that the offer created, and the copy
+    // still reports that it did.
+    let missing: Vec<_> = [false, true]
+        .into_iter()
+        .map(|engine| {
+            let dir = if engine { "new-engine" } else { "new-fast" };
+            let (out, records) = push(
+                dir,
+                engine,
+                &[("SYQ_TEST_FAIL_PUT_SMALL_BEFORE_RENAME", "two.txt")],
+                &[],
+                &sources,
+                &["--into", &t.s(dir)],
+            );
+            assert!(!out.status.success(), "{}", stderr_of(&out));
+            assert_eq!(records.last().unwrap()["container_created"], true);
+            assert_eq!(read(&t.path(dir).join("one.txt")), b"one");
+            assert!(!t.path(dir).join("two.txt").exists());
+            comparable(&records, dir)
+        })
+        .collect();
+    assert_eq!(missing[0], missing[1]);
+
     // -vv explains the helper and the route.
     fs::create_dir_all(t.path("verbose")).unwrap();
     let (verbose, _) = push(

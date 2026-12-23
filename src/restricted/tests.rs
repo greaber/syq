@@ -13909,6 +13909,19 @@ fn small_copies_publish_through_a_restricted_receiver() {
     assert_eq!(in_flight(), 0);
     assert!(!target.join("one").exists());
 
+    // Nor may it create the directory.
+    let error = execute_on_connection(
+        &mut gate,
+        &mut ops,
+        Request::PrepareSmallFiles(proto::SmallCopyRequest {
+            create_directory: Some(0o777),
+            ..offer(&target)
+        }),
+    )
+    .unwrap_err();
+    assert!(error.contains("into an existing directory"), "{error}");
+    assert_eq!(in_flight(), 0);
+
     // A preparation waits for its payloads, which must be the ones it
     // asked for; refused payloads end it with nothing changed.
     let prepare = || Request::PrepareSmallFiles(offer(&target));

@@ -4069,32 +4069,45 @@ fn tcp_congestion_override_is_applied_on_both_socket_ends_and_reported() {
     );
 }
 
-/// A new directory would make the same command fail again.
+/// A new directory would make the same command fail again. A few small files
+/// go to the engine then, which tries the setting.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_refused_setting_creates_no_destination_directory() {
-    let t = Tmp::new();
-    write(&t.path("src/file"), b"file");
-    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["cp", "--srcs-in", &t.s("src"), "--to", "fake"])
-        .args(["--into-new", &t.s("dst"), "--no-progress"])
-        .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
-        .args(["--tcp-congestion", "syq_missing_cc"])
-        .arg("--rsh")
-        .arg(fake_rsh(&t))
-        .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
-        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-        .env("FAKE_RSH_LOG", t.path("rsh.log"))
-        .env("XDG_CONFIG_HOME", t.path("config"))
-        .run()
-        .unwrap();
-    let stderr = stderr_of(&out);
-    assert!(
-        stderr.contains("could not apply --tcp-congestion"),
-        "{stderr}"
-    );
-    assert!(!t.path("dst").exists());
+    for (source, placement) in [
+        (&["--srcs-in", "src"][..], "--into-new"),
+        (&["--srcs-in", "src"], "--into"),
+        (&["src/file"], "--into"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        let source = source.iter().map(|word| match word.strip_prefix("src") {
+            Some(_) => t.s(word),
+            None => word.to_string(),
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .arg("cp")
+            .args(source)
+            .args(["--to", "fake", placement, &t.s("dst"), "--no-progress"])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["--tcp-congestion", "syq_missing_cc"])
+            .arg("--rsh")
+            .arg(fake_rsh(&t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("could not apply --tcp-congestion"),
+            "{stderr}"
+        );
+        assert!(!t.path("dst").exists());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -7123,6 +7136,59 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
             };
             assert_eq!(read(&copied), name.as_bytes());
         }
+    }
+}
+
+/// The directory `--into-new` names is not adopted if another program creates
+/// it after the receiver found it missing.
+#[cfg(debug_assertions)]
+#[test]
+fn an_upload_refuses_a_new_directory_that_appears_before_it_is_created() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
+    let (ready, continuation) = (t.path("ready"), t.path("continue"));
+    let mut child = named_file_push_with(&t, &["file".into()], &["--into-new"], &t.path("dst"))
+        .env("SYQ_TEST_OPERATOR_DIRECTORY_READY_FILE", &ready)
+        .env("SYQ_TEST_OPERATOR_DIRECTORY_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the missing destination");
+    write(&t.path("dst/theirs"), b"theirs");
+    release_confinement_barrier(&continuation);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("already exists, but the selected placement requires a new path"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 1);
+}
+
+/// Files that would take too long at a bandwidth cap go to the engine on the
+/// same connection when their directory is missing, since all of them are
+/// needed. Otherwise the receiver first says which are.
+#[cfg(debug_assertions)]
+#[test]
+fn a_capped_offer_leaves_a_missing_directory_to_the_engine() {
+    for missing in [true, false] {
+        let t = Tmp::new();
+        let data = prng(80 << 10, 1);
+        write(&t.path("src/file"), &data);
+        if !missing {
+            fs::create_dir(t.path("dst")).unwrap();
+        }
+        let out = named_file_push(&t, &["file".into()])
+            .args(["--resource-limits", "bandwidth=64K"])
+            .env("SYQ_DEBUG", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let debug = stderr_of(&out);
+        assert_eq!(debug.contains("small copy declined"), missing, "{debug}");
+        assert_eq!(debug.contains("at the bandwidth cap"), !missing, "{debug}");
+        assert_eq!(read(&t.path("dst/file")), data);
     }
 }
 

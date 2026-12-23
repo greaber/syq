@@ -1585,7 +1585,7 @@ fn file_mode(opts: &Opts, rel: &[u8], entry: &impl ScannedFile) -> u32 {
 enum SmallCopy {
     /// The copy completed on the control connection and the run is settled.
     Done(i32),
-    /// Not applicable, not fresh, or refused by the receiver. Nothing was
+    /// Not applicable, not fresh, or refused by the receiver. No file was
     /// written and the control session is untouched, so the ordinary engine
     /// continues on the same connections and reports any error itself.
     Declined,
@@ -1996,6 +1996,18 @@ fn attempt_small_copy(
         targets.push((dst_path, rel_bytes, rel));
     }
 
+    let exceeds_cap = |bytes: u64| {
+        pacing.as_ref().is_some_and(|(budget, _)| {
+            bytes > budget.rate().saturating_mul(CAPPED_SMALL_COPY_SECONDS)
+        })
+    };
+    // The engine creates a missing directory where it is sure to be needed:
+    // for a restricted receiver, for a setting that only it tries, and where
+    // the files, none of which can be there, would take too long at the cap.
+    let may_create_directory = args.receiver.restricted_grant.is_none()
+        && args.tcp_congestion.is_none()
+        && !exceeds_cap(total);
+
     let flags = publication_metadata_flags(opts.flags);
     let files = entries
         .iter()
@@ -2034,12 +2046,7 @@ fn attempt_small_copy(
             .clone()
             .map(|text| (text, opts.expressions.now)),
         directory,
-        // A restricted receiver's copy creates it through the engine.
-        create_directory: args
-            .receiver
-            .restricted_grant
-            .is_none()
-            .then_some(NEW_DIRECTORY_MODE),
+        create_directory: may_create_directory.then_some(NEW_DIRECTORY_MODE),
         symlink_policy: opts.operator_symlink_policy,
         request_prefix,
         identity: SmallCopyIdentity {
@@ -2186,18 +2193,16 @@ fn attempt_small_copy(
                 .filter(|(_, needed)| **needed)
                 .map(|(entry, _)| entry.size)
                 .sum();
-            if let Some((budget, _)) = &pacing {
-                if requested > budget.rate().saturating_mul(CAPPED_SMALL_COPY_SECONDS) {
-                    if debug() {
-                        crate::output::diagnostic!(
-                            "syq: small copy: {requested} bytes would take over {CAPPED_SMALL_COPY_SECONDS} s at the bandwidth cap; using the ordinary engine on {}",
-                            fallback_connection(args)
-                        );
-                    }
-                    // No payload was sent; fall back as when reading the
-                    // sources fails.
-                    return Ok(SmallCopy::Reconnect);
+            if exceeds_cap(requested) {
+                if debug() {
+                    crate::output::diagnostic!(
+                        "syq: small copy: {requested} bytes would take over {CAPPED_SMALL_COPY_SECONDS} s at the bandwidth cap; using the ordinary engine on {}",
+                        fallback_connection(args)
+                    );
                 }
+                // No payload was sent; fall back as when reading the
+                // sources fails.
+                return Ok(SmallCopy::Reconnect);
             }
             drop(planning.take());
             let setup = progress.clock.setup.begin();
@@ -4920,9 +4925,10 @@ fn run_transfer(
                     &args,
                 ));
             }
-            // The receiver can still refuse these settings, whose replies are
-            // read after this one.
-            let settings_can_fail = args.tcp_congestion.is_some() || opts.inode_preservation.any();
+            // The receiver can still refuse these settings, in replies that
+            // are read after this one.
+            let settings_can_fail =
+                args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
             let creates = !args.dry_run
                 && !defer_destination_mutations
                 && !settings_can_fail

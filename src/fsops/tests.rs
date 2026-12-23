@@ -12077,11 +12077,23 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
         assert_eq!(path("missing").exists(), creates, "{name}");
     }
 
-    // A failure to create it is the sender's to report.
-    let below = path("file/below");
-    let (prepared, ops) = prepare(&below, DestinationDirectory::Root, false);
-    let failed = prepared
-        .selected
-        .is_none_or(|selected| selected.created.is_some_and(|created| created.is_err()));
-    assert!(failed && ops.destination_root.is_none());
+    // One that cannot be reached is the sender's to look at again.
+    let (prepared, ops) = prepare(&path("file/below"), DestinationDirectory::Root, false);
+    assert!(prepared.selected.is_none() && ops.destination_root.is_none());
+
+    // A failure to create it comes back with the lookup.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    fs::create_dir(path("closed")).unwrap();
+    fs::set_permissions(path("closed"), fs::Permissions::from_mode(0o500)).unwrap();
+    let (prepared, ops) = prepare(&path("closed/new"), DestinationDirectory::Root, false);
+    fs::set_permissions(path("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    let error = prepared.selected.unwrap().created.unwrap().unwrap_err();
+    assert_eq!(error.io_kind, Some(WireIoKind::OwnedDirectoryPermissions));
+    assert!(
+        error.message.contains(OWNED_DIRECTORY_PERMISSION_HINT),
+        "{error:?}"
+    );
+    assert!(ops.destination_root.is_none());
 }
