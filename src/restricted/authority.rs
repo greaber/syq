@@ -3528,7 +3528,8 @@ impl RestrictedAuthority {
                 }
                 state.tcp_listener_started = true;
             }
-            Request::ScanFiles(_) | Request::ScanRegistered { .. } => {
+            Request::Scans { .. } => bail!("several scans are authorized one by one"),
+            Request::ScanRegistered { .. } => {
                 bail!("source references are not valid on a restricted destination");
             }
             Request::Scan {
@@ -3741,6 +3742,14 @@ impl RestrictedAuthority {
                     bail!("source references are not valid on a restricted destination");
                 }
                 self.check_observation_path(path)?;
+            }
+            Request::FileHashBatch(files) => {
+                for file in files.iter() {
+                    if file.source.is_some() {
+                        bail!("source references are not valid on a restricted destination");
+                    }
+                    self.check_observation_path(&file.path)?;
+                }
             }
             Request::HashBlocks {
                 path,

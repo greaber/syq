@@ -423,6 +423,18 @@ pub struct SmallRead {
     pub len: u32,
 }
 
+/// The most files a `FileHashBatch` names. An endpoint refuses more, so that
+/// a peer cannot keep it hashing long after its connection or grant ends.
+pub(crate) const MAX_HASHED_FILES: usize = 256;
+
+/// One file of a `FileHashBatch`, named as in `FileHash`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HashedFile {
+    #[serde(with = "crate::wire_budget::budgeted_bytes")]
+    pub path: PathBytes,
+    pub source: Option<RegisteredPath>,
+}
+
 /// One whole-file publication in the pipelined small-file path.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SmallPut {
@@ -1219,8 +1231,8 @@ pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
 
 pub type Request = WireRequest<Payload>;
 
-/// Maximum number of exact regular files in one scan request.
-pub(crate) const MAX_FILE_SCANS: usize = 64;
+/// The path of a directory to scan, or of a source with what registered it.
+pub(crate) type ScanRoot = (PathBytes, Option<RegisteredPath>);
 
 // The writer and borrowed receiver view share one enum and field order.
 
@@ -1567,6 +1579,9 @@ pub enum WireRequest<Data> {
         /// omits it; a confined source session rejects an omission.
         source: Option<RegisteredPath>,
     },
+    /// Up to `MAX_HASHED_FILES` `FileHash` requests in one. Each file is
+    /// authorized, opened and read as by a request of its own.
+    FileHashBatch(Vec<HashedFile>),
     /// Absolute, normalized form of a path on this endpoint (symlinks in the
     /// existing prefix resolved).
     Canonicalize {
@@ -1852,9 +1867,14 @@ pub enum WireRequest<Data> {
     /// Control setup for an automatic transfer. As `ConfigureHashing`,
     /// but a successful peer may include its estimated worker budget.
     ConfigureTransferHashing(crate::hashing::HashPolicy),
-    /// Scan exact registered regular files in order. Each has the usual
-    /// ScanBatch and ScanDone replies. The first error ends the request.
-    ScanFiles(Vec<RegisteredPath>),
+    /// `Scan` several roots, no more than a copy has sources, with the same
+    /// patterns, one after the other and without following them. Each has the
+    /// replies of a scan of its own. The first error ends the request.
+    Scans {
+        roots: Vec<ScanRoot>,
+        ignore: Vec<String>,
+        report_ignored: bool,
+    },
     /// `Scan`, unfiltered, of the one source that an earlier request
     /// registers, whose reference the sender does not have yet. `root` and
     /// `follow_root` are as in `Scan`.
@@ -2167,6 +2187,7 @@ impl Request {
                 | Request::ReadDifferingBatch { .. }
                 | Request::ReadCompactDifferingBatch { .. }
                 | Request::FileHash { .. }
+                | Request::FileHashBatch(_)
                 | Request::TransportStats
                 | Request::Shutdown
         )
@@ -2179,7 +2200,7 @@ impl Request {
         matches!(
             self,
             Request::ConfigureTransferHashing(_)
-                | Request::ScanFiles(_)
+                | Request::Scans { .. }
                 | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)
                 | Request::TcpListen { .. }
@@ -2317,6 +2338,8 @@ pub enum WireResponse<Data> {
     },
     /// Whether each file of a `ValidateDigestBatch` has its expected hash.
     DigestsValidated(Vec<std::result::Result<(), WireError>>),
+    /// The size and hash of each file, in request order.
+    FileHashBatch(Vec<std::result::Result<(u64, ContentDigest), WireError>>),
     Path(PathBytes),
     TransportStats(Box<TransportStatsReply>),
     /// One frame of a command-restricted receiver's results, sent
@@ -2803,6 +2826,9 @@ impl SizeHint for Request {
             }
             Request::HashExistingBatch { files, .. } => {
                 files.iter().map(|file| file.path.len() + 96).sum::<usize>() + 16
+            }
+            Request::FileHashBatch(files) => {
+                files.iter().map(|file| file.path.len() + 64).sum::<usize>() + 16
             }
             Request::ReadDifferingBatch { reads, .. }
             | Request::ReadCompactDifferingBatch { reads, .. } => {

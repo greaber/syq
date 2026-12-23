@@ -433,6 +433,9 @@ struct DownloadState {
     version: Option<String>,
     size: u64,
     part_size: u64,
+    /// The path below the root, in a record only the name: the partial file is
+    /// beside the file, and the next run can have another root.
+    #[serde(serialize_with = "file_name")]
     partial: String,
     dev: u64,
     ino: u64,
@@ -440,6 +443,10 @@ struct DownloadState {
     hash_algorithm: HashAlgorithm,
     // Comes last: `State::add` adds parts at the end of the record.
     parts: BTreeMap<u64, String>,
+}
+
+fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(path.rsplit('/').next().unwrap_or(path))
 }
 
 /// What listing an upload's destination found, and under which prefixes it
@@ -3701,9 +3708,9 @@ impl Engine {
         // Check recovery before fetching it, and keep this state for the normal
         // identity and range checks below so the record is opened only once.
         let recovery = if get_first && job.size > part_size {
-            let recovery = self.open_download_state(root, &job.key, &job.path)?;
-            get_first = recovery.1.is_none();
-            Some(recovery)
+            let recovery = self.open_download_state(root, &job.key, &path)?;
+            get_first = recovery.as_ref().is_none_or(|(_, saved)| saved.is_none());
+            recovery
         } else {
             None
         };
@@ -4093,7 +4100,17 @@ impl Engine {
         }
         let (state, mut saved) = match recovery {
             Some(recovery) => recovery,
-            None => self.open_download_state(root, &object.key, &job.path)?,
+            None => {
+                let recovery = self
+                    .open_download_state(root, &object.key, &path)?
+                    .context("the directory of the S3 download is gone")?;
+                // The directory was missing before, and another copy has left a
+                // record since. Then the first request may have a wrong length.
+                if recovery.1.is_some() {
+                    (initial, initial_slot) = (None, None);
+                }
+                recovery
+            }
         };
         if let Some(old) = &saved {
             if old.schema != 1 && old.schema != 2 {
@@ -4163,10 +4180,24 @@ impl Engine {
             let admitted = crate::fsops::SeedAccess::new(&file).admits(&donor);
             (old, admitted.then_some(donor))
         });
-        if let Some((old, None)) = &donor {
-            state.save(&record)?;
-            remove_partial(root, old)?;
-        }
+        // Once the record names the new partial, the earlier one can go. If the
+        // cache cannot be written, the record still names the earlier one, which
+        // then stays for a rerun until the file is published.
+        let mut earlier = None;
+        let mut replace = |record: &DownloadState, old: DownloadState| -> Result<()> {
+            if state.save(record)? {
+                return remove_partial(root, &old);
+            }
+            earlier = Some(old);
+            Ok(())
+        };
+        let donor = match donor {
+            Some((old, None)) => {
+                replace(&record, old)?;
+                None
+            }
+            donor => donor,
+        };
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
@@ -4203,8 +4234,8 @@ impl Engine {
                     )));
                 }
                 // Any other failure gives that progress up, rather than
-                // meeting it again on every retry: the earlier partial is
-                // removed, and the object downloaded afresh.
+                // meeting it again on every retry: the object is downloaded
+                // afresh, and its record replaces that of the earlier partial.
                 Err(error) => {
                     self.progress.warning(&format!(
                         "{}: cannot reuse what an earlier download left ({error:#}); downloading it again",
@@ -4221,15 +4252,14 @@ impl Engine {
                 record.parts.insert(index, hash);
                 seeded.insert(index);
             }
-            state.save(&record)?;
-            remove_partial(root, &old)?;
+            replace(&record, old)?;
         }
         let cleanup = PartialCleanup::new(
             root,
             RelativePath::new(record.partial.as_bytes())?,
             (record.dev, record.ino),
         );
-        if state.has_record() {
+        if state.has_record() && earlier.is_none() {
             cleanup.disarm();
         }
         let range_algorithm = record.hash_algorithm;
@@ -4245,7 +4275,7 @@ impl Engine {
         let record = Arc::new(Mutex::new(record));
         // The partial file stays only with a record that names it.
         let keep = |record: &DownloadState| {
-            if state.is_put_off() && state.save(record).is_ok() && state.has_record() {
+            if state.is_put_off() && state.save(record).is_ok_and(|saved| saved) {
                 cleanup.disarm();
             }
         };
@@ -4254,13 +4284,23 @@ impl Engine {
         let abandon = |record: &DownloadState| {
             if !record.parts.is_empty() {
                 keep(record);
-            } else if remove_partial(root, record).is_ok() {
+            } else if remove_partial(root, record).is_ok() && earlier.is_none() {
                 let _ = state.clear();
             }
         };
+        let size = object.size;
+        let explain = |error: anyhow::Error| match &earlier {
+            Some(old) if out_of_space(&error) => error.context(format!(
+                "while the S3 recovery cache cannot be written, resuming needs room \
+                 for {} beside {} in the destination; free that much space, or \
+                 remove that file to start over",
+                crate::progress::human(size),
+                old.partial,
+            )),
+            _ => error,
+        };
         let file = Arc::new(file);
         let allocation = file.clone();
-        let size = object.size;
         let allocated =
             tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
                 .await
@@ -4268,7 +4308,7 @@ impl Engine {
                 .and_then(|allocated| allocated);
         if let Err(error) = allocated {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(explain(error));
         }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
@@ -4484,10 +4524,18 @@ impl Engine {
         };
         if let Err(error) = published {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(explain(error));
         }
         cleanup.disarm();
-        state.clear()?;
+        // The object is there, even if the earlier partial cannot be removed.
+        // That then keeps its record.
+        match earlier.map_or(Ok(()), |old| remove_partial(root, &old)) {
+            Ok(()) => state.clear()?,
+            Err(error) => self.progress.warning(&format!(
+                "{}: cannot remove the partial an earlier download left ({error:#})",
+                job.path
+            )),
+        }
         Ok(downloaded(object.size))
     }
     fn download_writer(
@@ -4751,20 +4799,50 @@ impl Engine {
         cleanup.disarm();
         Ok(Some(object.size))
     }
+    /// The record of a download, and what an earlier run left there. It goes by
+    /// the directory of the file, and there is none before that exists. The
+    /// earlier run had another root if it had to create that directory.
     fn open_download_state(
         &self,
         root: &Root,
         key: &str,
-        path: &str,
-    ) -> Result<(State, Option<DownloadState>)> {
-        let extra = format!(
-            "download:{}:{}:{path}",
-            root.identity().dev,
-            root.identity().ino,
-        );
-        let state = State::open_or_put_off(&self.identity(key, &extra))?;
-        let saved = state.load()?;
-        Ok((state, saved))
+        path: &RelativePath,
+    ) -> Result<Option<(State, Option<DownloadState>)>> {
+        let (parent, name) = path.leaf()?;
+        let (parent, name) = (std::str::from_utf8(parent)?, std::str::from_utf8(name)?);
+        let open = |dev: u64, ino: u64, path: &str| -> Result<(State, Option<DownloadState>)> {
+            let extra = format!("download:{dev}:{ino}:{path}");
+            let state = State::open_or_put_off(&self.identity(key, &extra))?;
+            let mut saved: Option<DownloadState> = state.load()?;
+            if let Some(DownloadState { partial, .. }) = &mut saved {
+                *partial = local::join(parent, partial.rsplit('/').next().unwrap_or_default());
+            }
+            Ok((state, saved))
+        };
+        let above = root.identity();
+        if parent.is_empty() {
+            return open(above.dev, above.ino, name).map(Some);
+        }
+        let directory = pruning::metadata_optional(root, &RelativePath::new(parent.as_bytes())?)?;
+        let Some(directory) = directory.filter(|m| m.is_dir()) else {
+            return Ok(None);
+        };
+        let found = open(directory.dev, directory.ino, name)?;
+        if found.1.is_some() {
+            return Ok(Some(found));
+        }
+        // 0.12 named a record by the root and the path below it. Go on with one
+        // whose partial file is still there.
+        let (state, saved) = open(above.dev, above.ino, &local::join(parent, name))?;
+        if let Some(old) = &saved {
+            let partial = RelativePath::new(old.partial.as_bytes())?;
+            let partial = pruning::metadata_optional(root, &partial)?;
+            if partial.is_some_and(|m| (m.dev, m.ino) == (old.dev, old.ino)) {
+                return Ok(Some((state, saved)));
+            }
+            state.clear()?;
+        }
+        Ok(Some(found))
     }
     fn new_download_state(
         &self,
