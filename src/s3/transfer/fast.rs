@@ -6,11 +6,11 @@ use crate::s3::{admission::Concurrency, tuning, writer};
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
-const MULTIPART_OBJECTS: usize = 32;
+pub(super) const MULTIPART_OBJECTS: usize = 32;
 /// The parts that the objects in progress have together where they have few
 /// each. That is several times the requests that a batch starts with, as an
 /// object sends no parts while it is started or completed.
-const PARTS_IN_PROGRESS: usize = 256;
+pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
@@ -106,6 +106,8 @@ impl RangeRamp {
 pub(super) enum DownloadSink<'a> {
     Writer(&'a writer::Writer),
     Memory(&'a mut Vec<bytes::Bytes>),
+    /// A copy that keeps none of the buffers it was read into.
+    Buffer(&'a mut Vec<u8>),
     /// Only the hash is wanted, to compare the object. Nothing is copied.
     Nowhere,
 }
@@ -121,6 +123,10 @@ impl DownloadSink<'_> {
                 chunks.push(bytes);
                 Ok(())
             }
+            Self::Buffer(buffer) => {
+                buffer.extend_from_slice(&bytes);
+                Ok(())
+            }
             Self::Nowhere => Ok(()),
         }
     }
@@ -131,18 +137,26 @@ impl DownloadSink<'_> {
                 chunks.extend(batch);
                 Ok(())
             }
+            Self::Buffer(buffer) => {
+                for bytes in batch {
+                    buffer.extend_from_slice(&bytes);
+                }
+                Ok(())
+            }
             Self::Nowhere => Ok(()),
         }
     }
     async fn flush(&self) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.flush().await,
-            Self::Memory(_) | Self::Nowhere => Ok(()),
+            Self::Memory(_) | Self::Buffer(_) | Self::Nowhere => Ok(()),
         }
     }
     fn reset(&mut self) {
-        if let Self::Memory(chunks) = self {
-            chunks.clear();
+        match self {
+            Self::Memory(chunks) => chunks.clear(),
+            Self::Buffer(buffer) => buffer.clear(),
+            Self::Writer(_) | Self::Nowhere => {}
         }
     }
 }
@@ -708,7 +722,7 @@ impl Engine {
         let mut batch_size = 0;
         let batch_limit = match &output {
             DownloadSink::Writer(writer) => writer.batch_size(),
-            DownloadSink::Memory(_) | DownloadSink::Nowhere => writer::BUFFERED_CHUNK,
+            _ => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
         loop {
@@ -727,7 +741,7 @@ impl Engine {
             // How fast a comparison reads says nothing about the requests of the
             // copy, which may be uploads.
             let following = match &output {
-                DownloadSink::Nowhere => tuning::Attempt::default(),
+                DownloadSink::Buffer(_) | DownloadSink::Nowhere => tuning::Attempt::default(),
                 DownloadSink::Writer(_) | DownloadSink::Memory(_) => {
                     slot.attempt(false, length, done)
                 }
@@ -903,9 +917,7 @@ impl Engine {
                 }
                 let writer = match &output {
                     DownloadSink::Writer(writer) => *writer,
-                    DownloadSink::Memory(_) | DownloadSink::Nowhere => {
-                        unreachable!("only a file is written directly")
-                    }
+                    _ => unreachable!("only a file is written directly"),
                 };
                 let mut blocks = writer.blocks();
                 let mut body = body.into_async_read();
@@ -963,7 +975,7 @@ impl Engine {
                     );
                     crate::s3::diagnostics::elapsed(started, "download_range", attempt_length);
                     slot.completed(length);
-                    if !matches!(output, DownloadSink::Nowhere) {
+                    if !matches!(output, DownloadSink::Buffer(_) | DownloadSink::Nowhere) {
                         self.progress.add_bytes(length);
                     }
                     self.outage.responded();
