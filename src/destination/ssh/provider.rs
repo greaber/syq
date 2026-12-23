@@ -517,8 +517,12 @@ fn ensure(domain: &Domain, provider: &Provider) -> Result<Record> {
     master
         .args(endpoint_arguments(owner.record.endpoint()?))
         .stdout(Stdio::null());
+    let login = foreground::Login {
+        joins: None,
+        leaves_master: true,
+    };
     anyhow::ensure!(
-        foreground::run_cached(&mut master, cancelled)? == 0,
+        foreground::run_login(&mut master, login, cancelled)? == 0,
         "could not authenticate to SSH authorization provider {}",
         provider.label()
     );

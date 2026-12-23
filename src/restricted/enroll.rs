@@ -533,13 +533,14 @@ fn open_session(
             "-E",
         ])
         .arg(&trace_path);
-    command
-        .args(enrollment::enrollment_ssh_args_raw(
-            target, route, &remote, unattended,
-        ))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+    command.args(enrollment::enrollment_ssh_args_raw(
+        target, route, &remote, unattended,
+    ));
+    let connections = crate::ssh_connect::Connections::default();
+    let directory = Some(temporary.path());
+    let offered = connections.offer(&command, &[], directory, &|| false);
+    // The questions about its configuration wrote there as well.
+    let _ = fs::remove_file(&trace_path);
     // In this process's group, the login gets this process's signals and
     // terminal and never needs the terminal handed over. A batch login
     // stays here so that the receiving service ends it with its setup
@@ -548,12 +549,19 @@ fn open_session(
     // login may write to the terminal throughout. An interactive install
     // takes its own group, since syq asks for a PIN once SSH has
     // authenticated.
-    let mut group = if in_this_group {
-        crate::process_group::ProcessGroup::spawn_in_this_group(&mut command)
-    } else {
-        crate::process_group::ProcessGroup::spawn(&mut command)
-    }
-    .map_err(|error| enrollment_ssh_error(target, true, error))?;
+    let mut group = connections
+        .start(offered, &mut command, &|| false, |command| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit());
+            if in_this_group {
+                crate::process_group::ProcessGroup::spawn_in_this_group(command)
+            } else {
+                crate::process_group::ProcessGroup::spawn(command)
+            }
+        })
+        .map_err(|error| enrollment_ssh_error(target, true, error))?;
     let foreground = group
         .foreground()
         .context("give enrollment SSH access to the terminal")?;

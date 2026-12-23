@@ -254,6 +254,16 @@ impl Ssh for std::process::Child {
     }
 }
 
+impl Ssh for crate::process_group::ProcessGroup {
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.poll(), Ok(None))
+    }
+
+    fn end(&mut self) -> bool {
+        self.close().is_ok_and(interrupted)
+    }
+}
+
 impl Connections {
     /// Start `login`, or the command that `offer` returned for it, which this
     /// then serves. `start` starts a command after it has set what is no

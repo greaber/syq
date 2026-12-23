@@ -231,6 +231,12 @@ pub(super) fn run_login(
     run_session(command, Some(login), cancelled, relay)
 }
 
+/// A private directory for `Connections::offer`, in a process that handles the
+/// signals that would end it.
+pub(super) fn offer_directory() -> Result<SignalCleanedDir> {
+    SignalCleanedDir::when_signals_are_handled(&std::env::temp_dir(), "syq-ssh-")
+}
+
 struct StderrRelay(ChildStderr);
 impl StderrRelay {
     fn new(stderr: ChildStderr) -> std::io::Result<Self> {
@@ -300,10 +306,7 @@ fn run_session(
     let interrupted = || signals.received.load(Ordering::Acquire) != 0;
     let ended = || cancelled() || interrupted();
     let connections = crate::ssh_connect::Connections::default();
-    // Signals do not end this process, which drops the directory instead.
-    let directory = login.as_ref().and_then(|_| {
-        SignalCleanedDir::when_signals_are_handled(&std::env::temp_dir(), "syq-ssh-").ok()
-    });
+    let directory = login.as_ref().and_then(|_| offer_directory().ok());
     let offered = login
         .zip(directory.as_ref())
         .and_then(|(login, directory)| {
