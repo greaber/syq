@@ -13,8 +13,11 @@ const START_FAR: usize = 16;
 /// How long a new connection to such a server takes to be answered. That is
 /// about three round trips over HTTPS, and two over HTTP.
 const FAR: Duration = Duration::from_millis(100);
-/// The shortest time to measure.
+/// The shortest time to measure with `MANY` connections. Each of them is seen
+/// to bring something only about once in that time, so that the speed of a few
+/// takes longer to tell.
 const WINDOW: Duration = Duration::from_millis(100);
+const MANY: usize = 8;
 /// The share of their fair speed that further connections have to add. When
 /// something else holds the download back, they add nothing.
 const PAYING: f64 = 0.25;
@@ -59,8 +62,20 @@ impl Tuner {
         self.limit
     }
 
+    /// So many connections turned out to be enough. Where only one is, more
+    /// need not be tried again soon.
+    pub fn lower(&mut self, limit: usize, now: Instant) {
+        if limit < self.limit {
+            self.limit = limit;
+            self.before = None;
+            self.held = (limit == 1).then(|| now + HOLD);
+            self.settle(now);
+        }
+    }
+
     fn window(&self) -> Duration {
-        WINDOW.max(self.setup * 3 / 2)
+        let few = (MANY / self.limit).max(1) as u32;
+        (WINDOW * few).max(self.setup * 3 / 2)
     }
 
     /// How long nothing will be decided.

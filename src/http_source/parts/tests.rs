@@ -456,6 +456,59 @@ fn another_version_ends_the_sharing_for_good() {
     assert_eq!((plan.limit, plan.most), (1, 1));
 }
 
+/// The first connection alone brings a MiB in half a second. Returns how many
+/// connections of `limit` are left after `together` came in the next second.
+fn try_out(limit: usize, together: u64) -> usize {
+    let (mut plan, start) = plan(64 * MIB, limit);
+    assert!(plan.go_on(&(0..1), start));
+    let (other, range) = plan.take(new(), start).unwrap();
+    let joined = start + Duration::from_millis(500);
+    plan.arrived(FIRST, 0..MIB, true, joined);
+    plan.joined(joined);
+    plan.arrived(other, range, false, joined + TRIED);
+    plan.try_out(joined + Duration::from_secs(9));
+    assert_eq!(plan.limit, limit);
+    plan.follow_trial(joined);
+    plan.done = together;
+    plan.try_out(joined + TRIED / 2);
+    assert_eq!(plan.limit, limit);
+    plan.try_out(joined + Duration::from_secs(1));
+    plan.limit
+}
+
+#[test]
+fn connections_to_begin_with_have_to_pay() {
+    // As fast as before, as far as that can be told.
+    assert_eq!(try_out(16, 2 * MIB), 1);
+    assert_eq!(try_out(16, 4 * MIB), 1);
+    assert_eq!(try_out(3, 4 * MIB), 1);
+    // It could be the link or the server that limits this.
+    assert_eq!(try_out(16, 6 * MIB), 3);
+    // Each carries as much as the first.
+    assert_eq!(try_out(16, 32 * MIB), 16);
+    assert_eq!(try_out(3, 6 * MIB), 3);
+    assert_eq!(try_out(2, 4 * MIB), 2);
+    // Not all of them were at work all the time.
+    assert_eq!(try_out(16, 10 * MIB), 16);
+}
+
+#[test]
+fn a_silent_connection_gets_help_beyond_the_limit() {
+    let (mut plan, now) = plan(8 * MIB, 1);
+    plan.running = 1;
+    assert!(plan.go_on(&(0..1), now));
+    plan.arrived(FIRST, 0..MIB, true, now);
+    assert!(!plan.wanted(now + SILENT / 2));
+    let later = now + SILENT;
+    assert!(plan.wanted(later));
+    plan.running = 2;
+    assert_eq!(plan.allowed(later), 2);
+    assert_eq!(plan.take(new(), later).unwrap().1, 8 * MIB - TRIAL..8 * MIB);
+    // Not where the server has refused more than one.
+    plan.most = 1;
+    assert_eq!(plan.allowed(later), 1);
+}
+
 /// Bytes that are there already are read past.
 #[test]
 fn the_first_connection_reads_across_a_gap() {

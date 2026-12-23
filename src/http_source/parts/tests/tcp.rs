@@ -118,8 +118,9 @@ fn single(link: &Link, size: u64) -> f64 {
     now
 }
 
-/// The seconds that `Plan` and `Tuner` take for that.
-fn several(link: &Link, size: u64) -> f64 {
+/// The seconds that `Plan` and `Tuner` take for that, and the bytes that come
+/// twice.
+fn several(link: &Link, size: u64) -> (f64, u64) {
     struct Reader {
         connection: Connection,
         new: bool,
@@ -159,11 +160,14 @@ fn several(link: &Link, size: u64) -> f64 {
     assert!(plan.go_on(&(0..1), start));
     let mut readers = vec![reader(now, true)];
     let mut closed: Vec<Connection> = Vec::new();
+    let mut twice = 0;
     while plan.done < size {
         now += STEP;
         let time = zero + seconds(now);
         assert!(now < 1000.0, "{link:?}, {size} bytes: {plan:?}");
+        plan.follow_trial(time);
         if plan.ranged || plan.limit == 1 {
+            tuner.lower(plan.limit, time);
             plan.limit = tuner.observe(plan.done, plan.most, time);
         }
         while plan.wanted(time) {
@@ -171,6 +175,9 @@ fn several(link: &Link, size: u64) -> f64 {
             readers.push(reader(now, false));
         }
         readers.retain(|reader| {
+            if reader.connection.state == State::Idle && reader.known.pace.is_some() {
+                plan.try_out(time);
+            }
             let leaves = reader.connection.state == State::Idle && plan.running > plan.limit;
             plan.running -= usize::from(leaves);
             !leaves
@@ -192,6 +199,7 @@ fn several(link: &Link, size: u64) -> f64 {
                 }
                 State::Asked(until) if now >= until => {
                     reader.connection.state = State::Reading;
+                    plan.joined(time);
                     (reader.new, reader.since) = (false, now);
                 }
                 _ => {}
@@ -205,7 +213,10 @@ fn several(link: &Link, size: u64) -> f64 {
             reader.buffer += bytes;
             let left = reader.range.end - reader.range.start;
             let filled = (reader.buffer as u64).min(left);
-            let flush = filled >= CHUNK as u64 || filled == left || now - reader.since >= 0.1;
+            let wait = if reader.whole { FLUSH } else { POLL };
+            let flush = filled >= CHUNK as u64
+                || filled == left
+                || now - reader.since >= wait.as_secs_f64();
             if reader.connection.state != State::Reading || filled == 0 || !flush {
                 continue;
             }
@@ -213,6 +224,7 @@ fn several(link: &Link, size: u64) -> f64 {
             let (wanted, more) = plan.arrived(reader.id, at..at + filled, reader.whole, time);
             let used: u64 = wanted.iter().map(|range| range.end - range.start).sum();
             plan.done += used;
+            twice += filled - used;
             reader.used += used;
             reader.range.start += filled;
             (reader.buffer, reader.since) = (reader.buffer - filled as f64, now);
@@ -224,7 +236,11 @@ fn several(link: &Link, size: u64) -> f64 {
             let pace = reader.used as f64 / (now - reader.asked);
             reader.known = Experience {
                 pace: Some(pace).filter(|pace| *pace > 0.0).or(reader.known.pace),
-                wait: seconds(if cut { setup } else { link.round_trip }),
+                wait: seconds(if cut {
+                    setup
+                } else {
+                    link.round_trip + queue / link.rate
+                }),
             };
             reader.connection.state = State::Idle;
             reader.whole = false;
@@ -235,56 +251,76 @@ fn several(link: &Link, size: u64) -> f64 {
             }
         }
     }
-    now
+    (now, twice)
 }
 
-const SIZES: [u64; 12] = [1, 3, 6, 10, 16, 20, 24, 32, 48, 64, 100, 200];
+const SIZES: [u64; 12] = [2, 3, 6, 10, 16, 20, 24, 32, 48, 64, 100, 200];
 const ROUND_TRIPS: [f64; 7] = [0.005, 0.015, 0.03, 0.06, 0.1, 0.2, 0.28];
 
-/// How long several connections take on average and at worst, measured by one,
-/// on all links of these megabits a second that one takes a while to use.
-fn compare(rates: &[f64], each: f64) -> (f64, f64, String) {
-    let (mut sum, mut count, mut worst) = (0.0, 0.0, (0.0, String::new()));
-    for rate in rates {
-        for round_trip in ROUND_TRIPS {
-            for size in SIZES {
-                let link = Link {
-                    round_trip,
-                    rate: rate * 125e3,
-                    each: each * 125e3,
-                };
-                if size as f64 * 8.4 / rate > 12.0 {
+/// What several connections take, measured by one.
+#[derive(Default)]
+struct Comparison {
+    cases: f64,
+    logarithms: f64,
+    worst: (f64, String),
+    twice: f64,
+}
+impl Comparison {
+    /// Add all links of these megabits a second that one connection could
+    /// `fill`, or all others.
+    fn of(rates: &[f64], each: f64, fill: bool) -> Self {
+        let mut all = Self::default();
+        for (rate, round_trip) in rates.iter().flat_map(|r| ROUND_TRIPS.map(|t| (*r, t))) {
+            let link = Link {
+                round_trip,
+                rate: rate * 125e3,
+                each: each * 125e3,
+            };
+            let fills = link.rate <= link.each.min(RECEIVE_WINDOW / round_trip);
+            for size in SIZES.map(|size| size * MIB) {
+                if fills != fill || size as f64 / link.rate > 30.0 {
                     continue;
                 }
-                let ratio = several(&link, size * MIB) / single(&link, size * MIB);
-                sum += ratio.ln();
-                count += 1.0;
-                if ratio > worst.0 {
-                    worst = (ratio, format!("{size} MiB, {rate} Mbit/s, {round_trip} s"));
+                let (seconds, twice) = several(&link, size);
+                let ratio = seconds / single(&link, size);
+                all.cases += 1.0;
+                all.logarithms += ratio.ln();
+                all.twice += twice as f64 / size as f64;
+                if ratio > all.worst.0 {
+                    let at = format!("{} MiB, {rate} Mbit/s, {round_trip} s", size / MIB);
+                    all.worst = (ratio, at);
                 }
             }
         }
+        all
     }
-    (f64::exp(sum / count), worst.0, worst.1)
+    fn assert(&self, average: f64, worst: f64, twice: f64) {
+        let time = f64::exp(self.logarithms / self.cases);
+        let (slowest, at) = &self.worst;
+        let more = self.twice / self.cases;
+        assert!(
+            time < average && *slowest < worst && more < twice,
+            "{time:.3} on average, {slowest:.2} for {at}, {:.1}% twice",
+            more * 100.0
+        );
+    }
+}
+
+/// There, several can only do harm.
+#[test]
+fn a_link_that_one_connection_fills_is_about_as_fast_with_several() {
+    for rates in [&[2.0, 5.0, 10.0, 20.0][..], &[50.0, 100.0], &[300.0, 900.0]] {
+        Comparison::of(rates, 1e9, true).assert(1.04, 1.2, 0.04);
+    }
 }
 
 #[test]
-fn a_link_that_one_connection_fills_is_as_fast_with_several() {
-    let (average, worst, at) = compare(&[50.0, 100.0, 300.0, 900.0], 1e9);
-    assert!(
-        average < 1.0 && worst < 1.3,
-        "{average:.2} on average, {worst:.2} for {at}"
-    );
+fn a_link_that_is_too_long_for_one_connection_is_faster_with_several() {
+    Comparison::of(&[300.0, 900.0], 1e9, false).assert(0.9, 1.2, 0.1);
 }
 
 #[test]
 fn a_limit_for_each_connection_is_soon_overcome() {
-    for (each, most) in [(10.0, 0.2), (40.0, 0.35)] {
-        let (average, worst, at) = compare(&[300.0, 900.0], each);
-        let result = format!("{average:.2} on average, {worst:.2} for {at}");
-        assert!(
-            average < most && worst < 1.1,
-            "{each} Mbit/s for each: {result}"
-        );
-    }
+    Comparison::of(&[300.0, 900.0], 10.0, false).assert(0.2, 1.05, 0.1);
+    Comparison::of(&[300.0, 900.0], 40.0, false).assert(0.35, 1.05, 0.1);
 }

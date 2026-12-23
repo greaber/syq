@@ -67,10 +67,22 @@ const ATTEMPTS: u32 = 5;
 /// time to wait that it can ask for. After that the download begins anew.
 const PATIENCE: Duration = Duration::from_secs(20);
 const LONGEST: Duration = Duration::from_secs(60);
+/// Bytes of the first response are used after this long, also if they are few,
+/// to see its speed before others join it. For later ones that would only make
+/// a part that has just begun look slow.
+const FLUSH: Duration = Duration::from_millis(20);
+/// The least time that shows what several connections reach together.
+const TRIED: Duration = Duration::from_millis(100);
+/// What can have arrived without being seen, since TLS holds back a record
+/// until it is complete. On a slow link that is much of what the first
+/// connection has when others join it.
+const RECORD: u64 = 16 << 10;
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
 /// The time that shows how fast a connection is now.
 const RECENT: Duration = Duration::from_millis(500);
+/// How long it has to be silent for a connection beyond the limit to do that.
+const SILENT: Duration = Duration::from_secs(2);
 /// How long to stay with a number of connections after more did not work.
 const HOLD: Duration = Duration::from_secs(30);
 /// How long a part has to be silent before another connection reads it too, at
@@ -320,6 +332,16 @@ struct Experience {
     wait: Duration,
 }
 
+/// The number of connections to begin with is a guess. This holds the speed
+/// of the first one alone, when others joined it, and once they had time to
+/// get up to speed, when that was and what was there then.
+#[derive(Debug)]
+struct Trial {
+    alone: f64,
+    joined: Instant,
+    together: Option<(Instant, u64)>,
+}
+
 #[derive(Debug)]
 struct Plan {
     /// What nobody has taken, by start.
@@ -334,6 +356,10 @@ struct Plan {
     done: u64,
     /// Whether the server has sent any range that it was asked for.
     ranged: bool,
+    /// Until it is seen whether the connections to begin with pay.
+    trial: Option<Trial>,
+    /// That is seen once.
+    tried: bool,
     /// Whether the server has sent something of another version.
     mixed: bool,
     /// Connections, whether they have a part or look for one.
@@ -370,6 +396,8 @@ impl Plan {
             taken: 0,
             done: 0,
             ranged: false,
+            trial: None,
+            tried: false,
             mixed: false,
             running: 0,
             limit,
@@ -435,6 +463,58 @@ impl Plan {
         } else {
             id
         }
+    }
+
+    /// A further connection got an answer, and shares the link from now on.
+    fn joined(&mut self, now: Instant) {
+        let first = self.parts.get(&self.first);
+        if let Some(part) = first.filter(|_| self.trial.is_none() && !self.tried) {
+            let seconds = (now - part.began).as_secs_f64().max(1e-3);
+            self.tried = true;
+            self.trial = Some(Trial {
+                alone: (part.read + RECORD) as f64 / seconds,
+                joined: now,
+                together: None,
+            });
+        }
+    }
+
+    /// The others have had time to get up to speed.
+    fn follow_trial(&mut self, now: Instant) {
+        let (setup, done) = (self.setup, self.done);
+        if let Some(trial) = &mut self.trial {
+            if now - trial.joined >= setup {
+                trial.together.get_or_insert((now, done));
+            }
+        }
+    }
+
+    /// See whether the connections to begin with have made the download
+    /// faster, once one of them has done its first part. If the link or
+    /// something else holds it back, as many as carry its speed are enough,
+    /// and the others have not taken much yet.
+    fn try_out(&mut self, now: Instant) {
+        let Some((trial, (since, done))) = self.trial.as_ref().and_then(|t| Some((t, t.together?)))
+        else {
+            return;
+        };
+        let passed = now - since;
+        if passed < TRIED {
+            return;
+        }
+        let together = (self.done - done) as f64 / passed.as_secs_f64();
+        let ratio = together / trial.alone;
+        // In so short a time the first one alone looks up to three times
+        // slower than it is. Where each connection is limited and the link has
+        // room for all of them, this was 5 to 14 with 16 connections.
+        let most = self.limit as f64 * 0.8;
+        if ratio < most.min(2.5) {
+            self.limit = 1;
+        } else if ratio < most.min(4.5) {
+            // Three may be right. If not, more can be tried again.
+            self.limit = self.limit.min(3);
+        }
+        self.trial = None;
     }
 
     /// Give a connection a piece of what is free or of what the first one has
@@ -517,7 +597,9 @@ impl Plan {
             return None;
         }
         let end = part.end;
-        part.end = part.next + ((shared * theirs) as u64).min(part.left());
+        // It keeps something, or the same bytes could go from one to the next.
+        let kept = ((shared * theirs) as u64).max(LEAST / 64);
+        part.end = part.next + kept.min(part.left());
         (part.end < end).then_some(part.end..end)
     }
 
@@ -676,10 +758,19 @@ impl Plan {
         self.quiet.is_some_and(|until| now < until)
     }
 
+    /// The connections that may run. When one has brought nothing for long,
+    /// another one can help, also where one is enough otherwise.
+    fn allowed(&self, now: Instant) -> usize {
+        let silence = SILENT.max(self.setup * 4);
+        let silent = |part: &Part| part.left() > 0 && now - part.heard >= silence;
+        let help = self.limit < self.most && self.parts.values().any(silent);
+        self.limit + usize::from(help)
+    }
+
     /// Whether a further connection would find something to do.
     fn wanted(&self, now: Instant) -> bool {
         let resumed = self.resume.is_none_or(|resume| now >= resume);
-        self.running < self.limit && resumed && !self.quiet(now)
+        self.running < self.allowed(now) && resumed && !self.quiet(now)
     }
 }
 
@@ -760,8 +851,10 @@ pub(super) fn download(
         let before = plan.limit;
         let mut pause = POLL;
         plan.recover(now);
+        plan.follow_trial(now);
         // Do not ask for even more while the server has yet to send a range.
         if plan.running > 0 && (plan.ranged || plan.limit == 1) {
+            tuner.lower(plan.limit, now);
             plan.limit = tuner.observe(plan.done, plan.most, now);
             pause = pause.min(tuner.pause(now));
         }
@@ -864,6 +957,7 @@ impl Download {
             // says nothing about how many it allows.
             *delivered = reused && !opened.as_ref().is_err_and(|error| error.is::<Refusal>());
             let (body, end) = opened?;
+            lock(&self.plan).joined(Instant::now());
             *delivered = false;
             let waited = asked.elapsed();
             let answer = range.start..end;
@@ -886,8 +980,14 @@ impl Download {
     /// It then no longer counts as running.
     fn next(&self, known: Experience) -> Option<(usize, Range<u64>)> {
         let mut plan = lock(&self.plan);
+        if known.pace.is_some() {
+            plan.try_out(Instant::now());
+        }
         loop {
-            if plan.ended || plan.running > plan.limit || plan.done == self.source.size {
+            if plan.ended
+                || plan.running > plan.allowed(Instant::now())
+                || plan.done == self.source.size
+            {
                 plan.running -= 1;
                 return None;
             }
@@ -928,6 +1028,7 @@ impl Download {
         use std::io::ErrorKind::Interrupted;
         let Range { start: mut at, end } = range;
         let mut used = 0;
+        let flush = if whole { FLUSH } else { POLL };
         let mut body = body.into_reader();
         while at < end {
             let mut filled = 0;
@@ -935,7 +1036,7 @@ impl Download {
             let room = (end - at).min(buffer.len() as u64) as usize;
             let result = loop {
                 // Others judge a slow connection by what it has claimed.
-                if filled == room || (filled > 0 && waiting.elapsed() >= POLL) {
+                if filled == room || (filled > 0 && waiting.elapsed() >= flush) {
                     break Ok(());
                 }
                 match body.read(&mut buffer[filled..room]) {
