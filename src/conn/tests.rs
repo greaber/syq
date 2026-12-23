@@ -2776,7 +2776,7 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
             let mut login = Command::new(&ssh);
             login.args(["--", "example", remote]);
             connections
-                .offer(&login, "example", None, &|| false)
+                .offer(&login, &[], "example", None, &|| false)
                 .is_none()
         })
     };
@@ -2821,7 +2821,7 @@ fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: boo
     login.args(["--", "example", "syq --server"]);
     let connections = crate::ssh_connect::Connections::default();
     let (command, offer) = connections
-        .offer(&login, "example", None, &|| false)
+        .offer(&login, &[], "example", None, &|| false)
         .unwrap();
     let fetch = command.get_args().nth(3).unwrap().to_str().unwrap();
     let socket = fetch.rsplit(' ').next().unwrap().to_owned();
@@ -3137,12 +3137,85 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
         workers_rejected: AtomicBool::new(false),
         connections: Default::default(),
         starting_master: AtomicBool::new(false),
+        kept: None,
     }));
     assert!(!verbose(&spec, true));
     assert!(!spec
         .ssh_command(SshConnection::Independent, true)
         .get_args()
         .any(|arg| arg == "-v"));
+}
+
+/// A server may allow one session for each login. For a further session of
+/// the same copy, ssh then logs in itself, but not for the first session on
+/// another command's login, where syq does.
+#[test]
+fn only_a_session_on_another_commands_login_must_not_log_in() {
+    let directory = crate::test_support::short_tempdir().unwrap();
+    let kept = kept_login::KeptLogin::new(directory.path());
+    let multiplexer = SshMultiplexer::private(directory.path(), Some(kept)).unwrap();
+    let socket = multiplexer.path.clone();
+    multiplexer
+        .kept
+        .as_ref()
+        .unwrap()
+        .take(Some("key".into()), &socket);
+    let mut spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(multiplexer));
+    let has = |connection, option: &str| {
+        spec.ssh_command(connection, false)
+            .get_args()
+            .any(|argument| argument == option)
+    };
+    assert!(has(SshConnection::Control, "ControlMaster=yes"));
+    let _login = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    for (connection, strict) in [
+        (SshConnection::Control, false),
+        (SshConnection::Worker, false),
+        (SshConnection::TakenControl, true),
+    ] {
+        assert!(has(connection, "ControlMaster=no"), "{connection:?}");
+        assert_eq!(
+            has(connection, "ProxyCommand=false"),
+            strict,
+            "{connection:?}"
+        );
+    }
+    assert!(socket.exists());
+}
+
+#[test]
+fn only_the_files_of_i_and_f_are_named_from_the_root() {
+    let words = |command: &str| shell_words::split(command).unwrap();
+    let absolute = |options: &str, directory: &str| {
+        shell_words::join(absolute_ssh_files(
+            &words(options),
+            std::path::Path::new(directory),
+        ))
+    };
+    for (options, expected) in [
+        ("-i key", "-i /d/key"),
+        ("-ikey -p 22 -Fconfig", "-i/d/key -p 22 -F/d/config"),
+        ("-4Ai ../key -F ./config", "-4Ai /d/../key -F /d/./config"),
+        ("-l -i -i key", "-l -i -i /d/key"),
+    ] {
+        assert_eq!(absolute(options, "/d"), expected);
+    }
+    for unchanged in [
+        "-i /key -i ~/key -i %d/key -i none -F none",
+        "-o IdentityFile=key -oIdentityFile=key",
+        "-o IdentityAgent=SSH_AUTH_SOCK -o SecurityKeyProvider=internal",
+        "-I opensc-pkcs11.so -E log -A",
+        "-i '' -F ''",
+        "-i",
+    ] {
+        assert_eq!(words(&absolute(unchanged, "/d")), words(unchanged));
+    }
+    assert_eq!(absolute("-i key", "/a b"), "-i '/a b/key'");
+    // ssh would expand the directory's name, but nothing for `-F`.
+    assert_eq!(absolute("-i key", "/100%"), "-i key");
+    assert_eq!(absolute("-F conf", "/100%"), "-F '/100%/conf'");
+    assert_eq!(absolute("-F '~/conf'", "/d"), "-F '/d/~/conf'");
 }
 
 #[test]
@@ -3166,6 +3239,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         workers_rejected: AtomicBool::new(false),
         connections: Default::default(),
         starting_master: AtomicBool::new(false),
+        kept: None,
     };
     let spec = RemoteSpec {
         snapshots: Default::default(),
@@ -3971,7 +4045,8 @@ fn ssh_remote_shells_share_connections_unless_they_configure_sharing() {
         shareable_ssh_options(&words("ssh -p 2222")).unwrap(),
         SshSharing {
             options: &words("-p 2222"),
-            persist: true
+            persist: true,
+            keep: true
         }
     );
     // A debug log level shares connections only within the run.
@@ -3991,6 +4066,32 @@ fn ssh_remote_shells_share_connections_unless_they_configure_sharing() {
             .unwrap()
             .persist
     );
+    // A login can go on to the next command unless it leaves debug output or
+    // port or tunnel forwards behind.
+    for (command, keep) in [
+        ("ssh -p 2222", true),
+        ("ssh -4A", true),
+        ("ssh -o ForwardAgent=yes", true),
+        ("ssh -v", false),
+        ("ssh -Av", false),
+        ("ssh -E /tmp/log", false),
+        ("ssh -o LogLevel=DEBUG", false),
+        ("ssh -A -R 8080:localhost:80", false),
+        (
+            "ssh -o ForwardAgent=yes -o LocalForward=8080:localhost:80",
+            false,
+        ),
+        ("ssh -o Tunnel=yes", false),
+        ("ssh -o ClearAllForwardings=no", false),
+        ("ssh -o '\"RemoteForward\" 8080 localhost:80'", false),
+    ] {
+        let words = words(command);
+        assert_eq!(
+            shareable_ssh_options(&words).unwrap().keep,
+            keep,
+            "{command}"
+        );
+    }
     // A connection kept after the run forwards nothing, so a command that
     // asks for agent, port or tunnel forwarding gets it only within its own
     // run.

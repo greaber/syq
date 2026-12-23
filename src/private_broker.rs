@@ -41,7 +41,7 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
         let cleanup_paths = Arc::clone(&paths);
         // Removing a socket directory is quick; it runs before slower
         // cleanup, such as removing a copy's temporary files.
-        let cleanup = crate::process::termination::add_first(move |_| {
+        let cleanup = crate::process::termination::add_first(move |deadline| {
             let paths: Vec<_> = cleanup_paths
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -49,6 +49,8 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
                 .cloned()
                 .collect();
             for path in paths {
+                // An SSH login in the background does not get the signal.
+                crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET), deadline);
                 let _ = std::fs::remove_dir_all(path);
             }
         })?;
@@ -84,7 +86,11 @@ pub(crate) struct SignalCleanedDir(tempfile::TempDir);
 
 impl SignalCleanedDir {
     pub(crate) fn new(prefix: &str) -> Result<Self> {
-        let directory = private_temp_dir(prefix)?;
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    pub(crate) fn new_in(parent: &Path, prefix: &str) -> Result<Self> {
+        let directory = private_dir_in(parent, prefix)?;
         register_signal_cleanup(directory.path())?;
         Ok(Self(directory))
     }
@@ -94,8 +100,8 @@ impl SignalCleanedDir {
     /// caller takes them over, before or after. It never takes them over
     /// itself: it is for an operation that cancels gracefully on them, which
     /// then removes it by dropping it.
-    pub(crate) fn when_signals_are_handled(prefix: &str) -> Result<Self> {
-        let directory = private_temp_dir(prefix)?;
+    pub(crate) fn when_signals_are_handled(parent: &Path, prefix: &str) -> Result<Self> {
+        let directory = private_dir_in(parent, prefix)?;
         signal_cleanup_paths()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -116,12 +122,16 @@ impl Drop for SignalCleanedDir {
 
 /// Create an owner-only directory in the temporary directory.
 pub(crate) fn private_temp_dir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    private_dir_in(&std::env::temp_dir(), prefix)
+}
+
+fn private_dir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
     // Request the mode at creation: tempfile otherwise uses 0777 minus the
     // umask, which can let group members replace entries.
     tempfile::Builder::new()
         .prefix(prefix)
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(parent)
 }
 
 /// The socket's name in every directory a ticket names.

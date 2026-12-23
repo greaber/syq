@@ -391,6 +391,18 @@ fn slow(took: Duration) -> bool {
 /// Turns to read such a part, for all files together.
 static PARTS_AHEAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
+/// How long a download in parts goes on before there is a record of it. One that
+/// fails or is interrupted before keeps its finished parts all the same. Only if
+/// syq is killed, a rerun starts it over, and the partial file stays.
+fn worth_keeping() -> Duration {
+    // Tests do not wait that long.
+    #[cfg(debug_assertions)]
+    if let Ok(after) = std::env::var("SYQ_TEST_S3_KEEP_AFTER_MS") {
+        return Duration::from_millis(after.parse().expect("milliseconds"));
+    }
+    Duration::from_secs(10)
+}
+
 /// Whether a part of an upload has failed, so that the others can stop.
 type Failed = Arc<tokio::sync::watch::Sender<bool>>;
 
@@ -641,6 +653,7 @@ impl Engine {
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, terminate) = &mut *signals;
+        let mut hang_up = crate::process::signals::hang_up()?;
         tokio::pin!(work);
         let outage = self.outage.clone();
         let source_outage = self.source.as_ref().map(|source| source.outage.clone());
@@ -658,6 +671,7 @@ impl Engine {
             }),
             _ = sigint.recv() => Some("interrupted"),
             _ = terminate.recv() => Some("terminated"),
+            _ = hang_up.recv() => Some("terminated by a hang-up"),
             _ = outage.stopped() => None,
             _ = source_stopped => None,
         };
@@ -4221,15 +4235,14 @@ impl Engine {
             state.save(&record)?;
             remove_partial(root, &old)?;
         }
-        let mut cleanup = if state.has_record() {
-            None
-        } else {
-            Some(PartialCleanup::new(
-                root,
-                RelativePath::new(record.partial.as_bytes())?,
-                (record.dev, record.ino),
-            ))
-        };
+        let cleanup = PartialCleanup::new(
+            root,
+            RelativePath::new(record.partial.as_bytes())?,
+            (record.dev, record.ino),
+        );
+        if state.has_record() {
+            cleanup.disarm();
+        }
         let part_check = record.part_check();
         let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
@@ -4241,10 +4254,18 @@ impl Engine {
             range_size
         };
         let record = Arc::new(Mutex::new(record));
+        // The partial file stays only with a record that names it.
+        let keep = |record: &DownloadState| {
+            if state.is_put_off() && state.save(record).is_ok() && state.has_record() {
+                cleanup.disarm();
+            }
+        };
         // Without a part, as when there is no room for the object or it can be
         // found but not read, there is no progress for a rerun to keep.
         let abandon = |record: &DownloadState| {
-            if record.parts.is_empty() && remove_partial(root, record).is_ok() {
+            if !record.parts.is_empty() {
+                keep(record);
+            } else if remove_partial(root, record).is_ok() {
                 let _ = state.clear();
             }
         };
@@ -4291,7 +4312,7 @@ impl Engine {
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
         let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
-        let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
+        let copying = stream::iter((0..parts).step_by((range_size / part_size) as usize))
             .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
             .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
@@ -4386,12 +4407,10 @@ impl Engine {
                     siblings.failed.store(true, Relaxed);
                 }
             })
-            .collect::<Vec<Result<_>>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>();
-        let flushed = output.finish().await;
-        let published = async {
+            .collect::<Vec<Result<_>>>();
+        let publishing = async {
+            let copied = copying.await.into_iter().collect::<Result<Vec<_>>>();
+            let flushed = output.finish().await;
             let copied = copied?;
             flushed?;
             let partial = record.lock().await.partial.clone();
@@ -4400,6 +4419,12 @@ impl Engine {
             let writer = file.clone();
             let label = path.to_path_buf();
             tokio::task::spawn_blocking(move || {
+                #[cfg(debug_assertions)]
+                crate::fsops::test_race_barrier(
+                    "SYQ_TEST_S3_PUBLISH_READY_FILE",
+                    "SYQ_TEST_S3_PUBLISH_CONTINUE_FILE",
+                    "publication of a download",
+                )?;
                 crate::fsops::check_destination_writes(&writer, &label)
             })
             .await??;
@@ -4456,15 +4481,24 @@ impl Engine {
             let m = file.metadata()?;
             self.publish_download(root, &partial_path, &path, (m.dev(), m.ino()), replaces)?;
             Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        };
+        // A slow disk may need long for what is there, so this runs until the end.
+        let keep_later = async {
+            tokio::time::sleep(worth_keeping()).await;
+            keep(&*record.lock().await);
+        };
+        let published = {
+            tokio::pin!(publishing, keep_later);
+            match select(publishing, keep_later).await {
+                Either::Left((published, _)) => published,
+                Either::Right(((), publishing)) => publishing.await,
+            }
+        };
         if let Err(error) = published {
             abandon(&*record.lock().await);
             return Err(error);
         }
-        if let Some(cleanup) = &mut cleanup {
-            cleanup.disarm();
-        }
+        cleanup.disarm();
         state.clear()?;
         Ok(downloaded(object.size))
     }
@@ -4476,6 +4510,8 @@ impl Engine {
         readback: bool,
     ) -> Result<super::writer::Writer> {
         let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        #[cfg(target_os = "linux")]
+        let writer = writer.with_early_writes(part_size.unwrap_or(size), self.progress.clone());
         // Ranges that are written in different ways may not share a page.
         let shared = part_size.is_some_and(|size| !size.is_multiple_of(super::writer::page()));
         // A move removes the source next. Do not leave more of what is then
@@ -4653,7 +4689,7 @@ impl Engine {
                 let file = root.create_file(&partial, 0o600)?;
                 let m = file.metadata()?;
                 let identity = (m.dev(), m.ino());
-                let mut cleanup = PartialCleanup::new(&root, partial.clone(), identity);
+                let cleanup = PartialCleanup::new(&root, partial.clone(), identity);
                 super::writer::write_chunks(&file, &chunks)?;
                 crate::fsops::check_destination_writes(&file, &path_buf)?;
                 local::apply_file_metadata(
@@ -4684,7 +4720,7 @@ impl Engine {
         let file = Arc::new(root.create_file(&partial, 0o600)?);
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
-        let mut cleanup = PartialCleanup::new(root, partial.clone(), identity);
+        let cleanup = PartialCleanup::new(root, partial.clone(), identity);
         let output = self.download_writer(file.clone(), object.size, None, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
@@ -4738,7 +4774,7 @@ impl Engine {
             root.identity().dev,
             root.identity().ino,
         );
-        let state = State::open(&self.identity(key, &extra))?;
+        let state = State::open_or_put_off(&self.identity(key, &extra))?;
         let saved = state.load()?;
         Ok((state, saved))
     }
@@ -4775,7 +4811,7 @@ impl Engine {
             let _ = remove_partial(root, &record);
             return Err(error.into());
         }
-        if save {
+        if save && !state.is_put_off() {
             state.save(&record)?;
         }
         Ok((record, file))
@@ -5029,7 +5065,7 @@ impl Engine {
         let partial_path = RelativePath::new(partial.as_bytes())?;
         let staged = Arc::new(root.create_file(&partial_path, 0o600)?);
         let created = staged.metadata()?;
-        let mut cleanup =
+        let cleanup =
             PartialCleanup::new(root, partial_path.clone(), (created.dev(), created.ino()));
         if !crate::fsops::SeedAccess::new(&staged).admits(&existing) {
             return Ok(LocalReplacement::Download(MatchedFile {
@@ -5725,7 +5761,7 @@ struct PartialCleanup<'a> {
     root: &'a Root,
     path: RelativePath,
     identity: (u64, u64),
-    active: bool,
+    active: std::sync::atomic::AtomicBool,
 }
 impl<'a> PartialCleanup<'a> {
     fn new(root: &'a Root, path: RelativePath, identity: (u64, u64)) -> Self {
@@ -5733,16 +5769,16 @@ impl<'a> PartialCleanup<'a> {
             root,
             path,
             identity,
-            active: true,
+            active: true.into(),
         }
     }
-    fn disarm(&mut self) {
-        self.active = false;
+    fn disarm(&self) {
+        self.active.store(false, Relaxed);
     }
 }
 impl Drop for PartialCleanup<'_> {
     fn drop(&mut self) {
-        if !self.active {
+        if !self.active.load(Relaxed) {
             return;
         }
         if self
