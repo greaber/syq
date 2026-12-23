@@ -2597,7 +2597,7 @@ impl Worker {
         // A snapshot file with several names is held reserved from choosing
         // it through linking it.
         let mut turn = None;
-        let mut turns = snapshots::SNAPSHOT_TURNS;
+        let mut changes = 0;
         loop {
             let request = Request::TrySnapshots {
                 files: vec![file.clone()],
@@ -2618,19 +2618,19 @@ impl Worker {
                     file.plan.hash = Some(hash);
                     continue;
                 }
-                // It got or lost a name just before the link. Look again.
-                SnapshotReply::Shared(key) if ready && turns > 0 => {
-                    turns -= 1;
-                    if file.reserved == Some(key) {
-                        continue;
-                    }
-                    key
-                }
                 SnapshotReply::Shared(key)
-                    if !ready && file.reserved != Some(key) && !file.ruled_out.contains(&key) =>
+                    if file.reserved != Some(key) && !file.ruled_out.contains(&key) =>
                 {
                     file.ruled_out.extend(file.reserved);
                     key
+                }
+                SnapshotReply::Changed => {
+                    changes += 1;
+                    if changes > snapshots::SNAPSHOT_RETRIES {
+                        return Ok(UNUSED);
+                    }
+                    file.plan.hash_required = true;
+                    continue;
                 }
                 reply if ready => return Ok(reply),
                 reply @ SnapshotReply::Unused { .. } => return Ok(reply),
@@ -2650,11 +2650,7 @@ impl Worker {
     /// changed.
     fn link_ready_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
         #[cfg(debug_assertions)]
-        crate::fsops::test_race_barrier(
-            "SYQ_TEST_SNAPSHOT_READY_FILE",
-            "SYQ_TEST_SNAPSHOT_CONTINUE_FILE",
-            "snapshot source check",
-        )?;
+        snapshots::hold_with_snapshot_files_for_test()?;
         let request = super::publication::source_recheck_request(std::slice::from_ref(job));
         let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
         if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {

@@ -1969,9 +1969,10 @@ pub enum SnapshotReply {
     },
     /// Look this file up again after reserving the identity of its donor,
     /// which other names may share. Its contents are not compared before.
-    /// `PublishSnapshots` says so too if another name of it came or went since
-    /// the lookup.
     Shared((u64, u64)),
+    /// The snapshot file changed before the link or while its contents were
+    /// compared, if only its number of names. Nothing is linked.
+    Changed,
     /// The receiver holds as many candidates open as it may. Ask again once
     /// some of them are published.
     Full,

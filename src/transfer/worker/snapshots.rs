@@ -16,16 +16,26 @@ use crate::transfer::publication::{source_recheck_reply, source_recheck_request}
 /// the others waiting for seconds.
 const LOCAL_GROUP_FILES: usize = 64;
 
-/// How often to look at a snapshot file again because it got or lost another
-/// name just before the link. Then the file is copied.
-pub(super) const SNAPSHOT_TURNS: usize = 16;
+/// How often to look again after a snapshot file changed just before the link.
+/// Its contents are compared then, whatever the copy goes by otherwise: that it
+/// got or lost a name can hide another change. After that the file is copied.
+pub(super) const SNAPSHOT_RETRIES: usize = 3;
+
+/// Wait while matching snapshot files are held, for a test to change them.
+#[cfg(debug_assertions)]
+pub(super) fn hold_with_snapshot_files_for_test() -> Result<()> {
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_SNAPSHOT_HELD_FILE",
+        "SYQ_TEST_SNAPSHOT_LINK_FILE",
+        "held snapshot files",
+    )
+}
 
 /// What is known of a claimed file.
 enum Probe {
     /// Not looked up yet.
     Lookup,
-    /// Its snapshot file has other names, one of which is being linked, or
-    /// has just come or gone.
+    /// Its snapshot file has other names, one of which is being linked.
     Shared((u64, u64)),
     /// Its snapshot file matches, but for the contents. Hash the source.
     NeedsHash,
@@ -44,8 +54,8 @@ struct Claimed {
     partials: bool,
     /// Snapshot files that were reserved for it and did not match after all.
     ruled_out: Vec<(u64, u64)>,
-    /// How often to look again if its snapshot file gets or loses a name.
-    turns: usize,
+    /// How often its snapshot file changed just before the link.
+    changes: usize,
     /// The source's hash, where a link needs equal contents.
     hash: Option<Digest>,
 }
@@ -133,7 +143,7 @@ impl Worker {
                 probe: Probe::Lookup,
                 partials: false,
                 ruled_out: Vec::new(),
-                turns: SNAPSHOT_TURNS,
+                changes: 0,
                 hash: None,
             })
             .collect();
@@ -308,6 +318,7 @@ impl Worker {
                 let job = self.job(file.idx);
                 let mut plan = self.snapshot_plan(&job);
                 plan.hash = file.hash.clone();
+                plan.hash_required |= file.changes > 0;
                 let lookup = SnapshotLookup {
                     path: job.dst(),
                     plan,
@@ -331,6 +342,10 @@ impl Worker {
             let replies = self.snapshot_requests(request, count)?;
             for ((file, reserved), reply) in files.drain(..count).zip(replies) {
                 file.probe = match reply {
+                    Ok(SnapshotReply::Changed) => {
+                        self.look_again(file);
+                        continue;
+                    }
                     Ok(SnapshotReply::Ready { partials }) => {
                         ready = true;
                         file.partials = partials;
@@ -364,6 +379,20 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// The snapshot file of `file` changed: look at it again, or copy the file
+    /// after a few times. So does another worker that takes it over, as it does
+    /// not know that the contents have to be compared now.
+    fn look_again(&self, file: &mut Claimed) {
+        self.looked_up(file.idx);
+        file.changes += 1;
+        file.probe = if file.changes <= SNAPSHOT_RETRIES {
+            Probe::Lookup
+        } else {
+            file.partials = true;
+            Probe::Copy
+        };
     }
 
     fn looked_up(&self, idx: usize) {
@@ -422,6 +451,10 @@ impl Worker {
             "SYQ_TEST_SNAPSHOT_CONTINUE_FILE",
             "snapshot source checks",
         )?;
+        #[cfg(debug_assertions)]
+        if files.iter().any(|file| matches!(file.probe, Probe::Ready)) {
+            hold_with_snapshot_files_for_test()?;
+        }
         let mut groups: Vec<(Vec<&mut Claimed>, Vec<WorkerJob>)> = Vec::new();
         let mut bytes = usize::MAX;
         for file in files {
@@ -493,9 +526,8 @@ impl Worker {
             let replies =
                 self.snapshot_requests(Request::PublishSnapshots(links), unchanged.len())?;
             for ((file, job), reply) in unchanged.into_iter().zip(replies) {
-                if let (Ok(SnapshotReply::Shared(key)), 1..) = (&reply, file.turns) {
-                    file.turns -= 1;
-                    file.probe = Probe::Shared(*key);
+                if matches!(reply, Ok(SnapshotReply::Changed)) {
+                    self.look_again(file);
                     continue;
                 }
                 match reply.and_then(|reply| self.snapshot_linked(file.idx, &job, reply)) {
@@ -560,7 +592,7 @@ impl Worker {
                 self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
                 Ok(true)
             }
-            SnapshotReply::Unused { .. } | SnapshotReply::Shared(_) => Ok(false),
+            SnapshotReply::Unused { .. } => Ok(false),
             other => bail!("unexpected snapshot reply {other:?}"),
         }
     }
