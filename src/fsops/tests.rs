@@ -3369,7 +3369,8 @@ fn attributes_of_a_file_that_changed_since_the_scan_are_refused() {
         let (from, to) = (from.to_path_buf(), file.clone());
         move || fs::rename(from, to).unwrap()
     };
-    let changes: [(&str, bool, Box<dyn FnOnce()>); 4] = [
+    type Change = Box<dyn FnOnce()>;
+    let changes: [(&str, bool, Change); 4] = [
         ("replaced", false, Box::new(rename(&other))),
         ("replaced by a link", false, Box::new(rename(&link))),
         ("changed", false, Box::new(changed_mode.clone())),
