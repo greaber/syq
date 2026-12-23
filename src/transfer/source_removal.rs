@@ -177,19 +177,20 @@ impl Opts {
 /// Remove `files` from the directories they were read from, and say what
 /// became of each, in order.
 fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal>> {
-    remove_each(files, |turns, file| remove_from(roots, turns, file))
+    remove_each(roots, files, |turns, file| remove_from(roots, turns, file))
 }
 
 /// `remove` each of `files`, in runs of which several are removed at a time
 /// where that takes a while.
 fn remove_each(
+    roots: &[PinnedRoot],
     files: &[Settled],
     remove: impl Fn(&mut DirectoryBatch, &Settled) -> Result<(), Refusal> + Sync,
 ) -> Vec<Result<(), Refusal>> {
     let mut results = Vec::with_capacity(files.len());
     let mut left = files;
     while !left.is_empty() {
-        let (run, later) = left.split_at(distinct(left));
+        let (run, later) = left.split_at(distinct(roots, left));
         let turns = DirectoryBatch::default;
         let mut removed = crate::fsops::look_up_each_with(run, turns, &remove);
         // Each thread opens a directory, so together they can need more
@@ -216,13 +217,22 @@ fn remove_each(
 ///
 /// One entry can be there twice, by paths spelled differently or through two
 /// mounts. If both were checked before one is removed, the other could then
-/// remove a file that was created in its place. On one device, both checks pass
-/// only for the same inode number. Two devices can show one entry with
-/// different numbers.
-fn distinct(files: &[Settled]) -> usize {
+/// remove a file that was created in its place. Only on one device, and where
+/// inode numbers can be relied on (`Profile::link_counts_trusted`), do different
+/// numbers tell that this cannot happen. Any other file goes by itself.
+fn distinct(roots: &[PinnedRoot], files: &[Settled]) -> usize {
+    let Some(first) = files.first() else {
+        return 0;
+    };
+    let root = roots.iter().find(|root| root.id == first.source.root());
+    let relied_on = root.is_some_and(|PinnedRoot { root, .. }| {
+        root.identity().dev == first.dev && root.link_counts_trusted()
+    });
+    if !relied_on {
+        return 1;
+    }
     let mut inodes = HashSet::new();
-    let device = files.first().map(|file| file.dev);
-    let distinct = |file: &&Settled| Some(file.dev) == device && inodes.insert(file.ino);
+    let distinct = |file: &&Settled| file.dev == first.dev && inodes.insert(file.ino);
     files.iter().take_while(distinct).count()
 }
 
@@ -470,10 +480,18 @@ mod tests {
     /// removed stays.
     #[test]
     fn a_file_that_takes_the_place_of_a_removed_one_stays() {
+        use crate::fsops::Profile;
         use std::os::unix::fs::MetadataExt;
         let id = |number: u64| serde_json::from_value::<RegisteredRootId>(number.into()).unwrap();
-        // How far the device and inode numbers of another mount are from these.
-        for other in [(0, 0), (1, 0), (1, 1 << 40)] {
+        // How far the device and inode numbers of the other path are from these.
+        // They differ on one device only where they cannot be relied on.
+        let (known, unknown) = (Profile::LOCAL, Profile::CONSERVATIVE);
+        for (other, profile, together) in [
+            ((0, 0), known, 100),
+            ((1, 0), known, 100),
+            ((1, 1 << 40), known, 100),
+            ((0, 1 << 40), unknown, 1),
+        ] {
             let temp = crate::test_support::tempdir().unwrap();
             let base = temp.path();
             let roots = [1, 2].map(|number| PinnedRoot {
@@ -500,13 +518,20 @@ mod tests {
                     });
                 }
             }
+            for root in &roots {
+                root.root.assume_profile_for_test(profile);
+            }
+            assert_eq!(distinct(&roots, &files), together);
+            // What is on another device than its root goes by itself.
+            let after = if other.0 == 0 { together } else { 1 };
+            assert_eq!(distinct(&roots, &files[100..]), after);
             let busy = Mutex::new(HashSet::new());
-            let results = remove_each(&files, |turns, file| {
+            let results = remove_each(&roots, &files, |turns, file| {
                 let name = String::from_utf8(file.source.relative().to_vec()).unwrap();
                 assert!(busy.lock().unwrap().insert(name.clone()), "both at once");
                 // Long enough for other threads to join.
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                // The other mount shows its own numbers here too.
+                // The other path shows its own numbers here too.
                 let (dev, ino) = if file.source.root() == id(2) {
                     other
                 } else {
