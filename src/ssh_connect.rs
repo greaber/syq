@@ -220,7 +220,7 @@ impl Connections {
     /// makes a connection of its own.
     pub(crate) fn joining(&self, session: &Command) -> Option<(Command, Option<Offer>)> {
         let login = self.known().asked.first().map(|(_, waits)| *waits);
-        self.asking(login == Some(true), session)
+        self.asking(login == Some(true) && !choose(session.get_args()), session)
     }
 
     fn asking(&self, waits: bool, login: &Command) -> Option<(Command, Option<Offer>)> {
@@ -490,9 +490,9 @@ impl Known {
                 let asked = Instant::now();
                 let answer = configuration(login, &connected, cancelled);
                 match &answer {
-                    Some((config, _)) => self.note(&arguments, waits_for_good(config)),
+                    Some((config, _)) => self.note(&arguments, || waits_for_good(config)),
                     // Do not wait for such a slow ssh once more.
-                    None if asked.elapsed() >= CONFIGURATION => self.note(&arguments, false),
+                    None if asked.elapsed() >= CONFIGURATION => self.note(&arguments, || false),
                     None => false,
                 };
                 let (config, _) = answer.filter(|(_, same)| *same)?;
@@ -521,16 +521,14 @@ impl Known {
         let waits = |outcome: &&str| {
             ask(login, outcome, deadline, cancelled).is_some_and(|config| waits_for_good(&config))
         };
-        let waits = is_openssh(login.get_program()) && OUTCOMES.iter().all(waits);
+        let waits = || is_openssh(login.get_program()) && OUTCOMES.iter().all(waits);
         self.note(&arguments, waits)
     }
 
-    /// Note whether ssh `waits` for good for a login with these `arguments`. It is
-    /// left alone if they are about that themselves, even if they ask for what is
-    /// usual anyway.
-    fn note(&mut self, arguments: &[OsString], waits: bool) -> bool {
-        let mut options = arguments.iter().take_while(|argument| *argument != "--");
-        let waits = waits && !options.any(|option| is_about_signs_of_life(option));
+    /// Note whether ssh `waits` for good for a login with these `arguments`, unless
+    /// they `choose`.
+    fn note(&mut self, arguments: &[OsString], waits: impl FnOnce() -> bool) -> bool {
+        let waits = !choose(arguments.iter().map(|argument| &**argument)) && waits();
         match self.asked.iter_mut().find(|(same, _)| same == arguments) {
             Some((_, known)) => *known = waits,
             None => self.asked.push((arguments.to_vec(), waits)),
@@ -539,15 +537,19 @@ impl Known {
     }
 }
 
-/// Whether an argument of ssh's sets one of the options `ServerAlive…`. The name
+/// Whether the `arguments` of a login set one of the options `ServerAlive…`, even
+/// if only to what is usual anyway. Such a login is left alone. The option's name
 /// comes first, after `-o` or in the argument that follows it. Elsewhere it can be
 /// part of a `ProxyCommand`, which is about another connection.
-fn is_about_signs_of_life(argument: &OsStr) -> bool {
-    let argument = argument.to_string_lossy().to_ascii_lowercase();
-    let flags = argument.strip_prefix('-');
-    let option = flags.and_then(|flags| Some(flags.split_once('o')?.1));
-    let option = option.unwrap_or(&argument).trim_start();
-    option.starts_with("serveralive")
+fn choose<'a>(arguments: impl Iterator<Item = &'a OsStr>) -> bool {
+    let mut options = arguments.take_while(|argument| *argument != "--");
+    options.any(|argument| {
+        let argument = argument.to_string_lossy().to_ascii_lowercase();
+        let flags = argument.strip_prefix('-');
+        let option = flags.and_then(|flags| Some(flags.split_once('o')?.1));
+        let option = option.unwrap_or(&argument).trim_start();
+        option.starts_with("serveralive")
+    })
 }
 
 /// Whether ssh waits for good, or for hours, when a connection of its own dies.

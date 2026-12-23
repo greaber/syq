@@ -2911,6 +2911,11 @@ fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
     };
     let options = |config: &str, option| added(&endpoint(config, option), "syq --server");
     let unset = "echo 'serveraliveinterval 0'\necho 'serveralivecountmax 3'";
+    // This asks for what is usual anyway. ssh would not tell, so it is not asked.
+    for option in ["-oServerAliveInterval=0", "-4oserveralivecountmax 3"] {
+        assert_eq!(options(unset, Some(option)), None);
+    }
+    assert!(!temporary.path().join("lookups").exists());
     let asks = [
         "-o",
         "ServerAliveInterval=30",
@@ -2918,10 +2923,6 @@ fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
         "ServerAliveCountMax=30",
     ];
     assert_eq!(options(unset, None).unwrap(), asks);
-    // This asks for what is usual anyway, and ssh does not tell.
-    for option in ["-oServerAliveInterval=0", "-4oserveralivecountmax 3"] {
-        assert_eq!(options(unset, Some(option)), None);
-    }
     // But this is only about the host on the way.
     let on_the_way = "-oProxyCommand=ssh -oServerAliveInterval=15 -W %h:%p bastion";
     assert_eq!(options(unset, Some(on_the_way)).unwrap(), asks);
@@ -2950,6 +2951,14 @@ fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
     assert_eq!(added(&spec, "one").unwrap(), asks);
     assert_eq!(added(&spec, "chosen"), None);
     assert_eq!(added(&spec, "one").unwrap(), asks);
+    // A session does as the first login, unless it asks anyway.
+    let session = |options: &[&str]| {
+        let mut session = Command::new("ssh");
+        session.args(options).args(["--", "example", "syq"]);
+        spec.connections.joining(&session).is_some()
+    };
+    assert!(session(&[]));
+    assert!(!session(PERSISTENT_SSH_OPTIONS));
 }
 
 /// Each has settings of its own, such as the socket of its agent.
