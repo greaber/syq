@@ -186,10 +186,10 @@ impl crate::ssh_connect::Ssh for ForegroundChild<'_> {
         !matches!(self.poll(), Ok(None))
     }
 
-    fn end(&mut self) -> bool {
+    fn end(&mut self) -> Option<ExitStatus> {
         let _ = self.child.kill();
         self.status = self.status.or_else(|| self.child.wait().ok());
-        self.status.is_some_and(crate::ssh_connect::interrupted)
+        self.status
     }
 }
 impl Drop for ForegroundChild<'_> {
@@ -290,13 +290,6 @@ fn run_session(
     mut stderr: Option<&mut dyn Write>,
 ) -> Result<i32> {
     let signals = Signals::new().context("watch SSH session interruption")?;
-    if cancelled() {
-        bail!("SSH authorization ended before the session started");
-    }
-    let signal = signals.received.load(Ordering::Acquire) as i32;
-    if signal != 0 {
-        return Ok(128 + signal);
-    }
     let interrupted = || signals.received.load(Ordering::Acquire) != 0;
     let ended = || cancelled() || interrupted();
     let connections = crate::ssh_connect::Connections::default();
@@ -307,13 +300,21 @@ fn run_session(
     let offered = login
         .zip(directory.as_ref())
         .and_then(|(login, directory)| {
-            let master = match login.joins {
-                Some(control) => Some(crate::ssh_connect::as_new_master(command, control)?),
-                None => None,
-            };
-            let command = master.as_ref().unwrap_or(command);
-            connections.offer(command, &[], Some(directory.path()), &interrupted)
+            let directory = Some(directory.path());
+            match login.joins {
+                Some(control) => {
+                    connections.offer_to_master(command, control, directory, &interrupted)
+                }
+                None => connections.offer(command, &[], directory, &interrupted),
+            }
         });
+    if cancelled() {
+        bail!("SSH authorization ended before the session started");
+    }
+    let signal = signals.received.load(Ordering::Acquire) as i32;
+    if signal != 0 {
+        return Ok(128 + signal);
+    }
     let connects = offered.is_some();
     let mut child = connections
         .start(offered, command, &ended, |command| {

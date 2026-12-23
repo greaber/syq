@@ -1535,7 +1535,8 @@ direct_logins() {
         $1 == "phase=end" &&
         $3 == "host=source" &&
         $4 == "control_master=auto" &&
-        $8 == "status=0" { count++ }
+        $8 == "status=0" &&
+        $11 == "query=no" { count++ }
         END { print count + 0 }
     ' "$trace"
 }
@@ -1565,6 +1566,12 @@ completion_login_ended() {
 if ! wait_until 5 'the first completion login to end' completion_login_ended ||
     [ "$(direct_logins)" -ne 1 ]; then
     echo "first completion login count: expected 1, observed $(direct_logins)" >&2
+    cat "$trace" >&2
+    exit 1
+fi
+# syq makes the TCP connection for a login that could become the master.
+if ! grep -q '^phase=end.*query=no	syq_connects=yes$' "$trace"; then
+    echo 'ssh made the TCP connection for the first completion login by itself:' >&2
     cat "$trace" >&2
     exit 1
 fi

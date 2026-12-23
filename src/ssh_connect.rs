@@ -9,7 +9,8 @@
 //! That command is this program again. It asks the syq that started ssh for a
 //! connection, which syq then makes, hands it to ssh and ends: no data goes
 //! through it. If syq cannot connect, it ends that ssh, which has said nothing
-//! yet, and starts ssh as usual to try for itself and say what is wrong.
+//! about the server yet, and starts ssh as usual to try for itself and say
+//! what is wrong.
 //!
 //! A server counts a connection that does not log in against this machine, so
 //! syq makes none before there is an ssh waiting for it.
@@ -19,7 +20,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,14 @@ const LOOKUP: Duration = Duration::from_secs(1);
 /// How long a host has to accept the connection before ssh tries instead. A
 /// first packet that is lost is sent again after a second.
 const CONNECT: Duration = Duration::from_secs(2);
+
+/// How long ssh has to ask for its connection. If its error output goes to a
+/// pipe that nobody reads yet, a very verbose one could fill that before.
+const REQUEST: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(20)
+} else {
+    Duration::from_secs(5)
+};
 
 /// How often a wait looks for an interrupt, in milliseconds.
 const LOOK: libc::c_int = 20;
@@ -172,8 +181,14 @@ impl Offer {
         cancelled: &dyn Fn() -> bool,
         end: impl FnOnce(),
     ) -> bool {
-        let asking = self.request(Some(output.as_fd()), &mut || cancelled());
-        self.answer(asking, cancelled, end)
+        let mut ended = || cancelled();
+        let asking = self.request(Some(output.as_fd()), &mut ended);
+        let served = self.hand_over(asking.as_ref(), &mut ended);
+        if !served {
+            // Before `asking` closes, on which ssh would complain.
+            end();
+        }
+        served
     }
 
     /// The connection of the process that asks. None if ssh, whose standard
@@ -203,40 +218,35 @@ impl Offer {
         accepted.ok().map(|(asking, _)| asking)
     }
 
-    fn answer(
-        &self,
-        asking: Option<UnixStream>,
-        cancelled: &dyn Fn() -> bool,
-        end: impl FnOnce(),
-    ) -> bool {
-        let served = asking.as_ref().is_some_and(|asking| {
-            let connection = self.route.connect(cancelled);
-            connection.is_some_and(|connection| {
+    /// Connect for the process that asks, unless ssh has `ended`.
+    fn hand_over(&self, asking: Option<&UnixStream>, ended: &mut dyn FnMut() -> bool) -> bool {
+        asking.is_some_and(|asking| {
+            self.route.connect(ended).is_some_and(|connection| {
                 let descriptors = [connection.as_raw_fd()];
                 crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &descriptors)
                     .is_ok()
             })
-        });
-        if !served {
-            // Before `asking` closes, on which ssh would complain.
-            end();
-        }
-        served
+        })
     }
 }
 
 /// An ssh that logs in, however it was started.
 pub(crate) trait Ssh {
     fn has_ended(&mut self) -> bool;
-    /// End it. True if a signal had done so, which may be ending syq as well.
-    fn end(&mut self) -> bool;
+    /// How it ended. Kill it if it has not.
+    fn end(&mut self) -> Option<ExitStatus>;
 }
 
-pub(crate) fn interrupted(status: std::process::ExitStatus) -> bool {
+/// Whether an ssh that ended like this without a connection of its own must
+/// not start again. A signal ended it, which may be ending syq as well, or it
+/// ran its command over a connection that was there already.
+pub(crate) fn is_over(status: ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt as _;
-    status
-        .signal()
-        .is_some_and(|signal| signal != libc::SIGKILL)
+    const FAILED: i32 = 255;
+    match status.code() {
+        Some(code) => code != FAILED,
+        None => status.signal() != Some(libc::SIGKILL),
+    }
 }
 
 impl Ssh for std::process::Child {
@@ -244,22 +254,52 @@ impl Ssh for std::process::Child {
         !matches!(self.try_wait(), Ok(None))
     }
 
-    fn end(&mut self) -> bool {
+    fn end(&mut self) -> Option<ExitStatus> {
         let _ = self.kill();
         // Waiting closes its input, which the caller may still expect.
         let input = self.stdin.take();
-        let ended = self.wait().is_ok_and(interrupted);
+        let ended = self.wait().ok();
         self.stdin = input;
         ended
     }
 }
 
 impl Connections {
+    /// As `offer`, for a `login` that joins the master at `control` if that is
+    /// there. None if it is, and otherwise `login` is to become it.
+    pub(crate) fn offer_to_master(
+        &self,
+        login: &Command,
+        control: &Path,
+        directory: Option<&Path>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(Command, Option<Offer>)> {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        // None if a master may be there, and whether a socket is.
+        let abandoned = || match crate::persistence::connect_without_waiting(control) {
+            Err(error) if error.kind() == NotFound => Some(false),
+            Err(error) if error.kind() == ConnectionRefused => Some(true),
+            _ => None,
+        };
+        abandoned()?;
+        // Unlike with `auto`, ssh is then certain to ask for a connection.
+        let master = with_options(login, &["-o".into(), "ControlMaster=yes".into()]);
+        let (master, offer) = self.offer(&master, &[], directory, cancelled)?;
+        // Without one, `login` does as well.
+        let offer = offer?;
+        // Another command may have become the master meanwhile. With `auto`,
+        // ssh would remove the socket of one that is gone.
+        if abandoned()? {
+            let _ = std::fs::remove_file(control);
+        }
+        Some((master, Some(offer)))
+    }
+
     /// Start `login`, or the command that `offer` returned for it, which this
     /// then serves. `start` starts a command after it has set what is no
     /// argument, such as where its output goes. It does so again for `login`
-    /// if the first ssh got no connection, unless a signal or this process
-    /// ended that.
+    /// if the first ssh failed without a connection, unless a signal or this
+    /// process ended that.
     pub(crate) fn start<S: Ssh, E>(
         &self,
         offered: Option<(Command, Option<Offer>)>,
@@ -272,10 +312,16 @@ impl Connections {
             let Some(offer) = offer else {
                 return Ok(ssh);
             };
-            let asking = offer.request(None, &mut || cancelled() || ssh.has_ended());
-            let mut interrupted = false;
-            let served = offer.answer(asking, cancelled, || interrupted = ssh.end());
-            if served || interrupted || cancelled() {
+            let deadline = Instant::now() + REQUEST;
+            let mut ended = || cancelled() || ssh.has_ended();
+            let asking = offer.request(None, &mut || ended() || Instant::now() >= deadline);
+            if offer.hand_over(asking.as_ref(), &mut ended) {
+                return Ok(ssh);
+            }
+            let status = ssh.end();
+            // Not before, or ssh would complain.
+            drop(asking);
+            if cancelled() || status.is_some_and(is_over) {
                 return Ok(ssh);
             }
             self.leave_to_ssh();
@@ -365,26 +411,6 @@ fn with_options(login: &Command, options: &[String]) -> Command {
         command.current_dir(directory);
     }
     command
-}
-
-/// `login` joins the master at `control` or becomes that. This is the same
-/// login if it has to become it. None if one is there.
-pub(crate) fn as_new_master(login: &Command, control: &Path) -> Option<Command> {
-    use std::io::ErrorKind::{ConnectionRefused, NotFound};
-    match crate::persistence::connect_without_waiting(control) {
-        Err(error) if error.kind() == NotFound => {}
-        // Its master is gone. ssh removes such a socket only when it may join
-        // that master.
-        Err(error) if error.kind() == ConnectionRefused => {
-            let _ = std::fs::remove_file(control);
-        }
-        _ => return None,
-    }
-    // Unlike `auto`, this always makes a connection.
-    Some(with_options(
-        login,
-        &["-o".into(), "ControlMaster=yes".into()],
-    ))
 }
 
 /// `login` with `options`, fetching its connection from `socket`.
@@ -639,7 +665,7 @@ impl Route {
                     })
             };
             let found = self.key_files.iter().any(found);
-            if found || Instant::now() >= deadline {
+            if found || cancelled() || Instant::now() >= deadline {
                 self.key_name = None;
             }
             if !found {
@@ -659,11 +685,11 @@ impl Route {
         (!self.addresses.is_empty()).then_some(())
     }
 
-    fn connect(&self, cancelled: &dyn Fn() -> bool) -> Option<TcpStream> {
+    fn connect(&self, ended: &mut dyn FnMut() -> bool) -> Option<TcpStream> {
         let deadline = Instant::now() + self.timeout;
         self.addresses.iter().find_map(|&address| {
             let address = SocketAddr::new(address, self.port);
-            let connection = connect(&address, deadline, cancelled)?;
+            let connection = connect(&address, deadline, ended)?;
             // As in ssh, the connection is good without these.
             let _ = connection.set_nodelay(true);
             if self.keepalive {
@@ -674,14 +700,15 @@ impl Route {
     }
 }
 
-/// Connect until `deadline`, or until `cancelled`: a host that does not answer
-/// must not hold up an interrupt.
+/// Connect until `deadline`, or until ssh has `ended`: a host that does not
+/// answer must not hold up an interrupt.
 fn connect(
     address: &SocketAddr,
     deadline: Instant,
-    cancelled: &dyn Fn() -> bool,
+    ended: &mut dyn FnMut() -> bool,
 ) -> Option<TcpStream> {
-    if cancelled() {
+    let mut over = || ended() || Instant::now() >= deadline;
+    if over() {
         return None;
     }
     let socket = crate::process::with_inheritance_guard(|| {
@@ -700,7 +727,7 @@ fn connect(
             revents: 0,
         };
         while unsafe { libc::poll(&mut connected, 1, LOOK) } <= 0 {
-            if cancelled() || Instant::now() >= deadline {
+            if over() {
                 return None;
             }
         }
@@ -967,14 +994,21 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
         // Nobody accepts, so with a short queue later attempts get no answer.
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
         let soon = || Instant::now() + Duration::from_millis(300);
-        let queued: Vec<_> = std::iter::from_fn(|| connect(&address, soon(), &|| false)).collect();
+        let queued: Vec<_> =
+            std::iter::from_fn(|| connect(&address, soon(), &mut || false)).collect();
         assert!(!queued.is_empty());
         let asked = std::cell::Cell::new(0);
-        let interrupted = || asked.replace(asked.get() + 1) == 3;
+        let mut interrupted = || asked.replace(asked.get() + 1) == 3;
         let started = Instant::now();
         let deadline = started + Duration::from_secs(600);
-        assert!(connect(&address, deadline, &interrupted).is_none());
+        assert!(connect(&address, deadline, &mut interrupted).is_none());
         assert!(started.elapsed() < Duration::from_secs(60));
+        // The time that another address took counts as well.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(connect(&address, Instant::now(), &mut || false).is_none());
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
     }
 
     #[test]
@@ -983,7 +1017,7 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
         let mut route = Route::direct(DIRECT).unwrap();
         route.port = listener.local_addr().unwrap().port();
         route.addresses = vec!["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()];
-        let connection = route.connect(&|| false).unwrap();
+        let connection = route.connect(&mut || false).unwrap();
         assert_eq!(
             connection.peer_addr().unwrap(),
             listener.local_addr().unwrap()
@@ -991,6 +1025,6 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
         assert!(connection.nodelay().unwrap());
         assert!(socket2::SockRef::from(&connection).keepalive().unwrap());
         drop(listener);
-        assert!(route.connect(&|| false).is_none());
+        assert!(route.connect(&mut || false).is_none());
     }
 }
