@@ -858,7 +858,8 @@ fn a_rerun_sends_no_part_again_that_the_server_has() {
                 record["completed"].get("1").cloned()
             };
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while recorded().is_none() {
+            // Also until the other part has arrived, which is never answered.
+            while recorded().is_none() || !server.gate.0.load(Ordering::SeqCst) {
                 assert!(std::time::Instant::now() < deadline, "not recorded");
                 thread::sleep(Duration::from_millis(5));
             }

@@ -46,7 +46,8 @@ impl State {
         check_private(path).ok()?;
         let record = RelativePath::new(format!("{}.json", record_name(identity)).as_bytes());
         let (_, text) = read_record(&Root::open(path).ok()?, &record.ok()?).ok()??;
-        serde_json::from_slice(&text).ok()
+        let whole = serde_json::from_slice(&text).ok();
+        whole.or_else(|| without_last_part(&text))
     }
     fn open_at(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
         match PersistentState::open(path, identity) {
@@ -286,8 +287,10 @@ struct PersistentState {
     directory: std::path::PathBuf,
     root: Arc<Root>,
     name: String,
-    _lock: LockFile,
+    // Closed before the lock is released and before the record is removed. A
+    // network filesystem writes it out then, and keeps a file that is open.
     end: Mutex<Option<End>>,
+    _lock: LockFile,
 }
 impl PersistentState {
     fn open(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
@@ -302,8 +305,8 @@ impl PersistentState {
             directory: path,
             root,
             name,
-            _lock: lock,
             end: Mutex::new(None),
+            _lock: lock,
         };
         // Only the lock holder writes this file, so one found now was left by
         // an interrupted save.
@@ -366,11 +369,14 @@ impl PersistentState {
     }
     fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
         let mut end = self.end.lock().unwrap();
-        let end = end.as_mut().context("S3 recovery record is read-only")?;
+        let end = end
+            .as_mut()
+            .context("the S3 recovery record cannot be written")?;
         end.add(number, part)
             .context("add a part to the S3 recovery record")
     }
     pub fn clear(&self) -> Result<()> {
+        *self.end.lock().unwrap() = None;
         let p = self.path()?;
         if self.root.metadata_optional(&p)?.is_some() {
             self.root.unlink(&p)?;
@@ -472,13 +478,14 @@ mod tests {
         for length in (0..=text.len()).filter(|&length| lines(&text[..length]) > 0) {
             for rest in ["", "\0\0", "\0\0,\"8\":{\"etag\":\"\"}\n}}"] {
                 std::fs::write(&path, [&text[..length], rest.as_bytes()].concat()).unwrap();
-                let parts = |state: &State| {
-                    let record: Value = state.load().unwrap().unwrap();
-                    record["parts"].as_object().unwrap().len()
-                };
-                assert_eq!(parts(&state), lines(&text[..length]) - 1, "{length}");
+                let count = |record: Value| record["parts"].as_object().unwrap().len();
+                let parts = |state: &State| count(state.load().unwrap().unwrap());
+                let complete = lines(&text[..length]) - 1;
+                let peeked = State::peek_at(&cache, b"upload").map(count);
+                assert_eq!(peeked, Some(complete), "{length}");
+                assert_eq!(parts(&state), complete, "{length}");
                 state.add(9, &"next").unwrap();
-                assert_eq!(parts(&state), lines(&text[..length]), "{length}");
+                assert_eq!(parts(&state), complete + 1, "{length}");
             }
         }
         // If nothing of it was on the disk yet, the user has to decide.
