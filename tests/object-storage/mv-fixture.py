@@ -467,8 +467,11 @@ def undecided(s3):
                 if result.returncode:
                     failures += 1
                     assert 'incomplete S3 listing: the service did not say' in said, case
-                    deletes = name in ('removal', 'download that prunes')
-                    assert not deletes or 'nothing was deleted' in said, case
+                    # A copy that only lacks the listing of its destination
+                    # goes on without deleting.
+                    deletes = name == 'removal' or name.endswith('prunes')
+                    kept = 'nothing was deleted' in said or 'skipping deletions' in said
+                    assert not deletes or kept, case
                 if page == 'all':
                     break
                 # One more run finds no page left to spoil.
