@@ -773,7 +773,7 @@ fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
             .collect::<std::collections::HashSet<_>>()
             .into();
         type Change = fn(&mut Entry);
-        let changes: [(Change, bool); 8] = [
+        let changes: [(Change, bool); 9] = [
             (|_| {}, false),
             (|e| e.size += 1, true),
             (|e| e.mtime += 1, true),
@@ -783,6 +783,11 @@ fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
             // Another link of the file was made elsewhere, or removed.
             (|e| (e.ctime, e.nlink) = (e.ctime + 1, e.nlink + 1), false),
             (|e| (e.nlink, e.mtime) = (e.nlink + 1, e.mtime + 1), true),
+            // Another file, which has another number of links.
+            (
+                |e| (e.ino, e.ctime, e.nlink) = (e.ino + 1, e.ctime + 1, e.nlink + 1),
+                moving,
+            ),
         ];
         for (index, (change, changed)) in changes.into_iter().enumerate() {
             let mut now = found.clone();

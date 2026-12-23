@@ -1124,8 +1124,8 @@ impl Opts {
     /// own contents. Another one can stand in for it for a while, and be just as
     /// large and old. That one has another inode number. If the file is back by
     /// now, its change time tells, because renaming it gives it a new one. So
-    /// does making or removing another link of it, but then it has another
-    /// number of them, and nothing stood in for it.
+    /// does making or removing another link of it, but then the same file has
+    /// another number of them, and nothing stood in for it.
     ///
     /// Renaming a directory changes nothing about the files in it, so this
     /// misses another one that stands in for theirs just while a file is read.
@@ -1134,9 +1134,10 @@ impl Opts {
     fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
         let (dev, ino, changed, changed_nsec) = before.identity();
         let another = |now: &Entry| {
-            let renamed = (now.ctime, now.ctime_nsec) != (changed, changed_nsec)
-                && now.nlink == before.nlink();
-            renamed || ((now.dev, now.ino) != (dev, ino) && self.numbers_files(dev))
+            let same_number = (now.dev, now.ino) == (dev, ino);
+            let relinked = same_number && now.nlink != before.nlink();
+            let renamed = (now.ctime, now.ctime_nsec) != (changed, changed_nsec) && !relinked;
+            renamed || (!same_number && self.numbers_files(dev))
         };
         source_changed(before, now) || (self.moving && now.is_some_and(another))
     }
