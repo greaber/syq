@@ -47,6 +47,9 @@ pub(super) struct Planner<'a> {
     /// The destination was missing or empty at preflight. Its root may
     /// still have metadata to preserve; only descendants are known absent.
     pub(super) destination_children_known_missing: bool,
+    /// Whether the file system there is known to give each file and directory
+    /// a number of its own, and always the same.
+    pub(super) inode_numbers_trusted: bool,
     /// The destination root itself was missing at preflight. Until this copy
     /// creates it, planning treats it as absent without another lookup.
     pub(super) destination_root_known_missing: bool,
@@ -459,15 +462,20 @@ fn spelling(name: &[u8]) -> Option<PathBytes> {
     clear.then(|| name.to_ascii_lowercase())
 }
 
-/// How many of these sources have nothing in common at the destination, so that
-/// what is done for one cannot change what was found for another.
+/// How many of these sources lead to entries of their own at the destination,
+/// so that none of them finds or replaces what another one puts there.
 ///
 /// Every entry is in one directory. Two sources can only lead to the same one
 /// if a directory is in both, or in one and the destination `into` itself, as
 /// one can be that is mounted in several places, or if their own names are one
-/// for the file system there. Device and inode tell that of all that exists,
-/// if these `numbers` can be relied on, except that they are the same for the
-/// hard links of a file. The names have to tell it otherwise.
+/// for the file system there. Device and inode tell that of all that exists
+/// (but not that two file systems show one directory), if these `numbers` can
+/// be relied on, except that they are the same for the hard links of a file.
+/// The names have to tell it otherwise.
+///
+/// Different entries can still be one file, by hard links or as it is mounted
+/// in several places. Each is judged by what that file was before the batch, as
+/// in a scan of the parent.
 fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> usize {
     let mut names = std::collections::HashSet::new();
     let mut directories = std::collections::HashMap::new();
@@ -485,12 +493,14 @@ fn independent(sources: &[Mapped], into: Option<(u64, u64)>, numbers: bool) -> u
         let name = spelling(&source.name);
         let clear = name.is_some();
         let mut apart = name.map_or(numbers, |name| names.insert(name));
-        let leaf_found = leaf.and(source.other_stats.as_ref());
-        let leaf_found = leaf_found.and_then(|found| found.first()?.as_ref());
         let dirs = source.dir_stats.as_deref().unwrap_or_default();
-        let itself = leaf_found.or_else(|| dirs.first()?.as_ref());
+        let leaves = source.other_stats.as_deref().unwrap_or_default();
+        let itself = leaf.map_or(dirs, |_| leaves).first();
+        let itself = itself.and_then(Option::as_ref);
         let is_directory = |entry: &&Entry| entry.kind == Kind::Dir;
-        for found in dirs.iter().flatten().chain(leaf_found).filter(is_directory) {
+        // One can also be where the source has something else.
+        let all = dirs.iter().chain(leaves).flatten();
+        for found in all.filter(is_directory) {
             apart &= *directories.entry(identity(found)).or_insert(index) == index;
             // What is in one that its owner cannot search does not show.
             apart &= found.mode & 0o100 != 0;
@@ -2594,35 +2604,48 @@ impl Planner<'_> {
         before_apply();
         // Nothing is looked up in a new or empty destination. But where names
         // only differ in case, a later one may be there by then.
-        let mut names = std::collections::HashSet::new();
-        let mut spellings = buffered.iter().filter(|batch| batch.starts_named_source());
-        if !spellings.all(|batch| spelling(&batch.name).is_none_or(|name| names.insert(name))) {
-            self.destination_children_known_missing = false;
+        if self.destination_children_known_missing {
+            let mut names = std::collections::HashSet::new();
+            let mut named = buffered
+                .iter()
+                .filter(|batch| batch.starts_named_source() && batch.destinations().count() > 0);
+            self.destination_children_known_missing =
+                named.all(|batch| spelling(&batch.name).is_none_or(|name| names.insert(name)));
         }
+        // Rather than remove a source because of a wrong number, go by names.
+        let numbers = self.inode_numbers_trusted && self.opts.source_removals.is_none();
         let mut buffered = buffered.into_iter();
-        let mut most = usize::MAX;
         let mut into = None;
+        // How many of those that are left have been looked up, and how many to
+        // look up at most the next time.
+        let (mut known, mut most) = (0, usize::MAX);
         while !buffered.as_slice().is_empty() && !self.collision && !self.sched.is_aborted() {
             let left = buffered.as_mut_slice();
-            let tried = left.len().min(most);
-            let tried = self.joinable(&left[..tried]);
-            let mut count = 1;
-            if self.look_up_together(&mut left[..tried], &mut into)? {
-                // Rather than remove a source because of a wrong number, go by
-                // the names.
-                let numbers = self.opts.source_removals.is_none()
-                    && self.opts.destination_link_counts_trusted.load(Relaxed);
-                count = independent(&left[..tried], into, numbers);
-                left[count..tried].iter_mut().for_each(Mapped::forget_stats);
+            if known == 0 {
+                let tried = self.joinable(&left[..left.len().min(most)]);
+                if self.look_up_together(&mut left[..tried], &mut into)? {
+                    known = tried;
+                }
             }
-            // Those that do not go with these are looked up again. Do not look
-            // up all that are left each time.
-            most = if count < tried { count } else { most }.saturating_mul(2);
+            let count = independent(&left[..known], into, numbers).max(1);
+            let sent = self.dst.requests_sent();
             let mut batch = buffered.next().expect("a batch is left");
             for next in buffered.by_ref().take(count - 1) {
                 batch.join(next);
             }
             self.apply_mapped_group(batch, count > 1)?;
+            known = known.saturating_sub(count);
+            most = most.saturating_mul(2);
+            // What was found for the others holds until something is changed.
+            // Do not look up all that are left each time.
+            if known > 0
+                && !self.destination_children_known_missing
+                && self.dst.requests_sent() != sent
+            {
+                let others = &mut buffered.as_mut_slice()[..known];
+                others.iter_mut().for_each(Mapped::forget_stats);
+                (known, most) = (0, count.saturating_mul(2));
+            }
         }
         if !self.collision {
             self.finish_hardlink_planning()?;
@@ -2655,9 +2678,9 @@ impl Planner<'_> {
         together.count().max(1)
     }
 
-    /// Look all of these batches up in one round trip, and the destination
-    /// `into` which they go once a directory might lead back to it. Return
-    /// whether it is known then what is there for them.
+    /// Look all of these batches up in one round trip and, the first time that a
+    /// directory might lead back to it, the destination `into` which they go.
+    /// Return whether it is known then what is there for them.
     fn look_up_together(
         &mut self,
         batches: &mut [Mapped],
@@ -2690,12 +2713,6 @@ impl Planner<'_> {
                 others.extend(leaves);
             }
         }
-        // A plain lookup, as in `inspect_mutation_root`.
-        let mut root = None;
-        if !single && !directories.is_empty() && into.is_none() {
-            let paths = vec![self.dst_root.clone()];
-            root = Some(self.dst.send_pending(Request::PruneLookup { paths })?);
-        }
         let mut asked = None;
         if !directories.is_empty() || !others.is_empty() {
             let strict = self.opts.expressions.update.is_some();
@@ -2705,22 +2722,30 @@ impl Planner<'_> {
             self.count_batch_lookup();
             asked = Some(self.dst.send_pending(request)?);
         }
+        // A plain lookup, as in `inspect_mutation_root`.
+        let mut root = None;
+        if !single && !directories.is_empty() && into.is_none() {
+            let paths = vec![self.dst_root.clone()];
+            root = Some(self.dst.send_pending(Request::PruneLookup { paths })?);
+        }
         let named = match named.is_empty() {
             true => Ok(Vec::new()),
             false => self.stat_many(named),
         };
-        let mut stats = BatchStats {
-            dirs: Vec::new(),
-            others: Some(Vec::new()),
-        };
-        if let Some(root) = root {
-            let response = self.dst.take_reply(root)?;
+        // Leave no reply behind when one of them is an error.
+        let asked = asked.map(|asked| self.dst.take_reply(asked)).transpose()?;
+        let root = root.map(|root| self.dst.take_reply(root)).transpose()?;
+        let mut named = named?.into_iter();
+        if let Some(response) = root {
             if let Response::Stats(mut found) = ok(response, "inspect destination root")? {
                 *into = found.pop().flatten().map(|entry| (entry.dev, entry.ino));
             }
         }
-        if let Some(asked) = asked {
-            let response = self.dst.take_reply(asked)?;
+        let mut stats = BatchStats {
+            dirs: Vec::new(),
+            others: Some(Vec::new()),
+        };
+        if let Some(response) = asked {
             match self.batch_stats(response, directories.len(), others.len())? {
                 Some(found) => stats = found,
                 None => return Ok(false),
@@ -2728,7 +2753,6 @@ impl Planner<'_> {
         }
         let mut dirs = stats.dirs.into_iter();
         let mut others = stats.others.map(Vec::into_iter);
-        let mut named = named?.into_iter();
         for batch in batches {
             batch.dir_stats = Some(dirs.by_ref().take(batch.dirs.len()).collect());
             let found = match by_itself(batch) {
@@ -8494,26 +8518,24 @@ mod joined_source_tests {
     }
 
     /// How many go together of sources that are called this. What is found is,
-    /// for a directory, itself and the one in it. Without any of it, nothing is
-    /// there.
+    /// for a directory, itself, the one in it, and where it has files. Without
+    /// any of it, nothing is there.
     fn joined(sources: &[(&str, Kind)], found: &[&[Found]], numbers: bool) -> usize {
         let mut mapped: Vec<_> = sources
             .iter()
             .map(|(name, kind)| source(name, *kind))
             .collect();
         for (source, found) in mapped.iter_mut().zip(found) {
-            let found = found.iter().map(|found| {
+            let mut found = found.iter().map(|found| {
                 found.map(|(kind, ino, nlink, mode)| Entry {
                     nlink,
                     mode,
                     ..entry(kind, ino)
                 })
             });
-            if source.dirs.is_empty() {
-                source.other_stats = Some(found.collect());
-            } else {
-                source.dir_stats = Some(found.collect());
-            }
+            let dirs = source.dirs.len();
+            source.dir_stats = Some(found.by_ref().take(dirs).collect());
+            source.other_stats = Some(found.collect());
         }
         independent(&mapped, Some((1, INTO)), numbers)
     }
@@ -8578,6 +8600,10 @@ mod joined_source_tests {
         }
         let back = [directory(INTO), directory(4)];
         assert_eq!(joined(&two, &[&back, &x, &GONE], true), 1);
+        // The same where one of them has a file.
+        let file = [directory(5), directory(6), directory(3)];
+        assert_eq!(joined(&two, &[&x, &a, &file], true), 2);
+        assert_eq!(joined(&two, &[&file, &x, &a], true), 2);
         // What is in a directory without permission to search it is unknown.
         let closed = [Some((Dir, 6, 2, 0o655)), None];
         assert_eq!(joined(&two, &[&x, &closed, &a], true), 1);

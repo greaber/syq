@@ -6742,9 +6742,9 @@ fn named_mixed_uploads_share_lookups() {
         assert_eq!(read(&t.path("dst/b/deeper/child")), b"xxxx");
         assert!(!t.path("dst/unselected").exists());
         let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-        // The destination, then in one round trip that again, what is in the
-        // directories, and the named files.
-        let expected = "lookup 1\nbatch 4 3 false\nstat 3\n";
+        // The destination, then in one round trip what is in the directories,
+        // the destination again, and the named files.
+        let expected = "batch 4 3 false\nlookup 1\nstat 3\n";
         assert!(lookups.ends_with(expected), "{lookups}");
         assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
     }
@@ -6767,9 +6767,9 @@ fn named_uploads_batch_files_on_both_sides_of_a_missing_directory() {
     assert_output_ok(&out);
     assert_eq!(read(&t.path("dst/new/child")), b"added");
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-    // The destination, then in one round trip that again, what is in the
-    // directories, and the named files, and all files again after the creation.
-    let expected = "lookup 1\nbatch 2 2 false\nstat 4\nstat 6\n";
+    // The destination, then in one round trip what is in the directories, the
+    // destination again, and the named files, and all files after the creation.
+    let expected = "batch 2 2 false\nlookup 1\nstat 4\nstat 6\n";
     assert!(lookups.ends_with(expected), "{lookups}");
     assert_eq!(destination_lookup_count(&lookups), 5, "{lookups}");
 }
@@ -6830,14 +6830,22 @@ fn named_uploads_create_directories_around_a_file_in_one_request() {
 
 /// The receiver holds a destination directory that the copy created, so
 /// however many sources are named, nothing asks for that directory again,
-/// and directories are created together as in one that was empty.
+/// and directories are created together as in one that was empty, except for one
+/// whose name could be that of another.
 #[cfg(debug_assertions)]
 #[test]
 fn named_uploads_into_a_new_directory_take_no_request_each() {
     let files: Vec<_> = (0..90).map(|i| format!("file{i:02}")).collect();
     let directories: Vec<_> = (0..70).map(|i| format!("dir{i:02}")).collect();
     let both: Vec<_> = files.iter().chain(&directories).cloned().collect();
-    for (names, creations) in [(&files, ""), (&directories, "70\n"), (&both, "70\n")] {
+    let mut one_unusual = directories.clone();
+    one_unusual[30] = "dir\u{e9}".into();
+    for (names, creations) in [
+        (&files, ""),
+        (&directories, "70\n"),
+        (&both, "70\n"),
+        (&one_unusual, "30\n1\n39\n"),
+    ] {
         let t = Tmp::new();
         for name in names {
             let inner = if name.starts_with("dir") { "/in" } else { "" };
@@ -7016,7 +7024,7 @@ fn named_uploads_recheck_existing_siblings_after_creating_the_first() {
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
     // The destination, then that again with everything in one round trip, and
     // the files again after the creation.
-    let expected = "lookup 1\nbatch 5 5 false\nstat 5\n";
+    let expected = "batch 5 5 false\nlookup 1\nstat 5\n";
     assert!(lookups.ends_with(expected), "{lookups}");
     assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
 }
@@ -7467,6 +7475,45 @@ fn directories_with_unusual_names_share_requests_once_they_exist() {
     assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
 }
 
+/// Only the names can tell such directories apart where the file system's
+/// numbers cannot be relied on, or where it was not asked, so each is handled by
+/// itself. What was found for all of them still holds until something changes.
+#[cfg(debug_assertions)]
+#[test]
+fn directories_handled_one_by_one_share_a_lookup_until_a_change() {
+    for existing in [false, true] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..12).map(|i| format!("M\u{fc}ller {i:02}")).collect();
+        for name in &names {
+            for side in ["src", "dst"] {
+                let file = t.path(&format!("{side}/{name}/file"));
+                write(&file, b"same");
+                set_mtime(&file, 1_600_000_000);
+            }
+        }
+        let copy = || {
+            fs::write(t.path("lookups"), b"").unwrap();
+            let mut command = named_file_push(&t, &names);
+            command.arg("--copy-metadata=permissions");
+            if existing {
+                command.arg("--only-existing");
+            } else {
+                command.env("SYQ_TEST_UNTRUSTED_LINK_COUNTS", "1");
+            }
+            assert_output_ok(&command.run().unwrap());
+            destination_lookup_count(&fs::read_to_string(t.path("lookups")).unwrap())
+        };
+        let unchanged = copy();
+        assert!(unchanged <= 3, "{unchanged}");
+        // Only those after this one are looked up again: two, then the rest.
+        let [from, to] = ["src", "dst"].map(|side| t.path(&format!("{side}/{}/file", names[5])));
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(copy(), unchanged + 2);
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode();
+        assert_eq!(mode(&to), mode(&from));
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn named_uploads_refresh_a_leaf_after_narrowing_its_parent() {
@@ -7541,7 +7588,8 @@ fn named_uploads_look_up_what_comes_after_a_repair() {
     assert_eq!(read(&t.path("outside/file")), b"selected");
     assert!(!t.path("outside/more").exists());
     let lookups = fs::read_to_string(t.path("lookups")).unwrap();
-    assert!(lookups.contains("batch 1 1 false\nstat 1\n"), "{lookups}");
+    let first = "batch 1 1 false\nlookup 1\nstat 1\n";
+    assert!(lookups.contains(first), "{lookups}");
     assert!(lookups.contains("batch 2 1 false\n"), "{lookups}");
 }
 

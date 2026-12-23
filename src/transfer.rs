@@ -5184,6 +5184,10 @@ fn run_transfer(
     {
         opts.destination_link_counts_trusted.store(false, Relaxed);
     }
+    // Not known when it was not looked up, as under --existing.
+    let inode_numbers_trusted = initial_destination_filesystem
+        .as_ref()
+        .is_some_and(|info| info.link_counts_trusted);
     let network_destination = initial_destination_filesystem
         .as_ref()
         .is_some_and(|info| info.network);
@@ -6258,6 +6262,7 @@ fn run_transfer(
         // --existing, --inplace, --copy-if) need no per-entry lookup: each
         // makes the default decision for an absent destination.
         destination_children_known_missing: fresh_destination,
+        inode_numbers_trusted,
         destination_root_known_missing: dst_initially_missing,
         // A single local descriptor scan maps unique relative names under a
         // fixed prefix, and local `--files-from` maps unique relative names
