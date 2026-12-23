@@ -256,9 +256,10 @@ const CONTROL_COPY_REPLACEMENTS: usize = 2 * tune::START_SSH;
 /// round trips to carry more, and at some size other workers save as many.
 /// Measured at 60 ms, that was at about 512 KiB sent over the shared login,
 /// more than that received over it, and 32 KiB sent over TCP, where each
-/// worker has a stream of its own. One worker receives a plan this small in
-/// one batch even over TCP, whose new stream only delays it: from 0.3 to
+/// worker has a stream of its own. One worker receives new files this small
+/// in one batch even over TCP, whose new stream only delays them: from 0.3 to
 /// 120 ms, 256 KiB came sooner over the login, and 512 KiB sometimes later.
+/// So did an update of 256 KiB, which over TCP starts up to sixteen workers.
 fn control_copy_bytes(download: bool, tcp: bool) -> u64 {
     match (tcp, download) {
         (true, false) => 32 << 10,
@@ -285,6 +286,10 @@ fn suits_control_copy(jobs: &crate::sched::Jobs, batch_limit: u64, bytes: u64) -
 /// took 18 s to update 128 files and eight 7 s. FUSE and some NFS mounts
 /// cannot be identified at all.
 fn may_be_network(filesystem: Option<&FilesystemHint>) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_NETWORK_SOURCE").is_some() {
+        return true;
+    }
     filesystem.is_none_or(|filesystem| filesystem.network)
 }
 
@@ -2056,6 +2061,8 @@ fn attempt_small_copy(
         .map(|actor| actor.span(crate::transfer_observations::Stage::Work));
     let mut copying = None;
     let mut source_reader = None;
+    // When contents that went out with the offer began to be read.
+    let mut sent_since = None;
     // The contents of the `wanted` files, read through the engine's
     // source-worker path, or None if one is no longer as it was listed.
     let read_payloads =
@@ -2101,10 +2108,13 @@ fn attempt_small_copy(
             Ok(Some(payloads))
         };
     // Contents this small go out with the offer. A source that cannot be read
-    // now is offered alone, since the receiver may not need it. `--copy-if`
-    // can still exclude a file at the receiver, and what it excludes is not
-    // to be sent. A restricted receiver and a bandwidth cap both settle first
-    // what is to be sent, and `--stats` observes the two ends in between.
+    // now is offered alone, since the receiver may not need it, and so is one
+    // on what may be a network filesystem, where reading files that turn out
+    // to be unchanged can take longer than the round trip it saves. `--copy-if`
+    // and `--if-exists` can still refuse a file at the receiver, whose contents
+    // are then not to be sent. A restricted receiver and a bandwidth cap both
+    // settle first what is to be sent, and `--stats` observes the two ends in
+    // between.
     let described: u64 = request
         .files
         .iter()
@@ -2112,10 +2122,18 @@ fn attempt_small_copy(
         .sum();
     if total + described <= OFFER_WITH_CONTENTS_BYTES
         && args.selection.copy_if.is_none()
+        && matches!(
+            args.copy_policy.if_exists,
+            None | Some(crate::cli::IfExists::Update)
+        )
+        && !roots
+            .iter()
+            .any(|root| may_be_network(root.filesystem.as_ref()))
         && pacing.is_none()
         && native_actor.is_none()
         && args.receiver.restricted_grant.is_none()
     {
+        let began = std::time::Instant::now();
         let read = src_ep
             .connect_with_sources(args.compress, roots.to_vec(), true, None)
             .and_then(|mut reader| {
@@ -2131,8 +2149,7 @@ fn attempt_small_copy(
             )?;
             request.payloads = payloads;
             source_reader = Some(reader);
-            drop(planning.take());
-            copying = Some(progress.copying_interval());
+            sent_since = Some(began);
         }
     }
     // Preparation selects the destination directory on the receiver. After
@@ -2311,6 +2328,17 @@ fn attempt_small_copy(
         }
         other => bail!("unexpected response {other:?}"),
     };
+    // Whether that was file work or still planning shows only now.
+    let any_needed = results.iter().any(|result| {
+        !matches!(
+            result.disposition,
+            SmallCopyDisposition::QuickChecked | SmallCopyDisposition::Excluded
+        )
+    });
+    if let Some(began) = sent_since.filter(|_| any_needed) {
+        drop(planning.take());
+        copying = Some(progress.copying_interval_since(began));
+    }
     if debug() {
         crate::output::diagnostic!(
             "syq: small copy: published at {:.2}s",

@@ -124,6 +124,15 @@ fn native_pulls_check_selectors_without_asking_about_registered_sources() {
     assert_output_ok(&out);
     assert!(!t.path("stats").exists());
     assert!(!t.path("dst").exists());
+
+    // A copy does ask, once it has read them, whether they are the same.
+    let out = named_file_pull(&t)
+        .arg(t.path("src/name0"))
+        .args(["--into", &t.s("dst")])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(t.path("stats").exists());
 }
 
 #[cfg(debug_assertions)]
@@ -6630,6 +6639,78 @@ fn named_file_push(t: &Tmp, names: &[String]) -> Command {
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"));
     command
+}
+
+/// Contents wait to be asked for where reading them may be slow or where the
+/// receiver may refuse them. Where they were sent for nothing, no time counts
+/// as spent transferring.
+#[cfg(debug_assertions)]
+#[test]
+fn contents_go_with_an_offer_only_where_that_can_save_time() {
+    for case in [
+        "new",
+        "unchanged",
+        "missing directory",
+        "network",
+        "refusing",
+    ] {
+        let t = Tmp::new();
+        let names = ["a", "b"].map(String::from);
+        for name in &names {
+            for side in ["src", "dst"] {
+                if side == "src" || case == "unchanged" {
+                    let file = t.path(&format!("{side}/{name}"));
+                    write(&file, name.as_bytes());
+                    set_mtime(&file, 1_600_000_000);
+                }
+            }
+        }
+        if case != "missing directory" {
+            fs::create_dir_all(t.path("dst")).unwrap();
+        }
+        let mut command = named_file_push(&t, &names);
+        match case {
+            "network" => {
+                command.env("SYQ_TEST_NETWORK_SOURCE", "1");
+            }
+            "refusing" => {
+                command.arg("--if-exists=error");
+            }
+            _ => {}
+        }
+        let (offered, results) = (t.path("offered"), t.path("results"));
+        let out = command
+            .arg("--results")
+            .arg(&results)
+            .env("SYQ_TEST_OFFERED_CONTENTS", &offered)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(
+            fs::read_to_string(&offered).unwrap_or_default(),
+            if ["network", "refusing"].contains(&case) {
+                ""
+            } else {
+                "2\n"
+            },
+            "{case}"
+        );
+        for name in &names {
+            assert_eq!(read(&t.path(&format!("dst/{name}"))), name.as_bytes());
+        }
+        let contents = fs::read_to_string(&results).unwrap();
+        let terminal: serde_json::Value =
+            serde_json::from_str(contents.lines().last().unwrap()).unwrap();
+        let unchanged = case == "unchanged";
+        assert_eq!(
+            terminal["files_transferred"],
+            if unchanged { 0 } else { 2 },
+            "{case}: {terminal}"
+        );
+        if unchanged {
+            assert_eq!(terminal["timings"]["transfer_ms"], 0, "{terminal}");
+        }
+    }
 }
 
 /// The receiver has settled on the destination by the time it checks a
