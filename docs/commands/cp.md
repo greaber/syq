@@ -334,9 +334,9 @@ snapshot file that is the source file itself rather than linking it.
 
 A symlink in a `--link-dest` path is followed only with `--follow-dst` or
 `--follow`, as in the destination path, and symlinks inside the earlier
-snapshot are never followed. `--prune` refuses to delete anything when a
-`--link-dest` directory is inside the directory it would prune, even through
-another mount.
+snapshot are never followed. `--prune` refuses to run when a `--link-dest`
+directory is inside the directory it would prune, and deletes nothing if that
+would remove files of one it sees there through another mount.
 
 ## File descriptors
 

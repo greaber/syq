@@ -160,6 +160,9 @@ pub(super) struct Planner<'a> {
     pub(super) delete_roots: Vec<PathBytes>,
     /// Kept when this copy prunes on the machine it reads from.
     pub(super) source_directories: Option<SourceDirectories>,
+    /// The `--link-dest` directories, which are on this machine. Taken before
+    /// the copy, which can replace a symlink their paths follow.
+    pub(super) snapshot_directories: SourceDirectories,
     pub(super) deletes: Deletes,
     pub(super) dry_run_changes: DryRunChanges,
     /// Descriptor-session capability for the source currently feeding
@@ -5718,13 +5721,6 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// The device and inode of each `--link-dest` directory.
-    fn snapshot_directories(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        use std::os::unix::fs::MetadataExt;
-        let directories = self.opts.snapshots.link_dest.iter();
-        directories.filter_map(|path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino())))
-    }
-
     pub(super) fn enqueue(
         &mut self,
         source_path: (PathBytes, RegisteredPath),
@@ -5946,7 +5942,7 @@ impl Planner<'_> {
             paths
         });
         let mut directories_read = self.source_directories.take().unwrap_or_default();
-        directories_read.extend(self.snapshot_directories());
+        directories_read.extend(std::mem::take(&mut self.snapshot_directories));
         // Destination paths of these directories.
         let mut source_paths = std::collections::HashSet::new();
         // Destination-only directories a removal may find without access.

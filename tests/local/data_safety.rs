@@ -482,6 +482,43 @@ fn prune_refuses_to_delete_a_link_dest_directory_seen_through_another_mount() {
     }
 }
 
+/// The copy can replace the symlink that led to the snapshot. Pruning keeps
+/// the directory the copy linked from, not the one the symlink names now.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_the_link_dest_directory_the_copy_started_with() {
+    use std::os::unix::fs::symlink;
+    for (mounts, status) in [(&[][..], 0), (&[("old", "dst/m")], 23)] {
+        let t = Tmp::new();
+        for path in ["old/file", "src/new/file", "dst/new/extra"] {
+            write(&t.path(path), path.as_bytes());
+        }
+        fs::create_dir(t.path("dst/m")).unwrap();
+        symlink("new", t.path("src/latest")).unwrap();
+        symlink("../old", t.path("dst/latest")).unwrap();
+        let args = [
+            "cp",
+            "--prune",
+            "--follow-dst",
+            "--link-dest=dst/latest",
+            "--srcs-in",
+            "src",
+            "--into",
+            "dst",
+        ];
+        let Some(out) = syq_with_mounts(&t, mounts, &args) else {
+            return;
+        };
+        assert_eq!(out.status.code(), Some(status), "{mounts:?}: {out:?}");
+        assert_eq!(
+            fs::read_link(t.path("dst/latest")).unwrap(),
+            Path::new("new")
+        );
+        assert_eq!(t.path("dst/new/extra").exists(), status != 0, "{out:?}");
+        assert_eq!(read(&t.path("old/file")), b"old/file", "{out:?}");
+    }
+}
+
 /// A mount of the source in the destination does not stop a prune that
 /// deletes nothing there, nor does an ignored one that holds the destination.
 #[cfg(target_os = "linux")]
