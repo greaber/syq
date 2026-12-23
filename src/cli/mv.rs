@@ -479,6 +479,11 @@ mod tests {
                 Some("--move-requests=3"),
                 "{option}"
             );
+            let mut arguments = vec!["rm".into(), "--on=s3://bucket".into(), "key".into()];
+            arguments.extend(limit(&[option, "s3-requests=3"]).map(OsString::from));
+            let removal = Args::parse_args(&arguments).unwrap();
+            let limit = crate::deletion::Concurrency::s3(&removal);
+            assert_eq!((limit.maximum, limit.automatic), (3, true), "{option}");
         }
         let arguments = ["tree", "--to", "s3://bucket", "--into", "moved"];
         let limits = ["--resource-limits", "s3-requests=3"];

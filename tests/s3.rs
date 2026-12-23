@@ -1375,11 +1375,18 @@ fn serve(
         return;
     }
     if fault == "remove-head-limit" {
-        // Refuse whatever comes while eight others are being answered.
+        // Refuse whatever comes while eight others are being answered, which
+        // takes until the first refusal and a while longer.
         static ACTIVE: AtomicUsize = AtomicUsize::new(0);
         assert_eq!(method, "HEAD");
         let refused = ACTIVE.fetch_add(1, Ordering::SeqCst) >= 8;
-        if !refused {
+        if refused {
+            gate.0.store(true, Ordering::SeqCst);
+        } else {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !gate.0.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
             thread::sleep(Duration::from_millis(50));
         }
         ACTIVE.fetch_sub(1, Ordering::SeqCst);
@@ -5615,7 +5622,16 @@ fn s3_remove_lookups_slow_down_when_the_service_refuses_them() {
     let text = output_text(&output);
     assert!(output.status.success(), "{text}");
     assert!(text.contains("100 entries"), "{text}");
-    assert!(text.contains("request_pressure"), "{text}");
+    let report = text
+        .lines()
+        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+    let slowed =
+        report["events"].as_array().unwrap().iter().any(|event| {
+            event["phase"] == "request_pressure" && event["limit"].as_u64().unwrap() < 32
+        });
+    assert!(slowed, "{report}");
 }
 
 /// Keys are looked up side by side, and one that fails late is still the

@@ -8,6 +8,7 @@ these commands make; scripts/test-s3.py covers a real S3 server.
 import collections
 import hashlib
 import http.server
+import json
 import os
 from pathlib import Path
 import socketserver
@@ -35,7 +36,9 @@ ON_GET = {}
 # How often each key's metadata was asked for.
 HEADS = collections.Counter()
 # Metadata requests being answered, and how many the service takes at once.
+# It answers none before it has refused one, so that enough come together.
 ACTIVE = {'now': 0, 'most': None}
+HAS_REFUSED = threading.Event()
 LOCK = threading.Lock()
 
 
@@ -71,7 +74,10 @@ class Handler(fake_s3.Handler):
             ACTIVE['now'] += 1
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
-        if ACTIVE['most'] is not None and not refused:
+        if refused:
+            HAS_REFUSED.set()
+        elif ACTIVE['most'] is not None:
+            HAS_REFUSED.wait(10)
             time.sleep(0.05)
         with LOCK:
             ACTIVE['now'] -= 1
@@ -304,7 +310,9 @@ def mv_case(s3):
     ACTIVE['most'] = None
     reports = [line for line in result.stderr.splitlines() if line.startswith(b'S3_DIAGNOSTICS')]
     removal, = [line for line in reports if b'"GetObject"' not in line]
-    assert b'"request_pressure"' in removal, removal[-2000:]
+    events = json.loads(removal.removeprefix(b'S3_DIAGNOSTICS '))['events']
+    limits = [event['limit'] for event in events if event.get('phase') == 'request_pressure']
+    assert limits and min(limits) < 32, removal[-2000:]
     assert not any(key.startswith('refused/') for key in OBJECTS), OBJECTS.keys()
     # A named S3 source must say whether it is a prefix, and overlapping keys
     # in one bucket are refused, before anything is copied.
