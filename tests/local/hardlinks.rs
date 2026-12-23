@@ -2000,6 +2000,41 @@ fn a_representative_replaced_while_its_group_is_compared_ends_the_same_either_wa
 }
 
 #[test]
+fn a_hardlinked_file_to_replace_is_sent_whole_without_block_reuse() {
+    // The contents match, but the file has another name at the destination
+    // and needs another time, so that a new file takes its place.
+    for (options, sent) in [(&["-W", "--checksum"][..], 300_000), (&["--checksum"], 0)] {
+        let t = Tmp::new();
+        let data = prng(300_000, 10);
+        for (side, time) in [("src", 1_600_000_000), ("dst", 1_500_000_000)] {
+            write(&t.path(&format!("{side}/a")), &data);
+            set_mtime(&t.path(&format!("{side}/a")), time);
+            fs::hard_link(t.path(&format!("{side}/a")), t.path(&format!("{side}/b"))).unwrap();
+        }
+        let old = identity(&t.path("dst/a"));
+        let (src, dst) = (t.s("src/"), format!("host:{}", t.s("dst/")));
+        let args = ["-aH", "--stats", "--rsync-path", env!("CARGO_BIN_EXE_syq")];
+        let args = [&args[..], options, &[&src, &dst]].concat();
+        let output = remote_syq_command(&t, &fake_rsh(&t), &args).run().unwrap();
+        assert_output_ok(&output);
+        assert_eq!(bytes_transferred(&output), sent, "{options:?}");
+        assert_eq!(identity(&t.path("dst/a")), identity(&t.path("dst/b")));
+        assert_ne!(identity(&t.path("dst/a")), old);
+        assert!(read(&t.path("dst/a")) == data);
+    }
+}
+
+/// What `--stats` says was sent.
+fn bytes_transferred(output: &Output) -> u64 {
+    let stats = String::from_utf8_lossy(&output.stdout);
+    let bytes = stats
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("bytes transferred:"))
+        .unwrap_or_else(|| panic!("no bytes transferred in {stats}"));
+    bytes.trim().replace(',', "").parse().unwrap()
+}
+
+#[test]
 fn a_whole_file_update_of_a_hardlinked_file_resumes_its_partial() {
     let t = Tmp::new();
     let data = prng(2 << 20, 8);
@@ -2023,12 +2058,7 @@ fn a_whole_file_update_of_a_hardlinked_file_resumes_its_partial() {
         .run()
         .unwrap();
     assert_output_ok(&output);
-    let stats = String::from_utf8_lossy(&output.stdout);
-    let transferred = stats
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("bytes transferred:"))
-        .expect("bytes transferred");
-    assert_eq!(transferred.trim(), "0", "{stats}");
+    assert_eq!(bytes_transferred(&output), 0);
     assert!(read(&t.path("dst/a")) == data);
     assert_eq!(identity(&t.path("dst/a")), identity(&t.path("dst/b")));
     assert_earlier_partial_removed_where_possible(&partial);

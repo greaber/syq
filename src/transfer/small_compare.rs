@@ -1751,7 +1751,7 @@ impl Worker {
             // An existing file the planner found it could
             // update in place (`Planner::enqueue_with`).
             update_in_place: job.inplace,
-            replace: job.replace && self.opts.hardlinks && job.entry.nlink > 1,
+            replace: self.replaces_representative(job),
         }
     }
 

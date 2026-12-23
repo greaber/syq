@@ -980,6 +980,12 @@ impl Worker {
             || existing.is_some_and(|existing| self.keeps_unread(job, existing))
     }
 
+    /// Whether `job` is a hardlink representative that the planner found the
+    /// receiver would not keep (`SmallPatch::replace`).
+    pub(super) fn replaces_representative(&self, job: &FileJobData) -> bool {
+        job.replace && self.opts.hardlinks && job.entry.nlink > 1
+    }
+
     /// Whether `job` is a hardlink representative that is kept for its size
     /// and time once its other metadata is changed in place, as the planner
     /// does for other files (`try_expected_match`). A grouped comparison
@@ -1003,6 +1009,9 @@ impl Worker {
     fn compares_first(&self, job: &FileJobData, existing: &Destination) -> bool {
         let same_size = existing.size() == job.entry.size;
         existing.kind() == Kind::File
+            // Without block reuse one that has to be replaced is sent whole,
+            // whatever it holds.
+            && (self.opts.reuses_blocks() || !self.replaces_representative(job))
             && ((self.opts.reuses_blocks() && (same_size || job.entry.size > self.patch_block()))
                 || (self.opts.checksum && same_size))
     }
