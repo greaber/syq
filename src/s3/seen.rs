@@ -218,7 +218,8 @@ impl Place {
         if !self.directory.try_exists()? {
             return Ok(Vec::new());
         }
-        state::check_private(&self.directory)?;
+        let directory = state::check_private(&self.directory)?;
+        ensure!(directory.mode() & 0o022 == 0, "others can write there");
         let (root, path) = (Root::open(&self.directory)?, self.path()?);
         if root.metadata_optional(&path)?.is_none() {
             return Ok(Vec::new());
@@ -666,6 +667,27 @@ mod tests {
         save(&seen);
         assert!(!small(1000).is_empty());
         assert!(open(temp.path()).object("a", true).is_none());
+    }
+
+    /// Another user could put the records of one prefix in place of another's.
+    #[test]
+    fn records_where_others_can_write_are_not_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = crate::test_support::tempdir().unwrap();
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(temp.path().join("seen"), mode).unwrap();
+        };
+        save(&open(temp.path()));
+        assert!(!open(temp.path()).is_empty());
+        mode(0o770);
+        assert!(open(temp.path()).is_empty());
+        // Saving again makes the directory private.
+        save(&open(temp.path()));
+        assert!(!open(temp.path()).is_empty());
+        mode(0o500);
+        assert!(!open(temp.path()).is_empty());
+        mode(0o700);
     }
 
     /// Copies that learn nothing still keep what they use.

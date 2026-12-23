@@ -29,6 +29,7 @@ struct State {
     most: AtomicUsize,
     /// List keys in the opposite of byte order.
     reversed: bool,
+    slow_listings: AtomicBool,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
 }
@@ -104,7 +105,7 @@ fn answer(mut socket: TcpStream, state: &State) {
     let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
     state.most.fetch_max(active, Ordering::Relaxed);
     // Long enough for others to arrive.
-    if query.contains_key("list-type") {
+    if query.contains_key("list-type") && state.slow_listings.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(5));
     }
     respond(
@@ -268,6 +269,7 @@ impl Store {
             active: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             reversed,
+            slow_listings: AtomicBool::new(false),
             from_start_only: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -624,6 +626,7 @@ fn an_impossible_worker_count_is_refused_before_pruning() {
 #[test]
 fn a_request_limit_holds_for_the_first_listing_too() {
     let store = uploaded(1000);
+    store.state.slow_listings.store(true, Ordering::Relaxed);
     for option in ["--resource-limits", "--performance-tuning"] {
         store.state.most.store(0, Ordering::Relaxed);
         only_lists(&store.upload(&[option, "s3-requests=1"]));
@@ -789,6 +792,20 @@ fn a_directory_that_became_an_object_is_downloaded_as_one() {
     store.cp(&args);
     let copied = std::fs::read(store.path("copies/tree")).unwrap();
     assert_eq!(copied, b"contents 1");
+}
+
+/// Nothing lists objects named one by one, so nothing would use a record.
+#[test]
+fn objects_named_one_by_one_leave_no_records() {
+    let store = uploaded(20);
+    store.wait(10);
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    let names: Vec<_> = (0..20).map(|i| format!("backup/tree/{i:05}")).collect();
+    let names = names.iter().map(String::as_str);
+    let mut args = vec!["--from", "s3://bucket"];
+    args.extend(names.chain(["--into", "copies"]));
+    assert_eq!(asked(&store.cp(&args), "LIST"), 0);
+    assert!(!store.path("cache/syq/s3-seen").exists());
 }
 
 /// Objects from other tools have no stored time: a download gives them their

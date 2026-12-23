@@ -38,13 +38,17 @@ use aws_sdk_s3::{
     Client,
 };
 use discovery::{Discovery, Listed};
-use futures_util::{stream, StreamExt};
+use futures_util::{
+    future::{select, Either},
+    stream, StreamExt,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
+    pin::pin,
     sync::{atomic::Ordering::Relaxed, Arc},
     time::Duration,
 };
@@ -2995,8 +2999,12 @@ impl Engine {
             }
             Ok(())
         };
-        self.recall_downloads(&base, locations);
+        // One name may be a directory's. Several are listed, or not, in turn.
+        if locations.len() == 1 {
+            self.recall_downloads(&base, locations);
+        }
         let list = async |prefix: &str, first| {
+            self.recall_downloads(&base, locations);
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
@@ -3037,9 +3045,26 @@ impl Engine {
                 let head = self.source_head(&selector.0, ask_checksums);
                 // An earlier copy found a directory of this name.
                 let path = prefix_for(&selector.0);
-                let (source, page) = tokio::join!(head, self.expected_page(&path, locations));
-                first = page;
-                let mut source = source?;
+                let named = selector.2 == SourceSelection::Named;
+                let page = async {
+                    match named {
+                        true => self.expected_page(&path, locations).await,
+                        false => None,
+                    }
+                };
+                let mut source = match select(pin!(head), pin!(page)).await {
+                    Either::Left((source, page)) => {
+                        // An object, or a failure, decides by itself.
+                        if matches!(source, Ok(None)) {
+                            first = page.await;
+                        }
+                        source?
+                    }
+                    Either::Right((page, head)) => {
+                        first = page;
+                        head.await?
+                    }
+                };
                 if source.is_none() && self.args.mapping.input.is_some() {
                     source = self.source_head(&format!("{}/", selector.0), false).await?;
                 }

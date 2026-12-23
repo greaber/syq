@@ -155,18 +155,18 @@ impl Engine {
         };
         let same = |source: &Source| self.upload_matches(source, |key, m| seen.current(key, m));
         // A plan can hold millions of files: move the smaller part of it.
-        let mut kept = 0;
+        let mut found = 0;
         for index in 0..plan.len() {
-            if !same(&plan[index]) {
-                plan.swap(kept, index);
-                kept += 1;
+            if same(&plan[index]) {
+                plan.swap(found, index);
+                found += 1;
             }
         }
-        let unchanged = if kept <= plan.len() / 2 {
-            let rest = plan.drain(..kept).collect();
+        let unchanged = if found >= plan.len() / 2 {
+            let rest = plan.split_off(found);
             std::mem::replace(plan, rest)
         } else {
-            plan.split_off(kept)
+            plan.drain(..found).collect()
         };
         plan.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         unchanged
@@ -228,10 +228,8 @@ impl Engine {
     /// earlier one found a directory. Without it, or if it cannot be read, the
     /// download lists the directory once it knows that no object has its name.
     pub(super) async fn expected_page(&self, path: &str, locations: &[Location]) -> Option<Page> {
-        if self.options.route != Route::Download
-            || locations.len() != 1
-            || self.seen.get().is_none_or(Seen::is_empty)
-        {
+        let found = self.seen.get().is_some_and(|seen| !seen.is_empty());
+        if !found || locations.len() != 1 || self.tuning.request_limit() < 2 {
             return None;
         }
         let store = listing::S3 {
