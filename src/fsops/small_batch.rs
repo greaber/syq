@@ -809,6 +809,10 @@ impl FsOps {
         if !self.observed_basis_read(file, off, bytes)? {
             return Ok(false);
         }
+        let len = bytes.len() as u64;
+        if ends_short(len, block) && file.metadata()?.len() != off + len {
+            return Ok(false);
+        }
         let _hash = self
             .operation
             .span(crate::transfer_observations::Stage::Hashing);
@@ -1055,8 +1059,8 @@ impl FsOps {
         }
         let algorithm = self.hash_policy.algorithm;
         // Only blocks both files hold whole are hashed, and the last one if
-        // both end there (`proto::covers_whole_units`). They are read, and
-        // then hashed, a chunk at a time.
+        // both end there (`proto::ends_short`). They are read, and then
+        // hashed, a chunk at a time.
         let end = if fingerprint.len == read.len {
             read.len
         } else {
@@ -1095,6 +1099,9 @@ impl FsOps {
             if let Some(h) = digest {
                 hashes.push(h.finalize());
             }
+        }
+        if ends_short(end, block) && file.metadata()?.len() != end {
+            hashes.truncate((end / block) as usize);
         }
         Ok(ExistingHashes {
             fingerprint: Some(fingerprint),
@@ -1416,6 +1423,11 @@ impl FsOps {
         let writing = self
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
+        if self.whole_unit_writes && patch.reuse.last().is_some_and(Option::is_none) {
+            // It carries the new end of a file that gets shorter.
+            shorten(file, patch.len)
+                .with_context(|| format!("resize confined file {}", target.label.display()))?;
+        }
         let written = write_new_blocks(file, patch, self.sparse, &target.label, |_off, _len| {
             #[cfg(debug_assertions)]
             record_test_event(
@@ -1427,10 +1439,7 @@ impl FsOps {
         writing.bytes(written);
         drop(writing);
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        // The patch carries its last block if the file gets shorter
-        // (`reuses_own_end`).
-        let current =
-            self.finish_update_length(target, file, file.metadata()?, patch.len, patch.len)?;
+        let current = self.finish_update_length(target, file, file.metadata()?, patch.len)?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
         if patch.condition != TargetCondition::Any
             || target.root.link_counts_trusted_on(current.dev(), file)

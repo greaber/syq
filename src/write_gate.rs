@@ -96,11 +96,26 @@ pub(crate) type InUse = std::sync::Arc<FileWrites>;
 
 #[derive(Debug, Default)]
 pub(crate) struct FileWrites {
-    /// Where the last write that reached the file's declared end stopped.
-    /// The copy then wrote the file's last unit itself.
-    pub(crate) wrote_end: std::sync::atomic::AtomicU64,
+    /// The size declared for the file now, whichever connection declared it.
+    /// Whoever writes or hashes the last bytes of the file, short of a whole
+    /// unit (`proto::MIN_HASH_BLOCK_BYTES`), holds this meanwhile, so that
+    /// the file does not grow and take older contents there.
+    end: std::sync::Mutex<u64>,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
+}
+
+impl FileWrites {
+    /// Declare the file `size` bytes long.
+    pub(crate) fn declare(&self, size: u64) {
+        *self.end() = size;
+    }
+
+    pub(crate) fn end(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.end
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -170,13 +185,9 @@ impl CachedFile {
         self.declared
     }
 
-    /// Note that a write of a held file stopped at `end`.
-    pub(crate) fn wrote_to(&self, end: u64) {
-        if let Some(writes) = self._in_use.as_ref().filter(|_| self.declared == Some(end)) {
-            writes
-                .wrote_end
-                .store(end, std::sync::atomic::Ordering::Release);
-        }
+    /// What the connections of a copy share about a held file.
+    pub(crate) fn writes(&self) -> Option<&InUse> {
+        self._in_use.as_ref()
     }
 
     pub(crate) fn file(&self) -> &File {

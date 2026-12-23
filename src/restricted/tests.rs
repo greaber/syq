@@ -16290,6 +16290,24 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         hash: crate::fsops::content_digest(data),
         data: data.to_vec().into(),
     };
+    let prepare = |path: &Path, size: usize| Request::Prepare {
+        path: path_bytes(path),
+        size: size as u64,
+        inplace: true,
+        copy_id: id,
+        mode: 0o600,
+        flags: 0,
+        acl: false,
+        scanned: proto::ScannedDestination::Unknown,
+        attempt: 0,
+        create_if_missing: true,
+        group: None,
+        update: Some(Box::new(proto::InPlaceUpdate {
+            meta: plain_meta(),
+            flags: 0,
+            only: None,
+        })),
+    };
     let hashes = |response: proto::Response| match response {
         proto::Response::Hashes(hashes)
         | proto::Response::HeldHashes { hashes, .. }
@@ -16494,28 +16512,64 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         assert_eq!(fs::read(&path).unwrap(), left, "{case}");
     }
 
+    // Connections of one copy can disagree about a staged file's length. One
+    // that knows a shorter one writes no end inside a unit that another has
+    // since filled with old contents.
+    {
+        let almost = 2 * UNIT - 1;
+        let (authority, mut ops, path) = fresh(false);
+        // The first staging takes nothing over, so the file only grows.
+        let mut other = authority.test_ops();
+        let mut short = stage(&path, almost);
+        if let Request::StageBasis { allow_final, .. } = &mut short {
+            *allow_final = false;
+        }
+        call(&authority, &mut other, short).unwrap();
+        call(
+            &authority,
+            &mut other,
+            write(&path, false, 0, &vec![0; UNIT]),
+        )
+        .unwrap();
+        call(&authority, &mut ops, stage(&path, secret.len())).unwrap();
+        let compare = window(&path, true, UNIT, UNIT, UNIT);
+        call(&authority, &mut ops, compare).unwrap();
+        let reuse = Request::ReuseComparedRange {
+            path: path_bytes(&path),
+            copy_id: id,
+            attempt: 0,
+            off: UNIT as u64,
+            len: UNIT as u32,
+        };
+        call(&authority, &mut ops, reuse).unwrap();
+        let end = write(&path, false, UNIT, &vec![0; UNIT - 1]);
+        assert!(call(&authority, &mut other, end).is_err());
+        let request = window(&path, false, UNIT, UNIT, UNIT);
+        assert_eq!(
+            hashes(call(&authority, &mut ops, request).unwrap()),
+            [digest(&secret[UNIT..2 * UNIT])]
+        );
+    }
+
+    // A file updated in place holds no unit of both either, before it is
+    // finished: writing a new end cuts it there.
+    {
+        let almost = 2 * UNIT - 1;
+        let (authority, mut ops, path) = fresh(true);
+        call(&authority, &mut ops, prepare(&path, almost)).unwrap();
+        call(
+            &authority,
+            &mut ops,
+            write(&path, true, UNIT, &vec![0; UNIT - 1]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap()[UNIT..], vec![0; UNIT - 1]);
+    }
+
     // A file updated in place ends in bytes the sender wrote.
     for wrote_end in [false, true] {
         let (authority, mut ops, path) = fresh(true);
-        let prepare = Request::Prepare {
-            path: path_bytes(&path),
-            size: cut as u64,
-            inplace: true,
-            copy_id: id,
-            mode: 0o600,
-            flags: 0,
-            acl: false,
-            scanned: proto::ScannedDestination::Unknown,
-            attempt: 0,
-            create_if_missing: true,
-            group: None,
-            update: Some(Box::new(proto::InPlaceUpdate {
-                meta: plain_meta(),
-                flags: 0,
-                only: None,
-            })),
-        };
-        call(&authority, &mut ops, prepare).unwrap();
+        call(&authority, &mut ops, prepare(&path, cut)).unwrap();
         call(&authority, &mut ops, write(&path, true, 0, &vec![0; UNIT])).unwrap();
         if wrote_end {
             call(&authority, &mut ops, write(&path, true, UNIT, b"x")).unwrap();

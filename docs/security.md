@@ -184,7 +184,10 @@ To show the server nothing about your files, copy to a place that has none:
   no such partial file beside it. The server then learns nothing about the other
   files in that directory.
 
-Leave out `--link-dest`, which compares the copy with an earlier one.
+A server that runs the copy itself can still see how much space is free on that
+disk.
+
+Leave out `--link-dest`, which looks at the files of an earlier copy.
 
 ```sh
 syq cp --from server project --into-new incoming

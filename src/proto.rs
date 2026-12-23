@@ -35,9 +35,9 @@ pub(crate) const METADATA_REPLY_BYTES: usize = MAX_METADATA_FRAME / 2;
 /// comparison blocks are a whole number of these units, which restricted
 /// receivers enforce as well as the CLI. The hash of a few bytes shows what
 /// they are to whoever tries every value, so a peer gets none of fewer bytes
-/// than a unit, unless the file itself ends there (`hashes_whole_blocks`), and
-/// none of a unit that holds both old bytes and bytes it chose
-/// (`covers_whole_units`).
+/// than a unit, unless the file itself ends there (`ends_short`), and none of
+/// a unit that holds both old bytes and bytes it chose
+/// (`FsOps::require_whole_unit_writes`).
 pub const MIN_HASH_BLOCK_BYTES: u64 = 64 * 1024;
 /// Requests default to the comparison block size. Keep their data plus metadata
 /// within MAX_FRAME, just as MAX_READ_BYTES does for explicit requests.
@@ -89,21 +89,18 @@ pub(crate) const fn whole_units(bytes: u64) -> u64 {
     (if units == 0 { 1 } else { units }) * MIN_HASH_BLOCK_BYTES
 }
 
-/// Whether the range of `len` bytes at `off` splits no unit
-/// (`MIN_HASH_BLOCK_BYTES`) of a file that ends at `end`.
-pub(crate) fn covers_whole_units(off: u64, len: u64, end: u64) -> bool {
-    off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
-        && (len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
-            || off.checked_add(len).is_some_and(|stop| stop >= end))
+/// Where the unit that `end` falls in starts: a file cut there holds whole
+/// units only.
+pub(crate) const fn unit_start(end: u64) -> u64 {
+    end / MIN_HASH_BLOCK_BYTES * MIN_HASH_BLOCK_BYTES
 }
 
-/// Whether `len` bytes at `off`, hashed in blocks of `block`, end in a whole
-/// block, in a whole unit, or where the file ends, at `end`. Any other short
-/// last block shows the start of what the file holds there, however short.
-pub(crate) fn hashes_whole_blocks(off: u64, len: u64, block: u64, end: u64) -> bool {
-    len.is_multiple_of(block)
-        || len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
-        || off.checked_add(len).is_some_and(|stop| stop >= end)
+/// Whether `len` bytes, hashed in blocks of `block`, end in a block shorter
+/// than that and than a whole unit. Such a block has a hash only if the file
+/// ends with it. Otherwise it would show the start of what the file holds
+/// there, however short.
+pub(crate) fn ends_short(len: u64, block: u64) -> bool {
+    !len.is_multiple_of(block) && !len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
 }
 
 /// A window cannot ask for an unbounded number of digests or allocate an

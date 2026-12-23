@@ -138,13 +138,6 @@ impl Held {
     fn in_use(&self) -> bool {
         Arc::strong_count(&self.in_use) > 1
     }
-
-    /// `FileWrites::wrote_end`.
-    pub(super) fn wrote_end(&self) -> u64 {
-        self.in_use
-            .wrote_end
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
 }
 
 /// A duplicate of a held file's descriptor, sharing its open file
@@ -303,6 +296,7 @@ pub(super) fn hold(
         opened,
         created,
         declared,
+        None,
         |registry| registry.running(scope),
     )?;
     held.ok_or_else(|| io::Error::other("the copy has ended"))
@@ -327,6 +321,7 @@ pub(super) fn hold_interrupted(
         Some(opened),
         true,
         declared,
+        None,
         |r| {
             r.running(key.scope)
                 && !r.held.contains_key(key)
@@ -336,7 +331,10 @@ pub(super) fn hold_interrupted(
     );
 }
 
-/// `hold`, if `allowed` says so with the registry locked.
+/// `hold`, if `allowed` says so with the registry locked. `in_use` is what
+/// connections that still cache the file share, if it was held before. A file
+/// that is held already keeps its own.
+#[allow(clippy::too_many_arguments)]
 fn hold_if(
     key: Key,
     relative: &RelativePath,
@@ -344,10 +342,22 @@ fn hold_if(
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
+    in_use: Option<crate::write_gate::InUse>,
     allowed: impl FnOnce(&Registry) -> bool,
 ) -> io::Result<Option<crate::write_gate::InUse>> {
     let file = file.try_clone()?;
-    let in_use = crate::write_gate::InUse::default();
+    let identity = |file: &File| file.metadata().map(|m| (m.dev(), m.ino()));
+    let earlier = {
+        let registry = registry();
+        let held = registry.held.get(&key);
+        held.map(|held| Ok::<_, io::Error>((held.file.try_clone()?, held.in_use.clone())))
+            .transpose()?
+    };
+    let in_use = match earlier {
+        Some((held, in_use)) if identity(&held)? == identity(&file)? => in_use,
+        _ => in_use.unwrap_or_default(),
+    };
+    in_use.declare(declared);
     let mut released = Vec::new();
     {
         let mut registry = registry();
@@ -404,8 +414,12 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
 /// Declare the file held for `target` `declared` bytes long, as a request
 /// that prepares it again does.
 pub(super) fn declare(target: For<'_>, declared: u64) {
-    if let Some(held) = registry().held.get_mut(&target.key()) {
+    let in_use = registry().held.get_mut(&target.key()).map(|held| {
         held.declared = declared;
+        held.in_use.clone()
+    });
+    if let Some(in_use) = in_use {
+        in_use.declare(declared);
     }
 }
 
@@ -425,7 +439,7 @@ pub(super) fn take(target: For<'_>) -> Option<Held> {
 /// A running Finalize of a held file. A Finalize for the same file waits
 /// until this is dropped, so a retry sent after its connection dropped sees
 /// what the first one did: the file published, or held again.
-pub(super) struct Finalizing(Key);
+pub(super) struct Finalizing(Key, crate::write_gate::InUse);
 
 impl Finalizing {
     /// The Finalize published the file, as `identity`: remember that as one
@@ -468,7 +482,7 @@ impl Finalizing {
         opened: Option<fs::Metadata>,
         created: bool,
         declared: u64,
-    ) -> io::Result<Option<crate::write_gate::InUse>> {
+    ) -> io::Result<()> {
         let key = &self.0;
         hold_if(
             key.clone(),
@@ -477,8 +491,10 @@ impl Finalizing {
             opened,
             created,
             declared,
+            Some(self.1.clone()),
             |registry| registry.finalizing.get(key) == Some(&false),
         )
+        .map(drop)
     }
 }
 
@@ -516,7 +532,8 @@ pub(super) fn finalize(target: For<'_>) -> Option<Found> {
             .map(|&(_, identity)| Found::Published(identity));
     };
     registry.finalizing.insert(key.clone(), false);
-    Some(Found::Held(Box::new(held), Finalizing(key)))
+    let in_use = held.in_use.clone();
+    Some(Found::Held(Box::new(held), Finalizing(key, in_use)))
 }
 
 /// Let go of every file held for the copy `scope`, and forget those it

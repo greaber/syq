@@ -65,14 +65,24 @@ fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Before a file that holds `old_len` bytes of older contents is cut to `len`:
-/// clear what the cut leaves of the unit it falls in, whose hash would show
-/// part of a unit (`proto::MIN_HASH_BLOCK_BYTES`). The source sends the block
-/// around it, as it gets no hash of the older one.
-fn clear_cut_unit(file: &File, old_len: u64, len: u64) -> io::Result<()> {
-    let start = len / MIN_HASH_BLOCK_BYTES * MIN_HASH_BLOCK_BYTES;
-    if old_len > len && start < len {
-        file.write_all_at(&vec![0; (len - start) as usize], start)?;
+/// How much of a file of `old_len` bytes a new one of `len` may take over: all
+/// of it, or whole units (`proto::MIN_HASH_BLOCK_BYTES`) if the new one is
+/// shorter. The source sends what follows, as it gets no hash of it.
+fn reusable_len(old_len: u64, len: u64) -> u64 {
+    if old_len > len {
+        unit_start(len)
+    } else {
+        old_len
+    }
+}
+
+/// Shorten a file with older contents to `len`, if it is longer. It is cut
+/// where a unit starts first, so that it never holds part of one of theirs.
+fn shorten(file: &File, len: u64) -> io::Result<()> {
+    let old_len = file.metadata()?.len();
+    if old_len > len {
+        file.set_len(unit_start(len))?;
+        file.set_len(len)?;
     }
     Ok(())
 }
@@ -1038,11 +1048,11 @@ impl FsOps {
         self.stage_scope
     }
 
-    /// Take only writes that split no unit of the file being written
-    /// (`proto::covers_whole_units`), from a sender that may not read what
-    /// the destination holds. A file being written can hold blocks of the one
-    /// it replaces. Writing over part of a unit, and asking for its hash,
-    /// would show the rest of it.
+    /// Take only writes of whole units (`proto::MIN_HASH_BLOCK_BYTES`), and of
+    /// the file's last bytes, from a sender that may not read what the
+    /// destination holds. A file being written can hold blocks of the one it
+    /// replaces. Writing over part of a unit, and asking for its hash, would
+    /// show the rest of it.
     pub(crate) fn require_whole_unit_writes(&mut self) {
         self.whole_unit_writes = true;
     }
