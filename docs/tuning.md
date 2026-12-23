@@ -46,6 +46,11 @@ A [bandwidth limit](resource-limits.md#bandwidth) can reduce `request-size`
 for local copies and filesystem descriptor copies. It caps the setting at
 one eighth of the per-second rate, with a minimum of 512 bytes.
 
+Syq adds workers while that makes a copy clearly faster. When it copies
+new small files from slow storage, such as a network mount, to a disk of
+the same machine, it can go from a few workers to 256 within a second or
+two.
+
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow
 receivers, use `--resource-limits workers=N`. Manual transfer settings
@@ -70,7 +75,10 @@ syq cp data --to s3://backups --into archive \
   --performance-tuning s3-objects=4,s3-parts-per-object=8,s3-requests=16
 ```
 
-The request count includes checks for whether an object needs copying.
+The request count includes checks for whether an object needs copying. It also
+limits how many of the sources you name, on the command line or in a mapping,
+syq looks up at once. Listing a directory takes at most 32 requests at a time.
+Where syq lists the sources before it copies, a lower count lowers that too.
 Other metadata requests count only for individual objects in copies between
 buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
 the count, both to list the sources and to delete them. Each request in flight
@@ -199,7 +207,8 @@ connection, syq can give two workers separate parts of the file to compare
 from the start. This helps when the first worker would otherwise read too
 far ahead for the second to take a share.
 
-To reuse connections across commands, see [Keep connections open](persistence.md).
+Commands that follow each other within five seconds can share a login. To reuse
+connections for longer, see [Keep connections open](persistence.md).
 
 ## Inspect tuning history
 

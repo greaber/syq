@@ -3263,6 +3263,7 @@ dependencies = [
  "blake3",
  "clap",
  "getrandom 0.4.3",
+ "libc",
  "lz4",
  "md-5",
  "postcard",
@@ -3270,6 +3271,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "xxhash-rust",
  "zstd",
 ]

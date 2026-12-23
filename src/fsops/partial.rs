@@ -2669,26 +2669,38 @@ impl FsOps {
         reads: &[R],
         mut convert: impl FnMut(&Self, &R, Vec<u8>, ContentDigest) -> T,
     ) -> Result<Vec<std::result::Result<T, WireError>>> {
+        let limit = (self.small_read_limit.take()).map(|limit| (std::time::Instant::now(), limit));
         let total: u64 = reads.iter().map(|read| u64::from(read.len())).sum();
         if total > MAX_READ_BYTES {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
         }
-        let mut blocks: Vec<_> = reads
-            .iter()
-            .map(|read| {
-                // Metadata is enough for an empty file, even with mode 000.
-                let result = if read.len() == 0 {
-                    self.source_content_target(read.source())
-                        .map(|_| (Vec::new(), self.observed_payload_hash(&[])))
-                } else {
-                    self.read_small_source(read.path(), read.source(), read.attempt(), read.len())
-                };
+        let mut blocks = Vec::with_capacity(reads.len());
+        for read in reads {
+            // Tests give each file the delay of distant storage.
+            #[cfg(debug_assertions)]
+            if let Some(delay) = std::env::var("SYQ_TEST_SMALL_READ_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            // Metadata is enough for an empty file, even with mode 000.
+            let result = if read.len() == 0 {
+                self.source_content_target(read.source())
+                    .map(|_| (Vec::new(), self.observed_payload_hash(&[])))
+            } else {
+                self.read_small_source(read.path(), read.source(), read.attempt(), read.len())
+            };
+            blocks.push(
                 result
                     .map(|(data, hash)| convert(self, read, data, hash))
-                    .map_err(|error| wire_error(&error))
-            })
-            .collect();
-        self.recheck_small_sources(reads, &mut blocks)?;
+                    .map_err(|error| wire_error(&error)),
+            );
+            if limit.is_some_and(|(started, limit)| started.elapsed() >= limit) {
+                break;
+            }
+        }
+        self.recheck_small_sources(&reads[..blocks.len()], &mut blocks)?;
         Ok(blocks)
     }
 
@@ -4136,13 +4148,14 @@ impl FsOps {
                 .map(Response::DestinationRegistered),
             Request::PrepareDestination {
                 root,
-                directory,
+                within,
                 symlink_policy,
                 require_search,
+                create,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
-                self.prepare_destination(root, directory, *symlink_policy, *require_search)
+                self.prepare_destination(root, within, *symlink_policy, *require_search, *create)
                     .map(|prepared| Response::DestinationPrepared(Box::new(prepared)))
             })(),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
@@ -4664,6 +4677,7 @@ impl FsOps {
             | Request::Hello { .. }
             | Request::Scan { .. }
             | Request::ScanFiles(_)
+            | Request::ScanRegistered { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::ReadTree(_)
@@ -4675,6 +4689,7 @@ impl FsOps {
             | Request::FinishDestinationResults
             | Request::Shutdown
             | Request::TcpListen { .. }
+            | Request::UdpListen { .. }
             | Request::ReadStream(_)
             | Request::WriteStreamFence
             | Request::ShrinkReadStream { .. }

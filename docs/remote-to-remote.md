@@ -45,7 +45,7 @@ for the exceptions.
 - Direct SSH connectivity from hostA to hostB; a `ProxyJump` or
   `ProxyCommand` in hostA's configuration is not used. Copies are faster when
   hostA can also reach a TCP data port on hostB; see
-  [Make TCP reachable](server-tuning.md#make-tcp-reachable).
+  [Make TCP and UDP reachable](server-tuning.md#make-tcp-and-udp-reachable).
 - An existing parent directory for the destination.
 - A hostB login other than root.
 

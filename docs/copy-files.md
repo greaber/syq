@@ -120,8 +120,9 @@ as in `--to 'alice@[2001:db8::1]:2222'`. A colon in a file path is just
 part of the path. If syq rejects a login or host name, use an
 [SSH alias](commands/cp.md#ssh-names).
 
-Syq sends file data over encrypted TCP when it can. If a copy falls back
-to SSH, see [TCP access](server-tuning.md#make-tcp-reachable).
+Syq sends file data over encrypted TCP when it can, or over encrypted UDP to
+distant servers. If a copy falls back to SSH, see
+[TCP and UDP access](server-tuning.md#make-tcp-and-udp-reachable).
 
 Other routes use the same options:
 
