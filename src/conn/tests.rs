@@ -3936,6 +3936,7 @@ fn ssh_remote_shells_share_connections_unless_they_configure_sharing() {
         "ssh -ocontrolpath=/tmp/socket",
         "ssh -o 'ControlPersist 10'",
         "ssh -o ' ControlPath=none'",
+        "ssh -o '\"ControlMaster\" auto'",
         "tsh ssh",
         "ssh host",
         "ssh -- -p",

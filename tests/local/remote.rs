@@ -364,8 +364,9 @@ fn an_rsync_pull_scans_its_only_source_as_it_registers_it() {
     }
 }
 
-/// The data port is requested before the source is registered. A setting that
-/// the server refuses there still stops the copy.
+/// The data port is requested right behind the registration of the source,
+/// which counts the files that the server has open. A setting that the server
+/// refuses there still stops the copy.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn a_pull_asks_for_its_data_port_along_with_its_source() {
@@ -388,7 +389,7 @@ fn a_pull_asks_for_its_data_port_along_with_its_source() {
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("XDG_CONFIG_HOME", t.path("config"))
-            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("SYQ_TEST_SOURCE_REQUESTS", t.path("requests"))
             .run()
             .unwrap();
         assert_eq!(out.status.success(), !refused, "{out:?}");
@@ -399,8 +400,8 @@ fn a_pull_asks_for_its_data_port_along_with_its_source() {
             "{out:?}"
         );
         assert_eq!(
-            fs::read_to_string(t.path("windows")).unwrap(),
-            "registered\n"
+            fs::read_to_string(t.path("requests")).unwrap(),
+            "register\nlisten\nscan\n"
         );
         assert_eq!(t.path("dst/file").exists(), !refused);
     }
@@ -451,6 +452,7 @@ exec 3<&0
 "$FAKE_RSH" fake "$last" <&3 2>/dev/null 3<&- &
 exec 3<&- 0<&-
 wait $!
+echo finished > "$SSH_ENDED"
 "#,
         );
         let started = std::time::Instant::now();
@@ -477,20 +479,27 @@ wait $!
             .unwrap();
         // The scan would have been held for a minute.
         let elapsed = started.elapsed();
-        if ends {
-            // The signal may still be on its way.
-            let deadline = started + std::time::Duration::from_secs(45);
-            while !t.path("ended").exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+        if !ends {
+            release_confinement_barrier(&t.path("continue"));
         }
-        let ended = t.path("ended").exists();
-        release_confinement_barrier(&t.path("continue"));
+        // It writes how it ended, by the signal or with the remote syq.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let ended = loop {
+            let ended = fs::read_to_string(t.path("ended")).unwrap_or_default();
+            if !ended.is_empty() || std::time::Instant::now() > deadline {
+                break ended;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        if ends {
+            release_confinement_barrier(&t.path("continue"));
+        }
         let errors = fs::read_to_string(t.path("errors")).unwrap();
         assert!(!status.success());
         assert!(errors.contains("exists but is not a directory"), "{errors}");
         assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
-        assert_eq!(ended, ends, "{options}");
+        let expected = if ends { "ended\n" } else { "finished\n" };
+        assert_eq!(ended, expected, "{options}");
         assert_eq!(
             fs::read_to_string(t.path("windows")).unwrap(),
             "registered\n"

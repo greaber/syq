@@ -4654,6 +4654,10 @@ fn run_transfer(
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
         None => {
+            #[cfg(debug_assertions)]
+            let requested = |what: &str| {
+                crate::fsops::record_test_event("SYQ_TEST_SOURCE_REQUESTS", format_args!("{what}"))
+            };
             let registration = request_source_roots(
                 &mut *src_ctl,
                 srcs,
@@ -4661,10 +4665,14 @@ fn run_transfer(
                 source_shared_workers,
                 source_independent_handoff_workers,
             )?;
+            #[cfg(debug_assertions)]
+            requested("register")?;
             // After the registration, which counts what the source has open.
             if let (true, Some(ports), Endpoint::Remote(spec)) =
                 (source_goes_ahead, tcp_ports, &src_ep)
             {
+                #[cfg(debug_assertions)]
+                requested("listen")?;
                 match spec.request_tcp_listener(
                     &mut *src_ctl,
                     args.no_tcp_encryption,
@@ -4679,6 +4687,8 @@ fn run_transfer(
                 }
             }
             if scan_at_once {
+                #[cfg(debug_assertions)]
+                requested("scan")?;
                 src_ctl.scan_registered(
                     &srcs[0].path,
                     srcs[0].follows_root(args.follows_native_source_paths()),
