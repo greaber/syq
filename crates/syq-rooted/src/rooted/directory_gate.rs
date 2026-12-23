@@ -27,9 +27,10 @@ const MUTATORS: usize = 2;
 // Replacing a file frees its inode. On ext4 the throughput of that falls
 // once more than about eight threads replace files at once, whichever
 // directories they work in, with or without the orphan_file feature; btrfs
-// gains a little from the same bound, and tmpfs, ZFS and NFS are unmoved by
-// it. XFS roots do not take this permit: they free inodes per allocation
-// group and replaced files faster with every worker.
+// gains a little from the same bound, and tmpfs and ZFS are unmoved by it.
+// XFS roots do not take this permit: they free inodes per allocation group
+// and replaced files faster with every worker. Nor do those on network
+// filesystems, where each replacement waits a round trip.
 #[cfg(any(target_os = "linux", test))]
 const REPLACERS: usize = 8;
 
