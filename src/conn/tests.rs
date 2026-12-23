@@ -2912,8 +2912,13 @@ fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
     let options = |config: &str, option| added(&endpoint(config, option), "syq --server");
     let unset = "echo 'serveraliveinterval 0'\necho 'serveralivecountmax 3'";
     // This asks for what is usual anyway. ssh would not tell, so it is not asked.
-    for option in ["-oServerAliveInterval=0", "-4oserveralivecountmax 3"] {
-        assert_eq!(options(unset, Some(option)), None);
+    for option in [
+        "-oServerAliveInterval=0",
+        "-4oserveralivecountmax 3",
+        "-o=ServerAliveInterval=0",
+        "-o \"ServerAliveInterval\" 0",
+    ] {
+        assert_eq!(options(unset, Some(option)), None, "{option}");
     }
     assert!(!temporary.path().join("lookups").exists());
     let asks = [

@@ -155,7 +155,8 @@ impl Connections {
                 .known()
                 .prepare(login, directory, &program, cancelled)?;
             let Some((mut route, socket)) = prepared else {
-                let waits = self.known().waits_for_good(login, cancelled);
+                let deadline = Instant::now() + CONFIGURATION;
+                let waits = self.known().waits_for_good(login, deadline, cancelled);
                 let options = [options, &self.signs_of_life(waits)].concat();
                 return Some((with_options(login, &options), None));
             };
@@ -212,7 +213,8 @@ impl Connections {
         login: &Command,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<(Command, Option<Offer>)> {
-        let waits = self.known().waits_for_good(login, cancelled);
+        let deadline = Instant::now() + CONFIGURATION;
+        let waits = self.known().waits_for_good(login, deadline, cancelled);
         self.asking(waits, login)
     }
 
@@ -487,13 +489,11 @@ impl Known {
                     return None;
                 }
                 let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
-                let asked = Instant::now();
-                let answer = configuration(login, &connected, cancelled);
+                let deadline = Instant::now() + CONFIGURATION;
+                let answer = configuration(login, &connected, deadline, cancelled);
                 match &answer {
                     Some((config, _)) => self.note(&arguments, || waits_for_good(config)),
-                    // Do not wait for such a slow ssh once more.
-                    None if asked.elapsed() >= CONFIGURATION => self.note(&arguments, || false),
-                    None => false,
+                    None => self.waits_for_good(login, deadline, cancelled),
                 };
                 let (config, _) = answer.filter(|(_, same)| *same)?;
                 self.recent.push(Direct {
@@ -508,14 +508,19 @@ impl Known {
         self.recent.get_mut(index)
     }
 
-    /// Whether ssh `waits_for_good` if it connects by itself for `login`.
-    fn waits_for_good(&mut self, login: &Command, cancelled: &dyn Fn() -> bool) -> bool {
+    /// Whether ssh `waits_for_good` if it connects by itself for `login`. No if it
+    /// does not say so by the `deadline`.
+    fn waits_for_good(
+        &mut self,
+        login: &Command,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
         let mut asked = self.asked.iter();
         if let Some((_, waits)) = asked.find(|(same, _)| login.get_args().eq(same)) {
             return *waits;
         }
         let arguments: Vec<_> = login.get_args().map(OsString::from).collect();
-        let deadline = Instant::now() + CONFIGURATION;
         // Only the login itself runs the command of a `Match exec`, as for a
         // `configuration`. The user may have chosen something for one outcome.
         let waits = |outcome: &&str| {
@@ -539,16 +544,18 @@ impl Known {
 
 /// Whether the `arguments` of a login set one of the options `ServerAlive…`, even
 /// if only to what is usual anyway. Such a login is left alone. The option's name
-/// comes first, after `-o` or in the argument that follows it. Elsewhere it can be
-/// part of a `ProxyCommand`, which is about another connection.
+/// comes first, after `-o` or `-o=` or in the argument that follows, and may be in
+/// quotes. Elsewhere it can be part of a `ProxyCommand`, which is about another
+/// connection.
 fn choose<'a>(arguments: impl Iterator<Item = &'a OsStr>) -> bool {
     let mut options = arguments.take_while(|argument| *argument != "--");
     options.any(|argument| {
         let argument = argument.to_string_lossy().to_ascii_lowercase();
         let flags = argument.strip_prefix('-');
         let option = flags.and_then(|flags| Some(flags.split_once('o')?.1));
-        let option = option.unwrap_or(&argument).trim_start();
-        option.starts_with("serveralive")
+        let option = option.unwrap_or(&argument);
+        let name = option.trim_start_matches([' ', '\t', '=', '"']);
+        name.starts_with("serveralive")
     })
 }
 
@@ -645,9 +652,9 @@ fn ask(
 fn configuration(
     login: &Command,
     connected: &Command,
+    deadline: Instant,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<(String, bool)> {
-    let deadline = Instant::now() + CONFIGURATION;
     // ssh fails when it needs one of these shells for a `Match exec`. Such a
     // command may depend on the user's shell, be slow, or try the server with
     // a connection that does not log in, so ssh alone runs it. A setting that
