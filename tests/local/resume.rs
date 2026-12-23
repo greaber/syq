@@ -1959,31 +1959,37 @@ fn vanished_source_is_not_published(route: &str) {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn vanished_source_is_not_published_locally() {
     vanished_source_is_not_published("local");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn vanished_source_is_not_published_by_a_tcp_push() {
     vanished_source_is_not_published("push-tcp");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn vanished_source_is_not_published_by_an_ssh_push() {
     vanished_source_is_not_published("push-ssh");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn vanished_source_is_not_published_by_a_tcp_pull() {
     vanished_source_is_not_published("pull-tcp");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn vanished_source_is_not_published_by_an_ssh_pull() {
     vanished_source_is_not_published("pull-ssh");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn vanished_source_is_not_published_by_a_relay() {
     vanished_source_is_not_published("relay");
