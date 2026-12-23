@@ -135,9 +135,9 @@ pub(crate) use sidecars::{
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use small_batch::with_coarse_change_times;
-pub(crate) use source_selection::{
-    resolve_source_selections, PinnedSource, SourceSelections, SourceSelector,
-};
+#[cfg(target_os = "linux")]
+pub(crate) use source_selection::resolve_source_selections;
+pub(crate) use source_selection::{PinnedSource, SourceSelections, SourceSelector};
 
 /// Whether this receiver trusts read leases on the filesystem of `file`
 /// (`leases`), for tests outside these modules.
