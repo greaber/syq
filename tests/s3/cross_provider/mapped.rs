@@ -1337,7 +1337,7 @@ fn the_mapping_is_read_no_further_ahead_than_the_copy_has_room_for() {
     let ends = Ends::new(Route::Relay, temp.path(), FILES, &[]);
     // No read of an object is answered until the test says.
     let released = Arc::new(AtomicBool::new(false));
-    ends.source.faults.lock().unwrap().hold_reads = Some(released.clone());
+    ends.source.faults.lock().unwrap().hold_reads = Some(("", released.clone()));
     let total = 40_000;
     let mut child = ends
         .copy(None, &[])

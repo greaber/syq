@@ -137,8 +137,9 @@ struct Faults {
     relist_part_differently: Option<u32>,
     /// Requests signed with any access key are served.
     any_access_key: bool,
-    /// Reads of objects wait, to answer or to fail, until this is set.
-    hold_reads: Option<Arc<AtomicBool>>,
+    /// Reads of objects whose keys start with this wait, to answer or to
+    /// fail, until this is set. So do HEADs, unless it is empty.
+    hold_reads: Option<(&'static str, Arc<AtomicBool>)>,
     /// GET and HEAD of keys that start with this are refused, as a policy
     /// refuses some objects of a bucket.
     deny_objects: Option<String>,
@@ -533,6 +534,18 @@ fn serve_store(
         }
         fields
     };
+    if matches!(method.as_str(), "GET" | "HEAD") {
+        let held = faults.lock().unwrap().hold_reads.clone();
+        let held = held.filter(|(held, _)| {
+            !key.is_empty() && key.starts_with(held) && (method == "GET" || !held.is_empty())
+        });
+        if let Some((_, released)) = held {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
     match method.as_str() {
         "GET"
             if query.contains_key("list-type") && {
@@ -753,13 +766,6 @@ fn serve_store(
             );
         }
         "GET" => {
-            let held = faults.lock().unwrap().hold_reads.clone();
-            if let Some(released) = held {
-                let deadline = std::time::Instant::now() + Duration::from_secs(60);
-                while !released.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
             let stored = state
                 .lock()
                 .unwrap()
@@ -2663,6 +2669,10 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
 mod refused_completions;
 #[path = "cross_provider/resume.rs"]
 mod resume;
+
+/// A directory that a download creates stays its destination.
+#[path = "cross_provider/new_directory.rs"]
+mod new_directory;
 
 // Only a debug build takes this store for one that speaks HTTPS.
 #[cfg(debug_assertions)]

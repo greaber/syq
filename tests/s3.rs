@@ -3223,8 +3223,12 @@ fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {
             .spawn_guarded()
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while recorded_parts(temp.path()).is_empty() {
-            assert!(std::time::Instant::now() < deadline, "not recorded");
+        // The server holds the first request for the other part. That must not be the
+        // one of the rerun.
+        let held = || server.gate.0.load(Ordering::SeqCst);
+        while recorded_parts(temp.path()).is_empty() || !held() {
+            let waited = std::time::Instant::now() >= deadline;
+            assert!(!waited, "no part recorded, or the other not requested");
             thread::sleep(Duration::from_millis(5));
         }
         killed.kill().unwrap();

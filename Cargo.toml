@@ -121,6 +121,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 tower-service = "0.3"
 url = "2"
 percent-encoding = "2"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 socket2.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -190,6 +191,14 @@ codegen-units = 4
 debug = 0
 strip = "symbols"
 
+# Fast optimized builds for multi-edit exploratory local benchmarks when final
+# thin-LTO measurements are not needed yet.
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+strip = "none"
+
 # Published executables: whole-program optimization makes them smaller, at the
 # cost of a slower final link than ordinary release builds need.
 [profile.dist]
@@ -230,7 +239,7 @@ crypto-bigint.opt-level = 3
 [dev-dependencies]
 syq-rooted = { workspace = true, features = ["test-hooks"] }
 syq-tune = { workspace = true, features = ["test-hooks"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 cc = "1"
 tokio = { version = "1", features = ["test-util"] }
 libc.workspace = true
