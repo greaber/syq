@@ -30,9 +30,9 @@ pub(crate) struct SshMultiplexer {
     /// This run's private login may come from the command before and go on to
     /// the next one.
     pub(super) kept: Option<kept_login::KeptLogin>,
-    /// Cached ControlMaster TCP socket metadata captured during `Offer`
-    /// handoff so shared channels reuse it without scanning `/proc`.
-    pub(super) master_socket: std::sync::Mutex<Option<super::SshTcpSocket>>,
+    /// Cached ControlMaster TCP socket handle so shared channels reuse it
+    /// without scanning `/proc/net/tcp`.
+    pub(super) master_socket: std::sync::Mutex<Option<std::sync::Arc<super::SshSocketHandle>>>,
 }
 
 impl Drop for SshMultiplexer {
@@ -615,11 +615,11 @@ impl SshMultiplexer {
         self.reuse_for_workers.load(Ordering::Relaxed)
     }
 
-    pub(super) fn note_master_socket(&self, socket: super::SshTcpSocket) {
+    pub(super) fn note_master_socket(&self, socket: std::sync::Arc<super::SshSocketHandle>) {
         *self.master_socket.lock().unwrap() = Some(socket);
     }
 
-    pub(super) fn master_tcp_socket(&self) -> Option<super::SshTcpSocket> {
-        *self.master_socket.lock().unwrap()
+    pub(super) fn master_tcp_socket(&self) -> Option<std::sync::Arc<super::SshSocketHandle>> {
+        self.master_socket.lock().unwrap().clone()
     }
 }

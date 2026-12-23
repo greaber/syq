@@ -1,16 +1,27 @@
 //! Per-connection TCP diagnostics for SSH data sessions on Linux.
 //!
-//! When `ssh_connect::Offer` connects a direct TCP socket for OpenSSH via
-//! `ProxyUseFdpass`, this module captures its `(local, peer)` 4-tuple and
-//! kernel `SO_COOKIE` before the descriptor is handed over — avoiding `/proc`
-//! table scans, `SO_PEERCRED`, and extra open descriptors. When auto-tuning
-//! later queries congestion, a single reusable `NETLINK_SOCK_DIAG` socket
-//! queries only that exact `(4-tuple, cookie)` pair (no `NLM_F_DUMP`).
+//! Primary path: when `ssh_connect::Offer` connects a direct TCP socket for
+//! OpenSSH via `ProxyUseFdpass`, this module captures its `(local, peer)`
+//! 4-tuple and kernel `SO_COOKIE` before the descriptor is handed over —
+//! zero `/proc` access, zero extra descriptors.
+//!
+//! Lazy fallback path: when `Offer` was skipped (for example under `LD_PRELOAD`
+//! or custom `BindAddress`), `SshSocketHandle` holds only the direct `ssh`
+//! child PID (disarmed in `RemoteConn::drop` before reaping so PID reuse is
+//! impossible). Only when automatic tuning actually queries congestion on its
+//! background thread — never during startup or control-only commands — does it
+//! inspect `/proc/<pid>/fd` (O(child fds), never scanning `/proc/net/tcp`) via
+//! `pidfd_open` + `pidfd_getfd`, extract `(4-tuple, SO_COOKIE)`, and close the
+//! temporary descriptor immediately.
+//!
+//! Subsequent telemetry uses a single reusable `NETLINK_SOCK_DIAG` socket
+//! querying only that exact `(4-tuple, cookie)` pair (no `NLM_F_DUMP`).
 //! Non-Linux hosts, `ProxyCommand` sessions, and kernels without
 //! `NETLINK_SOCK_DIAG` / `tcp_diag` degrade silently to `None`.
 
 use crate::proto::TcpSocketStats;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SocketTuple {
@@ -31,6 +42,106 @@ impl SshTcpSocket {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandleState {
+    /// Unresolved direct `ssh` child PID; inspected lazily only if the
+    /// background auto-tuner queries congestion, and disarmed before reaping.
+    #[cfg(target_os = "linux")]
+    Pending(u32),
+    Resolved(Option<SshTcpSocket>),
+}
+
+/// Shared handle to an SSH session's underlying TCP socket identity.
+#[derive(Debug)]
+pub(crate) struct SshSocketHandle {
+    state: Mutex<HandleState>,
+}
+
+impl SshSocketHandle {
+    pub(crate) fn resolved(socket: SshTcpSocket) -> Self {
+        Self {
+            state: Mutex::new(HandleState::Resolved(Some(socket))),
+        }
+    }
+
+    pub(crate) fn pending_pid(pid: u32) -> Self {
+        #[cfg(target_os = "linux")]
+        let state = HandleState::Pending(pid);
+        #[cfg(not(target_os = "linux"))]
+        let state = {
+            let _ = pid;
+            HandleState::Resolved(None)
+        };
+        Self {
+            state: Mutex::new(state),
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(
+                *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+                HandleState::Pending(_)
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Resolve a pending child PID via `pidfd_open`/`pidfd_getfd` once,
+    /// caching the result so later polls never touch `/proc` or `pidfd`.
+    pub(crate) fn resolve(&self) -> Option<SshTcpSocket> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match *state {
+                HandleState::Resolved(socket) => socket,
+                HandleState::Pending(pid) => {
+                    let found = linux::resolve_pid(pid);
+                    *state = HandleState::Resolved(found);
+                    found
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let HandleState::Resolved(socket) =
+                *self.state.lock().unwrap_or_else(|e| e.into_inner());
+            socket
+        }
+    }
+
+    /// Return the already-resolved socket identity without doing I/O.
+    /// Returns `None` while still pending or if resolution found no socket.
+    pub(crate) fn resolved_socket(&self) -> Option<Option<SshTcpSocket>> {
+        match *self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            HandleState::Resolved(socket) => Some(socket),
+            #[cfg(target_os = "linux")]
+            HandleState::Pending(_) => None,
+        }
+    }
+
+    /// Prevent a pending PID from being inspected after its owner begins
+    /// reaping that child process. Only disarms when `pid` matches so a
+    /// multiplexed worker dropping never disarms the shared master's PID.
+    pub(crate) fn disarm_pid(&self, pid: u32) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, HandleState::Pending(pending) if pending == pid) {
+                *state = HandleState::Resolved(None);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiagError {
     Unsupported,
 }
@@ -38,10 +149,10 @@ pub(crate) enum DiagError {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use socket2::{Domain, Protocol, Socket, Type};
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     use std::io::Read;
     use std::net::IpAddr;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::path::Path;
 
     const NETLINK_SOCK_DIAG: i32 = 4;
@@ -53,11 +164,72 @@ mod linux {
     const REQUEST_LEN: usize = NLMSG_HEADER + 56;
     const INET_DIAG_MSG_LEN: usize = 72;
 
-    /// Capture exact `(local, peer, SO_COOKIE)` metadata from an already
-    /// connected TCP stream before handing its descriptor off to `ssh`.
-    pub(crate) fn from_stream(stream: &TcpStream) -> Option<SshTcpSocket> {
-        let local = stream.local_addr().ok()?;
-        let peer = stream.peer_addr().ok()?;
+    fn socket_addr_from(
+        fd: RawFd,
+        get: unsafe extern "C" fn(
+            libc::c_int,
+            *mut libc::sockaddr,
+            *mut libc::socklen_t,
+        ) -> libc::c_int,
+    ) -> Option<SocketAddr> {
+        let (_, addr) = unsafe {
+            SockAddr::try_init(|storage, len| {
+                if get(fd, storage.cast(), len) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+        }
+        .ok()?;
+        addr.as_socket()
+    }
+
+    fn getsockopt_i32(fd: RawFd, level: libc::c_int, optname: libc::c_int) -> Option<i32> {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                level,
+                optname,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        (rc == 0 && (len as usize) >= std::mem::size_of::<libc::c_int>()).then_some(value)
+    }
+
+    fn is_established_tcp(fd: RawFd) -> bool {
+        if !matches!(
+            getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_DOMAIN),
+            Some(libc::AF_INET | libc::AF_INET6)
+        ) {
+            return false;
+        }
+        if getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_TYPE) != Some(libc::SOCK_STREAM) {
+            return false;
+        }
+        if getsockopt_i32(fd, libc::SOL_SOCKET, libc::SO_ACCEPTCONN) != Some(0) {
+            return false;
+        }
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&mut info as *mut libc::tcp_info).cast(),
+                &mut len,
+            )
+        };
+        rc == 0 && len >= 1 && info.tcpi_state == TCP_ESTABLISHED
+    }
+
+    fn from_raw_fd(fd: RawFd) -> Option<SshTcpSocket> {
+        let local = socket_addr_from(fd, libc::getsockname)?;
+        let peer = socket_addr_from(fd, libc::getpeername)?;
         if local.port() == 0 || peer.port() == 0 {
             return None;
         }
@@ -65,7 +237,7 @@ mod linux {
         let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
         let rc = unsafe {
             libc::getsockopt(
-                stream.as_raw_fd(),
+                fd,
                 libc::SOL_SOCKET,
                 libc::SO_COOKIE,
                 (&mut raw_cookie as *mut u64).cast(),
@@ -84,6 +256,89 @@ mod linux {
             tuple: SocketTuple { local, peer },
             cookie,
         })
+    }
+
+    /// Capture exact `(local, peer, SO_COOKIE)` metadata from an already
+    /// connected TCP stream before handing its descriptor off to `ssh`.
+    pub(crate) fn from_stream(stream: &TcpStream) -> Option<SshTcpSocket> {
+        from_raw_fd(stream.as_raw_fd())
+    }
+
+    /// Lazily resolve the unique established TCP socket of a direct `ssh`
+    /// child via `pidfd_open` + `pidfd_getfd` without scanning `/proc/net/tcp`.
+    /// Duplicated descriptors are `O_CLOEXEC` and closed immediately.
+    pub(super) fn resolve_pid(pid: u32) -> Option<SshTcpSocket> {
+        let pid_t = libc::pid_t::try_from(pid).ok()?;
+        if pid_t <= 0 {
+            return None;
+        }
+        let pidfd = crate::process::with_inheritance_guard(|| {
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_t, 0 as libc::c_uint) };
+            if raw < 0 {
+                None
+            } else {
+                Some(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+            }
+        })?;
+        let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        let mut found: Option<SshTcpSocket> = None;
+        for entry in entries.flatten() {
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let Ok(target) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            if !target.to_str().is_some_and(|s| s.starts_with("socket:[")) {
+                continue;
+            }
+            let dup = crate::process::with_inheritance_guard(|| {
+                let raw = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_getfd,
+                        pidfd.as_raw_fd(),
+                        fd as libc::c_int,
+                        0 as libc::c_uint,
+                    )
+                };
+                if raw < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+                }
+            });
+            let dup = match dup {
+                Ok(dup) => dup,
+                Err(error) => {
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ESRCH)
+                    ) {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            if !is_established_tcp(dup.as_raw_fd()) {
+                continue;
+            }
+            let Some(socket) = from_raw_fd(dup.as_raw_fd()) else {
+                continue;
+            };
+            if let Some(previous) = found {
+                if previous != socket {
+                    // Ambiguous (e.g. forwarded TCP connections alongside SSH).
+                    return None;
+                }
+            } else {
+                found = Some(socket);
+            }
+        }
+        found
     }
 
     /// Whether `tcp_diag` is currently loaded or built into the kernel.
@@ -431,5 +686,83 @@ mod tests {
             cookie: [tracked.cookie[0] ^ 0xff, 0, 0, 0, 0, 0, 0, 0],
         };
         assert!(diag.query(&wrong_cookie).unwrap().is_none());
+    }
+
+    #[test]
+    fn pidfd_handle_resolves_unique_child_tcp_socket_and_disarms_before_reap() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Spawn a minimal child holding one listening socket (must be ignored)
+        // and one established TCP socket to `listener`.
+        let script = format!(
+            "import socket, sys; \
+             l = socket.socket(); l.bind(('127.0.0.1', 0)); l.listen(1); \
+             c1 = socket.create_connection(('127.0.0.1', {})); \
+             print('ONE', flush=True); \
+             sys.stdin.readline(); \
+             c2 = socket.create_connection(('127.0.0.1', {})); \
+             print('TWO', flush=True); \
+             sys.stdin.read()",
+            addr.port(),
+            addr.port()
+        );
+        let Ok(mut child) = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let (_server_conn1, peer_from_server) = listener.accept().unwrap();
+        let mut ready = [0u8; 4];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+
+        let pid = child.id();
+        let handle = SshSocketHandle::pending_pid(pid);
+        assert!(handle.is_pending());
+
+        // Mismatched PID must NOT disarm the handle.
+        handle.disarm_pid(pid.wrapping_add(1));
+        assert!(handle.is_pending());
+
+        // On Linux 5.6+ with pidfd_getfd enabled, resolve() returns the child's
+        // exact established TCP socket and caches it (ignoring its listener).
+        if let Some(resolved) = handle.resolve() {
+            assert_eq!(resolved.peer(), addr);
+            assert_eq!(resolved.tuple.local, peer_from_server);
+            assert!(!handle.is_pending());
+            assert_eq!(handle.resolved_socket(), Some(Some(resolved)));
+
+            // Opening a second established TCP socket on the same child makes
+            // resolution ambiguous, so a fresh lookup must return None.
+            child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+            let _server_conn2 = listener.accept().unwrap();
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            let ambiguous = SshSocketHandle::pending_pid(pid);
+            assert_eq!(ambiguous.resolve(), None);
+        }
+
+        // Disarming a fresh pending handle with the matching PID prevents any
+        // resolution after the owner begins reaping the child.
+        let disarmed = SshSocketHandle::pending_pid(pid);
+        disarmed.disarm_pid(pid);
+        assert!(!disarmed.is_pending());
+        assert_eq!(disarmed.resolve(), None);
+
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

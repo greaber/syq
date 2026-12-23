@@ -44,7 +44,7 @@ pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use ssh_socket::{
-    from_stream as ssh_socket_from_stream, DiagError, NetlinkDiag, SshTcpSocket,
+    from_stream as ssh_socket_from_stream, DiagError, NetlinkDiag, SshSocketHandle, SshTcpSocket,
 };
 pub(crate) use tcp_socket::*;
 pub(crate) use udp::{Replaceable, UdpRoute};
@@ -83,7 +83,7 @@ pub trait Conn: Send {
     /// Weak handle to the underlying SSH client TCP socket metadata when this
     /// connection carries data over SSH on Linux. Returns `None` for local,
     /// direct TCP/UDP, and unsupported platforms.
-    fn ssh_socket(&self) -> Option<std::sync::Weak<SshTcpSocket>> {
+    fn ssh_socket(&self) -> Option<std::sync::Weak<SshSocketHandle>> {
         None
     }
     fn observe(
@@ -999,7 +999,7 @@ pub struct RemoteConn {
     dead: bool,
     peer: Option<PeerInfo>,
     data_socket: Option<DataSocket>,
-    ssh_socket: Option<std::sync::Arc<SshTcpSocket>>,
+    ssh_socket: Option<std::sync::Arc<SshSocketHandle>>,
     /// For one over UDP, or in place of one.
     udp: Option<Replaceable>,
     named_socket: Option<std::os::unix::net::UnixStream>,
@@ -1696,7 +1696,7 @@ impl Conn for RemoteConn {
         let stream = self.data_socket.as_ref()?.tcp()?;
         Some(std::sync::Arc::downgrade(stream))
     }
-    fn ssh_socket(&self) -> Option<std::sync::Weak<SshTcpSocket>> {
+    fn ssh_socket(&self) -> Option<std::sync::Weak<SshSocketHandle>> {
         self.ssh_socket.as_ref().map(std::sync::Arc::downgrade)
     }
     fn observe(
@@ -2367,6 +2367,11 @@ impl Drop for RemoteConn {
         // Stop the setup watch before the child is reaped below, so that
         // its PID cannot be reused while registered.
         self.worker_setup.take();
+        // Disarm any pending child-PID lookup before the child can be reaped,
+        // so its PID cannot be reused while the tuner resolves its TCP socket.
+        if let (Some(socket), Some(child)) = (self.ssh_socket.take(), &self.child) {
+            socket.disarm_pid(child.id());
+        }
         if !self.dead {
             let _ = self.w.write_msg(&Request::Shutdown);
         }
@@ -3972,24 +3977,27 @@ impl RemoteSpec {
             }
             if served {
                 offered_ssh_socket = ssh_socket;
-                if ssh_connection == SshConnection::Control {
-                    if let (Some(mux), Some(socket)) = (&self.ssh_multiplexer, ssh_socket) {
-                        mux.note_master_socket(socket);
-                    }
-                }
             }
         }
         let multiplexed_ssh = matches!(
             ssh_connection,
             SshConnection::Worker | SshConnection::OptionalChannel
         );
-        let ssh_socket = offered_ssh_socket
-            .or_else(|| {
-                multiplexed_ssh
-                    .then(|| self.ssh_multiplexer.as_ref()?.master_tcp_socket())
-                    .flatten()
-            })
-            .map(std::sync::Arc::new);
+        let ssh_socket = if let Some(socket) = offered_ssh_socket {
+            Some(std::sync::Arc::new(SshSocketHandle::resolved(socket)))
+        } else if multiplexed_ssh {
+            self.ssh_multiplexer
+                .as_ref()
+                .and_then(|mux| mux.master_tcp_socket())
+        } else if ssh_connection == SshConnection::Control {
+            self.ssh_multiplexer
+                .as_ref()
+                .is_some_and(|mux| !mux.persistent)
+                .then(|| std::sync::Arc::new(SshSocketHandle::pending_pid(child.id())))
+        } else {
+            (!self.local_process)
+                .then(|| std::sync::Arc::new(SshSocketHandle::pending_pid(child.id())))
+        };
         let transport = Transport {
             child: Some(child),
             approved_login,
@@ -4086,6 +4094,11 @@ impl RemoteSpec {
             }
             (conn, _) => conn?,
         };
+        if ssh_connection == SshConnection::Control {
+            if let (Some(mux), Some(socket)) = (&self.ssh_multiplexer, &conn.ssh_socket) {
+                mux.note_master_socket(std::sync::Arc::clone(socket));
+            }
+        }
         if ssh_connection == SshConnection::Control
             && !self.local_process
             && self.restricted_grant.is_none()
@@ -4636,7 +4649,7 @@ struct Transport<R, W> {
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
     data_socket: Option<DataSocket>,
-    ssh_socket: Option<std::sync::Arc<SshTcpSocket>>,
+    ssh_socket: Option<std::sync::Arc<SshSocketHandle>>,
     /// For one over UDP, or in place of one.
     udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,

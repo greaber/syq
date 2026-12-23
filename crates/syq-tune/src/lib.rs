@@ -2634,6 +2634,7 @@ pub fn run_with_interval<S: WorkSource>(
                 startup_doubling: policy.startup_doubling,
                 local_discovery: policy.local_discovery,
                 ssh_discovery: policy.ssh_discovery,
+                ssh_standing_queue_guard: policy.ssh_standing_queue_guard,
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
                 remembered: policy.remembered,
                 first_files: policy.first_files,

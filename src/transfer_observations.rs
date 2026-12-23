@@ -404,8 +404,9 @@ struct TrackedTcpSocket {
     min_rtt_us: Option<u64>,
 }
 struct TrackedSshSocket {
-    socket: crate::conn::SshTcpSocket,
-    owners: Vec<(usize, std::sync::Weak<crate::conn::SshTcpSocket>)>,
+    handle: std::sync::Weak<crate::conn::SshSocketHandle>,
+    socket: Option<crate::conn::SshTcpSocket>,
+    owners: Vec<(usize, std::sync::Weak<crate::conn::SshSocketHandle>)>,
     previous: Option<crate::proto::TcpSocketStats>,
 }
 #[derive(Default)]
@@ -521,14 +522,59 @@ fn query_ssh_socket(
     }
 }
 
+fn coalesce_resolved_ssh_sockets(state: &mut TcpCongestionState) {
+    let mut sockets = std::mem::take(&mut state.ssh_sockets);
+    let mut merged: Vec<TrackedSshSocket> = Vec::with_capacity(sockets.len());
+    for mut entry in sockets.drain(..) {
+        entry.owners.retain(|(_, w)| w.strong_count() > 0);
+        if entry.owners.is_empty() {
+            continue;
+        }
+        if entry.socket.is_none() {
+            let Some(handle) = entry.handle.upgrade() else {
+                continue;
+            };
+            match handle.resolved_socket() {
+                Some(Some(socket)) => entry.socket = Some(socket),
+                Some(None) => continue,
+                None => {}
+            }
+        }
+        if let Some(socket) = entry.socket {
+            if let Some(existing) = merged.iter_mut().find(|other| other.socket == Some(socket)) {
+                for (worker_id, owner) in entry.owners {
+                    if let Some(slot) = existing
+                        .owners
+                        .iter_mut()
+                        .find(|(_, w)| std::ptr::eq(w.as_ptr(), owner.as_ptr()))
+                    {
+                        slot.0 = worker_id;
+                    } else {
+                        existing.owners.push((worker_id, owner));
+                    }
+                }
+                if existing.previous.is_none() {
+                    existing.previous = entry.previous;
+                }
+                continue;
+            }
+        }
+        merged.push(entry);
+    }
+    state.ssh_sockets = merged;
+}
+
 fn reset_ssh_congestion_window(state: &mut TcpCongestionState) {
+    coalesce_resolved_ssh_sockets(state);
     let mut sockets = std::mem::take(&mut state.ssh_sockets);
     sockets.retain_mut(|entry| {
         entry.owners.retain(|(_, w)| w.strong_count() > 0);
         if entry.owners.is_empty() {
             return false;
         }
-        entry.previous = query_ssh_socket(state, &entry.socket);
+        if let Some(socket) = entry.socket {
+            entry.previous = query_ssh_socket(state, &socket);
+        }
         true
     });
     if state.ssh_diag_unsupported {
@@ -546,6 +592,7 @@ fn collect_ssh_socket_samples(
         Option<crate::proto::TcpSocketStats>,
     )>,
 ) {
+    coalesce_resolved_ssh_sockets(state);
     let mut sockets = std::mem::take(&mut state.ssh_sockets);
     let mut active_peers = Vec::new();
     let start_len = out.len();
@@ -554,6 +601,9 @@ fn collect_ssh_socket_samples(
         if entry.owners.is_empty() {
             return false;
         }
+        let Some(socket) = entry.socket else {
+            return true;
+        };
         let is_active = entry
             .owners
             .iter()
@@ -562,7 +612,7 @@ fn collect_ssh_socket_samples(
         if !is_active && !advance_baseline {
             return true;
         }
-        let current = query_ssh_socket(state, &entry.socket);
+        let current = query_ssh_socket(state, &socket);
         let previous = match &current {
             Some(stats) => {
                 if advance_baseline {
@@ -576,7 +626,7 @@ fn collect_ssh_socket_samples(
         };
         if is_active {
             if let Some(stats) = current {
-                active_peers.push(entry.socket.peer());
+                active_peers.push(socket.peer());
                 out.push((stats, previous));
             }
         }
@@ -893,20 +943,26 @@ impl Observations {
         self.tcp_congestion.has_ssh_sockets.load(Ordering::Acquire)
     }
 
-    /// Register an SSH client TCP socket for Linux `sock_diag` congestion
-    /// sampling. Multiple workers sharing one `ControlMaster` deduplicate onto
-    /// the same underlying socket entry. Netlink initialization is deferred
-    /// until the auto-tuner actually resets or samples congestion, so
-    /// fixed-worker copies incur zero netlink work.
+    /// Register an SSH client TCP socket handle for Linux `sock_diag`
+    /// congestion sampling. Multiple workers sharing one `ControlMaster`
+    /// deduplicate onto the same underlying socket entry. Both pending child
+    /// PID resolution and netlink initialization are deferred until the
+    /// background auto-tuner actually resets or samples congestion, so
+    /// startup, control-only operations, and fixed-worker copies incur zero
+    /// `/proc`, `pidfd`, or netlink work.
     pub(crate) fn register_ssh_socket(
         &self,
         worker_id: usize,
-        socket: std::sync::Weak<crate::conn::SshTcpSocket>,
+        socket: std::sync::Weak<crate::conn::SshSocketHandle>,
     ) {
         let Some(handle) = socket.upgrade() else {
             return;
         };
-        let key = *handle;
+        let resolved = handle.resolved_socket();
+        if matches!(resolved, Some(None)) {
+            return;
+        }
+        let key = resolved.flatten();
         let ptr = socket.as_ptr();
         let mut state = self.tcp_congestion.state.lock().unwrap();
         if state.ssh_diag_unsupported {
@@ -919,7 +975,7 @@ impl Observations {
         if let Some(existing) = state
             .ssh_sockets
             .iter_mut()
-            .find(|entry| entry.socket == key)
+            .find(|entry| entry.handle.ptr_eq(&socket) || (key.is_some() && entry.socket == key))
         {
             if let Some(owner) = existing
                 .owners
@@ -932,6 +988,7 @@ impl Observations {
             }
         } else {
             state.ssh_sockets.push(TrackedSshSocket {
+                handle: socket.clone(),
                 socket: key,
                 owners: vec![(worker_id, socket)],
                 previous: None,
@@ -942,12 +999,38 @@ impl Observations {
             .store(!state.ssh_sockets.is_empty(), Ordering::Release);
     }
 
+    /// Resolve any pending child-PID SSH socket handles outside
+    /// `tcp_congestion.state` so `SshSocketHandle`'s lock is never nested
+    /// inside the tracker lock.
+    fn resolve_pending_ssh_sockets(&self) {
+        if !self.tracks_ssh_sockets() {
+            return;
+        }
+        let pending: Vec<std::sync::Arc<crate::conn::SshSocketHandle>> = {
+            let state = self.tcp_congestion.state.lock().unwrap();
+            if state.ssh_diag_unsupported {
+                return;
+            }
+            state
+                .ssh_sockets
+                .iter()
+                .filter(|entry| entry.socket.is_none())
+                .filter_map(|entry| entry.handle.upgrade())
+                .filter(|handle| handle.is_pending())
+                .collect()
+        };
+        for handle in pending {
+            let _ = handle.resolve();
+        }
+    }
+
     /// Advance per-socket counter baselines so the next congestion snapshot
     /// covers only the newly opened measurement window.
     pub(crate) fn reset_congestion_window(&self) {
         if !self.tracks_tcp_sockets() && !self.tracks_ssh_sockets() {
             return;
         }
+        self.resolve_pending_ssh_sockets();
         let mut state = self.tcp_congestion.state.lock().unwrap();
         if !state.sockets.is_empty() {
             state.sockets.retain_mut(|entry| {
@@ -1000,6 +1083,7 @@ impl Observations {
         if !self.tracks_tcp_sockets() && !self.tracks_ssh_sockets() {
             return None;
         }
+        self.resolve_pending_ssh_sockets();
         let mut state = self.tcp_congestion.state.lock().unwrap();
         let mut samples = Vec::new();
         if !state.sockets.is_empty() {
@@ -1742,8 +1826,8 @@ mod tests {
         };
 
         let observations = Observations::default();
-        let owner0 = Arc::new(resolved);
-        let owner1 = Arc::new(resolved);
+        let owner0 = Arc::new(crate::conn::SshSocketHandle::resolved(resolved));
+        let owner1 = Arc::new(crate::conn::SshSocketHandle::resolved(resolved));
         observations.register_ssh_socket(0, Arc::downgrade(&owner0));
         observations.register_ssh_socket(1, Arc::downgrade(&owner1));
 
