@@ -7320,6 +7320,33 @@ fn named_directories_share_requests_in_every_form() {
     }
 }
 
+/// A condition sees each named directory under its own name.
+#[test]
+fn a_condition_tells_named_directories_apart() {
+    let t = Tmp::new();
+    for name in ["a", "b", "c"] {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+        fs::set_permissions(
+            t.path(&format!("src/{name}")),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--copy-metadata=permissions"])
+        .args(["--copy-if", "src.path = 'b'"])
+        .args(["a", "b", "c"].map(|name| t.path(&format!("src/{name}"))))
+        .args(["--into", &t.s("dst")])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    // The others get the mode of any new directory.
+    fs::create_dir(t.path("plain")).unwrap();
+    let mode = |name: &str| fs::metadata(t.path(name)).unwrap().mode() & 0o777;
+    assert_eq!(mode("dst/b"), 0o700);
+    assert_eq!(["dst/a", "dst/c"].map(mode), [mode("plain"); 2]);
+}
+
 /// Names that a server could take for another one go together with the rest.
 #[cfg(debug_assertions)]
 #[test]
