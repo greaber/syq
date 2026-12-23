@@ -43,6 +43,9 @@ pub(super) struct State {
     pub(super) read: u64,
     pub(super) reported: u64,
     pub(super) reader_gone: bool,
+    /// Both ends are done, and the other one has everything written.
+    #[cfg(test)]
+    pub(super) confirmed: bool,
     /// The connection is to end with what is still on its way.
     pub(super) aborted: bool,
     /// Reads that still wait then fail.
@@ -77,6 +80,8 @@ impl Shared {
                 read: 0,
                 reported: 0,
                 reader_gone: false,
+                #[cfg(test)]
+                confirmed: false,
                 aborted: false,
                 deadline: None,
                 failed: None,
@@ -403,24 +408,24 @@ impl Drop for Writer {
 mod tests {
     use super::super::socket;
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn a_late_wake_up_ends_one_wait_only() {
         let mailbox = Mailbox::new().unwrap();
-        let wait = || {
-            let started = Instant::now();
+        let is_woken = || {
+            let mut woken = false;
             mailbox.wait(|waker, idle| {
                 assert!(idle);
                 let mut watched = [waker];
                 socket::wait(&mut watched, 30 * super::super::MILLISECOND);
-                watched[0].revents != 0
+                woken = watched[0].revents != 0;
+                woken
             });
-            started.elapsed()
+            woken
         };
         // Whoever meant to end an earlier wait only gets to it now.
         mailbox.waker.wake();
-        assert!(wait() < Duration::from_millis(25));
-        assert!(wait() >= Duration::from_millis(25));
+        assert!(is_woken());
+        assert!(!is_woken());
     }
 }

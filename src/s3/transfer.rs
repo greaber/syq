@@ -1168,6 +1168,11 @@ impl Engine {
                             }
                             error
                         });
+                        if let (Err(_), Some(lost)) = (&result, dst.root.destination_lost()) {
+                            // Nor can any other object be written.
+                            engine.cancel();
+                            return Err(lost);
+                        }
                         if job.kind == ObjectKind::Dir && result.is_ok() {
                             dirs.settle_marker(&job.path)?;
                         }
@@ -1230,7 +1235,14 @@ impl Engine {
                 }
                 Ok::<_, anyhow::Error>(())
             }
-            .await;
+            .await
+            // What was cancelled may have ended first.
+            .map_err(|error| {
+                let lost = destination.root.destination_lost();
+                lost.map_or(error, |lost| {
+                    lost.context("create the destination directory")
+                })
+            });
             let finished = self
                 .finish_directories(
                     &destination,
