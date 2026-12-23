@@ -311,6 +311,9 @@ fn a_comparison_reads_a_large_object_in_ranges() {
     assert_eq!(compare(&down), twice);
     assert!(std::fs::read(&file).unwrap() == data);
     assert_eq!(compare(&down), ranges);
+    // One after the other, ranges would only take longer.
+    let one = ["--performance-tuning", "s3-parts-per-object=1"];
+    assert_eq!(compare(&[&one[..], &down].concat()), [None]);
 }
 
 /// Parts from slow storage are read ahead of their requests, a few at a time.

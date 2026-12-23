@@ -4993,7 +4993,8 @@ impl Engine {
     ) -> Result<(String, Option<SingleBody>)> {
         // The hash of any range that starts at a whole MiB fits in the tree.
         let range = self.part_size(object.size).next_multiple_of(1 << 20);
-        if algorithm == HashAlgorithm::Blake3 && object.size > range {
+        let at_once = self.part_workers().min(self.tuning.request_capacity());
+        if algorithm == HashAlgorithm::Blake3 && object.size > range && at_once > 1 {
             return Ok((self.blake3_in_ranges(object, range).await?, None));
         }
         let mut slot = self.tuning.requests.acquire().await;

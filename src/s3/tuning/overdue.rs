@@ -524,6 +524,7 @@ impl Permit {
 }
 
 /// One attempt at a request, which reports what it moves if it is a long one.
+#[derive(Default)]
 pub(in crate::s3) struct Attempt(Option<Followed>);
 struct Followed {
     budget: Arc<Budget>,

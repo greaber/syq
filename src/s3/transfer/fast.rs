@@ -675,7 +675,14 @@ impl Engine {
             let mut next_check = Duration::from_secs(1);
             let attempt_offset = offset + done;
             let attempt_length = length - done;
-            let following = slot.attempt(false, length, done);
+            // How fast a comparison reads says nothing about the requests of the
+            // copy, which may be uploads.
+            let following = match &output {
+                DownloadSink::Nowhere => tuning::Attempt::default(),
+                DownloadSink::Writer(_) | DownloadSink::Memory(_) => {
+                    slot.attempt(false, length, done)
+                }
+            };
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
