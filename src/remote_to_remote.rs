@@ -2917,10 +2917,11 @@ fn run_coordinated(
         .args(options)
         .args(["-l", &copy.login, "--", source, "syq"]);
     let connections = crate::ssh_connect::Connections::default();
+    let ending = crate::process::termination::is_terminating;
     let status = loop {
         attempt += 1;
         let offered = connections.offer(&login, &[], None, &|| false);
-        let mut child = connections.start(offered, &mut login, &|| false, |command| {
+        let mut child = connections.start(offered, &mut login, &ending, |command| {
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

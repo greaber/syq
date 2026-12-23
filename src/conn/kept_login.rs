@@ -63,6 +63,9 @@ struct State {
     made: Duration,
     /// Another command's login did not work, so this one makes its own.
     own_only: bool,
+    /// The `key` of this command's login that ended, if the next one like it
+    /// can stay.
+    ended: Option<String>,
 }
 
 impl KeptLogin {
@@ -96,6 +99,24 @@ impl KeptLogin {
         state.key = key;
         state.made = taken.as_ref().map_or_else(now, |login| login.made);
         taken.is_some()
+    }
+
+    /// This command makes a login for `key` that ends with what it is for.
+    pub(super) fn note(&self, key: Option<String>) {
+        self.state().ended = key;
+    }
+
+    /// Whether the login for `key` that this command makes now is like the
+    /// one in `note`. Then it can stay.
+    pub(super) fn keep_if_noted(&self, key: impl FnOnce() -> Option<String>) -> bool {
+        let Some(ended) = self.state().ended.take() else {
+            return false;
+        };
+        let key = key().filter(|key| *key == ended);
+        let mut state = self.state();
+        state.made = now();
+        state.key = key;
+        state.key.is_some()
     }
 
     fn claim(&self, key: &str, socket: &Path) -> Option<Waiting> {
@@ -360,11 +381,14 @@ fn can_outlast_command(rsh: &[String], config: &str, variables: &[(String, Strin
         "identityagent",
         "identityfile",
         "pkcs11provider",
-        "revokedhostkeys",
         "securitykeyprovider",
         "xauthlocation",
     ];
-    const FILES: &[&str] = &["globalknownhostsfile", "userknownhostsfile"];
+    const FILES: &[&str] = &[
+        "globalknownhostsfile",
+        "revokedhostkeys",
+        "userknownhostsfile",
+    ];
     // Where a `%` in it leads, only ssh knows.
     let absolute =
         |path: &str| (path.starts_with('/') || path.starts_with("~/")) && !path.contains('%');
@@ -375,9 +399,11 @@ fn can_outlast_command(rsh: &[String], config: &str, variables: &[(String, Strin
         "securitykeyprovider" => {
             value == "internal" || value.strip_prefix('$') == Some(SECURITY_KEYS)
         }
-        "identityfile" | "pkcs11provider" | "globalknownhostsfile" | "userknownhostsfile" => {
-            value == "none"
-        }
+        "identityfile"
+        | "pkcs11provider"
+        | "revokedhostkeys"
+        | "globalknownhostsfile"
+        | "userknownhostsfile" => value == "none",
         _ => false,
     };
     (program.starts_with('/') || !program.contains('/'))
@@ -628,7 +654,86 @@ sendenv LANG
         assert_ne!(key(&words("/bin/ssh"), "alias", CONFIG), Some(ssh));
     }
 
-    /// Whatever this system's ssh prints by default.
+    /// What OpenSSH 10.6 prints without a configuration, except its lists of
+    /// algorithms. It names more settings that are not set than older ones.
+    const DEFAULTS: &str = "host example.invalid
+user alice
+hostname example.invalid
+port 22
+addressfamily any
+batchmode no
+canonicalizefallbacklocal yes
+canonicalizehostname false
+checkhostip no
+compression no
+controlmaster false
+enablesshkeysign no
+clearallforwardings no
+exitonforwardfailure no
+fingerprinthash SHA256
+forwardx11 no
+forwardx11trusted yes
+gatewayports no
+hashknownhosts no
+hostbasedauthentication no
+identitiesonly no
+kbdinteractiveauthentication yes
+nohostauthenticationforlocalhost no
+passwordauthentication yes
+permitlocalcommand no
+proxyusefdpass no
+pubkeyauthentication true
+requesttty auto
+sessiontype default
+stdinnull no
+forkafterauthentication no
+streamlocalbindunlink no
+stricthostkeychecking ask
+tcpkeepalive true
+tunnel false
+verifyhostkeydns false
+visualhostkey no
+updatehostkeys true
+enableescapecommandline no
+warnweakcrypto yes
+canonicalizemaxdots 1
+connectionattempts 1
+forwardx11timeout 1200
+numberofpasswordprompts 3
+serveralivecountmax 3
+serveraliveinterval 0
+requiredrsasize 1024
+obscurekeystroketiming yes
+loglevel INFO
+securitykeyprovider internal
+xauthlocation /usr/bin/xauth
+identityfile ~/.ssh/id_rsa
+identityfile ~/.ssh/id_ecdsa
+identityfile ~/.ssh/id_ecdsa_sk
+identityfile ~/.ssh/id_ed25519
+identityfile ~/.ssh/id_ed25519_sk
+identityfile ~/.ssh/id_mldsa44_ed25519
+canonicaldomains none
+globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2
+userknownhostsfile /home/alice/.ssh/known_hosts /home/alice/.ssh/known_hosts2
+revokedhostkeys none
+logverbose none
+channeltimeout none
+permitremoteopen any
+addkeystoagent false
+forwardagent no
+connecttimeout none
+tunneldevice any:any
+canonicalizepermittedcnames none
+controlpersist no
+escapechar ~
+ipqos ef cs0
+rekeylimit 0 0
+streamlocalbindmask 0177
+syslogfacility USER
+";
+
+    /// Also whatever this system's ssh prints by default.
     #[test]
     fn a_login_with_default_settings_is_kept() {
         let output = Command::new("ssh")
@@ -639,10 +744,12 @@ sendenv LANG
         assert!(output.status.success(), "{output:?}");
         let config = String::from_utf8(output.stdout).unwrap();
         let path = [("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-        assert!(
-            can_outlast_command(&words("ssh"), &config, &path),
-            "{config}"
-        );
+        for config in [DEFAULTS, &config] {
+            assert!(
+                can_outlast_command(&words("ssh"), config, &path),
+                "{config}"
+            );
+        }
     }
 
     #[test]
@@ -667,6 +774,8 @@ sendenv LANG
             "securitykeyprovider $SSH_SK_PROVIDER",
             "identityfile none",
             "identityagent none",
+            "revokedhostkeys none",
+            "revokedhostkeys /etc/ssh/revoked /etc/ssh/more",
             "userknownhostsfile none",
         ] {
             assert!(kept("ssh", line, none), "{line}");
@@ -703,7 +812,6 @@ sendenv LANG
             "identityagent internal",
             "certificatefile SSH_AUTH_SOCK",
             "certificatefile none",
-            "revokedhostkeys none",
             "userknownhostsfile /known_hosts none",
             "securitykeyprovider no",
             "identityfile /keys/${KEY}",
@@ -711,6 +819,7 @@ sendenv LANG
             "certificatefile key-cert.pub",
             "userknownhostsfile /known_hosts known_hosts",
             "revokedhostkeys revoked",
+            "revokedhostkeys /etc/ssh/revoked revoked",
             "knownhostscommand /bin/keys %H",
             "forwardagent agent.sock",
             "loglevel DEBUG",

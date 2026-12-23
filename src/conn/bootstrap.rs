@@ -42,24 +42,40 @@ impl RemoteSpec {
 
     /// The connection for a command that looks for the helper or installs it.
     /// That is the login that found the helper missing, if it is still open.
-    /// Otherwise the first such command's login stays open for what follows,
-    /// if it may.
+    /// If it was to end then, and this command's is like it, this one stays
+    /// open for what follows.
     fn setup_connection(&self, command: &str) -> SshConnection {
-        let Some(mux) = &self.ssh_multiplexer else {
+        let mux = self.ssh_multiplexer.as_ref();
+        // Everything on an approved login goes to its socket anyway.
+        let Some(mux) = mux.filter(|mux| !mux.existing_only) else {
             return SshConnection::Independent;
         };
-        if crate::persistence::socket_is_ready(&mux.path).unwrap_or(false) {
+        if crate::persistence::socket_is_ready(&mux.path).unwrap_or(true) {
             return SshConnection::Worker;
         }
-        if mux.kept.is_none() {
-            return SshConnection::Independent;
-        }
-        let mut login = self.ssh_command(SshConnection::Control, false);
-        login.arg(command);
-        if self.take_login(&login, None) {
-            SshConnection::Worker
-        } else {
+        let key = || {
+            let mut login = self.ssh_command(SshConnection::Control, false);
+            login.arg(command);
+            self.login_key(&login, None)
+        };
+        if mux
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.keep_if_noted(key))
+        {
             SshConnection::Control
+        } else {
+            SshConnection::Independent
+        }
+    }
+
+    /// The login that setup shares may have ended just then. What follows makes
+    /// another one.
+    fn forget_shared_login(&self) {
+        // Or a signal has ended ssh, and is about to end syq.
+        crate::process::termination::wait_if_terminating();
+        if let Some(mux) = &self.ssh_multiplexer {
+            mux.forget_login();
         }
     }
 
@@ -89,8 +105,8 @@ impl RemoteSpec {
         let run = |connection| capture(self.start_setup(command, connection, stdin)?, input);
         let connection = self.setup_connection(command);
         let out = run(connection)?;
-        // The login that it shares may have ended just then.
         if connection == SshConnection::Worker && out.status.code() == Some(SSH_FAILED) {
+            self.forget_shared_login();
             return run(SshConnection::Independent);
         }
         Ok(out)
@@ -225,12 +241,20 @@ impl RemoteSpec {
         self.upload_helper(bootstrap.target, &binary)
     }
 
-    pub(super) fn try_remote_download(&self, target: Target) -> Result<RemoteDownloadOutcome> {
+    fn try_remote_download(&self, target: Target) -> Result<RemoteDownloadOutcome> {
         let script = remote_helper::download_script(target);
         let command = format!("sh -c {}", shell_words::quote(&script));
-        let connection = self.setup_connection(&command);
+        self.remote_download(target, &command, self.setup_connection(&command))
+    }
+
+    fn remote_download(
+        &self,
+        target: Target,
+        command: &str,
+        connection: SshConnection,
+    ) -> Result<RemoteDownloadOutcome> {
         let mut child = self
-            .start_setup(&command, connection, Stdio::piped)
+            .start_setup(command, connection, Stdio::piped)
             .with_context(|| format!("start helper download on {}", self.label()))?;
         let mut stdin = child
             .stdin
@@ -351,9 +375,15 @@ impl RemoteSpec {
                     helper,
                 })
             }
-            // As in `run_setup`: the upload then makes its own login.
-            Some(SSH_FAILED) if connection == SshConnection::Worker => {
-                Ok(RemoteDownloadOutcome::Fallback { detail, helper })
+            // As in `run_setup`, unless the server has reported something.
+            // This server may be the only one that can reach the release.
+            Some(SSH_FAILED)
+                if connection == SshConnection::Worker
+                    && helper.is_none()
+                    && integrity_warning.is_none() =>
+            {
+                self.forget_shared_login();
+                self.remote_download(target, command, SshConnection::Independent)
             }
             Some(remote_helper::REMOTE_DOWNLOAD_INTEGRITY_EXIT) => match integrity_warning {
                 Some(warning) => Ok(RemoteDownloadOutcome::Integrity { warning, helper }),

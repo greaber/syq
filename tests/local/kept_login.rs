@@ -28,8 +28,11 @@ root = os.environ['FAKE_ROOT']
 if '-G' in words:
     print('proxycommand', options.get('ProxyCommand', 'none'))
     print('proxyusefdpass', options.get('ProxyUseFdpass', 'no'))
-    print('controlpath', control)
+    print('controlpath', control or 'none')
     print('controlmaster', {'yes': 'true', 'no': 'false'}.get(options.get('ControlMaster'), 'auto'))
+    # As with `Match command`.
+    if 'syq-helper-target' in arguments[-1] and os.path.exists(root + '/setup-config'):
+        print(open(root + '/setup-config').read())
     print(open(root + '/config').read())
     for at, word in enumerate(words):
         if word == '-i':
@@ -100,9 +103,15 @@ elif master == 'yes':
                 if time.monotonic() > until or not os.path.exists(root + '/config'):
                     os._exit(0)
                 continue
+            except OSError:
+                # On macOS, a client that is gone already.
+                continue
             connection.settimeout(None)
             until = time.monotonic() + int(persist)
-            request = connection.recv(64)
+            try:
+                request = connection.recv(64)
+            except OSError:
+                continue
             try:
                 answer = open(root + '/answers').read()
             except FileNotFoundError:
@@ -194,6 +203,15 @@ stricthostkeychecking accept-new",
                 .args(["--to", "server", "--as"])
                 .arg(self.t.path("copy"));
             set(syq);
+        })
+    }
+
+    fn copy_between_servers(&self) -> Vec<String> {
+        self.log(|syq| {
+            syq.args(["--peer-auth", "own-credentials", "--from", "one"])
+                .arg(self.t.path("source"))
+                .args(["--to", "two", "--as"])
+                .arg(self.t.path("copy"));
         })
     }
 
@@ -382,16 +400,19 @@ fn installing_the_helper_takes_no_login_of_its_own() {
 #[test]
 fn a_copy_between_servers_installs_the_helper_on_one_login() {
     let server = Server::new();
-    let between = || {
-        server.log(|syq| {
-            syq.args(["--peer-auth", "own-credentials", "--from", "one"])
-                .arg(server.t.path("source"))
-                .args(["--to", "two", "--as"])
-                .arg(server.t.path("copy"));
-        })
-    };
+    let between = || server.copy_between_servers();
     assert_eq!(between(), [OWN, KEPT, "joins", "joins", "another login"]);
     assert_eq!(between(), [OWN, "another login"]);
+}
+
+#[test]
+fn a_copy_between_servers_uses_no_login_that_setup_made_with_other_settings() {
+    let server = Server::new();
+    write(&server.t.path("setup-config"), b"user installer");
+    let log = server.copy_between_servers();
+    let setup = ["another login", "another login"];
+    let copy = [OWN, "another login"];
+    assert_eq!(log, [&[OWN][..], &setup, &copy].concat());
 }
 
 #[test]
@@ -399,8 +420,8 @@ fn installing_the_helper_goes_on_without_a_login_that_is_ending() {
     let server = Server::new();
     write(&server.t.path("answers"), b"ending");
     let log = server.copy_with_managed_helper(|_| ());
-    let looks = ["finds the login ending", "another login"];
-    assert_eq!(log, [&[KEPT][..], &looks, &["joins", "joins"]].concat());
+    let setup = ["finds the login ending", "another login", "another login"];
+    assert_eq!(log, [&[KEPT][..], &setup, &[KEPT]].concat());
 }
 
 /// ssh then connects itself, to ask about the key.
