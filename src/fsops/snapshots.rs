@@ -299,6 +299,7 @@ impl FsOps {
         file: &SnapshotLookup,
         nearby: &mut Nearby,
     ) -> Result<SnapshotReply> {
+        self.stop.check()?;
         let SnapshotLookup {
             path,
             plan,
