@@ -31,6 +31,9 @@
 //!   longer, there is room for more, as the connections may have seemed to cost more than
 //!   they do. Then the limit goes on by a quarter at a time. On a full path, or from a busy
 //!   service, answers take longer.
+//! - The service may also have become a little slower since the first ones. So if they have
+//!   taken longer for some time, the limit goes back by such a step for a look. On a full
+//!   path, answers take less then. Otherwise, this is how long a usual one takes now.
 //!
 //! The usual measurements go on from there if the connections do not tell, and once answers
 //! take much longer than all this explains. They need many answers for each step, and lost
@@ -107,6 +110,11 @@ pub(super) struct Opening {
     more: f64,
     /// How many times in a row answers have taken much longer than all this explains.
     over: usize,
+    /// How many times in a row they have taken a little longer, after how many the limit goes
+    /// a step back for a look, and what it was before and how long half of them took then.
+    longer: usize,
+    patience: usize,
+    back: Option<(usize, f64)>,
 }
 /// The checks of a batch, or its uploads.
 #[derive(Debug)]
@@ -128,57 +136,46 @@ impl Default for Kind {
     }
 }
 /// So many requests that are sent one after another.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Group {
-    size: usize,
     number: usize,
-    /// When each was sent, and how long it took once it is done. One that failed leaves a
-    /// gap for the next one.
-    sent: Vec<(Instant, Option<f64>)>,
-    gaps: Vec<usize>,
+    /// When each was sent, and how long it took once it is done. A place is empty until one
+    /// is sent, and again if it failed.
+    sent: Vec<Option<(Instant, Option<f64>)>>,
 }
 impl Group {
     fn new(size: usize, number: usize) -> Self {
-        Self {
-            size,
-            number,
-            sent: Vec::new(),
-            gaps: Vec::new(),
-        }
+        let sent = vec![None; size];
+        Self { number, sent }
     }
-    /// One is sent at `at`. Returns its place if there is one.
-    fn send(&mut self, at: Instant) -> Option<usize> {
-        let place = self.gaps.pop().unwrap_or(self.sent.len());
-        match self.sent.get_mut(place) {
-            Some(gap) => *gap = (at, None),
-            None if place < self.size => self.sent.push((at, None)),
-            None => return None,
-        }
-        Some(place)
+    /// One is sent at `at`. Returns the number of the group and its place if there is one.
+    fn send(&mut self, at: Instant) -> Option<(usize, usize)> {
+        let place = self.sent.iter().position(Option::is_none)?;
+        self.sent[place] = Some((at, None));
+        Some((self.number, place))
     }
-    /// The one at `place` `took` so long until `now`, or it failed.
-    fn answered(&mut self, place: usize, now: Instant, took: Option<f64>) {
-        match took {
-            Some(_) => self.sent[place].1 = took,
-            // It tells nothing about the others.
-            None => {
-                self.sent[place].0 = now;
-                self.gaps.push(place);
-            }
+    /// One that was sent `took` so long, or it failed, which tells nothing about the others.
+    /// It may belong to an earlier group.
+    fn answered(&mut self, sent: Option<(usize, usize)>, took: Option<f64>) {
+        if let Some((_, place)) = sent.filter(|(number, _)| *number == self.number) {
+            let sent = &mut self.sent[place];
+            *sent = sent.and_then(|(at, _)| Some((at, Some(took?))));
         }
     }
     /// How long half of them take at most, and whether that is known. If not, they take
     /// longer.
     fn half(&self, now: Instant) -> (f64, bool) {
-        let took = |(sent, took): &(Instant, Option<f64>)| {
-            let waits = (now - *sent).as_secs_f64();
-            (took.unwrap_or(waits), took.is_some())
+        let took = |sent: &Option<(Instant, Option<f64>)>| match sent {
+            // It may take no time.
+            None => (0.0, false),
+            Some((_, Some(took))) => (*took, true),
+            Some((at, None)) => ((now - *at).as_secs_f64(), false),
         };
         let mut took: Vec<_> = self.sent.iter().map(took).collect();
-        took.resize(self.size, (0.0, false));
         took.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        took.truncate(self.size / 2 + 1);
-        (took[self.size / 2].0, took.iter().all(|(_, known)| *known))
+        took.truncate(took.len() / 2 + 1);
+        let half = took.last().map_or(0.0, |(took, _)| *took);
+        (half, took.iter().all(|(_, known)| *known))
     }
 }
 /// When a request was sent, whether it checks a file, and its places in the groups that there
@@ -187,9 +184,8 @@ impl Group {
 pub(super) struct Sent {
     at: Instant,
     checks: bool,
-    first: Option<usize>,
-    last: Option<usize>,
-    number: usize,
+    first: Option<(usize, usize)>,
+    last: Option<(usize, usize)>,
 }
 impl Opening {
     /// Upload `files` of `size` bytes on average, as far as they are not there yet, to a
@@ -208,6 +204,9 @@ impl Opening {
             shown: 0.0,
             more: 1.0,
             over: 0,
+            longer: 0,
+            patience: 4,
+            back: None,
         }
     }
     fn kind(&mut self, checks: bool) -> &mut Kind {
@@ -252,8 +251,21 @@ impl Opening {
             self.look_anew();
             return start.clamp(before, FAR_SMALL_REQUESTS).min(most);
         };
+        let checks = part < FEW;
+        if let Some((limit, took)) = self.back {
+            let kind = self.kind(checks);
+            let (takes, true) = kind.last.half(now) else {
+                return before;
+            };
+            // Those did not wait in line if a few less do not take less. It is the service.
+            if takes >= (1.0 - VARIES) * took {
+                kind.first = kind.last.clone();
+            }
+            (self.back, self.shown) = (None, self.shown.max(limit as f64));
+            self.look_anew();
+        }
         // A new connection takes two round trips to open.
-        let ends = match part < FEW {
+        let ends = match checks {
             true => &self.checks,
             false => &self.uploads,
         };
@@ -297,6 +309,14 @@ impl Opening {
             if took <= (1.0 + VARIES) * usual {
                 self.shown = self.shown.max(MORE * limit);
                 self.more = self.more.max(MORE * limit / fit);
+                self.longer = 0;
+                return before;
+            }
+            self.longer += 1;
+            if self.longer == self.patience {
+                (self.longer, self.patience) = (0, 2 * self.patience);
+                self.back = Some((before, took));
+                return ((limit / MORE) as usize).max(1);
             }
         }
         before
@@ -318,7 +338,6 @@ impl Opening {
             checks,
             first: kind.first.send(at),
             last: kind.last.send(at),
-            number: kind.last.number,
         }
     }
     /// One that was `sent` before is `done` at `now`, or has failed.
@@ -326,15 +345,8 @@ impl Opening {
         let took = done.then(|| (now - sent.at).as_secs_f64());
         let kind = self.kind(sent.checks);
         kind.done += usize::from(done);
-        let current = sent.number == kind.last.number;
-        for (group, place) in [
-            (&mut kind.first, sent.first),
-            (&mut kind.last, sent.last.filter(|_| current)),
-        ] {
-            if let Some(place) = place {
-                group.answered(place, now, took);
-            }
-        }
+        kind.first.answered(sent.first, took);
+        kind.last.answered(sent.last, took);
     }
 }
 

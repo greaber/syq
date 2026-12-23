@@ -296,6 +296,17 @@ async fn long_copies_recover_from_a_wrong_start() {
         let took = open(files, FREE, 4.0 * COST).await;
         assert!(took <= most * best, "{files}: {took} {best}");
     }
+    // Or if the service becomes a little slower early on, which looks like a full path.
+    for (later, most) in [(0.02, 1.5), (0.03, 1.6)] {
+        let service = Service {
+            later: Some((100, later)),
+            ..FREE
+        };
+        let budget = new_budget(Some(2048), None);
+        let best = upload(&budget, 30_000, service).await;
+        let took = open(30_000, service, 3.0 * COST).await;
+        assert!(took <= most * best, "{later}: {took} {best}");
+    }
     // Also on a slow path, where fewer seem to fit than start.
     let service = Service {
         cost: 0.00036,
@@ -353,8 +364,8 @@ fn opens(budget: &Budget) -> bool {
 }
 /// As if all requests of a group had taken so many seconds, or some of them.
 fn took(group: &mut Group, at: Instant, seconds: &[f64]) {
-    let all = seconds.iter().cycle().take(group.size);
-    group.sent = all.map(|seconds| (at, Some(*seconds))).collect();
+    let all = seconds.iter().cycle().take(group.sent.len());
+    group.sent = all.map(|seconds| Some((at, Some(*seconds)))).collect();
 }
 /// Each request takes 100 us, so 1,100 fit into a round trip. A new connection takes as long.
 fn batch() -> Opening {
@@ -409,7 +420,8 @@ async fn the_number_of_tiny_uploads_grows_only_while_it_may() {
     let last = |budget: &Budget| {
         let state = budget.state.lock().unwrap();
         let opening = state.control.as_ref().unwrap().opening.as_ref();
-        opening.unwrap().uploads.last.sent.len()
+        let last = &opening.unwrap().uploads.last;
+        last.sent.iter().flatten().count()
     };
     let answered = |budget: &Budget| {
         for sent in Vec::from_iter((0..99).map(|_| budget.sends(false))) {
@@ -511,7 +523,7 @@ fn the_number_follows_from_what_is_left_and_the_first_answers() {
         took(&mut opening.uploads.first, began, &[0.1]);
         took(&mut opening.uploads.last, began, &[0.1]);
         let start = opening.next(began, (LEAST, began, most), told(path, cost));
-        assert!(opening.uploads.last.sent.is_empty());
+        assert!(opening.uploads.last.sent.iter().all(Option::is_none));
         start
     };
     let known = [None, Some(0.01), Some(0.0005)];
@@ -740,10 +752,54 @@ fn the_number_goes_back_after_other_requests() {
     assert_eq!(next, 250);
 }
 
+/// If answers take a little longer for some time, a path is full, or the service has become
+/// slower. With a few less in flight, only the former ones take less.
+#[test]
+fn a_step_back_tells_how_long_a_usual_one_takes_now() {
+    let mut opening = Opening::new(100_000, 1000, Duration::from_millis(40));
+    let began = opening.began;
+    opening.next(began, (LEAST, began, 4096), told(0.0002, 0.0002));
+    took(&mut opening.uploads.first, began, &[0.04]);
+    let now = began + Duration::from_secs(1);
+    // Half of the last ones take so many times as long as the first ones.
+    let look = |opening: &mut Opening, limit, times: f64| {
+        took(&mut opening.uploads.last, began, &[0.04 * times]);
+        opening.next(now, (limit, began, 4096), None)
+    };
+    // As many as fit are in flight. The limit goes a step back when that is so four times in
+    // a row.
+    let longer = |opening: &mut Opening, limit, looks| {
+        let limits = (0..looks).map(|_| look(opening, limit, 1.2));
+        limits.collect::<Vec<_>>()
+    };
+    assert_eq!(longer(&mut opening, 200, 4), [200, 200, 200, 160]);
+    // It waits for the answers to those. They take less, so the path is full. The limit goes
+    // on again, no faster than at first.
+    assert_eq!(opening.next(now, (160, began, 4096), None), 160);
+    assert_eq!(look(&mut opening, 160, 1.0), 185);
+    assert_eq!(opening.next(now, (185, began, 4096), None), 200);
+    assert_eq!(opening.uploads.first.half(now), (0.04, true));
+    // It takes twice as many until the next time. Now they take no less.
+    assert_eq!(longer(&mut opening, 200, 8)[6..], [200, 160]);
+    assert_eq!(look(&mut opening, 160, 1.15), 185);
+    let steps = (0..9).fold(185, |limit, _| {
+        opening.next(now, (limit, began, 4096), None)
+    });
+    assert_eq!(steps, 229);
+    // One is always allowed.
+    let mut opening = Opening::new(100_000, 1000, Duration::from_millis(40));
+    opening.next(began, (1, began, 1), told(0.0002, 0.0002));
+    took(&mut opening.uploads.first, began, &[0.04]);
+    for _ in 0..9 {
+        took(&mut opening.uploads.last, began, &[0.05]);
+        assert_eq!(opening.next(now, (1, began, 1), None), 1);
+    }
+}
+
 /// It is known how long half of a group take at most once no other one can take less.
 #[test]
 fn half_of_a_group_tell_how_long_its_requests_take() {
-    let mut group = Group::new(4, 0);
+    let mut group = Group::new(4, 7);
     let start = Instant::now();
     let at = |millis| start + Duration::from_millis(millis);
     let half = |group: &Group, millis| {
@@ -751,22 +807,27 @@ fn half_of_a_group_tell_how_long_its_requests_take() {
         ((took * 1e3).round(), known)
     };
     // Those that have yet to be sent may take no time.
-    assert_eq!(group.send(at(0)), Some(0));
+    assert_eq!(group.send(at(0)), Some((7, 0)));
     assert_eq!(half(&group, 90), (0.0, false));
-    assert_eq!(group.send(at(0)), Some(1));
+    assert_eq!(group.send(at(0)), Some((7, 1)));
     // The others may take longer than it is since they were sent.
-    assert_eq!((group.send(at(50)), group.send(at(60))), (Some(2), Some(3)));
-    assert_eq!(group.send(at(60)), None);
+    let last = [50, 60, 60].map(|millis| group.send(at(millis)));
+    assert_eq!(last, [Some((7, 2)), Some((7, 3)), None]);
     assert_eq!(half(&group, 90), (90.0, false));
-    group.answered(0, at(100), Some(0.1));
-    group.answered(3, at(100), Some(0.04));
+    group.answered(Some((7, 0)), Some(0.1));
+    group.answered(Some((7, 3)), Some(0.04));
     assert_eq!(half(&group, 100), (100.0, false));
-    group.answered(2, at(130), Some(0.08));
+    // One of an earlier group does not count.
+    group.answered(Some((6, 2)), Some(0.08));
+    assert_eq!(half(&group, 100), (100.0, false));
+    group.answered(Some((7, 2)), Some(0.08));
     assert_eq!(half(&group, 130), (100.0, true));
-    // One that fails tells nothing. Another one takes its place.
-    group.answered(1, at(140), None);
+    // One that fails tells nothing, however long ago that was. Another one takes its place.
+    group.answered(Some((7, 1)), None);
     assert_eq!(half(&group, 150), (80.0, false));
-    assert_eq!((group.send(at(150)), group.send(at(150))), (Some(1), None));
+    assert_eq!(half(&group, 900), (80.0, false));
+    let last = [150, 150].map(|millis| group.send(at(millis)));
+    assert_eq!(last, [Some((7, 1)), None]);
     assert_eq!(half(&group, 300), (100.0, true));
 }
 
@@ -776,7 +837,10 @@ fn half_of_a_group_tell_how_long_its_requests_take() {
 fn answers_belong_to_their_groups() {
     let mut opening = Opening::new(1000, 1000, Duration::ZERO);
     let (at, now) = (opening.began, opening.began + Duration::from_secs(1));
-    let done = |group: &Group| group.sent.iter().filter(|(_, took)| took.is_some()).count();
+    let done = |group: &Group| {
+        let sent = group.sent.iter().flatten();
+        sent.filter(|(_, took)| took.is_some()).count()
+    };
     let sent = Vec::from_iter((0..LEAST + 1).map(|_| opening.sent(at, false)));
     let check = opening.sent(at, true);
     sent[1..]
@@ -794,5 +858,5 @@ fn answers_belong_to_their_groups() {
     opening.answered(now, check, true);
     let checks = &opening.checks;
     assert_eq!((checks.sent, checks.done), (1, 1));
-    assert_eq!((done(&checks.first), checks.last.sent.len()), (1, 0));
+    assert_eq!((done(&checks.first), done(&checks.last)), (1, 0));
 }
