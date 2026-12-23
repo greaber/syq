@@ -181,6 +181,13 @@ impl Drop for StageScope {
     }
 }
 
+/// What `FsOps::look_in_operator_directory` finds.
+pub(crate) enum FoundThere {
+    NoDirectory,
+    Nothing,
+    Something,
+}
+
 /// Compare at the decimal precision suggested by the destination timestamp.
 /// Trailing zeros may reflect either filesystem truncation or a round timestamp;
 /// this is the size/mtime shortcut, not a content verification.
@@ -2769,6 +2776,36 @@ impl FsOps {
             link_counts_trusted: profile.link_counts_trusted,
             // FAT has no hard links.
             inode_numbers_trusted: profile.link_counts_trusted && profile.hard_links,
+        })
+    }
+
+    /// Look at what the operator's directory at `path` holds, or whether it
+    /// holds `name`. An error if anything else is there, or if links on the
+    /// way are refused. `name` itself is not followed.
+    pub(crate) fn look_in_operator_directory(
+        path: &[u8],
+        name: Option<&[u8]>,
+        symlink_policy: OperatorSymlinkPolicy,
+    ) -> Result<FoundThere> {
+        let (selection, _) = select_operator_directory(path, true, symlink_policy)?;
+        if !selection.missing.is_empty() {
+            return Ok(FoundThere::NoDirectory);
+        }
+        let directory = selection.directory;
+        let empty = match name {
+            Some(name) => {
+                let name = RelativePath::new(name)?;
+                anyhow::ensure!(!name.is_empty(), "no name");
+                let found = Root::from_directory(directory)?.metadata_optional(&name)?;
+                found.is_none()
+            }
+            None => {
+                Self::selected_directory_empty(&directory).context("read the selected directory")?
+            }
+        };
+        Ok(match empty {
+            true => FoundThere::Nothing,
+            false => FoundThere::Something,
         })
     }
 
