@@ -1205,10 +1205,13 @@ impl Planner<'_> {
     ) -> Result<()> {
         let errors = self.applied(response, links.len())?;
         for (&(group, follower), error) in links.iter().zip(errors) {
-            if error.is_none() {
+            if self.opts.moving && error.is_none() {
                 // Its source was just the representative's (`same_source`).
                 let source = group.representative.source_identity();
-                super::source_removal::moved_file(self.progress, &follower.src, source);
+                let (path, found) = (follower.src.clone(), follower.destination);
+                let ends = || (follower.source.clone(), follower.dst.clone());
+                self.opts
+                    .moved_file(self.progress, path, ends, source, found);
             }
             if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);

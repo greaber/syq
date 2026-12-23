@@ -2115,6 +2115,248 @@ fn mv_moves_between_names_that_differ_in_case_where_case_counts() {
     assert!(!t.path("d/Sub").exists());
 }
 
+/// A server can be this very machine, or share its storage. A source can then be
+/// what the move finds at its destination: not a finished copy, but the only one.
+#[test]
+fn mv_keeps_what_a_server_shows_as_its_own_destination() {
+    use std::os::unix::fs::symlink;
+    type Make = fn(&Path);
+    let file: Make = |path| write(path, b"file");
+    let update = "--if-exists=update";
+    let cases = [
+        ("tree/file", file, update, "file"),
+        ("tree/file", file, "--in-place=update", "file"),
+        ("tree/file", file, "--hash-or-copy", "file"),
+        (
+            "tree/sub/file",
+            file,
+            "--if-exists=error-if-different",
+            "file",
+        ),
+        (
+            "tree/link",
+            |path| symlink("nowhere", path).unwrap(),
+            update,
+            "symlink",
+        ),
+        ("tree/pipe", mkfifo, update, "special file"),
+        (
+            "tree/empty",
+            |path| fs::create_dir(path).unwrap(),
+            update,
+            "directory",
+        ),
+    ];
+    for from_server in [false, true] {
+        for (name, make, option, kind) in cases {
+            let t = Tmp::new();
+            fs::create_dir(t.path("tree")).unwrap();
+            make(&t.path(name));
+            let (tree, here) = (t.s("tree"), t.s(""));
+            let ends = if from_server {
+                ["--from", "fake", "--src-dir", &tree, "--into", &here]
+            } else {
+                ["--src-dir", "tree", "--to", "fake", "--into", &here]
+            };
+            let args = [&["mv", "--copy-metadata=specials", option], &ends[..]].concat();
+            let output = remote_verb(&t, &args).run().unwrap();
+            let said = format!("{args:?}: {}", stderr_of(&output));
+            assert_eq!(output.status.code(), Some(1), "{said}");
+            let skipped = format!("{name}: source and destination look like the same {kind}");
+            assert!(said.contains(&skipped), "{said}");
+            assert!(said.contains("so no source was removed"), "{said}");
+            assert!(fs::symlink_metadata(t.path(name)).is_ok(), "{said}");
+        }
+    }
+    // The same for one that is named, and for the contents of a directory.
+    let t = Tmp::new();
+    write(&t.path("tree/file"), b"file");
+    symlink("nowhere", t.path("tree/link")).unwrap();
+    mkfifo(&t.path("tree/pipe"));
+    let tree = t.s("tree");
+    for source in [
+        "--src-non-dir=tree/file",
+        "--src-non-dir=tree/link",
+        "--src-non-dir=tree/pipe",
+        "--srcs-in=tree",
+    ] {
+        let args = [
+            "mv",
+            "--copy-metadata=specials",
+            source,
+            "--to",
+            "fake",
+            "--into",
+            &tree,
+        ];
+        let output = remote_verb(&t, &args).run().unwrap();
+        let said = format!("{source}: {}", stderr_of(&output));
+        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(said.contains("so no source was removed"), "{said}");
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 3, "{said}");
+    }
+    assert_eq!(read(&t.path("tree/file")), b"file");
+}
+
+/// What the move does itself can change a source that is its own destination, so
+/// that it no longer looks like that.
+#[test]
+fn mv_keeps_its_own_destination_on_a_server_after_changing_it() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    // The first source replaces a link of the second one.
+    type Make = fn(&Path);
+    let file: Make = |path| write(path, b"file");
+    let link: Make = |path| symlink("nowhere", path).unwrap();
+    for (kind, make) in [("file", file), ("pipe", mkfifo), ("symlink", link)] {
+        let t = Tmp::new();
+        fs::create_dir_all(t.path("tree")).unwrap();
+        make(&t.path("tree/it"));
+        // Some filesystems have no hard links of a symlink.
+        if fs::hard_link(t.path("tree/it"), t.path("tree/other")).is_err() {
+            assert_eq!(kind, "symlink");
+            continue;
+        }
+        fs::create_dir(t.path("first")).unwrap();
+        symlink("elsewhere", t.path("first/other")).unwrap();
+        let tree = t.s("tree");
+        let args = ["mv", "--copy-metadata=specials", "--srcs-in", "first"];
+        let ends = ["--src-non-dir", "tree/it", "--to", "fake", "--into", &tree];
+        let output = remote_verb(&t, &[&args[..], &ends].concat()).run().unwrap();
+        let said = format!("{kind}: {}", stderr_of(&output));
+        assert!(fs::symlink_metadata(t.path("tree/it")).is_ok(), "{said}");
+        if kind == "file" {
+            assert_eq!(read(&t.path("tree/it")), b"file", "{said}");
+        }
+        assert!(
+            said.contains("tree/it") || said.contains("skipping it"),
+            "{said}"
+        );
+        let replaced = fs::read_link(t.path("tree/other")).unwrap();
+        assert_eq!(replaced, Path::new("elsewhere"), "{said}");
+    }
+
+    let t = Tmp::new();
+    // This gives an empty directory other permissions for a while.
+    let empty = t.path("empty");
+    fs::create_dir(&empty).unwrap();
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o555)).unwrap();
+    let here = t.s("");
+    let args = ["mv", "--widen-dirs=rsync", "--src-dir", "empty"];
+    let output = remote_verb(
+        &t,
+        &[&args[..], &["--to", "fake", "--into", &here]].concat(),
+    )
+    .run()
+    .unwrap();
+    let said = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(empty.is_dir(), "{said}");
+}
+
+/// A file that changes during the move is copied again. It stays if it is its own
+/// destination, and goes if it is not.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_a_changing_file_only_if_a_server_shows_it_as_its_own_destination() {
+    // Each of `holds` waits at a hook, with files for its two marks.
+    let start = |mut command: Command, holds: &[(&str, &str, &(PathBuf, PathBuf))]| {
+        for (ready, go_on, marks) in holds {
+            command.env(ready, &marks.0).env(go_on, &marks.1);
+        }
+        let piped = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = piped.spawn().unwrap();
+        wait_for_confinement_marker(&mut child, &holds[0].2 .0, "the file to be found");
+        child
+    };
+    let add = |path: &Path| {
+        let mut file = fs::File::options().append(true).open(path).unwrap();
+        file.write_all(b" and more").unwrap();
+    };
+    let retried = "changed during transfer, retrying";
+    let scan = "SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE";
+    let scan_on = "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE";
+    let look = "SYQ_TEST_SECOND_LOOK_READY_FILE";
+    let look_on = "SYQ_TEST_SECOND_LOOK_CONTINUE_FILE";
+    for (again, links) in [(false, false), (true, false), (false, true)] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        fs::create_dir_all(t.path("second/later")).unwrap();
+        let mut args = vec!["mv", "tree/file"];
+        let mut names = vec!["tree/file"];
+        if links {
+            // The names of a file that has several go the same way.
+            names.extend(["tree/b", "tree/c"]);
+            for name in &names[1..] {
+                fs::hard_link(t.path("tree/file"), t.path(name)).unwrap();
+            }
+            args.extend(["tree/b", "tree/c", "--copy-metadata=hardlinks"]);
+        }
+        let tree = t.s("tree");
+        args.extend(["--src-dir", "second", "--to", "fake", "--into", &tree]);
+        let first = (t.path("scan-ready"), t.path("scan-go-on"));
+        let last = (t.path("look-ready"), t.path("look-go-on"));
+        let mut command = remote_verb(&t, &args);
+        // The scan has found the file, but the server has not looked for it.
+        command.env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later");
+        let holds = [(scan, scan_on, &first), (look, look_on, &last)];
+        let mut child = start(command, &holds);
+        add(&t.path("tree/file"));
+        release_confinement_barrier(&first.1);
+        // At the end, the server has looked at the file again, and this side has not.
+        wait_for_confinement_marker(&mut child, &last.0, "the second look");
+        if again {
+            add(&t.path("tree/file"));
+        }
+        release_confinement_barrier(&last.1);
+        let output = child.wait_with_output().unwrap();
+        let said = format!("{args:?} {again}: {}", stderr_of(&output));
+        assert!(said.contains(retried), "{said}");
+        let keeps = said.contains("tree/file: it looks like its own destination");
+        assert_eq!(keeps, !again, "{said}");
+        let more = if again { " and more" } else { "" };
+        for name in names {
+            let expected = format!("file and more{more}");
+            assert_eq!(read(&t.path(name)), expected.as_bytes(), "{name}: {said}");
+        }
+        assert!(t.path("tree/second/later").is_dir(), "{said}");
+        assert!(!t.path("second").exists(), "{said}");
+    }
+
+    // One that is not goes. If it is gone by then, the others still go.
+    let recheck = "SYQ_TEST_SOURCE_RECHECK_READY_FILE";
+    let recheck_on = "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE";
+    let end = "SYQ_TEST_FINALIZATION_READY_FILE";
+    let end_on = "SYQ_TEST_FINALIZATION_CONTINUE_FILE";
+    for gone in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("file"), b"file");
+        write(&t.path("other"), b"other");
+        write(&t.path("dest/file"), b"an older one");
+        let first = (t.path("recheck-ready"), t.path("recheck-go-on"));
+        let last = (t.path("end-ready"), t.path("end-go-on"));
+        let args = ["mv", "--in-place=update", "file", "other", "--into", "dest"];
+        let holds = [(recheck, recheck_on, &first), (end, end_on, &last)];
+        let mut child = start(verb(&t, &args), &holds);
+        add(&t.path("file"));
+        release_confinement_barrier(&first.1);
+        wait_for_confinement_marker(&mut child, &last.0, "end of the copy");
+        if gone {
+            fs::remove_file(t.path("file")).unwrap();
+        }
+        release_confinement_barrier(&last.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        let said = format!("{gone}: {}", stderr_of(&output));
+        assert!(said.contains(retried), "{said}");
+        assert_eq!(read(&t.path("dest/file")), b"file and more", "{said}");
+        assert_eq!(read(&t.path("dest/other")), b"other", "{said}");
+        assert!(
+            !t.path("file").exists() && !t.path("other").exists(),
+            "{said}"
+        );
+    }
+}
+
 /// A source whose path goes through a symlink that is itself renamed is not
 /// left behind.
 #[test]

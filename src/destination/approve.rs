@@ -167,15 +167,21 @@ impl<'a> Approver<'a> {
             asked.results_key.is_some() == (route == Route::Between),
             "invalid request to approve a copy to another server"
         );
-        match (route, receiver) {
-            (Route::ToNamed, Some(receiver)) => self.receive(receiver, &args, &asked, stream),
-            (Route::FromNamed, Some(receiver)) => self.send(receiver, &args, &asked, stream),
+        // Each of these gives up the lock. Whoever gets the reply may ask for
+        // another copy at once.
+        let reply = match (route, receiver) {
+            (Route::ToNamed, Some(receiver)) => {
+                self.receive(receiver, &args, &asked, request_lock)?
+            }
+            (Route::FromNamed, Some(receiver)) => {
+                self.send(receiver, &args, &asked, request_lock)?
+            }
             (Route::Download | Route::Upload | Route::Between, _) => {
-                let reply = self.sign(route, &args, asked, request_lock, budget, receiver)?;
-                write_message(stream, &reply)
+                self.sign(route, &args, asked, request_lock, budget, receiver)?
             }
             _ => bail!("the requesting command is not a copy that this machine approves"),
-        }
+        };
+        write_message(stream, &reply)
     }
 
     /// Check the authorizer the command names against where the request
@@ -209,15 +215,14 @@ impl<'a> Approver<'a> {
         receiver: &Receiver,
         args: &crate::cli::Args,
         asked: &Asked,
-        stream: &mut impl Write,
-    ) -> Result<()> {
+        _request_lock: std::sync::MutexGuard<'_, ()>,
+    ) -> Result<Reply> {
         crate::approval_command::check_receiving_command(args, &receiver.name)?;
         let (authority, approved) =
             receiver.approve_write(args, asked.parts(), self.caps, self.cancelled)?;
         receiver.serve_under_token(
             crate::restricted::Checker::Destination(authority),
             self.cancelled,
-            stream,
             |token| Reply::Approved(Approved { token, ..approved }),
         )
     }
@@ -229,8 +234,8 @@ impl<'a> Approver<'a> {
         receiver: &Receiver,
         args: &crate::cli::Args,
         asked: &Asked,
-        stream: &mut impl Write,
-    ) -> Result<()> {
+        _request_lock: std::sync::MutexGuard<'_, ()>,
+    ) -> Result<Reply> {
         send::check_sending(args, &receiver.name)?;
         let mut reads = pull::source_request(args, Some(&self.caps))?;
         send::resolve(&receiver.cwd, receiver.root.as_deref(), &mut reads)?;
@@ -269,7 +274,6 @@ impl<'a> Approver<'a> {
         receiver.serve_under_token(
             crate::restricted::Checker::source(authority),
             self.cancelled,
-            stream,
             |token| Reply::SendApproved(Box::new(send::SendApproved::new(token, base, selections))),
         )
     }
@@ -653,9 +657,8 @@ impl Receiver {
         &self,
         authority: crate::restricted::Checker,
         cancelled: &dyn Fn() -> bool,
-        stream: &mut impl Write,
         reply: impl FnOnce(String) -> Reply,
-    ) -> Result<()> {
+    ) -> Result<Reply> {
         let mut sessions = self.sessions.lock().unwrap();
         if cancelled() {
             bail!("copy disconnected before approval could be used");
@@ -673,7 +676,6 @@ impl Receiver {
                 )),
             },
         );
-        drop(sessions);
-        write_message(stream, &reply(token))
+        Ok(reply(token))
     }
 }

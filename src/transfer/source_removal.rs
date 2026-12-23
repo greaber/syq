@@ -21,7 +21,7 @@
 use super::Opts;
 use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
-use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
+use crate::proto::{Entry, Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
@@ -48,6 +48,10 @@ struct PinnedRoot {
     id: RegisteredRootId,
     root: Arc<Root>,
 }
+
+/// A file of a move that can be its own destination: its path, its source and its
+/// destination, and the device, inode and change time that it was copied with.
+pub(crate) type Doubtful = (PathBytes, RegisteredPath, PathBytes, (u64, u64, i64, u32));
 
 /// A source file the copy settled, as it was when the copy read it.
 #[derive(Debug)]
@@ -92,6 +96,38 @@ impl SourceRemovals {
 }
 
 impl Opts {
+    /// Whether what a copy found at the destination of `source` is `source`
+    /// itself. A copy must not write that on one machine. A move would go on to
+    /// remove it, so it also has to notice another view of the same storage.
+    pub(super) fn is_itself(&self, source: &Entry, destination: &Entry) -> bool {
+        if self.same_host && (destination.dev, destination.ino) == (source.dev, source.ino) {
+            return true;
+        }
+        self.moving
+            && !self.are_apart(source.dev, destination.dev)
+            && same_file(self.same_host, source, destination)
+    }
+
+    /// Whether a symlink or special file of a move is what was `found` at its
+    /// destination, but for its change time and number of links: the copy can have
+    /// replaced a link of it, and so changed both. Hard links of these are too rare
+    /// for another one with the same number to have such.
+    pub(super) fn is_itself_relinked(&self, source: &Entry, found: &Entry) -> bool {
+        source.nlink != found.nlink
+            && (source.ino, source.kind, source.rdev) == (found.ino, found.kind, found.rdev)
+            && source.link == found.link
+            && !self.are_apart(source.dev, found.dev)
+    }
+
+    /// Whether these are the devices of two local filesystems, which hold nothing
+    /// together. But they can number what they hold alike, and two directories
+    /// can have been made at one time.
+    fn are_apart(&self, one: u64, other: u64) -> bool {
+        let devices = self.local_devices.get();
+        let local = |device| devices.is_some_and(|devices| devices.contains(device));
+        one != other && [one, other].iter().all(local)
+    }
+
     /// `settled_source_file` for a queued file job, whose source paths are
     /// built only when the copy's source files are to be removed.
     pub(crate) fn settled_source_job(
@@ -101,11 +137,87 @@ impl Opts {
         destination: Option<&impl ScannedFile>,
     ) {
         if self.moving {
-            moved_file(progress, &job.src(), job.entry.identity());
+            let found = destination.map(|found| (found.identity().0, found.identity().1));
+            let ends = || (job.source(), job.dst());
+            self.moved_file(progress, job.src(), ends, job.entry.identity(), found);
         }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
         }
+    }
+
+    /// Tell `syq mv`, if this is its copy, that the file that it was to copy from
+    /// `path` is at the destination. `source` is that file's device, inode and
+    /// change time, and `found` the device and inode of what was at its destination
+    /// before. `ends` gives both places.
+    ///
+    /// What was there with the file's inode number can be the file itself, even if
+    /// `is_itself` said no: something can have changed the file before that was
+    /// looked at, as the copy does by replacing a link of it. So look again at the
+    /// end. An NFS client that then shows the present state helps as well, but it
+    /// can show the old one for a minute.
+    pub(super) fn moved_file(
+        &self,
+        progress: &crate::progress::Progress,
+        path: PathBytes,
+        ends: impl FnOnce() -> (RegisteredPath, PathBytes),
+        source: (u64, u64, i64, u32),
+        found: Option<(u64, u64)>,
+    ) {
+        let doubtful = |(dev, ino)| ino == source.1 && !self.are_apart(source.0, dev);
+        if found.is_some_and(doubtful) {
+            let (from, to) = ends();
+            let mut files = self.doubtful.lock().unwrap();
+            files.push((path, from, to, source));
+        } else {
+            tell_moved(progress, &path, source);
+        }
+    }
+
+    /// Tell of those of the `doubtful` files that are not their own destinations.
+    pub(super) fn tell_of_doubtful_files(
+        &self,
+        progress: &crate::progress::Progress,
+        source: &mut dyn crate::conn::Conn,
+        destination: &mut dyn crate::conn::Conn,
+    ) -> Result<()> {
+        let files = std::mem::take(&mut *self.doubtful.lock().unwrap());
+        if files.is_empty() {
+            return Ok(());
+        }
+        let targets = files.iter().map(|file| file.2.clone()).collect();
+        let there = super::stat_many(destination, targets, false)?;
+        #[cfg(debug_assertions)]
+        crate::fsops::test_race_barrier(
+            "SYQ_TEST_SECOND_LOOK_READY_FILE",
+            "SYQ_TEST_SECOND_LOOK_CONTINUE_FILE",
+            "second look at the sources",
+        )?;
+        // The sources come last. One that is still as it was copied then was so all
+        // the time, also when its destination was looked at.
+        let paths = files.iter().map(|file| file.0.clone()).collect();
+        let sources = files.iter().map(|file| file.1.clone()).collect();
+        let now = super::stat_many_registered(source, paths, Some(sources), false);
+        // A named one that is gone by now fails the lookup of all. Then all stay.
+        let now = now.unwrap_or_else(|_| vec![None; files.len()]);
+        for ((path, _, _, copied), (now, there)) in files.iter().zip(now.iter().zip(&there)) {
+            let (Some(now), Some(there)) = (now, there) else {
+                continue;
+            };
+            let itself = same_file(self.same_host, now, there);
+            if itself && !self.quiet {
+                progress.eprintln(&format!(
+                    "syq: keeping {}: it looks like its own destination",
+                    crate::output::display_name(path)
+                ));
+            }
+            // One that has changed since stays as well. It can have changed after
+            // its destination was looked at.
+            if !itself && now.identity() == *copied {
+                tell_moved(progress, path, *copied);
+            }
+        }
+        Ok(())
     }
 
     /// Record that the copy published `source`, read from `source_path`
@@ -183,7 +295,7 @@ impl Opts {
 
 /// Tell `syq mv`, if this is its copy, that the file it was to copy from `path`
 /// is at the destination. `source` is that file's device, inode and change time.
-pub(super) fn moved_file(
+fn tell_moved(
     progress: &crate::progress::Progress,
     path: &[u8],
     (dev, ino, ..): (u64, u64, i64, u32),
@@ -273,13 +385,14 @@ fn remove_from(
 }
 
 /// Whether `destination`, as the destination's scan found it, is the
-/// source file itself. On one machine the device and inode say so. Through
-/// another view of the same storage, such as `localhost:`, an NFS or Lustre
-/// mount, or a second mount of one share on this machine, the device
-/// differs, but the inode, size and change time (or, where a scan reports
-/// no change time, modification time) match only for the same file.
+/// source file itself, or the source directory or symlink. On one machine the
+/// device and inode say so. Through another view of the same storage, such as
+/// `localhost:`, an NFS or Lustre mount, or a second mount of one share on this
+/// machine, the device differs, but the inode, size and change time (or, where
+/// a scan reports no change time, modification time) match only for the same
+/// file. SMB shows times in steps of 100 nanoseconds.
 fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl ScannedFile) -> bool {
-    if destination.kind() != Kind::File {
+    if destination.kind() != source.kind() {
         return false;
     }
     let (dev, ino, ctime, ctime_nsec) = source.identity();
@@ -288,12 +401,16 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
     if same_host && (destination_dev, destination_ino) == (dev, ino) {
         return true;
     }
+    if (source.link(), source.rdev()) != (destination.link(), destination.rdev()) {
+        return false;
+    }
     let source_ctime = (ctime, ctime_nsec);
     let destination_ctime = (destination_ctime, destination_ctime_nsec);
+    let step = |(seconds, nanoseconds): (i64, u32)| (seconds, nanoseconds / 100);
     let times_match = if source_ctime == (0, 0) || destination_ctime == (0, 0) {
-        destination.mtime() == source.mtime()
+        step(destination.mtime()) == step(source.mtime())
     } else {
-        destination_ctime == source_ctime
+        step(destination_ctime) == step(source_ctime)
     };
     (destination_ino, destination.size()) == (ino, source.size()) && times_match
 }
@@ -407,7 +524,7 @@ mod tests {
         assert!(!same_file(
             true,
             &source,
-            &file(2, 42, 10, (100, 6), (90, 1))
+            &file(2, 42, 10, (100, 105), (90, 1))
         ));
         // Another machine's view: its device differs.
         assert!(same_file(
@@ -428,7 +545,13 @@ mod tests {
         assert!(!same_file(
             false,
             &source,
-            &file(7, 42, 10, (100, 6), (90, 1))
+            &file(7, 42, 10, (100, 105), (90, 1))
+        ));
+        // SMB shows the same time in coarser steps.
+        assert!(same_file(
+            false,
+            &source,
+            &file(7, 42, 10, (100, 0), (90, 0))
         ));
         // Without change times, the modification time stands in.
         let untimed = file(1, 42, 10, (0, 0), (90, 1));
@@ -451,13 +574,21 @@ mod tests {
         let mut directory = file(1, 42, 10, (100, 5), (90, 1));
         directory.kind = Kind::Dir;
         assert!(!same_file(true, &source, &directory));
+        // Two symlinks can be as old and have one number on two machines.
+        let link = |target: &str| Entry {
+            kind: Kind::Symlink,
+            link: Some(target.as_bytes().to_vec()),
+            ..source.clone()
+        };
+        assert!(same_file(false, &link("a"), &link("a")));
+        assert!(!same_file(false, &link("a"), &link("b")));
         // What a queued job keeps of a source file decides as its scanned
         // entry does.
         let destinations = [
             file(1, 42, 99, (0, 0), (0, 0)),
             file(1, 43, 10, (100, 5), (90, 1)),
             file(2, 42, 10, (100, 5), (90, 1)),
-            file(2, 42, 10, (100, 6), (90, 1)),
+            file(2, 42, 10, (100, 105), (90, 1)),
             file(7, 42, 10, (0, 0), (90, 1)),
             file(7, 42, 10, (0, 0), (91, 1)),
             file(7, 42, 11, (100, 5), (90, 1)),
