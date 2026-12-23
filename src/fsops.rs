@@ -1284,6 +1284,70 @@ impl FsOps {
         Ok((anchor, created))
     }
 
+    /// `PrepareDestination`: the steps a sender would otherwise request one
+    /// after another, up to the first whose outcome it has to decide on.
+    fn prepare_destination(
+        &mut self,
+        root: &PathBytes,
+        directory: &PathBytes,
+        symlink_policy: OperatorSymlinkPolicy,
+        require_search: bool,
+    ) -> Result<PreparedDestination> {
+        let entry = self
+            .prune_lookup(std::slice::from_ref(root))?
+            .pop()
+            .flatten();
+        let selected = self
+            .select_destination(
+                entry.as_ref(),
+                root == directory,
+                directory,
+                symlink_policy,
+                require_search,
+            )
+            .unwrap_or(None);
+        Ok(PreparedDestination { entry, selected })
+    }
+
+    /// The directory a copy to a root found as `entry` writes into, or None
+    /// if that is for the sender to decide.
+    fn select_destination(
+        &mut self,
+        entry: Option<&Entry>,
+        root_is_directory: bool,
+        directory: &PathBytes,
+        symlink_policy: OperatorSymlinkPolicy,
+        require_search: bool,
+    ) -> Result<Option<SelectedDestination>> {
+        let existing_directory = entry.filter(|entry| entry.kind == Kind::Dir);
+        if root_is_directory && entry.is_some() && existing_directory.is_none() {
+            return Ok(None);
+        }
+        let selection = self.check_operator_directory(
+            directory,
+            entry.is_none(),
+            symlink_policy,
+            require_search,
+        )?;
+        let identity = selection.as_ref().map(|anchor| (anchor.dev, anchor.ino));
+        if root_is_directory && identity != entry.map(|entry| (entry.dev, entry.ino)) {
+            // It appeared, vanished or was replaced since the lookup.
+            return Ok(None);
+        }
+        let filesystem = (entry.is_none() || root_is_directory)
+            .then(|| self.destination_filesystem_info(entry.is_some(), None).ok());
+        // Beneath an exact placement's parent, the sender still inspects an
+        // existing directory before anything is registered.
+        let ticket = (identity.is_some() && (root_is_directory || existing_directory.is_none()))
+            .then(|| self.anchor_destination(identity, directory))
+            .transpose()?;
+        Ok(Some(SelectedDestination {
+            selection,
+            filesystem,
+            ticket,
+        }))
+    }
+
     fn anchor_destination(
         &mut self,
         expected: Option<(u64, u64)>,
@@ -1540,20 +1604,41 @@ impl FsOps {
             .iter()
             .map(|unchanged| !unchanged)
             .collect::<Vec<_>>();
+        // Only the offer itself is kept: the contents that came with it are
+        // used right away.
+        let offer = SmallCopyRequest {
+            payloads: Vec::new(),
+            ..request.clone()
+        };
         self.prepared_small_copy = Some(PreparedSmallCopy {
-            request: request.clone(),
-            anchor,
+            request: offer,
+            anchor: anchor.clone(),
             root: self.destination_root.as_ref().unwrap().clone(),
             destinations,
             permitted,
             unchanged,
             replace,
         });
-        if needed.iter().any(|needed| *needed) {
-            Ok(Response::SmallFilesPrepared(needed))
-        } else {
+        if !needed.iter().any(|needed| *needed) {
             // An all-rejected/quick-checked batch completes in this first turn.
             self.copy_small_files(&[])
+        } else if request.payloads.is_empty() {
+            Ok(Response::SmallFilesPrepared(needed))
+        } else {
+            let payloads: Vec<_> = request
+                .payloads
+                .iter()
+                .filter(|payload| needed.get(payload.index as usize) == Some(&true))
+                .cloned()
+                .collect();
+            // The session now holds the destination, which an error alone
+            // would not tell the sender.
+            self.copy_small_files(&payloads).or_else(|error| {
+                Ok(Response::SmallFilesCopied(SmallCopyResponse {
+                    anchor,
+                    outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
+                }))
+            })
         }
     }
 
@@ -2695,6 +2780,7 @@ impl FsOps {
             | Request::RegisterSourceRoots { .. }
             | Request::CreateOperatorDirectory { .. }
             | Request::AnchorDestination { .. }
+            | Request::PrepareDestination { .. }
             | Request::DestinationFilesystemInfo { .. }
             | Request::TransportStats
             | Request::ReceiverUser
@@ -3756,8 +3842,6 @@ fn lookup_with_parent(
 
 const PAR_THREADS: usize = 32;
 const PAR_MIN: usize = 32;
-/// Largest registered stat request that stays on the calling thread.
-pub(crate) const SERIAL_STAT_LIMIT: usize = PAR_MIN - 1;
 /// Destination entries remembered as on or off a network filesystem before
 /// the record starts over.
 const NETWORK_ENTRIES_MAX: usize = 4096;

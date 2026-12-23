@@ -101,41 +101,29 @@ fn named_file_pull(t: &Tmp) -> Command {
     command
 }
 
+/// Registration says what each source is, so checking the selectors takes no
+/// further round trip.
 #[cfg(debug_assertions)]
 #[test]
-fn named_file_pulls_validate_only_regular_operands_in_batches() {
-    for directory in [false, true] {
-        let t = Tmp::new();
-        let names: Vec<_> = (0..if directory { 8 } else { 65 })
-            .map(|i| format!("name{i}"))
-            .collect();
-        for name in &names {
-            if directory && name == "name3" {
-                write(&t.path("src/name3/child"), b"child");
-            } else {
-                write(&t.path(&format!("src/{name}")), name.as_bytes());
-            }
+fn native_pulls_check_selectors_without_asking_about_registered_sources() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..65).map(|i| format!("name{i}")).collect();
+    for name in &names {
+        if name == "name3" {
+            write(&t.path("src/name3/child"), b"child");
+        } else {
+            write(&t.path(&format!("src/{name}")), name.as_bytes());
         }
-        let out = named_file_pull(&t)
-            .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
-            .args(["--into", &t.s("dst")])
-            .arg("--dry-run")
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        let stats = fs::read_to_string(t.path("stats")).unwrap();
-        assert_eq!(
-            stats,
-            if directory {
-                // The first window includes name3. The four remaining files
-                // can share the next reply.
-                "1\n1\n1\n1\n4\n"
-            } else {
-                "31\n31\n3\n"
-            }
-        );
-        assert!(!t.path("dst").exists());
     }
+    let out = named_file_pull(&t)
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .args(["--into", &t.s("dst")])
+        .arg("--dry-run")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert!(!t.path("stats").exists());
+    assert!(!t.path("dst").exists());
 }
 
 #[cfg(debug_assertions)]
@@ -176,42 +164,6 @@ fn named_file_pulls_keep_the_first_selector_error_before_a_later_stat_failure() 
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_file_pulls_resume_individual_selector_checks_after_a_batch() {
-    let t = Tmp::new();
-    let mut command = named_file_pull(&t);
-    for i in 0..15 {
-        let path = t.path(&format!("src/file{i}"));
-        write(&path, b"file");
-        command
-            .arg(if i == 7 { "--src-dir" } else { "--src-non-dir" })
-            .arg(path);
-    }
-    let ready = t.path("registered");
-    let release = t.path("continue");
-    let mut child = command
-        .args(["--into", &t.s("dst")])
-        .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &ready)
-        .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &release)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "remote source registrations");
-    fs::remove_file(t.path("src/file8")).unwrap();
-    release_confinement_barrier(&release);
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(stderr_of(&out).contains("--src-dir selector"), "{out:?}");
-    // Drain the issued window without looking up the remaining files.
-    assert_eq!(
-        fs::read_to_string(t.path("stats")).unwrap(),
-        "7\n1\n1\n1\n1\n"
-    );
-    assert!(!t.path("dst").exists());
-}
-
-#[cfg(debug_assertions)]
-#[test]
 fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
     let t = Tmp::new();
     let names = ["z", "y", "x", "w", "v", "u"].map(String::from);
@@ -240,7 +192,6 @@ fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
         stderr_of(&out).contains("registered source leaf changed identity"),
         "{out:?}"
     );
-    assert_eq!(fs::read_to_string(t.path("stats")).unwrap(), "6\n");
     assert!(!t.path("dst").exists());
 }
 
@@ -2795,53 +2746,57 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_small_plan_needs_no_tcp_workers() {
-    for pull in [false, true] {
-        for (size, on_control) in [(8 << 10, true), (9 << 10, false)] {
-            let t = Tmp::new();
-            let rsh = fake_rsh(&t);
-            for i in 0..4 {
-                write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
-            }
-            let (src, dst) = if pull {
-                ("127.0.0.1:", "")
-            } else {
-                ("", "127.0.0.1:")
-            };
-            let out = compat_command()
-                .arg("-e")
-                .arg(&rsh)
-                .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
-                .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-                .args(["-a", "--stats", "--no-progress"])
-                .arg(format!("{src}{}/", t.s("src")))
-                .arg(format!("{dst}{}/", t.s("dst")))
-                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-                .env("FAKE_RSH_LOG", t.path("rsh.log"))
-                .env("XDG_CONFIG_HOME", t.path("config"))
-                .env("XDG_CACHE_HOME", t.path("cache"))
-                .env("SYQ_TEST_REQUIRE_TCP", "1")
-                // Workers wait for planning in proportion to this.
-                .env("SYQ_TEST_SSH_SETUP_MS", "90")
-                .env("SYQ_TEST_WORKER_EVENTS", t.path("events"))
-                .run()
-                .unwrap();
-            assert_output_ok(&out);
-            for i in 0..4 {
-                assert_eq!(read(&t.path(&format!("dst/d{i}/file"))), prng(size, i));
-            }
-            let events = fs::read_to_string(t.path("events")).unwrap();
-            assert!(
-                !on_control || events.matches("connected ").count() == 1,
-                "pull={pull} {size}: {events}"
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout)
-                    .contains("connections: none (small files sent on the control connection)"),
-                on_control,
-                "pull={pull} {size}: {out:?}"
-            );
+    // One worker receives what several would send.
+    for (pull, size, on_control) in [
+        (false, 8 << 10, true),
+        (false, 9 << 10, false),
+        (true, 64 << 10, true),
+        (true, 65 << 10, false),
+    ] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        for i in 0..4 {
+            write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
         }
+        let (src, dst) = if pull {
+            ("127.0.0.1:", "")
+        } else {
+            ("", "127.0.0.1:")
+        };
+        let out = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["-a", "--stats", "--no-progress"])
+            .arg(format!("{src}{}/", t.s("src")))
+            .arg(format!("{dst}{}/", t.s("dst")))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_REQUIRE_TCP", "1")
+            // Workers wait for planning in proportion to this.
+            .env("SYQ_TEST_SSH_SETUP_MS", "90")
+            .env("SYQ_TEST_WORKER_EVENTS", t.path("events"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for i in 0..4 {
+            assert_eq!(read(&t.path(&format!("dst/d{i}/file"))), prng(size, i));
+        }
+        let events = fs::read_to_string(t.path("events")).unwrap();
+        assert!(
+            !on_control || events.matches("connected ").count() == 1,
+            "pull={pull} {size}: {events}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .contains("connections: none (small files sent on the control connection)"),
+            on_control,
+            "pull={pull} {size}: {out:?}"
+        );
     }
 }
 
@@ -2851,7 +2806,8 @@ fn a_small_plan_needs_no_tcp_workers() {
 fn a_small_copy_does_not_wait_for_a_data_route() {
     for pull in [false, true] {
         // The larger ones would use TCP if it can be reached.
-        for (size, waits) in [(0, false), (16 << 10, false), (17 << 10, true)] {
+        let most = if pull { 128 << 10 } else { 16 << 10 };
+        for (size, waits) in [(0, false), (most, false), (most + 1024, true)] {
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
             let context = format!("pull={pull} size={size}");
