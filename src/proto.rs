@@ -458,6 +458,9 @@ pub struct SmallPut {
     pub replaces: bool,
     /// What the sender's scan found at this path (see `ScannedDestination`).
     pub scanned: ScannedDestination,
+    /// The staged file must have this hash, read back from it, before it is
+    /// published. Not for a file written in place.
+    pub expected_hash: Option<crate::hashing::ExpectedHashes>,
 }
 
 /// What a sender's scan found at the path a file is published to. It spares
@@ -568,6 +571,13 @@ pub struct SmallPatch {
     /// (`SmallPatched::replaced`). A compact update may arrive in pieces,
     /// but must fit a single batch patch and is checked in full at commit.
     pub update_in_place: bool,
+    /// The copy may not replace the existing file, which the patch must
+    /// reproduce (`--if-exists=error-if-different`): the receiver keeps it,
+    /// or the patch fails with nothing written.
+    pub keep_only: bool,
+    /// The whole file must have this hash, whether it is staged or kept, or
+    /// nothing is changed. Not for an update in place or a streamed patch.
+    pub expected_hash: Option<crate::hashing::ExpectedHashes>,
     /// Publish a new file even if the existing one already has the patch's
     /// contents. The planner found that the receiver would not change its
     /// metadata, and other names are to be linked to the result: kept, the
@@ -1626,6 +1636,8 @@ pub enum WireRequest<Data> {
         path: PathBytes,
         expected: crate::hashing::ExpectedHashes,
     },
+    /// Several `ValidateDigest` requests in one.
+    ValidateDigestBatch(Vec<(PathBytes, crate::hashing::ExpectedHashes)>),
     DescriptorCopy(crate::descriptor_copy::Operation),
     /// Reuse a drained stream worker within its original endpoint session.
     /// None releases its file before the control connection publishes it.
@@ -1710,6 +1722,10 @@ pub enum WireRequest<Data> {
         /// so the receiver lets go of the leases it holds for files that
         /// batch compared and no patch came for (`fsops::leases`).
         batch: u64,
+        /// No patch will build on these files (`SmallPatch::keep_only`), so
+        /// they need no lease, and partials to resume from are not looked
+        /// for, which would list their directory.
+        check_only: bool,
     },
     /// Read source files, returning only the blocks that differ from the
     /// destination's hashes. A file stops being compared, with `matching`
@@ -2331,6 +2347,8 @@ pub enum WireResponse<Data> {
         size: u64,
         hash: ContentDigest,
     },
+    /// Whether each file of a `ValidateDigestBatch` has its expected hash.
+    DigestsValidated(Vec<std::result::Result<(), WireError>>),
     /// The size and hash of each file, in request order.
     FileHashBatch(Vec<std::result::Result<(u64, ContentDigest), WireError>>),
     Path(PathBytes),
@@ -2845,6 +2863,9 @@ impl SizeHint for Request {
                     })
                     .sum::<usize>()
                     + 16
+            }
+            Request::ValidateDigestBatch(files) => {
+                files.iter().map(|(path, _)| path.len() + 56).sum::<usize>() + 16
             }
             Request::PutSmallBatch(puts) => {
                 puts.iter()

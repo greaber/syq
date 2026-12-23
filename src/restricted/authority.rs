@@ -1682,6 +1682,7 @@ impl RestrictedAuthority {
                     copy_id,
                     size,
                     hold,
+                    keep_only,
                 } => {
                     let reply = match response {
                         proto::Response::PatchedBatch(results) => results.get(index),
@@ -1739,6 +1740,9 @@ impl RestrictedAuthority {
                         None => true,
                     } || declined(index);
                     match outcome_error(index) {
+                        // Nothing was to be written: the sender compares the
+                        // file again and reports what it finds.
+                        Some(_) if retried && keep_only => {}
                         Some(error) if retried => self.record_retried(&path, change, error),
                         error => self.record_change(&path, change, error),
                     }
@@ -2921,7 +2925,8 @@ impl RestrictedAuthority {
             bail!("small-file patch batch describes more file bytes than the protocol allows");
         }
         for (index, patch) in patches.iter_mut().enumerate() {
-            if self.expected_hash(&patch.path)?.is_some() {
+            // Nor does a sender choose hashes for this receiver to check.
+            if patch.expected_hash.is_some() || self.expected_hash(&patch.path)?.is_some() {
                 bail!("expected-hash files require checked finalization");
             }
             self.check_comparison_request(patch.block, patch.len)?;
@@ -2958,13 +2963,23 @@ impl RestrictedAuthority {
             )?;
             self.constrain_update(&patch.path, Some(&mut patch.condition), pending, false)?;
             self.check_metadata(&patch.path, &patch.meta, patch.flags)?;
-            let hold = self.reserve_bytes(&patch.path, patch.copy_id, patch.len, true)?;
+            // A patch that can only keep its file never occupies more, and
+            // its failure is not listed, so it must not carry a change.
+            if patch.keep_only && !crate::fsops::reproduces_basis(patch) {
+                bail!("a patch that may only keep its file changes it");
+            }
+            let hold = if patch.keep_only {
+                None
+            } else {
+                self.reserve_bytes(&patch.path, patch.copy_id, patch.len, true)?
+            };
             outcomes.push(PendingOutcome::Patch {
                 index,
                 path: patch.path.clone(),
                 copy_id: patch.copy_id,
                 size: patch.len,
                 hold,
+                keep_only: patch.keep_only,
             });
         }
         Ok(())
@@ -3447,6 +3462,10 @@ impl RestrictedAuthority {
                 if *policy != self.hash_policy() {
                     bail!("hash policy differs from the authorized copy");
                 }
+            }
+            // Files a grant expects a hash of are checked one by one.
+            Request::ValidateDigestBatch(_) => {
+                bail!("batched digest checks are not valid on a restricted destination")
             }
             Request::ValidateDigest { path, expected } => {
                 self.check_observation_path(path)?;
@@ -3989,7 +4008,7 @@ impl RestrictedAuthority {
                     // As for `Prepare`, the receiver looks for itself
                     // unless it knows (`constrain_publication`).
                     put.scanned = proto::ScannedDestination::Unknown;
-                    if self.expected_hash(&put.path)?.is_some() {
+                    if put.expected_hash.is_some() || self.expected_hash(&put.path)?.is_some() {
                         bail!("expected-hash files require checked finalization");
                     }
                     self.check_file_bytes(&put.path, 0, put.data.len())?;
@@ -4032,6 +4051,9 @@ impl RestrictedAuthority {
                 }
                 if patch.update_in_place {
                     bail!("a streamed patch is staged, not written in place");
+                }
+                if patch.keep_only {
+                    bail!("a streamed patch changes its file");
                 }
                 self.check_comparison_request(patch.block, patch.len)?;
                 let blocks = patch.len.div_ceil(patch.block);
@@ -4409,6 +4431,8 @@ pub(super) enum PendingOutcome {
         size: u64,
         /// The size a publication occupies, held until the reply.
         hold: Option<ReservationHoldId>,
+        /// The patch can only keep its file (`SmallPatch::keep_only`).
+        keep_only: bool,
     },
 }
 

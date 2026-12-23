@@ -106,6 +106,7 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
+pub(crate) use small_batch::reproduces_basis;
 mod source_selection;
 mod stages;
 pub(crate) mod vouch;
@@ -2950,6 +2951,11 @@ impl FsOps {
             Request::PutSmallBatch(puts) => {
                 for put in puts {
                     map(&mut put.path)?;
+                }
+            }
+            Request::ValidateDigestBatch(files) => {
+                for (path, _) in files {
+                    map(path)?;
                 }
             }
             Request::ConfigureHashing(_)
