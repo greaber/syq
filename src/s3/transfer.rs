@@ -2876,7 +2876,7 @@ impl Engine {
                 metadata: metadata.clone(),
                 upload_id: output.upload_id().context("S3 omitted upload ID")?.into(),
                 algorithm,
-                part_key: Some(Key::random()?).filter(|_| !algorithm.is_sha256()),
+                part_key: Key::random()?.filter(|_| !algorithm.is_sha256()),
                 completed: BTreeMap::new(),
             };
             if let Err(error) = state.save(&record) {
@@ -4769,7 +4769,7 @@ impl Engine {
             ino: m.ino(),
             parts: BTreeMap::new(),
             hash_algorithm: self.args.hashing.algorithm,
-            part_key: Some(Key::random()?),
+            part_key: Key::random()?,
         };
         if let Err(error) = file.set_len(object.size) {
             let _ = remove_partial(root, &record);
@@ -6042,7 +6042,7 @@ mod tests {
             dev: 1,
             ino: 1,
             hash_algorithm: HashAlgorithm::Blake3,
-            part_key: Some(Key::random().unwrap()),
+            part_key: Key::random().unwrap(),
             parts: BTreeMap::new(),
         };
         let upload = serde_json::to_string(&upload).unwrap();

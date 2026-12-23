@@ -93,7 +93,7 @@ async fn a_body_sent_to_its_end_leaves_its_sum() {
     let data = patterned(4 * CHUNK + 300);
     let opened = opened(temp.path(), &data);
     let (offset, length) = (100, 2 * CHUNK + 7);
-    let check = PartCheck::Key(crate::s3::part_sum::Key::random().unwrap());
+    let check = PartCheck::Key(crate::s3::part_sum::Key::random().unwrap().unwrap());
     let mut expected = check.sum(3);
     expected.update(&data[offset..][..length]);
     let expected = expected.finish();

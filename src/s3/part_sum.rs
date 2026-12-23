@@ -14,10 +14,18 @@ use serde::{Deserialize, Serialize};
 #[serde(try_from = "String", into = "String")]
 pub(super) struct Key([u8; 16]);
 impl Key {
-    pub fn random() -> anyhow::Result<Self> {
+    /// None on processors without the instructions for a GMAC, where BLAKE3
+    /// takes less time.
+    pub fn random() -> anyhow::Result<Option<Self>> {
+        #[cfg(target_arch = "x86_64")]
+        let fast = std::arch::is_x86_feature_detected!("pclmulqdq");
+        #[cfg(target_arch = "aarch64")]
+        let fast = std::arch::is_aarch64_feature_detected!("pmull");
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let fast = false;
         let mut key = [0; 16];
         getrandom::fill(&mut key)?;
-        Ok(Self(key))
+        Ok(fast.then_some(Self(key)))
     }
 }
 impl From<Key> for String {
@@ -38,7 +46,7 @@ impl TryFrom<String> for Key {
 #[derive(Clone, Copy)]
 pub(super) enum PartCheck {
     Key(Key),
-    /// Records of earlier versions have no key.
+    /// Of records without a key, as earlier versions wrote them.
     Hash(HashAlgorithm),
 }
 impl From<HashAlgorithm> for PartCheck {
