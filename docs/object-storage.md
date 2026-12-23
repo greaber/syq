@@ -206,8 +206,8 @@ syq cp --from s3://backups/backup/project notes.txt --into pulled -nv
 To check the whole upload, [`syq diff`](commands/diff.md) with
 `--compare hash` can use a hash stored with an object, and downloads objects
 [without one](integrity-checking.md#comparison), such as most large files. Use
-`--compare hash,rehash` to read the current bytes of every object. Downloads
-can incur charges.
+`--compare hash,rehash` to read the current bytes of every object whose size
+matches. Downloads can incur charges.
 
 ```sh
 syq diff project --to s3://backups --into backup --compare hash,rehash
@@ -325,9 +325,10 @@ with one HEAD request for the bucket itself.
   [copies between buckets](#resume-a-copy-between-buckets). A resumed
   download needs room for a second copy of its `.syq-s3-*.partial` file; to
   start over instead, remove the partial or run
-  [`syq clean-partials`](commands/clean-partials.md) on the destination. If
-  you abandon an upload, remove its unfinished parts with provider tools or a
-  lifecycle rule.
+  [`syq clean-partials`](commands/clean-partials.md) on the destination. That
+  also removes what a killed copy leaves of small objects, and of others it
+  had begun in the last 10 seconds, all of which start over. If you abandon an
+  upload, remove its unfinished parts with provider tools or a lifecycle rule.
 
 <a id="copy-between-buckets-or-prefixes"></a>
 

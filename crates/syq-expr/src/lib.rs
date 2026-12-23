@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_macros))]
 
 mod listing;
-use listing::Attribute;
+use listing::{both, Attribute};
 pub use listing::{ListingFields, Need, Requirements, Xattrs};
 mod parser;
 mod pushdown;
@@ -482,10 +482,13 @@ impl Node {
             {
                 Value::Bool(*op == Op::Ne)
             }
-            Self::Binary(op, a, b) => binary(*op, a.eval(c)?, b.eval(c)?)?,
+            Self::Binary(op, a, b) => {
+                let (a, b) = both(a.eval(c), b.eval(c))?;
+                binary(*op, a, b)?
+            }
             Self::Between(a, b, d) => {
-                let value = a.eval(c)?;
-                let lo = binary(Op::Ge, value, b.eval(c)?)?.tristate()?;
+                let (value, low) = both(a.eval(c), b.eval(c))?;
+                let lo = binary(Op::Ge, value, low)?.tristate()?;
                 if lo == Some(false) {
                     Value::Bool(false)
                 } else {

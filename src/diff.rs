@@ -60,10 +60,12 @@ mod bytes {
 mod endpoint;
 mod filesystem;
 mod manifest;
+mod reading;
 use crate::hashing::HashAlgorithm;
 use anyhow::{ensure, Context};
 pub(crate) use endpoint::{read, row_size, Row, Tree};
 pub(crate) use merge::Mode;
+use reading::{Entries, Reading, Source};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
@@ -96,51 +98,47 @@ pub(crate) struct Comparison {
     pub(crate) rehash: bool,
 }
 
+/// Takes the entries of a scan in path order, by the batch. `None` says that
+/// they were all, which no scan that just ends does.
+pub(crate) type Rows = tokio::sync::mpsc::Sender<Result<Option<Vec<Entry>>>>;
+
 impl Operand {
-    fn stream<'scope>(
+    fn read<'scope>(
         &'scope self,
         scope: &'scope std::thread::Scope<'scope, '_>,
         mode: Mode,
         algorithm: HashAlgorithm,
         rehash: bool,
         manifest_parent: Option<(u64, u64)>,
-    ) -> Result<impl Iterator<Item = Result<Entry>> + 'scope> {
-        // A filesystem sends its entries by the batch, S3 as each is known.
+    ) -> Result<Reading<'scope>> {
+        let (send, receive) = tokio::sync::mpsc::channel(4);
+        let (questions, asked) = crate::s3::compare::questions();
+        let (wanted, unwanted) = tokio::sync::oneshot::channel();
         let s3 = self.args.storage.options.is_some();
-        let (tx, rx) = std::sync::mpsc::sync_channel(if s3 { 256 } else { 4 });
-        let join = std::thread::Builder::new()
+        let task = std::thread::Builder::new()
             .name("syq-compare-scan".into())
             .spawn_scoped(scope, move || {
-                let send = |rows: Vec<Entry>| {
-                    tx.send(rows)
-                        .map_err(|_| anyhow::anyhow!("comparison ended"))
+                let batch = |rows| {
+                    let sent = send.blocking_send(Ok(rows));
+                    sent.map_err(|_| anyhow::anyhow!("comparison ended"))
                 };
-                if s3 {
-                    crate::s3::compare::scan(self, mode, algorithm, rehash, |row| send(vec![row]))
+                let scanned = if s3 {
+                    crate::s3::compare::scan(self, mode, algorithm, rehash, &send, asked, unwanted)
                 } else {
-                    filesystem::scan(self, mode, algorithm, manifest_parent, send)
+                    filesystem::scan(self, mode, algorithm, manifest_parent, |rows| {
+                        batch(Some(rows))
+                    })
+                    .and_then(|()| batch(None))
+                };
+                if let Err(error) = scanned {
+                    let _ = send.blocking_send(Err(error));
                 }
             })?;
-        // Closing the channel alone does not mean success: inspect the
-        // producer's terminal result before reporting a complete scan.
-        let mut task = Some(join);
-        let mut rows = Vec::new().into_iter();
-        Ok(std::iter::from_fn(move || loop {
-            if let Some(row) = rows.next() {
-                return Some(Ok(row));
-            }
-            match rx.recv() {
-                Ok(batch) => rows = batch.into_iter(),
-                Err(_) => {
-                    return task
-                        .take()?
-                        .join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("comparison scan panicked")))
-                        .err()
-                        .map(Err)
-                }
-            }
-        }))
+        Ok(Reading {
+            entries: Entries::new(Source::Scan(receive, Some(task))),
+            questions: s3.then_some(questions),
+            wanted: Some(wanted),
+        })
     }
 }
 
@@ -177,11 +175,12 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
     std::thread::scope(|scope| {
         if let Operation::Write(path) = &operation {
             manifest::write(path, &left, algorithm, |parent| {
-                left.stream(scope, mode, algorithm, rehash, parent)
+                let tree = left.read(scope, mode, algorithm, rehash, parent)?;
+                merge::with_digests(scope, tree)
             })?;
             return Ok(0);
         }
-        let a = left.stream(scope, mode, algorithm, rehash, None)?;
+        let a = left.read(scope, mode, algorithm, rehash, None)?;
         let mut out = BufWriter::new(crate::output::command_stdout());
         let check = manifest.is_some();
         let emit = |change: merge::Change, path: &[u8]| -> Result<()> {
@@ -207,10 +206,15 @@ pub(crate) fn run(name: &str, argv: &[std::ffi::OsString]) -> Result<i32> {
             Ok(())
         };
         let count = if let Operation::Pair(other) = &operation {
-            let b = other.stream(scope, mode, algorithm, rehash, None)?;
+            let b = other.read(scope, mode, algorithm, rehash, None)?;
             merge::compare(a, b, mode, emit)?
         } else {
-            merge::compare(manifest.context("missing manifest")?, a, mode, emit)?
+            let recorded = Reading {
+                entries: Entries::new(Source::Manifest(manifest.context("missing manifest")?)),
+                questions: None,
+                wanted: None,
+            };
+            merge::compare(recorded, a, mode, emit)?
         };
         out.flush()?;
         Ok(i32::from(count > 0))

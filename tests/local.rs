@@ -158,7 +158,68 @@ fn native_syq(args: &[&str]) -> Output {
         .expect("run native syq command")
 }
 
+/// Keep reading what `child` prints into pipes, so that it can go on while a
+/// test waits for something else. The test still collects it from `child`.
+/// On macOS, when two processes write to one pipe at once, as syq and its
+/// helper do, one can wait for room until something reads, although the pipe
+/// could still grow. A child no longer notices then that the test closed its
+/// output or does not read it.
+fn keep_reading(child: &mut std::process::Child) {
+    use std::os::fd::OwnedFd;
+    fn relay(mut printed: File) -> OwnedFd {
+        let (collected, mut collect) = process::with_inheritance_guard(std::io::pipe).unwrap();
+        let (send, receive) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buffer = vec![0; 64 << 10];
+            loop {
+                match printed.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) if send.send(buffer[..count].to_vec()).is_ok() => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => break,
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for chunk in receive {
+                if collect.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        collected.into()
+    }
+    if let Some(stdout) = child.stdout.take() {
+        child.stdout = Some(relay(OwnedFd::from(stdout).into()).into());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        child.stderr = Some(relay(OwnedFd::from(stderr).into()).into());
+    }
+}
+
+/// More than any pipe holds, so that this stops on every system if nothing
+/// reads what the child prints.
+#[test]
+fn a_child_that_a_test_waits_for_can_print_any_amount() {
+    let t = Tmp::new();
+    let ready = t.path("ready");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "seq 200000 | tee /dev/stderr; : > \"$1\"; cat", "sh"])
+        .arg(&ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the end of its output");
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let printed: String = (1..=200_000).map(|line| format!("{line}\n")).collect();
+    assert!(output.stdout == printed.as_bytes() && output.stderr == printed.as_bytes());
+}
+
 fn wait_for_confinement_marker(child: &mut std::process::Child, marker: &Path, stage: &str) {
+    keep_reading(child);
     let started = std::time::Instant::now();
     // The marker establishes ordering. This is only a deadlock bound, matching
     // the worker's continuation barrier, not a requirement on process startup.
@@ -299,6 +360,7 @@ fn wait_for_control_path_output(child: std::process::Child) -> Output {
 
 #[cfg(debug_assertions)]
 fn wait_for_child_output(mut child: std::process::Child, timeout: std::time::Duration) -> Output {
+    keep_reading(&mut child);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -319,9 +381,11 @@ fn wait_for_child_output(mut child: std::process::Child, timeout: std::time::Dur
 
 /// The private directories syq left in `tmp`, a copy's `TMPDIR` without
 /// `XDG_RUNTIME_DIR`: its own `syq-*` directories, and the socket
-/// directories of copies in this account's `syq-UID`, which stays.
+/// directories of copies in this account's `syq-UID` and `syq-persist-UID`,
+/// which stay.
 fn private_temporary_leftovers(tmp: &Path) -> Vec<String> {
-    let account = format!("syq-{}", unsafe { libc::geteuid() });
+    let user = unsafe { libc::geteuid() };
+    let accounts = [format!("syq-{user}"), format!("syq-persist-{user}")];
     let names = |directory: &Path| -> Vec<String> {
         match fs::read_dir(directory) {
             Ok(entries) => entries
@@ -333,13 +397,15 @@ fn private_temporary_leftovers(tmp: &Path) -> Vec<String> {
     };
     let mut left: Vec<String> = names(tmp)
         .into_iter()
-        .filter(|name| name.starts_with("syq-") && *name != account)
+        .filter(|name| name.starts_with("syq-") && !accounts.contains(name))
         .collect();
-    left.extend(
-        names(&tmp.join(&account))
-            .into_iter()
-            .map(|name| format!("{account}/{name}")),
-    );
+    for account in &accounts {
+        left.extend(
+            names(&tmp.join(account))
+                .into_iter()
+                .map(|name| format!("{account}/{name}")),
+        );
+    }
     left
 }
 
@@ -1296,6 +1362,9 @@ mod hashing;
 #[path = "local/input_fds.rs"]
 mod input_fds;
 #[cfg(debug_assertions)]
+#[path = "local/kept_login.rs"]
+mod kept_login;
+#[cfg(debug_assertions)]
 #[path = "local/late_writes.rs"]
 mod late_writes;
 #[path = "local/local_copy_selection.rs"]
@@ -1337,6 +1406,8 @@ mod sparse;
 mod ssh_persistence;
 #[path = "local/tuning.rs"]
 mod tuning;
+#[path = "local/udp.rs"]
+mod udp;
 
 #[path = "local/mv.rs"]
 mod mv;

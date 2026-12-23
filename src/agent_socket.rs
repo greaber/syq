@@ -89,7 +89,11 @@ pub(crate) fn inspect(socket: &Path, deadline: Instant) -> Agent {
 /// Wait until `stream` is ready for `events` or `deadline` passes. Polling
 /// leaves socket options alone: macOS refuses to set a timeout on a socket
 /// whose peer has already closed, as an agent may once it has answered.
-fn wait(stream: &UnixStream, events: libc::c_short, deadline: Instant) -> io::Result<()> {
+pub(crate) fn wait(
+    stream: &impl std::os::fd::AsFd,
+    events: libc::c_short,
+    deadline: Instant,
+) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -97,7 +101,7 @@ fn wait(stream: &UnixStream, events: libc::c_short, deadline: Instant) -> io::Re
             return Err(io::ErrorKind::TimedOut.into());
         }
         let mut descriptor = libc::pollfd {
-            fd: stream.as_raw_fd(),
+            fd: stream.as_fd().as_raw_fd(),
             events,
             revents: 0,
         };

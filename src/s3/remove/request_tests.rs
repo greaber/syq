@@ -215,3 +215,201 @@ async fn tigris_version_deletion_uses_individual_requests_and_other_deletion_sta
         }
     }
 }
+
+/// A bucket that answers a HEAD or a listing after a while.
+#[derive(Debug, Default)]
+struct Bucket {
+    keys: std::collections::BTreeSet<String>,
+    /// Keys and prefixes answered with this status, this late.
+    refused: Vec<(&'static str, u16, u64)>,
+    log: Mutex<Vec<String>>,
+    /// Requests being answered, and the most there were at once.
+    active: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+const ANSWER: u64 = 100;
+
+impl Bucket {
+    fn holding(keys: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            keys: keys.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+    fn answer(&self, method: &str, uri: &str) -> (u16, String) {
+        let url = url::Url::parse(uri).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        let key = url.path().strip_prefix("/bucket").unwrap();
+        let key = key.trim_start_matches('/').to_owned();
+        let name = query.get("prefix").map_or(key, |p| p.to_string());
+        self.log.lock().unwrap().push(format!("{method} {name}"));
+        if let Some((_, status, _)) = self.refused.iter().find(|(k, ..)| *k == name) {
+            return (*status, String::new());
+        }
+        let keys = &self.keys;
+        if method == "HEAD" {
+            return (if keys.contains(&name) { 200 } else { 404 }, String::new());
+        }
+        assert_eq!(method, "GET", "planning only reads");
+        let found = keys.iter().filter(|key| key.starts_with(&name));
+        let found = found.map(|key| {
+            if query.contains_key("versions") {
+                format!("<Version><Key>{key}</Key><VersionId>v</VersionId></Version>")
+            } else {
+                format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>")
+            }
+        });
+        let root = if query.contains_key("versions") {
+            "ListVersionsResult"
+        } else {
+            "ListBucketResult"
+        };
+        let found = found.collect::<String>();
+        (
+            200,
+            format!("<{root}><IsTruncated>false</IsTruncated>{found}</{root}>"),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Serve(Arc<Bucket>);
+impl HttpConnector for Serve {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let bucket = self.0.clone();
+        let (method, uri) = (request.method().to_owned(), request.uri().to_string());
+        HttpConnectorFuture::new(async move {
+            let active = bucket.active.fetch_add(1, Relaxed) + 1;
+            bucket.most.fetch_max(active, Relaxed);
+            let late = bucket.refused.iter().find(|(key, ..)| uri.contains(key));
+            let wait = late.map_or(ANSWER, |(_, _, wait)| *wait);
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            bucket.active.fetch_sub(1, Relaxed);
+            let (status, body) = bucket.answer(&method, &uri);
+            Ok(HttpResponse::new(
+                status.try_into().unwrap(),
+                SdkBody::from(body),
+            ))
+        })
+    }
+}
+
+/// What planning `selectors` gives: the selected keys with the selector that
+/// chose each, or the error, and the result records.
+async fn planned(
+    bucket: &Arc<Bucket>,
+    selectors: &[&str],
+    adjust: impl FnOnce(&mut Args),
+) -> (Result<Vec<(String, u64)>>, Vec<serde_json::Value>) {
+    let endpoint = "https://storage.example";
+    let temp = crate::test_support::tempdir().unwrap();
+    let results = temp.path().join("results");
+    let mut argv: Vec<std::ffi::OsString> = ["rm", "--on=s3://bucket", "--s3-endpoint", endpoint]
+        .iter()
+        .chain(selectors)
+        .map(Into::into)
+        .collect();
+    argv.extend(["--results".into(), results.clone().into()]);
+    let mut args = Args::parse_args(&argv).unwrap();
+    adjust(&mut args);
+    let progress = Progress::new(false, false, args.output.width);
+    progress.set_results(crate::results::start(&args, RunMode::Rm).unwrap().unwrap());
+    let mut summary = RmResultRecord {
+        status: crate::results::Status::Success,
+        exit_code: 0,
+        dry_run: true,
+        selectors_total: args.native.locations.len() as u64,
+        selectors_resolved: 0,
+        selectors_missing: 0,
+        entries_planned: 0,
+        entries_removed: 0,
+        entries_already_absent: 0,
+        entries_failed: 0,
+        errors: 0,
+        elapsed_ms: 0,
+    };
+    let bucket = bucket.clone();
+    let client = Client::from_conf(
+        client(Requests(Default::default()), endpoint)
+            .config()
+            .to_builder()
+            .http_client(http_client_fn(move |_, _| {
+                SharedHttpConnector::new(Serve(bucket.clone()))
+            }))
+            .build(),
+    );
+    let lookup = Lookup::new(&args, &client, Some(endpoint)).unwrap();
+    let entries = plan(&lookup, &progress, &mut summary).await;
+    let records = std::fs::read_to_string(results).unwrap();
+    (
+        entries.map(|entries| entries.into_iter().map(|e| (e.key, e.selector)).collect()),
+        records
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["type"] == "selection_result")
+            .collect(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn selectors_are_looked_up_side_by_side_within_the_request_limit() {
+    let keys: Vec<_> = (0..100).map(|i| format!("k{i:03}")).collect();
+    let files: Vec<_> = (0..30).map(|i| format!("tree{i:02}/file")).collect();
+    let bucket = || Arc::new(Bucket::holding([keys.clone(), files.clone()].concat()));
+    let trees: Vec<_> = (0..30).map(|i| format!("--src-dir=tree{i:02}")).collect();
+    let selectors: Vec<&str> = keys.iter().chain(&trees).map(String::as_str).collect();
+    let expected: Vec<_> = keys.iter().chain(&files).cloned().zip(0..).collect();
+    let fixed: fn(&mut Args) = |args| {
+        args.transfer.tuning_options = Some("s3-requests=4".parse().unwrap());
+    };
+    let ceiling: fn(&mut Args) = |args| {
+        args.transfer.resource_limits = Some("s3-requests=3".parse().unwrap());
+    };
+    for (all_versions, limit, most) in [
+        (false, None, 32..=256),
+        (true, None, 32..=256),
+        (false, Some(fixed), 4..=4),
+        (true, Some(fixed), 4..=4),
+        (false, Some(ceiling), 3..=3),
+    ] {
+        let bucket = bucket();
+        let started = tokio::time::Instant::now();
+        let (entries, records) = planned(&bucket, &selectors, |args| {
+            args.storage.remove.s3_all_versions = all_versions;
+            if let Some(limit) = limit {
+                limit(args);
+            }
+        })
+        .await;
+        assert_eq!(entries.unwrap(), expected);
+        assert!(most.contains(&bucket.most.load(Relaxed)), "{bucket:?}");
+        let requests = bucket.log.lock().unwrap().len();
+        assert_eq!(requests, selectors.len());
+        let rounds = requests.div_ceil(*most.start()) as u64;
+        assert!(started.elapsed().as_millis() as u64 <= ANSWER * (rounds + 1));
+        let recorded = records.iter().map(|r| r["selector"].as_u64().unwrap());
+        assert!(recorded.eq(0..selectors.len() as u64), "{records:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_selector_that_fails_gives_the_error_however_late() {
+    let refused = [
+        ("late", 403, 10 * ANSWER),
+        ("early", 409, 1),
+        ("tree/", 410, 1),
+    ];
+    let bucket = Arc::new(Bucket {
+        refused: refused.into(),
+        ..Bucket::holding(["a", "b"].map(String::from))
+    });
+    let selectors = ["a", "missing", "late", "early", "--src-dir=tree", "b"];
+    let (result, records) = planned(&bucket, &selectors, |_| ()).await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("403"), "{error}");
+    let recorded: Vec<_> = records
+        .iter()
+        .map(|record| record["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(recorded, ["resolved", "missing"]);
+}

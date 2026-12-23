@@ -6,17 +6,14 @@ use crate::s3::{admission::Concurrency, tuning, writer};
 const SMALL_UPLOAD: u64 = 1 << 20;
 /// The objects in progress when each of them has many parts, which already
 /// keep the request limit busy.
-const MULTIPART_OBJECTS: usize = 32;
+pub(super) const MULTIPART_OBJECTS: usize = 32;
 /// The parts that the objects in progress have together where they have few
 /// each. That is several times the requests that a batch starts with, as an
 /// object sends no parts while it is started or completed.
-const PARTS_IN_PROGRESS: usize = 256;
+pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
-/// Requests in flight when a batch of small objects other than files to
-/// upload starts on a far endpoint.
-const FAR_SMALL_REQUESTS: usize = 256;
 
 const LOCAL_PART: u64 = 64 << 20;
 const LOCAL_WORKERS: usize = 4;
@@ -109,19 +106,25 @@ impl RangeRamp {
 pub(super) enum DownloadSink<'a> {
     Writer(&'a writer::Writer),
     Memory(&'a mut Vec<bytes::Bytes>),
+    /// A copy that keeps none of the buffers it was read into.
+    Buffer(&'a mut Vec<u8>),
     /// Only the hash is wanted, to compare the object. Nothing is copied.
     Nowhere,
 }
 
 impl DownloadSink<'_> {
-    fn direct(&self, left: u64) -> bool {
-        matches!(self, Self::Writer(writer) if writer.direct(left))
+    fn direct(&self) -> bool {
+        matches!(self, Self::Writer(writer) if writer.direct())
     }
     async fn write(&mut self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.write(bytes, offset).await,
             Self::Memory(chunks) => {
                 chunks.push(bytes);
+                Ok(())
+            }
+            Self::Buffer(buffer) => {
+                buffer.extend_from_slice(&bytes);
                 Ok(())
             }
             Self::Nowhere => Ok(()),
@@ -134,18 +137,26 @@ impl DownloadSink<'_> {
                 chunks.extend(batch);
                 Ok(())
             }
+            Self::Buffer(buffer) => {
+                for bytes in batch {
+                    buffer.extend_from_slice(&bytes);
+                }
+                Ok(())
+            }
             Self::Nowhere => Ok(()),
         }
     }
     async fn flush(&self) -> Result<()> {
         match self {
             Self::Writer(writer) => writer.flush().await,
-            Self::Memory(_) | Self::Nowhere => Ok(()),
+            Self::Memory(_) | Self::Buffer(_) | Self::Nowhere => Ok(()),
         }
     }
     fn reset(&mut self) {
-        if let Self::Memory(chunks) = self {
-            chunks.clear();
+        match self {
+            Self::Memory(chunks) => chunks.clear(),
+            Self::Buffer(buffer) => buffer.clear(),
+            Self::Writer(_) | Self::Nowhere => {}
         }
     }
 }
@@ -512,7 +523,7 @@ impl Engine {
             // are added an eighth at a time: a short copy then ends before
             // it holds thousands it would barely use, and a long one still
             // reaches what its requests show pays.
-            return (FAR_SMALL_REQUESTS, true);
+            return tuning::small_object_requests(true);
         }
         if single_request && !tiny {
             // Objects of a megabyte or more fill a path with fewer requests.
@@ -711,12 +722,9 @@ impl Engine {
         let mut batch_size = 0;
         let batch_limit = match &output {
             DownloadSink::Writer(writer) => writer.batch_size(),
-            DownloadSink::Memory(_) | DownloadSink::Nowhere => writer::BUFFERED_CHUNK,
+            _ => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
-        // Settled for all attempts. Direct writes need an alignment that an
-        // interrupted buffered attempt can leave.
-        let direct = output.direct(self.progress.bytes_left());
         loop {
             self.check_cancelled()?;
             let unsent = attempt == 0 && initial.is_none();
@@ -733,7 +741,7 @@ impl Engine {
             // How fast a comparison reads says nothing about the requests of the
             // copy, which may be uploads.
             let following = match &output {
-                DownloadSink::Nowhere => tuning::Attempt::default(),
+                DownloadSink::Buffer(_) | DownloadSink::Nowhere => tuning::Attempt::default(),
                 DownloadSink::Writer(_) | DownloadSink::Memory(_) => {
                     slot.attempt(false, length, done)
                 }
@@ -744,6 +752,8 @@ impl Engine {
             let mut retry_delay = None;
             // Whether the GET failed in a way no resend can fix.
             let mut unanswerable = false;
+            // Whether a write to the file failed, which no resend can fix either.
+            let mut unwritten = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
                     if following.is_overdue() {
@@ -833,7 +843,7 @@ impl Engine {
                         }
                     }
                 };
-                if !direct {
+                if !output.direct() {
                     let mut body = body;
                     loop {
                         let next = following.read(body.next());
@@ -907,11 +917,9 @@ impl Engine {
                 }
                 let writer = match &output {
                     DownloadSink::Writer(writer) => *writer,
-                    DownloadSink::Memory(_) | DownloadSink::Nowhere => {
-                        unreachable!("only a file is written directly")
-                    }
+                    _ => unreachable!("only a file is written directly"),
                 };
-                let _range = writer.range();
+                let mut blocks = writer.blocks();
                 let mut body = body.into_async_read();
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
@@ -943,8 +951,9 @@ impl Engine {
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     let left = self.progress.bytes_left();
-                    let write = writer.write_block(buffer, offset + done, padded, left);
-                    buffer = following.aside(write).await?;
+                    let write = blocks.write(buffer, offset + done, padded, left);
+                    let written = following.aside(write).await;
+                    buffer = written.inspect_err(|_| unwritten = true)?;
                     done += want as u64;
                     observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);
@@ -966,7 +975,7 @@ impl Engine {
                     );
                     crate::s3::diagnostics::elapsed(started, "download_range", attempt_length);
                     slot.completed(length);
-                    if !matches!(output, DownloadSink::Nowhere) {
+                    if !matches!(output, DownloadSink::Buffer(_) | DownloadSink::Nowhere) {
                         self.progress.add_bytes(length);
                     }
                     self.outage.responded();
@@ -981,7 +990,10 @@ impl Engine {
                     sample = None;
                     slot.go_again().await;
                 }
-                Err(e) if attempt < self.options.retries && !unanswerable && !permanent(&e) => {
+                Err(e)
+                    if attempt < self.options.retries
+                        && !(unanswerable || unwritten || permanent(&e)) =>
+                {
                     drop(following);
                     output.flush().await?;
                     self.check_cancelled()?;

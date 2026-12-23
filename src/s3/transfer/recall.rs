@@ -259,6 +259,12 @@ impl Engine {
             });
         }
     }
+    /// Whether an earlier download noted where to list `prefix`, and found more
+    /// there than a page shows. A page of it read ahead would be of no use.
+    pub(super) fn notes_pages(&self, prefix: &str) -> bool {
+        let expected = self.seen.get().and_then(|seen| seen.expected(prefix));
+        expected.is_some_and(|expected| expected.goes_on())
+    }
     /// Whether an earlier copy found objects under what this download names, so
     /// that it lists there before it knows that no object has that name.
     pub(super) fn expects_directory(&self, locations: &[Location]) -> bool {

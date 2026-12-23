@@ -1,6 +1,7 @@
 use super::Route;
 mod authorization;
 mod checkpoint;
+pub(in crate::s3) mod comparison;
 mod cross_copy;
 mod directory_permissions;
 mod discovery;
@@ -18,6 +19,7 @@ use super::{
     admission::parallel,
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
+    listing::engine::Page,
     local::{self, Destination, Source},
     report::{self, MatchBasis, Outcome},
     state::State,
@@ -288,7 +290,7 @@ impl Download {
 }
 /// What was read of a source directory before its turn in the plan.
 enum Early {
-    Page(super::listing::engine::Page),
+    Page(Page),
     Whole(client::Listing),
 }
 struct DownloadPlan {
@@ -308,7 +310,8 @@ struct UploadState {
     metadata: Metadata,
     #[serde(default, skip_serializing_if = "Algorithm::is_sha256")]
     algorithm: Algorithm,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    // Comes last: `State::add` adds parts at the end of the record.
+    #[serde(default)]
     completed: BTreeMap<i32, UploadedPart>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -319,11 +322,6 @@ struct UploadedPart {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     checksum: String,
     length: u64,
-}
-struct Acknowledged {
-    parts: BTreeMap<i32, UploadedPart>,
-    saved: tokio::time::Instant,
-    dirty: bool,
 }
 impl UploadState {
     fn acknowledged_part(&self, number: i32, etag: &str, checksum: &str, length: u64) -> bool {
@@ -386,6 +384,18 @@ fn slow(took: Duration) -> bool {
 /// Turns to read such a part, for all files together.
 static PARTS_AHEAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
+/// How long a download in parts goes on before there is a record of it. One that
+/// fails or is interrupted before keeps its finished parts all the same. Only if
+/// syq is killed, a rerun starts it over, and the partial file stays.
+fn worth_keeping() -> Duration {
+    // Tests do not wait that long.
+    #[cfg(debug_assertions)]
+    if let Ok(after) = std::env::var("SYQ_TEST_S3_KEEP_AFTER_MS") {
+        return Duration::from_millis(after.parse().expect("milliseconds"));
+    }
+    Duration::from_secs(10)
+}
+
 /// Whether a part of an upload has failed, so that the others can stop.
 type Failed = Arc<tokio::sync::watch::Sender<bool>>;
 
@@ -426,9 +436,10 @@ struct DownloadState {
     partial: String,
     dev: u64,
     ino: u64,
-    parts: BTreeMap<u64, String>,
     #[serde(default)]
     hash_algorithm: HashAlgorithm,
+    // Comes last: `State::add` adds parts at the end of the record.
+    parts: BTreeMap<u64, String>,
 }
 
 /// What listing an upload's destination found, and under which prefixes it
@@ -453,31 +464,14 @@ impl DestinationListing {
     }
 }
 
-/// Finish both responses for every directory in a group before walking any
-/// of them. A LIST that nobody reads meanwhile would otherwise stay in flight
-/// for as long as the walks before it take. Each walk then has its usual
-/// listing concurrency.
-fn directory_checks<T>(
-    checks: impl Iterator<Item = impl std::future::Future<Output = Result<T>>>,
-    pairs: usize,
-) -> impl futures_util::Stream<Item = Result<T>> {
-    stream::unfold(checks, move |mut checks| async move {
-        let mut group = stream::FuturesOrdered::from_iter(checks.by_ref().take(pairs));
-        if group.is_empty() {
-            return None;
-        }
-        let mut ready = Vec::with_capacity(group.len());
-        while let Some(result) = group.next().await {
-            let stop = result.is_err();
-            ready.push(result);
-            if stop {
-                // Finish earlier walks before reporting this error.
-                break;
-            }
-        }
-        Some((stream::iter(ready), checks))
-    })
-    .flatten()
+/// The most names looked up ahead of their turn where they can be directories'.
+/// Each may then hold the first page of a listing, up to 1,000 keys.
+const DIRECTORIES_AHEAD: usize = 256;
+
+/// The most sources that the open files leave room to look up at once. Each
+/// lookup takes a connection.
+fn lookup_room() -> usize {
+    super::tuning::small_object_capacity(1).unwrap_or(super::tuning::INITIAL_REQUESTS)
 }
 
 impl Engine {
@@ -528,6 +522,26 @@ impl Engine {
     }
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
         let setup = super::diagnostics::start();
+        let (engine, note) = Self::connect(args, progress).await?;
+        let (args, progress) = (&engine.args, &engine.progress);
+        if let Some(note) = note.filter(|_| args.verbose > 0) {
+            progress.println(&note);
+        }
+        // With a bandwidth limit, requests wait for each other.
+        if matches!(engine.options.route, Route::Upload | Route::Download)
+            && engine.options.retries > 0
+            && args.transfer.bwlimit_bytes == 0
+        {
+            let progress = progress.clone();
+            engine
+                .tuning
+                .follow_requests(move || (progress.bytes_left(), progress.files_left()));
+        }
+        super::diagnostics::elapsed(setup, "client_setup", 0);
+        Ok(Arc::new(engine))
+    }
+    /// An engine with its connections, and what to tell the user about them.
+    async fn connect(args: Arc<Args>, progress: Arc<Progress>) -> Result<(Self, Option<String>)> {
         let mut options = args.storage.options.clone().unwrap();
         // A delegated signing request carries the caller's endpoint. For a
         // local client, leave environment and profile resolution to the SDK.
@@ -549,9 +563,6 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
-        if let Some(note) = note.filter(|_| args.verbose > 0) {
-            progress.println(&note);
-        }
         anyhow::ensure!(
             authorization.is_none() || (options.ambient() && options.source_service.is_none()),
             "only s3:// buckets can be used with --auth-from"
@@ -583,17 +594,8 @@ impl Engine {
             tuning.requests.share(shared.clone());
             source.tuning.requests.share(shared);
         }
-        // With a bandwidth limit, requests wait for each other.
-        if matches!(options.route, Route::Upload | Route::Download)
-            && options.retries > 0
-            && args.transfer.bwlimit_bytes == 0
-        {
-            let progress = progress.clone();
-            tuning.follow_requests(move || (progress.bytes_left(), progress.files_left()));
-        }
-        super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
-        Ok(Arc::new(Self {
+        let engine = Self {
             tuning,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
@@ -622,7 +624,8 @@ impl Engine {
             destination_unordered: Default::default(),
             checkpoints: Default::default(),
             checkpoints_left: Default::default(),
-        }))
+        };
+        Ok((engine, note))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let engine = self.clone();
@@ -636,6 +639,7 @@ impl Engine {
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, terminate) = &mut *signals;
+        let mut hang_up = crate::process::signals::hang_up()?;
         tokio::pin!(work);
         let outage = self.outage.clone();
         let source_outage = self.source.as_ref().map(|source| source.outage.clone());
@@ -653,6 +657,7 @@ impl Engine {
             }),
             _ = sigint.recv() => Some("interrupted"),
             _ = terminate.recv() => Some("terminated"),
+            _ = hang_up.recv() => Some("terminated by a hang-up"),
             _ = outage.stopped() => None,
             _ = source_stopped => None,
         };
@@ -2380,13 +2385,11 @@ impl Engine {
             let state = if recorded {
                 let state = State::open(&self.identity(&source.key, "upload"))?;
                 let saved: Option<UploadState> = state.load()?;
-                anyhow::ensure!(
-                    saved
-                        .as_ref()
-                        .is_some_and(|saved| saved.upload_id == upload.upload_id
-                            && saved.digest == upload.digest),
-                    "upload recovery changed during preparation; rerun the copy"
-                );
+                let saved = saved.filter(|saved| {
+                    saved.upload_id == upload.upload_id && saved.digest == upload.digest
+                });
+                let changed = "upload recovery changed during preparation; rerun the copy";
+                state.go_on_with(&saved.context(changed)?)?;
                 state
             } else {
                 // This upload has never been published in the recovery cache.
@@ -2403,16 +2406,6 @@ impl Engine {
                     }
                 } else {
                     payload
-                };
-                let acknowledged = Mutex::new(Acknowledged {
-                    parts: upload.completed.clone(),
-                    saved: tokio::time::Instant::now(),
-                    dirty: false,
-                });
-                let save = |parts: &BTreeMap<i32, UploadedPart>| {
-                    let mut record = upload.clone();
-                    record.completed = parts.clone();
-                    state.save(&record)
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = Failed::default();
@@ -2439,8 +2432,7 @@ impl Engine {
                     let payload = &payload;
                     let upload = &upload;
                     let uploaded = &uploaded;
-                    let acknowledged = &acknowledged;
-                    let save = &save;
+                    let state = &state;
                     let failed = &failed;
                     let parts = &parts;
                     let (sent_before, sending) = (&sent_before, &sending);
@@ -2575,24 +2567,12 @@ impl Engine {
                             None => (!algorithm.is_sha256()).then(|| recorded.to_owned()),
                         };
                         if let Some(identity) = identity {
-                            let mut acknowledged = acknowledged.lock().await;
-                            acknowledged.parts.insert(
-                                number,
-                                UploadedPart {
-                                    etag: etag.into(),
-                                    checksum: identity,
-                                    length,
-                                },
-                            );
-                            acknowledged.dirty = true;
-                            // The record grows with each part. Saving at most
-                            // once a second bounds its rewrites; an unsaved
-                            // acknowledgment only uploads that part again.
-                            if acknowledged.saved.elapsed() >= Duration::from_secs(1) {
-                                save(&acknowledged.parts)?;
-                                acknowledged.saved = tokio::time::Instant::now();
-                                acknowledged.dirty = false;
-                            }
+                            let part = UploadedPart {
+                                etag: etag.into(),
+                                checksum: identity,
+                                length,
+                            };
+                            state.add(index + 1, &part)?;
                         }
                         slot.completed(length);
                         self.progress.add_bytes(length);
@@ -2621,13 +2601,6 @@ impl Engine {
                         })
                         .collect::<Vec<Result<_>>>()
                         .await;
-                if results.iter().any(Result::is_err) {
-                    let acknowledged = acknowledged.lock().await;
-                    if acknowledged.dirty {
-                        // Keep the part failure as the reported error.
-                        let _ = save(&acknowledged.parts);
-                    }
-                }
                 let completed = results.into_iter().collect::<Result<Vec<_>>>()?;
                 self.check_cancelled()?;
                 // The parts' bodies checked the opened file after reading it;
@@ -2922,17 +2895,81 @@ impl Engine {
         })
     }
 
-    async fn download_plan(&self, destination_prefix: &str) -> Result<DownloadPlan> {
+    /// Refuse a source named as a directory whose name is an object's.
+    async fn check_prefix(&self, bucket: &str, key: &str) -> Result<()> {
+        if !key.is_empty() {
+            let slot = self.source_requests().acquire().await;
+            let head = client::head(self.source_client(), bucket, key);
+            if slot.run(head).await?.is_some() {
+                return Err(report::ObjectAtPrefix(key.to_owned()).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The first page of everything under a source prefix, read before the
+    /// prefix has its turn in the plan.
+    async fn first_page(&self, bucket: &str, prefix: &str) -> Result<Page> {
+        let store = super::listing::S3 {
+            client: self.source_client().clone(),
+            bucket: bucket.into(),
+            divides: false,
+        };
+        let slot = self.source_requests().acquire().await;
+        slot.run(super::listing::engine::read(&store, prefix, false, None))
+            .await
+    }
+
+    /// Everything under a source prefix, from its `first` page on where that has
+    /// been read.
+    async fn list_source(
+        &self,
+        base: &str,
+        matcher: Option<&ignore::gitignore::Gitignore>,
+        prefix: &str,
+        first: Option<Page>,
+    ) -> Result<client::Listing> {
+        let locations = &self.args.native.locations;
+        let sources = &locations[..locations.len() - 1];
+        self.recall_downloads(base, sources);
+        let bucket = self.options.route.source_bucket();
+        // The names after this one are looked up meanwhile.
+        let requests = (sources.len() > 1).then(|| self.source_requests());
+        // Without a first page, a request about the name itself runs beside
+        // the listing.
+        let beside = usize::from(first.is_none());
+        client::list_limited(
+            self.source_client(),
+            self.source_endpoint(),
+            bucket.unwrap_or(&self.options.bucket),
+            prefix,
+            self.source_listing_concurrency()
+                .min(self.source_requests().limit().saturating_sub(beside))
+                .max(1),
+            client::ListOptions {
+                matcher,
+                retain_times: self.args.selection.expressions.uses_source_s3_time(),
+                slots: None,
+                requests,
+                first,
+                seen: self.seen.get().map(Arc::as_ref),
+            },
+        )
+        .await
+    }
+
+    async fn download_plan(self: &Arc<Self>, destination_prefix: &str) -> Result<DownloadPlan> {
         let mut prune = super::prune::Plan::default();
         let count = self.args.native.locations.len() - 1;
-        let base = local::key_path(
+        let base: Arc<str> = local::key_path(
             self.args
                 .native
                 .source_root
                 .as_deref()
                 .or(self.args.native.source_cwd.as_deref())
                 .unwrap_or(b"."),
-        )?;
+        )?
+        .into();
         let manifest = if self.args.mapping.input.is_some() {
             Some(match self.args.mapping.parsed.clone() {
                 Some(parsed) => parsed,
@@ -3003,7 +3040,7 @@ impl Engine {
             Ok((key, path, location.selection, None, None, None))
         });
         let selectors = mapping_selectors.chain(path_selectors);
-        let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?;
+        let matcher = crate::scan::build_ignore(&self.args.selection.ignore_lines)?.map(Arc::new);
         let source_bucket = self
             .options
             .route
@@ -3039,126 +3076,110 @@ impl Engine {
                 format!("{key}/")
             }
         };
-        // For a download of several explicitly named directories, overlap
-        // their conflict checks and first LISTs. Leave the rest of each walk
-        // until its turn so we never buffer several entire directory trees.
-        let width = self
-            .source_listing_concurrency()
-            .min(client::LISTING_REQUESTS)
-            .min(self.tuning.request_limit());
-        // Keep at least two rounds so the tuner can measure a response on
-        // a warm connection. Counting only new TLS handshakes can turn a
-        // local download into many more, smaller range requests.
-        let pairs = (width / 2).min(locations.len().div_ceil(2));
-        let ahead = (pairs >= 2
-            && !self.options.route.between_buckets()
-            && self.authorization.is_none()
-            && !self.args.copy_policy.moving
-            && locations
-                .iter()
-                .all(|location| directory(location.selection)))
-        .then(|| super::listing::S3 {
-            client: self.source_client().clone(),
-            bucket: source_bucket.into(),
-            divides: super::listing::lists_in_byte_order(self.source_endpoint(), source_bucket),
-        });
-        let ahead = ahead.as_ref();
-        let check_prefix = async |key: &str| -> Result<()> {
-            if !key.is_empty()
-                && client::head(self.source_client(), source_bucket, key)
-                    .await?
-                    .is_some()
-            {
-                return Err(report::ObjectAtPrefix(key.to_owned()).into());
-            }
-            Ok(())
-        };
         // One name may be a directory's. Several are listed, or not, in turn.
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, first: Option<_>| {
-            self.recall_downloads(&base, locations);
-            // Without a first page, a request about the name itself runs beside
-            // the listing.
-            let beside = usize::from(first.is_none());
-            client::list_limited(
-                self.source_client(),
-                self.source_endpoint(),
-                source_bucket,
-                prefix,
-                self.source_listing_concurrency()
-                    .min(self.tuning.request_limit().saturating_sub(beside))
-                    .max(1),
-                client::ListOptions {
-                    matcher: matcher.as_ref(),
-                    retain_times: self.args.selection.expressions.uses_source_s3_time(),
-                    slots: None,
-                    first,
-                    seen: self.seen.get().map(Arc::as_ref),
-                },
-            )
-            .await
+        let list = async |prefix: &str, first| {
+            self.list_source(&base, matcher.as_deref(), prefix, first)
+                .await
         };
-        // Keep selector order for claims, but overlap bounded source metadata reads.
-        let checks = selectors.map(|selector| async move {
-            self.check_cancelled()?;
-            let selector = selector?;
-            let prefix = self.args.mapping.input.is_none() && directory(selector.2);
-            if let Some(store) = ahead {
-                let path = prefix_for(&selector.0);
-                let ((), first) = tokio::try_join!(
-                    check_prefix(&selector.0),
-                    super::listing::engine::read(store, &path, false, None)
-                )?;
-                return Ok((selector, None, None, Some(Early::Page(first))));
-            }
-            let mut copy_source = None;
-            let mut exact = None;
-            let mut early = None;
-            if !selector.0.is_empty() && !prefix {
-                // A download compares the exact source with an existing
-                // file; a server copy reads its checksums later if needed.
-                let ask_checksums =
-                    !self.options.route.between_buckets() && self.uses_provider_checksums();
-                let head = self.source_head(&selector.0, ask_checksums);
-                let path = prefix_for(&selector.0);
-                let expected =
-                    selector.2 != SourceSelection::File && self.expects_directory(locations);
-                let listing = async {
-                    match expected {
-                        true => Some(list(&path, None).await),
-                        false => None,
+        // Look up several names side by side, and read the first page of each
+        // that is a directory. Leave the rest of each walk until its turn so
+        // we never buffer several entire directory trees.
+        let mapped = self.args.mapping.input.is_some();
+        let several = locations.len() > 1 && self.options.source_version.is_none();
+        let download = self.options.route == Route::Download;
+        let most = if mapped {
+            lookup_room()
+        } else if download && locations.iter().all(|l| directory(l.selection)) {
+            // Keep at least two rounds so the tuner can measure a response on
+            // a warm connection. Counting only new TLS handshakes can turn a
+            // local download into many more, smaller range requests.
+            let half = locations.len().div_ceil(2);
+            half.min(DIRECTORIES_AHEAD).min(lookup_room())
+        } else {
+            DIRECTORIES_AHEAD.min(lookup_room())
+        };
+        let lookups = selectors.map(|selector| {
+            let (engine, base, matcher) = (self.clone(), base.clone(), matcher.clone());
+            async move {
+                engine.check_cancelled()?;
+                let selector = selector?;
+                let (key, selection) = (&selector.0, selector.2);
+                let bucket = engine.options.route.source_bucket();
+                let bucket = bucket.unwrap_or(&engine.options.bucket);
+                let path = prefix_for(key);
+                let maybe = !mapped && selection != SourceSelection::File;
+                let locations = &engine.args.native.locations;
+                let sources = &locations[..locations.len() - 1];
+                let ahead = || {
+                    several && {
+                        engine.recall_downloads(&base, sources);
+                        matcher.is_some() || !engine.notes_pages(&path)
                     }
                 };
-                let (mut source, listed) = match select(pin!(head), pin!(listing)).await {
-                    // An object, or a failure, decides by itself.
-                    Either::Left((source, listing)) => match source? {
-                        None => (None, listing.await),
-                        found => (found, None),
-                    },
-                    Either::Right((listed, head)) => (head.await?, listed),
-                };
-                if source.is_none() {
-                    early = listed.transpose()?.map(Early::Whole);
+                if !mapped && directory(selection) {
+                    let mut early = None;
+                    if ahead() {
+                        let checked = engine.check_prefix(bucket, key);
+                        let page = engine.first_page(bucket, &path);
+                        early = Some(Early::Page(tokio::try_join!(checked, page)?.1));
+                    }
+                    return Ok((selector, None, None, early));
                 }
-                if source.is_none() && self.args.mapping.input.is_some() {
-                    source = self.source_head(&format!("{}/", selector.0), false).await?;
+                let mut copy_source = None;
+                let mut exact = None;
+                let mut early = None;
+                if !key.is_empty() {
+                    // A download compares the exact source with an existing
+                    // file; a server copy reads its checksums later if needed.
+                    let ask_checksums =
+                        !engine.options.route.between_buckets() && engine.uses_provider_checksums();
+                    let head = engine.source_head(key, ask_checksums);
+                    let expected = maybe && engine.expects_directory(sources);
+                    let listing = async {
+                        match expected {
+                            true => {
+                                let matcher = matcher.as_deref();
+                                let list = engine.list_source(&base, matcher, &path, None);
+                                // Listing takes much state, which the other
+                                // lookups have no use for.
+                                Some(Box::pin(list).await)
+                            }
+                            false => None,
+                        }
+                    };
+                    let (mut source, listed) = match select(pin!(head), pin!(listing)).await {
+                        // An object, or a failure, decides by itself.
+                        Either::Left((source, listing)) => match source? {
+                            None => (None, listing.await),
+                            found => (found, None),
+                        },
+                        Either::Right((listed, head)) => (head.await?, listed),
+                    };
+                    if source.is_none() {
+                        early = listed.transpose()?.map(Early::Whole);
+                    }
+                    if source.is_none() && mapped {
+                        source = engine.source_head(&format!("{key}/"), false).await?;
+                    }
+                    if engine.options.route.between_buckets() {
+                        exact = source.as_ref().map(|(object, _)| object.clone());
+                        copy_source = source;
+                    } else {
+                        exact = source.map(|(object, _)| object);
+                    }
                 }
-                if self.options.route.between_buckets() {
-                    exact = source.as_ref().map(|(object, _)| object.clone());
-                    copy_source = source;
-                } else {
-                    exact = source.map(|(object, _)| object);
+                if maybe && exact.is_none() && ahead() {
+                    early = Some(Early::Page(engine.first_page(bucket, &path).await?));
                 }
+                Ok::<_, anyhow::Error>((selector, exact, copy_source, early))
             }
-            Ok::<_, anyhow::Error>((selector, exact, copy_source, early))
         });
-        let selectors = if ahead.is_some() {
-            directory_checks(checks, pairs).left_stream()
-        } else {
-            stream::iter(checks).buffered(32).right_stream()
-        };
+        let requests = self.source_requests().clone();
+        let lookups = stream::iter(lookups.map(Either::Right));
+        let selectors = super::admission::in_order(lookups, requests, most);
         tokio::pin!(selectors);
         while let Some(selector) = selectors.next().await {
             self.check_cancelled()?;
@@ -3168,7 +3189,7 @@ impl Engine {
                 mut copy_source,
                 early,
             ) = selector?;
-            let (first, early) = match early {
+            let (mut first, early) = match early {
                 Some(Early::Page(page)) => (Some(page), None),
                 Some(Early::Whole(listing)) => (None, Some(listing)),
                 None => (None, None),
@@ -3181,11 +3202,14 @@ impl Engine {
             let contents = selection == SourceSelection::Contents;
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
-                if let Some(first) = first {
+                if let Some(first) = first.take() {
                     Some(list(&prefix, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
-                    let ((), listed) = tokio::try_join!(check_prefix(&key), list(&prefix, None))?;
+                    let ((), listed) = tokio::try_join!(
+                        self.check_prefix(source_bucket, &key),
+                        list(&prefix, None)
+                    )?;
                     Some(listed)
                 }
             } else {
@@ -3251,7 +3275,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, None).await?,
+                        None => list(&prefix, first.take()).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -3316,7 +3340,7 @@ impl Engine {
                 };
             for object in objects {
                 let (key, size, path, kind, directory, service_time, source_object) = object?;
-                if !from_listing && selection::ignores_named(matcher.as_ref(), &key, directory) {
+                if !from_listing && selection::ignores_named(matcher.as_deref(), &key, directory) {
                     self.progress.paths_ignored.fetch_add(1, Relaxed);
                     prune.protect(path.as_bytes());
                     continue;
@@ -4200,15 +4224,14 @@ impl Engine {
             state.save(&record)?;
             remove_partial(root, &old)?;
         }
-        let mut cleanup = if state.has_record() {
-            None
-        } else {
-            Some(PartialCleanup::new(
-                root,
-                RelativePath::new(record.partial.as_bytes())?,
-                (record.dev, record.ino),
-            ))
-        };
+        let cleanup = PartialCleanup::new(
+            root,
+            RelativePath::new(record.partial.as_bytes())?,
+            (record.dev, record.ino),
+        );
+        if state.has_record() {
+            cleanup.disarm();
+        }
         let range_algorithm = record.hash_algorithm;
         let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
@@ -4219,20 +4242,19 @@ impl Engine {
         } else {
             range_size
         };
-        struct DownloadRecord {
-            state: DownloadState,
-            saved: tokio::time::Instant,
-            dirty: bool,
-        }
-        let record = Arc::new(Mutex::new(DownloadRecord {
-            state: record,
-            saved: tokio::time::Instant::now(),
-            dirty: false,
-        }));
+        let record = Arc::new(Mutex::new(record));
+        // The partial file stays only with a record that names it.
+        let keep = |record: &DownloadState| {
+            if state.is_put_off() && state.save(record).is_ok() && state.has_record() {
+                cleanup.disarm();
+            }
+        };
         // Without a part, as when there is no room for the object or it can be
         // found but not read, there is no progress for a rerun to keep.
-        let abandon = |record: &DownloadRecord| {
-            if record.state.parts.is_empty() && remove_partial(root, &record.state).is_ok() {
+        let abandon = |record: &DownloadState| {
+            if !record.parts.is_empty() {
+                keep(record);
+            } else if remove_partial(root, record).is_ok() {
                 let _ = state.clear();
             }
         };
@@ -4279,7 +4301,7 @@ impl Engine {
             .filter(|&limit| limit > workers && parts > workers as u64 && !reused_partial)
             .unwrap_or(workers);
         let ramp = (limit > workers).then(|| Arc::new(fast::RangeRamp::new(limit)));
-        let copied = stream::iter((0..parts).step_by((range_size / part_size) as usize))
+        let copying = stream::iter((0..parts).step_by((range_size / part_size) as usize))
             .then(|index| fast::RangeRamp::admit(ramp.clone(), index))
             .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
@@ -4311,7 +4333,7 @@ impl Engine {
                         self.progress.bytes_unchanged.fetch_add(length, Relaxed);
                         return Ok::<_, anyhow::Error>((index, None));
                     }
-                    let previous = record.lock().await.state.parts.get(&index).cloned();
+                    let previous = record.lock().await.parts.get(&index).cloned();
                     if let Some(hash) = previous {
                         let f = file.clone();
                         let actual = tokio::task::spawn_blocking(move || {
@@ -4343,7 +4365,6 @@ impl Engine {
                             )
                             .await?;
                         output.flush().await?;
-                        output.write_back(offset, length);
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
                     let result = if parallel {
@@ -4361,18 +4382,9 @@ impl Engine {
                         result => result?,
                     };
                     let mut record = record.lock().await;
-                    record.state.parts.insert(index, hash);
-                    if let Some(hash) = second {
-                        record.state.parts.insert(index + 1, hash);
-                    }
-                    record.dirty = true;
-                    // The record grows with each part. Saving at most once a
-                    // second bounds its rewrites; an unsaved part only
-                    // downloads again on resume.
-                    if record.saved.elapsed() >= Duration::from_secs(1) {
-                        state.save(&record.state)?;
-                        record.saved = tokio::time::Instant::now();
-                        record.dirty = false;
+                    for (index, hash) in (index..).zip([Some(hash), second].into_iter().flatten()) {
+                        state.add(index, &hash)?;
+                        record.parts.insert(index, hash);
                     }
                     Ok((index, pieces))
                 }
@@ -4383,20 +4395,24 @@ impl Engine {
                     siblings.failed.store(true, Relaxed);
                 }
             })
-            .collect::<Vec<Result<_>>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>();
-        let flushed = output.finish().await;
-        let published = async {
+            .collect::<Vec<Result<_>>>();
+        let publishing = async {
+            let copied = copying.await.into_iter().collect::<Result<Vec<_>>>();
+            let flushed = output.finish().await;
             let copied = copied?;
             flushed?;
-            let partial = record.lock().await.state.partial.clone();
+            let partial = record.lock().await.partial.clone();
             let partial_path = RelativePath::new(partial.as_bytes())?;
             // A network filesystem may flush here; keep that off the async workers.
             let writer = file.clone();
             let label = path.to_path_buf();
             tokio::task::spawn_blocking(move || {
+                #[cfg(debug_assertions)]
+                crate::fsops::test_race_barrier(
+                    "SYQ_TEST_S3_PUBLISH_READY_FILE",
+                    "SYQ_TEST_S3_PUBLISH_CONTINUE_FILE",
+                    "publication of a download",
+                )?;
                 crate::fsops::check_destination_writes(&writer, &label)
             })
             .await??;
@@ -4453,20 +4469,24 @@ impl Engine {
             let m = file.metadata()?;
             self.publish_download(root, &partial_path, &path, (m.dev(), m.ino()), replaces)?;
             Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if let Err(error) = published {
-            let record = record.lock().await;
-            abandon(&record);
-            if record.dirty {
-                // Keep the download or publication failure as the reported error.
-                let _ = state.save(&record.state);
+        };
+        // A slow disk may need long for what is there, so this runs until the end.
+        let keep_later = async {
+            tokio::time::sleep(worth_keeping()).await;
+            keep(&*record.lock().await);
+        };
+        let published = {
+            tokio::pin!(publishing, keep_later);
+            match select(publishing, keep_later).await {
+                Either::Left((published, _)) => published,
+                Either::Right(((), publishing)) => publishing.await,
             }
+        };
+        if let Err(error) = published {
+            abandon(&*record.lock().await);
             return Err(error);
         }
-        if let Some(cleanup) = &mut cleanup {
-            cleanup.disarm();
-        }
+        cleanup.disarm();
         state.clear()?;
         Ok(downloaded(object.size))
     }
@@ -4478,6 +4498,8 @@ impl Engine {
         readback: bool,
     ) -> Result<super::writer::Writer> {
         let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        #[cfg(target_os = "linux")]
+        let writer = writer.with_early_writes(part_size.unwrap_or(size), self.progress.clone());
         // Ranges that are written in different ways may not share a page.
         let shared = part_size.is_some_and(|size| !size.is_multiple_of(super::writer::page()));
         // A move removes the source next. Do not leave more of what is then
@@ -4655,7 +4677,7 @@ impl Engine {
                 let file = root.create_file(&partial, 0o600)?;
                 let m = file.metadata()?;
                 let identity = (m.dev(), m.ino());
-                let mut cleanup = PartialCleanup::new(&root, partial.clone(), identity);
+                let cleanup = PartialCleanup::new(&root, partial.clone(), identity);
                 super::writer::write_chunks(&file, &chunks)?;
                 crate::fsops::check_destination_writes(&file, &path_buf)?;
                 local::apply_file_metadata(
@@ -4686,7 +4708,7 @@ impl Engine {
         let file = Arc::new(root.create_file(&partial, 0o600)?);
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
-        let mut cleanup = PartialCleanup::new(root, partial.clone(), identity);
+        let cleanup = PartialCleanup::new(root, partial.clone(), identity);
         let output = self.download_writer(file.clone(), object.size, None, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
@@ -4740,7 +4762,7 @@ impl Engine {
             root.identity().dev,
             root.identity().ino,
         );
-        let state = State::open(&self.identity(key, &extra))?;
+        let state = State::open_or_put_off(&self.identity(key, &extra))?;
         let saved = state.load()?;
         Ok((state, saved))
     }
@@ -4776,7 +4798,7 @@ impl Engine {
             let _ = remove_partial(root, &record);
             return Err(error.into());
         }
-        if save {
+        if save && !state.is_put_off() {
             state.save(&record)?;
         }
         Ok((record, file))
@@ -4944,7 +4966,8 @@ impl Engine {
             (hash.to_owned(), None)
         } else {
             // Different times suggest an update. Always compare hashes.
-            self.read_for_hash(object, requested, !same_time).await?
+            self.read_for_hash(object, requested, !same_time, None)
+                .await?
         };
         if !actual.eq_ignore_ascii_case(&expected) {
             return Ok(DownloadCheck::Different(body));
@@ -5029,7 +5052,7 @@ impl Engine {
         let partial_path = RelativePath::new(partial.as_bytes())?;
         let staged = Arc::new(root.create_file(&partial_path, 0o600)?);
         let created = staged.metadata()?;
-        let mut cleanup =
+        let cleanup =
             PartialCleanup::new(root, partial_path.clone(), (created.dev(), created.ino()));
         if !crate::fsops::SeedAccess::new(&staged).admits(&existing) {
             return Ok(LocalReplacement::Download(MatchedFile {
@@ -5137,38 +5160,51 @@ impl Engine {
         object: &Object,
         algorithm: HashAlgorithm,
     ) -> Result<String> {
-        Ok(self.read_for_hash(object, algorithm, false).await?.0)
+        Ok(self.read_for_hash(object, algorithm, false, None).await?.0)
     }
 
+    /// Hash `object`, whose whole body may be on its way already as `initial`.
     async fn read_for_hash(
         self: &Arc<Self>,
         object: &Object,
         algorithm: HashAlgorithm,
         retain: bool,
+        initial: Option<(ByteStream, super::tuning::Permit)>,
     ) -> Result<(String, Option<SingleBody>)> {
         // The hash of any range that starts at a whole MiB fits in the tree.
         let range = self.part_size(object.size).next_multiple_of(1 << 20);
         let at_once = self.part_workers().min(self.tuning.request_capacity());
-        if algorithm == HashAlgorithm::Blake3 && object.size > range && at_once > 1 {
+        if initial.is_none()
+            && algorithm == HashAlgorithm::Blake3
+            && object.size > range
+            && at_once > 1
+        {
             return Ok((self.blake3_in_ranges(object, range).await?, None));
         }
-        let mut slot = self.tuning.requests.acquire().await;
+        let (mut initial, mut slot) = match initial {
+            Some((body, slot)) => (Some(body), slot),
+            None => (None, self.tuning.requests.acquire().await),
+        };
         let mut attempt = 0;
         loop {
             self.check_cancelled()?;
-            let mut answered = false;
+            let mut answered = initial.is_some();
             let mut retry_delay = None;
             let mut unanswerable = false;
             let result: Result<(String, Option<ComparedBody>)> = async {
-                let mut body = slot
-                    .run(self.get_pinned_body(
-                        object,
-                        attempt,
-                        &mut answered,
-                        &mut retry_delay,
-                        &mut unanswerable,
-                    ))
-                    .await?;
+                let mut body = match initial.take() {
+                    Some(body) => body,
+                    None => {
+                        slot.run(self.get_pinned_body(
+                            object,
+                            attempt,
+                            &mut answered,
+                            &mut retry_delay,
+                            &mut unanswerable,
+                        ))
+                        .await?
+                    }
+                };
                 // Only reserve memory once the pinned response has arrived.
                 // A failed attempt drops its bytes before the retry.
                 let mut saved =
@@ -5725,7 +5761,7 @@ struct PartialCleanup<'a> {
     root: &'a Root,
     path: RelativePath,
     identity: (u64, u64),
-    active: bool,
+    active: std::sync::atomic::AtomicBool,
 }
 impl<'a> PartialCleanup<'a> {
     fn new(root: &'a Root, path: RelativePath, identity: (u64, u64)) -> Self {
@@ -5733,16 +5769,16 @@ impl<'a> PartialCleanup<'a> {
             root,
             path,
             identity,
-            active: true,
+            active: true.into(),
         }
     }
-    fn disarm(&mut self) {
-        self.active = false;
+    fn disarm(&self) {
+        self.active.store(false, Relaxed);
     }
 }
 impl Drop for PartialCleanup<'_> {
     fn drop(&mut self) {
-        if !self.active {
+        if !self.active.load(Relaxed) {
             return;
         }
         if self
@@ -5853,41 +5889,6 @@ mod tests {
                 ))
             })
         }
-    }
-
-    #[tokio::test]
-    async fn directory_checks_drain_the_group_before_any_continuation() {
-        // A ready first directory needs a continuation. A slower response
-        // in the same group would stay unread meanwhile.
-        let started = std::cell::Cell::new(0);
-        let release = tokio::sync::Notify::new();
-        let checks = (0..5).map(|i| {
-            let release = &release;
-            started.set(started.get() + 1);
-            async move {
-                match i {
-                    1 => release.notified().await,
-                    2 => bail!("third directory"),
-                    3 => std::future::pending().await,
-                    _ => {}
-                }
-                Ok(i)
-            }
-        });
-        let groups = directory_checks(checks, 2);
-        tokio::pin!(groups);
-        assert!(futures_util::poll!(groups.next()).is_pending());
-        assert_eq!(started.get(), 2);
-        release.notify_one();
-        assert_eq!(groups.next().await.unwrap().unwrap(), 0);
-        assert_eq!(groups.next().await.unwrap().unwrap(), 1);
-        assert_eq!(started.get(), 2);
-        // No need to wait for a later response on failure.
-        assert_eq!(
-            groups.next().await.unwrap().unwrap_err().to_string(),
-            "third directory"
-        );
-        assert_eq!(started.get(), 4);
     }
 
     /// Uploads wait in their slots for the first one's checksum HEAD, so that
@@ -6053,10 +6054,37 @@ mod tests {
         assert_eq!(record.schema, 1);
         assert_eq!(record.algorithm, Algorithm::Sha256);
         assert!(record.completed.is_empty());
+        let mut written = serde_json::to_value(&record).unwrap();
+        // Now also written while it is empty: that is where parts are added.
+        let completed = written.as_object_mut().unwrap().remove("completed");
+        assert_eq!(completed, Some(serde_json::json!({})));
         assert_eq!(
-            serde_json::to_value(&record).unwrap(),
+            written,
             serde_json::from_str::<serde_json::Value>(fixture).unwrap()
         );
+    }
+
+    /// `State::add` relies on it.
+    #[test]
+    fn records_end_with_their_parts() {
+        let upload: UploadState =
+            serde_json::from_str(include_str!("../../tests/fixtures/s3-upload-v1.json")).unwrap();
+        let download = DownloadState {
+            schema: 2,
+            etag: "etag".into(),
+            version: None,
+            size: 1,
+            part_size: 1,
+            partial: "partial".into(),
+            dev: 1,
+            ino: 1,
+            hash_algorithm: HashAlgorithm::Blake3,
+            parts: BTreeMap::new(),
+        };
+        let upload = serde_json::to_string(&upload).unwrap();
+        assert!(upload.ends_with(r#","completed":{}}"#), "{upload}");
+        let download = serde_json::to_string(&download).unwrap();
+        assert!(download.ends_with(r#","parts":{}}"#), "{download}");
     }
 
     #[test]
