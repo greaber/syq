@@ -1269,22 +1269,18 @@ impl Worker {
         results: &mut [Option<SmallPutOutcome>],
         early: Option<&crate::conn::BatchProgress>,
     ) -> Result<bool> {
-        let mut turns = crate::proto::DirectoryTurns::default();
-        let response = match self.dst.recv()? {
-            Response::AppliedInTurns(results, told) => {
-                turns = told;
-                Response::Applied(results)
-            }
-            response => response,
+        let (response, turns) = match self.dst.recv()? {
+            Response::AppliedInTurns(results, turns) => (Response::Applied(results), Some(turns)),
+            response => (response, None),
         };
         let completed = match early {
             Some(early) => early.consume()?,
             None => std::time::Instant::now(),
         };
-        if self.sched.spreads_over_directories() {
-            // The receiver takes this worker's requests one after another.
-            let took = completed.saturating_duration_since(self.answered);
-            self.answered = completed;
+        // The receiver takes this worker's requests one after another.
+        let took = completed.saturating_duration_since(self.answered);
+        self.answered = completed;
+        if let Some(turns) = turns {
             let busy = took.saturating_sub(turns.waited);
             self.sched
                 .note_directory_turns(sent.len(), busy, turns.held);

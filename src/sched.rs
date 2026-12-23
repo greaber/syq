@@ -944,12 +944,10 @@ impl Place {
 struct Spread {
     /// The largest file that is copied in a batch.
     batched: u64,
-    /// The directories that workers copy batches of files in, by the file
-    /// that each took, and how many are in each.
-    inside: HashMap<usize, usize>,
-    workers: HashMap<usize, usize>,
-    /// Those of them that took only a small batch, by the same file.
-    small: HashSet<usize>,
+    /// The workers that copy batches, by the file that each took first.
+    inside: HashMap<usize, Inside>,
+    /// How many have entered a directory so far.
+    entries: u64,
     /// Time that requests took, without that in line for their directories,
     /// the part of it for which they held one, and their files. Older ones
     /// count less. Nothing is known while nothing was held.
@@ -965,13 +963,26 @@ struct Spread {
     batch: Option<usize>,
 }
 
+/// A worker that copies a batch of files of a directory.
+struct Inside {
+    directory: usize,
+    /// Which entry this is. A worker can hand its file back and still be
+    /// inside when the next one takes it, which is then the one that counts.
+    entry: u64,
+    /// It took only a few files, and soon comes back for more.
+    small: bool,
+}
+
 impl Spread {
     /// A batch of small files holds its directory for about this long, so
     /// that other workers soon get their turn there.
     const BATCH: Duration = Duration::from_millis(16);
 
-    fn workers_in(&self, group: usize) -> usize {
-        self.workers.get(&group).copied().unwrap_or_default()
+    fn workers_in(&self, directory: usize) -> usize {
+        let inside = self.inside.values();
+        inside
+            .filter(|inside| inside.directory == directory)
+            .count()
     }
 
     fn note(&mut self, files: usize, busy: Duration, held: Duration) {
@@ -988,11 +999,14 @@ impl Spread {
     /// turns perfectly once that number is known.
     fn count(&mut self) {
         let (busy, held) = (self.busy.as_secs_f64(), self.held.as_secs_f64());
-        let needed = busy / held;
-        self.most = if !needed.is_finite() {
-            usize::MAX
-        } else if self.planning {
-            needed.max(1.0) as usize
+        // Holding a directory is part of the time, but clocks can say less.
+        let needed = if self.held.is_zero() {
+            f64::INFINITY
+        } else {
+            (busy / held).max(1.0)
+        };
+        self.most = if self.planning {
+            needed as usize
         } else if self.files == 0.0 {
             usize::MAX
         } else {
@@ -1082,35 +1096,36 @@ impl FileQueue {
     /// Count a worker that took `idx` in its directory, if the file can be
     /// copied in a batch.
     fn enter(&mut self, idx: usize, size: u64) {
-        let group = self.group_of[idx];
+        let directory = self.group_of[idx];
         let counts = |spread: &Spread| size <= spread.batched;
         if self.spread.as_ref().is_some_and(counts) {
-            self.change(group, |queue| {
+            self.change(directory, |queue| {
                 let spread = queue.spread.as_mut().expect("checked above");
-                spread.inside.insert(idx, group);
-                *spread.workers.entry(group).or_default() += 1;
+                spread.entries += 1;
+                let inside = Inside {
+                    directory,
+                    entry: spread.entries,
+                    small: false,
+                };
+                spread.inside.insert(idx, inside);
             });
         }
     }
 
-    /// The worker that took `idx` left its directory. False if it was not
-    /// counted there.
-    fn leave(&mut self, idx: usize) -> bool {
-        let spread = self.spread.as_ref();
-        let Some(&group) = spread.and_then(|spread| spread.inside.get(&idx)) else {
-            return false;
+    /// The worker that took `idx` left its directory, unless another has
+    /// taken the file since `entry`.
+    fn leave(&mut self, idx: usize, entry: Option<u64>) {
+        let inside = self.spread.as_ref().and_then(|s| s.inside.get(&idx));
+        let Some(directory) = inside
+            .filter(|inside| entry.is_none_or(|entry| entry == inside.entry))
+            .map(|inside| inside.directory)
+        else {
+            return;
         };
-        self.change(group, |queue| {
+        self.change(directory, |queue| {
             let spread = queue.spread.as_mut().expect("checked above");
             spread.inside.remove(&idx);
-            spread.small.remove(&idx);
-            if spread.workers_in(group) == 1 {
-                spread.workers.remove(&group);
-            } else {
-                *spread.workers.get_mut(&group).expect("counted") -= 1;
-            }
         });
-        true
     }
 
     /// Whether the directory `group` has all the workers it can use.
@@ -1119,11 +1134,23 @@ impl FileQueue {
         self.spread.as_ref().is_some_and(full)
     }
 
+    /// Whether another worker can take unread files of a batch.
+    fn has_room_for(&self, batch: &FastBatchState) -> bool {
+        let Some(last) = batch.groups.back() else {
+            return false;
+        };
+        self.spread.is_none() || !self.is_full(self.group_of[batch.files[last.files.start].1])
+    }
+
     /// The directory to take files from next, unless every one that has any
     /// is full.
     fn next_group(&self) -> Option<usize> {
-        let &(place, group) = self.places.last()?;
-        (place.rank == Place::LARGE || !self.is_full(group)).then_some(group)
+        let &(_, group) = self.places.last()?;
+        (self.next_is_large() || !self.is_full(group)).then_some(group)
+    }
+
+    fn next_is_large(&self) -> bool {
+        (self.places.last()).is_some_and(|(place, _)| place.rank == Place::LARGE)
     }
 
     fn pop(&mut self) -> Option<(u64, Reverse<FileOrder>)> {
@@ -1276,6 +1303,22 @@ struct Inner {
 }
 
 impl Inner {
+    /// Directories with queued files, and batches with unread ones.
+    fn sources(&self) -> usize {
+        self.files.places.len() + self.fast_groups.len()
+    }
+
+    /// The most workers that could copy small files now, those included that
+    /// do.
+    fn room(&self) -> usize {
+        match &self.files.spread {
+            Some(spread) if !self.files.next_is_large() => {
+                spread.most.saturating_mul(self.sources())
+            }
+            _ => usize::MAX,
+        }
+    }
+
     fn claim_range(
         &mut self,
         idx: usize,
@@ -1438,14 +1481,20 @@ impl Drop for Upload {
 }
 
 /// A worker on a batch of files of one directory (`Sched::in_directory`).
-pub(crate) struct InDirectory(Arc<Sched>, usize);
+pub(crate) struct InDirectory {
+    sched: Arc<Sched>,
+    file: usize,
+    entry: u64,
+}
 
 impl Drop for InDirectory {
     fn drop(&mut self) {
-        let mut g = (self.0.inner.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A waiting worker may find room now.
-        if g.files.leave(self.1) && !g.files.is_empty() && g.waiting_workers > 0 {
-            self.0.cv.notify_one();
+        let inner = self.sched.inner.lock();
+        let mut g = inner.unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.files.leave(self.file, Some(self.entry));
+        // A waiting worker may find room now, also for unread files.
+        if g.waiting_workers > 0 {
+            self.sched.cv.notify_one();
         }
     }
 }
@@ -1501,8 +1550,7 @@ impl Sched {
         let mut spread = Spread {
             batched,
             inside: HashMap::new(),
-            workers: HashMap::new(),
-            small: HashSet::new(),
+            entries: 0,
             busy: assumed,
             held: assumed,
             files: 0.0,
@@ -1539,7 +1587,9 @@ impl Sched {
         let left = 1 + g.files.groups[g.files.group_of[first]].len();
         let spread = g.files.spread.as_mut()?;
         let batch = spread.batch.filter(|_| active > 1)?;
-        spread.small.insert(first);
+        if let Some(inside) = spread.inside.get_mut(&first) {
+            inside.small = true;
+        }
         Some(if spread.most == 1 && left <= batch + batch / 2 {
             left
         } else {
@@ -1550,8 +1600,16 @@ impl Sched {
     /// The worker that took `idx` counts in its directory until this is
     /// dropped. None if it does not.
     pub(crate) fn in_directory(self: &Arc<Self>, idx: usize) -> Option<InDirectory> {
-        self.spreads_over_directories()
-            .then(|| InDirectory(self.clone(), idx))
+        if !self.spreads_over_directories() {
+            return None;
+        }
+        let g = self.inner.lock().unwrap();
+        let entry = g.files.spread.as_ref()?.inside.get(&idx)?.entry;
+        Some(InDirectory {
+            sched: self.clone(),
+            file: idx,
+            entry,
+        })
     }
 
     /// A request for so many files took so long, without the time it stood in
@@ -1568,8 +1626,7 @@ impl Sched {
         let before = spread.most;
         change(spread);
         let more = spread.most.saturating_sub(before);
-        let room = more.saturating_mul(g.files.places.len());
-        self.notify_takers(g.waiting_workers, room);
+        self.notify_takers(g.waiting_workers, more.saturating_mul(g.sources()));
     }
 
     pub fn limit_jobs(&self, n: usize) {
@@ -2504,7 +2561,7 @@ impl Sched {
             || g.probing > g.fast_probing
             || g.fast_groups
                 .iter()
-                .any(|h| !h.lock().unwrap().groups.is_empty())
+                .any(|h| g.files.has_room_for(&h.lock().unwrap()))
             || g.inflight.iter().any(|handle| {
                 let range = handle.lock().unwrap();
                 range.pos < range.end
@@ -2586,7 +2643,9 @@ impl Sched {
         debug_assert!(g.probing > g.fast_probing);
         let available_files = g.files.len() + 1;
         // Workers with only a few files soon come back for their share.
-        let soon_back = (g.files.spread.as_ref()).map_or(0, |spread| spread.small.len());
+        let soon_back = (g.files.spread.as_ref()).map_or(0, |spread| {
+            spread.inside.values().filter(|inside| inside.small).count()
+        });
         let served = g.fast_batches.saturating_sub(soon_back);
         let peers = active.saturating_sub(served).max(1);
         let bytes = match first_bytes {
@@ -2673,14 +2732,10 @@ impl Sched {
     fn steal_fast_group(&self, g: &mut Inner) -> Option<usize> {
         for handle in &g.fast_groups {
             let mut batch = handle.lock().unwrap();
-            let Some(last) = batch.groups.back() else {
-                continue;
-            };
-            let first = batch.files[last.files.start].1;
-            if g.files.is_full(g.files.group_of[first]) {
+            if !g.files.has_room_for(&batch) {
                 continue;
             }
-            let group = batch.groups.pop_back().unwrap();
+            let group = batch.groups.pop_back().expect("an unread group");
             batch.owned[group.files.clone()].fill(false);
             let files = &batch.files[group.files];
             // All files were already counted as probes for the old owner.
@@ -2788,7 +2843,8 @@ impl Sched {
         evidence.queued_files = g.files.len();
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
-        evidence.work_units = available_files + g.patches.len() + g.ranges.len() + g.inflight.len();
+        let others = g.patches.len() + g.ranges.len() + g.inflight.len();
+        evidence.work_units = available_files + others;
         let mut extra_shares = 0usize;
         let mut measured_minimum = self.min_split;
         for handle in &g.inflight {
@@ -2823,8 +2879,9 @@ impl Sched {
             evidence.work_units = evidence.work_units.min(senders + queued);
         }
         evidence.work_units = evidence.work_units.saturating_add(extra_shares);
-        evidence.parallel =
-            evidence.work_units >= n || bytes >= (n as u64).saturating_mul(self.min_split);
+        // More workers than the directories have room for would only wait.
+        evidence.parallel = n <= g.room().saturating_add(others)
+            && (evidence.work_units >= n || bytes >= (n as u64).saturating_mul(self.min_split));
         evidence.sufficient = evidence.parallel && evidence.activity >= minimum_activity;
         evidence
     }
@@ -2868,7 +2925,7 @@ impl Sched {
                 let mut g = self.inner.lock().unwrap();
                 g.probing -= 1;
                 g.large_probing.remove(&idx);
-                g.files.leave(idx);
+                g.files.leave(idx, None);
                 let small_limit = self.small_file_limit.load(Relaxed);
                 if size > small_limit {
                     self.mark_large_work(&mut g, small_limit);
@@ -3113,10 +3170,8 @@ impl Sched {
         let Inner {
             files,
             large_probing,
-            waiting_workers,
             ..
         } = g;
-        let waiting_workers = *waiting_workers;
         // For probe look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.
         let max_n = if active > 1 {
@@ -3131,11 +3186,6 @@ impl Sched {
             // Exhaust nearby siblings before moving on, but do not turn a
             // tree of singleton directories into one-file network requests.
             if group.is_some_and(|group| files.groups[group].is_empty()) {
-                // Leave other directories to workers that wait for one.
-                let batch = files.spread.as_ref().and_then(|spread| spread.batch);
-                if batch.is_some() && waiting_workers > 0 {
-                    break;
-                }
                 group = files.next_group();
             }
             let Some(selected) = group.or_else(|| files.next_group()) else {

@@ -3054,20 +3054,20 @@ fn same_machine_batches_reach_the_receiver_in_groups_idle_workers_can_take() {
 #[test]
 fn replies_tell_how_many_workers_a_directory_can_use() {
     use std::time::{Duration, Instant};
-    // How long the receiver holds the directory, and how long before it had
-    // stood in line for that.
-    for (held, waits, all) in [
-        (Duration::from_secs(3600), Duration::ZERO, false),
-        (Duration::from_nanos(1), Duration::ZERO, true),
+    const LONG: Duration = Duration::from_secs(3600);
+    let millis = Duration::from_millis;
+    // How long the receiver stands in line for the directory, how long it is
+    // busy elsewhere, and how long it says that it held the directory.
+    for (waits, works, held, all) in [
+        (millis(0), millis(30), Some(LONG), false),
+        (millis(0), millis(30), Some(Duration::from_nanos(1)), true),
         // Time in line does not speak for more workers.
-        (
-            Duration::from_millis(200),
-            Duration::from_millis(400),
-            false,
-        ),
+        (millis(400), millis(0), Some(millis(200)), false),
+        // It may not say, as with hard links.
+        (millis(0), millis(30), None, false),
     ] {
         let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
-        sched.spread_over_directories(64 << 10, false);
+        sched.spread_over_directories(64 << 10, true);
         sched.release_preflighted_work();
         for i in 0..80 {
             sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
@@ -3085,8 +3085,15 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
                 let asked = Instant::now();
                 std::thread::sleep(waits);
                 let waited = asked.elapsed();
-                let turns = crate::proto::DirectoryTurns { waited, held };
-                Response::AppliedInTurns(vec![Ok(Applied::Done); puts.len()], turns)
+                std::thread::sleep(works);
+                let results = vec![Ok(Applied::Done); puts.len()];
+                match held {
+                    Some(held) => {
+                        let turns = crate::proto::DirectoryTurns { waited, held };
+                        Response::AppliedInTurns(results, turns)
+                    }
+                    None => Response::Applied(results),
+                }
             })),
             ..Default::default()
         }));
@@ -3098,7 +3105,11 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
         assert_eq!(worker.progress.files_done.load(Relaxed), 8);
         // The worker is done with its batch, so its place is free.
         let taken = std::iter::from_fn(|| sched.try_next()).count();
-        assert_eq!(taken, if all { 72 } else { 1 }, "{held:?} {waits:?}");
+        assert_eq!(
+            taken,
+            if all { 72 } else { 1 },
+            "{waits:?} {works:?} {held:?}"
+        );
     }
 }
 

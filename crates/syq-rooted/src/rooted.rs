@@ -644,8 +644,7 @@ impl Root {
     fn bounds_replacement(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let facts = self.type_facts();
-            facts.bounds_replacement && !facts.network
+            self.type_facts().bounds_replacement && !self.on_network_file_system()
         }
         #[cfg(not(target_os = "linux"))]
         false

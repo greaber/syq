@@ -210,6 +210,29 @@ impl SmallStage {
     }
 }
 
+/// Times how long a run stands in line for its directory and holds it.
+struct TurnClock(Option<(Instant, crate::proto::DirectoryTurns)>);
+
+impl TurnClock {
+    /// Count the time since the last lap as `part`.
+    fn lap(
+        &mut self,
+        part: impl FnOnce(&mut crate::proto::DirectoryTurns) -> &mut std::time::Duration,
+    ) {
+        if let Some((since, turns)) = &mut self.0 {
+            let now = Instant::now();
+            *part(turns) += now - std::mem::replace(since, now);
+        }
+    }
+
+    /// Leave it out.
+    fn skip(&mut self) {
+        if let Some((since, _)) = &mut self.0 {
+            *since = Instant::now();
+        }
+    }
+}
+
 /// Keep each connection's network writes independent of other workers.
 fn map_writes<T: Send, R: Send>(
     pool: Option<&rayon::ThreadPool>,
@@ -2017,16 +2040,17 @@ impl FsOps {
         #[cfg(not(target_os = "macos"))]
         let turn = || root.mutation_turn(&directory).ok();
         let source = |index: usize| sources.get(index).and_then(Option::as_ref);
-        let mut turns = crate::proto::DirectoryTurns::default();
-        let mut asked = Instant::now();
+        // Only a coordinator that spreads its workers over directories wants to
+        // know, and only of a root on a network filesystem.
+        let told = !built && !self.restricted_destination() && root.on_network_file_system();
+        let mut clock = TurnClock(told.then(|| (Instant::now(), Default::default())));
         let mut stages = Vec::with_capacity(run.len());
         let mut retry = Vec::new();
         {
             // A turn only schedules. If it cannot be taken, the operations
             // themselves report what is wrong with the path.
             let _turn = turn();
-            turns.waited += asked.elapsed();
-            asked = Instant::now();
+            clock.lap(|turns| &mut turns.waited);
             let reuse_clone_staging = run.len() > 1;
             #[cfg(target_os = "macos")]
             let first_index = run[0].0;
@@ -2098,7 +2122,7 @@ impl FsOps {
                 }
             }
         }
-        turns.held += asked.elapsed();
+        clock.lap(|turns| &mut turns.held);
         // Writing data and metadata needs no directory turn. On a network
         // filesystem each step waits a round trip, so the files of a run
         // are written on threads of their own: every worker's runs proceed
@@ -2147,7 +2171,7 @@ impl FsOps {
             },
         );
         let mut published = Vec::with_capacity(stages.len());
-        asked = Instant::now();
+        clock.skip();
         {
             // Replacing files contends across the whole filesystem on some
             // filesystems, so a burst that replaces any waits for admission
@@ -2157,8 +2181,7 @@ impl FsOps {
                 .any(|(index, _)| puts[*index].replaces)
                 .then(|| root.replacement_turn());
             let _turn = turn();
-            turns.waited += asked.elapsed();
-            asked = Instant::now();
+            clock.lap(|turns| &mut turns.waited);
             // Reopen from the root at the start of publication. Only ordinary
             // renames borrow this handle. Leave its descriptor available if
             // any publication in the run needs to open its own parent.
@@ -2186,10 +2209,8 @@ impl FsOps {
                 }
             }
         }
-        turns.held += asked.elapsed();
-        // Asking for a single file would cost a system call each time. The root
-        // knows, unless another filesystem is mounted beneath it.
-        if (network || root.on_network_file_system()) && !self.restricted_destination() {
+        clock.lap(|turns| &mut turns.held);
+        if let Some((_, turns)) = clock.0 {
             let all = self.directory_turns.get_or_insert_default();
             all.waited += turns.waited;
             all.held += turns.held;
@@ -5755,38 +5776,33 @@ mod tests {
 
     #[test]
     fn a_batch_on_a_network_filesystem_tells_how_its_turns_went() {
-        use crate::process::CommandExt;
-        const NETWORK: &str = "SYQ_TEST_NETWORK_FILESYSTEM";
-        let network = std::env::var_os(NETWORK).is_some();
-        let temporary = crate::test_support::tempdir().unwrap();
-        fs::create_dir(temporary.path().join("directory")).unwrap();
-        let mut ops = receiver(temporary.path());
-        let puts = (0..3).map(|n| put(&format!("logical/directory/{n}"), b"data"));
-        let request = Request::PutSmallBatch(puts.collect());
-        let started = Instant::now();
-        let (results, turns) = match ops.handle(&request) {
-            Response::AppliedInTurns(results, turns) => (results, Some(turns)),
-            Response::Applied(results) => (results, None),
-            other => panic!("unexpected {other:?}"),
-        };
-        let elapsed = started.elapsed();
-        assert!(results.len() == 3 && results.iter().all(|result| result.is_ok()));
-        assert_eq!(turns.is_some(), network);
-        if let Some(turns) = turns {
-            assert!(!turns.held.is_zero(), "{turns:?}");
-            assert!(
-                turns.held + turns.waited <= elapsed,
-                "{turns:?} {elapsed:?}"
-            );
-        } else {
-            // The setting is a process's, so the other half has its own.
-            let name = "fsops::small_batch::tests::a_batch_on_a_network_filesystem_tells_how_its_turns_went";
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
-                .env(NETWORK, "1")
-                .status_guarded()
-                .unwrap();
-            assert!(status.success());
+        for assumed in [false, true] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            fs::create_dir(temporary.path().join("directory")).unwrap();
+            let mut ops = receiver(temporary.path());
+            let root = ops.destination_root.as_ref().unwrap();
+            if assumed {
+                root.assume_network_file_system_for_test();
+            }
+            let network = root.on_network_file_system();
+            let puts = (0..3).map(|n| put(&format!("logical/directory/{n}"), b"data"));
+            let request = Request::PutSmallBatch(puts.collect());
+            let started = Instant::now();
+            let (results, turns) = match ops.handle(&request) {
+                Response::AppliedInTurns(results, turns) => (results, Some(turns)),
+                Response::Applied(results) => (results, None),
+                other => panic!("unexpected {other:?}"),
+            };
+            let elapsed = started.elapsed();
+            assert!(results.len() == 3 && results.iter().all(|result| result.is_ok()));
+            assert_eq!(turns.is_some(), network);
+            if let Some(turns) = turns {
+                assert!(!turns.held.is_zero(), "{turns:?}");
+                assert!(
+                    turns.held + turns.waited <= elapsed,
+                    "{turns:?} {elapsed:?}"
+                );
+            }
         }
     }
 

@@ -51,9 +51,9 @@ small files from slow storage, such as a network mount, to a disk of
 the same machine, it can reach 256 workers within a second or two.
 
 On a network mount, changes to one directory happen one after another. So
-when syq copies small files there, its workers spread over the directories.
-Thousands of files in a single directory take much longer than the same
-files in several, and more workers don't help.
+when a copy on the same machine writes small files there, its workers spread
+over the directories. Thousands of files in a single directory take much
+longer than the same files in several, and more workers help little.
 
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow

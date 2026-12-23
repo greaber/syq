@@ -3882,6 +3882,9 @@ fn as_many_workers_enter_a_directory_as_keep_it_busy() {
         (110, 100, false, 4),
         (320, 100, true, 3),
         (320, 100, false, 10),
+        // Clocks can say that it took no time but that.
+        (0, 100, true, 1),
+        (0, 100, false, 3),
         // The source is slow, or closing files is. No worker is in line.
         (500, 2, true, 40),
         (500, 0, true, 40),
@@ -3997,19 +4000,6 @@ fn batches_grow_where_changes_take_little_time() {
 }
 
 #[test]
-fn a_batch_takes_no_other_directory_from_a_waiting_worker() {
-    for (reads_fast, waits, taken) in [(true, true, 3), (true, false, 5), (false, true, 5)] {
-        let sched = spread_over(&[("a", 4), ("b", 2)], reads_fast);
-        let Some(Item::File(first)) = sched.try_next() else {
-            panic!("expected a file")
-        };
-        sched.inner.lock().unwrap().waiting_workers = usize::from(waits);
-        let more = sched.take_small_near(first, 4096, 7, 1 << 20);
-        assert_eq!(more.len(), taken, "{reads_fast} {waits}");
-    }
-}
-
-#[test]
 fn unread_files_stay_in_a_directory_that_has_enough_workers() {
     for (reads_fast, stolen) in [(true, false), (false, true)] {
         let sched = spread_over(&[("a", 8)], reads_fast);
@@ -4053,7 +4043,85 @@ fn a_worker_leaves_files_for_those_that_took_only_a_few() {
             sched.directory_batch(next, 20);
             drop(sched.in_directory(next));
             let inner = sched.inner.lock().unwrap();
-            assert_eq!(inner.files.spread.as_ref().unwrap().small.len(), 19);
+            assert_eq!(inner.files.spread.as_ref().unwrap().inside.len(), 19);
         }
     }
+}
+
+#[test]
+fn a_file_taken_again_early_leaves_no_worker_behind() {
+    // Its first worker hands it back and is still in the directory when the
+    // next one takes it, as when a source changed or a connection was lost.
+    let sched = spread_over(&[("a", 1)], false);
+    let take = || {
+        let Some(Item::File(idx)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        (idx, sched.in_directory(idx))
+    };
+    let mut inside = Vec::new();
+    for _ in 0..4 {
+        let (idx, place) = take();
+        inside.push(place);
+        sched.requeue(idx);
+    }
+    let (_, last) = take();
+    let workers = || {
+        let inner = sched.inner.lock().unwrap();
+        inner.files.spread.as_ref().unwrap().workers_in(0)
+    };
+    // The earlier ones leave no room and take none with them.
+    drop(inside);
+    assert_eq!(workers(), 1);
+    drop(last);
+    assert_eq!(workers(), 0);
+}
+
+#[test]
+fn unread_files_of_a_batch_wake_a_worker_once_there_is_room() {
+    for leaves in [true, false] {
+        let sched = spread_over(&[("a", 8)], true);
+        let Some(Item::File(first)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        let place = sched.in_directory(first);
+        let mut batch = vec![first];
+        batch.extend(sched.take_small_near(first, 4096, 7, 1 << 20));
+        sched.begin_fast_batch(1, 8);
+        sched.mark_fast(7);
+        let files = batch.into_iter().map(|idx| (4096, idx)).collect();
+        let _shared = sched.share_fast_groups(files, [0..4, 4..8].into());
+        let peer = sched.clone();
+        let waiting = std::thread::spawn(move || matches!(peer.next(), Item::File(_)));
+        while sched.inner.lock().unwrap().waiting_workers == 0 {
+            std::thread::yield_now();
+        }
+        if leaves {
+            drop(place);
+        } else {
+            sched.note_directory_turns(8, Duration::from_secs(9), Duration::from_secs(1));
+        }
+        assert!(waiting.join().unwrap());
+    }
+}
+
+#[test]
+fn the_tuner_sees_no_work_for_workers_that_would_only_wait() {
+    let sched = spread_over(&[("a", 200), ("b", 200)], true);
+    sched.scan_done();
+    // Nothing is known yet, so any number may help.
+    assert!(sched.work_left_for(64, 0, 1) && sched.needs_worker_capacity());
+    let held = Duration::from_secs(1);
+    sched.note_directory_turns(8, held, held);
+    assert!(sched.work_left_for(6, 0, 1) && !sched.work_left_for(7, 0, 1));
+    let _inside: Vec<_> = std::iter::from_fn(|| {
+        let inside = enter(&sched)?;
+        sched.begin_fast_batch(1, 1);
+        Some(inside)
+    })
+    .collect();
+    assert!(!sched.needs_worker_capacity());
+    // Large files are split among any number.
+    sched.push_file(test_job(b"a/large", 1 << 20));
+    assert!(sched.work_left_for(64, 0, 1) && sched.needs_worker_capacity());
 }
