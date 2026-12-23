@@ -121,6 +121,9 @@ pub(super) struct Pressure {
     /// longest that one took to arrive lately.
     quiet: Instant,
     slowest: Duration,
+    /// Whether one took longer than `DOWN`. What is in flight does not count as
+    /// accepted then, until the service accepts another.
+    late: bool,
 }
 
 /// The requests sent since the round began, and the answers to them so far. In
@@ -171,6 +174,7 @@ impl Pressure {
             refusals: 0,
             quiet: now,
             slowest: Duration::ZERO,
+            late: false,
         }
     }
     pub fn limit(&self) -> usize {
@@ -231,6 +235,14 @@ impl Pressure {
     fn quiet_at(&self) -> Instant {
         self.quiet + QUIET.max(self.slowest * 5 / 4)
     }
+    /// Whether requests go one at a time with a pause in between.
+    pub fn paces(&self) -> bool {
+        !self.pause.is_zero()
+    }
+    /// Whether that says nothing, as a refusal took too long.
+    pub fn late(&self) -> bool {
+        self.late
+    }
     /// A request was sent with `in_flight` out.
     pub fn sent(&mut self, in_flight: usize, now: Instant) {
         let used = in_flight + 1 + self.round.refused;
@@ -252,7 +264,9 @@ impl Pressure {
         if in_flight == 0 || now < self.quiet_at() {
             return Change::None;
         }
-        self.accepted = Some(now);
+        if !self.late {
+            self.accepted = Some(now);
+        }
         self.end_pause();
         self.round.used = self.round.used.max(in_flight + self.round.refused);
         self.round.answered = self.round.answered.max(self.round.sent).max(1);
@@ -274,6 +288,7 @@ impl Pressure {
         if refused {
             self.quiet = now;
             self.refusals += 1;
+            self.late |= took > DOWN;
             self.slowest = took.min(DOWN).max(self.slowest / 2);
             // More are in flight than there are slots only once some went for
             // which there was none. The others keep theirs.
@@ -288,7 +303,7 @@ impl Pressure {
                 self.until = Some(now + self.pause.mul_f64(0.5 + 0.5 * jitter()));
             }
         } else {
-            self.accepted = Some(now);
+            (self.accepted, self.late) = (Some(now), false);
             // Where requests wait in a queue, accepted ones do so as well.
             self.slowest = self.slowest.min(took * 32);
             self.pause = if self.paced {
@@ -558,6 +573,22 @@ mod tests {
             client.answer(false, 0);
         }
         assert_eq!(client.last, Change::Over);
+    }
+
+    #[test]
+    fn one_answer_does_not_show_that_fewer_slots_help() {
+        let mut client = Client::new(32, 2);
+        client.answer(true, 1);
+        for refused in [false, true, false] {
+            client.answer(refused, 0);
+        }
+        // One slot is tried instead of two.
+        assert_eq!((client.last, client.pressure.limit()), (Change::Round, 1));
+        client.answer(false, 0);
+        for refused in [true, false, true] {
+            client.answer(refused, 0);
+        }
+        assert_eq!(client.pressure.limit(), 2);
     }
 
     #[test]
@@ -954,6 +985,27 @@ mod tests {
         idle.now += QUIET * 10;
         assert_eq!(idle.pressure.tick(0, idle.now), Change::None);
         assert_eq!(idle.pressure.pause, SHORTEST_PAUSE);
+    }
+
+    /// The service may refuse some requests at once and others after a minute.
+    #[test]
+    fn what_is_in_flight_does_not_count_after_a_late_refusal() {
+        let mut client = Client::new(256, 8);
+        client.round(0);
+        let alone = |client: &mut Client| {
+            client.pressure.sent(0, client.now);
+            client.now += QUIET.max(DOWN * 5 / 4);
+            assert_eq!(client.pressure.tick(1, client.now), Change::Round);
+            client.pressure.accepted == Some(client.now)
+        };
+        assert!(alone(&mut client));
+        client.took = Duration::from_secs(60);
+        client.answer(true, 0);
+        assert!(!alone(&mut client));
+        // It does again once the service accepts one.
+        client.took = ROUND_TRIP;
+        client.answer(false, 0);
+        assert!(alone(&mut client));
     }
 
     #[test]

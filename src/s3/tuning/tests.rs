@@ -466,7 +466,9 @@ async fn refuse_always(
     (requests, sent)
 }
 
-/// While the service is down, nothing shows how many requests it would take.
+/// While the service accepts nothing, nothing shows how many requests it would
+/// take. These wait in line all the same, unless so many first tries are refused
+/// that it looks like chance.
 #[tokio::test(start_paused = true)]
 async fn requests_refused_time_and_again_wait_in_line_during_an_outage() {
     let budget = new_budget(None, None);
@@ -476,6 +478,20 @@ async fn requests_refused_time_and_again_wait_in_line_during_an_outage() {
     // They go together at first, and then about one each second.
     let sent = sent.load(Relaxed);
     assert!((40..100).contains(&sent), "{sent}");
+}
+
+/// What the service took of the last batch says nothing about the next one.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_go_together_in_a_new_batch() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let (_requests, sent) = refuse_always(&budget, 20).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let before = sent.load(Relaxed);
+    budget.configure(64, 4096, false);
+    tokio::time::sleep(ROUND_TRIP).await;
+    let went = sent.load(Relaxed) - before;
+    assert!(went >= 15, "{went}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -803,6 +819,8 @@ enum Limit {
     OneInAndFile(usize, f64),
     /// So many at once of one file in so many. The others are free.
     Part(usize, usize),
+    /// So many per second of one file in so many, after a burst.
+    PartRate(usize, f64, f64),
     /// One file in so many until a time in seconds.
     PartUntil(usize, f64),
     /// Everything until a time in seconds.
@@ -826,10 +844,9 @@ impl Limiter {
             limit,
             start,
             busy: 0,
-            tokens: if let Limit::Rate(_, burst) = limit {
-                burst
-            } else {
-                0.0
+            tokens: match limit {
+                Limit::Rate(_, burst) | Limit::PartRate(_, _, burst) => burst,
+                _ => 0.0,
             },
             last: start,
             seen: 0,
@@ -842,7 +859,8 @@ impl Limiter {
         match self.limit {
             Limit::None => true,
             Limit::AtOnce(most) => self.busy < most,
-            Limit::Rate(rate, burst) => {
+            Limit::PartRate(count, ..) if !file.is_multiple_of(count) => true,
+            Limit::Rate(rate, burst) | Limit::PartRate(_, rate, burst) => {
                 let passed = (now - self.last).as_secs_f64();
                 self.last = now;
                 self.tokens = (self.tokens + passed * rate).min(burst);
@@ -1198,6 +1216,26 @@ async fn files_with_a_limit_of_their_own_keep_their_retries() {
         assert_eq!(copied.failed, 0, "{copied:?}");
         let best = (files / count / most) as f64 * 1.1 * took.as_secs_f64();
         assert!(copied.seconds < 1.3 * best, "{copied:?}, best {best}");
+    }
+}
+
+/// A service may also take so many of them per second.
+#[tokio::test(start_paused = true)]
+async fn files_that_share_a_rate_keep_their_retries() {
+    for (files, took, count, rate, burst) in [
+        (8000, 0.05, 8, 4.0, 1.0),
+        (4000, 0.2, 8, 4.0, 4.0),
+        (4000, 0.05, 4, 10.0, 2.0),
+        (24_000, 0.025, 8, 30.0, 30.0),
+        (24_000, 0.2, 8, 30.0, 30.0),
+    ] {
+        let limit = Limit::PartRate(count, rate, burst);
+        let took = Duration::from_secs_f64(took);
+        let copied = copy_varied(files, 64, took, 0.2, limit).await;
+        assert_eq!(copied.failed, 0, "{copied:?}");
+        let best = (files / count) as f64 / rate;
+        // Where nothing is saved up, time between two of them is lost.
+        assert!(copied.seconds < 2.0 * best, "{copied:?}, best {best}");
     }
 }
 
