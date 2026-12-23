@@ -1302,7 +1302,7 @@ fn connections_share_opened_sources_while_the_session_is_open() {
     assert!(connect(&roots[1..]).is_err());
     // Those that have them keep them.
     let named = (Vec::new(), Some(roots[1].selection.clone()));
-    let named = worker.named_roots(vec![named], (&[], false), Default::default());
+    let named = worker.named_roots(vec![named], (&[], false), Default::default(), false);
     let mut found = Vec::new();
     let mut sink = |batch| {
         found.extend(batch);
@@ -12110,6 +12110,68 @@ fn no_destination_is_anchored_after_its_directory_could_not_be_created() {
     assert!(ops.destination_root.is_none());
 }
 
+/// What the copy will ask about first is looked up in the directory that was
+/// just prepared, as `PlanBatch` would in a request of its own.
+#[test]
+fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let path = |name: &str| tree.path().join(name);
+    let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+    fs::create_dir_all(path("full/sub")).unwrap();
+    fs::write(path("full/file"), b"file").unwrap();
+    fs::create_dir(path("empty")).unwrap();
+    let prepare_for = |preview: bool, root: &str, directories: &[&str], others: &[&str]| {
+        let named = |names: &[&str]| names.iter().map(|name| bytes(&path(name))).collect();
+        let mut ops = FsOps::new();
+        let response = ops.handle(&Request::PrepareDestination {
+            root: bytes(&path(root)),
+            within: DestinationDirectory::Root,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: true,
+            create: None,
+            names: Some(PlannedNames {
+                directories: named(directories),
+                others: named(others),
+                strict_metadata: false,
+                preview,
+            }),
+        });
+        let Response::DestinationPrepared(prepared) = response else {
+            panic!("{response:?}");
+        };
+        let found = prepared.selected?.found?;
+        let kinds = |entries: Vec<Option<Entry>>| {
+            let kinds = entries.into_iter().map(|entry| Some(entry?.kind));
+            kinds.collect::<Vec<_>>()
+        };
+        Some((kinds(found.directories), found.others.map(kinds)))
+    };
+    let prepare = |root: &str, directories: &[&str], others: &[&str]| {
+        prepare_for(false, root, directories, others)
+    };
+    let (directory, file) = (Some(Kind::Dir), Some(Kind::File));
+    assert_eq!(
+        prepare("full", &["full", "full/sub"], &["full/file", "full/none"]),
+        Some((vec![directory, directory], Some(vec![file, None])))
+    );
+    // What directories hold can be told only once all of them are there.
+    assert_eq!(
+        prepare("full", &["full", "full/none"], &["full/file"]),
+        Some((vec![directory, None], None))
+    );
+    // A preview creates none, so it asks for everything at once.
+    assert_eq!(
+        prepare_for(true, "full", &["full", "full/none"], &["full/file"]),
+        Some((vec![directory, None, file], None))
+    );
+    // There is nothing in an empty one, and nothing to say about one that is
+    // missing or about paths outside.
+    assert_eq!(prepare("empty", &["empty"], &["empty/file"]), None);
+    assert_eq!(prepare("none", &["none"], &["none/file"]), None);
+    assert_eq!(prepare("full", &["full"], &["empty/file"]), None);
+    assert_eq!(prepare("full", &["full"], &["full/../empty"]), None);
+}
+
 #[test]
 fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
     let tree = crate::test_support::tempdir().unwrap();
@@ -12131,6 +12193,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
             create: None,
+            names: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
@@ -12160,6 +12223,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
             create: None,
+            names: None,
         });
         assert!(
             matches!(&again, Response::EndpointError(error)
@@ -12238,6 +12302,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         symlink_policy: OperatorSymlinkPolicy::Refuse,
         require_search: true,
         create: None,
+        names: None,
     });
     assert!(
         matches!(&prepared, Response::DestinationPrepared(prepared) if prepared.selected.is_none()),
@@ -12299,6 +12364,7 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
                 mode: 0o700,
                 require_absent,
             }),
+            names: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");

@@ -41,6 +41,7 @@ mod dry_run;
 mod dst;
 mod early_contents;
 mod early_lookups;
+mod foreseen;
 mod hardlinks;
 mod itemize;
 mod metadata_report;
@@ -5109,6 +5110,69 @@ fn run_transfer(
     let mut confirmed = None;
     let mut created_destination = None;
     let mut prepared_destination = None;
+    let sampled = std::cell::OnceCell::new();
+    let local_estimate = || {
+        *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
+    };
+    let mut foreseen = None;
+    // One source directory that is copied entirely. The paths are a guess
+    // where the destination's type decides them. The receiver is told no names
+    // for a copy that will not take place, or that leaves some of them out.
+    let foreseen_names = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| {
+        let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
+            return None;
+        };
+        if !opts.recursive
+            || !opts.takes_whole_sources()
+            || check_native_sources(&args, srcs, source_roots.get()?).is_err()
+            || args.native.target_existence == Existence::New
+            || opts.inode_preservation.any()
+            || defer_destination_mutations
+            || args.files_from.is_some()
+            || args.mapping.input.is_some()
+            || args.native.placement == Placement::As
+            || root.directory_mode.is_none()
+        {
+            return None;
+        }
+        let base = if source.copies_contents() {
+            operator_dst_root.clone()
+        } else {
+            join(&operator_dst_root, &source.basename())
+        };
+        // The planner receives a scan in other batches if memory is short,
+        // which it knows once it knows the destination
+        // (`Sched::scan_batches`). Then this one reads less ahead.
+        let short = automatic_scan && !may_be_network(root.filesystem.as_ref()) && {
+            let (estimate, room) = local_estimate();
+            estimate.job_limit(false, room) < 2 * crate::scan::BATCH
+        };
+        src_ctl.set_scan_batches(if short {
+            crate::scan::Batching::Remote
+        } else {
+            crate::scan::Batching::Normal
+        });
+        let mut names = foreseen::scan_ahead(
+            src_ctl,
+            dst_ctl,
+            (source.path.clone(), Some(root.selection.clone())),
+            &opts.ignore,
+            &foreseen::Telling {
+                base: &base,
+                links: opts.links,
+                specials: opts.devices,
+                compress: args.compress,
+            },
+        )?;
+        names.strict_metadata = looks_up_strictly(&opts);
+        names.preview = opts.dry_run;
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_FORESEEN_LOOKUPS",
+            format_args!("told {}", names.directories.len() + names.others.len()),
+        );
+        Some(names)
+    };
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
         (canonical.as_os_str().as_bytes().to_vec(), entry)
@@ -5149,6 +5213,7 @@ fn run_transfer(
                 },
             };
             hold_after_target_precondition_for_test(&args)?;
+            let names = foreseen_names(&mut *src_ctl, &mut *dst_ctl);
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5159,8 +5224,20 @@ fn run_transfer(
                     mode: new_directory_mode,
                     require_absent: root_create_condition == TargetCondition::Absent,
                 }),
+                names.clone(),
             )
-            .map(|prepared| {
+            .map(|mut prepared| {
+                let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                if let (Some(names), Some(found)) = (names, found) {
+                    // As `Planner::other_requests` counts them.
+                    let sent = if opts.dry_run {
+                        Some(0)
+                    } else {
+                        dst_ctl.requests_sent()
+                    };
+                    foreseen =
+                        sent.map(|sent| early_lookups::EarlyLookup::answered(names, found, sent));
+                }
                 prepared_destination = prepared.selected;
                 prepared.entry
             })
@@ -6056,10 +6133,6 @@ fn run_transfer(
     let history_context = std::cell::RefCell::new(None);
     let learned_start = std::cell::Cell::new(false);
     let pending_tcp_setups = std::cell::RefCell::new(pending_tcp_setups);
-    let sampled = std::cell::OnceCell::new();
-    let local_estimate = || {
-        *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
-    };
     // Preflight and hard links keep indices across the whole plan. A receiver
     // that reports failures can also retain file claims.
     let automatic = automatic_scan && !progress.receiver_lists_failures() && !network_destination;
@@ -6811,7 +6884,7 @@ fn run_transfer(
         active_source: None,
         hardlinks: Default::default(),
         job_roots: Default::default(),
-        early_lookups: Default::default(),
+        early_lookups: early_lookups::EarlyLookups::new(foreseen),
     };
 
     let mut scan_err = None;
@@ -8378,6 +8451,7 @@ fn prepare_destination(
     symlink_policy: OperatorSymlinkPolicy,
     require_search: bool,
     create: Option<NewDestinationDirectory>,
+    names: Option<PlannedNames>,
 ) -> Result<PreparedDestination> {
     match ok(
         conn.call(Request::PrepareDestination {
@@ -8386,6 +8460,7 @@ fn prepare_destination(
             symlink_policy,
             require_search,
             create,
+            names,
         })?,
         "inspect placement target",
     )? {

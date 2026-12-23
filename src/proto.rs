@@ -1421,6 +1421,9 @@ pub(crate) enum WireRequest<Data> {
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
         create: Option<NewDestinationDirectory>,
+        /// What the copy will ask about first, to look up along with this
+        /// if the root is a directory that holds anything.
+        names: Option<PlannedNames>,
     },
     Apply {
         ops: Vec<Op>,
@@ -2608,6 +2611,28 @@ pub(crate) struct SelectedDestination {
     pub ticket: Option<crate::descriptor_broker::DescriptorTicket>,
     /// The missing directory, if it was to be created.
     pub created: Option<Result<CreatedDestination, WireError>>,
+    /// What is at the `PlannedNames`, if they were looked up.
+    pub found: Option<FoundEntries>,
+}
+
+/// Destinations to look up as `PlanBatch` does.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlannedNames {
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+    pub directories: Vec<PathBytes>,
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+    pub others: Vec<PathBytes>,
+    pub strict_metadata: bool,
+    /// Look all of them up as directories, as a preview does in order not to
+    /// miss the others if a directory is missing.
+    pub preview: bool,
+}
+
+/// What `BatchPlan` says of them.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct FoundEntries {
+    pub directories: Vec<Option<Entry>>,
+    pub others: Option<Vec<Option<Entry>>>,
 }
 
 /// A destination directory that was missing, now registered.
@@ -2968,6 +2993,9 @@ impl SizeHint for Request {
                 prefix,
                 ..
             } => directory.len() + confined_root.as_ref().map_or(0, Vec::len) + prefix.len() + 32,
+            Request::PrepareDestination {
+                names: Some(names), ..
+            } => plan_batch_size_hint(&names.directories, &names.others) + 256,
             _ => 256,
         }
     }
@@ -3129,6 +3157,13 @@ impl SizeHint for Response {
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
             Response::DestinationResults(v) => v.len() + 16,
+            Response::DestinationPrepared(prepared) => {
+                let found = prepared.selected.as_ref().and_then(|s| s.found.as_ref());
+                let entries = found.map_or(0, |found| {
+                    found.directories.len() + found.others.as_ref().map_or(0, Vec::len)
+                });
+                entries * 96 + 256
+            }
             _ => 256,
         }
     }

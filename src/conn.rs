@@ -183,6 +183,10 @@ pub trait Conn: Send {
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
+    /// What `take_timed_round_trip` has to give, which it still does.
+    fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
+        None
+    }
     fn call(&mut self, req: Request) -> Result<Response> {
         let expected = reply_shape(&req);
         self.send(req)?;
@@ -299,6 +303,22 @@ pub trait Conn: Send {
         _left_out: crate::scan::LeftOut<'_>,
     ) -> Result<()> {
         Ok(())
+    }
+    /// Start the scan of `root` that `scan_ahead` is likely to be asked for
+    /// next, with these patterns. If the copy ends before that, nobody waits
+    /// for what is being read.
+    fn scan_in_advance(&mut self, _root: ScanRoot, _ignore: &[String]) -> Result<()> {
+        bail!("this connection scans nothing in advance")
+    }
+    /// The root of `scan_in_advance` and all that it holds, if that is no more
+    /// than `most` entries. This waits for it until `until`. The scan gives it
+    /// nonetheless.
+    fn peek_scan(
+        &mut self,
+        _most: usize,
+        _until: std::time::Instant,
+    ) -> crate::scan::Peeked<Vec<&Entry>> {
+        crate::scan::Peeked::No
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
@@ -1794,6 +1814,10 @@ impl Conn for RemoteConn {
         Ok(None)
     }
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
+        self.timed_round_trip();
+        self.deferred.round_trip.take()
+    }
+    fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
         // Read the timed reply if it has arrived, without waiting for it,
         // and nothing behind it. A failure is kept for the next reply that
         // is read.
@@ -1821,7 +1845,7 @@ impl Conn for RemoteConn {
                 }
             }
         }
-        self.deferred.round_trip.take()
+        self.deferred.round_trip
     }
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);

@@ -4265,11 +4265,21 @@ impl FsOps {
                 symlink_policy,
                 require_search,
                 create,
+                names,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
-                self.prepare_destination(root, within, *symlink_policy, *require_search, *create)
-                    .map(|prepared| Response::DestinationPrepared(Box::new(prepared)))
+                let mut prepared = self.prepare_destination(
+                    root,
+                    within,
+                    *symlink_policy,
+                    *require_search,
+                    *create,
+                )?;
+                if let (Some(names), Some(selected)) = (names, &mut prepared.selected) {
+                    selected.found = self.look_up_in_root(names, selected);
+                }
+                Ok(Response::DestinationPrepared(Box::new(prepared)))
             })(),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
             Request::CopySmallFiles(payloads) => self.copy_small_files(payloads),
@@ -4291,52 +4301,7 @@ impl FsOps {
                 directories,
                 others,
                 strict_metadata,
-            } => (|| {
-                #[cfg(debug_assertions)]
-                record_test_event(
-                    "SYQ_TEST_DESTINATION_LOOKUPS",
-                    format_args!(
-                        "batch {} {} {strict_metadata}",
-                        directories.len(),
-                        others.len()
-                    ),
-                )?;
-                let mut dir_entries = if *strict_metadata {
-                    self.prune_lookup(directories)?
-                } else {
-                    self.stat_many(directories, false)
-                };
-                let mut bytes = 0;
-                if self.preserving_inode_metadata()
-                    && !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes)
-                {
-                    return Ok(Response::BatchPlanDeferred);
-                }
-                let safe_to_stat_others = dir_entries.iter().all(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
-                });
-                let others = if safe_to_stat_others {
-                    let mut entries = if *strict_metadata {
-                        self.prune_lookup(others)?
-                    } else {
-                        self.stat_many(others, false)
-                    };
-                    if self.preserving_inode_metadata()
-                        && !self.capture_plan_entries(others, &mut entries, &mut bytes)
-                    {
-                        return Ok(Response::BatchPlanDeferred);
-                    }
-                    Some(entries)
-                } else {
-                    None
-                };
-                Ok(Response::BatchPlan {
-                    directories: dir_entries,
-                    others,
-                })
-            })(),
+            } => self.plan_batch(directories, others, *strict_metadata),
             Request::WidenDirectories {
                 directories,
                 remember,
