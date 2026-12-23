@@ -2489,7 +2489,9 @@ fn mv_keeps_a_changing_file_only_if_a_server_shows_it_as_its_own_destination() {
     for name in ["tree/b", "tree/c"] {
         fs::hard_link(t.path("tree/file"), t.path(name)).unwrap();
     }
-    [&ready, &go_on].map(|path| fs::remove_file(path).unwrap());
+    for path in [&ready, &go_on] {
+        fs::remove_file(path).unwrap();
+    }
     let args = [
         "mv",
         "--copy-metadata=hardlinks",
