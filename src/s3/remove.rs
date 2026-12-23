@@ -264,6 +264,13 @@ impl Store for Versions<'_> {
         listing::lists_in_key_order(self.bucket)
     }
 
+    /// Ask only for whole directories, not for several at once by the start of
+    /// their names. For those, Storj's gateway reads all of the parent, and
+    /// what they show of other directories would have to be checked as well.
+    fn slash_only(&self) -> bool {
+        true
+    }
+
     async fn page(
         &self,
         prefix: &str,

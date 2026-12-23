@@ -269,6 +269,7 @@ impl Bucket {
         assert_eq!(method, "GET", "planning only reads");
         if query.contains_key("versions") {
             let field = |field: &str| query.get(field).map(|value| value.to_string());
+            assert_eq!(field("max-keys").as_deref(), Some("1000"));
             if let Some(status) = self.delimiter.filter(|_| query.contains_key("delimiter")) {
                 return (status, String::new());
             }
@@ -629,34 +630,43 @@ async fn purged(bucket: Bucket) -> (Vec<(String, String, bool)>, Arc<Bucket>) {
     (entries.collect(), bucket)
 }
 
-/// With many directories, neighbors are listed together, by the start of
-/// their names. The objects beside them can share it.
+/// Directories are listed whole or not at all. With too many to list each by
+/// itself, the listing goes on one page after another.
 #[tokio::test(start_paused = true)]
-async fn version_histories_are_complete_when_directories_are_listed_together() {
-    let mut history = Vec::new();
-    for directory in 0..90 {
-        for i in 0..200 {
-            let key = format!("tree/d{directory:02}/k{:03}", i / 2);
-            history.push((key, format!("v{}", i % 2), i % 2 == 0));
+async fn version_histories_are_listed_by_whole_directories_only() {
+    for (directories, versions, side_by_side) in [(40, 1000, true), (90, 400, false)] {
+        let mut history = Vec::new();
+        for directory in 0..directories {
+            for i in 0..versions {
+                let key = format!("tree/d{directory:02}/k{:03}", i / 2);
+                history.push((key, format!("v{}", i % 2), i % 2 == 0));
+            }
+        }
+        // Objects beside the directories, whose names start alike.
+        for object in ["tree/d1", "tree/d15", "tree/d1x", "tree/d8"] {
+            for (version, marker) in [("v2", true), ("v1", false), ("v0", false)] {
+                history.push((object.to_owned(), version.to_owned(), marker));
+            }
+        }
+        history.sort_by(|a, b| a.0.cmp(&b.0));
+        let pages = history.len().div_ceil(1000);
+        let (markers, data): (Vec<_>, Vec<_>) = history.iter().cloned().partition(|entry| entry.2);
+        let (entries, bucket) = purged(Bucket {
+            history,
+            ..Default::default()
+        })
+        .await;
+        assert!(entries == [data, markers].concat());
+        let log = bucket.log.lock().unwrap();
+        assert!(log.iter().all(|request| request.ends_with('/')), "{log:?}");
+        if side_by_side {
+            assert_eq!(log.len(), 2 + directories);
+            assert!(bucket.most.load(Relaxed) > 8, "{:?}", bucket.most);
+        } else {
+            // The page by directory was in vain.
+            assert_eq!(log.len(), pages + 1);
         }
     }
-    for object in ["tree/d1", "tree/d15", "tree/d1x", "tree/d8"] {
-        for (version, marker) in [("v2", true), ("v1", false), ("v0", false)] {
-            history.push((object.to_owned(), version.to_owned(), marker));
-        }
-    }
-    history.sort_by(|a, b| a.0.cmp(&b.0));
-    let (markers, data): (Vec<_>, Vec<_>) = history.iter().cloned().partition(|entry| entry.2);
-    let (entries, bucket) = purged(Bucket {
-        history,
-        ..Default::default()
-    })
-    .await;
-    assert!(entries == [data, markers].concat());
-    assert!(bucket.most.load(Relaxed) > 8, "{:?}", bucket.most);
-    let log = bucket.log.lock().unwrap();
-    let grouped = |request: &&String| !request.ends_with('/');
-    assert!(log.iter().any(|request| grouped(&request)), "{log:?}");
 }
 
 /// A listing by directory that shows itself incomplete is not relied on.
