@@ -3789,8 +3789,14 @@ fn fresh_download_leaves_the_next_file_available_until_it_needs_the_read_ahead()
     // The test source queues four replies. A lone downloader takes
     // back file two as soon as the first piece makes room for file
     // one's recheck. With a peer it waits until two MiB remain.
-    // An uploader reads one piece at a time, then sends the recheck.
-    for (download, workers, available_pieces) in [(true, 2, 2), (true, 1, 1), (false, 2, 4)] {
+    // A relay has the same queued reads but keeps the original
+    // timing. An upload reads one piece at a time before its recheck.
+    for (src_remote, dst_remote, workers, available_pieces) in [
+        (true, false, 2, 2),
+        (true, false, 1, 1),
+        (true, true, 2, 1),
+        (false, true, 2, 4),
+    ] {
         let temp = crate::test_support::tempdir().unwrap();
         let target = temp.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -3813,14 +3819,14 @@ fn fresh_download_leaves_the_next_file_available_until_it_needs_the_read_ahead()
         sched.scan_done();
         let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
-        opts.src_remote = download;
-        opts.dst_remote = !download;
+        opts.src_remote = src_remote;
+        opts.dst_remote = dst_remote;
         opts.block = 4 << 20;
         worker.fast_batch_files = 2;
         worker.src = Box::new(QueuingSource {
             ops: crate::fsops::FsOps::new(),
             replies: Default::default(),
-            in_process: !download,
+            in_process: !src_remote,
             most: Default::default(),
         });
         let available = Arc::new(Mutex::new(Vec::new()));
@@ -3848,7 +3854,7 @@ fn fresh_download_leaves_the_next_file_available_until_it_needs_the_read_ahead()
         assert_eq!(
             *available.lock().unwrap(),
             (0..8).map(|i| i < available_pieces).collect::<Vec<_>>(),
-            "download={download}, workers={workers}"
+            "src_remote={src_remote}, dst_remote={dst_remote}, workers={workers}"
         );
         for name in ["one", "two"] {
             assert!(
