@@ -147,8 +147,9 @@ impl Together {
         }
         (seen.fast, seen.each) = (Some(fast), each);
         let started: Vec<_> = seen.started.iter().map(|(_, at)| Some(*at)).collect();
-        seen.spaced = spread(&started).is_some_and(|pace| each >= pace * 3 / 2);
-        diagnostics::connections_ahead(times.len(), each, self.round, fast);
+        let pace = spread(&started).unwrap_or_default();
+        seen.spaced = each >= pace * 3 / 2;
+        diagnostics::connections_ahead(times.len(), each, pace, self.round, fast);
     }
 }
 /// One of them.
