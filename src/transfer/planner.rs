@@ -587,8 +587,9 @@ impl Mapped {
         match (self.dirs.first(), self.others.as_slice()) {
             (None, []) => true,
             (None, [file]) => file.e.kind == Kind::File && file.e.path.is_empty(),
-            (Some((_, _, root)), files) => {
-                root.path.is_empty() && files.iter().all(|p| p.e.kind == Kind::File)
+            (Some((_, _, root)), others) => {
+                let plain = |p: &Planned| matches!(p.e.kind, Kind::File | Kind::Symlink);
+                root.path.is_empty() && others.iter().all(plain)
             }
             _ => false,
         }
@@ -2520,22 +2521,15 @@ impl Planner<'_> {
         let mut buffered = buffered.into_iter();
         // An initially empty container establishes absence only for the
         // first request. A later sibling could appear during that request.
-        // Only switch to fresh lookups if the whole list fits a single
-        // lookup batch. Otherwise large later trees could each cost two
-        // extra requests, more than the first group saved.
+        // Only switch to fresh lookups if that saves requests: large later
+        // trees each cost two more, and the first group may save fewer.
         if self.destination_children_known_missing
             && buffered.len() >= 2
             && self.can_replay_plain()
             && self.can_create_siblings()
-            && Self::replay_lookup_len(buffered.as_slice()) == buffered.len()
+            && self.combining_saves_requests(buffered.as_slice())
         {
-            let group = buffered.as_slice();
-            if (group.iter().all(|m| !m.dirs.is_empty())
-                || Self::mixed_creation_saves_requests(group))
-                && self.independent_siblings(group.iter().filter(|m| !m.dirs.is_empty()))
-            {
-                self.replay_empty_prefix(&mut buffered)?;
-            }
+            self.replay_empty_prefix(&mut buffered)?;
         }
         while !buffered.as_slice().is_empty() {
             if buffered.len() >= 2 && self.can_share_lookups() {
@@ -2577,26 +2571,23 @@ impl Planner<'_> {
             && !opts.inode_preservation.any()
     }
 
-    /// Only ordinary named uploads can create several sibling trees as one
-    /// batch. Keep access changes, metadata repairs and per-entry reporting
-    /// on the individual paths.
+    /// Only ordinary named copies can create several sibling trees as one
+    /// batch, as a scan of their parent does: each creation comes with the
+    /// directory's owner, group and mode, and is reported in the order of the
+    /// arguments. Keep access changes and metadata repairs on the individual
+    /// paths.
     fn can_create_siblings(&self) -> bool {
         let opts = self.opts;
         !self.stream_directories
             && !self.mapping_mode
             && self.exact_condition == TargetCondition::Any
-            && opts.flags & !flags::TIMES == 0
             && !opts.size_only
             && !opts.existing
             && !opts.ignore_existing
             && !opts.update
             && matches!(opts.if_exists, None | Some(crate::cli::IfExists::Update))
-            && !opts.new_target
             && !opts.delete
             && opts.source_removals.is_none()
-            && !opts.itemize
-            && opts.verbose == 0
-            && self.progress.results_writer().is_none()
             && self.blocked_directory_paths.is_empty()
             && opts.access_limited.lock().unwrap().is_empty()
     }
@@ -2608,43 +2599,47 @@ impl Planner<'_> {
     /// file-first list can create its first trees without sending leaf paths.
     fn replay_empty_prefix(&mut self, buffered: &mut std::vec::IntoIter<Mapped>) -> Result<()> {
         let observed = self.dst.requests_sent();
-        while let Some(first) = buffered.as_slice().first() {
-            if !first.dirs.is_empty() {
-                let count = buffered
-                    .as_slice()
-                    .iter()
-                    .take(Self::MAX_NEW_ROOTS)
-                    .take_while(|m| !m.dirs.is_empty())
-                    .count();
-                self.apply_new_roots(buffered, count)?;
-                break;
-            }
-            self.apply_mapped(buffered.next().unwrap())?;
-            if self.dst.requests_sent() != observed {
-                break;
-            }
+        while !buffered.as_slice().is_empty() && self.dst.requests_sent() == observed {
+            let count = self.new_roots(buffered.as_slice()).max(1);
+            self.apply_new_roots(buffered, count)?;
         }
         self.destination_children_known_missing = false;
         Ok(())
     }
 
     /// An empty container normally costs just one mkdir request per tree.
-    /// Only give up lookup-free replay for a mixed list when we expect to
-    /// save requests even after rechecking the remaining names.
-    fn mixed_creation_saves_requests(group: &[Mapped]) -> bool {
+    /// Only give up lookup-free replay when we expect to save requests even
+    /// after rechecking the remaining names, group by group.
+    fn combining_saves_requests(&self, buffered: &[Mapped]) -> bool {
+        if self.new_roots(buffered) == buffered.len() {
+            return true;
+        }
         let mut trees = 0;
-        let mut requests = 1; // Initial lookup of the remaining group.
-        for run in group.chunk_by(|a, b| a.dirs.is_empty() == b.dirs.is_empty()) {
-            if run[0].dirs.is_empty() {
-                if run.iter().any(|m| m.others.is_empty()) {
-                    return false;
-                }
-                requests += 1; // One lookup for consecutive standalone files.
-            } else {
-                trees += run.len();
-                // Directory lookup, creation and leaf lookup. Charge even
-                // the leading batch for both lookups it can skip.
-                requests += 3 * run.len().div_ceil(Self::MAX_NEW_ROOTS);
+        let mut requests = 0;
+        let mut rest = buffered;
+        while !rest.is_empty() {
+            let (group, later) = rest.split_at(Self::replay_lookup_len(rest));
+            rest = later;
+            if group
+                .iter()
+                .any(|m| m.dirs.is_empty() && m.others.is_empty())
+            {
+                return false;
+            }
+            requests += 1; // Initial lookup of the remaining group.
+            let kinds: Vec<_> = group
+                .iter()
+                .map(|m| (!m.dirs.is_empty()).then(|| self.combines(m)))
+                .collect();
+            for run in kinds.chunk_by(|a, b| a == b) {
+                // Directory lookup, creation and leaf lookup. Charge even the
+                // leading batch for both lookups it can skip.
+                requests += match run[0] {
+                    None => 1, // One lookup for consecutive standalone files.
+                    Some(true) => 3 * run.len().div_ceil(Self::MAX_NEW_ROOTS),
+                    Some(false) => 3 * run.len(),
+                };
+                trees += run.iter().flatten().count();
             }
         }
         trees > requests
@@ -2671,35 +2666,46 @@ impl Planner<'_> {
         count.max(1)
     }
 
-    /// Combining trees can start parallel creation at any depth. Require
-    /// distinct directory paths even on case-insensitive volumes. Keep
-    /// other spellings (including Unicode normalization and short name
-    /// aliases) on the ordered path. Bound the failure reply as well as
-    /// the request so all the mkdirs can fit in one Apply.
-    fn independent_siblings<'a>(&self, mut group: impl Iterator<Item = &'a Mapped>) -> bool {
+    /// How many of the leading trees one request can create together. That
+    /// can start parallel creation at any depth, so require distinct directory
+    /// paths even on case-insensitive volumes. The next tree is looked up after
+    /// the request, which finds an alias of what it created. Bound the failure
+    /// reply as well as the request so all the mkdirs can fit in one Apply.
+    fn new_roots(&self, buffered: &[Mapped]) -> usize {
         let mut names = std::collections::HashSet::new();
         let mut reply_bytes = 0;
-        group.all(|mapped| {
-            let Some((path, name, _)) = mapped.dirs.first() else {
-                return false;
-            };
-            mapped.dst_root == self.dst_root
-                && !name.contains(&b'/')
-                && !self.created_dirs.contains(path)
-                && mapped.dirs.iter().all(|(p, relative, e)| {
-                    reply_bytes += crate::proto::failed_path_hint(p);
-                    reply_bytes <= crate::proto::METADATA_REPLY_BYTES
-                        && e.mode & 0o700 == 0o700
-                        && relative.split(|b| *b == b'/').all(|component| {
-                            !component.is_empty()
-                                && !component.ends_with(b".")
-                                && component
-                                    .iter()
-                                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
-                        })
-                        && names.insert(relative.to_ascii_lowercase())
-                })
-        })
+        let mut fits = |(path, relative, _): &(PathBytes, PathBytes, Entry)| {
+            reply_bytes += crate::proto::failed_path_hint(path);
+            reply_bytes <= crate::proto::METADATA_REPLY_BYTES
+                && names.insert(relative.to_ascii_lowercase())
+        };
+        buffered
+            .iter()
+            .take(Self::MAX_NEW_ROOTS)
+            .take_while(|mapped| self.combines(mapped) && mapped.dirs.iter().all(&mut fits))
+            .count()
+    }
+
+    /// Whether a tree can be created together with others. Keep spellings that
+    /// can name one directory in two ways (Unicode normalization, short name
+    /// aliases, and what a Windows server reads as a separator, a stream or
+    /// nothing) on the ordered path, and directories their owner cannot fill.
+    fn combines(&self, mapped: &Mapped) -> bool {
+        let Some((path, name, _)) = mapped.dirs.first() else {
+            return false;
+        };
+        let plain = |component: &[u8]| {
+            !matches!(component.last(), None | Some(b'.' | b' '))
+                && component
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b" !#$%&'()+,-.;=@[]^_`{}".contains(b))
+        };
+        mapped.dst_root == self.dst_root
+            && !name.contains(&b'/')
+            && !self.created_dirs.contains(path)
+            && mapped.dirs.iter().all(|(_, relative, entry)| {
+                entry.mode & 0o700 == 0o700 && relative.split(|b| *b == b'/').all(plain)
+            })
     }
 
     /// The claims are settled and all of these directories were absent
@@ -2766,6 +2772,7 @@ impl Planner<'_> {
         // boundaries are hints only: each run needs fresh observations.
         let mut rest = dirs.as_slice();
         let mut missing = Vec::with_capacity(count);
+        let mut broken = false;
         for mapped in group {
             let (part, tail) = rest.split_at(mapped.dirs.len());
             rest = tail;
@@ -2781,29 +2788,30 @@ impl Planner<'_> {
                 // A conflict, access check or partially populated tree.
                 return self.replay_observed(buffered, count, stats);
             }
-            missing.push(absent);
+            // So does a tree that cannot be created together with others.
+            let combines = absent && self.combines(mapped);
+            broken |= part.is_empty() || absent && !combines;
+            missing.push(combines);
         }
         // Keep the original mixed replay when there's nothing to combine.
-        // Check for directory aliases across the entire group, even across
-        // intervening files.
-        if (group.iter().any(|m| m.dirs.is_empty())
-            && !missing.windows(2).any(|pair| pair == [true, true]))
-            || !self.independent_siblings(group.iter().filter(|m| !m.dirs.is_empty()))
-        {
+        if broken && !missing.windows(2).any(|pair| pair == [true, true]) {
             return self.replay_observed(buffered, count, stats);
         }
         let observed = self.dst.requests_sent();
         for run in missing.chunk_by(|a, b| a == b) {
-            let limit = if run[0] {
-                Self::MAX_NEW_ROOTS
-            } else {
-                run.len()
-            };
-            for chunk in run.chunks(limit) {
-                let n = chunk.len();
-                let part = &buffered.as_slice()[..n];
+            let absent = run[0];
+            let mut left = run.len();
+            while left > 0 {
+                let part = &buffered.as_slice()[..left];
+                let n = if absent {
+                    self.new_roots(part).max(1)
+                } else {
+                    left
+                };
+                left -= n;
+                let part = &part[..n];
                 if self.dst.requests_sent() == observed {
-                    if chunk[0] {
+                    if absent {
                         self.apply_new_roots(buffered, n)?;
                         continue;
                     }
@@ -2822,7 +2830,7 @@ impl Planner<'_> {
                     }
                 }
                 let current = self.inspect_replay(part)?;
-                if chunk[0]
+                if absent
                     && current
                         .as_ref()
                         .is_some_and(|s| s.dirs.iter().all(Option::is_none))

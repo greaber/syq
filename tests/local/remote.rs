@@ -6611,18 +6611,18 @@ fn checksum_inplace_compares_before_writing_over_ssh_and_tcp() {
 
 #[cfg(debug_assertions)]
 fn named_file_push(t: &Tmp, names: &[String]) -> Command {
+    named_file_push_with(t, names, &["--into"], &t.path("dst"))
+}
+
+/// The same with other arguments, the last of which places the copy at `dst`.
+fn named_file_push_with(t: &Tmp, names: &[String], args: &[&str], dst: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .arg("cp")
         .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
-        .args([
-            "--to",
-            "fake",
-            "--into",
-            &t.s("dst"),
-            "--no-tcp",
-            "--no-progress",
-        ])
+        .args(["--to", "fake", "--no-tcp", "--no-progress"])
+        .args(args)
+        .arg(dst)
         .arg("--rsh")
         .arg(fake_rsh(t))
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
@@ -7093,8 +7093,10 @@ fn named_uploads_check_aliases_across_a_file_in_an_empty_container() {
         .run()
         .unwrap();
     assert_output_ok(&out);
+    // Those before the file go together. A case-insensitive receiver finds
+    // the last one as the first of them.
     let requests = fs::read_to_string(t.path("requests")).unwrap();
-    assert!(requests.lines().all(|n| n == "1"), "{requests}");
+    assert!(requests == "12\n1\n" || requests == "12\n", "{requests}");
     assert_eq!(read(&t.path("dst/d0/file")), b"d0");
     assert_eq!(read(&t.path("dst/D0/child")), b"last");
 }
@@ -7415,21 +7417,158 @@ fn named_uploads_stop_after_the_first_full_creation_request() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_uploads_keep_permission_preserving_creations_separate() {
+fn named_uploads_create_permission_preserving_directories_together() {
     let t = Tmp::new();
     write(&t.path("dst/extra"), b"keep");
-    for name in ["a", "b"] {
-        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    let modes = [("a", 0o750), ("b", 0o711), ("c", 0o555), ("d", 0o700)];
+    for (name, mode) in modes {
+        let directory = t.path(&format!("src/{name}"));
+        write(&directory.join("file"), name.as_bytes());
+        fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
     }
-    let out = named_file_push(&t, &["a".into(), "b".into()])
+    let out = named_file_push(&t, &modes.map(|(name, _)| name.into()))
         .arg("--copy-metadata=permissions")
         .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
         .run()
         .unwrap();
     assert_output_ok(&out);
-    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "1\n1\n");
-    assert_eq!(read(&t.path("dst/a/file")), b"a");
-    assert_eq!(read(&t.path("dst/b/file")), b"b");
+    // One that its owner cannot fill goes by itself.
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "2\n1\n1\n");
+    for (name, mode) in modes {
+        let directory = t.path(&format!("dst/{name}"));
+        assert_eq!(read(&directory.join("file")), name.as_bytes());
+        let copied = fs::metadata(&directory).unwrap().permissions().mode();
+        assert_eq!(copied & 0o777, mode, "{name}");
+    }
+    for side in ["src", "dst"] {
+        fs::set_permissions(
+            t.path(&format!("{side}/c")),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+}
+
+/// Named directories take a few requests whatever is kept of them and
+/// however the copy reports them, as one scan of their parent does.
+#[cfg(debug_assertions)]
+#[test]
+fn named_directories_share_requests_in_every_form() {
+    let names: Vec<_> = (0..70).map(|i| format!("my dir ({i})")).collect();
+    let group = super::directory_privacy::other_group();
+    // (rsync, arguments, whether groups and permissions are kept)
+    for (rsync, args, keeps) in [
+        (false, &["--into"][..], false),
+        (false, &["--into-new"], false),
+        (false, &["-v", "--into"], false),
+        (
+            false,
+            &["--copy-metadata=permissions,ownership", "--into"],
+            true,
+        ),
+        (true, &["-a"], true),
+        (true, &["-av"], true),
+        (true, &["-a", "-i"], true),
+    ] {
+        let t = Tmp::new();
+        for (i, name) in names.iter().enumerate() {
+            let directory = t.path(&format!("src/{name}"));
+            write(&directory.join("sub/file"), name.as_bytes());
+            std::os::unix::fs::symlink("sub/file", directory.join("link")).unwrap();
+            if i % 3 == 0 {
+                std::os::unix::fs::chown(&directory, None, group).unwrap();
+            }
+            let mode = [0o755, 0o750, 0o700][i % 3];
+            fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+            set_mtime(&directory, 1_500_000_000 + i as i64);
+        }
+        let (dst, requests) = (t.path("dst"), t.path("requests"));
+        let mut command = if rsync {
+            let mut command = confinement_remote_command(&t, false);
+            command.args(args);
+            command.args(names.iter().map(|name| t.path(&format!("src/{name}"))));
+            command.arg(format!("fake:{}/", dst.display()));
+            command
+        } else {
+            named_file_push_with(&t, &names, args, &dst)
+        };
+        let out = command
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", &requests)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // Each tree has two directories.
+        let sent = fs::read_to_string(&requests).unwrap();
+        assert_eq!(sent, "128\n12\n", "{args:?}");
+        for name in &names {
+            let (from, to) = (t.path(&format!("src/{name}")), dst.join(name));
+            assert_eq!(read(&to.join("sub/file")), name.as_bytes());
+            assert_eq!(
+                fs::read_link(to.join("link")).unwrap(),
+                Path::new("sub/file")
+            );
+            let [from, to] = [&from, &to].map(|path| fs::metadata(path).unwrap());
+            assert_eq!(from.mtime(), to.mtime());
+            if keeps {
+                assert_eq!((from.mode(), from.gid()), (to.mode(), to.gid()), "{name}");
+            }
+        }
+        // Listed in the order of the arguments, if they are listed.
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        let listed = |line: &str| {
+            names
+                .iter()
+                .position(|name| line.ends_with(&format!("{name}/")))
+        };
+        let listed: Vec<_> = shown.lines().filter_map(listed).collect();
+        let lists = args.iter().any(|arg| matches!(*arg, "-v" | "-av" | "-i"));
+        let expected: Vec<_> = (0..70).filter(|_| lists).collect();
+        assert_eq!(listed, expected, "{args:?}");
+    }
+}
+
+/// A name that a server can take for another one goes by itself. Those before
+/// and after it still go together, also when they are too many for one lookup.
+#[cfg(debug_assertions)]
+#[test]
+fn unusual_names_only_part_the_named_directories_around_them() {
+    let t = Tmp::new();
+    let mut names: Vec<_> = (0..60).map(|i| format!("d{i}")).collect();
+    for (at, name) in [
+        (50, "é"),
+        (40, "a:b"),
+        (30, "x~1"),
+        (20, "a\\b"),
+        (10, "end "),
+    ] {
+        names.insert(at, name.into());
+    }
+    for name in &names {
+        for i in 0..70 {
+            let file = t.path(&format!("src/{name}/{i}"));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, name.as_bytes()).unwrap();
+        }
+    }
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    let requests: Vec<usize> = requests.lines().map(|n| n.parse().unwrap()).collect();
+    assert_eq!(requests.iter().sum::<usize>(), names.len());
+    assert_eq!(
+        requests.iter().filter(|&&n| n == 1).count(),
+        5,
+        "{requests:?}"
+    );
+    assert!(requests.len() <= 12, "{requests:?}");
+    for name in &names {
+        let copied = fs::read_dir(t.path(&format!("dst/{name}"))).unwrap();
+        assert_eq!(copied.count(), 70, "{name}");
+        assert_eq!(read(&t.path(&format!("dst/{name}/69"))), name.as_bytes());
+    }
 }
 
 #[cfg(debug_assertions)]
