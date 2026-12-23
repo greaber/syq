@@ -211,8 +211,20 @@ pub(super) struct EarlyLookups {
     /// by others that do, so the count starts again from none, and a copy
     /// whose batches keep sending more wastes few.
     quiet_run: usize,
+    /// What was found for everything a small source holds, before the planner
+    /// started. While it may serve, batches need no lookups of their own.
+    pub(super) foreseen: Option<super::foreseen::Foreseen>,
     /// The receiver asked for chunked rich metadata lookups on this run.
     pub(super) rich_batch_deferred: bool,
+}
+
+impl EarlyLookups {
+    pub(super) fn new(foreseen: Option<super::foreseen::Foreseen>) -> Self {
+        Self {
+            foreseen,
+            ..Self::default()
+        }
+    }
 }
 
 impl Planner<'_> {
@@ -319,7 +331,7 @@ impl Planner<'_> {
     /// Send the lookups of the next shown batches that have none in flight,
     /// as many batches as `quiet_run` allows.
     fn send_early_lookups(&mut self) {
-        if !self.looks_up_batches() || self.collision {
+        if !self.looks_up_batches() || self.collision || self.early_lookups.foreseen.is_some() {
             return;
         }
         let ahead = self.early_lookups.quiet_run;

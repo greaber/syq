@@ -40,6 +40,7 @@ mod dry_run;
 #[cfg(test)]
 mod dst;
 mod early_lookups;
+mod foreseen;
 mod hardlinks;
 mod itemize;
 mod metadata_report;
@@ -5036,6 +5037,45 @@ fn run_transfer(
     let mut confirmed = None;
     let mut created_destination = None;
     let mut prepared_destination = None;
+    let mut foreseen = None;
+    // One source that is copied entirely, from a filesystem that lists it at
+    // once. The paths are a guess where the destination's type decides them.
+    let foreseen_names = || {
+        let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
+            return None;
+        };
+        if !opts.recursive
+            || !opts.ignore.is_empty()
+            || opts.rsync_filter.is_some()
+            || opts.expressions.selection.is_some()
+            || opts.inode_preservation.any()
+            || defer_destination_mutations
+            || args.files_from.is_some()
+            || args.mapping.input.is_some()
+            || args.native.placement == Placement::As
+            || root.directory_mode.is_none()
+            || may_be_network(root.filesystem.as_ref())
+        {
+            return None;
+        }
+        let Endpoint::Local { descriptor_session } = &src_ep else {
+            return None;
+        };
+        let base = if source.copies_contents() {
+            operator_dst_root.clone()
+        } else {
+            join(&operator_dst_root, &source.basename())
+        };
+        let directory = descriptor_session.acquire(&root.ticket).ok()?;
+        let mut names = foreseen::list(directory, &base, opts.links)?;
+        names.strict_metadata = looks_up_strictly(&opts);
+        if opts.dry_run {
+            // As in `batch_lookup`.
+            names.directories.append(&mut names.others);
+            names.directories.sort_unstable();
+        }
+        Some(names)
+    };
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
         (canonical.as_os_str().as_bytes().to_vec(), entry)
@@ -5076,6 +5116,7 @@ fn run_transfer(
                 },
             };
             hold_after_target_precondition_for_test(&args)?;
+            let names = foreseen_names();
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5086,8 +5127,14 @@ fn run_transfer(
                     mode: new_directory_mode,
                     require_absent: root_create_condition == TargetCondition::Absent,
                 }),
+                names.clone(),
             )
-            .map(|prepared| {
+            .map(|mut prepared| {
+                let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                if let (Some(names), Some(found)) = (names, found) {
+                    let sent = dst_ctl.requests_sent().filter(|_| !opts.dry_run);
+                    foreseen = foreseen::Foreseen::new(names, found, sent.unwrap_or(0));
+                }
                 prepared_destination = prepared.selected;
                 prepared.entry
             })
@@ -6731,7 +6778,7 @@ fn run_transfer(
         active_source: None,
         hardlinks: Default::default(),
         job_roots: Default::default(),
-        early_lookups: Default::default(),
+        early_lookups: early_lookups::EarlyLookups::new(foreseen),
     };
 
     let mut scan_err = None;
@@ -8290,6 +8337,7 @@ fn prepare_destination(
     symlink_policy: OperatorSymlinkPolicy,
     require_search: bool,
     create: Option<NewDestinationDirectory>,
+    names: Option<PlannedNames>,
 ) -> Result<PreparedDestination> {
     match ok(
         conn.call(Request::PrepareDestination {
@@ -8298,6 +8346,7 @@ fn prepare_destination(
             symlink_policy,
             require_search,
             create,
+            names,
         })?,
         "inspect placement target",
     )? {

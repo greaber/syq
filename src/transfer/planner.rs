@@ -5390,31 +5390,33 @@ impl Planner<'_> {
             }
             return Ok(());
         }
-        let (directories, others, response) =
-            match early.and_then(|early| self.early_reply(early, mapped)) {
-                Some(answered) => answered,
-                None => {
-                    let directories: Vec<_> = mapped
-                        .dirs
-                        .iter()
-                        .map(|(path, _, _)| path.clone())
-                        .collect();
-                    let others: Vec<_> = mapped
-                        .others
-                        .iter()
-                        .map(|planned| planned.dst.clone())
-                        .collect();
-                    if directories.is_empty() && others.is_empty() {
-                        return Ok(());
-                    }
-                    let Some(request) = batch_lookup(self.opts, &directories, &others) else {
-                        return Ok(());
-                    };
-                    self.count_batch_lookup();
-                    let response = self.dst.call(request)?;
-                    (directories, others, response)
+        let (directories, others, response) = match early
+            .and_then(|early| self.early_reply(early, mapped))
+            .or_else(|| self.foreseen_reply(mapped))
+        {
+            Some(answered) => answered,
+            None => {
+                let directories: Vec<_> = mapped
+                    .dirs
+                    .iter()
+                    .map(|(path, _, _)| path.clone())
+                    .collect();
+                let others: Vec<_> = mapped
+                    .others
+                    .iter()
+                    .map(|planned| planned.dst.clone())
+                    .collect();
+                if directories.is_empty() && others.is_empty() {
+                    return Ok(());
                 }
-            };
+                let Some(request) = batch_lookup(self.opts, &directories, &others) else {
+                    return Ok(());
+                };
+                self.count_batch_lookup();
+                let response = self.dst.call(request)?;
+                (directories, others, response)
+            }
+        };
         if let Some(stats) = self.batch_stats(response, directories.len(), others.len())? {
             mapped.dir_stats = Some(stats.dirs);
             mapped.other_stats = stats.others;
@@ -7660,6 +7662,12 @@ impl Planner<'_> {
     }
 }
 
+/// Whether lookups of batches report what keeps an entry from being
+/// inspected.
+pub(super) fn looks_up_strictly(opts: &Opts) -> bool {
+    opts.expressions.update.is_some() || opts.strict_preview()
+}
+
 /// A lookup of a whole batch. The receiver answers for the `others` only if all
 /// directories are there, since creating one can change what is found. A
 /// preview creates none, so it asks for everything in the same way.
@@ -7668,7 +7676,7 @@ pub(super) fn batch_lookup(
     directories: &[PathBytes],
     others: &[PathBytes],
 ) -> Option<Request> {
-    let strict = opts.expressions.update.is_some() || opts.strict_preview();
+    let strict = looks_up_strictly(opts);
     if opts.dry_run {
         return Request::plan_batch(&[directories, others].concat(), &[], strict);
     }

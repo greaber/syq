@@ -1377,6 +1377,91 @@ impl FsOps {
         })
     }
 
+    /// Look up `names` in the destination just selected, unless nothing can
+    /// be there. None leaves the sender to ask, which reports any error.
+    fn look_up_in_root(
+        &mut self,
+        names: &PlannedNames,
+        selected: &SelectedDestination,
+    ) -> Option<FoundEntries> {
+        let filesystem = selected.filesystem.as_ref().and_then(Option::as_ref);
+        if !selected.is_root
+            || selected.ticket.is_none()
+            || filesystem.is_some_and(|filesystem| filesystem.empty == Some(true))
+        {
+            return None;
+        }
+        // As `handle` does for the paths of a request of its own.
+        let beneath = |paths: &[PathBytes]| -> Option<Vec<_>> {
+            let paths = paths.iter().map(|path| self.destination_relative(path));
+            paths.collect::<Result<_>>().ok()
+        };
+        let (directories, others) = (beneath(&names.directories)?, beneath(&names.others)?);
+        match self.plan_batch(&directories, &others, names.strict_metadata) {
+            Ok(Response::BatchPlan {
+                directories,
+                others,
+            }) => Some(FoundEntries {
+                directories,
+                others,
+            }),
+            _ => None,
+        }
+    }
+
+    /// `PlanBatch`.
+    fn plan_batch(
+        &mut self,
+        directories: &[PathBytes],
+        others: &[PathBytes],
+        strict_metadata: bool,
+    ) -> Result<Response> {
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_DESTINATION_LOOKUPS",
+            format_args!(
+                "batch {} {} {strict_metadata}",
+                directories.len(),
+                others.len()
+            ),
+        )?;
+        let mut dir_entries = if strict_metadata {
+            self.prune_lookup(directories)?
+        } else {
+            self.stat_many(directories, false)
+        };
+        let mut bytes = 0;
+        if self.preserving_inode_metadata()
+            && !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes)
+        {
+            return Ok(Response::BatchPlanDeferred);
+        }
+        let safe_to_stat_others = dir_entries.iter().all(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
+        });
+        let others = if safe_to_stat_others {
+            let mut entries = if strict_metadata {
+                self.prune_lookup(others)?
+            } else {
+                self.stat_many(others, false)
+            };
+            if self.preserving_inode_metadata()
+                && !self.capture_plan_entries(others, &mut entries, &mut bytes)
+            {
+                return Ok(Response::BatchPlanDeferred);
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        Ok(Response::BatchPlan {
+            directories: dir_entries,
+            others,
+        })
+    }
+
     /// The directory a copy to a root found as `entry` writes into, or None
     /// if that is for the sender to decide.
     fn select_destination(
@@ -1415,6 +1500,7 @@ impl FsOps {
             filesystem,
             ticket,
             created: None,
+            found: None,
         }))
     }
 

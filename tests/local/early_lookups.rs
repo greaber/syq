@@ -757,3 +757,70 @@ fn oversized_link_lookup_allows_later_ordinary_batches() {
     let early = fs::read_to_string(t.path("early")).unwrap();
     assert!(early.lines().any(|l| l == "used"), "{early}");
 }
+
+/// A small source is looked up along with preparing its destination, so its
+/// batches ask nothing themselves.
+#[test]
+fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    fill(&t.path("src"), "f", 20);
+    fill(&t.path("src/a/b"), "g", 20);
+    std::os::unix::fs::symlink("f00000", t.path("src/link")).unwrap();
+    // How many batches asked nothing themselves, and all lookups of batches.
+    let run = |extra: &[&str], env: &[(&str, &str)]| {
+        let _ = fs::remove_file(t.path("foreseen"));
+        let log = t.s("foreseen");
+        let env = [&[("SYQ_TEST_FORESEEN_LOOKUPS", &log[..])], env].concat();
+        let output = copy_with(&t, &rsh, extra, &env);
+        assert_output_ok(&output);
+        let foreseen = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
+        (foreseen.lines().count(), batch_lookups(&t), stdout(&output))
+    };
+    let changes = |output: &str| {
+        let lines = output.lines().filter(|line| !line.starts_with("skip "));
+        lines.filter(|line| line.contains("g0000")).count()
+    };
+    // Nothing is asked about a new destination, nor an empty one.
+    assert_eq!(&run(&[], &[]).1, &0);
+    fs::remove_dir_all(t.path("dst")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    assert_eq!(&run(&[], &[]).1, &0);
+
+    let (foreseen, asked, output) = run(&[], &[]);
+    assert_eq!((foreseen, asked), (1, 1), "{output}");
+    assert!(output.contains("transferred 0 files"), "{output}");
+    assert!(output.contains(" 0 dirs created"), "{output}");
+    // A preview takes it too, and a copy that has something to do.
+    fs::write(t.path("src/a/b/g00007"), b"changed").unwrap();
+    fs::remove_file(t.path("dst/a/b/g00008")).unwrap();
+    let (foreseen, asked, output) = run(&["--dry-run", "-v"], &[]);
+    assert_eq!((foreseen, asked), (1, 1), "{output}");
+    assert_eq!(changes(&output), 2, "{output}");
+    let (foreseen, asked, output) = run(&["-v"], &[]);
+    assert_eq!((foreseen, asked), (1, 1), "{output}");
+    assert_eq!(changes(&output), 2, "{output}");
+    assert_eq!(read(&t.path("dst/a/b/g00007")), b"changed");
+    // Without a directory, the receiver leaves what others hold open, and
+    // the batch asks for it once the directory is there.
+    fs::remove_dir_all(t.path("dst/a")).unwrap();
+    let (foreseen, _, output) = run(&[], &[]);
+    assert_eq!(foreseen, 1, "{output}");
+    for index in 0..20 {
+        let file = format!("a/b/g{index:05}");
+        assert_eq!(
+            read(&t.path(&format!("dst/{file}"))),
+            read(&t.path(&format!("src/{file}")))
+        );
+    }
+
+    // Names that are left out are not told to the receiver, so rules that
+    // leave some out go without this. So does what a large source holds.
+    for rules in [["--ignore", "g*"], ["--where", "src.name != 'link'"]] {
+        let (foreseen, asked, output) = run(&rules, &[]);
+        assert_eq!((foreseen, asked), (0, 1), "{output}");
+    }
+    fill(&t.path("src/c"), "h", 2100);
+    let (foreseen, _, output) = run(&[], &[]);
+    assert_eq!(foreseen, 0, "{output}");
+}

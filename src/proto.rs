@@ -1408,6 +1408,9 @@ pub enum WireRequest<Data> {
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
         create: Option<NewDestinationDirectory>,
+        /// What the copy will ask about first, to look up along with this
+        /// if the root is a directory that holds anything.
+        names: Option<PlannedNames>,
     },
     Apply {
         ops: Vec<Op>,
@@ -2583,6 +2586,23 @@ pub struct SelectedDestination {
     pub ticket: Option<crate::descriptor_broker::DescriptorTicket>,
     /// The missing directory, if it was to be created.
     pub created: Option<Result<CreatedDestination, WireError>>,
+    /// What is at the `PlannedNames`, if they were looked up.
+    pub found: Option<FoundEntries>,
+}
+
+/// Destinations to look up as `PlanBatch` does.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlannedNames {
+    pub directories: Vec<PathBytes>,
+    pub others: Vec<PathBytes>,
+    pub strict_metadata: bool,
+}
+
+/// What `BatchPlan` says of them.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FoundEntries {
+    pub directories: Vec<Option<Entry>>,
+    pub others: Option<Vec<Option<Entry>>>,
 }
 
 /// A destination directory that was missing, now registered.

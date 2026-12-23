@@ -11973,6 +11973,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
             create: None,
+            names: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
@@ -12002,6 +12003,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
             create: None,
+            names: None,
         });
         assert!(
             matches!(&again, Response::EndpointError(error)
@@ -12080,6 +12082,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         symlink_policy: OperatorSymlinkPolicy::Refuse,
         require_search: true,
         create: None,
+        names: None,
     });
     assert!(
         matches!(&prepared, Response::DestinationPrepared(prepared) if prepared.selected.is_none()),
@@ -12141,6 +12144,7 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
                 mode: 0o700,
                 require_absent,
             }),
+            names: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
