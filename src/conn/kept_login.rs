@@ -519,8 +519,8 @@ mod tests {
         let parent = crate::test_support::short_tempdir().unwrap();
         let (command, socket) = command(parent.path(), "command");
         std::fs::create_dir(parent.path().join("logins")).unwrap();
-        for since in [now(), now()] {
-            let (since, unique) = (since.as_millis(), since.as_nanos());
+        let since = now().as_millis();
+        for unique in [1, 2] {
             let name = format!("logins/key-{since}-{since}-1-{unique}");
             std::mem::forget(UnixListener::bind(parent.path().join(name)).unwrap());
         }
