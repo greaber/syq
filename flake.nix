@@ -79,6 +79,14 @@
                 # The pinned Linux linker and static glibc support RELR in static PIEs.
                 then "-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs -L native=${pkgs.glibc.static}/lib"
                 else "-L native=${systemLibiconv}/lib";
+            } // lib.optionalAttrs pkgs.stdenv.isLinux {
+              # Static glibc (+crt-static) with LLVM fat LTO lets libstd's
+              # extern_weak declarations (statx, copy_file_range, ...) override
+              # strong libc calls from library crates that sort after std
+              # (libsyq, syq-rooted), leaving null GOT slots that SIGSEGV at
+              # runtime. ThinLTO keeps each crate's strong undefined reference
+              # intact while Apple Silicon macOS retains fat LTO from Cargo.toml.
+              CARGO_PROFILE_DIST_LTO = "thin";
             };
             # Keep the deployment targets of the published v0.6.0 binaries.
             # Build tools may require a newer macOS than the produced executable.
@@ -152,18 +160,21 @@
               test "$("$out/bin/syq" --version)" = "syq ${binaryVersion}"
               test "$("$out/bin/syq" --build-identity)" = "v${binaryVersion}"
               (
+                unset XDG_RUNTIME_DIR
                 smoke="$(mktemp -d)"
                 trap 'rm -rf "$smoke"' EXIT
-                mkdir -p "$smoke/home" "$smoke/cache" "$smoke/config" "$smoke/state" "$smoke/src" "$smoke/dst"
+                smoke="$(CDPATH="" cd -- "$smoke" && pwd -P)"
+                mkdir -p "$smoke/home" "$smoke/cache" "$smoke/config" "$smoke/src" "$smoke/dst"
                 printf 'syq-dist-smoke\n' > "$smoke/src/tiny.txt"
-                # Keep large.bin above the small-file batch limit so the smoke
-                # copy exercises both statx and copy_file_range on Linux.
-                awk 'BEGIN { s = "0123456789abcdef"; for (i = 0; i < 4; i++) s = s s; for (i = 0; i < 4096; i++) print s }' > "$smoke/src/large.bin"
+                # Keep large.bin between the 64 KiB local small-file threshold
+                # and the 1 MiB reflink threshold so the smoke copy exercises
+                # statx and (on filesystems without whole-file reflink cloning)
+                # copy_file_range on Linux.
+                awk 'BEGIN { s = "0123456789abcdef"; for (i = 0; i < 4; i++) s = s s; for (i = 0; i < 1024; i++) print s }' > "$smoke/src/large.bin"
                 HOME="$smoke/home" \
                   XDG_CACHE_HOME="$smoke/cache" \
                   XDG_CONFIG_HOME="$smoke/config" \
-                  XDG_STATE_HOME="$smoke/state" \
-                  "$out/bin/syq" cp --srcs-in "$smoke/src" --into "$smoke/dst"
+                  "$out/bin/syq" cp --no-tcp --srcs-in "$smoke/src" --into "$smoke/dst"
                 cmp "$smoke/src/tiny.txt" "$smoke/dst/tiny.txt"
                 cmp "$smoke/src/large.bin" "$smoke/dst/large.bin"
               )
