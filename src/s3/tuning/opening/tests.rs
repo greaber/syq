@@ -952,6 +952,13 @@ fn a_step_back_waits_for_the_requests_after_it() {
     // One is always allowed.
     let mut copy = Copy::new(1, 1);
     assert_eq!([longer; 5].map(|longer| copy.after(&longer)), [1; 5]);
+    // Also at once if it goes back further, which would leave none.
+    let mut copy = Copy::new(1, 1);
+    assert_eq!((copy.after(&longer), copy.after(&longer)), (1, 1));
+    paced(&mut copy.opening.uploads.last, copy.now, &[0.08], 5000.0);
+    let later = copy.now + Duration::from_secs(1);
+    let next = copy.opening.next(later, (1, copy.changed, 1), None);
+    assert_eq!((next, copy.opening.back.is_none()), (1, true));
 }
 
 /// Answers have to take longer twice in a row for requests of the same kind.
