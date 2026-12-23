@@ -91,24 +91,20 @@ impl Writer {
     /// have to wait for that later. Nothing changes for small files, nor for
     /// files that are written in blocks. Each part arrives in order.
     #[cfg(target_os = "linux")]
-    pub fn with_early_writes(self, part_size: u64, progress: Arc<Progress>) -> Self {
+    pub fn with_early_writes(mut self, part_size: u64, progress: Arc<Progress>) -> Self {
+        static TENTH: OnceLock<u64> = OnceLock::new();
         let medium = self.direct.is_none() && self.size >= SMALL;
         if medium && crate::fsops::on_local_disk(&self.file) {
-            self.early(part_size, progress, &EARLY_LOAD)
-        } else {
-            self
+            self.early = Some(Early {
+                progress,
+                writeback: self.writeback.get_or_insert_default().clone(),
+                load: &EARLY_LOAD,
+                tenth: *TENTH.get_or_init(|| cache_room() / 5),
+                file: self.file.clone(),
+                size: self.size,
+                part_size,
+            });
         }
-    }
-    #[cfg(target_os = "linux")]
-    fn early(mut self, part_size: u64, progress: Arc<Progress>, load: &'static EarlyLoad) -> Self {
-        self.early = Some(Early {
-            progress,
-            writeback: self.writeback.get_or_insert_default().clone(),
-            load,
-            file: self.file.clone(),
-            size: self.size,
-            part_size,
-        });
         self
     }
     pub fn with_parallel_ranges(mut self, enabled: bool) -> Self {
@@ -269,6 +265,8 @@ struct Early {
     progress: Arc<Progress>,
     writeback: Arc<Writeback>,
     load: &'static EarlyLoad,
+    /// A tenth of the available memory.
+    tenth: u64,
     file: Arc<File>,
     size: u64,
     part_size: u64,
@@ -277,11 +275,10 @@ struct Early {
 impl Early {
     /// These bytes of the file are in the page cache now.
     fn arrived(&self, offset: u64, length: u64) {
-        static TENTH: OnceLock<u64> = OnceLock::new();
-        let tenth = *TENTH.get_or_init(|| cache_room() / 5);
-        let wanted = self.load.arrived(Instant::now(), length, tenth);
-        // No copy has to wait for its last tenth.
-        let wanted = wanted && self.progress.bytes_left() > tenth;
+        let now = Instant::now();
+        let wanted = self.load.arrived(now, length, self.tenth, busy(now));
+        // No copy has to wait for so little.
+        let wanted = wanted && self.progress.bytes_left() > self.tenth;
         let (mut start, end) = (offset, offset + length);
         while start < end {
             let part = start - start % self.part_size;
@@ -298,7 +295,7 @@ impl Early {
 }
 
 /// Finds out whether the disk keeps up with all medium files that arrive. Then
-/// asking for them only costs processor time.
+/// it often has nothing to do, and asking for them only costs processor time.
 #[cfg(target_os = "linux")]
 struct EarlyLoad(std::sync::Mutex<EarlyState>);
 #[cfg(target_os = "linux")]
@@ -309,11 +306,8 @@ struct EarlyState {
     last: Option<Instant>,
     /// Bytes that arrived, without those that the disk wrote when asked.
     unwritten: u64,
-    /// Since when the disk is asked, for how many bytes, and how many of them it
-    /// has not written.
-    since: Option<Instant>,
-    asked: u64,
-    behind: u64,
+    /// Since when the disk is asked, and how long it had been busy by then.
+    asked: Option<(Instant, Duration)>,
     /// Until when it is not asked any more, and for how long the next time.
     rest: Option<Instant>,
     wait: Duration,
@@ -325,11 +319,9 @@ impl EarlyLoad {
     const NEW: EarlyState = EarlyState {
         last: None,
         unwritten: 0,
-        since: None,
-        asked: 0,
-        behind: 0,
+        asked: None,
         rest: None,
-        wait: Duration::from_millis(400),
+        wait: Duration::from_secs(1),
     };
     const fn new() -> Self {
         Self(std::sync::Mutex::new(Self::NEW))
@@ -337,43 +329,42 @@ impl EarlyLoad {
     fn state(&self) -> std::sync::MutexGuard<'_, EarlyState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Whether to ask for what arrives now, if Linux starts by itself once a
-    /// `tenth` of memory is unwritten.
-    fn arrived(&self, now: Instant, bytes: u64, tenth: u64) -> bool {
+    /// Whether to ask for what arrives now. Linux starts by itself once a
+    /// `tenth` of memory is unwritten, and the disk was `busy` for so long.
+    fn arrived(&self, now: Instant, bytes: u64, tenth: u64, busy: Duration) -> bool {
         let state = &mut *self.state();
         let passed = |since: Instant| now.saturating_duration_since(since);
-        // After a pause, the next files can come over another network.
+        // After a pause, the next files can come over another network. But the
+        // disk can also have stood still, with as much unwritten as before.
         if state
             .last
             .is_some_and(|last| passed(last) > DiskLoad::PAUSE)
         {
-            *state = Self::NEW;
+            let unwritten = state.unwritten;
+            *state = EarlyState {
+                unwritten,
+                ..Self::NEW
+            };
         }
         state.last = Some(now);
         state.unwritten += bytes;
         if state.rest.is_some_and(|until| now >= until) {
-            (state.rest, state.since, state.asked, state.behind) = (None, None, 0, 0);
+            (state.rest, state.asked) = (None, None);
         }
-        let long = state
-            .since
-            .is_some_and(|since| passed(since) >= Self::WINDOW);
-        // The parts of a copy arrive in step, so there are moments in which a
-        // fast disk is behind, and others in which it has written everything.
-        if state.rest.is_none() && long && state.behind < state.asked / 10 {
-            state.rest = Some(now + state.wait);
-            state.wait *= 2;
+        if let Some((since, before)) = state.asked.filter(|_| state.rest.is_none()) {
+            let (passed, busy) = (passed(since), busy.saturating_sub(before));
+            if passed >= Self::WINDOW && busy < passed.mul_f64(0.7) {
+                state.rest = Some(now + state.wait);
+                state.wait = (2 * state.wait).min(Duration::from_secs(10));
+            }
         }
         state.rest.is_none() && state.unwritten < tenth
     }
-    fn asked(&self, now: Instant, bytes: u64) {
-        let mut state = self.state();
-        state.since.get_or_insert(now);
-        state.asked += bytes;
-        state.behind += bytes;
+    fn asked(&self, now: Instant, busy: Duration) {
+        self.state().asked.get_or_insert((now, busy));
     }
     fn written(&self, bytes: u64) {
         let mut state = self.state();
-        state.behind = state.behind.saturating_sub(bytes);
         state.unwritten = state.unwritten.saturating_sub(bytes);
     }
 }
@@ -632,23 +623,42 @@ impl DiskLoad {
         };
     }
 }
-/// The pieces that the disk has now, and for how long it has had two at once.
+/// The pieces that the disk has now, for how long it has had any, and for how
+/// long two at once.
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
 struct Pieces {
     number: i32,
     changed: Option<Instant>,
+    any: Duration,
     two: Duration,
+}
+#[cfg(target_os = "linux")]
+static ON_DISK: std::sync::Mutex<Pieces> = std::sync::Mutex::new(Pieces::NONE);
+/// For how long the disk had any piece until now.
+#[cfg(target_os = "linux")]
+fn busy(now: Instant) -> Duration {
+    let mut pieces = *ON_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    pieces.change(now, 0);
+    pieces.any
 }
 #[cfg(target_os = "linux")]
 impl Pieces {
     const NONE: Self = Self {
         number: 0,
         changed: None,
+        any: Duration::ZERO,
         two: Duration::ZERO,
     };
     fn change(&mut self, now: Instant, by: i32) -> (Instant, Duration) {
-        if let Some(changed) = self.changed.replace(now).filter(|_| self.number > 1) {
-            self.two += now.saturating_duration_since(changed);
+        let passed = self
+            .changed
+            .replace(now)
+            .map(|changed| now.saturating_duration_since(changed));
+        for (more_than, time) in [(0, &mut self.any), (1, &mut self.two)] {
+            *time += passed
+                .filter(|_| self.number > more_than)
+                .unwrap_or_default();
         }
         self.number += by;
         (now, self.two)
@@ -658,9 +668,8 @@ impl Pieces {
 /// long it would have taken if the disk had done nothing else.
 #[cfg(target_os = "linux")]
 fn write_piece(file: &File, piece: std::ops::Range<u64>) -> std::io::Result<(Instant, Duration)> {
-    static NOW: std::sync::Mutex<Pieces> = std::sync::Mutex::new(Pieces::NONE);
     let change = |by| {
-        let mut pieces = NOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pieces = ON_DISK.lock().unwrap_or_else(|e| e.into_inner());
         pieces.change(Instant::now(), by)
     };
     let (began, two_before) = change(1);
@@ -786,7 +795,8 @@ impl Writeback {
         });
         let mut turn = None;
         if let Load::Early(load) = load {
-            load.asked(Instant::now(), range.end - range.start);
+            let now = Instant::now();
+            load.asked(now, busy(now));
             // A file can end with this piece. Without a turn, it is dropped then.
             turn = PIECES.try_acquire().ok().map(|_permit| Turn { _permit });
         }
@@ -1428,6 +1438,7 @@ mod tests {
             progress: progress.clone(),
             writeback: Arc::new(writeback),
             load: &LOAD,
+            tenth: 100 * MIB,
             file,
             size,
             part_size: 8 * MIB,
@@ -1462,21 +1473,22 @@ mod tests {
     fn a_disk_that_keeps_up_is_rarely_asked_for_medium_files() {
         const MB: u64 = 1_000_000;
         let (load, start) = (EarlyLoad::new(), Instant::now());
-        // 10 MB arrive every 10 ms. The disk writes some of them if it is asked.
-        let arrives = |at: u64, tenth: u64, writes: u64| {
+        let mut busy = Duration::ZERO;
+        // 10 MB arrive every 10 ms, for which the disk is busy if it is asked.
+        let mut arrives = |at: u64, tenth: u64, takes: u64| {
             let now = start + Duration::from_millis(at);
-            let wanted = load.arrived(now, 10 * MB, tenth);
+            let wanted = load.arrived(now, 10 * MB, tenth, busy);
             if wanted {
-                load.asked(now, 10 * MB);
-                load.written(writes * MB);
+                load.asked(now, busy);
+                busy += Duration::from_millis(takes);
             }
             wanted
         };
-        let changes = |from: u64, to: u64, writes: u64| {
+        let mut changes = |from: u64, to: u64, takes: u64| {
             let mut before = None;
             let times = (from / 10..to / 10).map(|at| at * 10);
             let changed = times.filter_map(|at| {
-                let wanted = arrives(at, u64::MAX, writes);
+                let wanted = arrives(at, u64::MAX, takes);
                 (before.replace(wanted) != Some(wanted)).then_some((at, wanted))
             });
             changed.collect::<Vec<_>>()
@@ -1484,19 +1496,20 @@ mod tests {
         let rests = [
             (0, true),
             (200, false),
-            (600, true),
-            (800, false),
-            (1600, true),
+            (1200, true),
+            (1400, false),
+            (3400, true),
         ];
-        assert_eq!(changes(0, 1700, 10), rests);
-        // The network has become faster than the disk.
-        assert_eq!(changes(1700, 3000, 5), [(1700, true)]);
+        assert_eq!(changes(0, 3500, 5), rests);
+        assert_eq!(changes(3500, 4000, 5), [(3500, true), (3600, false)]);
+        // After a pause it is asked again. Now the network is faster than it.
+        assert_eq!(changes(5010, 7000, 10), [(5010, true)]);
         // Once enough is unwritten, Linux starts by itself.
         let unwritten = load.state().unwritten;
-        assert!(arrives(3000, unwritten + 11 * MB, 0));
-        assert!(!arrives(3010, unwritten + 11 * MB, 0));
-        // After a pause, everything begins anew.
-        assert!(arrives(4020, 11 * MB, 0));
+        assert!(arrives(7000, unwritten + 11 * MB, 10));
+        assert!(!arrives(7010, unwritten + 11 * MB, 10));
+        load.written(10 * MB);
+        assert!(arrives(7020, unwritten + 21 * MB, 10));
     }
     /// What happens in a tenth of a second.
     #[derive(Clone, Copy)]
@@ -1612,12 +1625,21 @@ mod tests {
     #[test]
     fn it_is_known_how_long_the_disk_had_two_pieces() {
         let (start, mut pieces) = (Instant::now(), Pieces::NONE);
-        let changes = [(0, 1), (10, 1), (40, -1), (60, 1), (65, -1), (90, -1)];
+        let changes = [
+            (0, 1),
+            (10, 1),
+            (40, -1),
+            (60, 1),
+            (65, -1),
+            (90, -1),
+            (99, 0),
+        ];
         let two = changes.map(|(at, by)| {
             let (_, two) = pieces.change(start + Duration::from_millis(at), by);
             two.as_millis()
         });
-        assert_eq!(two, [0, 0, 30, 30, 35, 35]);
+        assert_eq!(two, [0, 0, 30, 30, 35, 35, 35]);
+        assert_eq!(pieces.any.as_millis(), 90);
     }
     /// It tries again soon at first, and then less and less often, also if both
     /// are about as fast.
@@ -1677,15 +1699,23 @@ mod tests {
         let file = Arc::new(File::create(dir.path().join("output")).unwrap());
         let progress = Progress::new(false, false, None);
         progress.bytes_total.store(u64::MAX, Relaxed);
-        let writer = Writer::with_readback(file, SMALL, true).unwrap();
-        let writer = writer.early(SMALL, progress, &LOAD);
+        let mut writer = Writer::with_readback(file.clone(), SMALL, true).unwrap();
+        let writeback = writer.writeback.get_or_insert_default().clone();
+        writer.early = Some(Early {
+            progress,
+            writeback: writeback.clone(),
+            load: &LOAD,
+            tenth: 2 * SMALL,
+            file,
+            size: SMALL,
+            part_size: SMALL,
+        });
         let (pieces, mut asked) = mpsc::unbounded_channel();
         let done = tokio::spawn(async move {
             let piece: Piece = asked.recv().await.unwrap();
             assert!(piece.range == (0..SMALL) && piece.turn.is_some());
             Err(std::io::Error::from_raw_os_error(libc::EIO))
         });
-        let writeback = writer.writeback.clone().unwrap();
         *writeback.task.lock().unwrap() = Some(WritebackTask { pieces, done });
         writer
             .write(vec![1; SMALL as usize].into(), 0)
