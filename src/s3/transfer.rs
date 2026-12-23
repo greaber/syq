@@ -3020,9 +3020,11 @@ impl Engine {
                 requests,
                 first,
                 seen: self.source_records().map(Arc::as_ref),
-                // With records but no note, there were not several. What
-                // decides about deletions takes no shortcut without one.
-                again: (both && sources.len() == 1)
+                // With records, or a note that names none, there were not
+                // several. What decides about deletions takes no shortcut without one.
+                again: (both
+                    && sources.len() == 1
+                    && self.sources.get().is_some_and(|seen| !seen.knows_places()))
                     || (here
                         && !self.args.delete
                         && self.seen.get().is_some_and(|seen| seen.is_empty())),

@@ -516,6 +516,11 @@ impl Expected {
     pub fn prefix(&self) -> &str {
         self.levels.first().map_or("", |prefix| prefix)
     }
+    /// Whether these directories hold at least half of `keys`.
+    pub fn hold(&self, keys: &[String]) -> bool {
+        let known = |key: &&String| self.children.iter().any(|child| key.starts_with(child));
+        keys.iter().filter(known).count() * 2 >= keys.len()
+    }
     /// The same places under another prefix.
     pub fn moved(&self, prefix: &str) -> Self {
         let from = self.prefix().len();

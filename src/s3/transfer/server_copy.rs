@@ -334,6 +334,7 @@ impl Engine {
             .plan_beside_copies(self.download_plan(&target, None))
             .await?;
         self.check_upload_placement(single_object).await?;
+        let mut copied = false;
         if self.destination_unordered.load(Relaxed)
             && !self.args.delete
             && !self.args.existing
@@ -349,9 +350,9 @@ impl Engine {
         } else {
             self.discover_destination(&mut plan, &prune.scopes, copy_destination_key)
                 .await?;
-            self.compare_plan(&plan).await?;
+            copied = self.compare_plan(&plan).await?;
         }
-        let places = self.new_places(&plan)?;
+        let places = self.copied_places(&plan, copied)?;
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;
         self.progress.files_total.store(plan.len() as u64, Relaxed);
         self.progress

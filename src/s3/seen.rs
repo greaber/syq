@@ -60,7 +60,7 @@ pub(super) const LARGE: u64 = 8 << 20;
 const MISSES: usize = 16;
 const MATCHED: usize = usize::MAX;
 /// Listed objects to keep for that at the most, which take up to 40 MB.
-const UNKNOWN: usize = 900_000;
+pub(super) const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
 const MAGIC: &[u8; 16] = b"syq s3 seen v4\n\0";
@@ -569,13 +569,12 @@ impl Seen {
         !self.places.is_empty()
     }
     /// Expect the objects under `prefix` where the copies of those would be that
-    /// `other` is told of right now. Returns whether it is.
-    pub fn expect_copies(&self, prefix: &str, other: &Self) -> bool {
-        let place = other.likely.get();
-        if let Some(place) = place {
-            self.expect(place.moved(prefix));
-        }
-        place.is_some()
+    /// `other` is told of right now, if the first `keys` there are in such a
+    /// place. Returns whether they are.
+    pub fn expect_copies(&self, prefix: &str, other: &Self, keys: &[String]) -> bool {
+        let place = other.likely.get().map(|place| place.moved(prefix));
+        let place = place.filter(|place| place.hold(keys));
+        place.map(|place| self.expect(place)).is_some()
     }
     /// Expect objects at `place`, if no listing found any yet.
     pub fn expect(&self, place: Expected) {

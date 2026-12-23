@@ -1727,6 +1727,47 @@ fn another_destination_is_not_asked_about_names_it_does_not_get() {
     }
 }
 
+/// A page of each side shows a few objects, however many directories they are
+/// in, and a look at a large destination that has none of them.
+#[test]
+fn a_few_objects_in_directories_take_a_page_of_each_side() {
+    let store = Store::new();
+    for i in 0..60 {
+        let directory = store.path(&format!("tree/{}", i % 12));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let from = ["--srcs-in", "backup/tree"];
+    let markers = ["--s3-directory-markers", "none"];
+    let copy = || store.between(&[&from[..], &markers].concat());
+    copy();
+    let again = [copy(), copy()];
+    for counts in &again {
+        let sent = (
+            asked(counts, "HEAD"),
+            asked(counts, "LIST"),
+            asked(counts, "COPY"),
+        );
+        assert_eq!(sent, (1, 2, 0), "{again:?}");
+    }
+    let mut objects = store.state.objects.lock().unwrap();
+    objects.retain(|key, _| !key.starts_with("copy/"));
+    let other = objects["backup/tree/0/00000"].clone();
+    for i in 0..30_000 {
+        objects.insert(format!("copy/!{:02}/{i:05}", i % 40), other.clone());
+    }
+    drop(objects);
+    for forget in [true, false] {
+        if forget {
+            store.forget();
+        }
+        let counts = copy();
+        assert!(asked(&counts, "LIST") <= 20, "{counts:?}");
+    }
+}
+
 /// Objects named one by one can be many more than those that a directory
 /// beside them lists.
 #[test]
@@ -1767,6 +1808,36 @@ fn new_objects_do_not_wait_for_a_listing_of_many_others() {
     // All of them would take 30. How many it takes to notice depends on how
     // busy the machine is.
     assert!(asked(&first, "LIST") <= 15, "{first:?}");
+}
+
+/// Nor does the listing of the source share its requests with that for long.
+#[test]
+fn a_far_larger_destination_is_not_listed_while_the_source_is() {
+    let store = Store::new();
+    for i in 0..300 {
+        let directory = store.path(&format!("tree/{i:03}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let mut objects = store.state.objects.lock().unwrap();
+    let other = objects["backup/tree/000/00000"].clone();
+    for i in 0..80_000 {
+        objects.insert(format!("copy/other{i:05}"), other.clone());
+    }
+    drop(objects);
+    store.state.slow.store(10, Ordering::Relaxed);
+    let names: Vec<_> = (0..300).map(|i| format!("backup/tree/{i:03}")).collect();
+    let mut sources = vec!["--resource-limits", "s3-requests=4"];
+    sources.extend(names.iter().map(String::as_str));
+    let first = store.between(&sources);
+    assert_eq!(asked(&first, "COPY"), 300);
+    let log = store.state.log.lock().unwrap();
+    let pages = log.iter().filter(|line| line.starts_with("LIST copy/"));
+    let pages = pages.count();
+    // All of it would take 80. Enough of them were read to see that.
+    assert!((10..=25).contains(&pages), "{pages}");
 }
 
 /// Small objects that a tool uploaded in parts are asked about, and do not end

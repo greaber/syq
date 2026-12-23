@@ -18,7 +18,7 @@ use super::super::{
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
-    seen::{Seen, Shown, COMPARED, FEW, LARGE},
+    seen::{Seen, Shown, COMPARED, FEW, LARGE, UNKNOWN},
     Route,
 };
 use super::{
@@ -65,6 +65,8 @@ const STAGE: usize = client::LISTING_REQUESTS * (PAGE - PAGE / ROOM);
 /// Objects that a listing beside another one can show beyond four times as many
 /// as that has shown.
 const FAR_MORE: usize = 10_000;
+/// How many planned objects to look for among those that such a listing shows.
+const LOOKS: usize = 2000;
 /// How often to look whether such a listing is still of use.
 const LOOK: Duration = Duration::from_millis(10);
 /// Bytes in the target of a symlink, with a NUL, at the most on any system.
@@ -356,20 +358,22 @@ impl Engine {
     /// List where the objects of `plan`, which is in key order, would be, if
     /// the first few that the destination showed are copies of what is planned:
     /// then most of the others are probably there and the same. The listing
-    /// that shows which are absent goes on if many are left.
-    pub(super) async fn compare_plan(&self, plan: &[impl Compared]) -> Result<()> {
+    /// that shows which are absent goes on if many are left. Returns whether the
+    /// first few are.
+    pub(super) async fn compare_plan(&self, plan: &[impl Compared]) -> Result<bool> {
         let (Some(discovery), Some(seen)) = (self.discovery.get(), self.seen.get()) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(sample) = discovery.sample() else {
-            return Ok(());
+            return Ok(false);
         };
-        let left = match self.looks_copied(plan, sample) {
+        let copied = self.looks_copied(plan, sample);
+        let left = match copied {
             true => self.compare_pages(plan, seen).await?,
             false => plan.len(),
         };
         discovery.follow(left >= discovery::BACKGROUND_KEYS);
-        Ok(())
+        Ok(copied)
     }
     /// Whether the first few objects of the destination are copies of what is
     /// planned: of so many that a page showed, these positions.
@@ -485,7 +489,7 @@ impl Engine {
         let (Some(sources), Some(seen)) = (self.sources.get(), self.seen.get()) else {
             return Ok(());
         };
-        if !sources.knows_places() {
+        if !(sources.knows_places() && seen.knows_places()) {
             // The source may name an object.
             self.listing.notified().await;
             // A few keys show whether there is anything.
@@ -505,10 +509,10 @@ impl Engine {
             page.entries.iter().for_each(|entry| {
                 seen.listed(entry);
             });
+            let keys: Vec<_> = page.entries.iter().map(|entry| entry.key.clone()).collect();
             *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
-            while sources.shown() < discovery::BACKGROUND_KEYS
-                && !(one && seen.expect_copies(&prefix, sources))
-            {
+            let expected = || one && seen.expect_copies(&prefix, sources, &keys);
+            while !expected() && sources.shown() < discovery::BACKGROUND_KEYS {
                 if planned.load(Relaxed) {
                     return Ok(());
                 }
@@ -517,11 +521,12 @@ impl Engine {
         }
         let requests = self
             .destination_listing_concurrency()
-            .min(self.tuning.request_limit() - 1);
+            .min(self.tuning.request_limit().saturating_sub(1))
+            .max(1);
         let options = client::ListOptions {
             requests: Some(&self.tuning.requests),
             seen: Some(seen),
-            again: true,
+            again: !seen.knows_places(),
             beside: true,
             decided: true,
             ..Default::default()
@@ -573,8 +578,11 @@ impl Engine {
                     break Ok(());
                 }
                 Some(planned) if shown >= enough.max(1) => {
-                    let copied = planned.jobs.iter().filter(|job| job.shown(self));
-                    if copied.count() * 2 < shown {
+                    // Some of them tell about the others.
+                    let step = planned.jobs.len().div_ceil(LOOKS).max(1);
+                    let some = planned.jobs.iter().step_by(step);
+                    let copied = some.filter(|job| job.shown(self)).count() * step;
+                    if copied * 2 < shown.min(UNKNOWN) {
                         break Ok(());
                     }
                     enough = shown * 2;
@@ -591,18 +599,25 @@ impl Engine {
         self.optional_listing(listed)?;
         Ok(plan)
     }
-    /// Where the next copy will find what this one puts where there was nothing,
-    /// once it has.
-    pub(super) fn new_places(&self, plan: &[Download]) -> Result<Option<Expected>> {
+    /// Where the next copy will find what this one plans, once that is there.
+    /// `None` if no listing beside the source would be of use: there is much
+    /// else, as far as is known, unless the first objects are `copied`.
+    pub(super) fn copied_places(
+        &self,
+        plan: &[Download],
+        copied: bool,
+    ) -> Result<Option<Expected>> {
         let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
-        if self.sources.get().is_none() || !self.upload_keys.get().is_some_and(new) {
+        let new = self.upload_keys.get().is_some_and(new);
+        if self.sources.get().is_none() || !(new || copied) || plan.len() < FEW {
             return Ok(None);
         }
         let mut keys: Vec<_> = plan.iter().map(copy_destination_key).collect();
         keys.sort_unstable();
         let store = self.destination_pages(PAGE).store;
         let prefix = self.copies_prefix()?;
-        Ok(Expected::new(&store, &prefix, keys.len(), |at| &keys[at]))
+        let places = Expected::new(&store, &prefix, keys.len(), |at| &keys[at]);
+        Ok(places.or_else(|| Some(Expected::somewhere(&prefix, keys.len()))))
     }
     /// Whether a copy between buckets leaves an object as it is if the listings
     /// show that it has the size and ETag of its source, and was written after
