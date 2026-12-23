@@ -68,7 +68,8 @@ fn streams_share_the_limit_and_the_memory() {
     drop((busy, more));
     assert_eq!(read(&first), 33);
     let many = window(&options(true), 256);
-    assert_eq!((many.requests.limit(), many.free()), (256, 1 << 30));
+    // The larger parts of uploads leave room for no more than 64.
+    assert_eq!((many.requests.limit(), many.free()), (64, 1 << 30));
 }
 
 #[test]
