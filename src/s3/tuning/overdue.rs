@@ -525,7 +525,8 @@ pub(super) struct Job {
 
 impl Budget {
     /// Send long requests again that hold the copy up. `left` returns the bytes
-    /// and the files that it has to move. Counts the user fixed stay as they are.
+    /// and the files that it has to move, or the most there can be where that is
+    /// not known. Counts the user fixed stay as they are.
     pub(super) fn follow(
         &self,
         control: Arc<ControlSamples>,
@@ -569,9 +570,10 @@ impl Budget {
         slots.extend(overdue.moving.iter().map(taken));
         slots.sort_unstable();
         let (rounds, slot) = (last / slots.len() as u64, last % slots.len() as u64);
-        let wait = slots[slot as usize] + response.mul_f64(rounds as f64);
+        // Any number of requests may be unsent, more than there is time for.
+        let wait = slots[slot as usize].as_secs_f64() + response.as_secs_f64() * rounds as f64;
         let round = job.control.round_trip().unwrap_or(UNKNOWN_ROUND);
-        wait < round.mul_f64(CONNECT + RAMP)
+        wait < round.as_secs_f64() * (CONNECT + RAMP)
     }
     /// Look at the long requests in flight. Returns when to do so again, if
     /// there are any.

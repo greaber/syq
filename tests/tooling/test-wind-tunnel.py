@@ -9,8 +9,13 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -400,6 +405,11 @@ class Situations(unittest.TestCase):
                 cases = situations.cases(situation.dials, 1, workers)
                 json.dumps(cases)
                 self.assertEqual("workers=8" in cases[-1]["arguments"], workers == 8)
+
+    def test_data_goes_the_way_the_place_says(self):
+        for place, refused in (("ssh", {"--no-tcp"}), ("tcp", {"--no-udp"}), ("disk", set())):
+            arguments = situations.cases({"files": 10, "place": place}, 1, None)[-1]["arguments"]
+            self.assertEqual({"--no-tcp", "--no-udp"} & set(arguments), refused, msg=place)
 
     def test_dials_that_would_not_do_what_they_say_are_refused(self):
         for dials in ({"flies": 3},
@@ -929,6 +939,64 @@ class Simulator(unittest.TestCase):
         self.assertIn("Real copies of 4 others, one of each kind, in which it saw no loss: slower in "
                       "1.", text)
         self.assertRegex(text, others[1].name + r" .*1\.50× as long  simulator: no real difference")
+
+
+class Machines(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("setpriv"), "the wind tunnel needs Linux")
+    def test_none_outlives_a_run_that_was_killed(self):
+        """Neither one that runs already nor one that is only just starting."""
+        code = """
+import sys, threading
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from wind_tunnel import machine, situations
+machine.WORK = Path(sys.argv[2])
+tunnel = object.__new__(machine.Tunnel)
+tunnel.__dict__.update(real=True, preload="", processes=set(), stopping=False, lock=threading.Lock())
+tunnel._command = lambda *_: ["sh", "-c", 'echo $$ > "$0.new"; mv "$0.new" "$0"; exec sleep 300',
+                              sys.argv[2] + "/running"]
+tunnel._run(machine.Copy(machine.Build("x", "", Path("x")), situations.cases({"files": 10}, 1, 8)))
+"""
+        def until(condition):
+            limit = time.monotonic() + 30
+            while not condition():
+                self.assertLess(time.monotonic(), limit)
+                time.sleep(0.01)
+
+        def ended(pid):
+            try:
+                stat = Path("/proc", pid, "stat").read_text(encoding="ascii")
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            return stat.rpartition(")")[2].split()[0] == "Z"
+        for when in ("running", "starting"):
+            with self.subTest(when), tempfile.TemporaryDirectory() as directory:
+                pid, go_on = Path(directory, when), Path(directory, "go-on")
+                # Holds the start back before the system is told to end it.
+                slow = Path(directory, "bin", "setpriv")
+                slow.parent.mkdir()
+                slow.write_text(f"""#!/bin/sh
+echo $$ > '{directory}/starting.new'; mv '{directory}/starting.new' '{directory}/starting'
+while [ ! -e '{go_on}' ]; do sleep 0.01; [ -d '{directory}' ] || exit 1; done
+exec '{shutil.which("setpriv")}' "$@"
+""", encoding="utf-8")
+                slow.chmod(0o755)
+                if when == "running":
+                    go_on.touch()
+                path = f"{slow.parent}{os.pathsep}{os.environ['PATH']}"
+                with subprocess.Popen([sys.executable, "-c", code, str(support.SCRIPTS), directory],
+                                      env=os.environ | {"PATH": path}) as run:
+                    try:
+                        until(lambda: pid.exists() or run.poll() is not None)
+                    finally:
+                        run.kill()
+                go_on.touch()
+                machine_pid = pid.read_text(encoding="ascii").strip()
+                try:
+                    until(lambda: ended(machine_pid))
+                finally:
+                    if not ended(machine_pid):
+                        os.kill(int(machine_pid), signal.SIGKILL)
 
 
 class Builds(unittest.TestCase):

@@ -301,7 +301,7 @@ impl Engine {
                     }
                     if directory {
                         directories.observe_time(&path, meta);
-                        if save_times && (path.is_empty() || directories.markers.contains(&path)) {
+                        if save_times && (path.is_empty() || directories.has_marker(&path)) {
                             before.insert(path.clone(), meta.into());
                         }
                         // Only a directory this walk lists may be widened to

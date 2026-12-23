@@ -903,6 +903,10 @@ async fn the_limit_does_not_grow_if_the_last_requests_soon_have_a_slot() {
     assert!(too_late(1, (16, 16)));
     copy.files.store(16 + 6, Relaxed);
     assert!(!too_late(1, (16, 16)));
+    // While a listing goes on, nobody knows how many there will be.
+    copy.files.store(u64::MAX, Relaxed);
+    assert!(!too_late(0, (16, 16)));
+    copy.files.store(1, Relaxed);
     // How long requests take says little about the long ones if most are short.
     assert!(!too_late(0, (100, 100)));
 

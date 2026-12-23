@@ -81,15 +81,16 @@ pub(in crate::s3) fn http_client_for(
         };
         within_time(connect_to(to, tcp, https.clone()))
     });
-    let client = legacy::Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .build(connect.clone());
-    let fresh = legacy::Client::builder(TokioExecutor::new())
-        .pool_max_idle_per_host(0)
-        .build(connect);
+    let pool = |idle: usize| {
+        legacy::Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_max_idle_per_host(idle)
+            .build(connect.clone())
+    };
     SharedHttpClient::new(Transport {
-        client,
-        fresh,
+        usual: pool(usize::MAX),
+        apart: pool(usize::MAX),
+        fresh: pool(0),
         ahead,
     })
 }
@@ -126,10 +127,25 @@ fn keep_little_unsent(stream: &TcpStream) {
 const ASKS_EVERY: Duration = Duration::from_secs(30);
 const ASKS: u32 = 30;
 
+tokio::task_local! {
+    /// Present while the current task makes a request [`apart`].
+    static APART: ();
+}
+
+/// Make `request` on a connection that only such requests use. A page of a
+/// listing takes several round trips on a connection that has moved nothing but
+/// small objects, and copies beside the listing would leave it no other.
+pub(in crate::s3) fn apart<F: Future>(request: F) -> impl Future<Output = F::Output> {
+    APART.scope((), request)
+}
+
+/// The connections that are open, those for requests made [`apart`] by
+/// themselves.
 #[derive(Clone, Debug)]
 struct Transport {
-    client: legacy::Client<Connect, SdkBody>,
-    /// Opens a connection for each request.
+    usual: legacy::Client<Connect, SdkBody>,
+    apart: legacy::Client<Connect, SdkBody>,
+    /// Opens a new one for each request.
     fresh: legacy::Client<Connect, SdkBody>,
     ahead: Arc<Ahead>,
 }
@@ -155,12 +171,14 @@ impl HttpConnector for Transport {
             capture.set_connection_retriever(move || metadata(&connection));
         }
         self.ahead.asked(request.uri());
-        let client = if super::super::tuning::is_second_try() {
+        let pool = if super::super::tuning::is_second_try() {
             &self.fresh
+        } else if APART.try_with(|()| ()).is_ok() {
+            &self.apart
         } else {
-            &self.client
+            &self.usual
         };
-        let response = client.request(request);
+        let response = pool.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
             // Its connection is free once the task that runs it has noticed. The next

@@ -1054,6 +1054,8 @@ pub(super) struct Budget {
     changed: Notify,
     /// The limit for objects in progress to follow (see `room`).
     room: watch::Sender<usize>,
+    /// The most objects in progress since `fit`, or 0 before.
+    objects: AtomicUsize,
     /// Wakes `keep_time` when a pause ends before it means to look.
     earlier: Arc<Notify>,
     /// How often a request is sent again at most.
@@ -1338,6 +1340,7 @@ impl Budget {
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
+            objects: AtomicUsize::new(0),
             earlier: Default::default(),
             retries: super::DEFAULT_RETRIES,
             shared: std::sync::OnceLock::new(),
@@ -1380,6 +1383,7 @@ impl Budget {
         self.start(initial, ceiling, |control| control.policy.settled = gradual);
     }
     fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
+        self.objects.store(0, Relaxed);
         let mut state = self.state.lock().unwrap();
         let Some(control) = &mut state.control else {
             return;
@@ -1395,6 +1399,34 @@ impl Budget {
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
+    }
+    /// Go on with the batch under another `ceiling`, and with up to `objects` in
+    /// progress: it turned out to hold others than it began with.
+    pub fn fit(&self, ceiling: usize, objects: usize) {
+        if objects.max(1) != self.objects.swap(objects.max(1), Relaxed) {
+            // Admission looks again, also where the limit stays.
+            self.room.send_modify(|_| {});
+        }
+        let mut state = self.state.lock().unwrap();
+        let (now, before) = (Instant::now(), state.limit);
+        let Some(control) = &mut state.control else {
+            return;
+        };
+        let max = ceiling.min(control.ceiling.unwrap_or(usize::MAX)).max(1);
+        if max == std::mem::replace(&mut control.max, max) {
+            return;
+        }
+        if let Some(pressure) = &mut state.pressure {
+            let change = pressure.lower(max, now);
+            state.apply(change, now);
+        } else if before > max {
+            state.changed(max, now);
+        }
+        self.publish(&mut state, before, now);
+    }
+    /// The most objects in progress, if that has changed since the batch began.
+    pub fn objects(&self) -> Option<usize> {
+        Some(self.objects.load(Relaxed)).filter(|objects| *objects > 0)
     }
     /// Start with as many requests as lookups of single objects do on an
     /// endpoint that is `far` away or not. A lookup holds a connection and no
@@ -1650,8 +1682,11 @@ impl Budget {
 // this is not a total process-memory bound. Upload buffers have a separate budget.
 fn small_capacity(soft: u64, open: usize, largest: u64) -> usize {
     let descriptors = soft.saturating_sub(open as u64).saturating_sub(64) / 4;
-    let payloads = UPLOAD_BUFFER_BYTES / largest.max(1);
-    descriptors.min(payloads).min(4096) as usize
+    small_object_room(largest).min(descriptors as usize)
+}
+/// How many objects of up to `largest` bytes can be in memory at once.
+pub(super) fn small_object_room(largest: u64) -> usize {
+    (UPLOAD_BUFFER_BYTES / largest.max(1)).min(4096) as usize
 }
 pub(super) fn small_object_capacity(largest: u64) -> anyhow::Result<usize> {
     small_object_capacity_reserving(largest, 0)
