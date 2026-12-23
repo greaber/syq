@@ -2353,8 +2353,13 @@ fn first_files_judge_large_steps() {
         assert_eq!(policy.active(), workers);
     }
     // The step to the maximum can be too small to show a gain.
-    for (score, workers) in [(105.0, 256), (60.0, 219)] {
-        let mut policy = Policy::new(219, 1, 256);
+    for (start, score, workers) in [
+        (219, 105.0, 256),
+        (219, 60.0, 219),
+        (136, 125.0, 256),
+        (136, 105.0, 136),
+    ] {
+        let mut policy = Policy::new(start, 1, 256);
         policy.score_first_files();
         measure(&mut policy, 100.0);
         assert_eq!(policy.active(), 256);
