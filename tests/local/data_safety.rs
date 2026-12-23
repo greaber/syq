@@ -477,6 +477,7 @@ fn prune_refuses_to_delete_a_link_dest_directory_seen_through_another_mount() {
                 for path in snapshots.iter().chain(&["dst/extra"]) {
                     assert_eq!(read(&t.path(path)), path.as_bytes(), "{args:?}");
                 }
+                assert_eq!(t.path("dst/file").exists(), prune == "--prune");
             }
         }
     }

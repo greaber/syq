@@ -5692,7 +5692,8 @@ impl Planner<'_> {
     /// directory: the copy would delete the snapshot it links from. Both
     /// are on this machine, as snapshot directories need a local
     /// destination. Directories are compared by identity, but one mounted
-    /// inside the other has other parents: `plan_deletes` finds that.
+    /// inside the other has other parents: `plan_deletes` looks for that,
+    /// and finds the directory itself but not a mounted part of it.
     fn refuse_pruning_snapshots(&self, root: &[u8]) -> Result<()> {
         if !self.opts.delete || self.opts.snapshots.link_dest.is_empty() {
             return Ok(());
