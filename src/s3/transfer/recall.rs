@@ -542,20 +542,21 @@ impl Engine {
     /// Run `plan`, and list the destination beside it, for as long as that is
     /// not far larger than the source. Once there is a plan, at least half of
     /// what the listing shows have to be copies of what is planned. Otherwise
-    /// the listing that follows the plan decides what is worth it.
+    /// the listing that follows the plan decides what is worth it. Returns
+    /// whether the destination is far larger, too.
     pub(super) async fn plan_beside_copies(
         &self,
         plan: impl Future<Output = Result<super::DownloadPlan>>,
-    ) -> Result<super::DownloadPlan> {
+    ) -> Result<(super::DownloadPlan, bool)> {
         let both = self.sources.get().filter(|_| self.lists_both());
         let Some((sources, seen)) = both.zip(self.seen.get()) else {
-            return plan.await;
+            return Ok((plan.await?, false));
         };
         let is_planned = AtomicBool::new(false);
         let mut plan = pin!(plan);
         let mut copies = Box::pin(self.list_copies(&is_planned));
         let mut planned = None;
-        let mut enough = 0;
+        let (mut enough, mut larger) = (0, false);
         let listed = loop {
             tokio::select! {
                 found = &mut plan, if planned.is_none() => {
@@ -576,6 +577,7 @@ impl Engine {
                 seen.forget_unknown();
                 // The next copy looks at a few keys first.
                 seen.found(&self.copies_prefix()?, None);
+                larger = true;
                 break Ok(());
             }
             if let Some(planned) = planned.as_ref().filter(|_| shown >= enough.max(1)) {
@@ -596,7 +598,7 @@ impl Engine {
             None => plan.await?,
         };
         self.optional_listing(listed)?;
-        Ok(plan)
+        Ok((plan, larger))
     }
     /// Where the next copy will find what this one plans, once that is there.
     /// `None` if no listing beside the source would be of use: there is much

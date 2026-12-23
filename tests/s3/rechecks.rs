@@ -1750,6 +1750,18 @@ fn a_few_objects_in_directories_take_a_page_of_each_side() {
         );
         assert_eq!(sent, (1, 2, 0), "{again:?}");
     }
+    // Much else that comes after them is listed once, up to a limit.
+    let mut objects = store.state.objects.lock().unwrap();
+    let other = objects["backup/tree/0/00000"].clone();
+    for i in 0..30_000 {
+        objects.insert(format!("copy/~{:02}/{i:05}", i % 40), other.clone());
+    }
+    drop(objects);
+    copy();
+    let again = copy();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
+    assert!(asked(&again, "LIST") <= 7, "{again:?}");
+    // And what comes before them hides them.
     let mut objects = store.state.objects.lock().unwrap();
     objects.retain(|key, _| !key.starts_with("copy/"));
     let other = objects["backup/tree/0/00000"].clone();

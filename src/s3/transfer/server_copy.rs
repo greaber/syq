@@ -325,14 +325,15 @@ impl Engine {
     async fn server_copy_inner(self: Arc<Self>) -> Result<()> {
         let target = local::key_path(&self.args.native.locations.last().unwrap().path)?;
         self.compare_buckets()?;
+        let (planned, larger) = self
+            .plan_beside_copies(self.download_plan(&target, None))
+            .await?;
         let DownloadPlan {
             jobs: mut plan,
             mut prune,
             single_object,
             ..
-        } = self
-            .plan_beside_copies(self.download_plan(&target, None))
-            .await?;
+        } = planned;
         self.check_upload_placement(single_object).await?;
         let mut copied = false;
         if self.destination_unordered.load(Relaxed)
@@ -352,7 +353,7 @@ impl Engine {
                 .await?;
             copied = self.compare_plan(&plan).await?;
         }
-        let places = self.copied_places(&plan, copied)?;
+        let places = self.copied_places(&plan, copied && !larger)?;
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;
         self.progress.files_total.store(plan.len() as u64, Relaxed);
         self.progress
