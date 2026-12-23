@@ -420,11 +420,11 @@ impl Engine {
         let (initial, gradual) =
             self.initial_requests(tiny, small_upload, single_request, capacity);
         let initial = if more_objects {
-            // Objects of one request fill a path with fewer. How many to start
-            // with goes by the share of the bytes that others hold.
-            let more = initial.saturating_sub(tuning::INITIAL_REQUESTS) as f64;
-            let share = divided.1 as f64 / bytes as f64;
-            tuning::INITIAL_REQUESTS + (more * share).round() as usize
+            // Objects of one request fill a path with fewer. There can be one
+            // more for each part that the others can be divided into, the
+            // short last ones included.
+            let parts = divided.0 + (divided.1 / tuning::MIN_UPLOAD_PART) as usize;
+            initial.min(tuning::INITIAL_REQUESTS + parts)
         } else {
             initial
         };

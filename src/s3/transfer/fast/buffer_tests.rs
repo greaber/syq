@@ -152,10 +152,10 @@ fn objects_in_progress_have_enough_parts_together() {
     let mut files = [4 * MIB + 1; 400];
     assert_eq!(plan(&upload, &files), (51, 32, 256));
     files[7] = 20 * MIB;
-    assert_eq!(plan(&upload, &files), (51, 32, 255));
-    // A batch starts with more requests the more of its bytes are in parts.
-    files[..100].fill(20 * MIB);
-    assert_eq!(plan(&upload, &files), (68, 52, 204));
+    assert_eq!(plan(&upload, &files), (51, 37, 255));
+    // More of them have parts for as many requests as usual.
+    files[..8].fill(20 * MIB);
+    assert_eq!(plan(&upload, &files), (64, 64, 250));
     // A large file with a few small ones gets all requests.
     let mut files = [1024; 41];
     files[7] = 500 * MIB;

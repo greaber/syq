@@ -120,7 +120,7 @@ pub(super) const OBJECT_PARTS: usize = 64;
 /// The usual upload part, which is also the largest file sent in one
 /// request, and the smallest part S3 accepts.
 pub(super) const UPLOAD_PART: u64 = 16 << 20;
-const MIN_UPLOAD_PART: u64 = 5 << 20;
+pub(super) const MIN_UPLOAD_PART: u64 = 5 << 20;
 /// The usual download part, and the smallest. Smaller ones shorten only
 /// downloads faster than about 15 Gbit/s.
 pub(super) const DOWNLOAD_PART: u64 = 8 << 20;
