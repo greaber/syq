@@ -376,6 +376,8 @@ impl Worker {
                         file.probe = Probe::Lookup;
                     }
                     Ok(None) => {
+                        // The lookup ended before it could tell.
+                        file.partials = true;
                         self.looked_up(file.idx);
                         file.probe = Probe::Copy;
                     }
@@ -458,7 +460,8 @@ impl Worker {
                     }
                 }
             }
-            if unchanged.is_empty() {
+            // An error above can have ended the copy.
+            if unchanged.is_empty() || self.sched.is_aborted() {
                 continue;
             }
             let links = unchanged

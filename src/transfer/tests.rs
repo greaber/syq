@@ -13338,6 +13338,51 @@ fn snapshot_pull_aborted_while_checks_are_repeated_links_nothing() {
 }
 
 #[test]
+fn snapshot_pull_error_that_ends_the_copy_stops_the_links_checked_with_it() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    answer_instead(&src, |request| match request {
+        Request::StatMany { paths, .. } if paths.iter().any(|path| path[0] == b'a') => {
+            Some(Response::EndpointError(WireError {
+                message: "cannot stat source".into(),
+                io_kind: Some(WireIoKind::QuotaExceeded),
+                raw_os_error: None,
+                condition_not_met: false,
+            }))
+        }
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert!(sched.is_aborted());
+    assert_eq!(snapshot_requests(&src), ["check ab", "check a", "check b"]);
+    assert_eq!(snapshot_requests(&dst), ["look up ab"]);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+}
+
+#[test]
+fn snapshot_pull_source_that_grew_while_hashed_gets_a_look_of_its_own() {
+    // The lookup ended before it could tell whether there are partials.
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(1);
+    Arc::get_mut(&mut worker.opts).unwrap().checksum = true;
+    answer_instead(&src, |request| match request {
+        Request::FileHash { .. } => Some(Response::FileHash {
+            size: 1024,
+            hash: [0; 32],
+        }),
+        _ => None,
+    });
+    answer_instead(&dst, |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |_| SnapshotReply::NeedsHash)),
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(snapshot_requests(&src), ["hash a"]);
+    assert_eq!(snapshot_requests(&dst), ["look up a"]);
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert!(worker.job(0).compare_per_file);
+    assert!(!worker.snapshot_candidate(0) && !worker.fast_eligible(0));
+}
+
+#[test]
 fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
     let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
     answer_instead(&src, |request| match request {
