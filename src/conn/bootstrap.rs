@@ -45,10 +45,12 @@ impl RemoteSpec {
     /// If it was to end then, and this command's is like it, this one stays
     /// open for what follows.
     fn setup_connection(&self, command: &str) -> SshConnection {
-        let Some(mux) = &self.ssh_multiplexer else {
+        let mux = self.ssh_multiplexer.as_ref();
+        // Everything on an approved login goes to its socket anyway.
+        let Some(mux) = mux.filter(|mux| !mux.existing_only) else {
             return SshConnection::Independent;
         };
-        if crate::persistence::socket_is_ready(&mux.path).unwrap_or(false) {
+        if crate::persistence::socket_is_ready(&mux.path).unwrap_or(true) {
             return SshConnection::Worker;
         }
         let key = || {
@@ -64,6 +66,16 @@ impl RemoteSpec {
             SshConnection::Control
         } else {
             SshConnection::Independent
+        }
+    }
+
+    /// The login that setup shares may have ended just then. What follows makes
+    /// another one.
+    fn forget_shared_login(&self) {
+        // Or a signal has ended ssh, and is about to end syq.
+        crate::process::termination::wait_if_terminating();
+        if let Some(mux) = &self.ssh_multiplexer {
+            mux.forget_login();
         }
     }
 
@@ -93,10 +105,8 @@ impl RemoteSpec {
         let run = |connection| capture(self.start_setup(command, connection, stdin)?, input);
         let connection = self.setup_connection(command);
         let out = run(connection)?;
-        // The login that it shares may have ended just then.
         if connection == SshConnection::Worker && out.status.code() == Some(SSH_FAILED) {
-            // Or a signal has ended ssh, and is about to end syq.
-            crate::process::termination::wait_if_terminating();
+            self.forget_shared_login();
             return run(SshConnection::Independent);
         }
         Ok(out)
@@ -366,12 +376,13 @@ impl RemoteSpec {
                 })
             }
             // As in `run_setup`, unless the server has reported something.
+            // This server may be the only one that can reach the release.
             Some(SSH_FAILED)
                 if connection == SshConnection::Worker
                     && helper.is_none()
                     && integrity_warning.is_none() =>
             {
-                crate::process::termination::wait_if_terminating();
+                self.forget_shared_login();
                 self.remote_download(target, command, SshConnection::Independent)
             }
             Some(remote_helper::REMOTE_DOWNLOAD_INTEGRITY_EXIT) => match integrity_warning {
