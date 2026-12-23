@@ -901,36 +901,33 @@ fn files_written_again_are_asked_about_once() {
 /// What matched says nothing about other files of the same times and sizes.
 #[test]
 fn a_match_by_contents_is_not_remembered_for_other_files() {
-    let store = Store::new();
-    std::fs::create_dir(store.path("tree")).unwrap();
+    let mut store = Store::new();
     for tree in ["tree", "other"] {
-        std::fs::create_dir_all(store.path(tree)).unwrap();
+        std::fs::create_dir(store.path(tree)).unwrap();
         for i in 0..100 {
             let path = store.path(&format!("{tree}/{i:05}"));
             std::fs::write(&path, format!("line {i:03}\n")).unwrap();
         }
     }
-    store.upload(&[]);
-    store.wait(60);
     std::fs::write(store.path("other/00042"), "LINE 042\n").unwrap();
-    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    let copy = |store: &Store, tree| {
+        let into = ["--to", "s3://bucket", "--into", "backup"];
+        store.cp(&[&["--srcs-in", tree][..], &into].concat())
+    };
+    copy(&store, "tree");
+    store.wait(60);
+    store.forget();
     for tree in ["tree", "other"] {
         for i in 0..100 {
             set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
         }
     }
     thread::sleep(SETTLES);
-    assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
-    assert!(store.path("cache/syq/s3-seen").exists());
-    let args = [
-        "--srcs-in",
-        "other",
-        "--to",
-        "s3://bucket",
-        "--into",
-        "backup/tree",
-    ];
-    assert_eq!(asked(&store.cp(&args), "PUT"), 1);
+    only_lists(&copy(&store, "tree"));
+    // Without a look at what is listed, only what is remembered can tell.
+    store.in_memory = "0";
+    only_lists(&copy(&store, "tree"));
+    assert_eq!(asked(&copy(&store, "other"), "PUT"), 1);
 }
 
 /// A later page shows an object that has grown too large to compare.
