@@ -77,24 +77,32 @@ def choose(names, real=False):
 def compare(options):
     chosen = choose(options.only)
     base, new = builds(subjects(options))
-    judged = evaluate.compare(machine.Tunnel(options.jobs), chosen, options.draws, base, new)
+    if options.no_sweep:
+        if not new:
+            raise ToolError("--no-sweep requires two different builds to compare")
+        if options.html:
+            raise ToolError("--html needs fixed worker counts; omit --no-sweep")
+    judged = evaluate.compare(machine.Tunnel(options.jobs), chosen, options.draws, base, new,
+                              sweep=not options.no_sweep)
     names = [build.name for build in (base, new) if build]
     about = f"{base.name}, {base.revision}."
     if new:
         about = f"Before: {base.revision}. After: {new.name}, {new.revision}."
     about += (f" {len(judged)} situations, run as real copies in virtual time: {options.draws} "
               f"of each kind, or {options.draws * situations.TIMINGS} where the storage changes "
-              "midway, at slightly different times. The best fixed count is the lowest within 3% "
-              f"of the fastest in the first draw, out of "
-              f"{situations.listed([str(count) for count in judge.FIXED])} and up to four in "
-              "between.")
+              "midway, at slightly different times.")
+    if not options.no_sweep:
+        about += (" The best fixed count is the lowest within 3% of the fastest in the first "
+                  f"draw, out of {situations.listed([str(count) for count in judge.FIXED])} and "
+                  "up to four in between.")
     if new:
         about += f" {report.exercised(judged)}"
     about += report.forgotten(judged)
     print(about + "\n")
     if new:
         print(report.changes(judged, *names) + "\n")
-    print(report.standings(judged, names) + "\n")
+    if not options.no_sweep:
+        print(report.standings(judged, names) + "\n")
     print("Every situation\n" + report.details(judged, names))
     if options.html:
         Path(options.html).write_text(report.page(judged, names, about), encoding="utf-8")
@@ -198,6 +206,8 @@ def main():
                                  "changes midway")
         if name == "compare":
             command.add_argument("--html", metavar="FILE", help="also write a page of charts")
+            command.add_argument("--no-sweep", action="store_true",
+                                 help="compare the two builds directly without fixed worker counts")
         if name == "search":
             command.add_argument("--scout", type=positive, default=1000,
                                  help="situations for the simulator to try")

@@ -135,7 +135,7 @@ def monitor(command, env, root, binary, timeout):
                     require(role not in snapshots, f"unexpected second {role}")
                     snapshot["exit_us"] = int(sec) * 10**6 + int(usec) - epoch_us
                     snapshots[role] = snapshot
-                time.sleep(0.002)
+                time.sleep(0.01)
             wall_us = (time.monotonic_ns() - start) // 1000
             require(proc.returncode == 0,
                     f"copy/tracer exited {proc.returncode}: {(root / 'log').read_text()[-500:]}")

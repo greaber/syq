@@ -30,7 +30,24 @@ from wind_tunnel import judge
 
 ROOT = Path(__file__).resolve().parents[2]
 GUEST = ROOT / "tests/wind-tunnel"
-WORK = ROOT / "target/wind-tunnel"
+
+
+def cache_directory():
+    override = os.environ.get("SYQ_WIND_TUNNEL_CACHE")
+    if override:
+        return Path(override).expanduser().resolve()
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return (Path(cache).expanduser() / "syq/wind-tunnel").resolve()
+
+
+WORK = cache_directory()
+
+# Matches BINARY_INPUTS in build.rs: changes outside these paths do not change
+# the compiled syq executable.
+BINARY_INPUTS = (
+    "src", "crates", "schemas", "build.rs", "Cargo.toml", "Cargo.lock",
+    ".cargo/config.toml", "rust-toolchain.toml",
+)
 
 KERNEL = "6.18.70"
 KERNEL_SHA256 = "92226180b2aebb92a50e71842f84d94d032ac5bbca38adbb9fd975ddeba4c31c"
@@ -157,6 +174,15 @@ def git(*args, **more):
     return output("git", "-C", str(ROOT), *args, **more).strip()
 
 
+def tree_digest(revision, paths):
+    """A 40-hex fingerprint of `paths` at `revision`, or `revision` if none
+    exist there."""
+    listed = git("ls-tree", revision, "--", *paths)
+    if not listed:
+        return revision
+    return hashlib.sha256(listed.encode("utf-8")).hexdigest()[:40]
+
+
 def source_of(name):
     """What a name stands for now, whatever it comes to stand for later: a
     commit, or a copy of an executable. `worktree` is this checkout as it is,
@@ -211,9 +237,10 @@ def build(name, source, release=False):
              if "RUSTFLAGS" in name or name.startswith("CARGO_PROFILE_")}
     flags |= {} if release else QUICK
     recipe = hashlib.sha256(json.dumps(flags, sort_keys=True).encode()).hexdigest()[:8]
-    program = WORK / "builds" / f"{revision}-{kind}-{recipe}"
+    key = tree_digest(revision, BINARY_INPUTS)
+    program = WORK / "builds" / f"{key}-{kind}-{recipe}"
     if not program.exists():
-        with checkout(revision, kind) as tree:
+        with checkout(revision, kind, key) as tree:
             started = time.monotonic()
             if not program.exists():
                 target = WORK / f"cargo-{kind}"
@@ -232,7 +259,7 @@ QUICK = {"CARGO_INCREMENTAL": "1", "SCCACHE_ALLOW_INCREMENTAL": "1",
 
 
 @contextmanager
-def checkout(revision, kind):
+def checkout(revision, kind, identity=None):
     """The files of a revision, for one user at a time. Every revision goes in
     the same place, through an index of its own. Git then touches only the
     files that differ from the one before, and Cargo rebuilds only what they
@@ -244,7 +271,8 @@ def checkout(revision, kind):
             env=os.environ | {"GIT_INDEX_FILE": str(WORK / f"index-{kind}")})
         # Without this a build would take the identity of the checkout around it.
         (tree / ".cargo_vcs_info.json").write_text(
-            json.dumps({"git": {"sha1": revision}, "path_in_vcs": ""}), encoding="utf-8")
+            json.dumps({"git": {"sha1": identity or revision}, "path_in_vcs": ""}),
+            encoding="utf-8")
         yield tree
 
 
@@ -271,8 +299,10 @@ class Tunnel:
     def __init__(self, jobs=None, real=False):
         self.real = real
         # Leave most of a shared machine alone. Virtual machines only take time
-        # nothing else wants, but still get in the way of what others measure.
-        self.jobs = jobs or max(2, os.cpu_count() // (8 if real else 6))
+        # nothing else wants, but still thrash caches and context switches when
+        # many run at once.
+        self.jobs = jobs or (max(2, os.cpu_count() // 8) if real
+                             else min(8, max(2, os.cpu_count() // 6)))
         require("cargo", "unshare" if real else "chrt")
         self.program, self.preload = guest()
         self.kernel = None if real else kernel()

@@ -990,6 +990,74 @@ class Builds(unittest.TestCase):
                 with self.assertRaisesRegex(ToolError, "neither a Git revision"):
                     machine.source_of("no-such-branch")
 
+    def test_tree_digest_ignores_commits_outside_binary_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return output("git", "-C", directory, "-c", "user.name=a", "-c", "user.email=b",
+                              *args).strip()
+            git("init", "-q")
+            Path(directory, "src").mkdir()
+            Path(directory, "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            Path(directory, "README.md").write_text("one\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "first")
+            first = git("rev-parse", "HEAD")
+            Path(directory, "README.md").write_text("two\n", encoding="utf-8")
+            git("commit", "-qam", "docs only")
+            docs = git("rev-parse", "HEAD")
+            Path(directory, "src/main.rs").write_text("fn main() { let _ = 1; }\n", encoding="utf-8")
+            git("commit", "-qam", "code change")
+            code = git("rev-parse", "HEAD")
+            with mock.patch.object(machine, "ROOT", Path(directory)):
+                d_first = machine.tree_digest(first, machine.BINARY_INPUTS)
+                d_docs = machine.tree_digest(docs, machine.BINARY_INPUTS)
+                d_code = machine.tree_digest(code, machine.BINARY_INPUTS)
+            self.assertEqual(len(d_first), 40)
+            self.assertEqual(d_first, d_docs)
+            self.assertNotEqual(d_first, d_code)
+
+    def test_cache_directory_uses_shared_env_or_xdg_cache(self):
+        with mock.patch.dict(os.environ, {"SYQ_WIND_TUNNEL_CACHE": "/custom/wt"}, clear=False):
+            self.assertEqual(machine.cache_directory(), Path("/custom/wt"))
+        with mock.patch.dict(os.environ, {"SYQ_WIND_TUNNEL_CACHE": "relative/wt"}, clear=False):
+            self.assertTrue(machine.cache_directory().is_absolute())
+            self.assertEqual(machine.cache_directory(), Path("relative/wt").resolve())
+        env = {k: v for k, v in os.environ.items() if k != "SYQ_WIND_TUNNEL_CACHE"}
+        env["XDG_CACHE_HOME"] = "/xdg/cache"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(machine.cache_directory(), Path("/xdg/cache/syq/wind-tunnel"))
+
+    def test_compare_no_sweep_skips_fixed_counts_and_reports_changes(self):
+        ran = []
+
+        class Tunnel:
+            def __init__(self, jobs=None, real=False):
+                self.jobs, self.real = jobs, real
+
+            def run(self, copies, _label):
+                for copy in copies:
+                    ran.append((copy.build.name, copy.cases[-1]["arguments"]))
+                return [result(10 if copy.build.name == "old" else 20) for copy in copies]
+
+        def build(name, _source, release=False):
+            return machine.Build(name, name, Path(f"{name}-{release}"))
+
+        cli = command_line()
+        options = argparse.Namespace(only=["far"], build="new", base="old", draws=1, jobs=2,
+                                     html=None, no_sweep=True)
+        with (mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str),
+              contextlib.redirect_stdout(io.StringIO()) as said):
+            cli.compare(options)
+        self.assertEqual(len(ran), 2)
+        self.assertTrue(all("workers=" not in args[-1] for _, args in ran))
+        self.assertIn("Slower in 1", said.getvalue())
+        self.assertNotIn("best fixed count", said.getvalue())
+        with mock.patch.multiple(machine, Tunnel=Tunnel, build=build, source_of=str):
+            with self.assertRaisesRegex(ToolError, "omit --no-sweep"):
+                cli.compare(argparse.Namespace(**(vars(options) | {"html": "out.html"})))
+            with self.assertRaisesRegex(ToolError, "two different builds"):
+                cli.compare(argparse.Namespace(**(vars(options) | {"base": "new"})))
+
 
 class CommandLine(unittest.TestCase):
     def test_situations_that_cannot_be_run_are_refused_by_name(self):

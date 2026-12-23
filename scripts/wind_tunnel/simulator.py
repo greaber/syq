@@ -234,19 +234,28 @@ def scout(builds, count, first=1, rounds=3):
     return {PREFIX + name: judge.compare(results(base[name]), results(new[name])) for name in base}
 
 
+SIMULATOR_INPUTS = (
+    "crates/syq-tune", "Cargo.toml", "Cargo.lock", ".cargo/config.toml",
+    "rust-toolchain.toml", "scripts/tooling.py", "scripts/tuner_report.py", *MODEL,
+)
+
+
 def simulate(build, count, first, rounds):
     """Automatic seconds by case and round, kept for the next time."""
-    kept = machine.WORK / "simulated" / f"{build.commit}-{count}-{first}-{rounds}.json"
+    key = machine.tree_digest(build.commit, SIMULATOR_INPUTS)
+    kept = machine.WORK / "simulated" / f"{key}-{count}-{first}-{rounds}.json"
     if kept.exists():
         return json.loads(kept.read_text(encoding="utf-8"))
-    with machine.checkout(build.commit, "quick") as tree, \
+    with machine.checkout(build.commit, "simulator") as tree, \
             tempfile.TemporaryDirectory(dir=machine.WORK) as scratch:
+        if kept.exists():
+            return json.loads(kept.read_text(encoding="utf-8"))
         machine.say(f"Simulating {count} situations with {build.name}")
         with open(Path(scratch) / "said", "w+", encoding="utf-8") as said:
             process = subprocess.Popen(
                 ["nice", sys.executable, str(tree / MODEL[0]), "simulate", str(Path(scratch) / "out"),
                  "--suite", "random", "--samples", str(count), "--seed", str(first),
-                 "--rounds", str(rounds), "--workers", "32"],
+                 "--rounds", str(rounds), "--workers", "0"],
                 env=os.environ | {"CARGO_TARGET_DIR": str(machine.WORK / "cargo-simulator"),
                                   "PYTHONDONTWRITEBYTECODE": "1"},
                 stdout=said, stderr=subprocess.STDOUT, start_new_session=True)

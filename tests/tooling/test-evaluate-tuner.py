@@ -145,8 +145,83 @@ class ComparisonTests(unittest.TestCase):
         args.workers = [17, 18]
         with self.assertRaisesRegex(ToolError, "within the limit"):
             evaluate.plan(args)
+        args.workers = [0, 4]
+        with self.assertRaisesRegex(ToolError, "within the limit"):
+            evaluate.plan(args)
+        args.workers = [0]
+        self.assertEqual(evaluate.plan(args)["workers"], [])
         self.assertFalse(set(tuner_cases.suite("matrix", 1, 0)) &
                          set(tuner_cases.suite("holdout", 1, 0)))
+
+    def test_automatic_only_reports_and_baseline_comparisons_need_no_fixed_arms(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old, new = Path(temp) / "old", Path(temp) / "new"
+            for root, times in ((old, [200, 200, 200]), (new, [100, 260, 100])):
+                root.mkdir()
+                plan = dict(cases={"one": [dict(files=4, sizes=[1024])]},
+                            seeds=[1, 2, 3], workers=[], limit=8)
+                meta = dict(schema=1, mode="simulate", plan=plan, sources={"candidate": "source"},
+                            evaluator="test", environment={})
+                (root / "manifest.json").write_text(json.dumps(meta))
+                with (root / "runs.ndjson").open("x") as stream:
+                    for seed, elapsed in zip(plan["seeds"], times):
+                        row = dict(variant="candidate", case="one", seed=seed, copy=1,
+                                   workers=0, policy=1, metrics=sample(elapsed))
+                        print(json.dumps(row), file=stream)
+                (root / "complete").touch()
+            with redirect_stdout(io.StringIO()) as out:
+                solo = tuner_report.report(new, display=True)
+                paired = tuner_report.report(new, old, display=True)
+            self.assertNotIn("fixed", solo)
+            self.assertNotIn("best", solo["results"][0])
+            self.assertEqual(paired["change"]["median"], 0.5)
+            self.assertEqual(paired["slowdowns"], [dict(case="one", copy=1, seed=2, change=1.3, fixed={})])
+            self.assertIn("one/1", out.getvalue())
+
+    def test_simulate_builds_release_binary_once_and_runs_chunks_directly(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = dict(seeds=[1, 2], workers=[], limit=8,
+                          cases={"one": [dict(files=4, sizes=[1024])]})
+            artifact = json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"name": "syq_tune", "kind": ["lib"]},
+                "profile": {"test": True},
+                "executable": "/fake/release/syq_tune-1234",
+            })
+            built = []
+            ran = []
+
+            def fake_run(*command, cwd, env=None, capture=False):
+                if command[0] == "cargo":
+                    built.append((command, capture))
+                    return 0, artifact + "\n"
+                ran.append((command, env["SYQ_TUNER_PLAN"]))
+                plan_path = Path(env["SYQ_TUNER_PLAN"])
+                rows = [json.loads(line) for line in plan_path.read_text().splitlines()]
+                with plan_path.with_suffix(".results").open("w") as out:
+                    for row in rows:
+                        print(json.dumps({"case": row["case"], "seed": row["seed"], "copy": 1,
+                                          "workers": 0, "policy": 1, "metrics": sample(100)}), file=out)
+                return 0, None
+
+            log = io.StringIO()
+            with (mock.patch.object(evaluate.ForwardSignals, "run", side_effect=fake_run),
+                  redirect_stdout(io.StringIO())):
+                evaluate.simulate(root, config, log)
+            self.assertEqual(len(built), 1)
+            self.assertIn("--release", built[0][0])
+            self.assertTrue(built[0][1])
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(ran[0][0][0], "/fake/release/syq_tune-1234")
+            self.assertEqual(len(log.getvalue().splitlines()), 2)
+
+    def test_checkout_revision_uses_cargo_vcs_info_outside_git(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / ".cargo_vcs_info.json").write_text(
+                json.dumps({"git": {"sha1": "a" * 40}, "path_in_vcs": ""}), encoding="utf-8")
+            self.assertEqual(evaluate.checkout_revision(root), ("a" * 40, False))
 
     def test_limit_work_per_chunk_without_splitting_a_copy_sequence(self):
         config = dict(seeds=list(range(70)), workers=[1, 4, 16, 32, 64, 128, 256], limit=256,
