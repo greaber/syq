@@ -289,15 +289,57 @@ receive_on_laptop() {
     ssh source 'syq persist destinations wait laptop --timeout 30'
 }
 
+# continue_after_forward_copies
+# Unless this lab did so before: what the forward copies leave for the cases
+# after them. This machine receives as above, without notifications. The source
+# trusts the destination's host key, this machine has an enrollment on the
+# destination and keeps a connection to it open, and return-source holds a file
+# that takes several requests.
+continue_after_forward_copies() {
+    if [ -n "${forward_copies_done:-}" ]; then return; fi
+    forward_copies_done=yes
+    receive_on_laptop
+    syq persist receive on --notify off
+    syq persist receive wait source --timeout 30
+    ssh-keygen -F destination -f "$known_hosts" | ssh source 'umask 077; cat >>~/.ssh/known_hosts'
+    ssh source 'head -c 16777216 /dev/urandom >/tmp/syq-real-ssh/return-source/forward-resume.bin'
+    syq receiver enroll destination
+    syq cp "$config" --to destination --as /tmp/syq-real-ssh/connected
+}
+
 # receive_unattended
 # The same, with copies below $receive_root approved automatically from the
 # first call on.
 receive_unattended() {
     if [ -n "${receives_unattended:-}" ]; then return; fi
     receives_unattended=yes
-    receive_on_laptop
+    continue_after_forward_copies
     syq persist receive on --auto-approve-root "$receive_root"
     syq persist receive wait source --timeout 30
+}
+
+# continue_after_receiving
+# Unless this lab did so before: what the cases about receiving leave for those
+# after them. They end with receiving and persistence off, except that the
+# profile with one session per connection skips the ones that turn those off,
+# so there every later case runs with connections kept open.
+continue_after_receiving() {
+    if [ -n "${receiving_done:-}" ]; then return; fi
+    receiving_done=yes
+    receive_unattended
+    if [ "${SYQ_REAL_SSH_PROFILE:-default}" = default ]; then
+        syq persist off
+        syq persist receive off
+        laptop_receives=
+    fi
+}
+
+# revoke_destination
+# Revoke this machine's enrollment on the destination, if it has one.
+revoke_destination() {
+    for enrollment in $(syq receiver list | awk -F '\t' '$2 == "active" && $3 == "syq@destination" { print $1 }'); do
+        syq receiver revoke "$enrollment"
+    done
 }
 
 printf 'real-SSH environment: profile %s; %s; %s\n' \
@@ -940,23 +982,24 @@ ssh source 'python3 /usr/local/libexec/syq-test-handoff-timing.py syq-other-buil
 printf 'case: forward copies authorized through the return connection\n'
 receive_on_laptop
 python3 /usr/local/libexec/syq-test-forward-copy.py
+forward_copies_done=yes
 
 # The cases from here on run in another lab.
 printf 'case: remote commands run through the return connection\n'
-receive_on_laptop
+continue_after_forward_copies
 python3 /usr/local/libexec/syq-test-return-exec.py
 
 printf 'case: downloads from another server read through its enrolled receiver\n'
-receive_on_laptop
+continue_after_forward_copies
 python3 /usr/local/libexec/syq-test-pull-copy.py
 
 # The cases from here on run in another lab.
 printf 'case: servers copy files from the laptop it approves\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-send-copy.py
 
 printf 'case: direct SSH sessions authorized through the return connection\n'
-receive_on_laptop
+receive_unattended
 python3 /usr/local/libexec/syq-test-return-ssh.py
 
 # The cases from here on run in another lab.
@@ -977,7 +1020,6 @@ printf 'case: copies between two other servers run on the enrolled source\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-between-servers.py
 
-# The cases from here on run in another lab.
 printf 'case: an SSH provider approves copies between two other servers\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-provider-between-servers.py
@@ -986,7 +1028,7 @@ python3 /usr/local/libexec/syq-test-provider-between-servers.py
 printf 'case: storage authorization through the return connection\n'
 receive_unattended
 python3 /usr/local/libexec/syq-test-storage-authorization.py
-receives_unattended=  # it ends with receiving off
+receives_unattended=  # it ends with another automatic approval root
 
 # The cases from here on run in another lab.
 printf 'case: copies between a server and a bucket signed by the invoking machine\n'
@@ -995,7 +1037,7 @@ python3 /usr/local/libexec/syq-test-server-storage.py
 receives_unattended=  # it ends with receiving off
 
 printf 'case: explicit automatic approval supports unattended copies\n'
-receive_on_laptop
+continue_after_forward_copies
 syq persist receive on --auto-approve-root "$receive_root"
 syq persist receive wait source --timeout 30
 receives_unattended=yes
@@ -1636,9 +1678,11 @@ done
 
 # The cases from here on run in another lab.
 printf 'case: restricted copies refuse an SSH control-plane destination\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/protected-source protected
 # The first round would enroll the destination, and the second finds it enrolled
 # by the copy between them.
+revoke_destination
 for enrolled in no yes; do
     if [ "$enrolled" = yes ]; then
         syq cp --no-progress --from source --srcs-in /tmp/syq-real-ssh/protected-source \
@@ -1940,10 +1984,13 @@ assert_same_tree source /tmp/syq-real-ssh/pscope-source \
 
 # The cases from here on run in another lab.
 printf 'case: login keys sign restricted copies\n'
+continue_after_receiving
 python3 /usr/local/libexec/syq-test-receiver-keys.py
 
 # The cases from here on run in another lab.
 printf 'case: a copy refused by a receiver of another build updates it on the next copy\n'
+continue_after_receiving
+revoke_destination
 # The laptop's record says the destination's receiver runs this build, as
 # after restoring the laptop's state from a backup, but the lab's second
 # build has updated the receiver since. The receiver refuses the copy for
@@ -2089,6 +2136,7 @@ python3 /usr/local/libexec/syq-test-requester-loss.py detached
 
 # The cases from here on run in another lab.
 printf 'case: source coordinator with constrained agent and restricted destination\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/direct-source direct
 # Exercise explicit congestion selection without requiring the CI kernel to
 # permit cubic. Both endpoints run as an unprivileged user.
@@ -2227,6 +2275,7 @@ ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e extra && te
 
 # The cases from here on run in another lab.
 printf 'case: restricted receiver stages an --as-new file under --in-place=new\n'
+continue_after_receiving
 ssh source 'mkdir -p /tmp/syq-real-ssh/inplace-policy-source && printf new > /tmp/syq-real-ssh/inplace-policy-source/b'
 ssh destination 'mkdir -p /tmp/syq-real-ssh/inplace-policy'
 syq cp --in-place=new --no-progress --from source --src /tmp/syq-real-ssh/inplace-policy-source/b \
@@ -2689,6 +2738,7 @@ ssh destination 'test ! -e /tmp/syq-real-ssh/no-route-destination'
 
 # The cases from here on run in another lab.
 printf 'case: destination coordinator with the reversed constrained-agent edge\n'
+continue_after_receiving
 make_tree source /tmp/syq-real-ssh/pull-source pull
 syq cp --no-progress --no-tcp --performance-tuning workers=2 --copy-metadata=permissions \
     --peer-auth broker --coordinate-at dst \
