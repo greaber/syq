@@ -65,6 +65,18 @@ fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Before a file that holds `old_len` bytes of older contents is cut to `len`:
+/// clear what the cut leaves of the unit it falls in, whose hash would show
+/// part of a unit (`proto::MIN_HASH_BLOCK_BYTES`). The source sends the block
+/// around it, as it gets no hash of the older one.
+fn clear_cut_unit(file: &File, old_len: u64, len: u64) -> io::Result<()> {
+    let start = len / MIN_HASH_BLOCK_BYTES * MIN_HASH_BLOCK_BYTES;
+    if old_len > len && start < len {
+        file.write_all_at(&vec![0; (len - start) as usize], start)?;
+    }
+    Ok(())
+}
+
 /// Clone all of `input` into `output`, if the filesystem can.
 pub(crate) fn clone_donor(input: &File, output: &File, len: u64) -> bool {
     #[cfg(target_os = "linux")]
@@ -692,6 +704,8 @@ pub struct FsOps {
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
     stage_scope: u64,
+    /// `require_whole_unit_writes`.
+    whole_unit_writes: bool,
     /// This connection's number, which the files it publishes are
     /// remembered by (`stages`).
     stage_connection: u64,
@@ -1024,6 +1038,15 @@ impl FsOps {
         self.stage_scope
     }
 
+    /// Take only writes that split no unit of the file being written
+    /// (`proto::covers_whole_units`), from a sender that may not read what
+    /// the destination holds. A file being written can hold blocks of the one
+    /// it replaces. Writing over part of a unit, and asking for its hash,
+    /// would show the rest of it.
+    pub(crate) fn require_whole_unit_writes(&mut self) {
+        self.whole_unit_writes = true;
+    }
+
     /// Whether a Finalize was answered as one that already published its
     /// file since this was last asked: it changed nothing.
     pub(crate) fn take_finalize_repeated(&mut self) -> bool {
@@ -1119,6 +1142,7 @@ impl FsOps {
             held_basis: None,
             snapshot_links: Vec::new(),
             stage_scope: 0,
+            whole_unit_writes: false,
             stage_connection: stages::new_connection(),
             finalize_repeated: false,
             comparison_window: None,

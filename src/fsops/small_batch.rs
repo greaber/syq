@@ -706,6 +706,17 @@ pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
         && patch.reuse.iter().all(Option::is_some)
 }
 
+/// Refuse a patch that reuses a short last block of a file, `len` bytes long,
+/// which does not end there: whether the block's hash is right would show part
+/// of a unit (`proto::covers_whole_units`). A comparison gives no hash for it.
+fn reuses_own_end(patch: &SmallPatch, len: u64) -> Result<()> {
+    anyhow::ensure!(
+        patch.reuse.last().is_none_or(Option::is_none) || covers_whole_units(0, patch.len, len),
+        "the destination changed after it was compared"
+    );
+    Ok(())
+}
+
 /// The file a patch's stage is seeded from, holding the blocks the patch
 /// reuses as they were compared, and the guard that vouches for them: the
 /// descriptor its comparison leased, while the lease holds and that file is
@@ -1037,13 +1048,13 @@ impl FsOps {
             )?;
         }
         let algorithm = self.hash_policy.algorithm;
-        // Only blocks the file holds whole are hashed: every block up to the
-        // source's length, or those before the file ends. They are read, and
+        // Only blocks both files hold whole are hashed, and the last one if
+        // both end there (`proto::covers_whole_units`). They are read, and
         // then hashed, a chunk at a time.
-        let end = if fingerprint.len >= read.len {
+        let end = if fingerprint.len == read.len {
             read.len
         } else {
-            fingerprint.len / block * block
+            fingerprint.len.min(read.len) / block * block
         };
         let chunk = chunk_blocks(block) as u64 * block;
         let mut hashes = Vec::with_capacity(blocks);
@@ -1354,6 +1365,7 @@ impl FsOps {
         if let Some((reason, _)) = refused {
             return Ok(Updated::Refused(reason));
         }
+        reuses_own_end(patch, opened.len()).map_err(failed(false, false))?;
         let unchanged = patch.basis == Some(fingerprint(&opened))
             && match shown {
                 Shown::Unwritten(dev, ino) => (dev, ino) == (opened.dev(), opened.ino()),
@@ -1409,7 +1421,10 @@ impl FsOps {
         writing.bytes(written);
         drop(writing);
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        let current = self.finish_update_length(target, file, file.metadata()?, patch.len)?;
+        // The patch carries its last block if the file gets shorter
+        // (`reuses_own_end`).
+        let current =
+            self.finish_update_length(target, file, file.metadata()?, patch.len, patch.len)?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
         if patch.condition != TargetCondition::Any
             || target.root.link_counts_trusted_on(current.dev(), file)
@@ -1466,6 +1481,9 @@ impl FsOps {
         guard: Option<Guard>,
     ) -> Result<(SmallPut, Option<PatchSource<'a>>)> {
         self.check_payload(&patch.data, patch.hash)?;
+        if let Some(old) = &old {
+            reuses_own_end(patch, old.metadata()?.len())?;
+        }
         // The patch's new data was checked above, and its put is published
         // without another check, so it carries no payload hash.
         // The file it replaces is open here, so its mode is known.

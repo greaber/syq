@@ -173,6 +173,7 @@ pub(crate) fn set_once<T>(slot: &mut Option<T>, value: T, key: &str) -> Result<(
     Ok(())
 }
 
+/// Rounded down to the whole units comparisons use (`proto::whole_units`).
 pub(crate) fn parse_comparison_block_size(value: &str, key: Option<&str>) -> Result<u64> {
     size(
         value,
@@ -180,6 +181,7 @@ pub(crate) fn parse_comparison_block_size(value: &str, key: Option<&str>) -> Res
         crate::proto::MIN_HASH_BLOCK_BYTES,
         crate::proto::MAX_HASH_BLOCK_BYTES,
     )
+    .map(crate::proto::whole_units)
 }
 
 fn size(value: &str, key: Option<&str>, min: u64, max: u64) -> Result<u64> {

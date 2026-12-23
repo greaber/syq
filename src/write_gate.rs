@@ -96,6 +96,9 @@ pub(crate) type InUse = std::sync::Arc<FileWrites>;
 
 #[derive(Debug, Default)]
 pub(crate) struct FileWrites {
+    /// Where the last write that reached the file's declared end stopped.
+    /// The copy then wrote the file's last unit itself.
+    pub(crate) wrote_end: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
 }
@@ -165,6 +168,15 @@ impl CachedFile {
     /// The size declared for a held file, which no write may go past.
     pub(crate) fn declared(&self) -> Option<u64> {
         self.declared
+    }
+
+    /// Note that a write of a held file stopped at `end`.
+    pub(crate) fn wrote_to(&self, end: u64) {
+        if let Some(writes) = self._in_use.as_ref().filter(|_| self.declared == Some(end)) {
+            writes
+                .wrote_end
+                .store(end, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub(crate) fn file(&self) -> &File {

@@ -138,6 +138,13 @@ impl Held {
     fn in_use(&self) -> bool {
         Arc::strong_count(&self.in_use) > 1
     }
+
+    /// `FileWrites::wrote_end`.
+    pub(super) fn wrote_end(&self) -> u64 {
+        self.in_use
+            .wrote_end
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// A duplicate of a held file's descriptor, sharing its open file
@@ -461,7 +468,7 @@ impl Finalizing {
         opened: Option<fs::Metadata>,
         created: bool,
         declared: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<crate::write_gate::InUse>> {
         let key = &self.0;
         hold_if(
             key.clone(),
@@ -472,7 +479,6 @@ impl Finalizing {
             declared,
             |registry| registry.finalizing.get(key) == Some(&false),
         )
-        .map(drop)
     }
 }
 

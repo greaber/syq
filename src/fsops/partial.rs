@@ -1077,6 +1077,7 @@ impl FsOps {
             // seeding it. Give sparse stages their full length as on first
             // creation: a trailing hole need not write anything at EOF.
             if old_size > size || (self.sparse && old_size < size) {
+                clear_cut_unit(&file, old_size, size)?;
                 self.set_copy_length(&file, size)?;
             }
         } else {
@@ -1506,6 +1507,12 @@ impl FsOps {
         } else {
             (output, basis_size)
         };
+        // How long the older contents are that the stage holds or takes. The
+        // new file can be shorter (`clear_cut_unit`).
+        let old_len = match &input {
+            Some(donor) => donor.metadata()?.len(),
+            None => basis_size.unwrap_or(0),
+        };
         if stage_only {
             let mut compare_final = false;
             if let Some(input) = input.as_ref() {
@@ -1549,6 +1556,7 @@ impl FsOps {
                 "staged comparison basis",
             )?;
             // Never replace an existing partial with an older final-file donor.
+            clear_cut_unit(&output, old_len, len)?;
             ensure_copy_length(&output, len)?;
             let in_use = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, false),
@@ -1632,7 +1640,9 @@ impl FsOps {
             'ranges: for &(start, end) in ranges {
                 for off in (start..end).step_by(block as usize) {
                     let bytes = &mut buffer[..(len - off).min(block) as usize];
-                    if reader.read_exact_at(bytes, off).is_err() {
+                    if !covers_whole_units(off, bytes.len() as u64, old_len)
+                        || reader.read_exact_at(bytes, off).is_err()
+                    {
                         // An absent trailing hash means the controller must transfer
                         // that block, even when subsequent selected ranges exist.
                         break 'ranges;
@@ -1660,6 +1670,7 @@ impl FsOps {
                 }
             }
         }
+        clear_cut_unit(&output, old_len, len)?;
         ensure_copy_length(&output, len)?;
         #[cfg(target_os = "linux")]
         if let Some(mut pending) = copied {
@@ -2951,6 +2962,9 @@ impl FsOps {
         self.hash_file_blocks(&f, off, block, len)
     }
 
+    /// The hashes of `len` bytes of `file` at `off`, block by block. A short
+    /// last block that splits a unit has none (`covers_whole_units`), and
+    /// counts as different.
     fn hash_file_blocks(
         &mut self,
         file: &File,
@@ -2958,6 +2972,13 @@ impl FsOps {
         block: u64,
         len: u64,
     ) -> Result<Vec<ContentDigest>> {
+        let len = if len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+            || covers_whole_units(off, len, file.metadata()?.len())
+        {
+            len
+        } else {
+            len / block * block
+        };
         // Reading a MiB at a time lets NFS use a full read request. Linux
         // caches mount traits, so we can use smaller buffers on local disks
         // without asking a network server about the mount for every file.
@@ -3038,6 +3059,11 @@ impl FsOps {
             let mut pos = off;
             while pos < end {
                 let n = (end - pos).min(block) as usize;
+                if !covers_whole_units(pos, n as u64, metadata.len()) {
+                    // As for missing bytes, below.
+                    hashes.push(self.hash_policy.algorithm.hash(&[]));
+                    break;
+                }
                 let mut bytes = vec![0; n];
                 let mut got = 0;
                 {
@@ -3078,9 +3104,13 @@ impl FsOps {
             let (file, _) = self.cached_held(label, held, relative, attempt)?;
             Ok(file.file().try_clone()?)
         })?;
+        let end = off + u64::from(len);
+        anyhow::ensure!(
+            covers_whole_units(off, u64::from(len), file.metadata()?.len()),
+            "invalid hash window"
+        );
         let mut buffer = vec![0; block.min(u64::from(len)) as usize];
         let mut hashes = Vec::with_capacity(u64::from(len).div_ceil(block) as usize);
-        let end = off + u64::from(len);
         let mut pos = off;
         while pos < end {
             let n = (end - pos).min(block) as usize;
@@ -3368,6 +3398,7 @@ impl FsOps {
             self.comparison_window = None;
         }
         let copy_id = *target.id;
+        let whole_units_only = self.whole_unit_writes;
         #[cfg(target_os = "linux")]
         let staged_dense = !inplace && !self.sparse;
         let mut write = |relative: &RelativePath, label: &Path| {
@@ -3381,6 +3412,16 @@ impl FsOps {
             {
                 return Ok(Err(anyhow!(
                     "write {} @{off} extends past the size declared for it",
+                    label.display()
+                )));
+            }
+            if whole_units_only
+                && !file
+                    .declared()
+                    .is_some_and(|declared| covers_whole_units(off, len, declared))
+            {
+                return Ok(Err(anyhow!(
+                    "write {} @{off} does not cover whole blocks",
                     label.display()
                 )));
             }
@@ -3403,6 +3444,7 @@ impl FsOps {
             let result = result.map(|_| ());
             if result.is_ok() {
                 writing.bytes(len);
+                file.wrote_to(off + len);
             }
             // Keep a write error inside the successful access result: only
             // opening the name may trigger the filename-limit retry.
@@ -3557,6 +3599,7 @@ impl FsOps {
             held.relative.clone(),
             held.created,
             held.declared,
+            held.wrote_end(),
         );
         let result = self.finalize_held(
             target, held, in_place, meta, flags, scanned, condition, expected,
@@ -3565,7 +3608,7 @@ impl FsOps {
             finalizing.published(self.stage_connection, *identity);
         }
         if let Err(error) = &result {
-            let (file, opened, relative, created, declared) = kept;
+            let (file, opened, relative, created, declared, wrote_end) = kept;
             // A stage whose file the copy skips, its name taken under keep
             // or its file gone under `--only-existing`, is no use to a later
             // copy either: it goes, as `publish_partial_rooted` removes one.
@@ -3597,7 +3640,11 @@ impl FsOps {
                     .is_some_and(|named| (named.dev, named.ino) == (held.dev(), held.ino())))
             };
             if in_place || at_name().unwrap_or(false) {
-                finalizing.hold_again(&relative, &file, opened, created, declared)?;
+                let held = finalizing.hold_again(&relative, &file, opened, created, declared)?;
+                if let Some(held) = held {
+                    held.wrote_end
+                        .store(wrote_end, std::sync::atomic::Ordering::Release);
+                }
             }
         }
         result
@@ -3606,13 +3653,15 @@ impl FsOps {
     /// Finish an existing in-place update after checking its writes. A
     /// sparse write can leave a trailing hole beyond EOF. Keep an old
     /// suffix until now, then trim it before checking hashes or applying
-    /// metadata. Both need the file at its final length.
+    /// metadata. Both need the file at its final length. `wrote_end` is where
+    /// the last write that reached the end stopped (`FileWrites::wrote_end`).
     pub(super) fn finish_update_length(
         &self,
         target: &RootedTarget,
         file: &File,
         current: fs::Metadata,
         size: u64,
+        wrote_end: u64,
     ) -> Result<fs::Metadata> {
         if current.len() == size {
             return Ok(current);
@@ -3620,6 +3669,16 @@ impl FsOps {
         anyhow::ensure!(
             current.len() > size || self.sparse,
             "incomplete in-place write to {}",
+            target.label.display()
+        );
+        // The old suffix may not leave part of its unit behind either
+        // (`clear_cut_unit`): the copy has written the new end.
+        anyhow::ensure!(
+            !self.whole_unit_writes
+                || wrote_end == size
+                || size.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+                || current.len() < size,
+            "the new end of {} was not written",
             target.label.display()
         );
         // Checking the writes can block. Read the name and link count
@@ -3651,6 +3710,7 @@ impl FsOps {
     ) -> Result<Option<(u64, u64)>> {
         if inplace {
             self.uncache_rooted(&target.root, &target.relative);
+            let wrote_end = held.wrote_end();
             let (file, opened, created) = (held.file, held.opened, held.created);
             // Reuse a new file's creation metadata to save a stat on NFS.
             // An existing file needs its current size and link count, and
@@ -3669,7 +3729,8 @@ impl FsOps {
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
             if !created {
-                current = self.finish_update_length(target, &file, current, held.declared)?;
+                current =
+                    self.finish_update_length(target, &file, current, held.declared, wrote_end)?;
             }
             if let Some(expected) = expected {
                 Self::verify_expected_held(&target.root, &target.relative, &file, expected)?;

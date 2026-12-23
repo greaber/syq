@@ -31,9 +31,12 @@ pub(crate) const METADATA_BATCH_BYTES: usize = 6 * 1024 * 1024;
 /// `failed_path_hint`, `failed_set_meta_hint` and `failed_small_file_hint`:
 /// half a metadata frame, so that the reply still fits should an error come to say more than that allows for.
 pub(crate) const METADATA_REPLY_BYTES: usize = MAX_METADATA_FRAME / 2;
-/// Supported comparison granularity floor, enforced by receivers as well as the CLI.
-/// Smaller blocks increase the number of hashes per file; this is a protocol
-/// policy, not a minimum input size imposed by the hash algorithm.
+/// The unit in which existing contents are hashed, reused and written over,
+/// enforced by receivers as well as the CLI: every comparison block is a whole
+/// number of these units. The hash of a few bytes shows what they are to
+/// whoever tries every value, so a peer gets none of fewer bytes than a unit,
+/// unless the file itself ends there, and none of a unit that holds both old
+/// bytes and bytes it chose (`covers_whole_units`).
 pub const MIN_HASH_BLOCK_BYTES: u64 = 64 * 1024;
 /// Requests default to the comparison block size. Keep their data plus metadata
 /// within MAX_FRAME, just as MAX_READ_BYTES does for explicit requests.
@@ -79,13 +82,32 @@ pub(crate) fn is_preamble_error(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<PreambleError>())
 }
 
-/// Windows may use sub-block requests for bandwidth pacing, but cannot ask
-/// for an unbounded number of digests or allocate an unbounded read buffer.
+/// `bytes` rounded down to whole units (`MIN_HASH_BLOCK_BYTES`), at least one.
+pub(crate) const fn whole_units(bytes: u64) -> u64 {
+    let units = bytes / MIN_HASH_BLOCK_BYTES;
+    (if units == 0 { 1 } else { units }) * MIN_HASH_BLOCK_BYTES
+}
+
+/// Whether the range of `len` bytes at `off` splits no unit
+/// (`MIN_HASH_BLOCK_BYTES`) of a file that ends at `end`.
+pub(crate) fn covers_whole_units(off: u64, len: u64, end: u64) -> bool {
+    off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+        && (len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+            || off.checked_add(len).is_some_and(|stop| stop >= end))
+}
+
+fn is_hash_block(block: u64) -> bool {
+    (MIN_HASH_BLOCK_BYTES..=MAX_HASH_BLOCK_BYTES).contains(&block)
+        && block.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+}
+
+/// A window cannot ask for an unbounded number of digests or allocate an
+/// unbounded read buffer.
 pub(crate) fn hash_window_fits(off: u64, len: u32, block: u64) -> bool {
     len > 0
         && u64::from(len) <= MAX_READ_BYTES
-        && block > 0
-        && block <= MAX_READ_BYTES
+        && is_hash_block(block)
+        && off.is_multiple_of(MIN_HASH_BLOCK_BYTES)
         && u64::from(len).div_ceil(block) <= 1024
         && off
             .checked_add(u64::from(len))
@@ -93,7 +115,7 @@ pub(crate) fn hash_window_fits(off: u64, len: u32, block: u64) -> bool {
 }
 
 pub fn hash_response_fits(block: u64, len: u64) -> bool {
-    if !(MIN_HASH_BLOCK_BYTES..=MAX_HASH_BLOCK_BYTES).contains(&block) {
+    if !is_hash_block(block) {
         return false;
     }
     let entries = len.div_ceil(block);
@@ -143,7 +165,7 @@ pub(crate) fn patch_batch_fits(lens: impl IntoIterator<Item = u64>) -> bool {
 /// fits one `ExistingHashes` response, as `hash_response_fits` does for the
 /// hashes of one file.
 pub(crate) fn existing_hashes_fit(block: u64, lens: impl IntoIterator<Item = u64>) -> bool {
-    if !(MIN_HASH_BLOCK_BYTES..=MAX_HASH_BLOCK_BYTES).contains(&block) {
+    if !is_hash_block(block) {
         return false;
     }
     lens.into_iter()
