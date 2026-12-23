@@ -280,9 +280,7 @@ impl Worker {
     /// bandwidth limit or a small `request-size` can ask for less than the
     /// smallest block that is hashed.
     fn largest_comparison_block(&self) -> u64 {
-        self.opts
-            .block
-            .min(crate::proto::whole_units(self.transfer_block()))
+        self.opts.block.min(self.transfer_block().max(MIN_BLOCK))
     }
 
     fn comparison_sizes(&self) -> Sizes {

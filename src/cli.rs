@@ -317,7 +317,7 @@ pub struct Args {
     #[arg(long)]
     pub numeric_ids: bool,
 
-    /// Block size for comparing files and reusing matching blocks (64K through 64M, in steps of 64K)
+    /// Block size for comparing files and reusing matching blocks (64K through 64M)
     #[arg(short = 'B', long, default_value = "4M", value_name = "SIZE", value_parser = parse_rsync_block_size)]
     pub block_size: u64,
     /// Copy selected files whole; the default for local copies

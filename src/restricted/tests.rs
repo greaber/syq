@@ -16814,3 +16814,52 @@ fn a_failed_in_place_update_keeps_the_old_length_at_a_restricted_receiver() {
         }
     }
 }
+
+/// Two files can report one inode number, as on CephFS with `ino32`. A stage
+/// that would take over the contents of such a file does without them, and
+/// waits for nothing.
+#[test]
+fn a_stage_does_without_a_donor_it_cannot_tell_apart() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    for seeds in [false, true] {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let path = target.join("file");
+        fs::write(&path, vec![7; 2 * UNIT]).unwrap();
+        let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
+        set_hash_block(&mut authority, UNIT as u64);
+        let mut ops = authority.test_ops();
+        let mut request = if seeds {
+            Request::SeedBasis {
+                path: path_bytes(&path),
+                copy_id: [7; 16],
+                len: 2 * UNIT as u64,
+                final_ranges: None,
+                block: UNIT as u64,
+                attempt: 0,
+                clone_final: true,
+            }
+        } else {
+            Request::StageBasis {
+                path: path_bytes(&path),
+                copy_id: [7; 16],
+                len: 2 * UNIT as u64,
+                block: UNIT as u64,
+                allow_final: true,
+                attempt: 0,
+            }
+        };
+        crate::write_gate::INODES_COLLIDE.set(true);
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        crate::write_gate::INODES_COLLIDE.set(false);
+        match response {
+            proto::Response::SeededBasis(basis) => assert!(seeds && basis.hashes.is_empty()),
+            proto::Response::BasisStaged { compare_final } => assert!(!seeds && !compare_final),
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+}

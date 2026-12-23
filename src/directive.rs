@@ -920,7 +920,7 @@ pub(crate) fn copy_operation(
             max_entries,
             max_total_bytes,
             max_file_bytes,
-            hash_block_bytes: args.block_size,
+            hash_block_bytes: crate::proto::whole_units(args.block_size),
             // A ceiling the copy chose (`--resource-limits workers`), not
             // the count a benchmark fixes (`--performance-tuning workers`).
             max_connections: u16::try_from(

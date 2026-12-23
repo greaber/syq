@@ -206,8 +206,8 @@ files you have, but the server still chooses what it sends: false contents, any
 names, symlinks to anywhere, and, if you copy permissions, programs anyone may
 run. Don't run or load any of it unseen.
 
-Syq gives out hashes only of whole 64 KiB blocks, and of what remains at the end
-of a file, so that a server cannot read a file piece by piece. A file under
+Syq gives out hashes only of blocks of 64 KiB or more, and of what remains at the
+end of a file, so that a server cannot read a file piece by piece. A file under
 64 KiB has a single hash.
 
 Uploading to a server you don't trust shows it the files you upload, and which

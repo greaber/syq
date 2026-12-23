@@ -118,6 +118,13 @@ impl Length {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Every file this thread asks about has one inode number, as two files
+    /// can on CephFS with `ino32`.
+    pub(crate) static INODES_COLLIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The length of `file`, whose metadata is `known` if that was read already.
 pub(crate) fn length_of(file: &File, known: Option<&std::fs::Metadata>) -> io::Result<Arc<Length>> {
     static LENGTHS: OnceLock<Mutex<ByInode<Length>>> = OnceLock::new();
@@ -125,6 +132,8 @@ pub(crate) fn length_of(file: &File, known: Option<&std::fs::Metadata>) -> io::R
         Some(known) => (known.dev(), known.ino()),
         None => file.metadata().map(|now| (now.dev(), now.ino()))?,
     };
+    #[cfg(test)]
+    let key = if INODES_COLLIDE.get() { (0, 0) } else { key };
     Ok(LENGTHS
         .get_or_init(|| Mutex::new(ByInode::new()))
         .lock()

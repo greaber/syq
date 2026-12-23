@@ -1116,27 +1116,31 @@ impl FsOps {
     }
 
     /// The length of `file`, for a receiver with such a sender.
-    fn guarded_length(&self, file: &File) -> io::Result<Option<Arc<crate::write_gate::Length>>> {
+    fn guarded_length(
+        &self,
+        file: &File,
+        known: Option<&fs::Metadata>,
+    ) -> io::Result<Option<Arc<crate::write_gate::Length>>> {
         self.whole_unit_writes
-            .then(|| crate::write_gate::length_of(file, None))
+            .then(|| crate::write_gate::length_of(file, known))
             .transpose()
     }
 
     /// What `read` finds in the last bytes of `file`, short of a whole unit,
-    /// which end at `end`. `None` if the file, `len` bytes long when that was
-    /// last read, does not end there: they are the start of what it holds.
+    /// which end at `end`. `None` if the file, whose metadata was `known`, does
+    /// not end there: they are the start of what it holds.
     fn read_end<T>(
         &self,
         file: &File,
-        len: u64,
+        known: &fs::Metadata,
         end: u64,
         read: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        let length = self.guarded_length(file)?;
+        let length = self.guarded_length(file, Some(known))?;
         let _alone = length.as_ref().map(|length| length.alone());
         let len = match length {
             Some(_) => file.metadata()?.len(),
-            None => len,
+            None => known.len(),
         };
         (len == end).then(read).transpose()
     }

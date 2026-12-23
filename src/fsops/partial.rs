@@ -1511,12 +1511,22 @@ impl FsOps {
         };
         // Neither the donor nor the stage changes while the stage takes the
         // donor's contents over.
-        let donor_length = match &input {
-            Some(donor) => self.guarded_length(donor)?,
+        let stage_length = self.guarded_length(&output, None)?;
+        let mut donor_length = match &input {
+            Some(donor) => self.guarded_length(donor, None)?,
             None => None,
         };
+        if let (Some(donor), Some(stage)) = (&donor_length, &stage_length) {
+            if Arc::ptr_eq(donor, stage) {
+                // Where inode numbers can collide, these two cannot be held
+                // apart. The stage does without the donor.
+                donor_length = None;
+                input = None;
+                selected_final = None;
+                final_donor = false;
+            }
+        }
         let _donor = donor_length.as_ref().map(|length| length.alone());
-        let stage_length = self.guarded_length(&output)?;
         let mut seeding = stage_length.as_ref().map(|length| length.alone());
         // How long the older contents are that the stage takes or holds, and
         // how much of them it may keep.
@@ -2998,7 +3008,7 @@ impl FsOps {
         }
         let whole = len / block * block;
         let mut hashes = self.hash_blocks_of(file, off, block, whole)?;
-        let length = self.guarded_length(file)?;
+        let length = self.guarded_length(file, None)?;
         let _alone = length.as_ref().map(|length| length.alone());
         if file.metadata()?.len() == off + len {
             hashes.extend(self.hash_blocks_of(file, off + whole, block, len - whole)?);
@@ -3111,7 +3121,7 @@ impl FsOps {
                         Ok(())
                     };
                     if ends_short(n as u64, block) {
-                        self.read_end(&file, metadata.len(), end, read)?;
+                        self.read_end(&file, &metadata, end, read)?;
                     } else {
                         read()?;
                     }
@@ -3154,8 +3164,8 @@ impl FsOps {
                     .operation
                     .span(crate::transfer_observations::Stage::SourceRead);
                 if ends_short(n as u64, block) {
-                    let len = file.metadata()?.len();
-                    self.read_end(&file, len, end, || Ok(file.read_exact_at(bytes, pos)?))?
+                    let known = file.metadata()?;
+                    self.read_end(&file, &known, end, || Ok(file.read_exact_at(bytes, pos)?))?
                         .context("invalid hash window")?;
                 } else {
                     file.read_exact_at(bytes, pos)?;
@@ -3783,7 +3793,7 @@ impl FsOps {
             require_open_target_known(&current, &target.label, condition)?;
             check_written_file(&target.root, Some(current.dev()), &file, &target.label)?;
             if !created {
-                let length = self.guarded_length(&file)?;
+                let length = self.guarded_length(&file, Some(&current))?;
                 let mut declared = length.as_ref().map(|length| length.alone());
                 if let Some(declared) = &mut declared {
                     **declared = held.declared;

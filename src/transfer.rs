@@ -3558,7 +3558,6 @@ fn run_transfer(
     if args.native.interface == Interface::NativeCp {
         crate::destination::prepare(&mut args)?;
     }
-    let block = args.block_size;
     args.transfer
         .tuning_options
         .unwrap_or_default()
@@ -3787,6 +3786,15 @@ fn run_transfer(
         );
     }
 
+    // An approval or grant names whole units, as a restricted receiver takes
+    // (`proto::MIN_HASH_BLOCK_BYTES`).
+    let restricted = args.receiver.restricted_grant.is_some()
+        || matches!(&src_ep, Endpoint::Remote(spec) if spec.restricted_grant.is_some());
+    let block = if restricted {
+        crate::proto::whole_units(args.block_size)
+    } else {
+        args.block_size
+    };
     let mut opts = Opts {
         source_base: args
             .native

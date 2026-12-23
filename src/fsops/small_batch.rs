@@ -808,9 +808,10 @@ impl FsOps {
         debug_assert_eq!(bytes.len().div_ceil(block as usize), expected.len());
         let len = bytes.len() as u64;
         let held = if ends_short(len, block) {
-            let now = file.metadata()?.len();
+            let known = file.metadata()?;
             let read = || self.observed_basis_read(file, off, bytes);
-            self.read_end(file, now, off + len, read)?.unwrap_or(false)
+            self.read_end(file, &known, off + len, read)?
+                .unwrap_or(false)
         } else {
             self.observed_basis_read(file, off, bytes)?
         };
@@ -1085,8 +1086,7 @@ impl FsOps {
                 }
                 let mut read = || self.observed_basis_read(&file, off, &mut buffer[..len]);
                 let held = if off + len as u64 == end && ends_short(end, block) {
-                    self.read_end(&file, fingerprint.len, end, read)?
-                        .unwrap_or(false)
+                    self.read_end(&file, &metadata, end, read)?.unwrap_or(false)
                 } else {
                     read()?
                 };
@@ -1431,7 +1431,7 @@ impl FsOps {
         let writing = self
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
-        let length = self.guarded_length(file)?;
+        let length = self.guarded_length(file, None)?;
         let mut declared = length.as_ref().map(|length| length.alone());
         if let Some(declared) = &mut declared {
             **declared = patch.len;
@@ -1719,7 +1719,7 @@ impl FsOps {
             let target = self.writeback_target(stage);
             // Another connection that knows the stage's name and updates it
             // in place waits while it takes old contents.
-            let length = self.guarded_length(&stage.file)?;
+            let length = self.guarded_length(&stage.file, None)?;
             let taking = || length.as_ref().map(|length| length.alone());
             // Preserve a whole-file offload on NFS. The copy still accounts
             // for writes if it needs the client's buffered path instead.
