@@ -2195,6 +2195,10 @@ struct NativeRmCommand {
     /// meanwhile. Anything else ends the removal without removing.
     #[arg(long, hide = true, value_name = "FD", conflicts_with_all = ["dry_run", "results", "results_fd"])]
     move_fd: Option<i32>,
+    /// Internal, for `syq mv`: the most S3 requests at once, as the copy's
+    /// settings allow.
+    #[arg(long, hide = true, value_name = "N")]
+    move_requests: Option<std::num::NonZeroUsize>,
 }
 
 #[derive(Parser, Debug)]
@@ -3541,7 +3545,7 @@ struct NativeFindCommand {
     #[arg(
         long = "performance-tuning",
         value_name = "KEY=VALUE,...",
-        long_help = "Fix the number of simultaneous S3 listing requests, normally 32: s3-requests=N, 1..256 (larger values count as 256). s3-requests=1 lists a prefix with one request at a time, which a policy that allows listing only the prefix itself needs. Leave it unset unless you are investigating a performance problem."
+        long_help = "Fix the number of simultaneous S3 requests, normally automatic: s3-requests=N, 1..256 (larger values count as 256). Listing requests and those for the metadata or tags of single objects share it. s3-requests=1 lists a prefix with one request at a time, which a policy that allows listing only the prefix itself needs. Leave it unset unless you are investigating a performance problem."
     )]
     performance_tuning: Vec<String>,
     /// Remote shell command (default: ssh)
@@ -3801,6 +3805,12 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
         }
     }
     args.native.move_fd = parsed.move_fd;
+    if parsed.move_requests.is_some() {
+        args.transfer.resource_limits = Some(crate::advanced::ResourceLimits {
+            s3_requests: parsed.move_requests.map(Into::into),
+            ..Default::default()
+        });
+    }
     Ok(args)
 }
 

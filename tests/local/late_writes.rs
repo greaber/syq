@@ -112,10 +112,22 @@ fn late_close_preserves_local_staged_copies() {
 }
 
 #[test]
-fn late_close_preserves_remote_staged_copies() {
-    for route in ["push-tcp", "push-ssh", "pull-tcp", "pull-ssh", "relay"] {
+fn late_close_preserves_pushed_staged_copies() {
+    for route in ["push-tcp", "push-ssh"] {
         late_close_preserves_staged_copy(route);
     }
+}
+
+#[test]
+fn late_close_preserves_pulled_staged_copies() {
+    for route in ["pull-tcp", "pull-ssh"] {
+        late_close_preserves_staged_copy(route);
+    }
+}
+
+#[test]
+fn late_close_preserves_relayed_staged_copies() {
+    late_close_preserves_staged_copy("relay");
 }
 
 fn retry_before_source_removal(args: &[&str]) {
@@ -162,7 +174,9 @@ fn retry_before_source_removal(args: &[&str]) {
 
 #[test]
 fn mv_repairs_a_partial_copy_before_removing_the_source() {
-    retry_before_source_removal(&["mv", "src/file", "--as", "dst/file"]);
+    // Merging the directories copies the file; moved by itself, it would be
+    // renamed over the partial copy.
+    retry_before_source_removal(&["mv", "src", "--as", "dst"]);
 }
 
 #[test]

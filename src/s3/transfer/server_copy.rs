@@ -122,27 +122,6 @@ pub(super) fn copy_destination_key(job: &Download) -> std::borrow::Cow<'_, str> 
     }
 }
 
-fn encoded_source(bucket: &str, object: &Object) -> String {
-    fn encode(value: &str) -> String {
-        let mut out = String::new();
-        for byte in value.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                out.push(byte as char);
-            } else {
-                use std::fmt::Write;
-                write!(out, "%{byte:02X}").unwrap();
-            }
-        }
-        out
-    }
-    let mut source = format!("{}/{}", encode(bucket), encode(&object.key));
-    if let Some(version) = &object.version {
-        source.push_str("?versionId=");
-        source.push_str(&encode(version));
-    }
-    source
-}
-
 // Prefix ranges include their trailing slash; exact marker objects are exact
 // keys too. Ordered lookups avoid comparing every source with every target.
 pub(super) fn check_overlap(sources: &[(String, bool)], targets: &[(String, bool)]) -> Result<()> {
@@ -782,7 +761,9 @@ impl Engine {
                 old_head,
                 Desired {
                     head: desired_head,
-                    tags: selected_tags,
+                    // Backblaze B2 refuses a header for tags, even an empty
+                    // one. No object there has any.
+                    tags: selected_tags.filter(|_| !self.options.is_backblaze()),
                 },
                 self.part_size(source.size),
                 self.copy_request_limit(source.size),
@@ -891,7 +872,11 @@ impl Engine {
         let mut request = Unsigned::new("PUT", key)
             .header(
                 "x-amz-copy-source",
-                &encoded_source(self.options.route.source_bucket().unwrap(), source),
+                &super::super::metadata_copy::copy_source(
+                    self.options.route.source_bucket().unwrap(),
+                    &source.key,
+                    source.version.as_deref(),
+                ),
             )
             .header("x-amz-copy-source-if-match", &source.etag)
             .header(
@@ -1120,6 +1105,10 @@ impl Engine {
             .await
             .context("read explicitly selected S3 tags")?
             .tag_set;
+        anyhow::ensure!(
+            destination || tags.is_empty() || !self.options.is_backblaze(),
+            "Backblaze B2 does not store object tags; copy without --copy-metadata=tags"
+        );
         tags.sort_by(|a, b| a.key().cmp(b.key()).then_with(|| a.value().cmp(b.value())));
         Ok(tags)
     }

@@ -18,6 +18,8 @@ mod tests;
 struct Spec {
     files: usize,
     sizes: Vec<u64>,
+    // No file replaces another.
+    new: bool,
     ssh: bool,
     setup_us: u64,
     setup_gap_us: u64,
@@ -73,14 +75,30 @@ impl Spec {
     }
 
     fn update(&self) -> bool {
-        !self.ssh && self.files >= 512 && self.sizes.iter().all(|&size| size <= 64 << 10)
+        !self.new && !self.ssh && self.files >= 512 && self.small()
+    }
+
+    fn small(&self) -> bool {
+        self.sizes.iter().all(|&size| size <= 64 << 10)
+    }
+
+    // Whether slow reads can stop after a while (Sched::read_portion). They
+    // do in automatic copies.
+    fn portions(&self) -> bool {
+        self.new && !self.ssh && self.small()
     }
 
     // Mirror StartRule for a local replacement, including the discontinuity:
-    // below the streaming threshold a replacement gets the full start.
+    // below the streaming threshold a replacement gets the full start, unless
+    // an earlier copy taught more than it has files for.
     fn start(&self, visible: usize, target: usize, learned: bool) -> usize {
-        if self.files < 512 {
-            return target;
+        if self.files < 512 && !self.new {
+            let most = if learned {
+                self.files.max(START_LOCAL)
+            } else {
+                target
+            };
+            return target.min(most);
         }
         let group = if learned && self.update() { 64 } else { 128 };
         target.min(
@@ -150,6 +168,8 @@ impl Pool {
 
 struct Group {
     start: u64,
+    // Bytes and files that the copy had delivered by then.
+    delivered: (u64, u64),
     first: usize,
     next: usize,
     end: usize,
@@ -164,6 +184,8 @@ struct Worker {
     writes: VecDeque<Group>,
     files: usize,
     bytes: u64,
+    // Files that a read got through in one portion (WorkBudget::portion).
+    portion: usize,
 }
 
 impl Worker {
@@ -239,10 +261,19 @@ struct Transfer {
     next_setup: u64,
     busy: usize,
     visible: usize,
-    claimed: usize,
+    // Files nobody has claimed yet, with what slow reads handed back first.
+    queue: VecDeque<std::ops::Range<usize>>,
+    queued: usize,
     scan_request: usize,
-    batch_start: bool,
+    // The most workers that slow reads can restore.
+    batch_start: usize,
     slow_since: Option<u64>,
+    portions: bool,
+    // Slow reads of new files (Sched::note_slow_read): when the first one
+    // began, what was delivered by then, and when the latest one ended.
+    slow_portion: Option<(u64, (u64, u64), u64)>,
+    // The driver has not looked since the first one (Inner::unseen_slow_reads).
+    unseen_slow_read: bool,
     read: Pool,
     write: Pool,
     published: usize,
@@ -281,7 +312,13 @@ impl Transfer {
             })
             .collect();
         Self {
-            batch_start: spec.update(),
+            batch_start: if spec.portions() {
+                target.min(16)
+            } else if spec.update() {
+                target
+            } else {
+                0
+            },
             read: Pool::new(spec.read_slots),
             write: Pool::new(spec.write_slots),
             spec,
@@ -295,9 +332,13 @@ impl Transfer {
             next_setup: 0,
             busy: 0,
             visible,
-            claimed: 0,
+            queue: std::iter::once(0..visible).collect(),
+            queued: visible,
             scan_request: 0,
             slow_since: None,
+            portions: false,
+            slow_portion: None,
+            unseen_slow_read: false,
             published: 0,
             outstanding: 0,
             delivered: 0,
@@ -326,7 +367,10 @@ impl Transfer {
     }
 
     fn scan(&mut self) {
-        self.visible = (self.visible + 512).min(self.spec.files);
+        let found = self.visible..(self.visible + 512).min(self.spec.files);
+        self.visible = found.end;
+        self.queued += found.len();
+        self.queue.push_back(found);
         self.scan_request =
             self.spec
                 .start(self.visible, self.target, self.outcome.learned.is_some());
@@ -345,7 +389,7 @@ impl Transfer {
         if worker.writes.is_empty() && worker.guard.take().is_some() {
             self.busy -= 1;
         }
-        if !gate.allowed(id) || self.claimed == self.visible {
+        if !gate.allowed(id) || self.queued == 0 {
             if worker.guard.is_none() && id >= gate.keep_target.load(Relaxed) {
                 gate.mark_absent(id);
                 self.open -= 1;
@@ -364,30 +408,39 @@ impl Transfer {
         if worker.files == 0 {
             worker.files = if self.slow_since.is_some() { 1 } else { 64 };
             worker.bytes = 64 << 10;
+            worker.portion = 64;
         }
         // Unissued groups remain globally stealable. Do not count issued
         // reads or in-flight writes as jobs an additional worker could take.
         let peers = gate.active().saturating_sub(self.busy).max(1);
-        let share = (self.visible - self.claimed).div_ceil(peers);
-        let first = self.claimed;
+        let share = self.queued.div_ceil(peers);
+        let files = self.queue.front_mut().unwrap();
+        let first = files.start;
         let mut bytes = 0;
-        for i in first..first + worker.files.min(share) {
+        let most = worker.files.min(worker.portion).min(share);
+        for i in first..(first + most).min(files.end) {
             let size = self.spec.size(i);
             if i != first && bytes + size > worker.bytes {
                 break;
             }
             bytes += size;
-            self.claimed += 1;
+            files.start += 1;
         }
+        let end = files.start;
+        if files.start == files.end {
+            self.queue.pop_front();
+        }
+        self.queued -= end - first;
         if worker.guard.is_none() {
             worker.guard = Some(gate.work(id));
             self.busy += 1;
         }
         worker.reading = Some(Group {
             start: self.now,
+            delivered: (self.outcome.bytes, self.delivered as u64),
             first,
             next: first,
-            end: self.claimed,
+            end,
             bytes,
         });
         self.read.waiting.push_back(id);
@@ -467,9 +520,35 @@ impl Transfer {
     }
 
     fn read_file(&mut self, gate: &Arc<Gate>, id: usize) {
+        let mut handed_back = false;
         let worker = &mut self.workers[id];
         let group = worker.reading.as_mut().unwrap();
         group.next += 1;
+        if self.portions && self.now - group.start >= 25_000 {
+            worker.portion = group.next - group.first;
+            if group.next < group.end {
+                let rest = group.next..group.end;
+                group.end = group.next;
+                group.bytes = self.spec.bytes(group.end) - self.spec.bytes(group.first);
+                self.queued += rest.len();
+                self.queue.push_front(rest);
+                handed_back = true;
+            }
+            if group.end - group.first <= 8 {
+                let first = (group.start, group.delivered);
+                let (since, delivered) = self.slow_portion.map_or(first, |slow| (slow.0, slow.1));
+                self.unseen_slow_read |= self.slow_portion.is_none();
+                self.slow_portion = Some((since, delivered, self.now));
+            }
+        }
+        if group.next == group.end {
+            let took = self.now - group.start;
+            if took < 12_500 {
+                worker.portion = (2 * worker.portion).min(64);
+            } else if took < 25_000 {
+                worker.portion = (worker.portion + 1).min(64);
+            }
+        }
         if group.next < group.end {
             self.read.waiting.push_back(id);
             self.fill(Side::Read);
@@ -483,6 +562,12 @@ impl Transfer {
         if worker.writes.len() == 1 {
             self.write.waiting.push_back(id);
             self.fill(Side::Write);
+        }
+        if handed_back {
+            // They wake idle workers (Sched::return_unread).
+            for id in 0..gate.active() {
+                self.dispatch(gate, id);
+            }
         }
         self.dispatch(gate, id);
     }
@@ -593,7 +678,12 @@ impl Transfer {
                 Event::Delivered(Side::Read, id) => self.read_file(gate, id),
                 Event::Delivered(Side::Write, id) => self.write_file(gate, id),
             }
+            // The first slow read wakes the driver too, once the scan is done.
+            if self.visible == self.spec.files && self.unseen_slow_read && until != u64::MAX {
+                break;
+            }
         }
+        self.unseen_slow_read &= self.visible < self.spec.files;
         self.set_clock(gate);
     }
 

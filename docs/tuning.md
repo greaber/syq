@@ -46,6 +46,11 @@ A [bandwidth limit](resource-limits.md#bandwidth) can reduce `request-size`
 for local copies and filesystem descriptor copies. It caps the setting at
 one eighth of the per-second rate, with a minimum of 512 bytes.
 
+Syq adds workers while that makes a copy clearly faster. When it copies
+new small files from slow storage, such as a network mount, to a disk of
+the same machine, it can go from a few workers to 256 within a second or
+two.
+
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow
 receivers, use `--resource-limits workers=N`. Manual transfer settings
@@ -70,10 +75,15 @@ syq cp data --to s3://backups --into archive \
   --performance-tuning s3-objects=4,s3-parts-per-object=8,s3-requests=16
 ```
 
-The request count includes checks for whether an object needs copying.
+The request count includes checks for whether an object needs copying. It also
+limits how many of the sources you name, on the command line or in a mapping,
+syq looks up at once. Listing a directory takes at most 32 requests at a time.
+Where syq lists the sources before it copies, a lower count lowers that too.
 Other metadata requests count only for individual objects in copies between
-buckets. Each request in flight has an HTTP/1.1 connection of its own, also
-with services that offer HTTP/2. Idle connections don't count.
+buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
+the count, both to list the sources and to delete them. Each request in flight
+has an HTTP/1.1 connection of its own, also with services that offer HTTP/2.
+Idle connections don't count.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
@@ -129,13 +139,20 @@ Removal and pruning adjust their concurrency automatically. To fix it, use
 `s3-requests=N` for S3 removal; in a copy, `s3-requests` also applies to S3
 pruning. Filesystem pruning always tunes its own workers.
 
+S3 removal looks up all the objects and prefixes you select before it removes
+anything. `s3-requests=N` also sets how many of those requests run at a time,
+and with `s3-requests=1` syq lists each prefix without splitting it.
+
 ## Listing
 
-`syq find` and `syq ls` send up to 32 S3 listing requests at a time. Use
-`--performance-tuning s3-requests=N` to change that (1–256; larger values
-count as 256); per-object HEAD requests are not affected. With `s3-requests=1`,
-`syq find` without a depth lists one request at a time without splitting the
-prefix; see [Listing large prefixes](object-storage.md#listing-large-prefixes).
+`syq find` and `syq ls` send up to 32 S3 listing requests at a time. Where they
+also need [the metadata or tags of each object](object-storage.md#list-objects), they
+adjust the number of those requests as they run, as copies do. To fix the
+number of requests of both kinds together, use
+`--performance-tuning s3-requests=N` (1–256; larger values count as 256). With
+`s3-requests=1`, `syq find` without a depth lists one request at a time without
+splitting the prefix; see
+[Listing large prefixes](object-storage.md#listing-large-prefixes).
 Filesystem listings have no tuning keys.
 
 ## Remembered connection counts

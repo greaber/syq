@@ -696,6 +696,8 @@ pub struct FsOps {
     /// since `take_finalize_repeated`.
     finalize_repeated: bool,
     comparison_window: Option<ComparisonWindow>,
+    /// How long the next small-file read may take (`Conn::limit_small_read`).
+    pub(crate) small_read_limit: Option<std::time::Duration>,
     /// Scratch space for range reads and block comparisons on this connection.
     /// A served range can give its allocation back once sent (`reuse_read_buffer`).
     read_buffer: Option<Vec<u8>>,
@@ -1117,6 +1119,7 @@ impl FsOps {
             stage_connection: stages::new_connection(),
             finalize_repeated: false,
             comparison_window: None,
+            small_read_limit: None,
             read_buffer: None,
             compress_ranges: false,
             fixed_wide_mode_devices: HashMap::new(),
