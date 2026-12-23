@@ -4073,30 +4073,34 @@ fn a_file_taken_again_early_leaves_no_worker_behind() {
 }
 
 #[test]
-fn unread_files_of_a_batch_wake_a_worker_once_there_is_room() {
-    for leaves in [true, false] {
-        let sched = spread_over(&[("a", 8)], true);
-        let Some(Item::File(first)) = sched.try_next() else {
-            panic!("expected a file")
-        };
-        let place = sched.in_directory(first);
-        let mut batch = vec![first];
-        batch.extend(sched.take_small_near(first, 4096, 7, 1 << 20));
-        sched.begin_fast_batch(1, 8);
-        sched.mark_fast(7);
-        let files = batch.into_iter().map(|idx| (4096, idx)).collect();
-        let _shared = sched.share_fast_groups(files, [0..4, 4..8].into());
-        let peer = sched.clone();
-        let waiting = std::thread::spawn(move || matches!(peer.next(), Item::File(_)));
-        while sched.inner.lock().unwrap().waiting_workers == 0 {
+fn unread_files_of_a_batch_wake_workers_once_there_is_room() {
+    for leave in [true, false] {
+        let sched = spread_over(&[("a", 3), ("b", 2)], false);
+        let taken = std::iter::from_fn(|| enter(&sched));
+        let mut inside: Vec<_> = taken.map(|(_, place)| place).collect();
+        // One worker has read the first of its files. Another is in each
+        // directory of the others.
+        let files = [0, 1, 3].map(|idx| (4096, idx)).to_vec();
+        inside.retain(|place| [2, 4].contains(&place.file));
+        sched.begin_fast_batch(1, 3);
+        sched.mark_fast(2);
+        let _shared = sched.share_fast_groups(files, [0..1, 1..2, 2..3].into());
+        let held = Duration::from_secs(1);
+        sched.note_directory_turns(8, held, held);
+        let waiting = [(); 2].map(|()| {
+            let peer = sched.clone();
+            std::thread::spawn(move || matches!(peer.next(), Item::File(_)))
+        });
+        while sched.inner.lock().unwrap().waiting_workers < 2 {
             std::thread::yield_now();
         }
-        if leaves {
-            drop(place);
+        if leave {
+            drop(inside);
         } else {
-            sched.note_directory_turns(8, Duration::from_secs(9), Duration::from_secs(1));
+            // There is room for a second worker in each.
+            sched.note_directory_turns(8, 2 * held, held / 8);
         }
-        assert!(waiting.join().unwrap());
+        assert!(waiting.into_iter().all(|worker| worker.join().unwrap()));
     }
 }
 
