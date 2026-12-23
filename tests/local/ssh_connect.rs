@@ -23,7 +23,8 @@ if arguments[0] == '-G':
         print('proxyusefdpass yes')
     if '-S' in arguments:
         print('controlpath', arguments[arguments.index('-S') + 1])
-        print('controlmaster', 'true' if 'ControlMaster=yes' in arguments else 'auto')
+        master = 'ControlMaster=yes' in arguments or '-M' in arguments
+        print('controlmaster', 'true' if master else 'auto')
     print('''{config}
 hostname 127.0.0.1
 port {port}
@@ -37,7 +38,10 @@ tcpkeepalive true
 connectionattempts 1
 connecttimeout none''')
     sys.exit()
+if arguments[0] == '-V' or '-O' in arguments:
+    sys.exit()
 log = open(os.environ['FAKE_RSH_LOG'], 'a')
+receives = ['to receive'] if '-R' in arguments else []
 if commands:
     assert arguments[:3] == ['-o', 'ProxyUseFdpass=yes', '-o'], arguments
     if 'FAKE_NO_FETCH' in os.environ:
@@ -58,9 +62,12 @@ if commands:
     assert helper.wait() == 0
     connection = socket.socket(fileno=descriptors[0])
     nodelay = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
-    print('syq connected to', connection.getpeername()[1], 'nodelay', nodelay, file=log, flush=True)
+    print('syq connected to', connection.getpeername()[1], 'nodelay', nodelay, *receives, file=log, flush=True)
 else:
     print('ssh connects', file=log, flush=True)
+if '-R' in arguments:
+    os.write(1, b'\0\0\0\7"Ready"')
+    signal.pause()
 os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
 "#
         )
@@ -285,6 +292,66 @@ fn an_ssh_session_uses_such_a_connection() {
     let (output, log) = session(&[]);
     says_what_the_command_does(&output);
     assert_eq!(log, ["ssh connects"]);
+}
+
+/// The stand-in is no server, so the provider fails after the login.
+#[test]
+fn the_login_to_an_authorization_provider_uses_such_a_connection() {
+    let t = Tmp::new();
+    let (_server, port) = listen();
+    fake_ssh(&t, port, "user alice");
+    fs::create_dir_all(t.runtime()).unwrap();
+    let _off = PersistenceOff(&t);
+    let log = |set: &[(&str, &str)]| {
+        let output = syq(&t)
+            .args(["ssh", "--auth-from", "provider", "server"])
+            .envs(set.iter().copied())
+            .run()
+            .unwrap();
+        assert!(!output.status.success());
+        let log = logged(&t);
+        let _ = fs::remove_file(t.path("rsh.log"));
+        log
+    };
+    assert_eq!(log(&[]), [format!("syq connected to {port} nodelay True")]);
+    let plain = log(&[("FAKE_NO_FETCH", "1")]);
+    assert_eq!(plain, ["ssh gets no connection", "ssh connects"]);
+}
+
+#[test]
+fn a_receiving_connection_is_such_a_connection() {
+    let t = Tmp::new();
+    let (_server, port) = listen();
+    fake_ssh(&t, port, "");
+    fs::create_dir_all(t.runtime()).unwrap();
+    fs::create_dir_all(t.path("root")).unwrap();
+    let _off = PersistenceOff(&t);
+    let persist = |arguments: &[&str]| {
+        let output = syq(&t).arg("persist").args(arguments).run().unwrap();
+        assert_output_ok(&output);
+    };
+    persist(&["on"]);
+    let root = t.s("root");
+    persist(&[
+        "receive",
+        "on",
+        "--notify",
+        "off",
+        "--root",
+        &root,
+        "--all-connections",
+    ]);
+    persist(&[
+        "connect",
+        "server",
+        "--timeout",
+        "20",
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+    ]);
+    let log = logged(&t);
+    let receiving = format!("syq connected to {port} nodelay True to receive");
+    assert!(log.contains(&receiving), "{log:?}");
 }
 
 #[cfg(target_os = "linux")]

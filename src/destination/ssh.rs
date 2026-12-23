@@ -206,6 +206,7 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
         // A newly created native master also inherits redirected stderr. Do
         // not let it keep the caller's outer SSH connection or pipeline open.
         leaves_master: control.is_some(),
+        output: std::process::Stdio::inherit,
     };
     foreground::run_login(&mut command, login, || false)
 }

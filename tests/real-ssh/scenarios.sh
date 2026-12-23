@@ -287,6 +287,8 @@ receive_on_laptop() {
     syq persist receive remove "$(hostname)"
     syq persist receive wait source --timeout 30
     ssh source 'syq persist destinations wait laptop --timeout 30'
+    # syq made the TCP connection for the login that stays up.
+    pgrep -f '/ssh .*--ssh-connect .* -R ' >/dev/null
 }
 
 # continue_after_forward_copies
