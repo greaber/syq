@@ -2591,6 +2591,7 @@ impl FsOps {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
             Request::ScanFiles(_) => bail!("file scans require a source session"),
+            Request::Scans { .. } => bail!("several scans are mapped one by one"),
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
                 for path in paths {

@@ -365,6 +365,96 @@ impl<'a> PruneWalk<'a> {
     }
 }
 
+/// A walk beneath one destination directory that the sources map onto.
+struct DeleteWalk<'a> {
+    root: PathBytes,
+    /// The other such directories inside it. They have walks of their own.
+    nested: Vec<PathBytes>,
+    walk: PruneWalk<'a>,
+    /// Destination directories that hold an ignored path, so must stay.
+    protected: std::collections::HashSet<PathBytes>,
+    /// Each walk warning with the directory its walk started from.
+    warnings: Vec<(PathBytes, crate::proto::ScanWarning)>,
+}
+
+impl<'a> DeleteWalk<'a> {
+    fn new(root: &PathBytes, roots: &[PathBytes], walk: PruneWalk<'a>) -> Self {
+        Self {
+            root: root.clone(),
+            nested: roots_inside(roots, root),
+            walk,
+            protected: Default::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Take in what is beneath `base`, the root or a directory in it, and keep
+    /// the times of the directories that the sources have too, if `times` are
+    /// needed.
+    fn scan(
+        &mut self,
+        dst: &mut dyn Conn,
+        base: &PathBytes,
+        ignore: &[String],
+        mut times: Option<&mut std::collections::HashMap<PathBytes, DirectoryTime>>,
+    ) -> Result<()> {
+        let Self {
+            root,
+            nested,
+            walk,
+            protected,
+            warnings,
+        } = self;
+        let prefix = base
+            .get(root.len()..)
+            .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest).to_vec())
+            .unwrap_or_default();
+        dst.scan(
+            base,
+            None,
+            false,
+            ignore,
+            true,
+            &mut |batch: Vec<Entry>| {
+                for mut entry in batch {
+                    if base != root {
+                        // Its own entry came from the walk above.
+                        if entry.path.is_empty() {
+                            continue;
+                        }
+                        entry.path = join(&prefix, &entry.path);
+                    }
+                    if let Some(times) = times.as_mut().filter(|_| entry.kind == Kind::Dir) {
+                        let path = join(root, &entry.path);
+                        if walk.seen.get(&path) == Some(&Claim::Dir) {
+                            times.insert(
+                                path,
+                                DirectoryTime {
+                                    dev: entry.dev,
+                                    ino: entry.ino,
+                                    mtime: entry.mtime(),
+                                },
+                            );
+                        }
+                    }
+                    walk.push(entry, root, nested);
+                }
+                Ok(())
+            },
+            &mut |paths: Vec<PathBytes>| {
+                for p in paths {
+                    // Every ancestor of an ignored path is protected.
+                    let p = join(&prefix, &p);
+                    protected.extend(ancestor_prefixes(&p).map(|prefix| join(root, prefix)));
+                }
+                Ok(())
+            },
+            &mut |w| warnings.push((base.clone(), w)),
+        )?;
+        Ok(())
+    }
+}
+
 pub(super) fn lookup_prune_aliases(
     conn: &mut dyn Conn,
     walk: &PruneWalk<'_>,
@@ -1599,7 +1689,7 @@ impl Planner<'_> {
                         if queue_scans && index >= queued_until && !overlaps.contains(rel) {
                             let scans = current.subtrees[index..]
                                 .iter()
-                                .take(crate::server::REQUEST_QUEUE)
+                                .take(crate::proto::MAX_SCANS)
                                 .take_while(|path| !overlaps.contains(**path))
                                 .map(|path| {
                                     Ok((join(src_root, path), state.source_base.join(path)?))
@@ -5604,97 +5694,67 @@ impl Planner<'_> {
         });
         // Destination-only directories a removal may find without access.
         let mut access_candidates = Vec::new();
-        for root in roots.clone() {
-            // Every root is walked with its own --ignore anchoring. A root nested in
-            // this one (`syq rsync --delete a b/ dst`: dst/a inside dst) is left to
-            // its own walk, so its patterns apply and nothing is deleted twice.
-            let nested = roots_inside(&roots, &root);
-            // Not there yet (a dry run into a new destination): nothing to delete.
-            if stat_one(&mut *self.dst, &root, false)?.is_none() {
+        // --delete-excluded: walk without the patterns, so ignored paths
+        // are ordinary unclaimed extras (and nothing is protected).
+        let ignore = if self.opts.delete_excluded {
+            Vec::new()
+        } else {
+            self.opts.ignore.clone()
+        };
+        // A native copy that may widen directories enters owned
+        // destination-only directories it cannot list, then walks beneath
+        // them; rsync leaves them unlisted, as rsync does. Anchored ignore
+        // patterns apply from the root, so with those the whole root is
+        // walked again instead.
+        let enter =
+            self.opts.widen_dirs == crate::cli::WidenDirs::All && self.opts.widens_inside_copy();
+        let subtrees = ignore
+            .iter()
+            .all(|pattern| ignore_pattern_is_unanchored(pattern));
+        // Every root is walked with its own --ignore anchoring. A root nested in
+        // another one (`syq rsync --delete a b/ dst`: dst/a inside dst) is left
+        // to its own walk, so its patterns apply and nothing is deleted twice.
+        // Many roots are looked up and walked in a few requests.
+        let mut walks = std::collections::VecDeque::new();
+        let mut windows = roots.chunks(crate::proto::MAX_SCANS);
+        loop {
+            if walks.is_empty() {
+                let Some(window) = windows.next() else {
+                    break;
+                };
+                // Not there yet (a dry run into a new destination): nothing to delete.
+                let found = stat_many(&mut *self.dst, window.to_vec(), false)?;
+                let there = window
+                    .iter()
+                    .zip(found)
+                    .filter(|(_, entry)| entry.is_some());
+                let there: Vec<_> = there.map(|(root, _)| root).collect();
+                self.dst.queue_destination_scans(
+                    there.iter().copied().cloned().collect(),
+                    &ignore,
+                    true,
+                )?;
+                for root in there {
+                    let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
+                    let mut walk = DeleteWalk::new(root, &roots, walk);
+                    let times = save_times.then_some(&mut *original_times);
+                    walk.scan(&mut *self.dst, root, &ignore, times)?;
+                    if !enter && walk.walk.entries.is_empty() {
+                        // Only candidates need them, and no more will come.
+                        walk.walk.unmatched = Default::default();
+                    }
+                    walks.push_back(walk);
+                }
                 continue;
             }
-            // --delete-excluded: walk without the patterns, so ignored paths
-            // are ordinary unclaimed extras (and nothing is protected).
-            let ignore = if self.opts.delete_excluded {
-                Vec::new()
-            } else {
-                self.opts.ignore.clone()
-            };
+            let mut found_beneath = walks.pop_front().expect("checked above");
+            let root = found_beneath.root.clone();
             let mut found = Deletes::default();
             let mut partial_parents = std::collections::HashMap::new();
             let mut alias_parents = std::collections::HashSet::new();
-            // A native copy that may widen directories enters owned
-            // destination-only directories it cannot list, then walks beneath
-            // them; rsync leaves them unlisted, as rsync does. Anchored ignore
-            // patterns apply from the root, so with those the whole root is
-            // walked again instead.
-            let enter = self.opts.widen_dirs == crate::cli::WidenDirs::All
-                && self.opts.widens_inside_copy();
-            let subtrees = ignore
-                .iter()
-                .all(|pattern| ignore_pattern_is_unanchored(pattern));
             let mut attempted = std::collections::HashSet::new();
-            let mut walk = PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
-            // Destination directories that hold an ignored path, so must stay.
-            let mut protected: std::collections::HashSet<PathBytes> =
-                std::collections::HashSet::new();
-            // Each walk warning with the directory its walk started from.
-            let mut warnings: Vec<(PathBytes, crate::proto::ScanWarning)> = Vec::new();
-            let mut bases = vec![root.clone()];
-            loop {
-                for base in std::mem::take(&mut bases) {
-                    let prefix = base
-                        .get(root.len()..)
-                        .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest).to_vec())
-                        .unwrap_or_default();
-                    self.dst.scan(
-                        &base,
-                        None,
-                        false,
-                        &ignore,
-                        true,
-                        &mut |batch: Vec<Entry>| {
-                            for mut entry in batch {
-                                if base != root {
-                                    // Its own entry came from the walk above.
-                                    if entry.path.is_empty() {
-                                        continue;
-                                    }
-                                    entry.path = join(&prefix, &entry.path);
-                                }
-                                if save_times && entry.kind == Kind::Dir {
-                                    let path = join(&root, &entry.path);
-                                    if walk.seen.get(&path) == Some(&Claim::Dir) {
-                                        original_times.insert(
-                                            path,
-                                            DirectoryTime {
-                                                dev: entry.dev,
-                                                ino: entry.ino,
-                                                mtime: entry.mtime(),
-                                            },
-                                        );
-                                    }
-                                }
-                                walk.push(entry, &root, &nested);
-                            }
-                            Ok(())
-                        },
-                        &mut |paths: Vec<PathBytes>| {
-                            for p in paths {
-                                // Every ancestor of an ignored path is protected.
-                                let p = join(&prefix, &p);
-                                protected.extend(
-                                    ancestor_prefixes(&p).map(|prefix| join(&root, prefix)),
-                                );
-                            }
-                            Ok(())
-                        },
-                        &mut |w| warnings.push((base.clone(), w)),
-                    )?;
-                }
-                if !enter || warnings.is_empty() {
-                    break;
-                }
+            while enter && !found_beneath.warnings.is_empty() {
+                let DeleteWalk { walk, warnings, .. } = &mut found_beneath;
                 // Shielded entries stay; nothing beneath them is entered.
                 walk.finish_scan(&root);
                 // Entering a directory takes owner read and search.
@@ -5726,7 +5786,7 @@ impl Planner<'_> {
                     .into_iter()
                     .filter(|path| self.directory_restorations.contains_key(path))
                     .collect();
-                if subtrees {
+                let bases = if subtrees {
                     // Walking beneath them again answers their warnings.
                     warnings.retain(|(base, warning)| {
                         !warning.path.as_ref().is_some_and(|path| {
@@ -5736,14 +5796,24 @@ impl Planner<'_> {
                             })
                         })
                     });
-                    bases = widened;
+                    widened
                 } else {
-                    walk = PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
-                    protected.clear();
-                    warnings.clear();
-                    bases = vec![root.clone()];
+                    let walk =
+                        PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
+                    found_beneath = DeleteWalk::new(&root, &roots, walk);
+                    vec![root.clone()]
+                };
+                for base in bases {
+                    let times = save_times.then_some(&mut *original_times);
+                    found_beneath.scan(&mut *self.dst, &base, &ignore, times)?;
                 }
             }
+            let DeleteWalk {
+                mut walk,
+                protected,
+                warnings,
+                ..
+            } = found_beneath;
             // Only `all` enters a destination-only directory pruning cannot
             // read, so one the receiving account owns names that mode.
             let unlisted: std::collections::HashMap<&[u8], &Entry> =

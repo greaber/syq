@@ -4653,6 +4653,7 @@ impl FsOps {
             | Request::Hello { .. }
             | Request::Scan { .. }
             | Request::ScanFiles(_)
+            | Request::Scans { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::ReadTree(_)

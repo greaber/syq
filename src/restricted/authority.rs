@@ -3501,6 +3501,7 @@ impl RestrictedAuthority {
             Request::ScanFiles(_) => {
                 bail!("source references are not valid on a restricted destination");
             }
+            Request::Scans { .. } => bail!("several scans are authorized one by one"),
             Request::Scan {
                 root,
                 source,

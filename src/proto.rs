@@ -1195,6 +1195,8 @@ pub type Request = WireRequest<Payload>;
 
 /// Maximum number of exact regular files in one scan request.
 pub(crate) const MAX_FILE_SCANS: usize = 64;
+/// Maximum number of roots in one scan request.
+pub(crate) const MAX_SCANS: usize = 64;
 
 // The writer and borrowed receiver view share one enum and field order.
 
@@ -1799,6 +1801,14 @@ pub enum WireRequest<Data> {
     /// Scan exact registered regular files in order. Each has the usual
     /// ScanBatch and ScanDone replies. The first error ends the request.
     ScanFiles(Vec<RegisteredPath>),
+    /// `Scan` several roots with the same patterns, one after the other and
+    /// without following them. Each has the replies of a scan of its own. The
+    /// first error ends the request.
+    Scans {
+        roots: Vec<(PathBytes, Option<RegisteredPath>)>,
+        ignore: Vec<String>,
+        report_ignored: bool,
+    },
     /// Like TrySnapshot, on the local receiver only. Keep the other
     /// candidates of this group open, starting a new group at `first`.
     /// PublishSnapshot consumes a candidate by its rooted destination.
@@ -2070,6 +2080,7 @@ impl Request {
             self,
             Request::ConfigureTransferHashing(_)
                 | Request::ScanFiles(_)
+                | Request::Scans { .. }
                 | Request::ReadTree(_)
                 | Request::TcpListen { .. }
                 | Request::CreateSendBudget { .. }

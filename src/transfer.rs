@@ -6452,8 +6452,7 @@ fn run_transfer(
                 break;
             }
         } else if source_index >= queued_until && (file_scans || sibling_scans) {
-            // Take the longer window. A directory between short runs of
-            // siblings still fits in the ordinary four-scan pipeline.
+            // Take the longer window.
             let files = if file_scans {
                 (source_index..srcs.len())
                     .take(MAX_FILE_SCANS)
@@ -6463,7 +6462,7 @@ fn run_transfer(
                 0
             };
             let siblings = if sibling_scans {
-                crate::server::REQUEST_QUEUE.min(srcs.len() - source_index)
+                MAX_SCANS.min(srcs.len() - source_index)
             } else {
                 0
             };
@@ -7616,12 +7615,9 @@ fn fits_file_batch(source: &Location, root: &RegisteredSourceRoot, limit: usize)
             <= SOURCE_BATCH_PATH_BYTES / limit
 }
 
-/// A held regular file cannot fail its selector type check. Its stat
-/// either verifies that same leaf or returns an endpoint error, and the
-/// helper reports the first such error in argument order. Other selectors
-/// can fail validation on the client before a later endpoint error, so
-/// keep their separate replies. On this machine those take no round trips, so
-/// look them all up together, and again one by one if any fails.
+/// Look the sources up together, and again one by one if any fails: the first
+/// problem in argument order can be one that only shows once the entry is
+/// known, as with a selector for another type.
 fn stat_native_selectors<'a>(
     conn: &mut dyn Conn,
     mut sources: &'a [Location],
@@ -7638,40 +7634,29 @@ fn stat_native_selectors<'a>(
     } else {
         crate::fsops::SERIAL_STAT_LIMIT
     };
-    const DEPTH: usize = crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH;
     let batch = args.native.interface == Interface::NativeCp
         && (local || !opts.dst_remote && !opts.restricted_source)
         && !opts.inode_preservation.any()
         && !args.follows_native_source_paths()
-        && (local || sources.len() > DEPTH)
         && sources.len() == roots.len();
     if !batch {
         return stat_registered_sources(conn, sources, roots, args, visit);
     }
     while !sources.is_empty() {
-        let files = sources
+        let mut bytes = 0;
+        let fitting = sources
             .iter()
             .zip(roots)
             .take(most)
             .take_while(|(source, root)| {
-                let file = matches!(
-                    source.selection,
-                    SourceSelection::Named | SourceSelection::NamedNoFollow | SourceSelection::File
-                );
-                local || file && fits_file_batch(source, root, most)
-            })
-            .count();
-        // Keep a full window of individual replies around other selectors.
-        // Finish it before starting the next batch of regular files.
-        let window = files.max(DEPTH.min(sources.len()));
+                bytes += source_request_bytes(&source.path, Some(&root.selection));
+                bytes <= SOURCE_BATCH_PATH_BYTES
+            });
+        let window = fitting.count().max(1);
         let (group, rest) = sources.split_at(window);
         let (registered, rest_roots) = roots.split_at(window);
         sources = rest;
         roots = rest_roots;
-        if files < window {
-            stat_registered_sources(conn, group, registered, args, &mut visit)?;
-            continue;
-        }
         let entries = stat_many_registered(
             conn,
             group.iter().map(|source| source.path.clone()).collect(),
@@ -7683,11 +7668,10 @@ fn stat_native_selectors<'a>(
             ),
             false,
         );
-        if local && entries.is_err() {
+        let Ok(entries) = entries else {
             stat_registered_sources(conn, group, registered, args, &mut visit)?;
             continue;
-        }
-        let entries = entries?;
+        };
         anyhow::ensure!(
             entries.len() == group.len(),
             "stat reply count {} does not match request count {}",

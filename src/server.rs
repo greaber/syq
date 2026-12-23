@@ -1387,6 +1387,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         socket: telemetry_socket,
         source_authority: source_authority.clone(),
         destination_results: authority.clone(),
+        refused: false,
     };
 
     // A restricted receiver holds each streamed patch to its grant across
@@ -1399,16 +1400,27 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // What `NativeRemoveListing` requests have named for the next
     // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
+    // What is left of a `Scans` request, which comes before the next one.
+    let mut scans = std::collections::VecDeque::new();
     loop {
-        let waiting = server_actor.span(crate::transfer_observations::Stage::RequestWait);
-        let queued = match reader.recv() {
-            Ok(Ok(req)) => req,
-            Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => break,
+        if std::mem::take(&mut w.refused) {
+            scans.clear();
+        }
+        let (mut req, mut request_hold) = match scans.pop_front() {
+            Some(scan) => (scan, None),
+            None => {
+                let waiting = server_actor.span(crate::transfer_observations::Stage::RequestWait);
+                let queued = match reader.recv() {
+                    Ok(Ok(req)) => req,
+                    Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => break,
+                };
+                drop(waiting);
+                let (req, hold) = queued.into_parts();
+                (req, Some(hold))
+            }
         };
-        drop(waiting);
-        let (mut req, mut request_hold) = queued.into_parts();
         // A connection with a streamed patch open carries nothing else
         // until the patch ends; closing the connection abandons it.
         if (ops.patch_stream_open()
@@ -1433,6 +1445,29 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             w.write_msg(&Response::Err(
                 "request is not valid on a source worker".into(),
             ))?;
+            continue;
+        }
+        if let Request::Scans {
+            roots,
+            ignore,
+            report_ignored,
+        } = req
+        {
+            // Each is then authorized and answered like any other scan.
+            if !(1..=MAX_SCANS).contains(&roots.len()) {
+                w.write_msg(&Response::Err("invalid scan batch".into()))?;
+                continue;
+            }
+            scans = roots
+                .into_iter()
+                .map(|(root, source)| Request::Scan {
+                    root,
+                    source,
+                    follow_root: false,
+                    ignore: ignore.clone(),
+                    report_ignored,
+                })
+                .collect();
             continue;
         }
         if let Some(source) = &source_permit {
@@ -1543,7 +1578,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // The stream lasts until the client's Stop, which arrives on
                 // this connection: holding this request's decompression room
                 // until then could leave that Stop waiting for it.
-                request_hold.release_expansion();
+                if let Some(hold) = &mut request_hold {
+                    hold.release_expansion();
+                }
                 // An ordinary control connection serves a small copy's one
                 // worker, whose file may have grown since it was planned.
                 let ordinary_control =
@@ -2535,6 +2572,8 @@ struct ObservedWriter<W: Write> {
     source_authority: Option<Arc<crate::restricted::source::SourceAuthority>>,
     /// A restricted receiver's results go out ahead of any response.
     destination_results: Option<Arc<crate::restricted::RestrictedAuthority>>,
+    /// The request being answered got an error.
+    refused: bool,
 }
 impl<W: Write> ObservedWriter<W> {
     /// Run a native removal, limited to `listed` when given, and send its
@@ -2685,6 +2724,7 @@ impl<W: Write> ObservedWriter<W> {
     /// Check a response the source authority must allow, and send the
     /// periodic transport statistics before it.
     fn prepare_write(&mut self, response: &Response) -> std::io::Result<()> {
+        self.refused |= matches!(response, Response::Err(_));
         if let Some(authority) = &self.source_authority {
             if let Err(error) = authority.check_response(response) {
                 self.inner.write_msg(&Response::Err(format!("{error:#}")))?;
