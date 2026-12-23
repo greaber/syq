@@ -1,6 +1,6 @@
 //! Merge two byte-ordered entry streams. An error on either side takes
 //! precedence over any differences already emitted.
-use super::endpoint::{window_rows, REMOTE_WINDOW};
+use super::endpoint::window_rows;
 use super::reading::{Asker, Digests, Entries, Reading};
 use super::{batches, Entry, Value};
 use crate::s3::compare::{Answer, Details};
@@ -284,15 +284,18 @@ pub(super) fn compare(
     let mut digests = [left.digests, right.digests];
     let entries = [left.entries, right.entries];
     let askers = [left.asker, right.asker];
+    // As many files as a scan sends ahead, or this, rather than its window, would
+    // bound what is compared in a round trip.
+    let rows = |asker: &Asker| match asker {
+        Asker::Files(requests) => window_rows(requests.window),
+        Asker::Known | Asker::Objects(_) => 0,
+    };
     let objects = askers
         .iter()
         .any(|asker| matches!(asker, Asker::Objects(_)));
-    let ahead = if objects {
-        AHEAD
-    } else {
-        // Or this, rather than the window of a helper, would bound what is
-        // compared in a round trip.
-        window_rows(REMOTE_WINDOW)
+    let ahead = match askers.iter().map(rows).max() {
+        Some(rows) if !objects => rows.max(AHEAD),
+        _ => AHEAD,
     };
     std::thread::scope(|scope| {
         let (send, mut found) = batches::channel(ahead);
@@ -459,7 +462,8 @@ mod tests {
     /// are asked for meanwhile, however the entries come.
     #[test]
     fn a_whole_window_of_files_is_asked_for_ahead() {
-        use super::super::{reading::Requests, reading::Source, File, HashAlgorithm};
+        use super::super::{endpoint::REMOTE_WINDOW, reading::Requests, reading::Source};
+        use super::super::{File, HashAlgorithm};
         use std::sync::mpsc;
         const FILES: usize = 60_000;
         let tree = || {
@@ -483,7 +487,7 @@ mod tests {
             rows.blocking_send(Ok(None)).unwrap();
             let reading = Reading {
                 entries: Entries::new(Source::Scan(receive, None)),
-                asker: Asker::Files(Requests::new(want)),
+                asker: Asker::Files(Requests::new(want, REMOTE_WINDOW)),
                 digests: Some(Digests::new(digests, HashAlgorithm::Blake3)),
                 wanted: None,
             };

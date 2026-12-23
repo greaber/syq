@@ -1251,8 +1251,8 @@ impl RemoteConn {
         })
     }
 
-    /// Give the connection up after a failure. Its peer may neither read nor
-    /// answer any more, so nothing waits for that.
+    /// Give the connection up after a failure, without waiting for an answer. Its
+    /// peer may neither read nor answer any more.
     fn abandon(&mut self) {
         self.dead = true;
         // The watchers may signal the child too.

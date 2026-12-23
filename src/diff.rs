@@ -138,10 +138,10 @@ impl Operand {
         };
         // Digests come behind rows on one connection, so nothing may keep it
         // from being read. The scan itself then bounds the rows.
-        let (on_request, room) = match hashes {
+        let (window, room) = match hashes {
             // Each batch has a row, and then there is the end.
-            Hashes::OnRequest(window) => (true, endpoint::window_rows(window) + 1),
-            Hashes::None | Hashes::All => (false, 4),
+            Hashes::OnRequest(window) => (Some(window), endpoint::window_rows(window) + 1),
+            Hashes::None | Hashes::All => (None, 4),
         };
         let (send, receive) = tokio::sync::mpsc::channel(room);
         let (questions, asked) = crate::s3::compare::questions();
@@ -168,15 +168,15 @@ impl Operand {
             })?;
         let asker = if s3 {
             Asker::Objects(questions)
-        } else if on_request {
-            Asker::Files(reading::Requests::new(want))
+        } else if let Some(window) = window {
+            Asker::Files(reading::Requests::new(want, window))
         } else {
             Asker::Known
         };
         Ok(Reading {
             entries: Entries::new(Source::Scan(receive, Some(task))),
             asker,
-            digests: on_request.then(|| Digests::new(digests, algorithm)),
+            digests: window.map(|_| Digests::new(digests, algorithm)),
             wanted: Some(wanted),
         })
     }

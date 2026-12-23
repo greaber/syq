@@ -142,12 +142,17 @@ const DECISIONS: usize = 1000;
 pub(super) struct Requests {
     send: Sender<Vec<bool>>,
     decided: Vec<bool>,
+    /// What the scan sends ahead of them.
+    pub(super) window: usize,
 }
 
 impl Requests {
-    pub(super) fn new(send: Sender<Vec<bool>>) -> Self {
-        let decided = Vec::new();
-        Self { send, decided }
+    pub(super) fn new(send: Sender<Vec<bool>>, window: usize) -> Self {
+        Self {
+            send,
+            decided: Vec::new(),
+            window,
+        }
     }
     pub(super) fn decide(&mut self, wanted: bool) {
         self.decided.push(wanted);

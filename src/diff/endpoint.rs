@@ -245,6 +245,28 @@ fn rows_size(entries: &[Entry]) -> usize {
     entries.iter().map(|entry| entry.size_hint() + 1).sum()
 }
 
+/// Divide `entries` so that no piece takes more than `size` as rows, unless it is
+/// just one.
+fn pieces(entries: Vec<Entry>, size: usize) -> Vec<Vec<Entry>> {
+    if rows_size(&entries) <= size {
+        return vec![entries];
+    }
+    let mut pieces: Vec<Vec<Entry>> = Vec::new();
+    let mut left = 0;
+    for entry in entries {
+        let takes = rows_size(std::slice::from_ref(&entry));
+        match pieces.last_mut() {
+            Some(piece) if takes <= left => piece.push(entry),
+            _ => {
+                pieces.push(vec![entry]);
+                left = size;
+            }
+        }
+        left = left.saturating_sub(takes);
+    }
+    pieces
+}
+
 /// The rows that the reader has yet to decide about, and what those take that it
 /// has not received everything for.
 struct Undecided {
@@ -350,9 +372,13 @@ fn hash_on_request(
         let rows = events.clone();
         part(scope, "syq-compare-walk", queue, &events, move || {
             walk(&mut |entries| {
-                undecided.add(&entries, ended)?;
-                let entries = entries.into_iter().map(|entry| (entry, None));
-                reply(&rows, Reply::Rows(entries.collect()), 0)
+                // Of entries with long paths, not even one batch may fit.
+                for entries in pieces(entries, undecided.window / 4) {
+                    undecided.add(&entries, ended)?;
+                    let entries = entries.into_iter().map(|entry| (entry, None));
+                    reply(&rows, Reply::Rows(entries.collect()), 0)?;
+                }
+                Ok(())
             })?;
             reply(&rows, Reply::Rows(Vec::new()), 0)
         })?;
@@ -920,6 +946,8 @@ mod tests {
         let mut entries = VecDeque::new();
         let mut complete = false;
         let decided = &Mutex::new(VecDeque::new());
+        // Both ends have to count alike.
+        let ahead = &Mutex::new(super::super::filesystem::Ahead::default());
         let asked = &AtomicUsize::new(0);
         let mut wants = move |wait| {
             if complete && entries.is_empty() {
@@ -944,19 +972,23 @@ mod tests {
                 }
                 ask
             };
-            Ok(Wanted::Rows(entries.drain(..).map(ask).collect()))
+            let wanted = entries.drain(..).map(ask).collect::<Vec<_>>();
+            ahead.lock().unwrap().decided(&wanted);
+            Ok(Wanted::Rows(wanted))
         };
         let mut hashed = Vec::new();
         read(&ops, &tree, &|| false, &mut wants, &mut |reply| {
             match reply {
                 Reply::Rows(rows) if rows.is_empty() => tell.send(None)?,
                 Reply::Rows(rows) => {
+                    ahead.lock().unwrap().sent(&rows, window)?;
                     for (entry, digest) in rows {
                         assert!(digest.is_none());
                         tell.send(Some(entry))?;
                     }
                 }
                 Reply::Digests(digests) => {
+                    ahead.lock().unwrap().hashed(digests.len())?;
                     for digest in digests {
                         let path = decided.lock().unwrap().pop_front().unwrap();
                         hashed.push((path, digest));
@@ -988,11 +1020,22 @@ mod tests {
             let digits = std::str::from_utf8(&path[1..]).unwrap();
             digits.parse().unwrap()
         };
-        for patience in [1, 700, usize::MAX] {
-            let (_, hashed) = on_request(root.path(), LOCAL_WINDOW, patience, |path| {
-                number(path) % 3 != 0
-            })
-            .unwrap();
+        for (window, patience) in [
+            (LOCAL_WINDOW, 1),
+            (LOCAL_WINDOW, 700),
+            (LOCAL_WINDOW, usize::MAX),
+            // Far less than a batch of the walk.
+            (10_000, 1),
+            (1, 1),
+        ] {
+            let wanted = |path: &[u8]| number(path) % 3 != 0;
+            let read = on_request(root.path(), window, patience, wanted);
+            if window == 1 {
+                // Not even one entry fits, which no real window comes near.
+                assert!(read.is_err());
+                continue;
+            }
+            let (_, hashed) = read.unwrap();
             assert_eq!(hashed.len(), 2000);
             assert!(hashed.is_sorted_by(|a, b| a.0 < b.0));
             for (path, digest) in hashed {

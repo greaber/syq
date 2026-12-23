@@ -20,7 +20,7 @@ pub(super) struct Requests<'a> {
 /// What a helper has sent ahead. Nothing here keeps it waiting, so it must keep
 /// to its window and to what it was asked for.
 #[derive(Default)]
-struct Ahead {
+pub(super) struct Ahead {
     /// The sizes of the rows without a decision, and their sum.
     rows: VecDeque<usize>,
     size: usize,
@@ -29,17 +29,17 @@ struct Ahead {
 }
 
 impl Ahead {
-    fn sent(&mut self, rows: &[Row], window: usize) -> Result<()> {
+    pub(super) fn sent(&mut self, rows: &[Row], window: usize) -> Result<()> {
         self.rows.extend(rows.iter().map(row_size));
         self.size += rows.iter().map(row_size).sum::<usize>();
         ensure!(self.size <= window, "more entries than may be sent ahead");
         Ok(())
     }
-    fn decided(&mut self, wanted: &[bool]) {
+    pub(super) fn decided(&mut self, wanted: &[bool]) {
         self.size -= self.rows.drain(..wanted.len()).sum::<usize>();
         self.digests += wanted.iter().filter(|wanted| **wanted).count();
     }
-    fn hashed(&mut self, digests: usize) -> Result<()> {
+    pub(super) fn hashed(&mut self, digests: usize) -> Result<()> {
         let left = self.digests.checked_sub(digests).filter(|_| digests > 0);
         self.digests = left.context("not the digests that were asked for")?;
         Ok(())
