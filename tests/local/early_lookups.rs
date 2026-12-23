@@ -108,6 +108,33 @@ fn holds_the_fifth(t: &Tmp) -> bool {
     })
 }
 
+/// A preview asks about each batch once and ahead of its turn, as the copy does,
+/// even if directories are missing.
+#[test]
+fn a_preview_uses_every_lookup_it_sent_early() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    fill(&t.path("src/a"), "f", FILES);
+    fill(&t.path("src/b/deep/er"), "g", FILES);
+    fill(&t.path("src/c/new"), "h", 3);
+    assert_output_ok(&copy(&t, &rsh, &[]));
+    fs::remove_dir_all(t.path("dst/c")).unwrap();
+    fs::remove_file(t.path("dst/b/deep/er/g00007")).unwrap();
+
+    let output = copy(&t, &rsh, &["--dry-run", "-v"]);
+    assert_output_ok(&output);
+    let out = stdout(&output);
+    let listed = |name: &str| out.lines().filter(|line| line.contains(name)).count();
+    assert_eq!(listed("g0"), 1, "{out}");
+    assert_eq!(listed("c/new/h0"), 3, "{out}");
+    let [sent, used, repeated, withdrawn, discarded] = fates(&t);
+    assert!(sent >= 2, "{sent} lookups were sent early");
+    assert_eq!((used, repeated, withdrawn, discarded), (sent, 0, 0, 0));
+    assert_eq!(batch_lookups(&t), sent + 1);
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert!(!lookups.contains("stat "), "{lookups}");
+}
+
 /// An unchanged tree asks about every batch after the first before its
 /// turn, uses each reply, and asks about none twice.
 #[test]

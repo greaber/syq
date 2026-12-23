@@ -7705,6 +7705,66 @@ fn directories_with_unusual_names_share_requests_once_they_exist() {
     assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
 }
 
+/// A preview looks named directories up together, and still lists one after the
+/// other. What it cannot look up it reports, without the rest of that directory.
+#[cfg(debug_assertions)]
+#[test]
+fn a_preview_looks_named_directories_up_together() {
+    for denied in [false, true] {
+        if denied && unsafe { libc::geteuid() } == 0 {
+            continue; // root can look everything up
+        }
+        let t = Tmp::new();
+        let names: Vec<_> = (0..40).map(|i| format!("d{i:02}")).collect();
+        for name in &names {
+            for side in ["src", "dst"] {
+                let file = t.path(&format!("{side}/{name}/sub/deep/file"));
+                write(&file, b"same");
+                set_mtime(&file, 1_600_000_000);
+            }
+        }
+        fs::remove_file(t.path("dst/d05/sub/deep/file")).unwrap();
+        fs::remove_dir_all(t.path("dst/d11/sub")).unwrap();
+        fs::remove_dir_all(t.path("dst/d30")).unwrap();
+        let closed = t.path("dst/d20/sub");
+        if denied {
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let out = confinement_remote_command(&t, false)
+            .args(["-rtni"])
+            .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+            .arg(format!("fake:{}/", t.s("dst")))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .run()
+            .unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(out.status.success(), !denied, "{out:?}");
+        assert_eq!(stderr_of(&out).contains("d20/sub: not inspected"), denied);
+        let listed: Vec<_> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.split_once(' ').map(|(_, path)| path.to_owned()))
+            .filter(|path| path.starts_with('d'))
+            .collect();
+        let new = [
+            "d05/sub/deep/file",
+            "d11/sub/",
+            "d11/sub/deep/",
+            "d11/sub/deep/file",
+            "d30/",
+            "d30/sub/",
+            "d30/sub/deep/",
+            "d30/sub/deep/file",
+        ];
+        assert_eq!(listed, new);
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        let most = if denied { 40 } else { 2 };
+        assert!(destination_lookup_count(&lookups) <= most, "{lookups}");
+        for name in ["d05/sub/deep/file", "d11/sub", "d30"] {
+            assert!(!t.path(&format!("dst/{name}")).exists());
+        }
+    }
+}
+
 /// The answer for all of these directories at once is too large. Fewer are looked
 /// up then, and not all of those that are left each time.
 #[cfg(debug_assertions)]
