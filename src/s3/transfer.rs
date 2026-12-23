@@ -310,7 +310,7 @@ struct UploadState {
 struct UploadedPart {
     etag: String,
     // An upload without request checksums identifies parts by ETag alone,
-    // or by their BLAKE3 hash if it does not know the whole file's.
+    // or by a `PART_HASH` if it does not know the whole file's hash.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     checksum: String,
     length: u64,
@@ -2666,7 +2666,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             // The read goes on if the copy no longer waits for it.
             let _turn = turn;
-            opened.blake3(offset, length, go_on)
+            opened.part_hash(offset, length, go_on)
         })
         .await?
     }
@@ -4723,7 +4723,7 @@ impl Engine {
             dev: m.dev(),
             ino: m.ino(),
             parts: BTreeMap::new(),
-            hash_algorithm: self.args.hashing.algorithm,
+            hash_algorithm: super::file_body::PART_HASH,
         };
         if let Err(error) = file.set_len(object.size) {
             let _ = remove_partial(root, &record);

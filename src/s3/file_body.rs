@@ -18,6 +18,7 @@
 //! A file small enough to keep in memory is read once, into [`Held`]
 //! contents taken from the same pool, which both hash it and send it.
 use super::local::Source;
+use crate::hashing::{Digest, HashAlgorithm, Hasher};
 use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use std::{
@@ -183,32 +184,36 @@ impl Opened {
     }
     /// The hash that a body of `length` bytes from `offset` would leave in its
     /// [`SentHash`].
-    pub fn blake3(
+    pub fn part_hash(
         &self,
         offset: u64,
         length: u64,
         go_on: impl Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<String> {
-        let mut hash = blake3::Hasher::new();
-        self.scan(offset, length, go_on, |bytes| {
-            hash.update(bytes);
-        })?;
+        let mut hash = PART_HASH.hasher();
+        self.scan(offset, length, go_on, |bytes| hash.update(bytes))?;
         self.source.check(&self.file)?;
-        Ok(hash.finalize().to_hex().to_string())
+        Ok(Digest::from_hash(PART_HASH, &hash.finalize()).value)
     }
 }
 
-/// The BLAKE3 hash of what a body has sent, once it handed over its last
-/// bytes. Each request needs its own: the read of an earlier one may go on
-/// after it has failed.
+/// Tells whether a part of a file is still what an earlier run has copied.
+/// That only has to notice accidents, since whoever could forge a part could
+/// as well change the file. So the fastest hash will do. BLAKE3 took about a
+/// third of the time that syq itself needs a processor for in a copy.
+pub(super) const PART_HASH: HashAlgorithm = HashAlgorithm::Xxh3;
+
+/// The hash of what a body has sent, once it handed over its last bytes. Each
+/// request needs its own: the read of an earlier one may go on after it has
+/// failed.
 #[derive(Clone, Default)]
-pub(super) struct SentHash(Arc<Mutex<Option<blake3::Hash>>>);
+pub(super) struct SentHash(Arc<Mutex<Option<String>>>);
 impl SentHash {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<blake3::Hash>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<String>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn get(&self) -> Option<String> {
-        self.slot().map(|hash| hash.to_hex().to_string())
+        self.slot().clone()
     }
 }
 
@@ -372,7 +377,7 @@ impl http_body::Body for HeldBody {
 
 /// Hashes a body's chunks in order, on the threads that read them.
 struct Hashing {
-    state: Box<blake3::Hasher>,
+    state: Hasher,
     result: SentHash,
 }
 type Read = tokio::task::JoinHandle<std::io::Result<(Buffer, Option<Hashing>)>>;
@@ -401,7 +406,7 @@ impl Chunks {
     /// Leave the hash of all chunks in `result`.
     fn hashed(mut self, result: Option<SentHash>) -> Self {
         self.hashing = result.map(|result| Hashing {
-            state: Box::default(),
+            state: PART_HASH.hasher(),
             result,
         });
         self
@@ -479,8 +484,11 @@ impl http_body::Body for Chunks {
         let (buffer, hashing) = result?.map_err(ReadFailure)?;
         self.hashing = hashing;
         self.offset += buffer.len as u64;
-        if let Some(hashing) = self.hashing.as_ref().filter(|_| self.is_end_stream()) {
-            *hashing.result.slot() = Some(hashing.state.finalize());
+        if self.is_end_stream() {
+            if let Some(Hashing { state, result }) = self.hashing.take() {
+                let hash = Digest::from_hash(PART_HASH, &state.finalize());
+                *result.slot() = Some(hash.value);
+            }
         }
         Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_owner(buffer)))))
     }

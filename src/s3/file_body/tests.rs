@@ -93,7 +93,7 @@ async fn a_body_sent_to_its_end_leaves_its_hash() {
     let data = patterned(4 * CHUNK + 300);
     let opened = opened(temp.path(), &data);
     let (offset, length) = (100, 2 * CHUNK + 7);
-    let expected = blake3::hash(&data[offset..][..length]).to_hex().to_string();
+    let expected = Digest::hash_bytes(PART_HASH, &data[offset..][..length]).value;
     let hash = SentHash::default();
     let mut body = body(&opened, offset as u64, length as u64, Some(hash.clone()));
     for sent in [CHUNK, CHUNK, 7] {
@@ -103,7 +103,7 @@ async fn a_body_sent_to_its_end_leaves_its_hash() {
     assert_eq!(hash.get(), Some(expected.clone()));
     // A rerun gets the same from the file, unless it is stopped.
     let read = |go_on: fn() -> anyhow::Result<()>| {
-        let hash = opened.blake3(offset as u64, length as u64, go_on);
+        let hash = opened.part_hash(offset as u64, length as u64, go_on);
         hash.map_err(|e| e.to_string())
     };
     assert_eq!(read(|| Ok(())), Ok(expected));

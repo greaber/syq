@@ -3132,7 +3132,11 @@ fn s3_local_replacement_bytes_do_not_hide_resumed_ranges() {
 #[test]
 fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     for existing in [false, true] {
-        for fault in ["prefix-recovery-all", "prefix-recovery-first"] {
+        for (fault, recorded_by_0_12) in [
+            ("prefix-recovery-all", false),
+            ("prefix-recovery-all", true),
+            ("prefix-recovery-first", false),
+        ] {
             let server = Server::start(fault);
             let temp = crate::test_support::tempdir().unwrap();
             std::fs::create_dir(temp.path().join("download")).unwrap();
@@ -3170,10 +3174,20 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             let mut saved: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
             assert_eq!(saved["parts"].as_object().unwrap().len(), 2);
+            assert_eq!(saved["hash_algorithm"], "xxh3-128");
             if fault == "prefix-recovery-first" {
                 saved["parts"].as_object_mut().unwrap().remove("1").unwrap();
-                std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             }
+            if recorded_by_0_12 {
+                saved["hash_algorithm"] = "blake3".into();
+                let part_size = saved["part_size"].as_u64().unwrap() as usize;
+                for (index, hash) in saved["parts"].as_object_mut().unwrap() {
+                    let start = index.parse::<usize>().unwrap() * part_size;
+                    let part = vec![b'x'; part_size.min(SIZE - start)];
+                    *hash = blake3::hash(&part).to_hex().as_str().into();
+                }
+            }
+            std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             server.requests.store(0, Ordering::Relaxed);
             let retry = server.cp(temp.path(), &args);
             assert!(retry.status.success(), "{fault}: {}", output_text(&retry));
