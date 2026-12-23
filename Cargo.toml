@@ -191,8 +191,8 @@ codegen-units = 4
 debug = 0
 strip = "symbols"
 
-# Fast optimized builds for exploratory local benchmarks when final thin-LTO
-# measurements are not needed yet.
+# Fast optimized builds for multi-edit exploratory local benchmarks when final
+# thin-LTO measurements are not needed yet.
 [profile.release-fast]
 inherits = "release"
 lto = "off"
@@ -240,6 +240,7 @@ crypto-bigint.opt-level = 3
 syq-rooted = { workspace = true, features = ["test-hooks"] }
 syq-tune = { workspace = true, features = ["test-hooks"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+cc = "1"
 tokio = { version = "1", features = ["test-util"] }
 libc.workspace = true
 serde_json.workspace = true
