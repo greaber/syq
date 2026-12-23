@@ -368,6 +368,12 @@ async fn slow_read_recovery_preserves_contents_and_identity() {
 
 #[tokio::test(start_paused = true)]
 async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree() {
+    for key in [None, Some(Key::of(7))] {
+        paired_range_retry(key).await;
+    }
+}
+
+async fn paired_range_retry(key: Option<Key>) {
     let size = SIZE - 13;
     let bytes = data_sized(size);
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -405,7 +411,7 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
     let mut chunks = Vec::new();
     let mut tree = subtrees::Part::new(0, object.size);
     let algorithm = HashAlgorithm::Blake3;
-    let check = PartCheck::new(Some(Key::of(7)), algorithm);
+    let check = PartCheck::new(key, algorithm);
     let (first, second) = engine
         .download_fast_range_into(
             &object,
@@ -427,6 +433,9 @@ async fn paired_range_retry_discards_both_recovery_hashes_and_restarts_the_tree(
         let mut expected = check.again(&sum);
         expected.update(part);
         assert_eq!(sum, expected.finish());
+        if key.is_none() {
+            assert_eq!(sum, Digest::hash_bytes(algorithm, part).value);
+        }
     }
     assert_eq!(
         subtrees::merge(&tree.finish(), object.size),

@@ -3439,7 +3439,10 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
                 std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             }
             if recorded_by_0_12 {
-                saved.as_object_mut().unwrap().remove("part_key");
+                let key = saved.as_object_mut().unwrap().remove("part_key");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(key.is_some(), std::is_x86_feature_detected!("pclmulqdq"));
+                drop(key);
                 let part_size = saved["part_size"].as_u64().unwrap() as usize;
                 for (index, sum) in saved["parts"].as_object_mut().unwrap() {
                     let start = index.parse::<usize>().unwrap() * part_size;

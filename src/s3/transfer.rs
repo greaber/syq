@@ -2881,7 +2881,7 @@ impl Engine {
             let record = UploadState {
                 schema: algorithm.schema(),
                 // Only the parts of a file that was not read before have sums.
-                part_key: Key::random().filter(|_| is_unread(&digest)),
+                part_key: is_unread(&digest).then(Key::random).flatten(),
                 digest,
                 part_size,
                 metadata: metadata.clone(),
@@ -4185,11 +4185,13 @@ impl Engine {
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
-            let (parts, check) = (old.parts.clone(), old.part_check());
+            // Sums with a key stay as they are, and so does the key.
+            record.part_key = old.part_key.or(record.part_key);
+            let (parts, checks) = (old.parts.clone(), (old.part_check(), record.part_check()));
             let downloaded = recorded_bytes(&parts, size, part_size);
             let output = file.try_clone()?;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(&donor, &output, (size, part_size), &parts, check)
+                seed_download_parts(&donor, &output, (size, part_size), &parts, checks)
             })
             .await
             .map_err(anyhow::Error::from)
@@ -4222,11 +4224,8 @@ impl Engine {
                 }
             };
             // Only keep the previous boundaries if verified parts survived.
-            // Then their sums stay as they are, too.
             if !copied.is_empty() {
                 record.part_size = part_size;
-                record.hash_algorithm = old.hash_algorithm;
-                record.part_key = old.part_key.or(record.part_key);
             }
             for (index, hash) in copied {
                 record.parts.insert(index, hash);
@@ -4317,7 +4316,6 @@ impl Engine {
             .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
                 let output = output.clone();
-                let file = file.clone();
                 let record = record.clone();
                 let object = object.clone();
                 let engine = self.clone();
@@ -4343,19 +4341,6 @@ impl Engine {
                     if seeded {
                         self.progress.bytes_unchanged.fetch_add(length, Relaxed);
                         return Ok::<_, anyhow::Error>((index, None));
-                    }
-                    let previous = record.lock().await.parts.get(&index).cloned();
-                    if let Some(hash) = previous {
-                        let f = file.clone();
-                        let (actual, hash) = tokio::task::spawn_blocking(move || {
-                            sum_range(&f, offset, length, part_check.again(&hash))
-                                .map(|sum| (sum, hash))
-                        })
-                        .await??;
-                        if actual == hash {
-                            self.progress.bytes_unchanged.fetch_add(length, Relaxed);
-                            return Ok::<_, anyhow::Error>((index, None));
-                        }
                     }
                     // Hash ranges on more than one executor thread, as
                     // `admission::parallel` does objects.
@@ -5519,24 +5504,12 @@ async fn content_md5(
     tokio::task::spawn_blocking(move || opened.md5(offset, length, go_on)).await?
 }
 
-fn sum_range(file: &File, offset: u64, length: u64, mut sum: PartSum) -> Result<String> {
-    let mut buffer = super::file_body::scratch();
-    let mut done = 0;
-    while done < length {
-        let n = buffer.len().min((length - done) as usize);
-        file.read_exact_at(&mut buffer[..n], offset + done)?;
-        sum.update(&buffer[..n]);
-        done += n as u64;
-    }
-    Ok(sum.finish())
-}
-
 /// The most threads seeding a new partial.
 const SEED_THREADS: usize = 4;
 
 /// Copy into the new partial `output` the parts of an earlier run's partial
-/// `donor` that its record vouches for, and return those parts with their
-/// sums. The donor is only a hint: each part is hashed as the new
+/// `donor` that its record vouches for, and return the sum of each kept part
+/// for the new record. The donor is only a hint: each part is hashed as the new
 /// partial now holds it, in bounded pieces, and one that does not match its
 /// record is not kept, so that a download overwrites it. The donor is cloned
 /// where the filesystem can, and its parts are otherwise copied in the
@@ -5547,7 +5520,7 @@ fn seed_download_parts(
     output: &File,
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
-    check: PartCheck,
+    (recorded, new): (PartCheck, PartCheck),
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
     if let Some(fault) = std::env::var_os("SYQ_TEST_FAIL_DOWNLOAD_SEED") {
@@ -5573,15 +5546,24 @@ fn seed_download_parts(
         if !cloned {
             crate::fsops::copy_donor_range(donor, output, offset, offset + length)?;
         }
-        let mut sum = check.again(hash);
+        let mut sum = recorded.again(hash);
+        let mut converted = (!new.keeps(hash, recorded)).then(|| new.sum());
         let mut done = 0;
         while done < length {
             let piece = (length - done).min(buffer.len() as u64) as usize;
             output.read_exact_at(&mut buffer[..piece], offset + done)?;
             sum.update(&buffer[..piece]);
+            if let Some(converted) = &mut converted {
+                converted.update(&buffer[..piece]);
+            }
             done += piece as u64;
         }
-        Ok((sum.finish() == *hash).then(|| hash.clone()))
+        if sum.finish() != *hash {
+            return Ok(None);
+        }
+        Ok(Some(
+            converted.map_or_else(|| hash.clone(), PartSum::finish),
+        ))
     };
     let mut copied = std::thread::scope(|scope| -> Result<Vec<(u64, String)>> {
         let workers: Vec<_> = (0..threads)
@@ -6063,6 +6045,44 @@ mod tests {
             written,
             serde_json::from_str::<serde_json::Value>(fixture).unwrap()
         );
+    }
+
+    /// But a hash of an algorithm that this run does not use is replaced, and a
+    /// part that changed is left out.
+    #[test]
+    fn a_new_partial_takes_over_the_sums_of_its_parts() {
+        const PART: usize = 1000;
+        let data: Vec<u8> = (0..3 * PART).map(|i| (i % 251) as u8).collect();
+        let dir = crate::test_support::tempdir().unwrap();
+        std::fs::write(dir.path().join("donor"), &data).unwrap();
+        let donor = File::open(dir.path().join("donor")).unwrap();
+        let sum = |mut sum: PartSum, part: usize| {
+            sum.update(&data[part * PART..][..PART]);
+            sum.finish()
+        };
+        let key = Some(Key::of(7));
+        let old = PartCheck::new(key, HashAlgorithm::Xxh3);
+        let keyed = sum(old.again("gmac-1-"), 0);
+        let hash = sum(PartCheck::from(HashAlgorithm::Xxh3).sum(), 1);
+        let changed = sum(PartCheck::from(HashAlgorithm::Xxh3).sum(), 0);
+        let parts = BTreeMap::from([(0, keyed.clone()), (1, hash.clone()), (2, changed)]);
+        let seed = |new: PartCheck| {
+            let output = tempfile::tempfile().unwrap();
+            output.set_len(data.len() as u64).unwrap();
+            let sizes = (data.len() as u64, PART as u64);
+            seed_download_parts(&donor, &output, sizes, &parts, (old, new)).unwrap()
+        };
+        assert_eq!(seed(old), [(0, keyed.clone()), (1, hash.clone())]);
+        for key in [key, None] {
+            let new = PartCheck::new(key, HashAlgorithm::Blake3);
+            let copied = seed(new);
+            let [(0, first), (1, second)] = &copied[..] else {
+                panic!("{copied:?}");
+            };
+            assert_eq!(*first, keyed);
+            assert_ne!(*second, hash);
+            assert_eq!(*second, sum(new.again(second), 1));
+        }
     }
 
     /// `State::add` relies on it.

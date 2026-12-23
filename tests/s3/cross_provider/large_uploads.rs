@@ -181,7 +181,10 @@ fn a_rerun_goes_on_with_parts_that_have_a_hash() {
     let data = contents(0);
     interrupted(temp.path(), &store, &data);
     change_record(temp.path(), |state| {
-        state.as_object_mut().unwrap().remove("part_key");
+        let key = state.as_object_mut().unwrap().remove("part_key");
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(key.is_some(), std::is_x86_feature_detected!("pclmulqdq"));
+        drop(key);
         let parts = state["completed"].as_object_mut().unwrap();
         for (part, data) in parts.values_mut().zip(data.chunks(PART)) {
             part["checksum"] = blake3::hash(data).to_hex().as_str().into();

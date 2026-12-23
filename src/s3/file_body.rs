@@ -225,7 +225,7 @@ impl SentSum {
 /// rather than finish once the source no longer matches what was selected: a
 /// short read, or a changed size or timestamp when the last chunk has been
 /// read. That failure is marked [`super::retry::Permanent`], so the upload is
-/// not retried. A copy that is sent to its end leaves its hash in `hash`.
+/// not retried. A copy that is sent to its end leaves its sum in `hash`.
 pub(super) fn body(
     opened: &Arc<Opened>,
     offset: u64,

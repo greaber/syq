@@ -15,7 +15,8 @@ pub(super) struct Key([u8; 16]);
 impl Key {
     /// None where it would not be used.
     pub fn random() -> Option<Self> {
-        fast().then(random).flatten().map(Self)
+        let number = fast().then(random).flatten()?;
+        Some(Self(number.to_be_bytes()))
     }
     #[cfg(test)]
     pub fn of(byte: u8) -> Self {
@@ -36,10 +37,10 @@ impl TryFrom<String> for Key {
     }
 }
 
-fn random<const N: usize>() -> Option<[u8; N]> {
-    let mut bytes = [0; N];
+fn random() -> Option<u128> {
+    let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).ok()?;
-    Some(bytes)
+    Some(u128::from_be_bytes(bytes))
 }
 
 /// Whether the processor has instructions for a GMAC. BLAKE3 takes less time
@@ -66,21 +67,28 @@ impl From<HashAlgorithm> for PartCheck {
     }
 }
 impl PartCheck {
-    /// Records that 0.12 began have no key. Their parts have a `hash`.
+    /// A record has no key if 0.12 began it, or a processor for which `hash`
+    /// takes less time.
     pub fn new(key: Option<Key>, hash: HashAlgorithm) -> Self {
         Self { key, hash }
     }
     /// The sum of a part that is copied now.
     pub fn sum(self) -> PartSum {
         // Each sum has a nonce of its own, also when a part is copied again.
-        let nonce = self.key.filter(|_| fast()).and_then(|_| random());
-        self.with(nonce)
+        let number = self.key.filter(|_| fast()).and_then(|_| random());
+        self.with(number.map(|number| number >> 32))
     }
-    /// The same kind of sum as `recorded`, to compare a part with it.
+    /// The same kind of sum as `recorded`, only to compare a part with it. That
+    /// takes the same nonce, as when a message is opened.
     pub fn again(self, recorded: &str) -> PartSum {
         self.with(Keyed::nonce(recorded))
     }
-    fn with(self, nonce: Option<[u8; 8]>) -> PartSum {
+    /// Whether this would check a part by the sum that `other` recorded for it
+    /// in the same way.
+    pub fn keeps(self, recorded: &str, other: Self) -> bool {
+        Keyed::nonce(recorded).is_some() || self.hash == other.hash
+    }
+    fn with(self, nonce: Option<u128>) -> PartSum {
         match self.key.zip(nonce) {
             Some((key, nonce)) => PartSum::Keyed(Box::new(Keyed::new(key, nonce))),
             None => PartSum::Hash(self.hash, self.hash.hasher()),
@@ -111,8 +119,10 @@ impl PartSum {
 /// Makes a tag of each piece of a part, and a hash of all tags.
 pub(super) struct Keyed {
     key: LessSafeKey,
-    nonce: [u8; 8],
-    tagged: u32,
+    /// The random nonce of the first piece, of 96 bits. Each piece has the next
+    /// one, which is how NIST SP 800-38D wants it.
+    nonce: u128,
+    tagged: u128,
     /// The beginning of the next piece.
     piece: Vec<u8>,
     tags: blake3::Hasher,
@@ -123,7 +133,7 @@ impl Keyed {
     const PIECE: usize = 16 << 10;
     const NAME: &str = "gmac";
 
-    fn new(Key(key): Key, nonce: [u8; 8]) -> Self {
+    fn new(Key(key): Key, nonce: u128) -> Self {
         let key = UnboundKey::new(&AES_128_GCM, &key).expect("a key of 16 bytes");
         Self {
             key: LessSafeKey::new(key),
@@ -134,11 +144,11 @@ impl Keyed {
         }
     }
     /// The nonce of a sum that this made.
-    fn nonce(sum: &str) -> Option<[u8; 8]> {
+    fn nonce(sum: &str) -> Option<u128> {
         let mut fields = sum.split('-');
         let ours = fields.next() == Some(Self::NAME);
-        let nonce = u64::from_str_radix(fields.next()?, 16).ok();
-        nonce.filter(|_| ours).map(u64::to_be_bytes)
+        let nonce = u128::from_str_radix(fields.next()?, 16).ok();
+        nonce.filter(|nonce| ours && nonce >> 96 == 0)
     }
     fn update(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
@@ -163,8 +173,7 @@ impl Keyed {
     }
     fn tag(&mut self, piece: &[u8]) {
         let mut nonce = [0; 12];
-        nonce[..8].copy_from_slice(&self.nonce);
-        nonce[8..].copy_from_slice(&self.tagged.to_be_bytes());
+        nonce.copy_from_slice(&(self.nonce + self.tagged).to_be_bytes()[4..]);
         self.tagged += 1;
         let nonce = Nonce::assume_unique_for_key(nonce);
         let tag = self
@@ -177,8 +186,8 @@ impl Keyed {
         if !piece.is_empty() {
             self.tag(&piece);
         }
-        let nonce = u64::from_be_bytes(self.nonce);
-        format!("{}-{nonce:016x}-{}", Self::NAME, self.tags.finalize())
+        let tags = self.tags.finalize();
+        format!("{}-{:024x}-{tags}", Self::NAME, self.nonce)
     }
 }
 
@@ -259,6 +268,11 @@ mod tests {
         for recorded in [first, second, whole(plain.sum())] {
             assert_eq!(whole(check.again(&recorded)), recorded);
         }
+        // The next nonce after the last one is the first.
+        let last = format!("{:x}", (1u128 << 96) - 1);
+        let recorded = sum(check, &last, &[&data]);
+        assert_eq!(whole(check.again(&recorded)), recorded);
+        assert_ne!(recorded, sum(check, "0", &[&data]));
         // Without the key, nothing passes.
         let recorded = sum(check, "1", &[&data]);
         assert_ne!(whole(plain.again(&recorded)), recorded);
@@ -268,7 +282,8 @@ mod tests {
     #[test]
     fn sums_and_keys_keep_their_form() {
         let data = data(PIECE + 5);
-        assert_eq!(sum(keyed(KEY), "0123456789abcdef", &[&data]), "gmac-0123456789abcdef-f00d18cd07b0ae26164c71bed3dcf3c108c1932a23fd1543b721ae6fa9efe611");
+        assert_eq!(sum(keyed(KEY), "0123456789abcdef01234567", &[&data]),
+            "gmac-0123456789abcdef01234567-9244167657b96e10eaa515f6bd75ad66a239210ce4c3abad4c8b335834598395");
         let key: Key = serde_json::from_value(KEY.into()).unwrap();
         assert_eq!(serde_json::to_value(key).unwrap(), KEY);
         for text in ["", "00", "+00102030405060708090a0b0c0d0e0f", &KEY[1..]] {

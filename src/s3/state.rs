@@ -487,6 +487,24 @@ mod tests {
             }
         }
     }
+    /// Its directory passes on that everyone may read the files in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nobody_else_can_read_a_record() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let state = State::open_at(temp.path().join("s3"), b"download").unwrap();
+        let allowed = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(temp.path().join("s3"))
+            .status()
+            .unwrap();
+        assert!(allowed.success());
+        state.save(&serde_json::json!({"parts": {}})).unwrap();
+        let record = temp.path().join("s3").join(format!("{}.json", state.name));
+        let record = File::open(record).unwrap();
+        assert!(crate::inode_metadata::staging_acl_is_empty(&record).unwrap());
+    }
+
     #[test]
     fn unavailable_cache_does_not_require_persistence() {
         let temp = crate::test_support::tempdir().unwrap();
