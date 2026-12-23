@@ -1093,8 +1093,14 @@ impl ResultsWriter {
 
     /// Emit caller-built records in order with one write, as `emit_value`
     /// would one by one.
-    pub(crate) fn emit_values(&self, records: Vec<serde_json::Value>) {
+    pub(crate) fn emit_values(&self, mut records: Vec<serde_json::Value>) {
         self.count_relayed(&records);
+        // As in `emit_operation_with`, for what a restricted destination reports.
+        records.retain(|record| {
+            !self.tells_sources
+                || record["type"] != "operation_result"
+                || record["disposition"] != "succeeded"
+        });
         if records.is_empty() || self.dead.load(Relaxed) {
             return;
         }
@@ -1327,7 +1333,8 @@ mod tests {
         }
     }
 
-    /// `syq mv` would only pass over a record of each file that its copy has copied.
+    /// `syq mv` would only pass over a record of each file that its copy has copied,
+    /// or of which a restricted destination says so.
     #[test]
     fn a_moves_copy_writes_no_record_of_each_file() {
         for moves in [false, true] {
@@ -1349,6 +1356,9 @@ mod tests {
                     message: None,
                 });
             }
+            let relayed = ["succeeded", "failed"]
+                .map(|it| serde_json::json!({"type": "operation_result", "disposition": it}));
+            writer.emit_values(relayed.to_vec());
             writer.emit_progress(&ProgressRecord {
                 activity: None,
                 bytes_done: 1,
@@ -1372,11 +1382,16 @@ mod tests {
                 let disposition = record["disposition"].as_str().unwrap_or_default();
                 format!("{} {disposition}", record["type"].as_str().unwrap())
             });
-            let mut expected = vec!["operation_result failed", "result "];
-            if !moves {
-                expected.insert(0, "operation_result succeeded");
-                expected.insert(2, "progress ");
-            }
+            let expected = [
+                (true, "operation_result succeeded"),
+                (false, "operation_result failed"),
+                (true, "operation_result succeeded"),
+                (false, "operation_result failed"),
+                (true, "progress "),
+                (false, "result "),
+            ];
+            let expected = expected.iter().filter(|(unread, _)| !(moves && *unread));
+            let expected: Vec<_> = expected.map(|(_, record)| *record).collect();
             assert_eq!(records.collect::<Vec<_>>(), expected);
         }
     }
