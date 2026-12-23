@@ -1,4 +1,5 @@
 """Loopback HTTP downloads over several connections, from servers with quirks."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -11,7 +12,7 @@ from threading import Condition, Event, Thread
 import time
 
 MIB = 1 << 20
-# Enough for three connections from the start.
+# Enough for several connections from the start.
 SIZE = 24 * MIB
 CONTENT = b''.join(number.to_bytes(4, 'big') * 256 for number in range(SIZE // 1024))
 # Each connection gets this many bytes a second, so that others get a chance.
@@ -141,11 +142,11 @@ class Source(BaseHTTPRequestHandler):
         if name == 'unlabelled':
             del headers['ETag']
         headers['Content-Range'] = f'bytes {first}-{last}/{SIZE}'
-        length = MIB // 2 if name == 'broken' else None
+        length = MIB // 4 if name == 'broken' else None
         if name == 'stalled' and number == 2:
             length = -1
         if name in ('turned', 'dropped'):
-            length = MIB // 4
+            length = (last + 1 - first) // 2
         content = CONTENT[::-1] if self.path in ('/moved/elsewhere', '/queried?id=b') else CONTENT
         return self.send(206, headers, content[first:last + 1], length)
 
@@ -162,7 +163,7 @@ class Source(BaseHTTPRequestHandler):
             # Without saying so.
             self.close_connection = True
         if length is not None:
-            data = data[:length if length >= 0 else MIB // 8]
+            data = data[:length if length >= 0 else len(data) // 2]
         if self.headers['Range'] is None and len(data) > MIB:
             self.wfile.write(data[:MIB])
             data = data[MIB:]
@@ -229,14 +230,15 @@ def check(binary, directory, server):
     assert len(results['limited'][1]) < 40, len(results['limited'][1])
     for name in ('ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong'):
         whole, ranged, _ = results[name]
-        # A redirect takes two requests for each.
-        assert len(whole) == 1 and 1 <= len(ranged) <= 6, (name, len(whole), len(ranged))
-    assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 2)
-    # The first response goes on after its address has expired. If it was done
-    # by then, the download begins anew, but only once.
-    assert sum(path == '/expiring' for path, _, _ in results['expiring'][0]) <= 2, results['expiring']
+        # Each of up to 15 further connections is refused once. A redirect takes two requests.
+        most = 15 * (2 if name in ('moved', 'queried') else 1)
+        assert len(whole) == 1 and 1 <= len(ranged) <= most, (name, len(whole), len(ranged))
+    assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 4)
+    # The first response goes on after its address has expired.
+    assert sum(path == '/expiring' for path, _, _ in results['expiring'][0]) == 1, results['expiring']
     # Slow answers are not asked for again and again.
-    assert len(results['delayed'][1]) < 60, len(results['delayed'][1])
+    asked = Counter(range for _, _, range in results['delayed'][1])
+    assert max(asked.values()) <= 3 and len(asked) < 200, asked
     # The server sent part of a range and then nothing but whole files.
     for name in ('turned', 'dropped'):
         assert len(results[name][0]) == 2, (name, results[name])
