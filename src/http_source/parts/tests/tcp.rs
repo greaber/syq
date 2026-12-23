@@ -15,9 +15,11 @@ struct Link {
     /// Bytes a second, of all connections and of each.
     rate: f64,
     each: f64,
-    /// Whether what `each` would allow in the first second comes at once, as
-    /// nginx sends it.
-    burst: bool,
+    /// The bytes of each response that come before that limit applies. nginx
+    /// sends what the limit allows in the first second at once.
+    burst: f64,
+    /// The share of packets that are lost on the way.
+    loss: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,6 +44,8 @@ struct Connection {
     /// When the current response began, and what it has brought.
     answered: f64,
     sent: f64,
+    /// The packets lost so far, as far as they are not whole ones.
+    lossy: f64,
 }
 impl Connection {
     fn new(state: State) -> Self {
@@ -54,12 +58,13 @@ impl Connection {
             lost: 0.0,
             answered: 0.0,
             sent: 0.0,
+            lossy: 0.0,
         }
     }
     /// Bytes a second that the server allows this connection.
     fn allowed(&self, link: &Link, now: f64) -> f64 {
-        if link.burst && link.each < 1e12 {
-            let until = link.each * (now - self.answered + 1.0);
+        let until = link.burst + link.each * (now - self.answered);
+        if link.burst > 0.0 {
             ((until - self.sent) / STEP).max(0.0)
         } else {
             link.each
@@ -105,7 +110,10 @@ fn step(link: &Link, queue: &mut f64, all: &mut [&mut Connection], now: f64) -> 
         }
         let limited = c.window / round_trip > c.allowed(link, now) * 1.2;
         c.sent += bytes;
-        if full && c.changed + 2.0 * round_trip < now {
+        c.lossy += bytes / SEGMENT * link.loss;
+        let lost = c.lossy >= 1.0;
+        c.lossy -= f64::from(u8::from(lost));
+        if lost || full && c.changed + 2.0 * round_trip < now {
             c.shrink(0.7, now);
         } else if c.doubles && slower && c.window > 16.0 * SEGMENT {
             c.shrink(1.0, now);
@@ -136,7 +144,7 @@ fn single(link: &Link, size: u64) -> f64 {
 }
 
 /// The seconds that `Plan` and `Tuner` take for that, and the bytes that come
-/// twice.
+/// for nothing.
 fn several(link: &Link, size: u64) -> (f64, u64) {
     struct Reader {
         connection: Connection,
@@ -177,14 +185,14 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
     assert!(plan.go_on(&(0..1), start));
     let mut readers = vec![reader(now, true)];
     let mut closed: Vec<Connection> = Vec::new();
-    let (mut twice, mut claims) = (0, Vec::new());
+    let (mut came, mut claims) = (0.0, Vec::new());
     while plan.done < size {
         now += STEP;
         let time = zero + seconds(now);
         assert!(now < 1000.0, "{link:?}, {size} bytes: {plan:?}");
         plan.follow_trial(time);
         if plan.ranged || plan.limit == 1 {
-            tuner.lower(plan.limit, time);
+            tuner.lower(plan.limit, plan.reached, time);
             if plan.running > plan.limit {
                 tuner.postpone(time);
             }
@@ -230,6 +238,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
         closed.retain(|connection| !matches!(connection.state, State::Closed(left) if left < 1.0));
         for (reader, bytes) in readers.iter_mut().zip(brought) {
             reader.buffer += bytes;
+            came += bytes;
             let left = reader.range.end - reader.range.start;
             let filled = (reader.buffer as u64).min(left);
             let wait = if reader.whole { FLUSH } else { POLL };
@@ -245,7 +254,6 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             let (wanted, more) = plan.arrived(reader.id, at..at + filled, reader.whole, time);
             let used: u64 = wanted.iter().map(|range| range.end - range.start).sum();
             plan.done += used;
-            twice += filled - used;
             claims.extend(wanted.into_iter().map(|range| (range.start, range.end)));
             reader.used += used;
             reader.range.start += filled;
@@ -271,6 +279,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             }
             if cut {
                 let lost = reader.connection.window.min(link.each * link.round_trip);
+                came += lost;
                 closed.push(Connection::new(State::Closed(lost)));
                 (reader.connection, reader.new) = (Connection::new(State::Idle), true);
             }
@@ -280,7 +289,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
     claims.sort_unstable();
     assert_eq!((claims[0].0, claims[claims.len() - 1].1), (0, size));
     assert!(claims.windows(2).all(|pair| pair[0].1 == pair[1].0));
-    (now, twice)
+    (now, came as u64 - size)
 }
 
 const SIZES: [u64; 12] = [2, 3, 6, 10, 16, 20, 24, 32, 48, 64, 100, 200];
@@ -304,7 +313,8 @@ impl Comparison {
                 round_trip,
                 rate: rate * 125e3,
                 each: each * 125e3,
-                burst: false,
+                burst: 0.0,
+                loss: 0.0,
             };
             let fills = link.rate <= link.each.min(RECEIVE_WINDOW / round_trip);
             for size in SIZES.map(|size| size * MIB) {
@@ -353,22 +363,48 @@ fn a_link_that_is_too_long_for_one_connection_is_faster_with_several() {
 /// near such a server, or much more than comes later.
 #[test]
 fn a_low_limit_near_the_server_is_overcome() {
-    for (each, burst) in [64e3, 256e3, 512e3, 2e6]
-        .map(|each| [(each, false), (each, true)])
-        .concat()
-    {
+    let each = [64e3, 256e3, 512e3, 2e6];
+    let bursts = each.map(|each| [(each, 0.0), (each, each), (each, 1e6)]);
+    for (each, burst) in bursts.concat() {
         for round_trip in [0.0005, 0.001, 0.005, 0.02] {
             let link = Link {
                 round_trip,
                 rate: 125e6,
                 each,
                 burst,
+                loss: 0.0,
             };
             let (seconds, _) = several(&link, 16 * MIB);
             let share = seconds / single(&link, 16 * MIB);
             let case = format!("{each} bytes a second each, burst {burst}, {round_trip} s");
             assert!(share < 0.3, "{case}: {share:.2}, {seconds:.2} s");
         }
+    }
+}
+
+/// The first connection fills the link at the beginning, so that more seem to
+/// be useless. Then packets are lost, or the server begins to limit it.
+#[test]
+fn a_first_connection_that_becomes_slow_gets_help() {
+    let mib = MIB as f64;
+    for (milliseconds, rate, each, burst, loss, size) in [
+        (20.0, 100.0, 1e6, 0.0, 0.005, 32),
+        (20.0, 100.0, 1e6, 0.0, 0.002, 32),
+        (30.0, 50.0, 1e6, 0.0, 0.005, 20),
+        (30.0, 50.0, 5.0, 1.0, 0.0, 24),
+        (30.0, 100.0, 10.0, 1.0, 0.0, 64),
+        (30.0, 200.0, 20.0, 2.0, 0.0, 100),
+    ] {
+        let link = Link {
+            round_trip: milliseconds / 1e3,
+            rate: rate * 125e3,
+            each: each * 125e3,
+            burst: burst * mib,
+            loss,
+        };
+        let (seconds, _) = several(&link, size * MIB);
+        let share = seconds / single(&link, size * MIB);
+        assert!(share < 0.3, "{link:?}: {share:.2}, {seconds:.2} s");
     }
 }
 

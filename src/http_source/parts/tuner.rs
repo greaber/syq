@@ -13,13 +13,12 @@ const START_FAR: usize = 16;
 /// How long a new connection to such a server takes to be answered. That is
 /// about three round trips over HTTPS, and two over HTTP.
 const FAR: Duration = Duration::from_millis(100);
-/// The shortest time to measure with `MANY` connections. Each of them is seen
-/// to bring something only about once in that time, so that the speed of a few
-/// takes longer to tell.
+/// The shortest time to measure with `MANY` connections, and twice that with
+/// fewer. Each of them is seen to bring something only about once in that time.
 const WINDOW: Duration = Duration::from_millis(100);
 const MANY: usize = 8;
-/// How long to go on with one connection before another is tried again.
-const AGAIN: Duration = Duration::from_secs(3);
+/// A speed below this share of an earlier one shows that things have changed.
+const FALLEN: f64 = 0.7;
 /// The share of their fair speed that further connections have to add. When
 /// something else holds the download back, they add nothing.
 const PAYING: f64 = 0.25;
@@ -28,6 +27,8 @@ const PAYING: f64 = 0.25;
 pub(super) struct Tuner {
     size: u64,
     limit: usize,
+    /// The connections to begin with.
+    start: usize,
     /// The connections that a file of this size can keep busy.
     worth: usize,
     /// How long a new connection takes to be answered.
@@ -38,9 +39,10 @@ pub(super) struct Tuner {
     began: Option<(Instant, u64)>,
     /// The number before the last increase, and its speed.
     before: Option<(usize, f64)>,
-    /// The increase has had one measurement that did not justify it.
+    /// One measurement has spoken against the number.
     doubted: bool,
-    held: Option<Instant>,
+    /// Until when the number stays, and the speed that this was decided at.
+    held: Option<(Instant, f64)>,
 }
 
 impl Tuner {
@@ -50,6 +52,7 @@ impl Tuner {
         Self {
             size,
             limit: start.min(worth),
+            start: start.min(worth),
             worth,
             setup,
             settled: now + setup,
@@ -64,14 +67,13 @@ impl Tuner {
         self.limit
     }
 
-    /// So many connections seem to be enough. Where that is one, another is
-    /// tried after a while, and then for long only if it paid. The first look
-    /// was short, and a server can treat the beginning of a download otherwise.
-    pub fn lower(&mut self, limit: usize, now: Instant) {
+    /// So many connections seem to be enough, since all together only reached
+    /// this `speed`.
+    pub fn lower(&mut self, limit: usize, speed: f64, now: Instant) {
         if limit < self.limit {
             self.limit = limit;
             self.before = None;
-            self.held = (limit == 1).then(|| now + AGAIN);
+            self.held = (limit == 1).then(|| (now + HOLD, speed));
             self.settle(now);
         }
     }
@@ -83,7 +85,7 @@ impl Tuner {
     }
 
     fn window(&self) -> Duration {
-        let few = (MANY / self.limit).max(1) as u32;
+        let few = if self.limit < MANY { 2 } else { 1 };
         (WINDOW * few).max(self.setup * 3 / 2)
     }
 
@@ -132,17 +134,23 @@ impl Tuner {
                 }
                 self.limit = fewer;
                 self.before = None;
-                self.held = Some(now + HOLD);
+                self.held = Some((now + HOLD, slower));
                 return self.settle(now);
             }
             self.before = None;
         }
-        let more = (self.limit * 2).min(self.worth).min(most);
+        // So few were only enough as long as they were that fast. Right after
+        // others were closed, what is still on its way to them slows these down.
+        let fallen = |(_, then)| self.limit < self.start && speed < then * FALLEN;
+        let slow = self.held.is_some_and(fallen);
+        let still = std::mem::replace(&mut self.doubted, slow) && slow;
+        self.held = self.held.filter(|(until, _)| now < *until && !still);
+        let more = (self.limit * 2).max(self.start).min(self.worth).min(most);
         // They have to earn back the time that they take to get up to speed,
         // and to be judged before the last ones finish and the speed falls.
         let time = (self.setup * 12).max(self.window() * 3);
         let soon = left as f64 <= speed * time.as_secs_f64();
-        if more > self.limit && !soon && self.held.is_none_or(|held| now >= held) {
+        if more > self.limit && !soon && self.held.is_none() {
             self.before = Some((self.limit, speed));
             self.limit = more;
             self.settle(now);

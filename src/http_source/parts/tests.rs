@@ -831,6 +831,25 @@ fn connections_that_do_not_pay_are_closed() {
     assert_eq!(tune(1 << 30, 20, MOST, |_| 100e6), [8, 16, 8]);
 }
 
+/// When a few connections seem to be enough, they are until they lose speed.
+#[test]
+fn few_connections_are_kept_while_they_are_fast() {
+    let start = Instant::now();
+    let mut tuner = Tuner::new(1 << 40, Duration::from_millis(20), start);
+    tuner.lower(1, 50e6, start);
+    let (mut done, mut limits) = (0.0, vec![]);
+    for step in 0..900 {
+        let speed = if step < 500 { 40e6 } else { 30e6 };
+        done += speed * 0.01;
+        let now = start + Duration::from_millis(10 * step);
+        limits.push(tuner.observe(done as u64, MOST, now));
+    }
+    assert!(limits[..500].iter().all(|limit| *limit == 1));
+    // It takes two whole measurements to notice. The others add nothing either.
+    assert_eq!(limits[561], 8);
+    assert_eq!(limits[899], 1);
+}
+
 #[test]
 fn silence_changes_nothing() {
     assert_eq!(tune_for(200, |_| 0.0), [8]);

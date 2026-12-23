@@ -385,6 +385,8 @@ struct Plan {
     ranged: bool,
     /// Until it is seen whether the connections to begin with pay.
     trial: Option<Trial>,
+    /// The speed of all that was seen then.
+    reached: f64,
     /// That is seen once.
     tried: bool,
     /// Whether the server has sent something of another version.
@@ -426,6 +428,7 @@ impl Plan {
             done: 0,
             ranged: false,
             trial: None,
+            reached: 0.0,
             tried: false,
             mixed: false,
             running: 0,
@@ -551,6 +554,7 @@ impl Plan {
             return;
         }
         let together = (self.done - done) as f64 / passed.as_secs_f64();
+        self.reached = together;
         let ratio = together / trial.alone;
         // In so short a time the first one alone looks up to three times
         // slower than it is. Where each connection is limited and the link has
@@ -925,7 +929,7 @@ pub(super) fn download(
         plan.follow_trial(now);
         // Do not ask for even more while the server has yet to send a range.
         if plan.running > 0 && (plan.ranged || plan.limit == 1) {
-            tuner.lower(plan.limit, now);
+            tuner.lower(plan.limit, plan.reached, now);
             if plan.running > plan.limit {
                 tuner.postpone(now);
             }
