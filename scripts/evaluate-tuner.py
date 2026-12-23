@@ -113,9 +113,12 @@ def plan(args):
     if not real:
         cases = {name: list(map(tuner_cases.simulated, copies)) for name, copies in cases.items()}
     default = [16, 32, 64, 128, 256] if real else [1, 4, 8, 16, 32, 64, 128, 256]
-    workers = sorted(args.workers or {min(w, args.limit) for w in default})
-    if workers[0] < 1 or workers[-1] > args.limit or len(workers) != len(set(workers)):
-        raise ToolError("worker counts must be distinct and within the limit")
+    if args.workers == [0]:
+        workers = []
+    else:
+        workers = sorted(args.workers or {min(w, args.limit) for w in default})
+        if workers[0] < 1 or workers[-1] > args.limit or len(workers) != len(set(workers)):
+            raise ToolError("worker counts must be distinct and within the limit (or 0 for automatic only)")
     return dict(cases=cases, limit=args.limit, workers=workers, suite=selected,
                 seeds=list(range(args.seed, args.seed + args.rounds)))
 
@@ -127,8 +130,12 @@ def trials(plan):
                        workers=[0, *plan["workers"]])
 
 
+# Matches .config/nextest.toml's 30 s * 4 = 120 s termination limit.
+CHUNK_TIMEOUT_S = 120
+
+
 def chunks(config):
-    """Keep long multi-copy sequences well inside each nextest timeout."""
+    """Keep long multi-copy sequences well inside each chunk timeout."""
     budget = 3_000_000
     batch = []
     files = 0
@@ -149,20 +156,57 @@ def chunks(config):
         yield batch
 
 
+def simulator_binary(children):
+    """Build the syq-tune test binary once with release optimizations."""
+    env = dict(os.environ)
+    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
+    status, stdout = children.run(
+        "cargo", "test", "--locked", "--release", "-p", "syq-tune", "--lib",
+        "--no-run", "--message-format=json", cwd=ROOT, capture=True, env=env)
+    if status:
+        messages = []
+        for line in (stdout or "").splitlines():
+            if not line.startswith("{"):
+                continue
+            message = json.loads(line)
+            rendered = (message.get("message") or {}).get("rendered")
+            if message.get("reason") == "compiler-message" and rendered:
+                messages.append(rendered.rstrip())
+        detail = ("\n" + "\n".join(messages)[-2000:]) if messages else ""
+        raise ToolError(f"failed to build syq-tune simulator (exit {status}){detail}")
+    for line in (stdout or "").splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        if (message.get("reason") == "compiler-artifact"
+                and message.get("target", {}).get("name") in ("syq_tune", "syq-tune")
+                and "lib" in message.get("target", {}).get("kind", [])
+                and message.get("profile", {}).get("test")
+                and message.get("executable")):
+            return Path(message["executable"])
+    raise ToolError("cargo did not report a syq-tune test executable")
+
+
 def simulate(directory, config, log):
     children = ForwardSignals()
+    binary = simulator_binary(children)
     for chunk, batch in enumerate(chunks(config)):
-        # Keep each nextest invocation independently bounded. No history is
-        # shared across rows of the input, even within a chunk.
+        # Keep each invocation independently bounded. No history is shared
+        # across rows of the input, even within a chunk.
         plan_path = directory / f"part-{chunk}.ndjson"
         with plan_path.open("x") as stream:
             for trial in batch:
                 print(json.dumps(trial), file=stream)
         print(f"Simulating part {chunk+1}, {len(batch)} matched trials", flush=True)
-        status, _ = children.run(
-            "cargo", "nextest", "run", "--locked", "-p", "syq-tune", "--lib",
-            "--run-ignored", "only", "-E", "test(=sim::batches::driver::evaluate)",
-            cwd=ROOT, env=dict(os.environ, SYQ_TUNER_PLAN=str(plan_path)))
+        try:
+            status, _ = children.run(
+                str(binary), "--exact", "sim::batches::driver::evaluate",
+                "--ignored", "--nocapture",
+                cwd=ROOT, env=dict(os.environ, SYQ_TUNER_PLAN=str(plan_path)),
+                timeout=CHUNK_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise ToolError(
+                f"simulation timed out after {CHUNK_TIMEOUT_S} s in {plan_path}") from None
         if status:
             raise ToolError(f"simulation failed in {plan_path}")
         with plan_path.with_suffix(".results").open() as rows:
@@ -198,6 +242,17 @@ def copies(args, config, binaries, log):
                     print(json.dumps(row), file=log, flush=True)
 
 
+def checkout_revision(root=None):
+    """Git commit and dirty state for `root`, falling back to `.cargo_vcs_info.json`
+    in exported trees outside a Git checkout."""
+    root = ROOT if root is None else root
+    vcs_info = root / ".cargo_vcs_info.json"
+    if vcs_info.is_file() and not (root / ".git").exists():
+        return json.loads(vcs_info.read_text(encoding="utf-8"))["git"]["sha1"], False
+    return (output("git", "rev-parse", "HEAD", cwd=root).strip(),
+            bool(output("git", "status", "--porcelain", cwd=root)))
+
+
 def run(args):
     config = plan(args)
     real = args.mode == "copy"
@@ -227,9 +282,9 @@ def run(args):
             return {"candidate": fingerprint(TUNE.rglob("*.rs"))}
     directory = args.directory.resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    revision, dirty = checkout_revision()
     metadata = dict(schema=1, mode=args.mode, plan=config, environment=environment,
-                    revision=output("git", "rev-parse", "HEAD", cwd=ROOT).strip(),
-                    dirty=bool(output("git", "status", "--porcelain", cwd=ROOT)),
+                    revision=revision, dirty=dirty,
                     sources=sources(), evaluator=fingerprint(evaluator))
     with (directory / "manifest.json").open("x") as stream:
         json.dump(metadata, stream, indent=2)
@@ -262,7 +317,8 @@ def main():
         p.add_argument("--rounds", type=int, default=4 if mode == "copy" else 7,
                        help="matched rounds per case, use an even number for real copies")
         p.add_argument("--limit", type=int, default=256, help="automatic worker ceiling")
-        p.add_argument("--workers", type=int, nargs="+", help="fixed counts to compare within the ceiling")
+        p.add_argument("--workers", type=int, nargs="+",
+                       help="fixed counts to compare within the ceiling, or 0 for automatic only")
         if mode == "copy":
             p.add_argument("--binary", type=Path, required=True, help="candidate syq executable")
             p.add_argument("--baseline", type=Path, help="baseline syq executable to interleave")

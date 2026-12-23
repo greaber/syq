@@ -64,6 +64,7 @@ use early::Early;
 use opening::Opening;
 pub(super) use overdue::Attempt;
 use overdue::Overdue;
+pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use std::{
     collections::VecDeque,
@@ -83,6 +84,7 @@ mod apart;
 mod early;
 mod opening;
 mod overdue;
+mod peers;
 mod pressure;
 
 /// Requests in flight when a batch starts, unless planning chooses another
@@ -239,6 +241,8 @@ pub(super) struct Tuning {
     tigris: bool,
     upload: bool,
     pub requests: Arc<Budget>,
+    /// The requests that complete the multipart uploads of files. They take no slots.
+    pub completions: Peers,
     pub reads: crate::s3::read_recovery::Recovery,
     retained_upload_files: std::sync::OnceLock<UploadFiles>,
     pub upload_buffer_bytes: u64,
@@ -299,6 +303,7 @@ impl Tuning {
             // same starts for all providers.
             tigris: !options.route.is_server_copy() && options.is_tigris(),
             requests,
+            completions: Peers::new(options.retries),
             object_parts: AtomicUsize::new(OBJECT_PARTS),
             upload_part: AtomicU64::new(UPLOAD_PART),
             download_part: AtomicU64::new(DOWNLOAD_PART),
@@ -1132,16 +1137,18 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
 }
 
 /// Wait `delay` before the SDK sends the current request again. One the
-/// service refused gives its slot up and waits for its turn.
+/// service refused gives its slot up and waits for its turn, or for its `Peers`.
 pub(super) fn back_off(delay: Duration) -> impl Future<Output = ()> + Send + Sync {
     let turn = CURRENT.try_with(Arc::clone).ok();
     let refused = turn.as_ref().is_some_and(|turn| turn.refused());
     // The SDK also sleeps for its timeouts, during an attempt. Nothing is
     // owed any more then.
     let owed = turn.as_ref().filter(|_| !refused).map(|turn| turn.owed());
+    let peers = Peers::back_off(delay);
     async move {
-        match turn {
-            Some(turn) if refused => turn.back_off(delay).await,
+        match (turn, peers) {
+            (Some(turn), _) if refused => turn.back_off(delay).await,
+            (None, Some(peers)) => peers.await,
             _ => tokio::time::sleep(delay + owed.unwrap_or_default()).await,
         }
     }

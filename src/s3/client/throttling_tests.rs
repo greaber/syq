@@ -4,7 +4,7 @@
 use super::*;
 use crate::s3::{
     cancel::{Cancellation, Sleep},
-    tuning::Budget,
+    tuning::{Budget, Peers},
 };
 use aws_smithy_runtime_api::client::{
     http::{http_client_fn, HttpConnector, HttpConnectorFuture, SharedHttpConnector},
@@ -180,4 +180,78 @@ async fn a_refused_request_keeps_its_slot_until_its_answer_is_read() {
     requests(&service, Budget::new(None, Some(2)), 12).await;
     assert!(service.refused.load(Relaxed) > 0);
     assert_eq!(service.most_open.load(Relaxed), 2);
+}
+
+/// Refuses to complete uploads at first. The answer to the first one after two
+/// seconds begins with 200 and ends with an error. It accepts them from six seconds
+/// on.
+#[derive(Clone, Debug)]
+struct Completes {
+    start: Instant,
+    /// When each request arrived, and whether the answer was that error.
+    asked: Arc<std::sync::Mutex<Vec<(Duration, bool)>>>,
+}
+impl HttpConnector for Completes {
+    fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+        let at = self.start.elapsed();
+        let mut asked = self.asked.lock().unwrap();
+        let fails_late = at >= Duration::from_secs(2) && !asked.iter().any(|(_, late)| *late);
+        asked.push((at, fails_late));
+        let (status, body) = if fails_late {
+            (200, "<Error><Code>InternalError</Code></Error>")
+        } else if at < Duration::from_secs(6) {
+            (503, "<Error><Code>SlowDown</Code></Error>")
+        } else {
+            (200, "<CompleteMultipartUploadResult/>")
+        };
+        let status = u16::try_into(status).unwrap();
+        HttpConnectorFuture::ready(Ok(HttpResponse::new(status, SdkBody::from(body))))
+    }
+}
+
+impl Completes {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            asked: Arc::default(),
+        }
+    }
+    /// Complete 32 uploads. Returns how many could be.
+    async fn uploads(&self, cancellation: Arc<Cancellation>) -> usize {
+        let (client, uploads) = (cancellable(self.clone(), cancellation), Peers::new(10));
+        let complete = |key: usize| {
+            let request = client.complete_multipart_upload();
+            let request = request
+                .bucket("bucket")
+                .key(key.to_string())
+                .upload_id("id");
+            uploads.run(request.send())
+        };
+        let done = futures_util::future::join_all((0..32).map(complete)).await;
+        done.iter().filter(|result| result.is_ok()).count()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_after_200_does_not_take_other_uploads_along() {
+    let service = Completes::new();
+    assert_eq!(service.uploads(Arc::default()).await, 32);
+    let asked = service.asked.lock().unwrap();
+    let at_once = |at: Duration| asked.iter().filter(|(time, _)| *time == at).count();
+    // After that error, all others still wait, and after the first success, none.
+    let (error, _) = asked.iter().find(|(_, late)| *late).unwrap();
+    let (first, _) = asked.iter().find(|(at, _)| at.as_secs() >= 6).unwrap();
+    assert!(at_once(*error) < 4, "{asked:?}");
+    assert!(at_once(*first) > 20, "{asked:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_ends_the_wait_for_other_uploads() {
+    let (service, cancellation) = (Completes::new(), Arc::<Cancellation>::default());
+    let cancel = async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        cancellation.cancel();
+    };
+    let ((), done) = tokio::join!(cancel, service.uploads(cancellation.clone()));
+    assert_eq!((done, service.start.elapsed().as_secs()), (0, 4));
 }

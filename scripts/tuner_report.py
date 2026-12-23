@@ -69,6 +69,8 @@ def profile(rows, files):
 def compare(arms, seeds, files):
     summaries = {n: profile(rows, files) for n, rows in arms.items()}
     times = {n: s["elapsed_us"]["median"] for n, s in summaries.items() if n}
+    if not times:
+        return dict(arms=summaries)
     best = min(times, key=lambda n: (times[n], n))
     close = min(n for n, t in times.items() if t <= 1.05 * times[best])
     result = dict(arms=summaries, best=best, within_5=close, ratio=paired(arms[0], arms[best], seeds),
@@ -183,14 +185,19 @@ def report(directory, baseline=None, display=True, writing=False):
                         row["recovery_change"] = recovery_change(arms["candidate"][0], old[0])
                 results.append(row)
         require(not data, "unexpected measurements in results")
+        require(results, "no measurements in results")
     except (ValueError, KeyError, TypeError, IndexError) as error:
         raise ToolError(f"invalid or missing measurement: {error}") from error
-    summary = dict(candidate=meta, baseline=prior, results=results, fixed=aggregate(results, "ratio"))
-    # Classify duration using fixed counts so an unusually slow automatic
-    # run cannot promote itself to the long-job cohort.
-    long = [r for r in results if r["arms"][r["best"]]["elapsed_us"]["median"] >= 10_000_000]
-    if long:
-        summary["long_fixed"] = aggregate(long, "ratio")
+    has_fixed = bool(config["workers"])
+    summary = dict(candidate=meta, baseline=prior, results=results)
+    long = []
+    if has_fixed:
+        summary["fixed"] = aggregate(results, "ratio")
+        # Classify duration using fixed counts so an unusually slow automatic
+        # run cannot promote itself to the long-job cohort.
+        long = [r for r in results if r["arms"][r["best"]]["elapsed_us"]["median"] >= 10_000_000]
+        if long:
+            summary["long_fixed"] = aggregate(long, "ratio")
     if "baseline" in variants:
         summary["change"] = aggregate(results, "change")
         summary["first_change"] = aggregate(results, "first_change")
@@ -213,22 +220,27 @@ def report(directory, baseline=None, display=True, writing=False):
             n = seeds.index(seed)
             examples.append(dict(case=name, copy=i, seed=seed, change=ratio,
                                  fixed={count: d["ratios"][n] for count, d in controls.items()}))
-    if len(seeds) > 1:
+    if len(seeds) > 1 and has_fixed:
         summary["cross_fit"] = aggregate(results, "cross_fit")
     if display:
-        print(f"{len(seeds)} rounds. Elapsed ratios > 1 favour the comparison. "
-              "Fixed count chosen by median, cheap within 5%.")
+        fixed_note = " Fixed count chosen by median, cheap within 5%." if has_fixed else ""
+        print(f"{len(seeds)} rounds. Elapsed ratios > 1 favour the comparison.{fixed_note}")
         print("case/copy   auto_s first_s best cheap auto/fixed cross-fit candidate/base [min..max]")
         for r in results:
             auto = r["arms"][0]
             ratio = r.get("change")
             change = f"{ratio['median']:.2f} [{ratio['low']:.2f}..{ratio['high']:.2f}]" if ratio else "-"
+            best = r.get("best", "-")
+            cheap = r.get("within_5", "-")
+            fixed_ratio = f"{r['ratio']['median']:.2f}" if "ratio" in r else "-"
             cross = f"{r['cross_fit']['median']:.2f}" if "cross_fit" in r else "-"
             print(f"{r['case']}/{r['copy']}  {auto['elapsed_us']['median']/1e6:.3f} "
-                  f"{auto['first_us']['median']/1e6:.3f} {r['best']} {r['within_5']} "
-                  f"{r['ratio']['median']:.2f} {cross} {change}")
+                  f"{auto['first_us']['median']/1e6:.3f} {best} {cheap} "
+                  f"{fixed_ratio} {cross} {change}")
             if "processes" in auto:
-                profiles = {"auto": auto, "fixed": r["arms"][r["best"]]}
+                profiles = {"auto": auto}
+                if "best" in r:
+                    profiles["fixed"] = r["arms"][r["best"]]
                 if "baseline" in r:
                     profiles["base"] = r["baseline"]["arms"][0]
                 for label, p in profiles.items():
@@ -261,9 +273,10 @@ def report(directory, baseline=None, display=True, writing=False):
             print(f"{len(shifts)} fixed-count seed pairs also moved{threshold}. "
                   "Check host noise and non-policy changes before attributing differences.")
         if summary.get("slowdowns"):
-            print("Largest elapsed slowdowns with fixed controls from the same seed")
+            print("Largest elapsed slowdowns with fixed controls from the same seed"
+                  if has_fixed else "Largest elapsed slowdowns")
         for r in summary.get("slowdowns", []):
-            fixed = r["fixed"].values()
-            print(f"  {r['case']}/{r['copy']} seed {r['seed']} auto {r['change']:.2f} "
-                  f"fixed changes [{min(fixed):.2f}..{max(fixed):.2f}]")
+            fixed = list(r["fixed"].values())
+            controls = f" fixed changes [{min(fixed):.2f}..{max(fixed):.2f}]" if fixed else ""
+            print(f"  {r['case']}/{r['copy']} seed {r['seed']} auto {r['change']:.2f}{controls}")
     return summary

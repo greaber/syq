@@ -1,4 +1,4 @@
-//! Seeded fault simulations. Run `cargo nextest run --locked --bin syq dst::`.
+//! Seeded fault simulations. Run `cargo nextest run --locked -p syq --lib dst::`.
 //! SYQ_DST_SEED replays one case, SYQ_DST_ITERS extends the default corpus.
 use std::{env, fmt::Display, panic::AssertUnwindSafe};
 
@@ -98,8 +98,9 @@ pub(crate) fn run(test: &str, scenario: fn(&mut Sim)) {
                 more.next()
             }
         });
-        let replay =
-            format!("SYQ_DST_SEED={seed} cargo nextest run --locked --bin syq -- --exact {test}");
+        let replay = format!(
+            "SYQ_DST_SEED={seed} cargo nextest run --locked -p syq --lib -- --exact {test}"
+        );
         let once = || {
             let mut sim = Sim {
                 rng: SplitMix64(seed),

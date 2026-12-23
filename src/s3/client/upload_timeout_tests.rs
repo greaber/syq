@@ -294,7 +294,7 @@ async fn different_timeout_policies_share_one_hyper_connection_pool() {
         }
     }));
 
-    let raw = crate::s3::client::http_client(Default::default(), false);
+    let raw = crate::s3::client::http_client();
     let transport = super::super::cancel::client(raw, Arc::default());
     let client = Client::from_conf(
         aws_sdk_s3::config::Builder::new()

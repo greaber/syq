@@ -391,95 +391,108 @@ fn automatic_worker_ceiling_does_not_reserve_hypothetical_descriptors() {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn legacy_saved_counts_are_ignored_and_left_untouched() {
+fn assert_legacy_saved_counts_ignored(label: &str, limit: Option<usize>, expected: u32) {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    let data = prng(5 * 1024 * 1024 + 123, 806);
+    // Above the 32 KiB TCP control-copy threshold so workers connect.
+    let data = prng(512 * 1024 + 123, 806);
     for file in ["one", "two"] {
         write(&t.path(&format!("source/{file}")), &data);
     }
-    for (label, limit, expected) in [("default", None, 16), ("capped", Some(72), 16)] {
-        write(
-            &t.path("tuning.json"),
-            br#"{"paths":{"local>host|tcp":80}}"#,
-        );
-        let events = t.path(&format!("events-{label}"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command.args([
-            "cp",
-            "--srcs-in",
-            &t.s("source"),
-            "--to",
-            "host",
-            "--into",
-            &t.s(label),
-            "--rsh",
-            rsh.to_str().unwrap(),
-            "--syq-path",
-            env!("CARGO_BIN_EXE_syq"),
-            "--tcp-ports",
-            EPHEMERAL_TCP_PORTS,
-            "--no-progress",
-            "-vv",
-            "--resource-limits",
-            "bandwidth=4M",
-        ]);
-        if let Some(limit) = limit {
-            command.args(["--resource-limits", &format!("workers={limit}")]);
-        }
-        let output = command
-            .env("SYQ_TUNING_CACHE", t.path("tuning.json"))
-            // Match the unscoped legacy cache fixture regardless of the host network.
-            .env("SYQ_TEST_TUNING_NETWORK", "")
-            .env(
-                "SYQ_TUNING_HISTORY",
-                t.path(&format!("history-{label}.sqlite")),
-            )
-            .env("SYQ_TEST_WORKER_EVENTS", &events)
-            .env("SYQ_TEST_REQUIRE_TCP", "1")
-            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-            .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22")
-            .env("XDG_CONFIG_HOME", t.path("config"))
-            .env("XDG_CACHE_HOME", t.path("cache"))
-            .run()
-            .unwrap();
-        assert_output_ok(&output);
-        assert_eq!(
-            read(&t.path("tuning.json")),
-            br#"{"paths":{"local>host|tcp":80}}"#
-        );
-        let history =
-            rusqlite::Connection::open(t.path(&format!("history-{label}.sqlite"))).unwrap();
-        let initial: u32 = history.query_row(
-            "SELECT json_extract(data,'$.data.workers') FROM events WHERE json_extract(data,'$.kind')='starting_count'",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(initial, expected);
-        let doubling: bool = history.query_row(
-            "SELECT json_extract(data,'$.data.policy.startup_doubling') FROM events WHERE json_extract(data,'$.kind')='policy_start' ORDER BY sequence LIMIT 1",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert!(
-            doubling,
-            "legacy count has no plateau or filesystem evidence"
-        );
-        for file in ["one", "two"] {
-            assert_eq!(read(&t.path(&format!("{label}/{file}"))), data);
-        }
-        let observed = fs::read_to_string(&events).unwrap();
-        let ids: Vec<usize> = observed
-            .lines()
-            .filter(|line| line.starts_with("connected "))
-            .map(|line| line.split_whitespace().nth(1).unwrap().parse().unwrap())
-            .collect();
-        assert!(!ids.is_empty(), "{label}: {observed}");
-        if let Some(limit) = limit {
-            assert!(ids.iter().all(|&id| id < limit), "{label}: {observed}");
-        }
+    write(
+        &t.path("tuning.json"),
+        br#"{"paths":{"local>host|tcp":80}}"#,
+    );
+    let events = t.path(&format!("events-{label}"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.args([
+        "cp",
+        "--srcs-in",
+        &t.s("source"),
+        "--to",
+        "host",
+        "--into",
+        &t.s(label),
+        "--rsh",
+        rsh.to_str().unwrap(),
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+        "--tcp-ports",
+        EPHEMERAL_TCP_PORTS,
+        "--no-progress",
+        "-vv",
+    ]);
+    if let Some(limit) = limit {
+        command.args(["--resource-limits", &format!("workers={limit}")]);
     }
+    let output = command
+        .env("SYQ_TUNING_CACHE", t.path("tuning.json"))
+        // Match the unscoped legacy cache fixture regardless of the host network.
+        .env("SYQ_TEST_TUNING_NETWORK", "")
+        .env(
+            "SYQ_TUNING_HISTORY",
+            t.path(&format!("history-{label}.sqlite")),
+        )
+        .env("SYQ_TEST_WORKER_EVENTS", &events)
+        .env("SYQ_TEST_REQUIRE_TCP", "1")
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(
+        read(&t.path("tuning.json")),
+        br#"{"paths":{"local>host|tcp":80}}"#
+    );
+    let history = rusqlite::Connection::open(t.path(&format!("history-{label}.sqlite"))).unwrap();
+    let initial: u32 = history
+        .query_row(
+            "SELECT json_extract(data,'$.data.workers') FROM events WHERE json_extract(data,'$.kind')='starting_count'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(initial, expected);
+    let doubling: bool = history
+        .query_row(
+            "SELECT json_extract(data,'$.data.policy.startup_doubling') FROM events WHERE json_extract(data,'$.kind')='policy_start' ORDER BY sequence LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        doubling,
+        "legacy count has no plateau or filesystem evidence"
+    );
+    for file in ["one", "two"] {
+        assert_eq!(read(&t.path(&format!("{label}/{file}"))), data);
+    }
+    let observed = fs::read_to_string(&events).unwrap();
+    let ids: Vec<usize> = observed
+        .lines()
+        .filter(|line| line.starts_with("connected "))
+        .map(|line| line.split_whitespace().nth(1).unwrap().parse().unwrap())
+        .collect();
+    assert!(!ids.is_empty(), "{label}: {observed}");
+    if let Some(limit) = limit {
+        assert!(ids.iter().all(|&id| id < limit), "{label}: {observed}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn legacy_saved_counts_are_ignored_and_left_untouched_by_default() {
+    assert_legacy_saved_counts_ignored("default", None, 16);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn legacy_saved_counts_are_ignored_and_left_untouched_with_worker_limit() {
+    assert_legacy_saved_counts_ignored("capped", Some(72), 16);
 }
 
 #[test]
@@ -636,70 +649,79 @@ fn tuning_options_force_ranges_for_small_and_whole_local_files() {
     assert_same_tree(&t.path("source"), &t.path("destination"));
 }
 
+#[cfg(debug_assertions)]
+fn assert_automatic_streaming_pull_bandwidth_pacing(tcp: bool) {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let data = prng(1 << 20, 967);
+    write(&t.path("source"), &data);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args([
+            "cp",
+            "-v",
+            "--stats",
+            "--no-compress",
+            "--resource-limits=bandwidth=512K",
+            "--performance-tuning=workers=1",
+            "--no-progress",
+            "--rsh",
+            rsh.to_str().unwrap(),
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+            "--tcp-ports",
+            EPHEMERAL_TCP_PORTS,
+            "--results",
+            &t.s("result.jsonl"),
+            // The host is this machine, so syq dials the loopback
+            // address it advertises.
+            "--from",
+            "localhost",
+            &t.s("source"),
+            "--as",
+            &t.s("destination"),
+        ])
+        .env("SYQ_DEBUG", "1")
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22")
+        // Advertise only the SSH arrival address.
+        .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+        .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"));
+    if tcp {
+        command.env("SYQ_TEST_REQUIRE_TCP", "1");
+    } else {
+        command.arg("--no-tcp");
+    }
+    let out = command.run().unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("destination")), data);
+    let results = fs::read_to_string(t.path("result.jsonl")).unwrap();
+    let terminal: serde_json::Value =
+        serde_json::from_str(results.lines().last().unwrap()).unwrap();
+    assert!(
+        terminal["timings"]["transfer_ms"].as_u64().unwrap() >= 1800,
+        "{terminal}"
+    );
+    let observed = tuning_observed(&out);
+    // Both TCP and SSH pace the compressed sender stream, so a cap no
+    // longer shrinks requests or forces this file out of its normal batch.
+    assert_eq!(observed["small_batches"], 1, "{out:?}");
+}
+
 #[test]
 #[cfg(debug_assertions)]
-fn automatic_streaming_pull_preserves_average_bandwidth_pacing() {
-    for tcp in [false, true] {
-        let t = Tmp::new();
-        let rsh = fake_rsh(&t);
-        let data = prng(1 << 20, 967);
-        write(&t.path("source"), &data);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command
-            .args([
-                "cp",
-                "-v",
-                "--stats",
-                "--no-compress",
-                "--resource-limits=bandwidth=512K",
-                "--performance-tuning=workers=1",
-                "--no-progress",
-                "--rsh",
-                rsh.to_str().unwrap(),
-                "--syq-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--tcp-ports",
-                EPHEMERAL_TCP_PORTS,
-                "--results",
-                &t.s("result.jsonl"),
-                // The host is this machine, so syq dials the loopback
-                // address it advertises.
-                "--from",
-                "localhost",
-                &t.s("source"),
-                "--as",
-                &t.s("destination"),
-            ])
-            .env("SYQ_DEBUG", "1")
-            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-            .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22")
-            // Advertise only the SSH arrival address.
-            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
-            .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
-            .env("XDG_CONFIG_HOME", t.path("config"))
-            .env("XDG_CACHE_HOME", t.path("cache"));
-        if tcp {
-            command.env("SYQ_TEST_REQUIRE_TCP", "1");
-        } else {
-            command.arg("--no-tcp");
-        }
-        let out = command.run().unwrap();
-        assert_output_ok(&out);
-        assert_eq!(read(&t.path("destination")), data);
-        let results = fs::read_to_string(t.path("result.jsonl")).unwrap();
-        let terminal: serde_json::Value =
-            serde_json::from_str(results.lines().last().unwrap()).unwrap();
-        assert!(
-            terminal["timings"]["transfer_ms"].as_u64().unwrap() >= 1800,
-            "{terminal}"
-        );
-        let observed = tuning_observed(&out);
-        // Both TCP and SSH pace the compressed sender stream, so a cap no
-        // longer shrinks requests or forces this file out of its normal batch.
-        assert_eq!(observed["small_batches"], 1, "{out:?}");
-    }
+fn automatic_streaming_pull_preserves_average_bandwidth_pacing_over_ssh() {
+    assert_automatic_streaming_pull_bandwidth_pacing(false);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn automatic_streaming_pull_preserves_average_bandwidth_pacing_over_tcp() {
+    assert_automatic_streaming_pull_bandwidth_pacing(true);
 }
 
 #[cfg(debug_assertions)]
@@ -2823,100 +2845,127 @@ fn resource_pressure_reports_essential_and_fixed_worker_failures() {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn resource_pressure_accounts_for_transport_and_endpoint_roots() {
-    for (label, limit, tcp, selectors, expected, notice) in [
-        ("tcp-low", 128, true, false, 2..=2, true),
-        // A ceiling above the SSH start of eight must still report the
-        // reduction from the TCP start of sixteen.
-        ("tcp-notice", 512, true, false, 11..=13, true),
-        // SSH workers run in the receiver's process too, and share its
-        // limit.
-        ("ssh-low", 128, false, false, 2..=2, true),
-        // Only the local source holds these roots. Charging them to this
-        // receiver's shared process used to reduce its ceiling to five.
-        ("receiver-roots", 4096, true, true, 16..=16, false),
-    ] {
-        let t = Tmp::new();
-        let rsh = fake_rsh(&t);
-        let script = fs::read_to_string(&rsh).unwrap().replacen(
-            "#!/bin/sh\n",
-            &format!("#!/bin/sh\nulimit -n {limit}\n"),
-            1,
+fn assert_resource_pressure_case(
+    label: &str,
+    limit: usize,
+    tcp: bool,
+    selectors: bool,
+    count: usize,
+    expected: std::ops::RangeInclusive<i64>,
+    notice: bool,
+) {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    let script = fs::read_to_string(&rsh).unwrap().replacen(
+        "#!/bin/sh\n",
+        &format!("#!/bin/sh\nulimit -n {limit}\n"),
+        1,
+    );
+    executable(&rsh, script.as_bytes());
+    for index in 0..count {
+        write(
+            &t.path(&format!("source/f{index}")),
+            format!("file {index}").as_bytes(),
         );
-        executable(&rsh, script.as_bytes());
-        let count = if selectors { 200 } else { 4000 };
-        for index in 0..count {
-            write(
-                &t.path(&format!("source/f{index}")),
-                format!("file {index}").as_bytes(),
-            );
-        }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        // The expected counts assume a helper that holds only what syq opens.
-        nofile::inherit_only_standard_descriptors(&mut command);
-        command.arg("cp");
-        if selectors {
-            for index in 0..count {
-                command.arg(t.path(&format!("source/f{index}")));
-            }
-        } else {
-            command.args(["--srcs-in", &t.s("source")]);
-        }
-        command
-            .args([
-                "--to",
-                "host",
-                "--into",
-                &t.s("destination"),
-                "--rsh",
-                rsh.to_str().unwrap(),
-                "--syq-path",
-                env!("CARGO_BIN_EXE_syq"),
-                "--tcp-ports",
-                EPHEMERAL_TCP_PORTS,
-                "--no-progress",
-            ])
-            .env("SYQ_TUNING_CACHE", t.path("unused-tuning.json"))
-            .env("SYQ_TUNING_HISTORY", t.path("history.sqlite"))
-            .env("XDG_CONFIG_HOME", t.path("config"))
-            .env("XDG_CACHE_HOME", t.path("cache"))
-            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-            .env("FAKE_RSH_LOG", t.path("rsh.log"))
-            .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if tcp {
-            command.env("SYQ_TEST_REQUIRE_TCP", "1");
-        } else {
-            command.arg("--no-tcp");
-        }
-        let output =
-            wait_for_child_output(command.start().unwrap(), std::time::Duration::from_secs(30));
-        assert_output_ok(&output);
-        assert_eq!(
-            stderr_of(&output).contains("open-file limits restrict this copy"),
-            notice,
-            "{label}: {}",
-            stderr_of(&output)
-        );
-        let history = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
-        let initial: i64 = history.query_row(
-            "SELECT json_extract(data,'$.data.workers') FROM events WHERE json_extract(data,'$.kind')='starting_count'",
-            [], |row| row.get(0),
-        ).unwrap();
-        assert!(
-            expected.contains(&initial),
-            "{label}: starting {initial}, expected {expected:?}"
-        );
-        for index in 0..count {
-            assert_eq!(
-                read(&t.path(&format!("destination/f{index}"))),
-                format!("file {index}").as_bytes()
-            );
-        }
     }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    // The expected counts assume a helper that holds only what syq opens.
+    nofile::inherit_only_standard_descriptors(&mut command);
+    command.arg("cp");
+    if selectors {
+        for index in 0..count {
+            command.arg(t.path(&format!("source/f{index}")));
+        }
+    } else {
+        command.args(["--srcs-in", &t.s("source")]);
+    }
+    command
+        .args([
+            "--to",
+            "host",
+            "--into",
+            &t.s("destination"),
+            "--rsh",
+            rsh.to_str().unwrap(),
+            "--syq-path",
+            env!("CARGO_BIN_EXE_syq"),
+            "--tcp-ports",
+            EPHEMERAL_TCP_PORTS,
+            "--no-progress",
+        ])
+        .env("SYQ_TUNING_CACHE", t.path("unused-tuning.json"))
+        .env("SYQ_TUNING_HISTORY", t.path("history.sqlite"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if tcp {
+        command.env("SYQ_TEST_REQUIRE_TCP", "1");
+    } else {
+        command.arg("--no-tcp");
+    }
+    let output =
+        wait_for_child_output(command.start().unwrap(), std::time::Duration::from_secs(30));
+    assert_output_ok(&output);
+    assert_eq!(
+        stderr_of(&output).contains("open-file limits restrict this copy"),
+        notice,
+        "{label}: {}",
+        stderr_of(&output)
+    );
+    let history = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+    let initial: i64 = history
+        .query_row(
+            "SELECT json_extract(data,'$.data.workers') FROM events WHERE json_extract(data,'$.kind')='starting_count'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        expected.contains(&initial),
+        "{label}: starting {initial}, expected {expected:?}"
+    );
+    for index in 0..count {
+        assert_eq!(
+            read(&t.path(&format!("destination/f{index}"))),
+            format!("file {index}").as_bytes()
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn resource_pressure_accounts_for_low_tcp_open_file_limit() {
+    // 512 files exceeds the 128-file control-copy shortcut and supplies two
+    // full batches for each of the two admitted workers.
+    assert_resource_pressure_case("tcp-low", 128, true, false, 512, 2..=2, true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn resource_pressure_reports_tcp_reduction_above_ssh_start() {
+    // A ceiling above the SSH start of eight must still report the reduction
+    // from the TCP start of sixteen; 1,800 files fills batches for all 13.
+    assert_resource_pressure_case("tcp-notice", 512, true, false, 1800, 11..=13, true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn resource_pressure_accounts_for_low_ssh_open_file_limit() {
+    // SSH workers run in the receiver's process too, and share its limit.
+    assert_resource_pressure_case("ssh-low", 128, false, false, 512, 2..=2, true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn resource_pressure_does_not_charge_local_source_roots_to_receiver() {
+    // Only the local source holds these roots. Charging them to this
+    // receiver's shared process used to reduce its ceiling to five.
+    assert_resource_pressure_case("receiver-roots", 4096, true, true, 200, 16..=16, false);
 }
 
 #[cfg(debug_assertions)]
@@ -3289,60 +3338,106 @@ fn small_tree(t: &Tmp, root: &str, tree: &str, count: usize, seed: u64) {
 }
 
 #[cfg(debug_assertions)]
-#[test]
-fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
+fn assert_slow_reads_raise_new_files(
+    trees: &[(&str, usize, u64)],
+    destination: &str,
+    existing_unrelated: bool,
+    controls: &[&str],
+) {
     let t = Tmp::new();
-    small_tree(&t, "few", "few", 500, 0);
-    small_tree(&t, "other", "other", 500, 1000);
-    // Enough that workers start while planning continues.
-    small_tree(&t, "many", "many", 600, 2000);
-    write(&t.path("used/unrelated"), b"already here");
-    write(&t.path("used-by-both/unrelated"), b"already here");
-    let eight = ["--resource-limits", "workers=8"];
-    for (sources, destination, controls) in [
-        (&["few"][..], "new-few", &[][..]),
-        (&["many"], "new-many", &[]),
-        // Files of several sources wait for the whole plan.
-        (&["few", "other"], "new-both", &[]),
-        // A destination in use can still get only new files.
-        (&["few"], "used", &[]),
-        (&["many"], "used", &[]),
-        (&["few", "other"], "used-by-both", &[]),
-        (&["many"], "new-limited", &eight),
-    ] {
-        let (limit, started, raised, judged) =
-            copy_with_delayed_reads(&t, sources, destination, controls);
-        // Fewer than 16 if much is copied already when planning ends.
-        let most = limit.min(16);
-        let more = raised.map_or(most == started, |count| started < count && count <= most);
-        // A start with at least twice as many is a trial.
-        let trial = raised.is_some_and(|count| count >= 2 * started);
-        let reasons = ["probe_accepted", "probe_rejected"];
-        let expected =
-            (judged.as_deref()).is_some_and(|reason| !trial || reasons.contains(&reason));
-        assert!(
-            more && expected,
-            "{sources:?} into {destination} from {started} of {limit} to {raised:?}: {judged:?}"
-        );
-        assert!(controls.is_empty() || limit <= 8, "{limit}");
+    let mut sources = Vec::with_capacity(trees.len());
+    for &(name, count, seed) in trees {
+        small_tree(&t, name, name, count, seed);
+        sources.push(name);
     }
+    if existing_unrelated {
+        write(
+            &t.path(&format!("{destination}/unrelated")),
+            b"already here",
+        );
+    }
+    let (limit, started, raised, judged) =
+        copy_with_delayed_reads(&t, &sources, destination, controls);
+    // Fewer than 16 if much is copied already when planning ends.
+    let most = limit.min(16);
+    let more = raised.map_or(most == started, |count| started < count && count <= most);
+    // A start with at least twice as many is a trial.
+    let trial = raised.is_some_and(|count| count >= 2 * started);
+    let reasons = ["probe_accepted", "probe_rejected"];
+    let expected = (judged.as_deref()).is_some_and(|reason| !trial || reasons.contains(&reason));
+    assert!(
+        more && expected,
+        "{sources:?} into {destination} from {started} of {limit} to {raised:?}: {judged:?}"
+    );
+    assert!(controls.is_empty() || limit <= 8, "{limit}");
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn slow_reads_leave_other_copies_as_they_were() {
+fn slow_reads_give_copies_of_few_new_files_up_to_sixteen_workers() {
+    assert_slow_reads_raise_new_files(&[("few", 500, 0)], "new-few", false, &[]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_give_copies_of_many_new_files_up_to_sixteen_workers() {
+    // Enough that workers start while planning continues.
+    assert_slow_reads_raise_new_files(&[("many", 600, 2000)], "new-many", false, &[]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_give_copies_of_multiple_new_sources_up_to_sixteen_workers() {
+    // Files of several sources wait for the whole plan.
+    assert_slow_reads_raise_new_files(
+        &[("few", 500, 0), ("other", 500, 1000)],
+        "new-both",
+        false,
+        &[],
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_give_copies_of_few_new_files_into_used_destination_up_to_sixteen_workers() {
+    // A destination in use can still get only new files.
+    assert_slow_reads_raise_new_files(&[("few", 500, 0)], "used", true, &[]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_give_copies_of_many_new_files_into_used_destination_up_to_sixteen_workers() {
+    assert_slow_reads_raise_new_files(&[("many", 600, 2000)], "used", true, &[]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_give_copies_of_multiple_new_sources_into_used_destination_up_to_sixteen_workers() {
+    assert_slow_reads_raise_new_files(
+        &[("few", 500, 0), ("other", 500, 1000)],
+        "used-by-both",
+        true,
+        &[],
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_respect_worker_limit_for_copies_of_new_files() {
+    assert_slow_reads_raise_new_files(
+        &[("many", 600, 2000)],
+        "new-limited",
+        false,
+        &["--resource-limits", "workers=8"],
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_leave_replacing_copy_as_it_was() {
     let t = Tmp::new();
     // Four workers or more, so that one may be late when the tuner looks.
-    small_tree(&t, "few", "few", 500, 0);
-    small_tree(&t, "other", "other", 500, 1000);
     small_tree(&t, "many", "many", 600, 2000);
-    let old = |destination: &str| {
-        for directory in 0..8 {
-            let path = format!("{destination}/few{directory}/f{directory}");
-            write(&t.path(&path), b"old");
-        }
-    };
-
     // Files to replace wait for a slow read before restoring the usual start.
     for file in 0..600 {
         let path = format!("copy/many{}/f{file}", file % 8);
@@ -3350,27 +3445,54 @@ fn slow_reads_leave_other_copies_as_they_were() {
     }
     let copy = copy_with_slow_reads(&t, &["many"], "copy", &[], None);
     assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
+}
 
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_leave_mixed_tree_as_it_was() {
+    let t = Tmp::new();
     // Too large a file among them: no startup restoration.
     small_tree(&t, "mixed", "mixed", 600, 3000);
     write(&t.path("mixed/mixed0/large"), &prng((4 << 20) + 1, 1));
     let copy = copy_with_slow_reads(&t, &["mixed"], "new-mixed", &[], None);
     assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
+}
 
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_leave_multi_source_update_as_it_was() {
+    let t = Tmp::new();
+    small_tree(&t, "few", "few", 500, 0);
+    small_tree(&t, "other", "other", 500, 1000);
     // Several sources with something to replace start as an update does.
-    old("used-by-both");
+    for directory in 0..8 {
+        let path = format!("used-by-both/few{directory}/f{directory}");
+        write(&t.path(&path), b"old");
+    }
     let copy = copy_with_slow_reads(&t, &["few", "other"], "used-by-both", &[], None);
     assert_eq!((copy.started, copy.raised), (copy.limit, None), "{copy:?}");
+}
 
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_leave_raced_destination_as_it_was() {
+    let t = Tmp::new();
+    small_tree(&t, "few", "few", 500, 0);
+    small_tree(&t, "other", "other", 500, 1000);
     // They counted on a new destination, but another process was faster.
-    let late = || old("late");
+    let late = || {
+        for directory in 0..8 {
+            let path = format!("late/few{directory}/f{directory}");
+            write(&t.path(&path), b"old");
+        }
+    };
     let copy = copy_with_slow_reads(&t, &["few", "other"], "late", &[], Some(&late));
     assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn slow_reads_tune_updates_and_mixed_trees_after_large_publication() {
+fn slow_reads_tune_updates() {
     let t = Tmp::new();
     small_tree(&t, "many", "many", 600, 2000);
     for file in 0..600 {
@@ -3383,7 +3505,12 @@ fn slow_reads_tune_updates_and_mixed_trees_after_large_publication() {
             && judged.is_some(),
         "update from {started} of {limit} to {raised:?}: {judged:?}"
     );
+}
 
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_tune_mixed_trees_after_large_publication() {
+    let t = Tmp::new();
     // Mixed tree: hold the large file in Finalize and verify first-files
     // scoring does not trigger until ordinary publication completes.
     small_tree(&t, "mixed", "mixed", 600, 3000);

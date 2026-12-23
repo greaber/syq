@@ -10,8 +10,10 @@
 //! size. Each direction selects compression independently. Readers accept
 //! all three representations.
 
-mod payload;
-pub use payload::{FrameBuffer, Payload};
+pub use syq_proto::{compression, hashing, tcp_records, udp, wire_budget};
+
+pub mod payload;
+pub(crate) use payload::{FrameBuffer, Payload};
 
 use crate::descriptor_broker::{DescriptorTicket, RegisteredRootId};
 use anyhow::{bail, Result};
@@ -19,12 +21,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 // 64 MiB data/batch tuning remains supported, with room for its metadata.
-pub const MAX_FRAME: usize = 65 * 1024 * 1024;
+pub(crate) const MAX_FRAME: usize = 65 * 1024 * 1024;
 /// Largest single `ReadRange` length and largest total `ReadSmallBatch`
 /// payload a server accepts. A longer read could never fit in a `MAX_FRAME`
 /// response, so it is rejected before the server allocates anything.
-pub const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_HANDSHAKE_FRAME: usize = 1024 * 1024;
+pub(crate) const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_HANDSHAKE_FRAME: usize = 1024 * 1024;
 const MAX_METADATA_FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const METADATA_BATCH_BYTES: usize = 6 * 1024 * 1024;
 /// What the failures of one request's operations may add to its reply, by
@@ -34,10 +36,10 @@ pub(crate) const METADATA_REPLY_BYTES: usize = MAX_METADATA_FRAME / 2;
 /// Supported comparison granularity floor, enforced by receivers as well as the CLI.
 /// Smaller blocks increase the number of hashes per file; this is a protocol
 /// policy, not a minimum input size imposed by the hash algorithm.
-pub const MIN_HASH_BLOCK_BYTES: u64 = 64 * 1024;
+pub(crate) const MIN_HASH_BLOCK_BYTES: u64 = 64 * 1024;
 /// Requests default to the comparison block size. Keep their data plus metadata
 /// within MAX_FRAME, just as MAX_READ_BYTES does for explicit requests.
-pub const MAX_HASH_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_HASH_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 const HASH_RESPONSE_BYTES_PER_ENTRY: u64 = 32;
 const HASH_RESPONSE_OVERHEAD: u64 = 24;
 /// One file's fingerprint and framing in an `ExistingHashes` response.
@@ -92,7 +94,7 @@ pub(crate) fn hash_window_fits(off: u64, len: u32, block: u64) -> bool {
             .is_some_and(|end| end <= i64::MAX as u64)
 }
 
-pub fn hash_response_fits(block: u64, len: u64) -> bool {
+pub(crate) fn hash_response_fits(block: u64, len: u64) -> bool {
     if !(MIN_HASH_BLOCK_BYTES..=MAX_HASH_BLOCK_BYTES).contains(&block) {
         return false;
     }
@@ -105,13 +107,13 @@ pub fn hash_response_fits(block: u64, len: u64) -> bool {
 
 /// Most bytes, a whole number of `block`s, whose hashes fit one response
 /// (`hash_response_fits`): a larger file is compared in windows of this size.
-pub fn hash_response_window(block: u64) -> u64 {
+pub(crate) fn hash_response_window(block: u64) -> u64 {
     (MAX_FRAME as u64 - HASH_RESPONSE_OVERHEAD - 1) / HASH_RESPONSE_BYTES_PER_ENTRY * block
 }
 
 /// Largest file one `SmallPatch` may describe: as large as a whole patch
 /// batch (`patch_batch_fits`).
-pub const MAX_PATCH_FILE_BYTES: u64 = MAX_READ_BYTES;
+pub(crate) const MAX_PATCH_FILE_BYTES: u64 = MAX_READ_BYTES;
 
 /// Minimum data per patch, or in one sparse extent, to skip the
 /// intermediate frame buffer when compression is off.
@@ -120,7 +122,7 @@ const DIRECT_PAYLOAD_BYTES: usize = 1 << 20;
 /// Most differing data `ReadDifferingBatch` returns for one file, so that
 /// neither the source nor the patch it feeds holds more of one file. A file
 /// that differs by more streams its patch instead (`PatchBegin`).
-pub const MAX_DIFFERING_FILE_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_DIFFERING_FILE_BYTES: u64 = 16 << 20;
 /// Compact comparison replies leave larger differences to the piece stream.
 pub(crate) const COMPACT_PATCH_BYTES: u64 = 1 << 20;
 
@@ -129,7 +131,7 @@ pub(crate) const COMPACT_PATCH_BYTES: u64 = 1 << 20;
 pub(crate) const NEW_FILE_STREAM: u64 = 0;
 
 /// Most new data one `PatchData` piece carries.
-pub const PATCH_PIECE_BYTES: u64 = 4 << 20;
+pub(crate) const PATCH_PIECE_BYTES: u64 = 4 << 20;
 
 /// Whether a `PatchSmallBatch` of files of these lengths stays within what a
 /// receiver builds in memory before publishing any of them: `MAX_READ_BYTES`
@@ -157,14 +159,14 @@ pub(crate) fn existing_hashes_fit(block: u64, lens: impl IntoIterator<Item = u64
 }
 
 /// Path bytes, as given by the user (absolute, or relative to the server's cwd).
-pub type PathBytes = Vec<u8>;
+pub(crate) type PathBytes = Vec<u8>;
 
 /// A syntactically strict descriptor-relative source path.
 ///
 /// This reference authorizes source discovery and stat operations. Any
 /// accompanying pathname is for display only.
 #[derive(Serialize, Clone, Debug, Eq, PartialEq)]
-pub struct RegisteredPath {
+pub(crate) struct RegisteredPath {
     root: RegisteredRootId,
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     relative: PathBytes,
@@ -237,12 +239,12 @@ pub(crate) fn validate_relative_path(path: &[u8]) -> Result<()> {
     Ok(())
 }
 /// Full BLAKE3 digest used whenever content equality affects copy behavior.
-pub type ContentDigest = [u8; 32];
+pub(crate) type ContentDigest = [u8; 32];
 
 /// Fresh nonce for one invocation. Workers derive private per-file names from it.
-pub type CopyId = [u8; 16];
+pub(crate) type CopyId = [u8; 16];
 
-pub use syq_expr::Kind;
+pub(crate) use syq_expr::Kind;
 
 /// One raw directory entry returned for interactive shell completion.
 ///
@@ -250,16 +252,16 @@ pub use syq_expr::Kind;
 /// path component can follow it. Keeping this separate from `Entry` avoids a
 /// recursive scan or unnecessary metadata on every press of Tab.
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct CompletionEntry {
+pub(crate) struct CompletionEntry {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub name: PathBytes,
     pub directory: bool,
 }
 
-pub use syq_rooted::OperatorSymlinkPolicy;
+pub(crate) use syq_rooted::OperatorSymlinkPolicy;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Entry {
+pub(crate) struct Entry {
     /// Relative to the scan root; empty means the root itself.
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
@@ -290,7 +292,7 @@ pub struct Entry {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NativeRemoveKind {
+pub(crate) enum NativeRemoveKind {
     Any,
     Contents,
     File,
@@ -299,13 +301,13 @@ pub enum NativeRemoveKind {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct NativeRemoveSelection {
+pub(crate) struct NativeRemoveSelection {
     pub path: PathBytes,
     pub kind: NativeRemoveKind,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct NativeRemoveOutcome {
+pub(crate) struct NativeRemoveOutcome {
     /// Zero-based occurrence in the caller's ordered selector list. Repeated
     /// and overlapping selectors deliberately retain distinct identities.
     pub selector: u64,
@@ -367,7 +369,7 @@ pub(crate) fn native_remove_messages<T>(
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NativeRemoveDisposition {
+pub(crate) enum NativeRemoveDisposition {
     Resolved,
     Missing,
     WouldRemove,
@@ -380,13 +382,13 @@ pub enum NativeRemoveDisposition {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct NativeRemoveFailure {
+pub(crate) struct NativeRemoveFailure {
     pub error: WireError,
     pub class: NativeRemoveErrorClass,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NativeRemoveErrorClass {
+pub(crate) enum NativeRemoveErrorClass {
     Io,
     Conflict,
 }
@@ -413,11 +415,11 @@ impl Entry {
     }
 }
 
-pub use syq_rooted::TargetCondition;
+pub(crate) use syq_rooted::TargetCondition;
 
 /// One whole-file read in the pipelined small-file path.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallRead {
+pub(crate) struct SmallRead {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     /// Authoritative source capability. When present, `path` is for diagnostics only.
@@ -432,7 +434,7 @@ pub(crate) const MAX_HASHED_FILES: usize = 256;
 
 /// One file of a `FileHashBatch`, named as in `FileHash`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct HashedFile {
+pub(crate) struct HashedFile {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     pub source: Option<RegisteredPath>,
@@ -440,7 +442,7 @@ pub struct HashedFile {
 
 /// One whole-file publication in the pipelined small-file path.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallPut {
+pub(crate) struct SmallPut {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     pub copy_id: CopyId,
@@ -471,7 +473,7 @@ pub struct SmallPut {
 /// appeared or changed since as the scan found it. A command-restricted
 /// receiver does not: its authority sets `Unknown`, and it looks.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ScannedDestination {
+pub(crate) enum ScannedDestination {
     /// Not known: the receiver looks.
     #[default]
     Unknown,
@@ -484,7 +486,7 @@ pub enum ScannedDestination {
 /// An existing file's identity and change time. Any later write to the
 /// file, or change of its metadata, changes the fingerprint.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     pub dev: u64,
     pub ino: u64,
     pub len: u64,
@@ -495,7 +497,7 @@ pub struct FileFingerprint {
 /// One existing destination file to hash in blocks, up to the length of the
 /// source that would replace it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ExistingRead {
+pub(crate) struct ExistingRead {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     pub len: u64,
@@ -505,7 +507,7 @@ pub struct ExistingRead {
 /// The comparison hashes of the blocks an existing file holds whole, and
 /// the fingerprint of the file they were read from, if there is one.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ExistingHashes {
+pub(crate) struct ExistingHashes {
     pub fingerprint: Option<FileFingerprint>,
     pub hashes: Vec<ContentDigest>,
     /// Earlier runs left partial copies of this file to resume from.
@@ -515,7 +517,7 @@ pub struct ExistingHashes {
 /// One source file to read, returning only the blocks whose comparison
 /// hashes differ from `expected`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DifferingRead {
+pub(crate) struct DifferingRead {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     pub source: Option<RegisteredPath>,
@@ -531,7 +533,7 @@ pub struct DifferingRead {
 /// concatenated with their payload hash, and the source's metadata rechecked
 /// after reading.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DifferingBlocks {
+pub(crate) struct DifferingBlocks {
     pub source: Option<Entry>,
     pub matching: Vec<bool>,
     #[serde(with = "serde_bytes")]
@@ -547,7 +549,7 @@ pub struct DifferingBlocks {
 /// metadata is set. With `update_in_place`, the new blocks are written into
 /// the existing file instead, where the receiver can vouch for it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallPatch {
+pub(crate) struct SmallPatch {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     pub copy_id: CopyId,
@@ -604,7 +606,7 @@ impl SmallPatch {
 
 /// The outcome of one file of a patch batch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SmallPatched {
+pub(crate) struct SmallPatched {
     /// When the existing file was kept, its metadata outcome.
     pub kept: Option<MetadataOutcome>,
     /// The kept or published inode, when the flags asked for it.
@@ -617,7 +619,7 @@ pub struct SmallPatched {
 
 /// Why one file of a patch batch failed.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SmallPatchError {
+pub(crate) struct SmallPatchError {
     pub error: WireError,
     /// The existing file already held the patch's contents, and only
     /// keeping it, by setting its metadata, failed. Nothing was published in
@@ -647,7 +649,7 @@ impl SmallPatchError {
 
 /// Contents and integrity hash for one successful `SmallRead`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallBlock {
+pub(crate) struct SmallBlock {
     /// Source metadata rechecked after reading, before returning the payload.
     pub source: Option<Entry>,
     #[serde(with = "serde_bytes")]
@@ -656,7 +658,7 @@ pub struct SmallBlock {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct Meta {
+pub(crate) struct Meta {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -685,7 +687,7 @@ impl Meta {
 }
 
 /// Which parts of a `Meta` to apply.
-pub mod flags {
+pub(crate) mod flags {
     pub const MODE: u8 = 1;
     pub const OWNER: u8 = 2;
     pub const GROUP: u8 = 4;
@@ -715,7 +717,7 @@ pub mod flags {
 /// reported zero is therefore a genuine measurement. A connection over UDP
 /// counts for itself, and names its congestion control `UDP`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct TcpSocketStats {
+pub(crate) struct TcpSocketStats {
     pub congestion_control: Option<String>,
     pub bytes_sent: Option<u64>,
     pub bytes_retransmitted: Option<u64>,
@@ -746,20 +748,20 @@ impl TcpSocketStats {
 
 /// Helper telemetry decoded after the preamble's build identity check.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct TransportStatsReply {
+pub(crate) struct TransportStatsReply {
     pub tcp: Option<TcpSocketStats>,
     pub(crate) observation: Option<crate::transfer_observations::ServerSnapshot>,
     pub solicited: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Which {
+pub(crate) enum Which {
     Final,
     Partial,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum Op {
+pub(crate) enum Op {
     Mkdir {
         #[serde(with = "crate::wire_budget::budgeted_bytes")]
         path: PathBytes,
@@ -967,14 +969,14 @@ impl SmallFileReplies {
 
 /// Receiver-observed mode and identity before temporary directory access.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
-pub struct DirectoryMode {
+pub(crate) struct DirectoryMode {
     pub mode: u32,
     pub dev: u64,
     pub ino: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DestinationRoot {
+pub(crate) struct DestinationRoot {
     pub ticket: DescriptorTicket,
     pub request_prefix: PathBytes,
 }
@@ -985,7 +987,7 @@ pub struct DestinationRoot {
 /// beneath the retained parent. Symlink targets are snapshotted through that
 /// opened object and are never reread through the mutable name.
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct SourceLeafIdentity {
+pub(crate) struct SourceLeafIdentity {
     pub dev: u64,
     pub ino: u64,
     pub file_type: u32,
@@ -998,7 +1000,7 @@ pub struct SourceLeafIdentity {
 /// `selection` is either empty beneath a selected directory or a literal leaf
 /// beneath its selected parent.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct RegisteredSourceRoot {
+pub(crate) struct RegisteredSourceRoot {
     /// Performance hint only; never authority or a resume identity.
     pub filesystem: Option<FilesystemHint>,
     pub ticket: DescriptorTicket,
@@ -1068,7 +1070,7 @@ impl RegisteredSourceRoot {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SourceRootSelection {
+pub(crate) struct SourceRootSelection {
     pub path: PathBytes,
     pub follow_root: bool,
 }
@@ -1078,7 +1080,7 @@ pub struct SourceRootSelection {
 /// native `--root` boundary; an unconfined base is native `--cwd` or the
 /// process working directory.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, Eq, PartialEq)]
-pub struct SourceRootBase {
+pub(crate) struct SourceRootBase {
     pub path: Option<PathBytes>,
     pub confined: bool,
 }
@@ -1111,7 +1113,7 @@ impl SourceRootBase {
 /// names the selected destination directory, and `.` or `..` retain their
 /// ordinary component semantics.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DirectoryAncestryCheck {
+pub(crate) struct DirectoryAncestryCheck {
     pub source_root: DescriptorTicket,
     /// False for an exact file or symlink: the ticket then names its parent.
     pub source_is_directory: bool,
@@ -1123,7 +1125,7 @@ pub struct DirectoryAncestryCheck {
 /// relation of the first shared suffix that is `Same`, `Descendant` or
 /// `Ancestor`; otherwise `SourceUnsearchable` if any is, else `Separate`.
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct SourceDirectoryRelations {
+pub(crate) struct SourceDirectoryRelations {
     pub relations: Vec<DirectoryRelation>,
     pub shared: DirectoryRelation,
     /// Device and inode of the source directory, or of an exact file's parent.
@@ -1132,7 +1134,7 @@ pub struct SourceDirectoryRelations {
 
 /// Relationship of one effective destination directory to its source root.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DirectoryRelation {
+pub(crate) enum DirectoryRelation {
     Separate,
     Same,
     Descendant,
@@ -1142,7 +1144,7 @@ pub enum DirectoryRelation {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum ConnectionRole {
+pub(crate) enum ConnectionRole {
     /// The one connection allowed to create endpoint-session capabilities and
     /// start its TCP data listener.
     Control,
@@ -1175,12 +1177,12 @@ pub enum ConnectionRole {
 
 /// An existing private output and an optional donor are separate states.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Preparation {
+pub(crate) struct Preparation {
     pub partial_size: Option<u64>,
     pub has_candidates: bool,
 }
 
-pub use syq_proto::payload::SparseExtent;
+pub(crate) use syq_proto::payload::SparseExtent;
 
 /// Validate sparse extents against their declared logical length `len`.
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {
@@ -1235,7 +1237,7 @@ pub(crate) fn expand_sparse(len: u32, extents: Vec<SparseExtent>) -> Vec<u8> {
     out
 }
 
-pub type Request = WireRequest<Payload>;
+pub(crate) type Request = WireRequest<Payload>;
 
 /// The path of a directory to scan, or of a source with what registered it.
 pub(crate) type ScanRoot = (PathBytes, Option<RegisteredPath>);
@@ -1247,7 +1249,7 @@ pub(crate) type ScanRoot = (PathBytes, Option<RegisteredPath>);
     serialize = "Data: serde_bytes::Serialize",
     deserialize = "Data: serde_bytes::Deserialize<'de>"
 ))]
-pub enum WireRequest<Data> {
+pub(crate) enum WireRequest<Data> {
     Hello {
         compress: bool,
         debug: bool,
@@ -1911,7 +1913,7 @@ pub enum WireRequest<Data> {
 
 /// A file to look up with others in the snapshot directories.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SnapshotLookup {
+pub(crate) struct SnapshotLookup {
     pub path: PathBytes,
     pub plan: SnapshotPlan,
     /// Coordinate aliases across local workers before holding a donor.
@@ -1929,14 +1931,14 @@ impl SnapshotLookup {
 
 /// A name to link to the snapshot file held for it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SnapshotLink {
+pub(crate) struct SnapshotLink {
     pub path: PathBytes,
     /// Remove the partials earlier copies left for it.
     pub remove_partials: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SnapshotPlan {
+pub(crate) struct SnapshotPlan {
     pub size: u64,
     pub source_time: (i64, u32),
     pub meta: Meta,
@@ -1955,7 +1957,7 @@ pub struct SnapshotPlan {
 
 /// What `TrySnapshot`, `TrySnapshots` or `PublishSnapshots` found.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum SnapshotReply {
+pub(crate) enum SnapshotReply {
     /// Nothing to use: the file is copied as usual. With `partials`, which
     /// only `TrySnapshots` tells, earlier copies may have left partials of
     /// it to resume from or remove.
@@ -1984,14 +1986,14 @@ pub enum SnapshotReply {
 
 /// Snapshot files one connection may hold open between `TrySnapshots` and
 /// `PublishSnapshots`: those a worker checks in one round trip.
-pub const MAX_HELD_SNAPSHOTS: usize = 256;
+pub(crate) const MAX_HELD_SNAPSHOTS: usize = 256;
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
 /// scanned root, as bytes: callers match it against paths they know, so it is
 /// never recovered from the message. `error` is the failure alone, and
 /// `message` the whole warning as shown.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ScanWarning {
+pub(crate) struct ScanWarning {
     pub path: Option<PathBytes>,
     pub error: WireError,
     pub message: String,
@@ -2004,7 +2006,7 @@ impl std::fmt::Display for ScanWarning {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ReadStreamRequest {
+pub(crate) struct ReadStreamRequest {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     pub source: Option<RegisteredPath>,
@@ -2044,13 +2046,13 @@ impl ReadStreamRequest {
 
 /// Bounds for small pushes. The receiver enforces them independently
 /// of the coordinator's eligibility check.
-pub const SMALL_COPY_MAX_FILES: usize = 64;
-pub const SMALL_COPY_MAX_FILE_BYTES: u64 = 1 << 20;
-pub const SMALL_COPY_MAX_TOTAL_BYTES: u64 = 4 << 20;
+pub(crate) const SMALL_COPY_MAX_FILES: usize = 64;
+pub(crate) const SMALL_COPY_MAX_FILE_BYTES: u64 = 1 << 20;
+pub(crate) const SMALL_COPY_MAX_TOTAL_BYTES: u64 = 4 << 20;
 
 /// Fresh invocation identity and optional exact destination leaf for a small push.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallCopyIdentity {
+pub(crate) struct SmallCopyIdentity {
     pub copy_id: CopyId,
     pub dst_leaf: Option<PathBytes>,
 }
@@ -2059,7 +2061,7 @@ pub struct SmallCopyIdentity {
 /// send it: beneath the request prefix, one component below the selected
 /// directory.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallCopyFile {
+pub(crate) struct SmallCopyFile {
     #[serde(with = "crate::wire_budget::budgeted_bytes")]
     pub path: PathBytes,
     /// Original source facts and expression path, before publication modes.
@@ -2069,7 +2071,7 @@ pub struct SmallCopyFile {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallCopyPayload {
+pub(crate) struct SmallCopyPayload {
     pub index: u32,
     #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
@@ -2077,7 +2079,7 @@ pub struct SmallCopyPayload {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallCopyRequest {
+pub(crate) struct SmallCopyRequest {
     /// Reuse matching destination blocks of this size. Existing files that
     /// need multiple blocks decline before payloads or session setup; new
     /// files and quick-check matches can still use the shortcut.
@@ -2108,7 +2110,7 @@ pub struct SmallCopyRequest {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum SmallCopyOutcome {
+pub(crate) enum SmallCopyOutcome {
     /// Every file was attempted; one result per file in request order.
     Published(Vec<SmallCopyFileResult>),
     /// At least one target is not a regular file. Nothing was written and the
@@ -2130,7 +2132,7 @@ pub enum SmallCopyOutcome {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmallCopyDisposition {
+pub(crate) enum SmallCopyDisposition {
     Copied,
     /// Size/mtime matched at planning time; no later source recheck.
     QuickChecked,
@@ -2141,7 +2143,7 @@ pub enum SmallCopyDisposition {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SmallCopyFileResult {
+pub(crate) struct SmallCopyFileResult {
     pub disposition: SmallCopyDisposition,
     pub error: Option<WireError>,
     /// An attempted metadata repair on a kept file. On failure the
@@ -2150,7 +2152,7 @@ pub struct SmallCopyFileResult {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SmallCopyResponse {
+pub(crate) struct SmallCopyResponse {
     pub anchor: DirectoryAnchor,
     /// Whether the directory was missing and is now created.
     pub created: bool,
@@ -2248,7 +2250,7 @@ impl Request {
 /// What changed on a kept entry. Only actual differences are reported.
 /// The coordinator compares inode metadata separately using its scan.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MetadataOutcome {
+pub(crate) struct MetadataOutcome {
     /// Successfully applied fields (MODE, TIMES, OWNER, GROUP).
     pub changed: u8,
     /// Best-effort ownership fields the receiver left unchanged.
@@ -2257,28 +2259,28 @@ pub struct MetadataOutcome {
 
 /// A matched file after the receiver has checked and applied its metadata.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeptFile {
+pub(crate) struct KeptFile {
     pub identity: Option<(u64, u64)>,
     pub metadata: MetadataOutcome,
 }
 
 /// The successful outcome of one operation in an Apply batch.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Applied {
+pub(crate) enum Applied {
     Done,
     Metadata(MetadataOutcome),
 }
 
-pub type ApplyResult = Result<Applied, WireError>;
+pub(crate) type ApplyResult = Result<Applied, WireError>;
 
-pub type Response = WireResponse<Payload>;
+pub(crate) type Response = WireResponse<Payload>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(bound(
     serialize = "Data: serde_bytes::Serialize",
     deserialize = "Data: serde_bytes::Deserialize<'de>"
 ))]
-pub enum WireResponse<Data> {
+pub(crate) enum WireResponse<Data> {
     HelloOk {
         descriptors: Option<crate::resources::Descriptors>,
         platform: String,
@@ -2479,7 +2481,7 @@ pub enum WireResponse<Data> {
 
 /// Who a file the receiver creates in the destination belongs to.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NewFileOwner {
+pub(crate) struct NewFileOwner {
     /// The owner the files it creates on the destination's filesystem show
     /// (`rooted::created_owner`), if it knows.
     pub owner: Option<u32>,
@@ -2496,7 +2498,7 @@ pub struct NewFileOwner {
 
 /// Hashes of the exact bytes copied (or existing retry bytes read).
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SeededBasis {
+pub(crate) struct SeededBasis {
     pub hashes: Vec<ContentDigest>,
     /// Hashes follow the requested final ranges rather than every file block.
     /// Missing trailing hashes always mean those blocks must be transferred.
@@ -2506,7 +2508,7 @@ pub struct SeededBasis {
 /// Identity of the filesystem owning an already-open object. Missing when the
 /// platform/filesystem cannot identify it; this is only a performance hint.
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct FilesystemHint {
+pub(crate) struct FilesystemHint {
     pub identity: String,
     pub kind: String,
     pub device: u64,
@@ -2516,7 +2518,7 @@ pub struct FilesystemHint {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct DestinationFilesystemInfo {
+pub(crate) struct DestinationFilesystemInfo {
     pub filesystem: Option<FilesystemHint>,
     pub device: u64,
     pub available_bytes: u64,
@@ -2538,7 +2540,7 @@ pub struct DestinationFilesystemInfo {
 
 /// The directory a copy to a destination root writes into.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum DestinationDirectory {
+pub(crate) enum DestinationDirectory {
     /// The root itself, which can be nothing else.
     Root,
     /// This parent of the root, which the copy creates or replaces.
@@ -2553,14 +2555,14 @@ pub enum DestinationDirectory {
 
 /// How to create a missing destination directory (`CreateOperatorDirectory`).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NewDestinationDirectory {
+pub(crate) struct NewDestinationDirectory {
     pub mode: u32,
     pub require_absent: bool,
 }
 
 /// Reply to `PrepareDestination`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct PreparedDestination {
+pub(crate) struct PreparedDestination {
     /// What is at the destination root, as `PruneLookup` reports it.
     pub entry: Option<Entry>,
     /// None when the lookup leaves the directory open, as a symlink does, or
@@ -2570,7 +2572,7 @@ pub struct PreparedDestination {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct SelectedDestination {
+pub(crate) struct SelectedDestination {
     /// Whether it is the root itself, rather than its parent.
     pub is_root: bool,
     /// As `CheckOperatorDirectory` returns it: None for a missing directory.
@@ -2587,7 +2589,7 @@ pub struct SelectedDestination {
 
 /// A destination directory that was missing, now registered.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct CreatedDestination {
+pub(crate) struct CreatedDestination {
     pub anchor: DirectoryAnchor,
     /// Whether this request created it, rather than finding one that
     /// appeared since the lookup.
@@ -2598,7 +2600,7 @@ pub struct CreatedDestination {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct DestinationFilesystemTarget {
+pub(crate) struct DestinationFilesystemTarget {
     /// Directory path relative to the retained destination root: one
     /// component of a selected directory, or any directory beneath an
     /// installed root.
@@ -2608,7 +2610,7 @@ pub struct DestinationFilesystemTarget {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct WireError {
+pub(crate) struct WireError {
     pub message: String,
     /// Receiver-derived meaning. Numeric errno values are retained only for
     /// diagnostics because their values differ between operating systems.
@@ -2623,7 +2625,7 @@ pub struct WireError {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WireIoKind {
+pub(crate) enum WireIoKind {
     NotFound,
     PermissionDenied,
     AlreadyExists,
@@ -2646,7 +2648,7 @@ pub enum WireIoKind {
 /// Why the receiver will not change an existing file in place, and the copy
 /// replaces it instead (`fsops::vouch`).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum ReplaceReason {
+pub(crate) enum ReplaceReason {
     NotRegular,
     OtherNames,
     /// Its filesystem's link counts cannot be trusted.
@@ -2704,7 +2706,7 @@ impl ReplaceReason {
 /// finalized with. They decide whether the receiver may write an existing
 /// file at the name in place (`fsops::vouch::update_refusal`).
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct InPlaceUpdate {
+pub(crate) struct InPlaceUpdate {
     pub meta: Meta,
     pub flags: u8,
     /// Under `--only-existing`, the identity of the file the scan found:
@@ -2744,7 +2746,7 @@ impl std::fmt::Display for WireError {
 impl std::error::Error for WireError {}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct DirectoryAnchor {
+pub(crate) struct DirectoryAnchor {
     pub path: PathBytes,
     pub dev: u64,
     pub ino: u64,
@@ -2753,7 +2755,7 @@ pub struct DirectoryAnchor {
 }
 
 /// Rough serialized size, so big blocks are encoded without reallocation.
-pub trait SizeHint {
+pub(crate) trait SizeHint {
     /// Take ownership of a frame so payload messages can keep its storage.
     /// Other messages continue to deserialize their fields into owned values.
     fn decode_frame(payload: FrameBuffer) -> io::Result<crate::wire_budget::Budgeted<Self>>
@@ -3140,7 +3142,7 @@ impl<W: Write> postcard::ser_flavors::Flavor for MessageOutput<'_, W> {
     }
 }
 
-pub struct FrameWriter<W: Write> {
+pub(crate) struct FrameWriter<W: Write> {
     w: BufWriter<W>,
     pub compress: bool,
     preamble_written: bool,
@@ -3354,7 +3356,7 @@ impl<W: Write> FrameWriter<W> {
     }
 }
 
-pub struct FrameReader<R: Read> {
+pub(crate) struct FrameReader<R: Read> {
     pool: payload::FramePool,
     r: BufReader<R>,
     preamble_read: bool,

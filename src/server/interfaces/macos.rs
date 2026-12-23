@@ -83,7 +83,7 @@ fn enumerate() -> io::Result<Vec<InterfaceAddress>> {
 
 fn interface_speed(name: &CStr) -> u32 {
     // The bridge returns Mbps, with zero for unavailable/inactive interfaces.
-    speed_mbps(::syq::macos_link_speed(name))
+    speed_mbps(crate::macos_link_speed(name))
 }
 
 fn speed_mbps(rate: f64) -> u32 {

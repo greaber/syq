@@ -3,7 +3,10 @@
 //! can be checked.
 
 use crate::model::mix;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 pub const ROOT: u64 = 1;
 
@@ -286,6 +289,99 @@ impl Tree {
             }
         }
     }
+
+    /// Files that are not the copied version's regular file with its contents
+    /// and modification time, and entries that should not be there.
+    pub fn verify(&self, files: &FileSet, version: u64) -> (u64, u64) {
+        let (mut wrong, mut extra) = (0, 0);
+        let (mut directories, mut names) = (HashSet::new(), HashSet::new());
+        let mut expected = vec![0; 1 << 20];
+        let Some(Node {
+            body: Body::Directory(root_children),
+            ..
+        }) = self.nodes.get(&ROOT)
+        else {
+            return (files.count(), 0);
+        };
+        for index in 0..files.count() {
+            let file = files.file(index, version);
+            let right = (|| {
+                let dir_id = root_children.get(file.directory.as_bytes())?;
+                let Body::Directory(dir_children) = &self.nodes.get(&dir_id)?.body else {
+                    return None;
+                };
+                let file_id = dir_children.get(file.name.as_bytes())?;
+                let node = self.nodes.get(&file_id)?;
+                let Body::File(content) = &node.body else {
+                    return None;
+                };
+                if content.len() != file.size || node.modified != file.modified {
+                    return None;
+                }
+                match content {
+                    Content::Pattern { seed, len } if *seed == file.seed && *len == file.size => {
+                        Some(())
+                    }
+                    Content::Pattern { seed, .. } => {
+                        let mut actual = vec![0; expected.len().min(file.size as usize)];
+                        let mut at = 0;
+                        while at < file.size {
+                            let part = (file.size - at).min(expected.len() as u64) as usize;
+                            pattern(file.seed, at, &mut expected[..part]);
+                            pattern(*seed, at, &mut actual[..part]);
+                            if actual[..part] != expected[..part] {
+                                return None;
+                            }
+                            at += part as u64;
+                        }
+                        Some(())
+                    }
+                    Content::Bytes(bytes) => {
+                        let mut at = 0;
+                        while at < file.size {
+                            let part = (file.size - at).min(expected.len() as u64) as usize;
+                            pattern(file.seed, at, &mut expected[..part]);
+                            if bytes[at as usize..at as usize + part] != expected[..part] {
+                                return None;
+                            }
+                            at += part as u64;
+                        }
+                        Some(())
+                    }
+                }
+            })()
+            .is_some();
+            wrong += u64::from(!right);
+            names.insert(Path::new(&file.directory).join(&file.name));
+            directories.insert(PathBuf::from(file.directory));
+        }
+        let mut unread = vec![(ROOT, PathBuf::new())];
+        while let Some((dir_id, directory)) = unread.pop() {
+            let Some(Node {
+                body: Body::Directory(children),
+                ..
+            }) = self.nodes.get(&dir_id)
+            else {
+                continue;
+            };
+            for (_, entry_name, child_id) in children.after(0) {
+                let name = directory.join(OsStr::from_bytes(entry_name));
+                match self.nodes.get(&child_id).map(|node| &node.body) {
+                    Some(Body::Directory(_)) => {
+                        extra += u64::from(!directories.contains(&name));
+                        unread.push((child_id, name));
+                    }
+                    Some(Body::File(_)) => {
+                        extra += u64::from(!names.contains(&name));
+                    }
+                    _ => {
+                        extra += 1;
+                    }
+                }
+            }
+        }
+        (wrong, extra)
+    }
 }
 
 #[cfg(test)]
@@ -321,5 +417,62 @@ mod tests {
         assert_eq!(changed_at(new.modified.1), Some(42));
         // Directories have none.
         assert_eq!(changed_at(0), None);
+    }
+
+    #[test]
+    fn verify_checks_contents_times_and_extra_entries_in_memory() {
+        let files = FileSet::new(&[(2, 32)], 1, 7);
+        let mut tree = Tree::new();
+        tree.fill(&files, 1);
+        assert_eq!(tree.verify(&files, 1), (0, 0));
+        assert_eq!(tree.verify(&files, 0), (2, 0));
+
+        // Written bytes (as FUSE writes produce) verify identically to patterns.
+        let f0 = files.file(0, 1);
+        let id0 = tree
+            .children(ROOT)
+            .unwrap()
+            .get(f0.directory.as_bytes())
+            .unwrap();
+        let file0 = tree.children(id0).unwrap().get(f0.name.as_bytes()).unwrap();
+        tree.nodes.get_mut(&file0).unwrap().body = Body::File(Content::Bytes({
+            let mut bytes = vec![0; f0.size as usize];
+            pattern(f0.seed, 0, &mut bytes);
+            bytes
+        }));
+        assert_eq!(tree.verify(&files, 1), (0, 0));
+
+        // A corrupted byte or wrong mtime is flagged.
+        if let Body::File(Content::Bytes(bytes)) = &mut tree.nodes.get_mut(&file0).unwrap().body {
+            bytes[5] ^= 0xff;
+        }
+        assert_eq!(tree.verify(&files, 1), (1, 0));
+        if let Body::File(Content::Bytes(bytes)) = &mut tree.nodes.get_mut(&file0).unwrap().body {
+            bytes[5] ^= 0xff;
+        }
+        tree.nodes.get_mut(&file0).unwrap().modified.0 += 1;
+        assert_eq!(tree.verify(&files, 1), (1, 0));
+        tree.nodes.get_mut(&file0).unwrap().modified = f0.modified;
+
+        // Extra symlink, extra nested directory + file, and symlink replacing a file.
+        tree.put(
+            id0,
+            b"extra",
+            Node::new(Body::Link(b"target".to_vec()), 0o777, (0, 0)),
+        );
+        assert_eq!(tree.verify(&files, 1), (0, 1));
+        let extra_dir = tree.put(
+            ROOT,
+            b"unexpected",
+            Node::new(Body::Directory(Children::default()), 0o755, (0, 0)),
+        );
+        tree.put(
+            extra_dir,
+            b"stray",
+            Node::new(Body::File(Content::Bytes(Vec::new())), 0o644, (0, 0)),
+        );
+        assert_eq!(tree.verify(&files, 1), (0, 3));
+        tree.nodes.get_mut(&file0).unwrap().body = Body::Link(b"nope".to_vec());
+        assert_eq!(tree.verify(&files, 1), (1, 4));
     }
 }

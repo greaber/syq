@@ -232,43 +232,50 @@ def summary(results):
             "elapsed_s": seconds(results)}
 
 
-def judge(situation, runs, base, new=None):
+def judge(situation, runs, base, new=None, fixed=True):
     """Everything the report says about one situation. `runs` maps a fixed
     count or a build's name to one result per draw. Fixed counts other than
     the best have only the first. What each count is worth comes from there,
     where all of them met the same storage at the same moments."""
-    best = best_fixed(runs)
+    if not fixed and not new:
+        raise ValueError("fixed counts are required when judging a single build")
     draws = len(runs[base])
-    first = {count: runs[count][0] for count in counts_of(runs)}
-    standings = standings_of(first, best, periods_of(situation.moments(1)))
-    reference = seconds(runs[best])
     out = {"name": situation.name, "title": situation.title, "words": situation.sentence(),
-           "best": best, "best_s": typical(reference),
-           "best_arrived_s": [result["arrived_s"] for result in runs[best]],
-           "fixed_s": {count: result["elapsed_s"] for count, result in first.items()},
            "builds": {}}
+    if fixed:
+        best = best_fixed(runs)
+        first = {count: runs[count][0] for count in counts_of(runs)}
+        standings = standings_of(first, best, periods_of(situation.moments(1)))
+        reference = seconds(runs[best])
+        out |= {"best": best, "best_s": typical(reference),
+                "best_arrived_s": [result["arrived_s"] for result in runs[best]],
+                "fixed_s": {count: result["elapsed_s"] for count, result in first.items()}}
     if len(situation.cases(1, None)) > 1:
         # A copy that was stopped cannot tell.
         out["remembered"] = any(not result["trace"] or result["trace"]["start"] == "history"
                                 for build in filter(None, (base, new)) for result in runs[build])
     for build in filter(None, (base, new)):
         results = runs[build]
-        ratios = [time / least for time, least in zip(seconds(results), reference)]
-        causes = [losses(result, reference[draw], best, standings, situation.moments(draw + 1))
-                  for draw, result in enumerate(results)]
-        out["builds"][build] = summary(results) | {
-            "behind": typical(ratios),
+        entry = summary(results) | {
             "first_s": statistics.median(result["arrived_s"][0] for result in results)
                        if all(result["arrived_s"] for result in results) else None,
             "peak_mb": max((sum(cost(result, role, "peak_kb") for role in ROLES) / 1024
                             for result in results if told(result)), default=None),
-            # As shares of the best fixed time, so long copies do not drown
-            # out short ones when these are averaged.
-            "lost": {cause: sum(part[cause] / least for part, least in zip(causes, reference))
-                     / len(causes) for cause in CAUSES},
             "traces": [result.get("trace") for result in results],
             "arrived_s": [result["arrived_s"] for result in results],
         }
+        if fixed:
+            ratios = [time / least for time, least in zip(seconds(results), reference)]
+            causes = [losses(result, reference[draw], best, standings, situation.moments(draw + 1))
+                      for draw, result in enumerate(results)]
+            entry |= {
+                "behind": typical(ratios),
+                # As shares of the best fixed time, so long copies do not drown
+                # out short ones when these are averaged.
+                "lost": {cause: sum(part[cause] / least for part, least in zip(causes, reference))
+                         / len(causes) for cause in CAUSES},
+            }
+        out["builds"][build] = entry
     if new:
         out["change"] = compare(runs[base], runs[new])
         ratios = out["change"]["ratios"]
