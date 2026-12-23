@@ -479,6 +479,9 @@ pub enum ScannedDestination {
     Absent,
     /// A regular file with these permission bits.
     File(u32),
+    /// Nothing, in a directory that this copy created: earlier ones left no
+    /// partials there either. Only a copy with `--link-dest` tells.
+    NewDirectory,
 }
 
 /// An existing file's identity and change time. Any later write to the
@@ -1845,14 +1848,7 @@ pub enum WireRequest<Data> {
         follow_symlinks: bool,
         workers: usize,
     },
-    /// A local receiver can use only the snapshot directories opened at launch.
-    /// Replies `Snapshot`.
-    TrySnapshot {
-        path: PathBytes,
-        plan: Box<SnapshotPlan>,
-    },
-    /// Link files that `TrySnapshot` or `TrySnapshots` holds ready. Replies
-    /// `Snapshots`.
+    /// Link files that `TrySnapshots` holds ready. Replies `Snapshots`.
     PublishSnapshots(Vec<SnapshotLink>),
     /// Which snapshot fallbacks this receiver has met. Replies
     /// `SnapshotNotices`.
@@ -1895,9 +1891,10 @@ pub enum WireRequest<Data> {
         /// Its scan is empty.
         refuses_directory: bool,
     },
-    /// Like TrySnapshot for several files, on the local receiver only. Those
-    /// that match are held open together, up to `MAX_HELD_SNAPSHOTS`, in
-    /// addition to those of the requests before it unless it is the `first`.
+    /// Look files up in the snapshot directories, on the local receiver only,
+    /// which can use none but those opened at launch. The files that match
+    /// are held open together, up to `MAX_HELD_SNAPSHOTS`, in addition to
+    /// those of the requests before it unless it is the `first`.
     /// PublishSnapshots consumes a candidate by its rooted destination.
     /// Replies `Snapshots`.
     TrySnapshots {
@@ -1906,7 +1903,7 @@ pub enum WireRequest<Data> {
     },
 }
 
-/// A file to look up with others in the snapshot directories.
+/// A file to look up in the snapshot directories.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SnapshotLookup {
     pub path: PathBytes,
@@ -1950,12 +1947,11 @@ pub struct SnapshotPlan {
     pub source: Option<(u64, u64)>,
 }
 
-/// What `TrySnapshot`, `TrySnapshots` or `PublishSnapshots` found.
+/// What `TrySnapshots` or `PublishSnapshots` found.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotReply {
-    /// Nothing to use: the file is copied as usual. With `partials`, which
-    /// only `TrySnapshots` tells, earlier copies may have left partials of
-    /// it to resume from or remove.
+    /// Nothing to use: the file is copied as usual. With `partials`, earlier
+    /// copies may have left partials of it to resume from or remove.
     Unused { partials: bool },
     /// A same-name file passed every check but its contents: ask again with
     /// the source's hash.
@@ -2463,7 +2459,6 @@ pub enum WireResponse<Data> {
         hash: ContentDigest,
         extents: Vec<SparseExtent>,
     },
-    Snapshot(SnapshotReply),
     /// For each file of the request, in order.
     Snapshots(Vec<Result<SnapshotReply, WireError>>),
     SnapshotNotices(u8),

@@ -2,6 +2,7 @@
 //! command line can register a snapshot root. Requests carry destination names.
 use super::*;
 use crate::proto::MAX_HELD_SNAPSHOTS;
+use crate::rooted::HeldParent;
 use clap::Parser;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
@@ -184,11 +185,17 @@ impl PendingLink {
     }
 }
 
+/// The directories of the last file of a request, kept open for the next one
+/// in them, with what was read of them: its own and the snapshot's.
+#[derive(Default)]
+pub(super) struct Nearby {
+    target: Option<HeldParent>,
+    donor: Option<HeldParent>,
+}
+
 /// Whether other workers may be linking other names of a snapshot file.
 #[derive(Clone, Copy)]
 enum Turn {
-    /// They may not: the worker looks up and links one file at a time.
-    Alone,
     /// Tell the worker the identity of a file with this many links or more,
     /// to reserve it.
     Discover(u64),
@@ -224,7 +231,7 @@ impl FsOps {
             .iter()
             .position(|link| link.targets(&target))
             .context("no snapshot link prepared for this target")?;
-        let pending = self.snapshot_links.swap_remove(index);
+        let pending = self.snapshot_links.remove(index).expect("found above");
         // Whatever stops the link, the file is copied instead.
         let unused = |raised: u8| {
             notice(pending.passed_over | raised);
@@ -240,7 +247,7 @@ impl FsOps {
         }
         let identity = (pending.checked.dev, pending.checked.ino);
         let linked = target.root.publish_open_hardlink(
-            (pending.root, &pending.donor, &pending.file),
+            (pending.root, &pending.donor, &pending.file, current),
             &target.relative,
             identity,
             pending.condition,
@@ -279,72 +286,86 @@ impl FsOps {
         Err(error)
     }
 
-    /// Find a snapshot file to link for `path`. With `ahead`, the lookup of
-    /// one file among others, keep it open next to theirs.
+    /// Find a snapshot file to link for a file, and keep it open next to
+    /// those of others.
     pub(super) fn try_snapshot(
         &mut self,
-        path: &[u8],
-        plan: &SnapshotPlan,
-        ahead: Option<&SnapshotLookup>,
+        file: &SnapshotLookup,
+        nearby: &mut Nearby,
     ) -> Result<SnapshotReply> {
+        let SnapshotLookup {
+            path,
+            plan,
+            reserved,
+            ruled_out,
+        } = file;
         let snapshots = SNAPSHOTS
             .get()
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
+        // An unknown scan does not show that there are none.
+        let partials = plan.scanned != ScannedDestination::NewDirectory
+            && self.descriptor_session.partials.contains(&target) != Some(false);
+        let held = self.snapshot_links.len();
+        if held >= MAX_HELD_SNAPSHOTS
+            || self.snapshot_links.iter().any(|link| link.targets(&target))
+        {
+            return Ok(SnapshotReply::Full);
+        }
         let mut extra = None;
-        let mut partials = false;
-        if ahead.is_some() {
-            // An unknown scan does not show that there are none.
-            partials = self.descriptor_session.partials.contains(&target) != Some(false);
-            let held = self.snapshot_links.len();
-            if held >= MAX_HELD_SNAPSHOTS
-                || self.snapshot_links.iter().any(|link| link.targets(&target))
-            {
+        if held < FD_CACHE_MAX {
+            // Charge the held files to this connection's existing descriptor
+            // cache. No range reads or writes interleave with a group.
+            self.make_cache_room();
+        } else {
+            extra = ExtraHeld::take();
+            if extra.is_none() {
                 return Ok(SnapshotReply::Full);
-            }
-            if held < FD_CACHE_MAX {
-                // Charge the held files to this connection's existing
-                // descriptor cache. No range reads or writes interleave with
-                // a group.
-                self.make_cache_room();
-            } else {
-                extra = ExtraHeld::take();
-                if extra.is_none() {
-                    return Ok(SnapshotReply::Full);
-                }
             }
         }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
-        let ruled_out = ahead.map_or(&[][..], |lookup| &lookup.ruled_out);
-        let mut turn = match ahead.map(|lookup| lookup.reserved) {
-            Some(Some(identity)) => Turn::Reserved(identity),
+        let mut turn = match *reserved {
+            Some(identity) => Turn::Reserved(identity),
             // With overlapping snapshot roots even a single name can be
             // reached by two different relative paths.
-            Some(None) => Turn::Discover(if snapshots.roots.len() > 1 { 1 } else { 2 }),
-            None => Turn::Alone,
+            None => Turn::Discover(if snapshots.roots.len() > 1 { 1 } else { 2 }),
         };
         // Notices for directories passed over, raised only if no later one
         // gives the link.
         let mut passed_over = 0;
         for root in &snapshots.roots {
-            let Some(mut file) = open_donor(root, &lookup) else {
+            // Not opened to be read, which would wait for the writer of a
+            // FIFO, and on NFSv4 can have the server lend the file to this
+            // client: it takes it back, after a delay, before a link.
+            let Ok(file) = root.open_metadata_held(&lookup, &mut nearby.donor) else {
                 continue;
             };
-            let is_one_of = |file: &File, identities: &[(u64, u64)]| {
-                file.metadata()
-                    .is_ok_and(|m| identities.contains(&(m.dev(), m.ino())))
+            let Ok(metadata) = file.metadata() else {
+                continue;
             };
+            if !metadata.is_file() {
+                continue;
+            }
+            let identity = (metadata.dev(), metadata.ino());
             // Directories often hold the same file.
-            if !ruled_out.is_empty() && is_one_of(&file, ruled_out) {
+            if ruled_out.contains(&identity) {
                 continue;
             }
             if self.owned.is_none() {
-                match self.match_snapshot(root, &target, &mut file, plan, &mut passed_over, turn) {
+                match self.match_snapshot(
+                    (root, &lookup),
+                    &target,
+                    (&file, &metadata),
+                    plan,
+                    &mut passed_over,
+                    turn,
+                    &mut nearby.target,
+                ) {
                     Ok(Some(Candidate::Shared(key))) => {
                         return Ok(SnapshotReply::Shared(key));
                     }
                     Ok(Some(Candidate::Link(checked))) => {
-                        self.snapshot_links.push(PendingLink {
+                        self.snapshot_links.push_back(PendingLink {
                             _extra: extra,
                             root,
                             donor: lookup,
@@ -369,8 +390,8 @@ impl FsOps {
                         // Its contents, its access time or a change since can
                         // speak against the file that was reserved. The next
                         // directory can still have another.
-                        if let Turn::Reserved(identity) = turn {
-                            if is_one_of(&file, &[identity]) {
+                        if let Turn::Reserved(reserved) = turn {
+                            if reserved == identity {
                                 turn = Turn::Rejected(identity);
                             }
                         }
@@ -382,17 +403,18 @@ impl FsOps {
         Ok(SnapshotReply::Unused { partials })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn match_snapshot(
         &mut self,
-        root: &Root,
+        (root, name): (&Root, &RelativePath),
         target: &RootedTarget,
-        file: &mut File,
+        (file, metadata): (&File, &fs::Metadata),
         plan: &SnapshotPlan,
         passed_over: &mut u8,
         turn: Turn,
+        directory: &mut Option<HeldParent>,
     ) -> Result<Option<Candidate>> {
-        let metadata = file.metadata()?;
-        let before = root_metadata_from_std(&metadata)?;
+        let before = root_metadata_from_std(metadata)?;
         if before.len != plan.size
             || (before.mtime, before.mtime_nsec) != plan.source_time
             || (before.mtime, before.mtime_nsec) != (plan.meta.mtime, plan.meta.mtime_nsec)
@@ -403,8 +425,8 @@ impl FsOps {
             return Ok(None);
         }
         let profile = root.profile_on(before.dev, file);
-        let parent = target.root.parent_directory(&target.relative)?;
-        let parent_metadata = parent.metadata()?;
+        let parent = target.root.held_parent(&target.relative, directory)?;
+        let parent_metadata = parent.metadata()?.clone();
         if parent_metadata.dev() != before.dev {
             *passed_over |= NOTICE_OTHER_FILESYSTEM;
             return Ok(None);
@@ -420,21 +442,24 @@ impl FsOps {
         meta.mode = receiver_mode::with_kept_set_id(file, meta.mode, replaced)?;
         let inode = meta.inode_metadata.as_deref();
         if before.mode & 0o7777 != meta.mode & 0o7777
-            || !vouch::owner_vouches(target.into(), &metadata, &meta, flags)
+            || !vouch::owner_vouches(target.into(), metadata, &meta, flags)
             || (flags & flags::OWNER != 0 && before.uid != meta.uid)
             || (flags & flags::GROUP != 0 && before.gid != meta.gid)
             || (flags & flags::GROUP == 0
-                && apply::new_file_group_may_differ(target, before.gid, None))
+                && apply::group_may_differ(
+                    Some((parent_metadata.gid(), parent_metadata.mode())),
+                    before.gid,
+                ))
             || crate::inode_metadata::has_file_capability(file)?
             || crate::inode_metadata::acl_differs_from_final(
                 file,
                 inode,
-                || crate::inode_metadata::inherited_acl(&parent),
+                || parent.inherited_acl(),
                 meta.mode,
             )?
             || crate::inode_metadata::would_change_besides_atime(file, inode, meta.mode)?
             || crate::inode_metadata::donor_only_attributes(file, inode, &mut || {
-                new_file_attributes(&parent, &parent_metadata)
+                new_file_attributes(parent.directory(), &parent_metadata)
             })?
         {
             return Ok(None);
@@ -460,26 +485,35 @@ impl FsOps {
             Turn::Reserved(reserved) if reserved != identity => return Ok(None),
             _ => {}
         }
+        // `publish_snapshot` checks for any change since.
+        let mut checked = before;
         if let (true, Some(hash)) = (plan.hash_required, &plan.hash) {
             #[cfg(debug_assertions)]
             record_test_event(
                 "SYQ_TEST_SNAPSHOT_READS",
                 format_args!("{}", String::from_utf8_lossy(target.relative.as_bytes())),
             )?;
-            crate::inode_metadata::prepare_read(file, self.inode_preservation.open_noatime);
-            if hash.verify_reader(file).is_err() {
+            let Some(mut contents) = open_donor(root, name) else {
+                return Ok(None);
+            };
+            let opened = contents.metadata()?;
+            if (opened.dev(), opened.ino()) != identity {
                 return Ok(None);
             }
+            crate::inode_metadata::prepare_read(&contents, self.inode_preservation.open_noatime);
+            if hash.verify_reader(&mut contents).is_err() {
+                return Ok(None);
+            }
+            checked = root_metadata_from_std(&file.metadata()?)?;
         }
-        let after = root_metadata_from_std(&file.metadata()?)?;
-        if !before.same_except_access_time(after)
+        if !before.same_except_access_time(checked)
             || inode
                 .and_then(|m| m.atime)
-                .is_some_and(|time| time != after.atime)
+                .is_some_and(|time| time != checked.atime)
         {
             return Ok(None);
         }
-        Ok(Some(Candidate::Link(after)))
+        Ok(Some(Candidate::Link(checked)))
     }
 }
 

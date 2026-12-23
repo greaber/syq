@@ -1,8 +1,8 @@
-//! Small round-trip counts for a download with `--link-dest`. A worker looks
-//! up many files at once in the earlier snapshots, which are on its own
-//! machine, and holds the ones that match open. Then it checks all their
-//! sources again with one request, and links them. The files without a match
-//! are copied as they would be without `--link-dest`.
+//! Few requests for a copy with `--link-dest`. A worker looks up many files
+//! at once in the earlier snapshots, which are on its own machine, and holds
+//! the ones that match open. Then it checks all their sources again with one
+//! request, which for a download is one round trip, and links them. The files
+//! without a match are copied as they would be without `--link-dest`.
 //!
 //! The order for each file is that of `Worker::try_snapshot`: choose and hold
 //! a snapshot file, check the source again, then link if neither has changed.
@@ -10,6 +10,11 @@
 use super::*;
 use crate::hashing::Digest;
 use crate::transfer::publication::{source_recheck_reply, source_recheck_request};
+
+/// How many files a worker of a local copy claims at once. More requests cost
+/// little there, but on slow storage the last worker with many files would keep
+/// the others waiting for seconds.
+const LOCAL_GROUP_FILES: usize = 64;
 
 /// What is known of a claimed file.
 enum Probe {
@@ -44,12 +49,10 @@ impl Worker {
     /// replaced for its metadata, keeps the per-file path.
     pub(in crate::transfer) fn snapshot_candidate(&self, idx: usize) -> bool {
         if !self.opts.snapshots.enabled()
-            || !self.opts.src_remote
             || self.opts.dst_remote
-            || self.opts.same_host
             || self.opts.restricted_receiver
             || self.opts.dry_run
-            || !self.src.supports_request_pipelining()
+            || self.opts.src_remote && !self.src.supports_request_pipelining()
         {
             return false;
         }
@@ -93,10 +96,15 @@ impl Worker {
         } else {
             u64::MAX
         };
+        let max_files = if self.opts.same_host {
+            self.fast_batch_files.min(LOCAL_GROUP_FILES)
+        } else {
+            self.fast_batch_files
+        };
         let siblings = self.sched.take_comparison_peers(
             (idx, size),
             self.gate.active(),
-            self.fast_batch_files,
+            max_files,
             max_bytes,
             max_bytes,
             false,
@@ -105,8 +113,14 @@ impl Worker {
             .into_iter()
             .partition(|&i| self.snapshot_candidate(i));
         self.sched.return_comparison_peers(&others);
-        let mut files: Vec<_> = std::iter::once(idx)
-            .chain(siblings)
+        // The receiver opens the directory of files that follow each other once.
+        let mut files: Vec<_> = std::iter::once(idx).chain(siblings).collect();
+        {
+            let jobs = self.sched.jobs.lock().unwrap();
+            files.sort_by_cached_key(|&idx| jobs[idx].dst());
+        }
+        let mut files: Vec<_> = files
+            .into_iter()
             .map(|idx| Claimed {
                 idx,
                 probe: Probe::Lookup,

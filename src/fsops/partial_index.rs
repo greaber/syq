@@ -185,6 +185,12 @@ impl PartialDirectories {
         let mut loaded = false;
         let names = listing.get_or_init(|| {
             loaded = true;
+            #[cfg(debug_assertions)]
+            record_test_event(
+                "SYQ_TEST_PARTIAL_SCANS",
+                format_args!("{}", String::from_utf8_lossy(key.1.as_bytes())),
+            )
+            .ok()?;
             scan(&target.root, &key.1).ok()
         });
         if loaded {

@@ -8129,9 +8129,15 @@ fn read_sources_are_rechecked_on_the_reading_thread() {
     for index in 0..count {
         fs::write(temporary.path().join(format!("f{index}")), b"data").unwrap();
     }
-    // The batches the calling thread hands to the pool while `request` runs.
-    let pooled = |request: &dyn Fn(Vec<RegisteredPath>) -> Request| {
-        let (mut worker, selections, _control) = registered_source_worker(&[temporary.path()]);
+    // The batches the calling thread hands to the pool while `request` runs,
+    // for a worker or for the planner's connection.
+    let pooled = |by_worker: bool, request: &dyn Fn(Vec<RegisteredPath>) -> Request| {
+        let (worker, selections, control) = registered_source_worker(&[temporary.path()]);
+        let (mut worker, _other) = if by_worker {
+            (worker, control)
+        } else {
+            (control, worker)
+        };
         let sources = (0..count)
             .map(|index| selections[0].join(format!("f{index}").as_bytes()).unwrap())
             .collect();
@@ -8157,7 +8163,7 @@ fn read_sources_are_rechecked_on_the_reading_thread() {
     // The worker read every file itself before statting it again, which
     // costs less than waking the pool.
     assert_eq!(
-        pooled(&|sources| {
+        pooled(true, &|sources| {
             Request::ReadSmallBatch(
                 sources
                     .into_iter()
@@ -8172,15 +8178,16 @@ fn read_sources_are_rechecked_on_the_reading_thread() {
         }),
         0
     );
-    // Sources nothing has read yet, such as a list's, share the pool.
-    assert_eq!(
-        pooled(&|sources| Request::StatMany {
+    // So does statting others on a local filesystem, which the scan has read,
+    // while other workers do the same. The planner has the pool to itself.
+    for (by_worker, batches) in [(true, 0), (false, 1)] {
+        let stats = |sources: Vec<_>| Request::StatMany {
             paths: vec![b"/display/path/is/not/authority".to_vec(); sources.len()],
             sources: Some(sources),
             follow: false,
-        }),
-        1
-    );
+        };
+        assert_eq!(pooled(by_worker, &stats), batches);
+    }
 }
 
 #[test]

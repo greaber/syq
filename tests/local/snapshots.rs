@@ -809,6 +809,86 @@ fn a_link_keeps_a_selected_file_named_as_its_partial() {
     assert_eq!(read(&tree.path(&format!("dst/{payload}"))), b"selected");
 }
 
+/// A local copy checks its sources and links in groups too, although files
+/// of 80 directories take turns by their size. It looks for partials of
+/// earlier copies only in directories that were there before it, once for the
+/// files that a group has of each.
+#[cfg(debug_assertions)]
+#[test]
+fn local_snapshots_are_made_in_groups() {
+    let tree = Tmp::new();
+    for directory in 0..80 {
+        for i in 0..5 {
+            let name = format!("d{directory:02}/{i}");
+            for side in ["src", "old"] {
+                fixture(&tree, &format!("{side}/{name}"), &vec![b'x'; 100 * i]);
+            }
+        }
+    }
+    for existing in [false, true] {
+        let dst = if existing { "existing" } else { "new" };
+        let logs = ["stats", "scans"].map(|log| tree.path(&format!("{dst}.{log}")));
+        for directory in (0..80).filter(|_| existing) {
+            fs::create_dir_all(tree.path(&format!("{dst}/d{directory:02}"))).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&tree.0)
+            .args(["cp", "--link-dest=old", "--performance-tuning=workers=1"])
+            .args(["--srcs-in", "src", "--into", dst])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_REGISTERED_STATS", &logs[0])
+            .env("SYQ_TEST_PARTIAL_SCANS", &logs[1])
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        for directory in 0..80 {
+            for i in 0..5 {
+                let name = format!("d{directory:02}/{i}");
+                assert_eq!(
+                    inode(&tree, &format!("{dst}/{name}")),
+                    inode(&tree, &format!("old/{name}"))
+                );
+            }
+        }
+        let [checks, scans] = logs.map(|log| fs::read_to_string(log).unwrap_or_default());
+        assert_eq!(checks, "64\n".repeat(6) + "16\n");
+        let scans = scans.lines().count();
+        assert!(scans <= if existing { 160 } else { 0 }, "{scans}");
+    }
+}
+
+/// Each new name changes the inode of a snapshot file, by which the other
+/// workers tell whether theirs has changed. They take turns with its names
+/// instead of copying some, also where existing files are compared one by one
+/// before they are replaced.
+#[test]
+fn a_local_snapshot_links_every_name_of_one_file() {
+    for existing in [false, true] {
+        let tree = Tmp::new();
+        fixture(&tree, "old/basis", b"good");
+        for i in 0..300 {
+            fixture(&tree, &format!("src/{i:03}"), b"good");
+            fs::hard_link(tree.path("old/basis"), tree.path(&format!("old/{i:03}"))).unwrap();
+            if existing {
+                fixture(&tree, &format!("dst/{i:03}"), b"evil");
+            }
+        }
+        copy(
+            &tree,
+            &[
+                "--compare=hash",
+                "--link-dest=old",
+                "--srcs-in",
+                "src",
+                "--into",
+                "dst",
+            ],
+        );
+        let names = tree.path("old/basis").metadata().unwrap().nlink();
+        assert_eq!(names, 601, "{existing}");
+    }
+}
+
 /// The single-name donors are held before we change anything. The shared
 /// inode needs fresh validation after its sibling has been linked.
 #[cfg(debug_assertions)]

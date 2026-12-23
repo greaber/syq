@@ -979,6 +979,16 @@ impl Root {
             .with_context(|| format!("open confined metadata handle {}", path.label()))
     }
 
+    /// The directory `path` is in, which `held` keeps open for the next name
+    /// in it.
+    pub fn held_parent<'a>(
+        &self,
+        path: &RelativePath,
+        held: &'a mut Option<HeldParent>,
+    ) -> Result<&'a mut HeldParent> {
+        Ok(self.hold_parent(path, held)?.0)
+    }
+
     // The Linux syscall resolves the parent and opens the leaf under the same
     // no-symlink restrictions, without allocating a temporary parent fd. Keep
     // the descriptor walk for unsupported syscalls and paths it cannot handle
@@ -1795,6 +1805,8 @@ impl Root {
                 directory: open_directory_components(&self.directory, parents)
                     .with_context(|| format!("resolve confined parent for {}", path.label()))?,
                 permitted: None,
+                metadata: None,
+                inherited: None,
             });
         }
         Ok((held.as_mut().expect("the parent was just held"), leaf))
@@ -2580,8 +2592,9 @@ impl Root {
         identity_relied_on: bool,
     ) -> Result<()> {
         let file = self.open_metadata(source)?;
+        let opened = root_metadata_from_std(&file.metadata()?)?;
         self.publish_open_hardlink(
-            (self, source, &file),
+            (self, source, &file, opened),
             target,
             identity,
             condition,
@@ -2589,16 +2602,17 @@ impl Root {
         )
     }
 
+    /// `publish_hardlink_to` from an open file, below another root perhaps,
+    /// whose metadata have just been read.
     pub fn publish_open_hardlink(
         &self,
-        (source_root, source, file): (&Root, &RelativePath, &File),
+        (source_root, source, file, opened): (&Root, &RelativePath, &File, RootMetadata),
         target: &RelativePath,
         identity: (u64, u64),
         condition: crate::TargetCondition,
         identity_relied_on: bool,
     ) -> Result<()> {
         use crate::TargetCondition::{Absent, Any, Matches, MatchesFingerprint};
-        let opened = root_metadata_from_std(&file.metadata()?)?;
         let parent = self.resolve_parent(target)?;
         // A hard link names its file on the file's own filesystem, so the
         // profile is that filesystem's, read through the file itself. A
@@ -2645,6 +2659,7 @@ impl Root {
         // the file.
         let euid = unsafe { libc::geteuid() };
         if euid != 0
+            && Some(opened.uid) != known_created_owner(opened.dev)
             && parent.directory.metadata()?.dev() == opened.dev
             && Some(opened.uid) != created_owner(&parent.directory, opened.dev)
         {
@@ -2653,6 +2668,63 @@ impl Root {
                 target.label(),
                 source.label()
             );
+        }
+        let refused = |error: anyhow::Error| {
+            let Some(cause) = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<io::Error>())
+            else {
+                return error;
+            };
+            if !std::ptr::eq(self, source_root)
+                && (publication::links_unsupported(cause)
+                    || matches!(
+                        cause.raw_os_error(),
+                        Some(libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EROFS)
+                    ))
+            {
+                error.context(LinkUnavailable)
+            } else if publication::links_unsupported(cause) {
+                unsupported("does not support hard links")
+            } else if cause.raw_os_error() == Some(libc::EIO) && !profile.audited {
+                // As for publication (`publication::link_falls_back`), EIO
+                // may mean an I/O error or no hard links here.
+                unsupported(&format!("may not support hard links: {cause}"))
+            } else {
+                error
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let source_name = CString::new(crate::sys::proc_fd_path(file))?;
+        #[cfg(not(target_os = "linux"))]
+        let source_parent = source_root.resolve_parent(source)?;
+        #[cfg(any(target_os = "linux", test))]
+        let _permit = self.mutation_permit(target)?;
+        // On Linux the link is made from the descriptor checked above, so a
+        // new name needs no temporary: one link to the final name, which the
+        // kernel refuses while the name exists. Elsewhere the source is
+        // linked by name, and the temporary lets the receiver check what it
+        // linked before publishing it.
+        #[cfg(target_os = "linux")]
+        let link_final_name = || {
+            retry_zero(|| unsafe {
+                libc::linkat(
+                    libc::AT_FDCWD,
+                    source_name.as_ptr(),
+                    parent.directory.as_raw_fd(),
+                    parent.leaf.as_ptr(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
+            })
+        };
+        let publishing = || format!("publish hardlink {}", target.label());
+        // Most names are new. What has this one is replaced below.
+        #[cfg(target_os = "linux")]
+        if condition == Any {
+            match link_final_name() {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                linked => return linked.with_context(publishing).map_err(refused),
+            }
         }
         let existing = match metadata_at(parent.directory.as_raw_fd(), &parent.leaf) {
             Ok(existing) => Some(existing),
@@ -2696,55 +2768,9 @@ impl Root {
             }
             (Any | Absent | Matches { .. }, _) => {}
         }
-        let refused = |error: anyhow::Error| {
-            let Some(cause) = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<io::Error>())
-            else {
-                return error;
-            };
-            if !std::ptr::eq(self, source_root)
-                && (publication::links_unsupported(cause)
-                    || matches!(
-                        cause.raw_os_error(),
-                        Some(libc::EXDEV | libc::EMLINK | libc::EPERM | libc::EACCES | libc::EROFS)
-                    ))
-            {
-                error.context(LinkUnavailable)
-            } else if publication::links_unsupported(cause) {
-                unsupported("does not support hard links")
-            } else if cause.raw_os_error() == Some(libc::EIO) && !profile.audited {
-                // As for publication (`publication::link_falls_back`), EIO
-                // may mean an I/O error or no hard links here.
-                unsupported(&format!("may not support hard links: {cause}"))
-            } else {
-                error
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let source_name = CString::new(crate::sys::proc_fd_path(file))?;
-        #[cfg(not(target_os = "linux"))]
-        let source_parent = source_root.resolve_parent(source)?;
-        #[cfg(any(target_os = "linux", test))]
-        let _permit = self.mutation_permit(target)?;
-        // On Linux the link is made from the descriptor checked above, so a
-        // new name needs no temporary: one link to the final name, which the
-        // kernel refuses while the name exists. Elsewhere the source is
-        // linked by name, and the temporary lets the receiver check what it
-        // linked before publishing it.
         #[cfg(target_os = "linux")]
         if condition == Absent {
-            return retry_zero(|| unsafe {
-                libc::linkat(
-                    libc::AT_FDCWD,
-                    source_name.as_ptr(),
-                    parent.directory.as_raw_fd(),
-                    parent.leaf.as_ptr(),
-                    libc::AT_SYMLINK_FOLLOW,
-                )
-            })
-            .with_context(|| format!("publish hardlink {}", target.label()))
-            .map_err(refused);
+            return link_final_name().with_context(publishing).map_err(refused);
         }
         let temporary = create_temporary(&parent, |fd, name| {
             #[cfg(target_os = "linux")]
@@ -2810,7 +2836,7 @@ impl Root {
                         0,
                     )
                 })
-                .with_context(|| format!("publish hardlink {}", target.label())),
+                .with_context(publishing),
                 Matches { dev, ino } => {
                     if !self
                         .exchange(
@@ -2821,7 +2847,7 @@ impl Root {
                             directory,
                             &parent.leaf,
                         )
-                        .with_context(|| format!("publish hardlink {}", target.label()))?
+                        .with_context(publishing)?
                     {
                         let aside = self.publish_over_moved_aside(
                             &mut profile,
@@ -2855,7 +2881,7 @@ impl Root {
                         parent.leaf.as_ptr(),
                     )
                 })
-                .with_context(|| format!("publish hardlink {}", target.label())),
+                .with_context(publishing),
             }
         })();
         match (&result, condition) {
@@ -3580,17 +3606,39 @@ impl std::ops::Deref for DirectoryHandle<'_> {
     }
 }
 
-/// A directory `Root::receiver_file_mode` or `Root::open_metadata_held`
-/// keeps open between names, with the permissions its default ACL lets new
-/// entries have, once read.
+/// A directory that is kept open between names in it, as by
+/// `Root::receiver_file_mode`, with what has been read of it: the permissions
+/// its default ACL lets new entries have, its metadata, and what they inherit.
 pub struct HeldParent {
     root: u64,
     components: Vec<u8>,
     directory: File,
     permitted: Option<u32>,
+    metadata: Option<std::fs::Metadata>,
+    inherited: Option<crate::inode_metadata::Inherited>,
 }
 
 impl HeldParent {
+    pub fn directory(&self) -> &File {
+        &self.directory
+    }
+
+    /// The directory's metadata, as the first name in it found them.
+    pub fn metadata(&mut self) -> io::Result<&std::fs::Metadata> {
+        if self.metadata.is_none() {
+            self.metadata = Some(self.directory.metadata()?);
+        }
+        Ok(self.metadata.as_ref().expect("read above"))
+    }
+
+    /// The same for what a new file in it gets of its ACL.
+    pub fn inherited_acl(&mut self) -> Result<crate::inode_metadata::Inherited> {
+        if self.inherited.is_none() {
+            self.inherited = Some(crate::inode_metadata::inherited_acl(&self.directory)?);
+        }
+        Ok(self.inherited.clone().expect("read above"))
+    }
+
     fn creation_mode(&mut self, proposed: u32) -> Result<u32> {
         let permitted = if let Some(permitted) = self.permitted {
             permitted

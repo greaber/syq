@@ -5826,6 +5826,14 @@ impl Planner<'_> {
             Some(d) if d.kind == Kind::File => {
                 crate::proto::ScannedDestination::File(d.mode & 0o7777)
             }
+            None if self.opts.snapshots.enabled()
+                && dst
+                    .iter()
+                    .rposition(|&byte| byte == b'/')
+                    .is_some_and(|end| self.created_dirs.contains(&dst[..end])) =>
+            {
+                crate::proto::ScannedDestination::NewDirectory
+            }
             _ => crate::proto::ScannedDestination::Absent,
         };
         self.progress.files_total.fetch_add(1, Relaxed);

@@ -3485,6 +3485,32 @@ fn hardlink_publication_removes_a_temporary_that_names_another_file() {
     }
 }
 
+/// On Linux a name that is not there is linked at once, whatever the
+/// condition allows it to replace.
+#[cfg(target_os = "linux")]
+#[test]
+fn hardlink_publication_makes_no_temporary_for_a_new_name() {
+    let tree = TestDir::new("hardlink-new-name");
+    let root = Root::open(tree.path()).unwrap();
+    fs::write(tree.path().join("source"), b"payload").unwrap();
+    let source = relative(b"source");
+    let original = root.metadata(&source).unwrap();
+    let identity = (original.dev, original.ino);
+    for condition in [crate::TargetCondition::Any, crate::TargetCondition::Absent] {
+        let target = relative(b"new");
+        let _hook = install_publication_test_hook(
+            root.identity(),
+            &target,
+            PublicationTestPoint::AfterHardlinkTemporary,
+            || panic!("a temporary was made"),
+        );
+        root.publish_hardlink(&source, &target, identity, condition)
+            .unwrap();
+        assert_eq!(root.metadata(&target).unwrap().ino, original.ino);
+        fs::remove_file(tree.path().join("new")).unwrap();
+    }
+}
+
 /// A restricted receiver binds a new name to its existing-object policy:
 /// no replacement, or replacement of exactly the object it observed.
 #[test]

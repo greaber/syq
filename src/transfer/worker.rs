@@ -2512,31 +2512,49 @@ impl Worker {
         Ok((size == job.entry.size).then(|| crate::hashing::Digest::from_hash(algorithm, &hash)))
     }
 
-    /// Link a matching snapshot file. Hash the source only when a candidate
-    /// has passed the metadata checks and the copy requires equal contents.
+    /// Link a matching snapshot file, in the steps of a group of files
+    /// (`link_snapshots`). Hash the source only when a candidate has passed
+    /// the metadata checks and the copy requires equal contents.
     fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
-        let mut plan = self.snapshot_plan(job);
-        let mut reply = self.snapshot_request(Request::TrySnapshot {
+        let mut file = SnapshotLookup {
             path: job.dst(),
-            plan: Box::new(plan.clone()),
-        })?;
-        if reply == SnapshotReply::NeedsHash {
-            let response = self.src.call(self.snapshot_hash_request(job))?;
-            let Some(hash) = self.snapshot_source_hash(job, response)? else {
-                return Ok(UNUSED);
+            plan: self.snapshot_plan(job),
+            reserved: None,
+            ruled_out: Vec::new(),
+        };
+        // A snapshot file with several names is held reserved from choosing
+        // it through linking it.
+        let mut turn = None;
+        loop {
+            let request = Request::TrySnapshots {
+                files: vec![file.clone()],
+                first: true,
             };
-            plan.hash = Some(hash);
-            reply = self.snapshot_request(Request::TrySnapshot {
-                path: job.dst(),
-                plan: Box::new(plan),
-            })?;
-            ensure!(
-                reply != SnapshotReply::NeedsHash,
-                "receiver asked again for the source hash"
-            );
-        }
-        if !matches!(reply, SnapshotReply::Ready { .. }) {
-            return Ok(reply);
+            let mut replies = self.snapshot_requests(request, 1)?;
+            match replies.pop().expect("one reply")? {
+                SnapshotReply::Ready { .. } => break,
+                SnapshotReply::NeedsHash if file.plan.hash.is_none() => {
+                    let response = self.src.call(self.snapshot_hash_request(job))?;
+                    let Some(hash) = self.snapshot_source_hash(job, response)? else {
+                        return Ok(UNUSED);
+                    };
+                    file.plan.hash = Some(hash);
+                }
+                SnapshotReply::Shared(key)
+                    if file.reserved != Some(key) && !file.ruled_out.contains(&key) =>
+                {
+                    file.ruled_out.extend(file.reserved);
+                    // Wait for another worker only while holding nothing.
+                    drop(turn.take());
+                    turn = self.sched.reserve_donor(key, true);
+                    if turn.is_none() {
+                        return Ok(UNUSED);
+                    }
+                    file.reserved = Some(key);
+                }
+                reply @ SnapshotReply::Unused { .. } => return Ok(reply),
+                other => bail!("unexpected snapshot lookup reply {other:?}"),
+            }
         }
         let request = super::publication::source_recheck_request(std::slice::from_ref(job));
         let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
@@ -2556,20 +2574,15 @@ impl Worker {
         // As in `publication_checks`: a source file this copy writes named
         // as one of this file's partials is not an earlier copy's.
         let path = job.dst();
+        let has_none =
+            job.attempt == 0 && job.scanned == crate::proto::ScannedDestination::NewDirectory;
         SnapshotLink {
-            remove_partials: !self.writes_partial_named_payload_for(&path),
+            remove_partials: !has_none && !self.writes_partial_named_payload_for(&path),
             path,
         }
     }
 
-    fn snapshot_request(&mut self, request: Request) -> Result<SnapshotReply> {
-        match change_ok(self.dst.call(request)?, SNAPSHOT_REQUEST)? {
-            Response::Snapshot(reply) => Ok(reply),
-            other => bail!("unexpected snapshot response {other:?}"),
-        }
-    }
-
-    /// The same for a request about `count` files, each with its own result.
+    /// Send a request about `count` files, each with its own result.
     fn snapshot_requests(
         &mut self,
         request: Request,

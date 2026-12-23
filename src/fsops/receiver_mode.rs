@@ -358,7 +358,9 @@ impl FsOps {
             return Ok(None);
         }
         let (mode, replaced) = match scanned {
-            ScannedDestination::Absent => (self.new_file_mode(target, meta.mode)?, None),
+            ScannedDestination::Absent | ScannedDestination::NewDirectory => {
+                (self.new_file_mode(target, meta.mode)?, None)
+            }
             ScannedDestination::File(mode) if mode & 0o6000 == 0 => (mode & 0o1777, None),
             ScannedDestination::Unknown | ScannedDestination::File(_) => {
                 // When the destination is unknown, or the sender's scan
