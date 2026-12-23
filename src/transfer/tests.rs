@@ -705,6 +705,7 @@ fn pipeline_worker(
         observation: None,
         benchmark: Default::default(),
         lent: None,
+        closing: false,
         cached_clone_staging: false,
         fast_batch_files: 1,
         one_request: false,
