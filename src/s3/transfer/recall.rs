@@ -151,13 +151,10 @@ impl Engine {
         // The start of a long plan has enough of them.
         let first = || plan.iter().take(FIRST);
         let largest = first().map(|source| source.meta.len).max().unwrap_or(0);
+        let room = self.tuning.object_capacity(largest.min(1 << 20), 0);
         let most = fast::uploads_at_once(largest, self.tuning.tigris())
             .min(self.object_limit().unwrap_or(usize::MAX))
-            .min(
-                self.tuning
-                    .object_capacity(largest.min(1 << 20), 0)
-                    .unwrap_or(0),
-            );
+            .min(room.unwrap_or(0));
         let seen = self.seen.get().filter(|seen| !seen.is_empty());
         let sent = |source: &&Source| {
             !seen.is_some_and(|seen| self.upload_matches(source, |key, m| seen.object(key, m)))
