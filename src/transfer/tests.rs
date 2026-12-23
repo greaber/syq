@@ -3115,7 +3115,9 @@ fn files_that_a_slow_read_leaves_are_copied_once_by_whoever_takes_them() {
         assert_eq!(worker.progress.files_done.load(Relaxed), batch.len() as u64);
         assert_eq!(worker.progress.errors.load(Relaxed), 0);
         let asked = asked.lock().unwrap();
-        assert_eq!(asked[0], 64);
+        // This connection reads ahead, so the second group was claimed before
+        // the first reply. Then a claim is what the slow read got through.
+        assert_eq!(asked[..3], [64, 6, 2]);
         assert!(asked.len() >= batch.len().div_ceil(2), "{asked:?}");
         assert!(sched.slow_reads().is_some());
         sched.complete_fast_batch(batch.len());
