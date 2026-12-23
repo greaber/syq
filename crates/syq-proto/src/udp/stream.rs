@@ -43,6 +43,8 @@ pub(super) struct State {
     pub(super) read: u64,
     pub(super) reported: u64,
     pub(super) reader_gone: bool,
+    /// The connection is to end with what is still on its way.
+    pub(super) aborted: bool,
     /// Reads that still wait then fail.
     deadline: Option<Instant>,
     pub(super) failed: Option<(io::ErrorKind, &'static str)>,
@@ -75,6 +77,7 @@ impl Shared {
                 read: 0,
                 reported: 0,
                 reader_gone: false,
+                aborted: false,
                 deadline: None,
                 failed: None,
                 listed: false,
@@ -238,6 +241,14 @@ impl Stream {
         state.ended = true;
         self.0.readable.notify_all();
         self.0.writable.notify_all();
+        self.0.notify(state);
+    }
+
+    /// End the connection now. What is still on its way is lost, and reads and
+    /// writes fail at both ends.
+    pub fn abort(&self) {
+        let mut state = self.0.state();
+        state.aborted = true;
         self.0.notify(state);
     }
 
