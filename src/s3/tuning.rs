@@ -955,9 +955,9 @@ impl State {
         let took = now.saturating_duration_since(place.since);
         let jitter = super::retry::jitter;
         if place.refusals == 0 {
-            self.apart.first_try(place.kind, refused, place.first);
+            self.apart.first_try(place.kind, refused, place.before);
         } else if self.persistent {
-            self.apart.another_try(place.kind, refused);
+            self.apart.another_try(place.kind, refused, place.before);
         }
         if !refused {
             self.apart.accepts(now);
@@ -1041,10 +1041,12 @@ impl State {
     /// while, and none was accepted. The service may refuse these for good and
     /// accept others.
     fn starved(&self, now: Instant) -> bool {
+        if self.pressure.is_none() || self.refused == 0 {
+            return false;
+        }
         let out = self.apart.out();
         let rest = if out { TURN_IF_OUT } else { TURN };
-        let alone = self.refused > 0 && self.apart.alone(self.active, now);
-        self.pressure.is_some() && alone && now >= self.progress + rest
+        self.apart.alone(self.active, now) && now >= self.progress + rest
     }
     /// Give free slots to refused requests that wait for one.
     fn hand_out(&mut self, now: Instant) {
@@ -1093,10 +1095,11 @@ impl State {
             pressure.sent(self.active, now);
         }
         self.active += 1;
-        if place.refusals == 0 {
-            place.first = self.apart.send_first();
-            self.progress = now;
+        let first = place.refusals == 0;
+        if first {
+            place.progress = std::mem::replace(&mut self.progress, now);
         }
+        place.before = self.apart.send(first);
         place.apart = self.apart.sent(place.refusals, now);
         place.status = Status::Sent;
         place.accepted = false;
@@ -1143,12 +1146,14 @@ struct Place {
     /// of its own.
     accepted: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
-    /// known there about the last time it was sent. And what it does, and what is
-    /// known about the first time.
+    /// known there about the last time it was sent. And what it does, and what was
+    /// known before it was last sent.
     refusals: u32,
     apart: Option<apart::Flight>,
     kind: apart::Kind,
-    first: apart::First,
+    before: apart::Before,
+    /// `State::progress` before it was sent for the first time.
+    progress: Instant,
     /// Retries left after the next one, how often it went again before its
     /// backoff ended, whether such a try has no answer yet, how much time they
     /// saved, and until when the service asked it to wait.
@@ -1367,6 +1372,9 @@ impl Turn {
                 let started = std::mem::replace(&mut place.since, now);
                 if place.apart.is_some() {
                     state.apart.quiet_from(started, now);
+                }
+                if place.refusals == 0 {
+                    state.progress = now;
                 }
                 drop(place);
                 if let Some(pressure) = &mut state.pressure {
@@ -1588,7 +1596,8 @@ impl Budget {
                         refusals: 0,
                         apart: None,
                         kind: Default::default(),
-                        first: Default::default(),
+                        before: Default::default(),
+                        progress: now,
                         retries: self.retries,
                         skipped: 0,
                         early: false,
@@ -1706,6 +1715,10 @@ impl Budget {
                 state.answered(false, &place, now);
             }
             state.finished(now, place.since, permit);
+            if permit.unused && state.progress == place.since {
+                // It has not used its turn.
+                state.progress = place.progress;
+            }
         } else {
             // It was refused for the last time.
             state.refused -= 1;

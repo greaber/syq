@@ -42,9 +42,10 @@
 //! - In an outage, or once a quota is used up, the service refuses everything, which
 //!   says nothing about single files. So a refusal counts for this only once the
 //!   service accepts another request that was sent for the first time after it.
-//! - Once it has refused eight requests that were sent for the first time after the
-//!   last such one that it accepted, and a third of all that were, it may be out.
-//!   Then every refusal counts for the limit.
+//! - Once it has refused eight in a row that were sent for the first time, it may be
+//!   out, and every refusal counts for the limit. The order in which they were sent
+//!   matters: one that was sent before the last refused one and has no answer yet
+//!   was in flight for longer, so the service works on it.
 //! - A quota may hold for uploads alone, while the service accepts all checks of
 //!   files. So only requests of the same kind are compared.
 //! - With few retries, requests that are refused by chance may fail before any is
@@ -79,11 +80,6 @@ const MARGIN: f64 = 3.0;
 /// However many others were refused before a first try that it accepts, no more
 /// than so many count.
 const MOST_AT_ONCE: u32 = 10;
-/// The service may be out if it refused so many first tries that were sent after
-/// the last one that it accepted, and one in so many of all that were. Others may
-/// take long to be accepted.
-const OUT: u64 = 8;
-const OUT_ONE_IN: u64 = 3;
 /// If more than this share is refused of those that go right after another was
 /// accepted, that one has not left a place.
 const TAKEN: f64 = 0.2;
@@ -111,11 +107,11 @@ impl Kind {
 }
 const KINDS: usize = Kind::Delete as usize + 1;
 
-/// The number of a request among those that are sent for the first time, and how
-/// many others of each kind had been refused until then.
+/// What was known when a request was sent: how many had been sent for the first time
+/// until then, with this one, and how many others of each kind had been refused.
 #[derive(Clone, Copy, Default)]
-pub(super) struct First {
-    number: u64,
+pub(super) struct Before {
+    firsts: u64,
     others: [u32; KINDS],
 }
 
@@ -169,32 +165,45 @@ struct Fares {
     first: Share,
     again: Share,
     counted: u32,
-    /// The number of the last first try that was accepted, in the order in which
-    /// they were sent, and those of the refused ones after it.
+    /// How many first tries had been sent when the last one was sent that the
+    /// service accepted, whichever it was.
     accepted: u64,
-    refused: Vec<u64>,
+    /// The number of the last first try after that that it refused, and a bit for it
+    /// and each of the seven before it, the lowest for itself, that tells whether it
+    /// refused that one.
+    refused: u64,
+    row: u8,
 }
 impl Fares {
-    /// The first try with this number was refused or not.
-    fn first_try(&mut self, refused: bool, number: u64) {
-        self.first.count(refused);
-        if refused {
-            self.refused.push(number);
-        } else {
-            self.accepted = self.accepted.max(number);
+    /// One was accepted that was sent after so many `firsts`.
+    fn accept(&mut self, firsts: u64) {
+        self.accepted = self.accepted.max(firsts);
+        let later = self.refused.saturating_sub(self.accepted);
+        if later < u8::BITS.into() {
+            self.row &= (1 << later) - 1;
         }
-        let accepted = self.accepted;
-        self.refused.retain(|refused| *refused > accepted);
     }
-    /// Whether the service may refuse all of them now. So many first tries of any
-    /// kind were sent.
-    fn out(&self, firsts: u64) -> bool {
-        let refused = self.refused.len() as u64;
-        refused >= OUT && refused * OUT_ONE_IN >= firsts - self.accepted
+    /// The first try with this number was refused.
+    fn refuse(&mut self, number: u64) {
+        if number <= self.accepted {
+            return;
+        }
+        let later = number.saturating_sub(self.refused);
+        let bits = u64::from(u8::BITS);
+        self.row = if later < bits { self.row << later } else { 0 };
+        self.refused = self.refused.max(number);
+        let before = self.refused - number;
+        if before < bits {
+            self.row |= 1 << before;
+        }
+    }
+    /// Whether the service may refuse all of them now.
+    fn out(&self) -> bool {
+        self.row == u8::MAX
     }
     /// Whether the service refuses some of them for the file that they are for.
-    fn selective(&self, firsts: u64) -> bool {
-        if self.out(firsts) {
+    fn selective(&self) -> bool {
+        if self.out() {
             return false;
         }
         let answers = self.again.answers;
@@ -273,41 +282,47 @@ impl<T> Apart<T> {
         self.limit = Pressure::new(self.limit.goal(), limit, false, now);
         self.round += 1;
     }
-    /// A request is sent for the first time. Returns what `first_try` needs.
-    pub fn send_first(&mut self) -> First {
-        self.firsts += 1;
-        First {
-            number: self.firsts,
+    /// A request is sent, for the `first` time or not. Returns what `first_try` and
+    /// `another_try` need.
+    pub fn send(&mut self, first: bool) -> Before {
+        self.firsts += u64::from(first);
+        Before {
+            firsts: self.firsts,
             others: self.refusals,
         }
     }
     /// A request sent for the first time was refused or not.
-    pub fn first_try(&mut self, kind: Kind, refused: bool, first: First) {
+    pub fn first_try(&mut self, kind: Kind, refused: bool, before: Before) {
         self.first.count(refused);
         let fares = &mut self.kinds[kind as usize];
-        fares.first_try(refused, first.number);
+        fares.first.count(refused);
         if !refused {
-            let more = first.others[kind as usize].saturating_sub(fares.counted);
+            fares.accept(before.firsts);
+            let more = before.others[kind as usize].saturating_sub(fares.counted);
             fares.counted += more;
             (0..more.min(MOST_AT_ONCE)).for_each(|_| fares.again.count(true));
+        } else {
+            fares.refuse(before.firsts);
         }
     }
     /// A request that was refused before was refused again or not.
-    pub fn another_try(&mut self, kind: Kind, refused: bool) {
+    pub fn another_try(&mut self, kind: Kind, refused: bool, before: Before) {
         if refused {
             self.refusals[kind as usize] += 1;
         } else {
-            self.kinds[kind as usize].again.count(false);
+            let fares = &mut self.kinds[kind as usize];
+            fares.accept(before.firsts);
+            fares.again.count(false);
         }
     }
     /// Whether the service refuses some requests of this kind for the file that they
     /// are for.
     pub fn selective(&self, kind: Kind) -> bool {
-        self.kinds[kind as usize].selective(self.firsts)
+        self.kinds[kind as usize].selective()
     }
     /// Whether the service may be out for requests of some kind.
     pub fn out(&self) -> bool {
-        self.kinds.iter().any(|fares| fares.out(self.firsts))
+        self.kinds.iter().any(Fares::out)
     }
     /// The service accepted a request, whichever it was.
     pub fn accepts(&mut self, now: Instant) {
@@ -375,8 +390,7 @@ impl<T> Apart<T> {
     }
     /// Whether they may be refused as any others are.
     fn by_chance(&self) -> bool {
-        let selective = |fares: &Fares| fares.selective(self.firsts);
-        let selective = self.kinds.iter().any(selective);
+        let selective = self.kinds.iter().any(Fares::selective);
         self.first.refused >= BY_CHANCE && !self.more && !selective
     }
     /// The next request to go, and whether it goes early. That takes the service
@@ -572,19 +586,24 @@ mod tests {
     fn first_tries(apart: &mut Apart<u32>, count: u32, one_in: u32, now: Instant) {
         for request in 0..count {
             let refused = request % one_in == 0;
-            let first = apart.send_first();
+            let first = apart.send(true);
             apart.first_try(Kind::Put, refused, first);
             if !refused {
                 apart.accepts(now);
             }
         }
     }
+    /// A request that was refused before is refused again or not.
+    fn again(apart: &mut Apart<u32>, refused: bool) {
+        let before = apart.send(false);
+        apart.another_try(Kind::Put, refused, before);
+    }
     /// So many times, the service refuses so many `others` that it refused before
     /// and accepts one that is sent for the first time after that.
     fn tells_apart(apart: &mut Apart<u32>, times: u32, others: u32) {
         for _ in 0..times {
-            (0..others).for_each(|_| apart.another_try(Kind::Put, true));
-            let first = apart.send_first();
+            (0..others).for_each(|_| again(apart, true));
+            let first = apart.send(true);
             apart.first_try(Kind::Put, false, first);
         }
     }
@@ -1126,7 +1145,7 @@ mod tests {
         ] {
             let mut apart = waiting(0, now);
             first_tries(&mut apart, 400, one_in, now);
-            (0..accepted).for_each(|_| apart.another_try(Kind::Put, false));
+            (0..accepted).for_each(|_| again(&mut apart, false));
             let mut refused = 0;
             while !apart.selective(Kind::Put) && refused < 100 {
                 tells_apart(&mut apart, 1, 1);
@@ -1134,7 +1153,7 @@ mod tests {
             }
             assert_eq!(accepted + refused, answers, "{one_in} {accepted}");
             // It is no longer once it accepts a few more of them.
-            (0..15).for_each(|_| apart.another_try(Kind::Put, false));
+            (0..15).for_each(|_| again(&mut apart, false));
             assert!(!apart.selective(Kind::Put), "{one_in} {accepted}");
         }
     }
@@ -1146,19 +1165,19 @@ mod tests {
         let mut apart = waiting(0, now);
         first_tries(&mut apart, 400, u32::MAX, now);
         let refuse = |apart: &mut Apart<u32>| {
-            (0..100).for_each(|_| apart.another_try(Kind::Put, true));
+            (0..100).for_each(|_| again(apart, true));
         };
         let answers = |apart: &Apart<u32>| apart.kinds[Kind::Put as usize].again.answers;
         // One was sent before they are refused, and one that is sent later is refused
         // as well.
-        let before = apart.send_first();
+        let before = apart.send(true);
         refuse(&mut apart);
         apart.first_try(Kind::Put, false, before);
-        let later = apart.send_first();
+        let later = apart.send(true);
         apart.first_try(Kind::Put, true, later);
         // Requests of another kind say nothing about these.
         for _ in 0..10 {
-            let other = apart.send_first();
+            let other = apart.send(true);
             apart.first_try(Kind::Head, false, other);
         }
         assert_eq!(answers(&apart), 0.0);
@@ -1172,7 +1191,7 @@ mod tests {
         }
         // A new batch starts afresh, even if some of the last one are in flight.
         refuse(&mut apart);
-        let last = apart.send_first();
+        let last = apart.send(true);
         apart.restart(4096, now);
         assert!(!apart.selective(Kind::Put));
         apart.first_try(Kind::Put, false, last);
@@ -1182,42 +1201,49 @@ mod tests {
     /// Then it may be out. It may still accept those that were sent before, and
     /// others may be in flight.
     #[test]
-    fn a_service_that_refuses_all_new_requests_is_not_selective() {
+    fn a_service_that_refuses_eight_new_requests_in_a_row_is_not_selective() {
         let now = Instant::now();
+        let refuse = |apart: &mut Apart<u32>, first| apart.first_try(Kind::Put, true, first);
+        let refuse_new = |apart: &mut Apart<u32>, count| {
+            for _ in 0..count {
+                let first = apart.send(true);
+                refuse(apart, first);
+            }
+        };
         let mut apart = waiting(100, now);
         first_tries(&mut apart, 100, 3, now);
         tells_apart(&mut apart, 10, 10);
-        // It refuses some at once, and the others take long.
-        for request in 0..80 {
-            let first = apart.send_first();
-            if request % 8 == 0 {
-                apart.first_try(Kind::Put, true, first);
-            }
-            assert!(apart.selective(Kind::Put) && !apart.by_chance());
+        // It refuses some at once, and works on the others for long.
+        for _ in 0..10 {
+            refuse_new(&mut apart, 7);
+            apart.send(true);
+            assert!(!apart.out());
         }
-        tells_apart(&mut apart, 1, 0);
+        first_tries(&mut apart, 100, 3, now);
         // Now it refuses each after a while, and a new one goes each time.
-        let before = apart.send_first();
-        let mut sent: VecDeque<_> = (0..20).map(|_| apart.send_first()).collect();
-        for _ in 0..11 {
+        let before = [apart.send(true), apart.send(false)];
+        let mut sent: VecDeque<_> = (0..20).map(|_| apart.send(true)).collect();
+        for _ in 0..8 {
             assert!(apart.selective(Kind::Put) && !apart.by_chance());
-            apart.first_try(Kind::Put, true, sent.pop_front().unwrap());
-            sent.push_back(apart.send_first());
+            refuse(&mut apart, sent.pop_front().unwrap());
+            sent.push_back(apart.send(true));
         }
         assert!(apart.out() && !apart.selective(Kind::Put) && apart.by_chance());
-        apart.first_try(Kind::Put, false, before);
-        let check = apart.send_first();
-        apart.first_try(Kind::Head, false, check);
+        apart.first_try(Kind::Put, false, before[0]);
+        apart.another_try(Kind::Put, false, before[1]);
         assert!(apart.out());
+        // It accepts one that was sent since, for the first time or not.
         apart.first_try(Kind::Put, false, sent.pop_front().unwrap());
         assert!(!apart.out() && apart.selective(Kind::Put));
+        refuse_new(&mut apart, 8);
+        assert!(apart.out());
+        again(&mut apart, false);
+        assert!(!apart.out());
+        refuse_new(&mut apart, 7);
+        assert!(!apart.out());
         // Those of the last batch say nothing about the next one.
-        let mut apart = waiting(0, now);
-        let sent: Vec<_> = (0..20).map(|_| apart.send_first()).collect();
         apart.restart(4096, now);
-        for first in sent {
-            apart.first_try(Kind::Put, true, first);
-        }
+        sent.drain(..).for_each(|first| refuse(&mut apart, first));
         assert!(!apart.out());
     }
 

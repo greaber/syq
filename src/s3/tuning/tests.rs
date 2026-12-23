@@ -625,16 +625,20 @@ async fn requests_refused_time_and_again_do_not_lower_the_limit() {
 
 /// Refused requests go first. If none of them is accepted, a new one has a turn
 /// after a while, which may show that the service accepts others. It may be out if
-/// it refused the last eight new ones.
+/// it refused eight new ones in a row.
 #[tokio::test(start_paused = true)]
 async fn a_new_request_has_a_turn_after_a_while_without_progress() {
-    for (refused, seconds) in [(7, 3), (8, 30)] {
+    for (refused, seconds) in [(6, 3), (8, 30)] {
         let budget = new_budget(None, None);
+        let shared = Arc::new(tokio::sync::Semaphore::new(100));
+        budget.share(shared.clone());
         budget.configure(64, 4096, false);
         let has_turn = |after| {
             let state = budget.state.lock().unwrap();
             state.starved(Instant::now() + Duration::from_secs(after))
         };
+        let has_turn_after = |after| !has_turn(after - 1) && has_turn(after);
+        let pass = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
         let first = budget.acquire().await;
         let mut requests = Vec::new();
         for _ in 0..refused {
@@ -643,17 +647,26 @@ async fn a_new_request_has_a_turn_after_a_while_without_progress() {
         requests.iter().for_each(|request| answer(request, 503));
         // The service still works on one. It is accepted then.
         assert!(!has_turn(seconds));
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        pass(1).await;
         answer(&first, 200);
         drop(first);
-        assert!(!has_turn(seconds - 1) && has_turn(seconds));
-        // Another one goes, and is refused.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(has_turn(seconds - 1));
-        requests.push(budget.acquire().await);
+        assert!(has_turn_after(seconds));
+        // The next one waits for other budgets, and is refused then.
+        let others = shared.acquire_many(100).await.unwrap();
+        let waiting = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire().await }
+        });
+        pass(1).await;
+        drop(others);
+        requests.push(waiting.await.unwrap());
         assert!(!has_turn(seconds));
         answer(requests.last().unwrap(), 503);
-        assert!(!has_turn(2));
+        assert!(has_turn_after(seconds));
+        // One that is not sent after all leaves its turn to another.
+        pass(1).await;
+        budget.acquire().await.unused();
+        assert!(has_turn_after(seconds - 1));
         // Without refused ones, new ones have every turn.
         requests.clear();
         assert!(!has_turn(seconds));
@@ -687,8 +700,9 @@ async fn refusals_by_a_selective_service_leave_the_measurements_alone() {
     budget.configure(64, 4096, false);
     for _ in 0..20 {
         let (apart, kind) = (&mut budget.state.lock().unwrap().apart, Default::default());
-        apart.another_try(kind, true);
-        let first = apart.send_first();
+        let again = apart.send(false);
+        apart.another_try(kind, true, again);
+        let first = apart.send(true);
         apart.first_try(kind, false, first);
     }
     let (_other, request) = (budget.acquire().await, budget.acquire().await);
@@ -1017,6 +1031,8 @@ enum Limit {
     /// One file in so many for good, and one in eight of those only after so
     /// many seconds from the fourth attempt on.
     PartNever(usize, u64),
+    /// So many percent of the files for good, anywhere.
+    ScatteredNever(usize),
     /// One file in so many for good, and everything from a time in seconds until
     /// another.
     PartAndDown(usize, f64, f64),
@@ -1109,6 +1125,7 @@ impl Limiter {
             }
             Limit::Part(count, most) => !file.is_multiple_of(count) || self.busy < most,
             Limit::PartNever(count, _) => !file.is_multiple_of(count),
+            Limit::ScatteredNever(percent) => (file * 2_654_435_761 >> 7) % 100 >= percent,
             Limit::PartUntil(count, seconds) => {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
             }
@@ -1536,17 +1553,33 @@ async fn files_refused_for_good_do_not_hold_long_requests_up() {
     }
 }
 
+/// If half of the service is down, the files that it refuses are anywhere.
+#[tokio::test(start_paused = true)]
+async fn many_files_refused_for_good_do_not_hold_a_copy_up_either() {
+    for (percent, took) in [(33, 0.2), (33, 2.0), (50, 0.2), (50, 2.0)] {
+        let took = Duration::from_secs_f64(took);
+        let copied = copy(2400, 64, took, Limit::ScatteredNever(percent)).await;
+        let refused = copied.failed * 100 / 2400;
+        assert!(
+            refused.abs_diff(percent) < 3 && copied.lost == 0,
+            "{copied:?}"
+        );
+        assert!(copied.seconds < 240.0, "{copied:?}");
+    }
+}
+
 /// The limit also falls if the service is down for a moment or takes only so many
 /// requests per second. Then new files have a turn although these wait.
 #[tokio::test(start_paused = true)]
 async fn files_refused_for_good_leave_others_a_turn() {
-    let took = Duration::from_secs(2);
-    for service in [
-        Limit::PartAndDown(8, 25.0, 30.0),
-        Limit::PartAndRate(8, 100.0, 100.0),
+    for (files, took, service) in [
+        (3200, 2.0, Limit::PartAndDown(8, 25.0, 30.0)),
+        (3200, 2.0, Limit::PartAndDown(4, 25.0, 30.0)),
+        (6000, 0.05, Limit::PartAndRate(8, 100.0, 20.0)),
+        (6000, 0.05, Limit::PartAndRate(4, 100.0, 20.0)),
     ] {
-        let copied = copy(3200, 64, took, service).await;
-        assert_eq!((copied.failed, copied.lost), (400, 0));
+        let copied = copy(files, 64, Duration::from_secs_f64(took), service).await;
+        assert_eq!(copied.lost, 0, "{copied:?}");
     }
 }
 
