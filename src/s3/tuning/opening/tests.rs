@@ -554,6 +554,7 @@ fn the_number_follows_from_what_the_requests_are() {
     // A path that is slower for uploads, or a machine that is slow to open connections.
     assert_eq!(sizes(0.00061, 0.00029, true), [400, 200, 100]);
     assert_eq!(sizes(0.00061, 0.00029, false), [400, 400, 400]);
+    assert_eq!(sizes(0.00061, 0.00031, false), [400, 400, 200]);
     // It costs more if the connections come further apart than they cost, but no more than
     // twice as much.
     let paths = [0.0007, 0.001, 0.0015, 0.002, 0.01].map(|path| fits(7500, path, 0.001, true));

@@ -18,8 +18,9 @@
 //! - A few requests start at once. How many more the path has room for shows before TLS,
 //!   which some services are slow with: at most one for each connection that was opened
 //!   ahead.
-//! - From there, the limit grows to as many as fit, and no faster than they can be sent.
-//!   It does not grow if all files will be done before a new connection is open.
+//! - From there, the limit grows to as many as fit, and no faster than they can be sent and
+//!   connections be opened for them. A service may drop those that come too fast. It does
+//!   not grow if all files will be done before a new connection is open.
 //! - How long the service takes shows from the first checks and the first uploads, which do
 //!   not wait in line. A usual one takes as long as half of them do at most, or longer if
 //!   fewer are answered yet. Some services answer a few of them much sooner than most. How
@@ -231,9 +232,10 @@ impl Opening {
             };
             let costs = |each: f64| {
                 let each = each.max(LITTLE);
+                let slower = if spaced { path / each } else { 1.0 };
                 // What a file sends only matters if it is the path that holds them up.
                 let share = match spaced && path > SURE.0 || each > SURE.1 {
-                    true => (path / each).clamp(1.0, 2.0) * self.share,
+                    true => slower.clamp(1.0, 2.0) * self.share,
                     false => 1.0,
                 };
                 (each, share.max(1.0) * each)
