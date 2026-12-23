@@ -2920,7 +2920,7 @@ fn run_coordinated(
     let ending = crate::process::termination::is_terminating;
     let status = loop {
         attempt += 1;
-        let offered = connections.offer(&login, &[], None, &|| false);
+        let offered = connections.offer(&login, &[], None, &ending);
         let mut child = connections.start(offered, &mut login, &ending, |command| {
             command
                 .stdin(Stdio::piped())

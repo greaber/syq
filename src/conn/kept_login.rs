@@ -103,7 +103,9 @@ impl KeptLogin {
 
     /// This command makes a login for `key` that ends with what it is for.
     pub(super) fn note(&self, key: Option<String>) {
-        self.state().ended = key;
+        let mut state = self.state();
+        state.ended = key;
+        state.key = None;
     }
 
     /// Whether the login for `key` that this command makes now is like the
@@ -732,6 +734,27 @@ rekeylimit 0 0
 streamlocalbindmask 0177
 syslogfacility USER
 ";
+
+    #[test]
+    fn a_login_like_the_one_that_ended_can_stay() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let login = KeptLogin::new(directory.path());
+        let key = |key: &str| Some(key.to_owned());
+        assert!(!login.keep_if_noted(|| key("one")));
+        // Whatever this command had before is over.
+        assert!(!login.take(key("before"), &directory.path().join("socket")));
+        assert!(!login.options().is_empty());
+        login.note(key("one"));
+        assert!(login.options().is_empty());
+        assert!(!login.keep_if_noted(|| key("another")));
+        assert!(login.options().is_empty());
+        login.note(key("one"));
+        assert!(login.keep_if_noted(|| key("one")));
+        assert!(!login.options().is_empty());
+        login.note(None);
+        assert!(!login.keep_if_noted(|| None));
+        assert!(login.options().is_empty());
+    }
 
     /// Also whatever this system's ssh prints by default.
     #[test]
