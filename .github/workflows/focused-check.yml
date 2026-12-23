@@ -78,6 +78,10 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github cargo-nextest
+      # As in the Rust CI job, for tests that bind-mount directories.
+      - name: Allow mounts in user namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the selected check
         shell: bash
         env:

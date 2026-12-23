@@ -1411,6 +1411,24 @@ fn prune_walk_keeps_shields_recovery_and_nested_scopes() {
 }
 
 #[test]
+fn prune_refuses_a_source_and_everything_beneath_it() {
+    for (source, root, path, refused) in [
+        ("dst/m", "dst", "dst/m", true),
+        ("dst/m", "dst", "dst/m/a/b", true),
+        ("dst/m", "dst", "dst/mm", false),
+        ("dst/m/a", "dst", "dst/m", false),
+        ("dst", "dst", "dst/a", true),
+        ("dst", "dst/a", "dst/a/b", true),
+        ("/", "/", "/a", true),
+        ("", "", "a", true),
+    ] {
+        let sources = [source.into()].into_iter().collect();
+        let result = refuse_pruning_source(&sources, root.as_bytes(), path.as_bytes());
+        assert_eq!(result.is_err(), refused, "{source:?} {root:?} {path:?}");
+    }
+}
+
+#[test]
 fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     let directory = crate::test_support::tempdir().unwrap();
     let file = directory.path().join("file");

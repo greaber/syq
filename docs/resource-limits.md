@@ -32,7 +32,8 @@ can use `--bwlimit 10M` instead. What counts toward the limit depends on the rou
 - Local copies and file descriptor copies count file data before compression.
   On a local copy, a bandwidth limit prevents syq from cloning the
   source file directly.
-- S3 uploads and downloads count file data. For a
+- S3 uploads and downloads count file data, including objects that are
+  downloaded only to compare them. For a
   [copy between services](object-storage.md#copy-between-services), the limit
   applies to the upload to the destination. It doesn't cap traffic from the
   source. Copies made entirely inside one service have no bandwidth limit.
