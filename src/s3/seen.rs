@@ -234,7 +234,9 @@ impl Place {
         let mut file = root.open_regular_read(&path)?;
         let found = file.metadata()?;
         ensure!(
-            found.nlink() == 1 && found.uid() == unsafe { libc::geteuid() },
+            found.nlink() == 1
+                && found.uid() == unsafe { libc::geteuid() }
+                && found.mode() & 0o022 == 0,
             "not a private file owned by this user"
         );
         let most = most.saturating_mul(RECORD).saturating_add(4 << 20);
@@ -695,6 +697,10 @@ mod tests {
         mode(0o500);
         assert!(!open(temp.path()).is_empty());
         mode(0o700);
+        let seen = open(temp.path());
+        let path = temp.path().join("seen").join(&seen.place.unwrap().name);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(open(temp.path()).is_empty());
     }
 
     #[test]
