@@ -1350,7 +1350,7 @@ async fn a_short_outage_costs_little_more_than_its_own_time() {
         // It takes no more than that at once anyway.
         (12_000, 512, 0.34, (3.0, 6.0, 300), 35.0),
         (3000, 64, 0.34, (1.5, 4.5, ALL), 28.0),
-        (6000, 512, 2.0, (1.5, 4.5, ALL), 38.0),
+        (6000, 512, 2.0, (1.5, 4.5, ALL), 40.5),
     ] {
         let took = Duration::from_secs_f64(took);
         let service = Limit::DownBetween(from, to, most);
@@ -1358,6 +1358,22 @@ async fn a_short_outage_costs_little_more_than_its_own_time() {
         assert_eq!(copied.failed, 0, "{copied:?}");
         // On average, a request takes half as long again as `took`.
         assert!(copied.most < end, "{copied:?}, {end}");
+    }
+}
+
+/// A service that takes a few requests per second refuses most of them, too, and
+/// is not out. Its answers may take longer than a refusal.
+#[tokio::test(start_paused = true)]
+async fn a_low_rate_costs_no_file_its_retries() {
+    for (rate, took) in [(1.0, 0.34), (2.0, 0.34), (2.0, 0.7), (1.0, 2.0)] {
+        let files = (100.0 * rate) as usize;
+        let took = Duration::from_secs_f64(took);
+        let copied = copy_varied(files, 512, took, 0.2, Limit::Rate(rate, 1.0)).await;
+        assert_eq!(copied.failed, 0, "{rate} {took:?} {copied:?}");
+        assert!(
+            copied.refused < 4 * files + 100,
+            "{rate} {took:?} {copied:?}"
+        );
     }
 }
 

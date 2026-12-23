@@ -124,7 +124,7 @@ impl<T> Apart<T> {
     pub fn new(most: usize, now: Instant) -> Self {
         Self {
             line: VecDeque::new(),
-            limit: Pressure::new(most, START, None, now),
+            limit: Pressure::new(most, START, false, now),
             in_flight: 0,
             vacant: false,
             next: Share::default(),
@@ -147,21 +147,17 @@ impl<T> Apart<T> {
         (self.first, self.these, self.next) = Default::default();
         (self.more, self.accepts, self.vacant) = (false, false, false);
         self.row = 0;
-        self.limit = Pressure::new(most, START, None, now);
+        self.limit = Pressure::new(most, START, false, now);
         self.round += 1;
     }
     /// Find the limit anew, from `limit` on.
     fn reopen(&mut self, limit: usize, now: Instant) {
-        self.limit = Pressure::new(self.limit.goal(), limit, None, now);
+        self.limit = Pressure::new(self.limit.goal(), limit, false, now);
         self.round += 1;
     }
     /// A request sent for the first time was refused or not.
     pub fn first_try(&mut self, refused: bool) {
         self.first.count(refused);
-    }
-    /// Whether the service has accepted any request, whichever it was.
-    pub fn accepts_any(&self) -> bool {
-        self.accepts
     }
     /// The service accepted a request, whichever it was.
     pub fn accepts(&mut self, now: Instant) {
