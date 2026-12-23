@@ -538,6 +538,46 @@ fn short_measurements_are_only_for_the_first_prepared_ssh_doubling() {
 }
 
 #[test]
+fn short_ssh_copies_prepare_their_first_doubling_only_while_it_can_pay_off() {
+    let ssh = |start| Policy::new(start, MIN, MAX).with_transport(TransportProfile::Ssh);
+    let mut work = TestSched::default().tuning_work(8, 0, FILE_CREDIT);
+    work.scan_done = true;
+    work.remaining_bytes = 16 * TAIL_FALLBACK_BYTES_PER_WORKER;
+    let prepares = |policy: &Policy, mut work: TuningWork, left| {
+        work.activity = left;
+        policy.short_ssh_setup(100.0, SAMPLE, &work)
+    };
+    // Half a second to connect and two windows have to fit. With three
+    // windows left, the ordinary forecast prepares the workers.
+    let policy = ssh(8);
+    assert_eq!(prepares(&policy, work, 549), None);
+    assert_eq!(prepares(&policy, work, 550), Some(16));
+    assert_eq!(prepares(&policy, work, 749), Some(16));
+    assert_eq!(prepares(&policy, work, 750), None);
+    assert_eq!(policy.short_ssh_setup(0.0, SAMPLE, &work), None);
+
+    let mut few_bytes = work;
+    few_bytes.remaining_bytes -= 1;
+    assert_eq!(prepares(&policy, few_bytes, 600), None);
+    let mut scanning = work;
+    scanning.scan_done = false;
+    assert_eq!(prepares(&policy, scanning, 600), None);
+
+    let mut probing = ssh(8);
+    measure(&mut probing, 100.0);
+    for policy in [
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Local),
+        Policy::new(8, MIN, MAX).with_transport(TransportProfile::Tcp),
+        Policy::refine(8, MIN, MAX).with_transport(TransportProfile::Ssh),
+        ssh(1),
+        ssh(17),
+        probing,
+    ] {
+        assert_eq!(prepares(&policy, work, 600), None);
+    }
+}
+
+#[test]
 fn prepared_ssh_growth_still_budgets_for_measurement_and_large_counts() {
     let mut policy = Policy::new(8, MIN, MAX).with_transport(TransportProfile::Ssh);
     measure(&mut policy, 100.0);

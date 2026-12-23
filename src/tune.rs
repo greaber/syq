@@ -483,6 +483,74 @@ mod integration_tests {
     }
 
     #[test]
+    fn a_short_ssh_copy_connects_its_first_doubling_in_time_to_use_it() {
+        struct Copy {
+            sched: Arc<Sched>,
+            gate: Arc<Gate>,
+            start: Instant,
+            tcp: bool,
+        }
+        impl Meter for Copy {
+            fn bytes(&self) -> u64 {
+                let elapsed = self.start.elapsed();
+                // A full measurement would end here.
+                if elapsed >= SAMPLE || self.gate.active() == 4 {
+                    self.sched.abort();
+                }
+                (elapsed.as_secs_f64() * (64 << 20) as f64) as u64
+            }
+            fn files(&self) -> u64 {
+                0
+            }
+            fn set_active(&self, _: usize) {}
+            fn allows_short_ssh_sample(&self) -> bool {
+                !self.tcp
+            }
+        }
+
+        // The rest takes 6.5 seconds at the initial rate, or 5.
+        let check = |mebibytes: u64, tcp: bool, opened: &[usize]| {
+            let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+            for i in 0..16 {
+                sched.push_file(crate::sched::tests::test_job(
+                    format!("file{i}").as_bytes(),
+                    (mebibytes << 20) / 16 - FILE_CREDIT,
+                ));
+            }
+            sched.scan_done();
+            let gate = Gate::new(2);
+            for id in 0..2 {
+                gate.mark_ready(id);
+            }
+            let copy = Arc::new(Copy {
+                sched: sched.clone(),
+                gate: gate.clone(),
+                start: Instant::now(),
+                tcp,
+            });
+            let connected = Mutex::new(Vec::new());
+            let policy = run_with_interval(
+                Policy::new(2, 1, 8).with_transport(TransportProfile::Ssh),
+                gate.clone(),
+                sched,
+                copy,
+                |id| {
+                    connected.lock().unwrap().push(id);
+                    gate.mark_ready(id);
+                },
+                SAMPLE,
+            );
+            assert_eq!(connected.into_inner().unwrap(), opened);
+            assert_eq!(policy.peak, 2 + opened.len());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(416, false, &[2, 3]));
+            scope.spawn(|| check(320, false, &[]));
+            scope.spawn(|| check(416, true, &[]));
+        });
+    }
+
+    #[test]
     fn driver_explores_while_all_queued_files_belong_to_shareable_batches() {
         struct ActiveCopy {
             sched: Arc<Sched>,
