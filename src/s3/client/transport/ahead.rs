@@ -71,6 +71,8 @@ struct State {
     /// request has taken yet, with the time when they were opened.
     opened: usize,
     unused: VecDeque<(Instant, Opening)>,
+    /// The last ones that were opened together.
+    together: Option<Arc<Together>>,
 }
 
 /// Connections that are opened together.
@@ -86,6 +88,10 @@ struct Seen {
     there: Vec<Option<Instant>>,
     /// Whether the path is so fast that all may go on, once that is known.
     fast: Option<bool>,
+    /// The places of those that have gone on to TLS, in that order, and when each was
+    /// ready to be used.
+    went_on: Vec<usize>,
+    ready: Vec<Option<Instant>>,
 }
 impl Together {
     fn new(connections: usize, round: Duration) -> Arc<Self> {
@@ -95,6 +101,8 @@ impl Together {
             started: Vec::with_capacity(connections),
             there: vec![None; connections],
             fast: None,
+            went_on: Vec::with_capacity(connections),
+            ready: vec![None; connections],
         };
         let seen = Mutex::new(seen);
         Arc::new(Self { seen, go, round })
@@ -140,6 +148,7 @@ impl Turn {
         let Self(together, place) = self;
         together.comes(place);
         together.go[place].notified().await;
+        together.seen.lock().unwrap().went_on.push(place);
     }
 }
 /// How much later each of these was than the one before, if most have a time. Whatever
@@ -186,6 +195,40 @@ impl Ahead {
     pub fn expected(&self) -> usize {
         self.state.lock().unwrap().wanted
     }
+    /// As if as many `connections` had been opened together that each cost so much.
+    #[cfg(test)]
+    pub fn opened(&self, connections: u32, cost: Duration) {
+        let ready = (0..connections).map(|i| Some(Instant::now() + i * cost));
+        self.ready(ready.collect(), true);
+    }
+    #[cfg(test)]
+    fn ready(&self, ready: Vec<Option<Instant>>, fast: bool) {
+        let together = Together::new(ready.len(), Duration::ZERO);
+        let seen = &mut *together.seen.lock().unwrap();
+        (seen.fast, seen.went_on) = (Some(fast), (0..ready.len()).collect());
+        seen.ready = ready;
+        self.state.lock().unwrap().together = Some(together.clone());
+    }
+    /// Whether enough connections have been opened together for `cost`.
+    pub fn tells(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let together = state.together.as_ref();
+        together.is_some_and(|together| together.go.len() >= FEW)
+    }
+    /// How many seconds each connection costs if many are opened together, once most of
+    /// those that went on to TLS at once are ready.
+    pub fn cost(&self) -> Option<f64> {
+        let together = self.state.lock().unwrap().together.clone()?;
+        let seen = together.seen.lock().unwrap();
+        // The others wait for requests.
+        let at_once = match seen.fast {
+            Some(true) => seen.ready.len(),
+            _ => FEW,
+        };
+        let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
+        let ready = ready.chain(std::iter::repeat(None)).take(at_once);
+        spread(&ready.collect::<Vec<_>>()).map(|each| each.as_secs_f64())
+    }
     /// A request goes to `to`.
     pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) {
         let mut state = self.state.lock().unwrap();
@@ -229,9 +272,16 @@ impl Ahead {
         };
         state.opened += missing;
         let together = Together::new(missing, round);
+        state.together = Some(together.clone());
         for place in 0..missing {
             let turn = Turn(together.clone(), place);
-            let opening = tokio::spawn(open(to.clone(), turn.clone()));
+            let (opening, together) = (open(to.clone(), turn.clone()), together.clone());
+            let opening = tokio::spawn(async move {
+                let opened = opening.await;
+                let ready = opened.is_ok().then(Instant::now);
+                together.seen.lock().unwrap().ready[place] = ready;
+                opened
+            });
             state
                 .unused
                 .push_back((Instant::now(), Opening(opening, turn)));

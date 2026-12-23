@@ -249,6 +249,21 @@ pub(super) fn request_window(
     }
 }
 
+/// The S3 request limit for an upload of tiny files, `files` of which are left, and
+/// the seconds that each request seems to cost.
+pub(super) fn request_opening(before: usize, after: usize, files: usize, request: Option<f64>) {
+    if let Some(trace) = trace() {
+        record(json!({
+            "phase": "request_opening",
+            "at_s": trace.start.elapsed().as_secs_f64(),
+            "before": before,
+            "after": after,
+            "files": files,
+            "request_s": request,
+        }));
+    }
+}
+
 /// The S3 request limit for the next round of requests, while the service
 /// refuses some.
 pub(super) fn request_pressure(limit: usize, pressure: &impl std::fmt::Debug) {

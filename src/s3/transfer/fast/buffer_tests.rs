@@ -1017,6 +1017,35 @@ async fn pending_read_exact_keeps_consumed_bytes_across_observations() {
     assert_eq!(&bytes, b"abcd");
 }
 
+/// Without connections that were opened ahead, or for larger files, uploads to a distant
+/// service start with all requests that their memory and descriptors allow.
+#[tokio::test(start_paused = true)]
+async fn tiny_uploads_start_by_what_their_connections_cost() {
+    // So that uploads' descriptor budget allows this many objects.
+    crate::raise_nofile();
+    let limits = |size, connections, ms| {
+        let (engine, _temp) = route_engine("upload", &[]);
+        engine.tuning.observe_control(Duration::from_millis(ms));
+        let ahead = engine.tuning.ahead();
+        ahead.opened(connections, Duration::from_micros(100));
+        let files = std::iter::repeat_n(size, 10_000);
+        engine.object_workers(files).unwrap();
+        async move {
+            let first = engine.tuning.request_limit();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            (first, engine.tuning.request_limit())
+        }
+    };
+    // 1,000 connections take a round trip, and a third as many requests.
+    let (first, then) = limits(6000, 256, 100).await;
+    assert_eq!((first, then / 10), (32, 33));
+    for (size, connections, ms) in [(6000, 31, 100), (15_000, 256, 100), (6000, 256, 10)] {
+        let (first, then) = limits(size, connections, ms).await;
+        let start = if ms < 20 { 64 } else { 4096 };
+        assert_eq!((first, then), (start, start), "{size} {connections} {ms}");
+    }
+}
+
 #[test]
 fn far_small_uploads_start_with_at_most_2048_requests_below_32_ms() {
     // Only a capacity above 2,048 shows the lower start; raise the soft

@@ -368,3 +368,57 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
         }
     }
 }
+
+/// What a connection costs shows from how much later those were ready that were opened
+/// later, once most of them are. How long each took does not matter, nor do a few that
+/// were lost.
+#[tokio::test(start_paused = true)]
+async fn connections_opened_ahead_tell_what_one_costs() {
+    let ahead = Ahead::default();
+    let few = FEW as u32;
+    ahead.opened(few - 1, Duration::from_millis(1));
+    assert!(!ahead.tells());
+    ahead.opened(few, Duration::from_millis(1));
+    assert!(ahead.tells());
+    assert!((ahead.cost().unwrap() - 0.001).abs() < 1e-9);
+    let micros = |some: std::ops::Range<u32>, each| {
+        let start = Instant::now();
+        let ready = some.map(|i| {
+            // The first ones waited as long as the last ones.
+            let varies = Duration::from_millis(u64::from(i % 10) * 7);
+            (i % 25 != 24).then(|| start + varies + i * Duration::from_micros(each))
+        });
+        ready.collect::<Vec<_>>()
+    };
+    for each in [0, 20, 100, 1000] {
+        ahead.ready(micros(0..200, each), true);
+        let cost = ahead.cost().unwrap() * 1e6;
+        assert!((cost - each as f64).abs() < 15.0, "{each} {cost}");
+    }
+    // Less than half of the later ones are ready.
+    let mut some = micros(0..200, 100);
+    some[149..].fill(None);
+    ahead.ready(some, true);
+    assert_eq!(ahead.cost(), None);
+    // On a slow path, only the first few go on to TLS at once.
+    let start = Instant::now();
+    let few = (0..few).map(|i| Some(start + i * Duration::from_millis(2)));
+    let waiting = few.chain(std::iter::repeat_n(None, 200));
+    ahead.ready(waiting.collect(), false);
+    assert!((ahead.cost().unwrap() - 0.002).abs() < 1e-9);
+    // They need not go on in the order in which they were made.
+    let together = ahead.state.lock().unwrap().together.clone().unwrap();
+    let order = (0..FEW / 2).flat_map(|place| [place, place + FEW / 2]);
+    let order = Vec::from_iter(order);
+    {
+        let seen = &mut *together.seen.lock().unwrap();
+        for (nth, place) in order.iter().enumerate() {
+            seen.ready[*place] = Some(start + nth as u32 * Duration::from_millis(3));
+        }
+        seen.went_on = order;
+    }
+    assert!((ahead.cost().unwrap() - 0.003).abs() < 1e-9);
+    // Too few have gone on yet.
+    together.seen.lock().unwrap().went_on.truncate(3 * FEW / 4);
+    assert_eq!(ahead.cost(), None);
+}
