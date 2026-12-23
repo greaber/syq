@@ -1004,6 +1004,18 @@ impl Drop for DonorReservation {
     }
 }
 
+/// Keeps an ordinary file publication visible to mixed-tree large-work
+/// tracking until the source recheck and finalization finish or requeue.
+pub struct PublicationGuard(Arc<Sched>);
+
+impl Drop for PublicationGuard {
+    fn drop(&mut self) {
+        let mut g = self.0.inner.lock().unwrap();
+        g.publishing -= 1;
+        self.0.note_if_small_only(&mut g);
+    }
+}
+
 /// When workers that wait for planning to find file work may connect.
 enum EarlyConnection {
     /// As soon as there is some.
@@ -1040,6 +1052,8 @@ struct Inner {
     finishes: Vec<(usize, Option<MetadataOutcome>)>,
     /// Claimed publications remain live until completed or returned to the queue.
     finishing: usize,
+    /// Ordinary publications (including deferred recheck/finalize replies) in flight.
+    publishing: usize,
     /// Streamed patches left for any worker, and those claimed and not yet
     /// settled. Each keeps its file unfinished.
     patches: VecDeque<Box<SharedPatch>>,
@@ -1053,6 +1067,8 @@ struct Inner {
     outstanding: HashMap<usize, u32>,
     failed: HashSet<usize>,
     probing: usize,
+    /// Active probes of files larger than `small_file_limit`.
+    large_probing: HashSet<usize>,
     /// Workers asleep in `next`, including notified peers until they reacquire the lock.
     waiting_workers: usize,
     /// How many times a worker has begun waiting in `next`.
@@ -1070,7 +1086,9 @@ struct Inner {
     file_work_anticipated: bool,
     early_connection: EarlyConnection,
     scan_done: bool,
-    /// The tuner has not looked since `Sched::slow_since` was set.
+    /// When a mixed copy was first seen with no remaining large-file work.
+    small_only_since: Option<Instant>,
+    /// The tuner has not looked since slow reads were recorded.
     unseen_slow_reads: bool,
     /// Source-wide preflights passed; more validated jobs may still arrive.
     work_released: bool,
@@ -1165,11 +1183,21 @@ pub struct Sched {
     slow_batch_reads: OnceLock<Instant>,
     /// Slow reads of small files stop early and hand back the rest.
     read_in_portions: AtomicBool,
+    /// Files larger than this size count as large work in mixed copies.
+    /// Configured before scanning begins so probes and queues classify files
+    /// consistently; the scheduler mutex and `scan_done` order readers.
+    small_file_limit: AtomicU64,
+    /// When a copy also includes files larger than small-file batches, hold
+    /// slow-read detection until no files larger than this limit remain.
+    mixed_small_limit: AtomicU64,
     /// When the first slow read of small files began, with the bytes and
     /// files delivered by then, and how many milliseconds later the latest
     /// one ended.
-    slow_since: OnceLock<(Instant, (u64, u64))>,
-    slow_for: AtomicU64,
+    slow_reads: SlowReadWindow,
+    /// Same, for a mixed copy once all larger files have completed. Kept
+    /// separate so an early slow read before a large file is scanned cannot
+    /// contaminate the small-only baseline or timestamp.
+    mixed_slow_reads: SlowReadWindow,
     uploading: AtomicUsize,
     /// The one file sharing an upload across the planner's channel and
     /// workers. Keep its identity even after the initial ranges are claimed.
@@ -1183,6 +1211,33 @@ pub struct Sched {
     /// published: it lists each as failed if the copy ends without it.
     receiver_holds: Mutex<HashSet<usize>>,
     worker_setups: Arc<crate::conn::WorkerSetups>,
+}
+
+/// First slow read epoch and latest elapsed offset (ms) for lock-free updates.
+#[derive(Default)]
+struct SlowReadWindow {
+    since: OnceLock<(Instant, (u64, u64))>,
+    elapsed_ms: AtomicU64,
+}
+
+impl SlowReadWindow {
+    fn record(&self, began: Instant, delivered: (u64, u64)) -> bool {
+        let first = self.since.set((began, delivered)).is_ok();
+        let since = self.since.get().expect("set above").0;
+        self.elapsed_ms
+            .fetch_max(since.elapsed().as_millis() as u64, Relaxed);
+        first
+    }
+
+    fn get(&self) -> Option<syq_tune::SlowReads> {
+        let &(since, delivered) = self.since.get()?;
+        let until = since + Duration::from_millis(self.elapsed_ms.load(Relaxed));
+        Some(syq_tune::SlowReads {
+            since,
+            delivered,
+            until,
+        })
+    }
 }
 
 /// A read of small files that takes this long stops at the end of a file.
@@ -1374,6 +1429,7 @@ impl Sched {
                 ranges: RangeQueue::default(),
                 finishes: Vec::new(),
                 finishing: 0,
+                publishing: 0,
                 patches: VecDeque::new(),
                 patching: 0,
                 inflight: Vec::new(),
@@ -1382,6 +1438,7 @@ impl Sched {
                 outstanding: HashMap::new(),
                 failed: HashSet::new(),
                 probing: 0,
+                large_probing: HashSet::new(),
                 waiting_workers: 0,
                 #[cfg(test)]
                 waits: 0,
@@ -1391,6 +1448,7 @@ impl Sched {
                 file_work_anticipated: false,
                 early_connection: EarlyConnection::Open,
                 scan_done: false,
+                small_only_since: None,
                 unseen_slow_reads: false,
                 work_released: false,
                 trickle_batch: None,
@@ -1411,8 +1469,10 @@ impl Sched {
             batch_readers: AtomicUsize::new(0),
             slow_batch_reads: OnceLock::new(),
             read_in_portions: AtomicBool::new(false),
-            slow_since: OnceLock::new(),
-            slow_for: AtomicU64::new(0),
+            small_file_limit: AtomicU64::new(u64::MAX),
+            mixed_small_limit: AtomicU64::new(u64::MAX),
+            slow_reads: SlowReadWindow::default(),
+            mixed_slow_reads: SlowReadWindow::default(),
             uploading: AtomicUsize::new(0),
             shared_upload: OnceLock::new(),
             initial_range_workers: AtomicUsize::new(0),
@@ -1489,6 +1549,11 @@ impl Sched {
             (idx, inner)
         });
         inner.files.push((size, Reverse(FileOrder::new(idx))));
+        let small_limit = self.small_file_limit.load(Relaxed);
+        if size > small_limit {
+            self.mixed_small_limit.fetch_min(small_limit, Relaxed);
+            inner.small_only_since = None;
+        }
         let outgrew = inner.early_connection.outgrown_by(1, size);
         if let EarlyConnection::Hold { files, bytes, .. } = &mut inner.early_connection {
             *files -= 1;
@@ -1628,6 +1693,7 @@ impl Sched {
         inner.fast_groups = Vec::new();
         inner.outstanding = HashMap::new();
         inner.failed = HashSet::new();
+        inner.large_probing = HashSet::new();
     }
 
     /// Wake the tuner when a speculative low-concurrency start discovers
@@ -1648,6 +1714,12 @@ impl Sched {
         self.batch_start.store(workers, Relaxed);
     }
 
+    /// Unconditionally discard any pending startup restoration without marking
+    /// slow batch reads.
+    pub fn clear_batch_start(&self) {
+        self.batch_start.store(0, Relaxed);
+    }
+
     pub fn batch_read<T>(&self, read: impl FnOnce() -> T) -> T {
         if self.batch_start.load(Relaxed) == 0 {
             return read();
@@ -1662,7 +1734,7 @@ impl Sched {
         let target = self.batch_start.load(Relaxed);
         let portions = self.read_in_portions.load(Relaxed);
         // The first slow read of new files shows what to compare with.
-        if target == 0 || portions && self.slow_since.get().is_none() {
+        if target == 0 || portions && self.slow_reads.since.get().is_none() {
             return 0;
         }
         let work = self.tuning_work(target, 0, 0);
@@ -1686,6 +1758,53 @@ impl Sched {
         self.read_in_portions.store(on, Relaxed);
     }
 
+    /// Configure the size threshold above which files count as large work in
+    /// mixed copies. Call before scanning starts so probes classify files
+    /// consistently.
+    pub fn set_small_file_limit(&self, limit: u64) {
+        self.small_file_limit.fetch_min(limit, Relaxed);
+    }
+
+    /// Mark that this copy includes files larger than `limit`, so slow-read
+    /// scoring waits until all larger work has completed.
+    pub fn set_mixed_small_limit(&self, limit: u64) {
+        self.small_file_limit.fetch_min(limit, Relaxed);
+        self.mixed_small_limit.fetch_min(limit, Relaxed);
+    }
+
+    /// Keep an ordinary file publication visible until its source recheck and
+    /// finalization complete or requeue.
+    pub fn begin_publication(self: &Arc<Self>) -> PublicationGuard {
+        self.inner.lock().unwrap().publishing += 1;
+        PublicationGuard(self.clone())
+    }
+
+    fn note_if_small_only(&self, g: &mut Inner) {
+        let limit = self.mixed_small_limit.load(Relaxed);
+        if limit < u64::MAX
+            && g.scan_done
+            && g.small_only_since.is_none()
+            && !Self::has_large_work(g, limit)
+        {
+            g.small_only_since = Some(Instant::now());
+        }
+    }
+
+    fn has_large_work(g: &Inner, limit: u64) -> bool {
+        !g.ranges.is_empty()
+            || !g.inflight.is_empty()
+            || !g.finishes.is_empty()
+            || !g.patches.is_empty()
+            || g.finishing > 0
+            || g.patching > 0
+            || g.publishing > 0
+            || !g.large_probing.is_empty()
+            || g.files
+                .heads
+                .last()
+                .is_some_and(|&((size, _), _)| size > limit)
+    }
+
     /// How long a read of small files goes on to the next file.
     pub fn read_portion(&self) -> Option<Duration> {
         self.read_in_portions.load(Relaxed).then_some(READ_PORTION)
@@ -1698,10 +1817,22 @@ impl Sched {
         if files > SLOW_PORTION_FILES {
             return;
         }
-        let first = self.slow_since.set((began, delivered)).is_ok();
-        let since = self.slow_since.get().expect("set above").0;
-        self.slow_for
-            .fetch_max(since.elapsed().as_millis() as u64, Relaxed);
+        let mixed_limit = self.mixed_small_limit.load(Relaxed);
+        let first = if mixed_limit < u64::MAX {
+            if self.mixed_slow_reads.since.get().is_none() {
+                let mut g = self.inner.lock().unwrap();
+                if !g.scan_done || Self::has_large_work(&g, mixed_limit) {
+                    return;
+                }
+                let clear_at = *g.small_only_since.get_or_insert_with(Instant::now);
+                if began < clear_at {
+                    return;
+                }
+            }
+            self.mixed_slow_reads.record(began, delivered)
+        } else {
+            self.slow_reads.record(began, delivered)
+        };
         if first {
             self.inner.lock().unwrap().unseen_slow_reads = true;
             self.tune_cv.notify_one();
@@ -1727,15 +1858,23 @@ impl Sched {
 
     /// Slow reads of small files, once the plan is complete.
     pub fn slow_reads(&self) -> Option<syq_tune::SlowReads> {
-        let &(since, delivered) = self.slow_since.get()?;
-        let until = since + Duration::from_millis(self.slow_for.load(Relaxed));
-        (self.read_in_portions.load(Relaxed) && self.inner.lock().unwrap().scan_done).then_some(
-            syq_tune::SlowReads {
-                since,
-                delivered,
-                until,
-            },
-        )
+        if self.slow_reads.since.get().is_none() && self.mixed_slow_reads.since.get().is_none() {
+            return None;
+        }
+        let g = self.inner.lock().unwrap();
+        if !self.read_in_portions.load(Relaxed) || !g.scan_done {
+            return None;
+        }
+        // `scan_done` is written under `self.inner` after `set_mixed_small_limit`,
+        // so Relaxed here always observes the final mixed limit once `scan_done` is true.
+        let mixed_limit = self.mixed_small_limit.load(Relaxed);
+        if mixed_limit < u64::MAX {
+            (!Self::has_large_work(&g, mixed_limit))
+                .then(|| self.mixed_slow_reads.get())
+                .flatten()
+        } else {
+            self.slow_reads.get()
+        }
     }
 
     pub fn slow_batch_reads(&self) -> bool {
@@ -1894,6 +2033,9 @@ impl Sched {
     pub fn requeue(&self, idx: usize) {
         let size = self.jobs.lock().unwrap()[idx].entry.size;
         let mut g = self.inner.lock().unwrap();
+        if size > self.small_file_limit.load(Relaxed) {
+            g.small_only_since = None;
+        }
         g.files.push((size, Reverse(FileOrder::new(idx))));
         self.wake_takers(g, 1);
     }
@@ -1905,6 +2047,10 @@ impl Sched {
         let size = self.jobs.lock().unwrap()[idx].entry.size;
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
+        g.large_probing.remove(&idx);
+        if size > self.small_file_limit.load(Relaxed) {
+            g.small_only_since = None;
+        }
         g.files.push((size, Reverse(FileOrder::new(idx))));
         self.wake_takers(g, 1);
     }
@@ -1939,7 +2085,11 @@ impl Sched {
     }
 
     pub fn scan_done(&self) {
-        self.inner.lock().unwrap().scan_done = true;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.scan_done = true;
+            self.note_if_small_only(&mut g);
+        }
         self.cv.notify_all();
         self.file_work_cv.notify_all();
         self.tune_cv.notify_one();
@@ -2400,6 +2550,10 @@ impl Sched {
                 let size = self.jobs.lock().unwrap()[idx].entry.size;
                 let mut g = self.inner.lock().unwrap();
                 g.probing -= 1;
+                g.large_probing.remove(&idx);
+                if size > self.small_file_limit.load(Relaxed) {
+                    g.small_only_since = None;
+                }
                 g.files.push((size, Reverse(FileOrder::new(idx))));
                 g
             }
@@ -2471,8 +2625,11 @@ impl Sched {
                     .peek()
                     .is_some_and(|(_, Reverse(order))| order.index() == idx)
                 {
-                    g.files.pop();
+                    let (size, _) = g.files.pop().expect("peeked above");
                     g.probing += 1;
+                    if size > self.small_file_limit.load(Relaxed) {
+                        g.large_probing.insert(idx);
+                    }
                     return Some(Item::File(idx));
                 }
                 if woken {
@@ -2485,7 +2642,7 @@ impl Sched {
                 }
                 // Other paths take queued files without counting them off.
                 g.unannounced_files = g.unannounced_files.min(g.files.len());
-                if let Some((_, Reverse(order))) = g.files.pop() {
+                if let Some((size, Reverse(order))) = g.files.pop() {
                     // A file queued in a burst has no wakeup of its own: a
                     // worker woken for other work that takes it spends that
                     // work's wakeup, which the burst's end issues again.
@@ -2495,6 +2652,9 @@ impl Sched {
                     }
                     let idx = order.index();
                     g.probing += 1;
+                    if size > self.small_file_limit.load(Relaxed) {
+                        g.large_probing.insert(idx);
+                    }
                     return Some(Item::File(idx));
                 }
                 // A streamed patch is queued work, taken before work is
@@ -2708,6 +2868,7 @@ impl Sched {
     ) -> Option<RangeHandle> {
         let mut g = self.inner.lock().unwrap();
         g.probing -= 1;
+        g.large_probing.remove(&idx);
         // A small companion can reach the per-file path on a retry.
         // Leave the large file's reservation and sender count intact.
         let workers = if self.is_upload_companion(idx) {
@@ -2766,6 +2927,9 @@ impl Sched {
         let splits = first
             .as_ref()
             .is_some_and(|first| self.split_point(&first.lock().unwrap()).is_some());
+        if first.is_none() {
+            self.note_if_small_only(&mut g);
+        }
         self.wake_takers(g, queued + usize::from(splits));
         first
     }
@@ -2782,8 +2946,33 @@ impl Sched {
             g.outstanding.remove(&idx);
         }
         let publish = done && !g.abort && !g.failed.contains(&idx);
+        self.note_if_small_only(&mut g);
         self.wake_takers(g, 0);
         publish
+    }
+
+    /// Mark a range finished and atomically claim publication tracking when
+    /// this completes the file, leaving no gap before `publish` runs.
+    pub fn range_done_for_publish(self: &Arc<Self>, h: &RangeHandle) -> Option<PublicationGuard> {
+        let mut g = self.inner.lock().unwrap();
+        g.inflight.retain(|x| !Arc::ptr_eq(x, h));
+        let idx = h.lock().unwrap().idx;
+        let n = g.outstanding.get_mut(&idx).expect("outstanding");
+        *n -= 1;
+        let done = *n == 0;
+        if done {
+            g.outstanding.remove(&idx);
+        }
+        let publish = done && !g.abort && !g.failed.contains(&idx);
+        let guard = publish.then(|| {
+            g.publishing += 1;
+            PublicationGuard(self.clone())
+        });
+        if !publish {
+            self.note_if_small_only(&mut g);
+        }
+        self.wake_takers(g, 0);
+        guard
     }
 
     /// A connection died with this range's acknowledgements uncertain. Put
@@ -2815,6 +3004,7 @@ impl Sched {
     pub fn finish_done(&self) {
         let mut g = self.inner.lock().unwrap();
         g.finishing -= 1;
+        self.note_if_small_only(&mut g);
         self.wake_takers(g, 0);
         self.tune_cv.notify_one();
     }
@@ -2864,6 +3054,7 @@ impl Sched {
     pub fn patch_done(&self) {
         let mut g = self.inner.lock().unwrap();
         g.patching -= 1;
+        self.note_if_small_only(&mut g);
         self.wake_takers(g, 0);
         self.tune_cv.notify_one();
     }
@@ -2872,6 +3063,7 @@ impl Sched {
     /// Finalize response can be retried on a fresh connection.
     pub fn requeue_finish(&self, idx: usize, matched: Option<MetadataOutcome>) {
         let mut g = self.inner.lock().unwrap();
+        g.small_only_since = None;
         g.finishes.push((idx, matched));
         self.wake_takers(g, 1);
     }

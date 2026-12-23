@@ -771,8 +771,8 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if self.sched.range_done(&h) {
-                    self.publish(idx, None)?;
+                if let Some(guard) = self.sched.range_done_for_publish(&h) {
+                    self.publish_with(idx, None, guard)?;
                 }
             }
             Item::Patch(patch) => {
@@ -2396,8 +2396,9 @@ impl Worker {
                 return self.complete_link(job);
             }
             Plan::Copied => {
+                let guard = self.sched.begin_publication();
                 self.sched.ranges_ready(idx, vec![]);
-                return self.publish(idx, None);
+                return self.publish_with(idx, None, guard);
             }
         };
         let to_send: u64 = ranges.iter().map(|(o, e)| e - o).sum();
@@ -2410,6 +2411,7 @@ impl Worker {
                 .fetch_add(size - to_send, Relaxed);
         }
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
+        let empty_guard = ranges.is_empty().then(|| self.sched.begin_publication());
         match self.sched.start_ranges(idx, ranges, upload_piece) {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
@@ -2424,11 +2426,15 @@ impl Worker {
                     self.sched.range_done(&h);
                     return Ok(());
                 }
-                if self.sched.range_done(&h) {
-                    self.publish(idx, None)?;
+                if let Some(guard) = self.sched.range_done_for_publish(&h) {
+                    self.publish_with(idx, None, guard)?;
                 }
             }
-            None => self.publish(idx, matched)?,
+            None => self.publish_with(
+                idx,
+                matched,
+                empty_guard.unwrap_or_else(|| self.sched.begin_publication()),
+            )?,
         }
         Ok(())
     }

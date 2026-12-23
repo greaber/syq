@@ -54,6 +54,10 @@ impl WorkSource for Sched {
         Sched::take_batch_start(self, active)
     }
 
+    fn clear_batch_start(&self) {
+        Sched::clear_batch_start(self)
+    }
+
     fn slow_reads(&self) -> Option<syq_tune::SlowReads> {
         Sched::slow_reads(self)
     }

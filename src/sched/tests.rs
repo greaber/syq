@@ -1453,6 +1453,99 @@ fn a_slow_read_restores_a_start_without_busy_readers() {
     sched.note_slow_read(Instant::now(), (0, 0), 1);
     assert_eq!(sched.take_batch_start(2), 16);
     assert_eq!(sched.take_batch_start(2), 0);
+
+    // clear_batch_start discards a pending start unconditionally without
+    // requiring slow reads or marking slow_batch_reads.
+    let clean = Sched::new(64, 128);
+    clean.read_in_portions(true);
+    clean.set_batch_start(256);
+    clean.clear_batch_start();
+    clean.scan_done();
+    clean.note_slow_read(Instant::now(), (0, 0), 1);
+    assert_eq!(clean.take_batch_start(32), 0);
+    assert!(!clean.slow_batch_reads());
+}
+
+#[test]
+fn mixed_slow_reads_wait_for_large_work_and_ignore_early_samples() {
+    let sched = Arc::new(Sched::new(64, 128));
+    sched.read_in_portions(true);
+    let small = sched.push_file(test_job(b"small", 4096));
+    // A slow read recorded before a large file is scanned must not contaminate
+    // the small-only window once the copy is marked mixed.
+    sched.note_slow_read(Instant::now(), (4096, 1), 1);
+    let large = sched.push_file(test_job(b"large", 8 << 20));
+    sched.set_mixed_small_limit(4 << 20);
+    sched.scan_done();
+    assert_eq!(sched.slow_reads(), None);
+    // While the large file is queued, probed, transferring a range, finalizing
+    // via ordinary publication, or queued as a retry finish, slow reads stay
+    // suppressed.
+    sched.note_slow_read(Instant::now(), (8192, 2), 1);
+    assert_eq!(sched.slow_reads(), None);
+    let Item::File(claimed) = sched.next() else {
+        panic!("expected large file first");
+    };
+    assert_eq!(claimed, large);
+    sched.note_slow_read(Instant::now(), (8192, 2), 1);
+    assert_eq!(sched.slow_reads(), None);
+    let range = sched.ranges_ready(large, vec![(0, 8 << 20)]).unwrap();
+    sched.note_slow_read(Instant::now(), (8192, 2), 1);
+    assert_eq!(sched.slow_reads(), None);
+    let pub_guard = sched
+        .range_done_for_publish(&range)
+        .expect("completing last range returns publication guard");
+    // Ordinary deferred publication keeps large work active until dropped.
+    sched.note_slow_read(Instant::now(), (8192, 2), 1);
+    assert_eq!(sched.slow_reads(), None);
+    // Queued retry finish also keeps large work active across publication drop.
+    sched.requeue_finish(large, None);
+    drop(pub_guard);
+    sched.note_slow_read(Instant::now(), (8192, 2), 1);
+    assert_eq!(sched.slow_reads(), None);
+    let Item::Finish { idx: finished, .. } = sched.next() else {
+        panic!("expected large file finish");
+    };
+    assert_eq!(finished, large);
+    // ...and while it is executing (g.finishing > 0).
+    sched.note_slow_read(Instant::now(), (8192, 2), 1);
+    assert_eq!(sched.slow_reads(), None);
+    sched.finish_done();
+
+    // Only the small file remains, and finish_done stamped small_only_since.
+    // Drain any earlier pre-mixed wakeup, verify a read that began before large
+    // work cleared is ignored, and verify the next slow read opens the window
+    // and wakes the tuner (even while another small file is claimed).
+    sched.wait_for_tuning(Duration::ZERO);
+    let before_clear = Instant::now() - Duration::from_millis(10);
+    sched.note_slow_read(before_clear, (8 << 20, 1), 1);
+    assert_eq!(sched.slow_reads(), None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let sched = sched.clone();
+        std::thread::spawn(move || {
+            sched.wait_for_tuning(Duration::from_secs(10));
+            tx.send(()).unwrap();
+        })
+    };
+    let still = Duration::from_millis(20);
+    assert!(rx.recv_timeout(still).is_err(), "tuner woke too early");
+    let Item::File(rest) = sched.next() else {
+        panic!("expected small file");
+    };
+    assert_eq!(rest, small);
+    let after_clear = Instant::now();
+    sched.note_slow_read(after_clear, ((8 << 20) + 4096, 2), 1);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiter.join().unwrap();
+    // Claiming a small file must not flicker mixed slow_reads back to None.
+    let reads = sched.slow_reads().expect("small-only slow reads active");
+    assert_eq!(
+        (reads.since, reads.delivered),
+        (after_clear, ((8 << 20) + 4096, 2))
+    );
+    sched.ranges_ready(small, Vec::new());
+    assert!(sched.finished());
 }
 
 #[test]
