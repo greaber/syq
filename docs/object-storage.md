@@ -299,7 +299,12 @@ with one HEAD request for the bucket itself.
   doesn't remember. With `--copy-metadata`, the first repeat after an upload
   checks every object once.
 
-  A repeated copy therefore doesn't notice an object that someone else
+  To save time over long distances, a repeated copy of a directory with 500
+  objects or more asks for its directories' listings at the same time. It
+  sends up to one LIST request for each 250 objects, or two where the
+  directories' names have little in common, instead of one for each 1,000.
+
+  Since it goes by the listing, it doesn't notice an object that someone else
   replaces after syq has listed it, or that the listing doesn't show as
   replaced yet; the next copy does. If someone else stores the same contents
   with other metadata within seconds of syq's own upload, later copies can
