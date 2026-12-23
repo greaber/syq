@@ -9748,6 +9748,49 @@ fn restricted_authority_rejects_caller_source_registration() {
     }
 }
 
+/// A batch of file hashes names only files a single request could: one path
+/// outside the grant, or one source reference, refuses it whole.
+#[test]
+fn a_batch_of_file_hashes_stays_within_the_grants_paths() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("file"), b"contents").unwrap();
+    fs::write(root.join("outside"), b"secret").unwrap();
+    let authority = test_authority(&root, DeletionPolicy::Forbid, 1024);
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session.register(fs::File::open(&root).unwrap()).unwrap();
+    let reference = proto::RegisteredPath::new(ticket.root_id(), Vec::new()).unwrap();
+    let file = |path: &Path, source| proto::HashedFile {
+        path: path_bytes(path),
+        source,
+    };
+    let inside = || file(&target.join("file"), None);
+
+    let mut allowed = Request::FileHashBatch(vec![inside(), inside()]);
+    authority.authorize(&mut allowed, false).unwrap();
+    let response = authority.test_ops().handle(&allowed);
+    assert!(
+        matches!(&response, proto::Response::FileHashBatch(hashes)
+            if hashes.len() == 2 && hashes.iter().all(|hash| matches!(hash, Ok((8, _))))),
+        "{response:?}"
+    );
+    for refused in [
+        file(&root.join("outside"), None),
+        file(&target.join("file"), Some(reference)),
+    ] {
+        let mut batch = Request::FileHashBatch(vec![inside(), refused]);
+        assert!(authority.authorize(&mut batch, false).is_err(), "{batch:?}");
+    }
+    let long = vec![inside(); proto::MAX_HASHED_FILES + 1];
+    let response = authority.test_ops().handle(&Request::FileHashBatch(long));
+    assert!(
+        matches!(response, proto::Response::EndpointError(_)),
+        "{response:?}"
+    );
+}
+
 #[test]
 fn hardlinks_need_the_signed_option_and_keep_to_the_existing_object_policy() {
     use std::os::unix::fs::MetadataExt;

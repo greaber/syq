@@ -3581,8 +3581,9 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
         scanned.unwrap();
         found
     };
-    let queued = || sources.clone();
-    conn.queue_named_scans(queued(), &[]).unwrap();
+    let named = |source: &RegisteredPath| (Vec::new(), Some(source.clone()));
+    let queued = || sources.iter().map(named).collect::<Vec<_>>();
+    conn.queue_scans(queued(), (&[], false)).unwrap();
     std::fs::write(paths[1], b"changed").unwrap();
     assert_eq!(scan(&mut conn, &sources[0], &[])[1], (b"in".to_vec(), 1));
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 1)]);
@@ -3590,7 +3591,7 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
     // Other patterns, and a source that is not next, take a scan of their own.
     // The queued ones stay.
-    conn.queue_named_scans(vec![sources[1].clone()], &[])
+    conn.queue_scans(vec![named(&sources[1])], (&[], false))
         .unwrap();
     std::fs::write(paths[1], b"again").unwrap();
     assert_eq!(
@@ -3600,7 +3601,7 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
     assert_eq!(scan(&mut conn, &sources[2], &[]), [(Vec::new(), 1)]);
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 7)]);
     // A scan that failed leaves nothing to the next.
-    conn.queue_named_scans(queued(), &[]).unwrap();
+    conn.queue_scans(queued(), (&[], false)).unwrap();
     let failed = conn.scan(
         b"",
         Some(&sources[0]),
@@ -3681,12 +3682,12 @@ fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
     ]);
     let mut conn = connection_replaying(&responses);
     let sent = conn.requests_sent().unwrap();
-    conn.queue_scans(vec![
-        (b"one".to_vec(), first.clone()),
-        (b"two".to_vec(), second.clone()),
-    ])
-    .unwrap();
-    assert_eq!(conn.requests_sent(), Some(sent + 2));
+    let roots = vec![
+        (b"one".to_vec(), Some(first.clone())),
+        (b"two".to_vec(), Some(second.clone())),
+    ];
+    conn.queue_scans(roots, (&[], false)).unwrap();
+    assert_eq!(conn.requests_sent(), Some(sent + 1));
     let mut scan = |root: &[u8], source: &RegisteredPath| {
         let mut entries = 0;
         conn.scan(
@@ -3714,7 +3715,7 @@ fn queued_scans_keep_stream_validation_and_registered_roots_separate() {
         error.to_string().contains("unsafe remote scan"),
         "{error:#}"
     );
-    assert_eq!(conn.requests_sent(), Some(sent + 2));
+    assert_eq!(conn.requests_sent(), Some(sent + 1));
 }
 
 #[test]
@@ -4688,6 +4689,65 @@ fn route_probes_give_up_on_a_silent_address_after_their_bound() {
         "{elapsed:?}"
     );
     drop(listener);
+}
+
+/// From a firewall that drops packets, to an open port, to one behind a relay
+/// that takes longer than the short wait.
+#[test]
+fn a_blocked_data_port_is_remembered_until_an_address_answers() {
+    let cache = crate::test_support::tempdir().unwrap();
+    let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let look_up = || {
+        let addresses = ["127.0.0.1"].into_iter();
+        blocked_port::BlockedPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
+    };
+    let usual_wait = std::time::Duration::from_secs(1);
+    let finish = |answers: bool| {
+        let candidate = TcpCandidate {
+            address: "127.0.0.1".into(),
+            speed_mbps: 0,
+            source: DataAddressSource::RemoteInterface,
+            reachable: Some(answers),
+            selected: false,
+            same_as_ssh_target: false,
+        };
+        let probed = ProbedRoutes {
+            candidates: vec![candidate],
+            unanswered_after: (!answers).then_some(std::time::Duration::from_millis(200)),
+            udp: None,
+        };
+        spec.finish_tcp_setup(PendingTcpSetup {
+            pacing: None,
+            reverse: None,
+            port,
+            key: None,
+            token: Vec::new(),
+            congestion_control: None,
+            remote_congestion_control: None,
+            probe: std::thread::spawn(move || Ok(probed)),
+            blocked: look_up(),
+            usual_wait,
+            _lookup: None,
+        })
+        .is_ok()
+    };
+    assert!(!finish(false));
+    assert!(look_up().is_remembered());
+    assert!(finish(true));
+    assert!(!look_up().is_remembered());
+
+    assert!(!finish(false));
+    assert!(look_up().is_remembered());
+    // It goes over SSH as well, but by now the address answers.
+    assert!(!finish(false));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while look_up().is_remembered() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(server.accept().is_ok());
 }
 
 /// A resolver that does not answer for the SSH target's name holds the
