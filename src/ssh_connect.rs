@@ -36,7 +36,11 @@ const CONFIGURATION: Duration = if cfg!(debug_assertions) {
 
 /// How long looking up the host's key and addresses may take. ssh need not
 /// look for the addresses again.
-const LOOKUP: Duration = Duration::from_secs(1);
+const LOOKUP: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(20)
+} else {
+    Duration::from_secs(1)
+};
 
 /// How long a host has to accept the connection before ssh tries instead. A
 /// first packet that is lost is sent again after a second.

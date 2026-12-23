@@ -635,6 +635,8 @@ fn open_session(
             } else {
                 group.wait()?
             };
+            // An interrupt that ended ssh is about to end syq as well.
+            crate::process::termination::wait_if_terminating();
             let ssh_failed = !greeted || status.code() == Some(255);
             let reason = fs::read_to_string(&trace_path)
                 .ok()
@@ -723,6 +725,7 @@ impl ManagementSession {
             bail!("enrollment response too large");
         }
         let status = self.group.wait()?;
+        crate::process::termination::wait_if_terminating();
         let reason = (!status.success())
             .then(|| fs::read_to_string(&self.trace_path).ok())
             .flatten()
