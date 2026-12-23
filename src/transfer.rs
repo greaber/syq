@@ -4821,6 +4821,8 @@ fn run_transfer(
                 let contents = (!dst_ep.is_remote()
                     && !opts.dry_run
                     && !opts.existing
+                    // `rsync` skips a directory without `--recursive`.
+                    && (opts.recursive || !srcs[0].copies_contents())
                     && !opts.hardlinks
                     && args.transfer.tuning_options.is_none()
                     && early_contents::finds_nothing(&args, &srcs[0], dst))

@@ -2053,6 +2053,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         &mut batch,
                     )?;
                     let (w, tail) = &mut *wref.borrow_mut();
+                    if let Some(first) = first.take() {
+                        w.write_scan_batch(first, batches, tail)?;
+                    }
                     for m in warns.borrow_mut().drain(..) {
                         w.flush_scan_tail(tail)?;
                         w.write_msg(&Response::ScanWarnAt(m))?;
@@ -2060,9 +2063,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     if std::mem::take(&mut holds_first) && batch.len() < crate::scan::FIRST_BATCH {
                         first.replace(Some(batch));
                         return Ok(());
-                    }
-                    if let Some(first) = first.take() {
-                        w.write_scan_batch(first, batches, tail)?;
                     }
                     w.write_scan_batch(batch, batches, tail)?;
                     Ok(())

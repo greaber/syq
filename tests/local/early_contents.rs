@@ -128,6 +128,9 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     // Nothing is asked for if the destination will be refused.
     fs::create_dir(t.path("empty-too")).unwrap();
     std::os::unix::fs::symlink("empty-too", t.path("link")).unwrap();
+    let args = ["rsync", "-t", "--syq-no-tcp", &rsync, "skipped"];
+    pull(&t, &args, &[]);
+    assert_eq!(counts(&t), (None, 0, 0));
     for into in [["--into", "link"], ["--into-existing", "missing"]] {
         let args = [&from[..], &["--srcs-in", &src], &into].concat();
         assert!(!pull(&t, &args, &[]).status.success());
@@ -203,10 +206,10 @@ fn a_larger_new_destination_asks_for_its_files() {
     }
 }
 
-/// What does not come with the listing is asked for: a file that changes as it
-/// is read, and one that cannot be read.
+/// A file that changes as it is read is copied again, and one that cannot be
+/// read is asked for, which reports why.
 #[test]
-fn a_file_that_does_not_come_with_its_listing_is_requested() {
+fn a_file_that_did_not_come_whole_with_its_listing_is_requested() {
     let t = Tmp::new();
     for i in 0..5 {
         write(&t.path(&format!("src/f{i}")), format!("old {i}").as_bytes());
