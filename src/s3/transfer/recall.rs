@@ -517,12 +517,7 @@ impl Engine {
         let one = self.args.native.locations.len() == 2
             && self.options.directory_markers != super::super::DirectoryMarkers::None;
         let listed = |keys: HashMap<String, u64>| {
-            // A copy that must not take a key to be absent still learns what
-            // is there.
-            let prefixes = match self.trusts_complete() {
-                true => vec![prefix.clone()],
-                false => Vec::new(),
-            };
+            let prefixes = vec![prefix.clone()];
             let _ = self
                 .upload_keys
                 .set(super::DestinationListing { prefixes, keys });

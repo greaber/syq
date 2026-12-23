@@ -1781,6 +1781,86 @@ fn a_rerun_between_buckets_needs_only_the_listings() {
     }
 }
 
+/// A copy between buckets that goes by what exists asks about no object that this
+/// settles.
+#[test]
+fn what_exists_between_buckets_needs_only_the_listings() {
+    for (count, divides) in [(20, "0"), (300, "0"), (300, "1"), (2100, "1"), (2100, "0")] {
+        let mut store = uploaded(count);
+        store.divides = divides;
+        store.wait(10);
+        let copy = |options: &[&str]| {
+            let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+            let into = ["--to", "s3://bucket", "--into", "copy"];
+            let counts = store.cp(&[&args[..], &into, options].concat());
+            let sent = (asked(&counts, "HEAD"), asked(&counts, "COPY"));
+            assert!(
+                asked(&counts, "LIST") <= 4 + 2 * count.div_ceil(200),
+                "{counts:?}"
+            );
+            sent
+        };
+        let case = format!("{count} {divides}");
+        // One is about the name of the source.
+        assert_eq!(copy(&["--only-existing"]), (1, 0), "{case}");
+        copy(&[]);
+        assert_eq!(copy(&["--if-exists=keep"]), (1, 0), "{case}");
+        assert_eq!(copy(&["--only-existing"]), (1, 0), "{case}");
+        // New objects are asked about, since not every service refuses to
+        // replace one that another client has written meanwhile.
+        let missing = count / 4;
+        // The last ones, since this service counts keys to find the next page.
+        for i in count - missing..count {
+            let key = format!("copy/{i:05}");
+            store.state.objects.lock().unwrap().remove(&key).unwrap();
+        }
+        store.forget();
+        assert_eq!(copy(&["--only-existing"]), (1, 0), "{case}");
+        let keep = copy(&["--if-exists=keep"]);
+        assert_eq!(keep, (1 + 2 * missing, missing), "{case}");
+        // All that is there is kept, whatever became of its source.
+        store.edit("backup/tree/00003", |object| object.bytes[0] = b'X');
+        assert_eq!(copy(&["--if-exists=keep"]), (1, 0), "{case}");
+    }
+}
+
+/// Where listings would take longer than the requests that they spare, or are
+/// refused, a copy that goes by what exists soon does without.
+#[test]
+fn what_exists_among_many_others_is_asked_about() {
+    for (count, divides) in [(20, "0"), (20, "1"), (100, "0"), (100, "1")] {
+        for refused in [false, true] {
+            let mut store = uploaded(count);
+            store.divides = divides;
+            let mut objects = store.state.objects.lock().unwrap();
+            let other = objects["backup/tree/00001"].clone();
+            for i in 0..30_000 {
+                objects.insert(format!("copy/{:05}/other", i % 20_000 + i), other.clone());
+            }
+            drop(objects);
+            if refused {
+                *store.state.only.lock().unwrap() = Some("backup/tree/");
+            }
+            for policy in ["--if-exists=keep", "--only-existing"] {
+                store.forget();
+                let counts = store.between(&["--srcs-in", "backup/tree", policy]);
+                let case = format!("{count} {divides} {refused} {policy} {counts:?}");
+                // All of them would take 30.
+                assert!(asked(&counts, "LIST") <= 15, "{case}");
+                assert!(asked(&counts, "HEAD") <= 1 + 2 * count, "{case}");
+                let copied = if policy == "--only-existing" {
+                    0
+                } else {
+                    count
+                };
+                assert_eq!(asked(&counts, "COPY"), copied, "{case}");
+                let mut objects = store.state.objects.lock().unwrap();
+                objects.retain(|key, _| !key.starts_with("copy/") || key.ends_with("/other"));
+            }
+        }
+    }
+}
+
 /// The same without anything remembered, and for few objects.
 #[test]
 fn a_first_rerun_between_buckets_needs_only_the_listings() {

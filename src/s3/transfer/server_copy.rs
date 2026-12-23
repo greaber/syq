@@ -494,6 +494,8 @@ impl Engine {
             Listed::Absent => true,
             Listed::Present(size) => {
                 size != job.size
+                    // A preview asks which kind of object this is.
+                    && !(self.args.existing && self.args.dry_run)
                     && !self.args.ignore_existing
                     && !self.args.update
                     && matches!(

@@ -422,10 +422,17 @@ others, such as large objects that the service gave another ETag when it copied
 them. A later change on either side, or one that the listings don't show yet,
 shows in the next copy. Syq also asks about each object with `--copy-metadata`,
 `--where`, `--compare` with a digest, `--auth-from`, a mapping, or any
-`--if-exists` other than `update`. Without these options, syq may not notice if
-the destination has the same contents as another kind of object, written after
-the source, such as a file in place of a symlink, or if you may no longer read
-an object that has not changed.
+`--if-exists` other than `update` or `keep`. Without these options, syq may not
+notice if the destination has the same contents as another kind of object,
+written after the source, such as a file in place of a symlink, or if you may no
+longer read an object that has not changed.
+
+With `--if-exists=keep`, the listing shows which objects are there, also between
+services. Syq asks only about those it doesn't show, unless you add `--where`,
+`--copy-if`, `--auth-from` or a mapping. So it doesn't notice if you may not read
+the source of an object that it keeps, and `files_unchanged` in the
+[results](automation.md) also counts the symlinks among these. If you may not
+list the destination, syq asks about each object.
 
 ### Large prefixes
 

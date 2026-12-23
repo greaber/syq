@@ -1706,7 +1706,11 @@ impl Engine {
                 self.optional_listing(probed)?;
                 self.optional_listing(walked)?;
             }
-            return Ok(());
+            // Pruning lists the destination anyway, and then it shows what a
+            // copy between buckets need not ask about.
+            if !(self.args.delete && self.goes_by_existence()) {
+                return Ok(());
+            }
         }
         let prefixes = self.destination_prefixes()?;
         if !self.args.delete {
@@ -1836,12 +1840,13 @@ impl Engine {
                     || args.copy_policy.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)))
     }
     /// Whether a copy between buckets may also take a key to be absent that a
-    /// complete listing of the destination leaves out. A preview of a copy
-    /// between services with `--if-exists=keep` asks about it: only a request
-    /// for the source tells a new symlink from a file, and it sends no other.
+    /// complete listing of the destination leaves out. With `--if-exists=keep`,
+    /// that takes a write that must create its object. And a preview between
+    /// services asks, since only a request for the source tells a new symlink
+    /// from a file, and it sends no other.
     fn trusts_complete(&self) -> bool {
-        self.trusts_empty()
-            && !(self.args.dry_run && self.args.ignore_existing && self.options.route.is_relay())
+        !self.args.ignore_existing
+            || (self.trusts_empty() && !(self.args.dry_run && self.options.route.is_relay()))
     }
     /// The result of a listing the copy can do without: its failure leaves
     /// each key to its HEAD. A wrong region still gets the normal diagnostic.
@@ -1884,14 +1889,23 @@ impl Engine {
         position: usize,
         key: &str,
     ) -> impl std::future::Future<Output = Listed> + Send + 'static {
-        discovery::listed(
+        let doubts = self.upload_keys.get().is_some()
+            && self.options.route.between_buckets()
+            && !self.trusts_complete();
+        let listed = discovery::listed(
             &self.args,
             self.upload_keys.get(),
             self.empty_destination.get().map(String::as_str),
             self.discovery.get(),
             position,
             key,
-        )
+        );
+        async move {
+            match listed.await {
+                Listed::Absent if doubts => Listed::Unknown,
+                listed => listed,
+            }
+        }
     }
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.

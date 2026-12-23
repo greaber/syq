@@ -98,7 +98,7 @@ fn objects() -> Vec<(
             }
             3 => {
                 put("data", from, &body, TEXT);
-                put("backup", to, b"another size", TEXT);
+                put("backup", to, b"of another size", TEXT);
             }
             4 => {
                 put("data", from, &body, LINK);
@@ -106,7 +106,7 @@ fn objects() -> Vec<(
             }
             5 => {
                 put("data", from, &body, LINK);
-                put("backup", to, b"another file", TEXT);
+                put("backup", to, b"no symlink", TEXT);
             }
             _ => put("data", from, &body, LINK),
         }
@@ -283,19 +283,57 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 // is no unchanged file.
                 let unchanged = asks.unchanged..=asks.unchanged + links;
                 assert!(unchanged.contains(&ended.unchanged), "{case}");
-                // None is asked about whose existence settles it.
                 if fault == Fault::None && !options.contains(&"--where") {
-                    let there = |key: &String| {
-                        let objects = objects();
-                        let mut objects = objects.iter();
-                        objects.any(|(bucket, name, ..)| bucket == "backup" && name == key)
+                    ended.asks_about_nothing_settled(policy, &case);
+                }
+            }
+        }
+    }
+}
+
+impl Ended {
+    /// None is asked about whose existence settles what becomes of it.
+    fn asks_about_nothing_settled(&self, policy: &str, case: &str) {
+        let there: BTreeSet<_> = objects()
+            .into_iter()
+            .filter(|object| object.0 == "backup")
+            .map(|object| object.1)
+            .collect();
+        let settled = self.asked.iter().filter(|key| match policy {
+            // The destination itself has no marker, and is asked about.
+            "--only-existing" => key.contains("/f") && !there.contains(*key),
+            _ => there.contains(*key),
+        });
+        assert_eq!(settled.collect::<Vec<_>>(), Vec::<&String>::new(), "{case}");
+    }
+}
+
+/// Pruning lists the destination in any case, and removes the same objects.
+#[test]
+fn what_exists_is_kept_or_replaced_the_same_beside_what_is_pruned() {
+    for route in [Route::Relay, Route::Server] {
+        for policy in ["--if-exists=keep", "--only-existing"] {
+            for more in [&[][..], &["--dry-run"]] {
+                let options = [&[policy][..], more].concat();
+                let asks = copy(route, Plan::Undocumented, Fault::Refused, &options);
+                let mut left = asks.objects;
+                left.retain(|key, _| more.contains(&"--dry-run") || !key.ends_with("-extra"));
+                let options = [&options[..], &["--prune"]].concat();
+                for plan in [Plan::Streamed, Plan::Undocumented, Plan::ListedFirst] {
+                    let ended = copy(route, plan, Fault::None, &options);
+                    let case = format!("{route:?} {plan:?} {options:?}\n{}", ended.text);
+                    assert_eq!(ended.code, asks.code, "{case}");
+                    assert_eq!(ended.objects, left, "{case}");
+                    let done = |record: &&String| !record.contains("\"delete\"");
+                    let copies = |all: &[String]| -> Vec<_> {
+                        let copies = all.iter().filter(done);
+                        copies
+                            .filter(|record| !record.contains("\"result\""))
+                            .cloned()
+                            .collect()
                     };
-                    let settled = ended.asked.iter();
-                    let settled = settled.filter(|key| match policy {
-                        "--only-existing" => key.contains("/f") && !there(key),
-                        _ => there(key),
-                    });
-                    assert_eq!(settled.collect::<Vec<_>>(), Vec::<&String>::new(), "{case}");
+                    assert_eq!(copies(&ended.reported), copies(&asks.reported), "{case}");
+                    ended.asks_about_nothing_settled(policy, &case);
                 }
             }
         }
