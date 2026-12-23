@@ -867,7 +867,7 @@ fn mv_does_not_mind_other_links_of_its_files() {
 /// file with its contents and time, a symlink with its target and time, or a
 /// directory that holds what the other one held.
 #[cfg(debug_assertions)]
-fn renumber(path: &Path) {
+pub(super) fn renumber(path: &Path) {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{symlink, MetadataExt as _};
     let was = fs::symlink_metadata(path).unwrap();

@@ -135,8 +135,10 @@ removes the symlinks and special files it copied; syq keeps them, and every
 directory.
 
 Just before removing a file, syq checks that it is still the file the copy
-read. Someone who can rename entries in its directory can still swap in
-another file between that check and the removal (see
+read. On USB sticks and memory cards (FAT and exFAT) and filesystems such as
+SSHFS, whose inode numbers don't last, it goes by the file's size and
+modification time. Someone who can rename entries in its directory can still
+swap in another file between that check and the removal (see
 [Limits of path protection](security.md#limits-of-path-protection)), so use
 `--remove-source-files` on files nothing else is changing.
 

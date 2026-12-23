@@ -7,7 +7,8 @@
 //! Each source's directory is the descriptor its registration holds, and
 //! each file is found beneath that directory without following a symlink. A
 //! file is removed only if it is still the file the copy read: the same
-//! device, inode, size and modification time. Otherwise it stays and the copy
+//! device, inode, size and modification time, but for the inode where it does
+//! not last, as on a memory card. Otherwise it stays and the copy
 //! reports an error, as rsync does for a file that changed. So does a file
 //! whose destination is the source file itself, reached by another name or
 //! through another view of the same storage (`same_file`).
@@ -349,9 +350,10 @@ fn remove(turns: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Resul
         )
     })?;
     let stat = unsafe { stat.assume_init() };
+    let same_number = || stat.st_ino == file.ino || !syq_rooted::fs_caps::numbers_files(&directory);
     let unchanged = stat.st_mode & libc::S_IFMT == libc::S_IFREG
         && crate::sys::stat_dev(&stat) == file.dev
-        && stat.st_ino == file.ino
+        && same_number()
         && stat.st_size as u64 == file.size
         && (stat.st_mtime, stat.st_mtime_nsec as u32) == file.mtime;
     if !unchanged {
