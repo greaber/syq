@@ -9,10 +9,13 @@
 //!   everything ahead of it until another takes a piece of that. How large a
 //!   piece depends on how fast that one has been, and it takes none that the
 //!   first would finish sooner.
-//! - The first connection goes on to the end of the file, past what is there,
-//!   and joins others in what they have not finished. If it closed instead, it
-//!   could leave the last part to one that is not up to speed yet. It also
-//!   needs nothing more from a server that stops sending ranges.
+//! - The first connection goes on past what is there, and joins others in what
+//!   they have not finished. If it closed instead, it could leave the last part
+//!   to one that is not up to speed yet. It also needs nothing more from a
+//!   server that stops sending ranges. It only gives up when it would take long
+//!   to get to something that is missing, and nothing was refused.
+//! - Where one connection fills the link, others only take from it. So before
+//!   they ask for more than a little, it is seen what they add.
 //! - Once nothing else is left, an idle connection takes the end off the part
 //!   that would take longest. If a part has been silent for long, it asks for
 //!   the same, and whichever response comes first is used. Neither is given
@@ -59,6 +62,14 @@ const LEAST: u64 = 1 << 20;
 /// the first one fills, it brings that slowly, and the first has to read past
 /// it.
 const TRIAL: u64 = 128 << 10;
+/// How long the first response may be read for nothing until it comes to
+/// something that is missing, at least.
+const NEAR: Duration = Duration::from_secs(1);
+/// Less than this is not divided unless it was asked for some time ago. It
+/// looks slow while it gets up to speed, and would be cut into ever smaller
+/// pieces.
+const SHRED: u64 = 256 << 10;
+const YOUNG: Duration = Duration::from_secs(1);
 /// Reads are written once they fill this much.
 const CHUNK: usize = 256 * 1024;
 /// Attempts in a row without a byte arriving before the download fails.
@@ -270,7 +281,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a connection is reading, or two after the first fell silent.
+/// What a connection is reading. Another one can help after it fell silent,
+/// and the first one can come to it as well.
 #[derive(Debug)]
 struct Part {
     /// The next byte to claim, and where the part ends. Another connection
@@ -303,6 +315,14 @@ impl Part {
     }
     fn left(&self) -> u64 {
         self.end - self.next
+    }
+    /// Take it to have brought so many bytes a second until now.
+    fn assume(&mut self, pace: f64, now: Instant) {
+        if let Some(began) = now.checked_sub(RECENT).filter(|_| pace > 0.0) {
+            self.began = began;
+            self.read = (pace * RECENT.as_secs_f64()) as u64;
+            self.recent = (now, self.read, pace);
+        }
     }
     /// Bytes a second, once any have arrived. A connection that has lost its
     /// speed is judged by what it does now.
@@ -350,6 +370,9 @@ struct Plan {
     parts: BTreeMap<usize, Part>,
     /// The part that the first response is at, or 0.
     first: usize,
+    began: Instant,
+    /// The bytes a second that parts brought when that was last looked at.
+    usual: f64,
     /// The parts there have been.
     taken: usize,
     /// Bytes written.
@@ -393,6 +416,8 @@ impl Plan {
             free: BTreeMap::from([(0, size)]),
             parts: BTreeMap::new(),
             first: 0,
+            began: now,
+            usual: 0.0,
             taken: 0,
             done: 0,
             ranged: false,
@@ -440,15 +465,30 @@ impl Plan {
         if start < from {
             self.free.insert(start, from);
         }
-        match self.parts.get_mut(&self.first) {
-            Some(part) if part.readers == 1 => (part.next, part.end) = (from, end),
-            // Another reader stays with the part that it asked for.
-            _ => {
-                self.leave(FIRST);
-                self.first = self.add(&(from..end), now);
-            }
-        }
+        // Another reader stays with the part that it asked for.
+        self.leave(FIRST);
+        self.first = self.add(&(from..end), now);
+        // It has read from the beginning to here, at this speed.
+        let part = self.parts.get_mut(&self.first).expect("just added");
+        part.assume(
+            from as f64 / (now - self.began).as_secs_f64().max(1e-3),
+            now,
+        );
         true
+    }
+
+    /// Whether the first response, which has been read as far as `at`, would
+    /// need long to get to something that is missing. Its connection can do
+    /// more by asking for that, if the server has not refused any so far.
+    fn far(&self, at: u64, now: Instant) -> bool {
+        let parts = self.parts.values().filter(|part| part.left() > 0);
+        let missing = (self.free.keys().copied())
+            .chain(parts.map(|part| part.next))
+            .filter(|start| *start >= at)
+            .min();
+        let seconds = (now - self.began).as_secs_f64();
+        let gap = missing.map_or(0, |missing| missing - at) as f64 / at.max(1) as f64 * seconds;
+        self.ranged && self.most == MOST && gap > NEAR.max(self.setup * 4).as_secs_f64()
     }
 
     fn add(&mut self, range: &Range<u64>, now: Instant) -> usize {
@@ -564,8 +604,11 @@ impl Plan {
     /// comes first is used, so neither has to be given up for the other.
     fn join(&mut self, known: Experience, now: Instant) -> Option<(usize, Range<u64>)> {
         let silence = self.silence(known);
+        // The first connection did not ask for it, and may still be far back.
+        let first = self.first;
+        let asked = |id: usize, part: &Part| part.readers - usize::from(id == first);
         let (id, part) = (self.parts.iter_mut())
-            .filter(|(_, part)| part.left() > 0 && part.readers == 1)
+            .filter(|(id, part)| part.left() > 0 && asked(**id, part) <= 1)
             .filter(|(_, part)| now - part.heard >= silence)
             .max_by_key(|(_, part)| part.left())?;
         part.readers += 1;
@@ -578,14 +621,23 @@ impl Plan {
     fn split(&mut self, known: Experience, now: Instant) -> Option<Range<u64>> {
         let paces = self.parts.values().filter_map(|part| part.pace(now));
         let (count, sum) = paces.fold((0.0, 0.0), |(count, sum), pace| (count + 1.0, sum + pace));
-        let ours = known.pace.unwrap_or(sum / f64::max(count, 1.0)).max(1.0);
+        if count > 0.0 {
+            self.usual = sum / count;
+        }
+        let ours = known.pace.unwrap_or(self.usual).max(1.0);
+        let expected = known.pace.map(|pace| pace.max(self.usual));
         let wait = known.wait.as_secs_f64();
         let silence = self.silence(known);
+        let (first, young) = (self.first, YOUNG.max(self.setup * 2));
+        // The first connection is up to speed in each part.
+        let judged = |id: usize, part: &Part| id == first || now - part.began >= young;
         // One that still waits for its first byte will be about as fast as
-        // this connection, if that has had a part before.
-        let (part, theirs) = (self.parts.values_mut())
-            .filter(|part| part.left() > 0 && now - part.heard < silence)
-            .filter_map(|part| Some((part.pace(now).or(known.pace)?.max(1.0), part)))
+        // others. A connection that has not had a part cannot tell.
+        let (part, theirs) = (self.parts.iter_mut())
+            .filter(|(_, part)| part.left() > 0 && now - part.heard < silence)
+            .filter(|(id, part)| part.left() > SHRED || judged(**id, part))
+            .map(|(_, part)| part)
+            .filter_map(|part| Some((part.pace(now).or(expected)?.max(1.0), part)))
             .map(|(pace, part)| (part, pace))
             .max_by(|(a, pace), (b, other)| {
                 (a.left() as f64 / pace).total_cmp(&(b.left() as f64 / other))
@@ -605,7 +657,7 @@ impl Plan {
 
     /// What to write of the `bytes` that have arrived for part `id`, and
     /// whether there is more to read. A response that holds the `whole` file
-    /// goes on into whatever is still free.
+    /// goes on into whatever is missing.
     fn arrived(
         &mut self,
         id: usize,
@@ -629,7 +681,7 @@ impl Plan {
                 // on the way. It is up to speed, and nothing has to be asked
                 // for again if the server stops sending ranges.
                 if part.is_none() && !self.go_on(&(at..bytes.end), now) {
-                    return (wanted, true);
+                    return (wanted, !self.far(bytes.end, now));
                 }
             } else {
                 // Of two that read a part, the one behind gives up.

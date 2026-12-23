@@ -32,9 +32,10 @@ struct Connection {
     state: State,
     window: f64,
     doubles: bool,
-    /// When the window last shrank, and what it was before.
+    /// When the window last shrank, what it was before, and by how much.
     changed: f64,
     before: f64,
+    lost: f64,
 }
 impl Connection {
     fn new(state: State) -> Self {
@@ -44,10 +45,12 @@ impl Connection {
             doubles: true,
             changed: 0.0,
             before: 0.0,
+            lost: 0.0,
         }
     }
     fn shrink(&mut self, to: f64, now: f64) {
         (self.before, self.window) = (self.window, self.window * to);
+        self.lost = self.before - self.window;
         (self.doubles, self.changed) = (false, now);
     }
 }
@@ -92,12 +95,7 @@ fn step(link: &Link, queue: &mut f64, all: &mut [&mut Connection], now: f64) -> 
             c.window += bytes;
         } else if !limited {
             // As CUBIC does, but no slower than Reno.
-            let lost = if c.window < c.before {
-                c.before * 0.3
-            } else {
-                0.0
-            };
-            let time = now - c.changed - (lost / SEGMENT / 0.4).cbrt();
+            let time = now - c.changed - (c.lost / SEGMENT / 0.4).cbrt();
             let cubic = c.before + 0.4 * time.powi(3) * SEGMENT;
             let reno = c.window + 0.53 * SEGMENT * STEP / round_trip;
             c.window = cubic.min(c.window * 1.5).max(reno);
@@ -160,7 +158,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
     assert!(plan.go_on(&(0..1), start));
     let mut readers = vec![reader(now, true)];
     let mut closed: Vec<Connection> = Vec::new();
-    let mut twice = 0;
+    let (mut twice, mut claims) = (0, Vec::new());
     while plan.done < size {
         now += STEP;
         let time = zero + seconds(now);
@@ -225,6 +223,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             let used: u64 = wanted.iter().map(|range| range.end - range.start).sum();
             plan.done += used;
             twice += filled - used;
+            claims.extend(wanted.into_iter().map(|range| (range.start, range.end)));
             reader.used += used;
             reader.range.start += filled;
             (reader.buffer, reader.since) = (reader.buffer - filled as f64, now);
@@ -251,6 +250,10 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             }
         }
     }
+    // Every byte was written exactly once.
+    claims.sort_unstable();
+    assert_eq!((claims[0].0, claims[claims.len() - 1].1), (0, size));
+    assert!(claims.windows(2).all(|pair| pair[0].1 == pair[1].0));
     (now, twice)
 }
 

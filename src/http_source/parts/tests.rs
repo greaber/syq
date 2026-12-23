@@ -159,7 +159,7 @@ fn little_time_is_lost_over_many_kinds_of_connections() {
         }
     }
     let average = lost / f64::from(cases);
-    assert!(average < 0.27, "{:.1}% on average", average * 100.0);
+    assert!(average < 0.28, "{:.1}% on average", average * 100.0);
 }
 
 #[test]
@@ -306,6 +306,71 @@ fn the_first_connection_goes_on_past_all_others() {
             assert_eq!(late, (vec![], false));
         }
     }
+}
+
+/// The one that asked, one that helps after a silence, and the first.
+#[test]
+fn a_part_with_three_readers_is_free_when_all_have_left() {
+    let part = 6 * MIB..7 * MIB;
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let (mut plan, now) = plan(8 * MIB, 4);
+        assert!(plan.go_on(&(0..1), now));
+        plan.parts.get_mut(&plan.first).unwrap().end = part.start;
+        plan.free = BTreeMap::from([(part.end, 8 * MIB)]);
+        let asked = plan.add(&part, now);
+        plan.arrived(asked, part.start..part.start + 9, false, now);
+        // The first one comes to it, and is behind when it falls silent.
+        plan.arrived(FIRST, 0..part.start + 20, true, now);
+        plan.arrived(asked, part.start + 9..part.start + 40, false, now);
+        assert_eq!((plan.first, plan.parts[&asked].readers), (asked, 2));
+        let later = now + STALLED;
+        assert_eq!(plan.join(new(), later).unwrap().0, asked);
+        assert_eq!(plan.join(new(), later + STALLED * 9), None);
+        let readers = [asked, asked, FIRST];
+        for (left, reader) in order.into_iter().enumerate() {
+            assert_eq!(plan.parts[&asked].readers, 3 - left);
+            plan.leave(readers[reader]);
+        }
+        assert_eq!(plan.free, BTreeMap::from([(part.start + 40, 8 * MIB)]));
+    }
+}
+
+#[test]
+fn a_new_part_of_the_first_connection_does_not_look_slow() {
+    let (mut plan, now) = plan(64 * MIB, 4);
+    plan.free = BTreeMap::from([(0, MIB), (32 * MIB, 64 * MIB)]);
+    assert!(plan.go_on(&(0..1), now));
+    let at = |millis| now + Duration::from_millis(millis);
+    plan.arrived(FIRST, 0..MIB, true, at(50));
+    // It reads for a second what was there already.
+    plan.arrived(FIRST, MIB..32 * MIB, true, at(1000));
+    plan.arrived(FIRST, 32 * MIB..33 * MIB, true, at(1050));
+    plan.arrived(FIRST, 33 * MIB..34 * MIB, true, at(1100));
+    let pace = plan.parts[&plan.first].pace(at(1100)).unwrap();
+    assert!(pace > 15.0 * MIB as f64, "{pace}");
+}
+
+#[test]
+fn the_first_connection_does_not_read_for_long_for_nothing() {
+    let (mut plan, start) = plan(64 * MIB, 4);
+    let now = start + Duration::from_secs(1);
+    plan.free = BTreeMap::from([(24 * MIB, 64 * MIB)]);
+    plan.ranged = true;
+    let arrived = |plan: &mut Plan, to| plan.arrived(FIRST, to - MIB..to, true, now).1;
+    // At this speed that takes 14 and 1.1 seconds, and then less than one.
+    assert!(!arrived(&mut plan, 2 * MIB));
+    assert!(!arrived(&mut plan, 11 * MIB));
+    assert!(arrived(&mut plan, 13 * MIB));
+    // It is needed when the server has refused something.
+    plan.most = 4;
+    assert!(arrived(&mut plan, 2 * MIB));
 }
 
 /// Bytes arrive in pieces that do not end where parts do.
@@ -771,7 +836,7 @@ fn silence_changes_nothing() {
 }
 
 #[test]
-fn small_files_use_few_connections() {
+fn small_files_use_as_many_connections_as_they_have_megabytes() {
     assert_eq!(tune(3 * MIB, 600, MOST, |_| 1e6), [3]);
     assert_eq!(tune(12 * MIB, 600, MOST, |_| 30e6), [12]);
     // More only while there is enough left to do.

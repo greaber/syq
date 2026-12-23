@@ -131,7 +131,8 @@ impl Tuner {
         let more = (self.limit * 2).min(self.worth).min(most);
         // They have to earn back the time that they take to get up to speed,
         // and to be judged before the last ones finish and the speed falls.
-        let soon = left as f64 <= speed * 12.0 * self.setup.as_secs_f64();
+        let time = (self.setup * 12).max(self.window() * 3);
+        let soon = left as f64 <= speed * time.as_secs_f64();
         if more > self.limit && !soon && self.held.is_none_or(|held| now >= held) {
             self.before = Some((self.limit, speed));
             self.limit = more;
