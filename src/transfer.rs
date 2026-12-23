@@ -4820,6 +4820,7 @@ fn run_transfer(
                 // What one worker would receive over this connection anyway.
                 let contents = (!dst_ep.is_remote()
                     && !opts.dry_run
+                    && !opts.existing
                     && !opts.hardlinks
                     && args.transfer.tuning_options.is_none()
                     && early_contents::finds_nothing(args.native.placement, &srcs[0], dst))
