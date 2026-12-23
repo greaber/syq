@@ -490,7 +490,7 @@ pub(super) mod tests {
     }
 
     /// A request body's permanent error reaches the classifier through the
-    /// SDK's own HTTP client, as it would from a body that reads a file.
+    /// HTTP client, as it would from a body that reads a file.
     #[tokio::test]
     async fn a_body_can_mark_its_error_permanent() {
         use tokio::io::AsyncReadExt;
@@ -522,11 +522,7 @@ pub(super) mod tests {
                 });
             }
         });
-        let http = aws_smithy_http_client::Builder::new()
-            .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-                aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-            ))
-            .build_https();
+        let http = crate::s3::client::http_client();
         let client = aws_sdk_s3::Client::from_conf(
             aws_sdk_s3::config::Builder::new()
                 .behavior_version_latest()
