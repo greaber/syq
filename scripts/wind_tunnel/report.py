@@ -139,13 +139,19 @@ def standings(judged, builds):
 
 
 def details(judged, builds):
-    """One line per situation: every build against the fixed counts."""
+    """One line per situation: every build against the fixed counts, or side by
+    side when fixed counts were skipped."""
     names = ["before", "after"] if len(builds) > 1 else ["this build"]
-    rows = [("", "best fixed count", *names)]
+    if all("best" in entry for entry in judged):
+        rows = [("", "best fixed count", *names)]
+        for entry in judged:
+            rows.append((entry["title"], f"{span(entry['best_s'])} with {entry['best']}",
+                         *(f"{ranged(entry['builds'][build])}, {times(entry['builds'][build]['behind'])}"
+                           for build in builds)))
+        return table(rows)
+    rows = [("", *names)]
     for entry in judged:
-        rows.append((entry["title"], f"{span(entry['best_s'])} with {entry['best']}",
-                     *(f"{ranged(entry['builds'][build])}, {times(entry['builds'][build]['behind'])}"
-                       for build in builds)))
+        rows.append((entry["title"], *(ranged(entry["builds"][build]) for build in builds)))
     return table(rows)
 
 

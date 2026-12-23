@@ -91,7 +91,7 @@ runner from a clean, pushed task branch:
 
 ```bash
 scripts/run-focused-check.py --runner macos --cargo-cache -- \
-  cargo nextest run --locked --bin syq --run-ignored all --no-tests fail \
+  cargo nextest run --locked -p syq --lib --run-ignored all --no-tests fail \
   -- --exact 'module::tests::name'
 scripts/run-focused-check.py --runner linux --script target/check.sh
 ```
@@ -119,5 +119,5 @@ For an exact Rust test on another platform, pass `--run-ignored all` and
 `--no-tests fail` as in the first example: the test runs even where it is
 marked ignored, and the check fails when the name does not exist on that
 platform. For a unit test in one of the workspace crates under `crates/`,
-replace `--bin syq` with `-p <crate> --lib`; for an integration test, with
+replace `-p syq --lib` with `-p <crate> --lib`; for an integration test, with
 `--test <target>`.

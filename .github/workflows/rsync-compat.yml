@@ -27,8 +27,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-jq-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -36,6 +37,12 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github jq python
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       - name: Classify changed paths
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,14 +64,13 @@ jobs:
         include: ${{ fromJSON(needs.scope.outputs.full_suite == 'true' && '[{"os":"ubuntu-26.04","label":"linux"},{"os":"macos-26","label":"macos"}]' || '[{"os":"ubuntu-26.04","label":"linux"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      CARGO_TARGET_DIR: target/cargo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -72,9 +78,31 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github python
-      - name: Cache pinned rsync source and helpers
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
+      # Cargo caches hold one entry per toolchain and dependency set. Only
+      # master saves them, so task branches neither fill the repository's
+      # cache budget nor replace master's entries. Linux shares the ubuntu-26.04
+      # non-test `--bin syq` cache with ci.yml's sdks job.
+      - name: Restore Cargo dependencies and build output
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os == 'Linux' && 'linux-bin-v3-ubuntu-26.04' || 'rsync-compat-v3' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os == 'Linux' && 'linux-bin-v3-ubuntu-26.04' || 'rsync-compat-v3' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Restore pinned rsync source and helpers
         id: rsync-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target/rsync-compat/sources
@@ -90,21 +118,6 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install autoconf automake
-      # Cargo caches hold one entry per toolchain and dependency set. Only
-      # master saves them, so task branches neither fill the repository's
-      # cache budget nor replace master's entries.
-      - name: Restore Cargo dependencies and build output
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/cargo
-          key: cargo-rsync-compat-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-rsync-compat-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Test compatibility harness
         run: python tests/rsync-compat/harness_test.py
       # The root-only protected-regular case skips when this sysctl is off,
@@ -118,26 +131,13 @@ jobs:
         run: |
           sudo env \
             PATH="$PATH" \
-            CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
             GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" \
             python scripts/rsync-compat.py --require-tests --report-label root \
-              --no-build-syq --syq-bin "$PWD/target/cargo/debug/syq" \
+              --no-build-syq --syq-bin "$PWD/target/debug/syq" \
               --test-timeout 120 -j 4
-      - name: Save Cargo dependencies and build output
-        if: >-
-          github.ref == 'refs/heads/master' &&
-          steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/cargo
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Restore compatibility-cache ownership
         if: always()
-        run: sudo chown -R "$(id -u):$(id -g)" target/rsync-compat
+        run: test ! -e target/rsync-compat || sudo chown -R "$(id -u):$(id -g)" target/rsync-compat
       - name: Upload compatibility report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -145,6 +145,34 @@ jobs:
           name: rsync-compatibility-${{ matrix.label }}
           path: target/rsync-compat/reports/
           if-no-files-found: warn
+      - name: Save pinned rsync source and helpers
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          steps.rsync-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/rsync-compat/sources
+            target/rsync-compat/suites
+          key: ${{ steps.rsync-cache.outputs.cache-primary-key }}
+      - name: Prune Cargo build output before caching
+        id: prune-cargo-cache
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf -- target/rsync-compat
+          cargo clean --locked --workspace
+      - name: Save Cargo dependencies and build output
+        if: steps.prune-cargo-cache.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Keep the conformance release-evidence name stable while making it depend
   # on the selected platform cells above.

@@ -1103,6 +1103,11 @@ impl Engine {
                             }
                             error
                         });
+                        if let (Err(_), Some(lost)) = (&result, dst.root.destination_lost()) {
+                            // Nor can any other object be written.
+                            engine.cancel();
+                            return Err(lost);
+                        }
                         if job.kind == ObjectKind::Dir && result.is_ok() {
                             dirs.settle_marker(&job.path)?;
                         }
@@ -1155,7 +1160,14 @@ impl Engine {
                 }
                 Ok::<_, anyhow::Error>(())
             }
-            .await;
+            .await
+            // What was cancelled may have ended first.
+            .map_err(|error| {
+                let lost = destination.root.destination_lost();
+                lost.map_or(error, |lost| {
+                    lost.context("create the destination directory")
+                })
+            });
             let finished = self
                 .finish_directories(
                     &destination,
@@ -2789,7 +2801,7 @@ impl Engine {
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
-                let answer = self
+                let complete = self
                     .client
                     .complete_multipart_upload()
                     .bucket(&self.options.bucket)
@@ -2803,7 +2815,11 @@ impl Engine {
                     .set_if_none_match(must_be_new.then(|| "*".into()))
                     .customize()
                     .config_override(super::client::long_response_timeouts())
-                    .send()
+                    .send();
+                let answer = self
+                    .tuning
+                    .completions
+                    .run(complete)
                     .await
                     .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;

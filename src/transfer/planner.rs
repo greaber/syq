@@ -1678,7 +1678,8 @@ impl Planner<'_> {
         let mut overlaps = HashSet::new();
         let mut checked_list = false;
 
-        let mut chunks = lines.chunks(crate::scan::BATCH).peekable();
+        let chunk_size = crate::scan::batch_entries();
+        let mut chunks = lines.chunks(chunk_size).peekable();
         let mut prepared: VecDeque<PreparedChunk<'list>> = VecDeque::new();
         let mut preparation_error = None;
         let result: Result<()> = (|| {
@@ -1821,7 +1822,7 @@ impl Planner<'_> {
                     // Only queue roots known to be independent of the entire
                     // list. A completed ancestor can suppress a child, and a
                     // partial walk can leave that same child to scan later.
-                    let single_chunk = lines.len() <= crate::scan::BATCH;
+                    let single_chunk = lines.len() <= chunk_size;
                     let queue_scans = read_ahead
                         && current.subtrees.len() > 1
                         && (single_chunk || checked_list || state.possible_pair(&current.subtrees));
@@ -2178,7 +2179,7 @@ impl Planner<'_> {
                     // out the root or any directories already selected.
                     let short = files.is_some()
                         && !shown
-                        && batch.len() < crate::scan::FIRST_BATCH
+                        && batch.len() < crate::scan::FIRST_BATCH.min(crate::scan::batch_entries())
                         && batch
                             .first()
                             .is_some_and(|e| e.path.is_empty() && e.kind == Kind::Dir)
@@ -2858,10 +2859,11 @@ impl Planner<'_> {
         if self.mapping_mode {
             return 1;
         }
+        let max_entries = crate::scan::batch_entries();
         let (mut entries, mut bytes) = (0, 0);
         let together = batches.iter().take_while(|batch| {
             entries += batch.dirs.len() + batch.others.len();
-            if entries > crate::scan::BATCH || !batch.starts_named_source() {
+            if entries > max_entries || !batch.starts_named_source() {
                 return false;
             }
             let paths = batch.destinations();
@@ -8003,6 +8005,20 @@ impl<'a> Iterator for DirectoryMetadataRequests<'a> {
 /// (`directory_stream`).
 const DIRECTORIES_PER_REQUEST: usize = 4096;
 
+fn directories_per_request() -> usize {
+    // Debug tests lower this to exercise multi-request final metadata
+    // pipelining without creating tens of thousands of directories.
+    #[cfg(debug_assertions)]
+    if let Some(limit) = std::env::var("SYQ_TEST_FINAL_METADATA_BATCH")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&limit| limit > 0)
+    {
+        return limit.min(DIRECTORIES_PER_REQUEST);
+    }
+    DIRECTORIES_PER_REQUEST
+}
+
 /// How many of `entries`, deepest first, go in the next request.
 ///
 /// Ordinary metadata fills a request, even across directory depths. Only a
@@ -8016,7 +8032,7 @@ const DIRECTORIES_PER_REQUEST: usize = 4096;
 /// (`proto::METADATA_REPLY_BYTES`). Each failure's error names its
 /// directory, so a request of very long paths holds fewer.
 fn directory_metadata_batch_len(entries: &[DirectoryMetadata]) -> usize {
-    let maximum = entries.len().min(DIRECTORIES_PER_REQUEST);
+    let maximum = entries.len().min(directories_per_request());
     let deepest = entries[0].3;
     let (mut request, mut reply) = (0, 0);
     entries[..maximum]

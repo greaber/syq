@@ -139,11 +139,13 @@ fn prepare_machine(results: &str) -> io::Result<()> {
     start_loopback()
 }
 
-fn run_plan(plan: &Path, work: &Path, results: &Path) -> io::Result<()> {
+fn run_plan(plan: &Path, work: &Path, results: &Path, keep_last_case: bool) -> io::Result<()> {
     let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
     let mut out = std::fs::File::create(results.join("results.ndjson"))?;
-    for case in plan["runs"].as_array().into_iter().flatten() {
-        let result = run::measure(case, work, results)
+    let runs = plan["runs"].as_array().map_or(&[][..], Vec::as_slice);
+    for (index, case) in runs.iter().enumerate() {
+        let cleanup = !keep_last_case || index + 1 < runs.len();
+        let result = run::measure(case, work, results, cleanup)
             .unwrap_or_else(|error| json!({"error": error.to_string()}));
         writeln!(out, "{result}")?;
     }
@@ -170,6 +172,7 @@ fn main() {
                 Path::new(plan),
                 Path::new("/tmp/work"),
                 Path::new("/tmp/results"),
+                true,
             )
         }),
         "native" => {
@@ -178,7 +181,7 @@ fn main() {
                 .and_then(|()| start_loopback())
                 .and_then(|()| seal(Path::new(results)))
                 .and_then(|()| mount("work", &work.display().to_string(), "tmpfs", ""))
-                .and_then(|()| run_plan(Path::new(plan), &work, Path::new(results)))
+                .and_then(|()| run_plan(Path::new(plan), &work, Path::new(results), false))
         }
         _ => Err(io::Error::other(format!("no role {role}"))),
     };
