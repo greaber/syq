@@ -42,11 +42,14 @@ OWNED_UPLOADS = set()
 _LOCAL = threading.local()
 _SSL_LOCK = threading.Lock()
 _SSL_CONTEXT = None
+_WRITE_IDLE_LIMIT = 5.0
 _STALE_CONNECTION_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
     BrokenPipeError,
     ConnectionResetError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
 )
 
 
@@ -59,10 +62,19 @@ def _ssl_context():
     return _SSL_CONTEXT
 
 
+def _uses_proxy(parsed):
+    proxies = urllib.request.getproxies()
+    if parsed.scheme not in proxies:
+        return False
+    host = parsed.netloc.rsplit('@', 1)[-1]
+    return not (host and urllib.request.proxy_bypass(host))
+
+
 class _ConnectionSlot:
     def __init__(self, key, conn):
         self.key = key
         self.conn = conn
+        self.last_used = 0.0
 
     def close(self):
         if self.conn is not None:
@@ -75,14 +87,18 @@ class _ConnectionSlot:
         self.close()
 
 
-def _connection(parsed, timeout, *, reuse=True):
+def _connection(parsed, timeout, *, safe_read=True):
     key = (parsed.scheme, parsed.hostname, parsed.port)
     slot = getattr(_LOCAL, 'slot', None)
-    if reuse and slot is not None and slot.key == key and slot.conn is not None:
-        slot.conn.timeout = timeout
-        if slot.conn.sock is not None:
-            slot.conn.sock.settimeout(timeout)
-        return slot, True
+    if slot is not None and slot.key == key and slot.conn is not None:
+        # Proactively open a fresh socket before writes if the pooled socket
+        # has been idle long enough that a server or middlebox may have closed
+        # it, since writes are never automatically replayed after a lost reply.
+        if safe_read or (time.monotonic() - slot.last_used) <= _WRITE_IDLE_LIMIT:
+            slot.conn.timeout = timeout
+            if slot.conn.sock is not None:
+                slot.conn.sock.settimeout(timeout)
+            return slot, True
     if slot is not None:
         slot.close()
         _LOCAL.slot = None
@@ -125,19 +141,30 @@ def request(method, key='', data=b'', query=None, headers=None, *, timeout=60):
     target = base_path + path + ('?' + encoded_query if encoded_query else '')
     url = ENDPOINT + path + ('?' + encoded_query if encoded_query else '')
     body = data if method in ('PUT', 'POST') else None
-    idempotent = method in ('GET', 'HEAD', 'PUT', 'DELETE') or (method == 'POST' and 'delete' in raw_query)
+    if _uses_proxy(parsed):
+        req = urllib.request.Request(url, method=method, headers=hdr, data=body)
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return dict(response.headers.items()), response.read()
+    # Only replay safe reads on a stale pooled socket; never replay writes
+    # (PUT/DELETE/POST), which could create duplicate versions or delete markers.
+    safe_read = method in ('GET', 'HEAD')
     for _ in range(2):
-        slot, reused = _connection(parsed, timeout, reuse=idempotent)
+        slot, reused = _connection(parsed, timeout, safe_read=safe_read)
         try:
             slot.conn.request(method, target, body=body, headers=hdr)
             response = slot.conn.getresponse()
-            payload = response.read()
         except _STALE_CONNECTION_ERRORS:
             slot.close()
             _LOCAL.slot = None
-            if reused and idempotent:
+            if reused and safe_read:
                 continue
             raise
+        except BaseException:
+            slot.close()
+            _LOCAL.slot = None
+            raise
+        try:
+            payload = response.read()
         except BaseException:
             slot.close()
             _LOCAL.slot = None
@@ -145,6 +172,8 @@ def request(method, key='', data=b'', query=None, headers=None, *, timeout=60):
         if response.will_close:
             slot.close()
             _LOCAL.slot = None
+        else:
+            slot.last_used = time.monotonic()
         if response.status < 200 or response.status >= 300:
             raise urllib.error.HTTPError(url, response.status, response.reason, response.headers,
                                          io.BytesIO(payload))
@@ -228,18 +257,29 @@ def clean():
     singles = [key for key in keys if not _xml_safe(key)]
 
     def remove_batch(batch):
+        submitted = set(batch)
         data = ('<Delete><Quiet>true</Quiet>'
                 + ''.join(f'<Object><Key>{escape(k)}</Key></Object>' for k in batch)
                 + '</Delete>').encode()
         md5 = base64.b64encode(hashlib.md5(data).digest()).decode()
-        _, body = request('POST', data=data, query={'delete': ''}, headers={'Content-MD5': md5})
+        try:
+            _, body = request('POST', data=data, query={'delete': ''}, headers={'Content-MD5': md5})
+        except urllib.error.HTTPError as error:
+            if error.code == 501:
+                error.close()
+                return list(batch)
+            raise
         tree = ET.fromstring(body)
         failed = []
         for node in tree:
             if node.tag.rsplit('}', 1)[-1] == 'Error':
+                key = None
                 for child in node:
-                    if child.tag.rsplit('}', 1)[-1] == 'Key' and child.text:
-                        failed.append(child.text)
+                    if child.tag.rsplit('}', 1)[-1] == 'Key':
+                        key = child.text
+                if not key or key not in submitted or not key.startswith(PREFIX + '/'):
+                    raise AssertionError(f'DeleteObjects reported unexpected error key: {key!r}')
+                failed.append(key)
         return failed
 
     if batchable:
@@ -248,8 +288,11 @@ def clean():
             for failed in workers.map(remove_batch, batches):
                 singles.extend(failed)
     if singles:
+        def remove_single(key):
+            assert key.startswith(PREFIX + '/')
+            request('DELETE', key)
         with ThreadPoolExecutor(max_workers=min(16, len(singles))) as workers:
-            list(workers.map(lambda key: request('DELETE', key), singles))
+            list(workers.map(remove_single, singles))
     assert not listing(), 'owned test objects remain'
     assert not listing(uploads=True), 'owned multipart uploads remain'
 

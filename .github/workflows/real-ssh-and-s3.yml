@@ -142,20 +142,27 @@ jobs:
           BASE_CACHED: ${{ steps.base.outputs.cache-hit }}
           CACHE: ${{ runner.temp }}/real-ssh-dependencies
           CACHED: ${{ steps.dependencies.outputs.cache-hit }}
+          SAVE_CACHES: ${{ github.ref == 'refs/heads/master' }}
           IMAGE: ${{ runner.temp }}/real-ssh-lab.tar
         run: |
           docker buildx create --use --driver docker-container
-          if [ "$BASE_CACHED" != true ]; then
+          if [ "$SAVE_CACHES" = true ] && [ "$BASE_CACHED" != true ]; then
             docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
-              --target runtime-base --cache-to "type=local,dest=$BASE_CACHE,mode=max" .
+              --target runtime-base --cache-to "type=local,dest=$BASE_CACHE,mode=min" .
           fi
-          if [ "$CACHED" != true ]; then
+          if [ "$SAVE_CACHES" = true ] && [ "$CACHED" != true ]; then
             docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
               --target dependencies --cache-to "type=local,dest=$CACHE,mode=max" .
           fi
+          cache_args=()
+          if [ -d "$BASE_CACHE" ]; then
+            cache_args+=(--cache-from "type=local,src=$BASE_CACHE")
+          fi
+          if [ -d "$CACHE" ]; then
+            cache_args+=(--cache-from "type=local,src=$CACHE")
+          fi
           docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
-            --cache-from "type=local,src=$BASE_CACHE" \
-            --cache-from "type=local,src=$CACHE" \
+            "${cache_args[@]}" \
             --tag syq-real-ssh-lab \
             --output "type=docker,dest=$IMAGE" .
       - name: Save the lab's static base

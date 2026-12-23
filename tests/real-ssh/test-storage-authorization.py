@@ -48,7 +48,7 @@ def disconnect_receiver():
     connected = False
 
 
-def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, redirection='', pipe_input=False, mapping=None, removal=False, bandwidth=None):
+def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, redirection='', pipe_input=False, mapping=None, removal=False):
     if ok is None:
         ok = allow and not interrupt
     connect()
@@ -61,8 +61,8 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
             # Throttle only transfers that synchronize mid-copy (disconnection or
             # interruption). Mixed callback runs move three copies of `source`
             # (48 MiB), so 6 MiB/s still leaves >7s after the first 5 MiB part;
-            # single-file 16 MiB transfers leave 11 MiB (>3.5s) at 3 MiB/s.
-            limit = bandwidth or ('6MiB' if mapping else '3MiB')
+            # single-file 16 MiB transfers keep 2 MiB/s for safe CI headroom.
+            limit = '6MiB' if mapping else '2MiB'
             command.append(f'--resource-limits=bandwidth={limit}')
     command.extend(arguments)
     if mapping:
@@ -104,7 +104,7 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                 if time.monotonic() >= next_notice:
                     print('Waiting for data progress:', last, flush=True)
                     next_notice = time.monotonic() + 2
-                time.sleep(.1)
+                time.sleep(.2)
             else:
                 raise AssertionError('authorization preparation deadline: ' + last + ''.join(errors))
             disconnect_receiver()
@@ -121,7 +121,7 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                     break
                 assert process.poll() is None, (last, ''.join(errors))
                 print('Waiting for interruption point:', last, flush=True)
-                time.sleep(.1)
+                time.sleep(.2)
             else:
                 raise AssertionError('interruption deadline: ' + last)
             pid = run('ssh', 'source', 'cat /tmp/syq-storage-authorization/copy.pid').strip()
@@ -282,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix='syq-storage-authorization-') as directo
                 assert checks.request('GET', neighbor)[1] == b'keep'
             print('case: interrupted multipart work resumes after a fresh approval', flush=True)
             resumed = [remote_root+'/source', '--to', 's3://syq-storage-test', '--as', prefix+'/resumed']
-            copy(resumed, interrupt=True, bandwidth='2MiB')
+            copy(resumed, interrupt=True)
             # Inspect the known recovery upload directly. Bucket-wide unfinished
             # upload listings are not consistent across S3-compatible providers.
             script = "from pathlib import Path; import json; records=[json.loads(p.read_text()) for p in (Path.home()/'.cache/syq/s3').glob('*.json')]; print(json.dumps([r['upload_id'] for r in records if 'upload_id' in r]))"
@@ -291,9 +291,7 @@ with tempfile.TemporaryDirectory(prefix='syq-storage-authorization-') as directo
             checks.OWNED_UPLOADS.add((prefix+'/resumed', uploads[0]))
             _, parts = checks.request('GET', prefix+'/resumed', query={'uploadId': uploads[0]})
             assert any(node.tag.rsplit('}', 1)[-1] == 'Part' for node in checks.ET.fromstring(parts).iter()), 'no completed parts to resume'
-            # Resume skips the completed 5 MiB part and reports bytes_done after
-            # part 2, leaving 6 MiB (3s at 2 MiB/s) for the disconnect check.
-            copy(resumed, bandwidth='2MiB')
+            copy(resumed)
             events = [json.loads(line) for line in run('ssh', 'source', 'cat /tmp/syq-storage-authorization/progress').splitlines()]
             assert events[-1]['bytes_unchanged'] > 0, events[-1]
             assert hashlib.sha256(checks.request('GET', prefix+'/resumed')[1]).hexdigest() == expected
