@@ -507,7 +507,7 @@ fn assemble_reply(
     if let Some((operation, expected)) = expected {
         let actual = match &response {
             Response::Stats(values) => Some(values.len()),
-            Response::Applied(values) => Some(values.len()),
+            Response::Applied(values) | Response::AppliedInTurns(values, _) => Some(values.len()),
             Response::WidenedDirectories(values) => Some(values.len()),
             _ => None,
         };

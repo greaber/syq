@@ -2286,6 +2286,14 @@ pub(crate) type ApplyResult = Result<Applied, WireError>;
 
 pub(crate) type Response = WireResponse<Payload>;
 
+/// How long a batch stood in line for its files' directories, and how long
+/// it held them, changing one entry after another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryTurns {
+    pub waited: std::time::Duration,
+    pub held: std::time::Duration,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(bound(
     serialize = "Data: serde_bytes::Serialize",
@@ -2340,6 +2348,8 @@ pub(crate) enum WireResponse<Data> {
         others: Option<Vec<Option<Entry>>>,
     },
     Applied(Vec<ApplyResult>),
+    /// `Applied` for small files on a network filesystem.
+    AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
     BasisKept(KeptFile),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
