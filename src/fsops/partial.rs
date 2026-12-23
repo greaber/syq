@@ -4660,6 +4660,9 @@ impl FsOps {
                     }
                 }),
             Request::FileHash { path, source } => self.file_hash(path, source.as_ref()),
+            Request::FileHashBatch(files) if files.len() > MAX_HASHED_FILES => {
+                Err(anyhow!("a batch names too many files to hash"))
+            }
             Request::FileHashBatch(files) => Ok(Response::FileHashBatch(
                 files
                     .iter()

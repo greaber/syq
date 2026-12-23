@@ -9667,6 +9667,12 @@ fn a_batch_of_file_hashes_stays_within_the_grants_paths() {
         let mut batch = Request::FileHashBatch(vec![inside(), refused]);
         assert!(authority.authorize(&mut batch, false).is_err(), "{batch:?}");
     }
+    let long = vec![inside(); proto::MAX_HASHED_FILES + 1];
+    let response = authority.test_ops().handle(&Request::FileHashBatch(long));
+    assert!(
+        matches!(response, proto::Response::EndpointError(_)),
+        "{response:?}"
+    );
 }
 
 #[test]

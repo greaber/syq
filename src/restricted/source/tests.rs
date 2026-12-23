@@ -599,9 +599,10 @@ fn hashing_and_metadata_stay_within_the_approved_read_policy() {
         .is_err());
 }
 
-/// Once an approval has ended it refuses a batch of hashes whole, as it does
-/// a single one. A reply with a refusal for each file would look like a
-/// successful one, which an ended approval lets no connection send.
+/// A batch too long is refused whole. So is any batch once the approval has
+/// ended, as a single request is. A reply with a refusal for each file would
+/// look like a successful one, which an ended approval lets no connection
+/// send.
 #[test]
 fn an_ended_approval_refuses_a_batch_of_hashes_whole() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -617,6 +618,11 @@ fn an_ended_approval_refuses_a_batch_of_hashes_whole() {
         worker.file_hash(&mut fixture.ops, &batch).unwrap(),
         Response::FileHashBatch(hashes) if matches!(hashes.as_slice(), [Ok((8, _))])
     ));
+    let Request::FileHashBatch(file) = &batch else {
+        unreachable!()
+    };
+    let long = Request::FileHashBatch(vec![file[0].clone(); crate::proto::MAX_HASHED_FILES + 1]);
+    assert!(worker.file_hash(&mut fixture.ops, &long).is_err());
     drop(fixture.control);
     assert!(worker.file_hash(&mut fixture.ops, &batch).is_err());
 }

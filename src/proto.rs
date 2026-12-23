@@ -423,6 +423,10 @@ pub struct SmallRead {
     pub len: u32,
 }
 
+/// The most files a `FileHashBatch` names. An endpoint refuses more, so that
+/// a peer cannot keep it hashing long after its connection or grant ends.
+pub(crate) const MAX_HASHED_FILES: usize = 256;
+
 /// One file of a `FileHashBatch`, named as in `FileHash`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct HashedFile {
@@ -1539,8 +1543,8 @@ pub enum WireRequest<Data> {
         /// omits it; a confined source session rejects an omission.
         source: Option<RegisteredPath>,
     },
-    /// Several `FileHash` requests in one. Each file is authorized, opened
-    /// and read as by a request of its own.
+    /// Up to `MAX_HASHED_FILES` `FileHash` requests in one. Each file is
+    /// authorized, opened and read as by a request of its own.
     FileHashBatch(Vec<HashedFile>),
     /// Absolute, normalized form of a path on this endpoint (symlinks in the
     /// existing prefix resolved).

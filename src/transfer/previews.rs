@@ -11,9 +11,9 @@
 use super::*;
 use crate::transfer_tuning::COMPARE_WINDOW;
 
-/// Files and source bytes per group. A larger file is previewed on its own:
-/// it takes longer to read than most round trips, and waits for no group.
-const GROUP_FILES: usize = 256;
+/// Source bytes per group of up to `MAX_HASHED_FILES` files. A larger file
+/// is previewed on its own: it takes longer to read than most round trips,
+/// and waits for no group.
 const GROUP_BYTES: u64 = 4 << 20;
 
 impl Worker {
@@ -68,7 +68,10 @@ impl Worker {
     /// files of a refused group, marked to be previewed on their own, and
     /// those whose hashes did not arrive.
     fn preview_groups(&mut self, files: &mut Vec<usize>) -> Result<()> {
-        let jobs: Vec<WorkerJob> = files.iter().map(|&idx| self.job(idx)).collect();
+        let jobs: Vec<WorkerJob> = {
+            let all = self.sched.jobs.lock().unwrap();
+            files.iter().map(|&idx| all.snapshot(idx)).collect()
+        };
         let mut unsent = groups(&jobs).into_iter();
         // Each connection queues the replies it owes. An in-process source
         // hashes a group as it is asked to, behind the destination's request.
@@ -108,10 +111,8 @@ impl Worker {
                     return Ok(());
                 };
                 // Take both replies before acting on either.
-                let source = self.src.recv();
-                let destination = self.dst.recv();
-                let source = file_hashes(source?, group.len())?;
-                let destination = file_hashes(destination?, group.len())?;
+                let source = file_hashes(self.src.recv()?, group.len())?;
+                let destination = file_hashes(self.dst.recv()?, group.len())?;
                 let (Some(source), Some(destination)) = (source, destination) else {
                     let mut jobs = self.sched.jobs.lock().unwrap();
                     for i in group {
@@ -153,7 +154,7 @@ fn groups(jobs: &[WorkerJob]) -> Vec<std::ops::Range<usize>> {
     for (i, job) in jobs.iter().enumerate() {
         let path = job.paths.dst_len().max(job.paths.src_len());
         if i > start
-            && (i - start >= GROUP_FILES
+            && (i - start >= MAX_HASHED_FILES
                 || bytes + job.entry.size > GROUP_BYTES
                 || !replies.fits(path, || jobs[start..i].iter().map(hint).sum(), || hint(job)))
         {

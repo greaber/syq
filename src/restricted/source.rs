@@ -870,6 +870,10 @@ impl SourceConnection {
                 Ok(Response::FileHash { size, hash })
             }
             Request::FileHashBatch(files) => {
+                ensure!(
+                    files.len() <= crate::proto::MAX_HASHED_FILES,
+                    "a batch names too many files to hash"
+                );
                 let hashes = files
                     .iter()
                     .map(|file| {
