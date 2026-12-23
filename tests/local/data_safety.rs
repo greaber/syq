@@ -436,6 +436,52 @@ fn prune_refuses_a_mounted_source_when_both_paths_are_on_one_ssh_host() {
     assert_eq!(read(&t.path("dst/extra")), b"extra");
 }
 
+/// Pruning does not delete an earlier snapshot that the copy links from
+/// either, also when the source is on another machine.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_refuses_to_delete_a_link_dest_directory_seen_through_another_mount() {
+    for (mount, link_dest, shown) in [
+        (("old", "dst/m"), "--link-dest=old", "dst/m"),
+        (("dst/real", "view"), "--link-dest=view", "dst/real"),
+    ] {
+        for (prune, status) in [("--prune", 23), ("--prune-before", 1)] {
+            for remote in [false, true] {
+                let t = Tmp::new();
+                executable(
+                    &t.path("rsh"),
+                    b"#!/bin/sh\nshift\nHOME=\"${0%/*}/remote-home\" exec /bin/sh -c \"$1\"\n",
+                );
+                let snapshots = ["old/file", "old/earlier", "dst/real/file"];
+                for path in snapshots.iter().chain(&["src/file", "dst/extra"]) {
+                    write(&t.path(path), path.as_bytes());
+                }
+                for directory in ["dst/m", "view", "remote-home"] {
+                    fs::create_dir_all(t.path(directory)).unwrap();
+                }
+                let (rsh, src) = (t.s("rsh"), t.s("src"));
+                let mut args = vec!["cp", prune, link_dest];
+                if remote {
+                    args.extend(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh", &rsh]);
+                    args.extend(["--no-tcp", "--from", "host"]);
+                }
+                args.extend(["--srcs-in", &src, "--into", "dst"]);
+                let Some(out) = syq_with_mounts(&t, &[mount], &args) else {
+                    return;
+                };
+                assert_eq!(out.status.code(), Some(status), "{args:?}: {out:?}");
+                assert!(
+                    stderr_of(&out).contains(&format!("the copy also reads from {shown:?}")),
+                    "{args:?}: {out:?}"
+                );
+                for path in snapshots.iter().chain(&["dst/extra"]) {
+                    assert_eq!(read(&t.path(path)), path.as_bytes(), "{args:?}");
+                }
+            }
+        }
+    }
+}
+
 /// A mount of the source in the destination does not stop a prune that
 /// deletes nothing there, nor does an ignored one that holds the destination.
 #[cfg(target_os = "linux")]

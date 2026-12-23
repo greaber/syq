@@ -5688,8 +5688,8 @@ impl Planner<'_> {
     /// Refuse to prune a destination directory that holds a `--link-dest`
     /// directory: the copy would delete the snapshot it links from. Both
     /// are on this machine, as snapshot directories need a local
-    /// destination. Directories are compared by identity, so that a bind
-    /// mount does not hide one inside the other.
+    /// destination. Directories are compared by identity, but one mounted
+    /// inside the other has other parents: `plan_deletes` finds that.
     fn refuse_pruning_snapshots(&self, root: &[u8]) -> Result<()> {
         if !self.opts.delete || self.opts.snapshots.link_dest.is_empty() {
             return Ok(());
@@ -5716,6 +5716,13 @@ impl Planner<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The device and inode of each `--link-dest` directory.
+    fn snapshot_directories(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        use std::os::unix::fs::MetadataExt;
+        let directories = self.opts.snapshots.link_dest.iter();
+        directories.filter_map(|path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino())))
     }
 
     pub(super) fn enqueue(
@@ -5938,7 +5945,8 @@ impl Planner<'_> {
             paths.sort_unstable();
             paths
         });
-        let source_directories = self.source_directories.take();
+        let mut directories_read = self.source_directories.take().unwrap_or_default();
+        directories_read.extend(self.snapshot_directories());
         // Destination paths of these directories.
         let mut source_paths = std::collections::HashSet::new();
         // Destination-only directories a removal may find without access.
@@ -6002,9 +6010,7 @@ impl Planner<'_> {
                                     entry.path = join(&prefix, &entry.path);
                                 }
                                 if entry.kind == Kind::Dir
-                                    && source_directories
-                                        .as_ref()
-                                        .is_some_and(|read| read.contains(&(entry.dev, entry.ino)))
+                                    && directories_read.contains(&(entry.dev, entry.ino))
                                 {
                                     source_paths.insert(join(&root, &entry.path));
                                 }
