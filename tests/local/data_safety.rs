@@ -215,6 +215,11 @@ fn prune_protects_an_exact_source_beneath_another_sources_destination() {
     assert!(!t.path("backup/other").exists());
 }
 
+/// Each `(directory, place)` to bind-mount, arguments for syq, and a path in
+/// the destination.
+#[cfg(target_os = "linux")]
+type MountedCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
+
 /// Run syq in `t` with each `(directory, place)` bind-mounted, in a mount
 /// namespace of its own that ends with it. None where this account may not
 /// mount in one, except on GitHub, whose workflows allow it.
@@ -252,7 +257,7 @@ fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Ou
 fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
     let whole: &[&str] = &["--srcs-in", "src", "--into", "dst"];
     // What is mounted where, what is copied, and where the source shows.
-    let cases: &[(&[(&str, &str)], &[&str], &str)] = &[
+    let cases: &[MountedCase] = &[
         (&[("src", "dst/m")], whole, "dst/m"),
         // Only a part of the source, or what holds the source.
         (&[("src/sub", "dst/m")], whole, "dst/m"),
@@ -337,7 +342,7 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
 #[cfg(target_os = "linux")]
 #[test]
 fn prune_deletes_beside_a_mounted_source() {
-    let cases: &[(&[(&str, &str)], &[&str], &str)] = &[
+    let cases: &[MountedCase] = &[
         (&[("src/sub", "dst/sub")], &[], "dst"),
         (&[("src", "dst/m")], &["--ignore", "m"], "dst"),
         (
