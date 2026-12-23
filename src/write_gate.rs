@@ -12,21 +12,22 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::OnceLock;
 
-#[cfg(any(target_os = "linux", test))]
 use {
     std::collections::HashMap,
     std::os::unix::fs::MetadataExt,
-    std::sync::{Arc, Mutex, Weak},
+    std::sync::{Arc, Mutex, RwLock, Weak},
 };
 
-#[cfg(any(target_os = "linux", test))]
-struct Registry {
-    gates: HashMap<(u64, u64), Weak<Mutex<()>>>,
+/// One `G` for each file that something uses, by its device and inode.
+struct ByInode<G> {
+    gates: HashMap<(u64, u64), Weak<G>>,
     sweep_at: usize,
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl Registry {
+type Registry = ByInode<Mutex<()>>;
+
+impl<G: Default> ByInode<G> {
     fn new() -> Self {
         Self {
             gates: HashMap::new(),
@@ -34,7 +35,7 @@ impl Registry {
         }
     }
 
-    fn gate(&mut self, key: (u64, u64)) -> Arc<Mutex<()>> {
+    fn gate(&mut self, key: (u64, u64)) -> Arc<G> {
         if self.gates.len() > self.sweep_at {
             self.gates.retain(|_, gate| gate.strong_count() != 0);
             // Leave room above live entries so a busy registry does not rescan
@@ -45,7 +46,7 @@ impl Registry {
             .get(&key)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
-                let gate = Arc::new(Mutex::new(()));
+                let gate = Arc::new(G::default());
                 self.gates.insert(key, Arc::downgrade(&gate));
                 gate
             })
@@ -94,10 +95,112 @@ fn profile_serializes_writes(_file: &File) -> bool {
 /// All descriptors of a held output share this token, even across connections.
 pub(crate) type InUse = std::sync::Arc<FileWrites>;
 
+/// The size declared for a file now, whoever declared it: one for each inode,
+/// whatever name, copy ID or connection led to it. A restricted receiver keeps
+/// old contents and its sender's apart with it, in units of
+/// `proto::MIN_HASH_BLOCK_BYTES`. What writes whole units of the file shares it,
+/// and stays within the size. What changes the file's length, or writes or
+/// hashes its last bytes, short of a whole unit, holds it alone.
+#[derive(Debug, Default)]
+pub(crate) struct Length(RwLock<Declared>);
+
+#[derive(Debug, Default)]
+pub(crate) struct Declared {
+    pub(crate) size: u64,
+    /// The end, inside a unit, that the sender last wrote, once it has.
+    pub(crate) written_end: Option<u64>,
+}
+
+impl Declared {
+    /// Another write of the file begins, `size` bytes long.
+    pub(crate) fn declare(&mut self, size: u64) {
+        *self = Self {
+            size,
+            ..Self::default()
+        };
+    }
+}
+
+impl Length {
+    pub(crate) fn shared(&self) -> std::sync::RwLockReadGuard<'_, Declared> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn alone(&self) -> std::sync::RwLockWriteGuard<'_, Declared> {
+        self.0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every file this thread asks about has one inode number, as two files
+    /// can on CephFS with `ino32`.
+    pub(crate) static INODES_COLLIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static KEEPS_LENGTHS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep the lengths of held files from now on: this process serves a restricted
+/// receiver.
+pub(crate) fn keep_lengths() {
+    KEEPS_LENGTHS.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn keeps_lengths() -> bool {
+    KEEPS_LENGTHS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The length of `file`, whose metadata is `known` if that was read already.
+pub(crate) fn length_of(file: &File, known: Option<&std::fs::Metadata>) -> io::Result<Arc<Length>> {
+    static LENGTHS: OnceLock<Mutex<ByInode<Length>>> = OnceLock::new();
+    let key = match known {
+        Some(known) => (known.dev(), known.ino()),
+        None => file.metadata().map(|now| (now.dev(), now.ino()))?,
+    };
+    #[cfg(test)]
+    let key = if INODES_COLLIDE.get() { (0, 0) } else { key };
+    Ok(LENGTHS
+        .get_or_init(|| Mutex::new(ByInode::new()))
+        .lock()
+        .unwrap()
+        .gate(key))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FileWrites {
+    /// The held file's length, which stays the one others find by its inode
+    /// for as long as any connection caches the file.
+    length: OnceLock<Arc<Length>>,
     #[cfg(target_os = "macos")]
     growth: OnceLock<Box<crate::sparse::Growth>>,
+}
+
+impl FileWrites {
+    /// Hold a file with this `length`, declared `size` bytes long.
+    pub(crate) fn declare(&self, length: Arc<Length>, size: u64) {
+        length.alone().declare(size);
+        self.keep(length);
+    }
+
+    /// Hold a file again whose `length` stays as another copy may have declared
+    /// it since.
+    pub(crate) fn keep(&self, length: Arc<Length>) {
+        let _ = self.length.set(length);
+    }
+
+    pub(crate) fn redeclare_length(&self, size: u64) {
+        if let Some(length) = self.length() {
+            length.alone().declare(size);
+        }
+    }
+
+    pub(crate) fn length(&self) -> Option<&Length> {
+        self.length.get().map(Arc::as_ref)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -165,6 +268,11 @@ impl CachedFile {
     /// The size declared for a held file, which no write may go past.
     pub(crate) fn declared(&self) -> Option<u64> {
         self.declared
+    }
+
+    /// The length of a held file.
+    pub(crate) fn length(&self) -> Option<&Length> {
+        self._in_use.as_ref().and_then(|in_use| in_use.length())
     }
 
     pub(crate) fn file(&self) -> &File {
@@ -249,6 +357,10 @@ impl CachedFile {
     }
 
     /// Count data and explicit zero writes, excluding gaps cleared by allocation.
+    /// With `whole_units`, as for a restricted receiver, each unit
+    /// (`proto::MIN_HASH_BLOCK_BYTES`) changes in one request, so that it never
+    /// holds old bytes beside new ones in between. The range starts with one, and
+    /// is not `sparse`.
     pub(crate) fn write_sparse_range_at(
         &self,
         offset: u64,
@@ -256,7 +368,9 @@ impl CachedFile {
         extents: &[crate::proto::SparseExtent],
         sparse: bool,
         _inplace: bool,
+        whole_units: bool,
     ) -> io::Result<u64> {
+        debug_assert!(!(sparse && whole_units));
         offset
             .checked_add(len)
             .filter(|end| *end <= i64::MAX as u64)
@@ -309,6 +423,8 @@ impl CachedFile {
             }
             return Ok(dirty);
         }
+        let grown = whole_units.then(|| crate::proto::whole_unit_extents(len, extents));
+        let extents = grown.as_deref().unwrap_or(extents);
         self.write_request(hole_mode, offset, len, |writer| {
             let mut dirty = 0;
             let mut cursor = 0u64;
@@ -367,7 +483,7 @@ mod tests {
         let sparse = CachedFile::held(file.try_clone().unwrap(), in_use.clone(), end + 4);
         let dense = CachedFile::held(file, in_use, end + 4);
         sparse
-            .write_sparse_range_at(0, end, &[], true, true)
+            .write_sparse_range_at(0, end, &[], true, true, false)
             .unwrap();
         dense.write_range_at(b"data", 0, false).unwrap();
         sparse.write_range_at(b"tail", end, true).unwrap();
@@ -407,7 +523,7 @@ mod tests {
                         data: b"tail".to_vec(),
                     });
                     writer
-                        .write_sparse_range_at(4, end as u64, &extents, true, true)
+                        .write_sparse_range_at(4, end as u64, &extents, true, true, false)
                         .unwrap();
                 } else {
                     writer.write_range_at(&expected[4..], 4, true).unwrap();
@@ -448,6 +564,98 @@ mod tests {
         );
     }
 
+    /// Between two requests of a restricted receiver's write, no unit holds old
+    /// bytes beside new ones, and the same write made again changes nothing.
+    #[test]
+    fn whole_units_change_in_one_request() {
+        use crate::proto::SparseExtent;
+        use crate::sparse::{HoleWrite, BEFORE_REQUEST};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        const UNIT: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let extent = |off: usize, end: usize| SparseExtent {
+            off: off as u32,
+            data: vec![1; end - off],
+        };
+        let modes = [HoleWrite::WriteZeros].into_iter();
+        #[cfg(target_os = "linux")]
+        let modes = modes.chain([false, true].map(|xfs| HoleWrite::AllocateZeros { xfs }));
+        let mut mixed_otherwise = 0;
+        // The range starts at the second unit, and ends with one or inside one.
+        for (mode, in_place, len) in modes
+            .flat_map(|mode| [(mode, false), (mode, true)])
+            .flat_map(|(mode, at)| [(mode, at, 4 * UNIT), (mode, at, 4 * UNIT - 5000)])
+        {
+            #[cfg(target_os = "linux")]
+            if !in_place && matches!(mode, HoleWrite::AllocateZeros { xfs: true }) {
+                // Such a stage is cleared as a whole first (`clear_staged_range`).
+                continue;
+            }
+            let mut holes = extent(0, len);
+            holes.data[4096..UNIT + 8192].fill(0);
+            holes.data[3 * UNIT..].fill(0);
+            let shapes = [
+                vec![],
+                vec![extent(4096, 4196)],
+                vec![
+                    extent(0, 1),
+                    extent(3, 10),
+                    extent(UNIT + 8192, 2 * UNIT + 1),
+                ],
+                vec![extent(4096, len)],
+                vec![holes],
+            ];
+            for (shape, extents) in shapes.iter().enumerate() {
+                for whole_units in [false, true] {
+                    let case = format!("{in_place} {len} {shape} {whole_units}");
+                    // The first unit stays as it is.
+                    let mut expected = vec![9u8; UNIT + len];
+                    std::fs::write(&path, &expected).unwrap();
+                    expected[UNIT..].fill(0);
+                    for extent in extents {
+                        let at = UNIT + extent.off as usize;
+                        expected[at..at + extent.data.len()].copy_from_slice(&extent.data);
+                    }
+                    let file = File::options().read(true).write(true).open(&path).unwrap();
+                    let file = CachedFile::new(file);
+                    assert!(file.dense_holes.set(mode).is_ok());
+                    let write = || {
+                        let (off, len) = (UNIT as u64, len as u64);
+                        file.write_sparse_range_at(off, len, extents, false, in_place, whole_units)
+                            .unwrap();
+                        assert!(std::fs::read(&path).unwrap() == expected, "{case}");
+                    };
+                    let mixed = Rc::new(Cell::new(false));
+                    let (seen, read) = (mixed.clone(), path.clone());
+                    BEFORE_REQUEST.set(Some(Box::new(move || {
+                        let now = std::fs::read(&read).unwrap();
+                        let mixes = now
+                            .chunks(UNIT)
+                            .any(|unit| unit.contains(&9) && unit.iter().any(|byte| *byte != 9));
+                        seen.set(seen.get() || mixes);
+                    })));
+                    write();
+                    if !whole_units {
+                        BEFORE_REQUEST.set(None);
+                        mixed_otherwise += u32::from(mixed.get());
+                        continue;
+                    }
+                    assert!(!mixed.get(), "{case}");
+                    let (read, right) = (path.clone(), expected.clone());
+                    BEFORE_REQUEST.set(Some(Box::new(move || {
+                        assert!(std::fs::read(&read).unwrap() == right);
+                    })));
+                    write();
+                    BEFORE_REQUEST.set(None);
+                }
+            }
+        }
+        // The check sees what it looks for.
+        assert!(mixed_otherwise > 6, "{mixed_otherwise}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn dense_sparse_requests_replace_just_the_selected_interval() {
@@ -480,7 +688,7 @@ mod tests {
                     .set(crate::sparse::HoleWrite::AllocateZeros { xfs: true })
                     .is_ok());
                 let written = writer
-                    .write_sparse_range_at(offset as u64, len as u64, parts, false, inplace)
+                    .write_sparse_range_at(offset as u64, len as u64, parts, false, inplace, false)
                     .unwrap();
                 // Unsupported zero-range calls fall back to writing each gap.
                 if inplace {

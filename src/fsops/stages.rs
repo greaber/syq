@@ -296,6 +296,7 @@ pub(super) fn hold(
         opened,
         created,
         declared,
+        false,
         |registry| registry.running(scope),
     )?;
     held.ok_or_else(|| io::Error::other("the copy has ended"))
@@ -320,6 +321,7 @@ pub(super) fn hold_interrupted(
         Some(opened),
         true,
         declared,
+        false,
         |r| {
             r.running(key.scope)
                 && !r.held.contains_key(key)
@@ -329,7 +331,9 @@ pub(super) fn hold_interrupted(
     );
 }
 
-/// `hold`, if `allowed` says so with the registry locked.
+/// `hold`, if `allowed` says so with the registry locked. A file held `again`
+/// keeps the length declared for it since.
+#[allow(clippy::too_many_arguments)]
 fn hold_if(
     key: Key,
     relative: &RelativePath,
@@ -337,10 +341,19 @@ fn hold_if(
     opened: Option<fs::Metadata>,
     created: bool,
     declared: u64,
+    again: bool,
     allowed: impl FnOnce(&Registry) -> bool,
 ) -> io::Result<Option<crate::write_gate::InUse>> {
     let file = file.try_clone()?;
     let in_use = crate::write_gate::InUse::default();
+    if crate::write_gate::keeps_lengths() {
+        let length = crate::write_gate::length_of(&file, opened.as_ref())?;
+        if again {
+            in_use.keep(length);
+        } else {
+            in_use.declare(length, declared);
+        }
+    }
     let mut released = Vec::new();
     {
         let mut registry = registry();
@@ -397,8 +410,12 @@ pub(super) fn get(target: For<'_>) -> io::Result<Option<Got>> {
 /// Declare the file held for `target` `declared` bytes long, as a request
 /// that prepares it again does.
 pub(super) fn declare(target: For<'_>, declared: u64) {
-    if let Some(held) = registry().held.get_mut(&target.key()) {
+    let in_use = registry().held.get_mut(&target.key()).map(|held| {
         held.declared = declared;
+        held.in_use.clone()
+    });
+    if let Some(in_use) = in_use {
+        in_use.redeclare_length(declared);
     }
 }
 
@@ -470,6 +487,7 @@ impl Finalizing {
             opened,
             created,
             declared,
+            true,
             |registry| registry.finalizing.get(key) == Some(&false),
         )
         .map(drop)

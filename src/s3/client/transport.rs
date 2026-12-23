@@ -81,14 +81,16 @@ pub(in crate::s3) fn http_client_for(
         };
         within_time(connect_to(to, tcp, https.clone()))
     });
-    let pool = || {
+    let pool = |idle: usize| {
         legacy::Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
+            .pool_max_idle_per_host(idle)
             .build(connect.clone())
     };
     SharedHttpClient::new(Transport {
-        usual: pool(),
-        apart: pool(),
+        usual: pool(usize::MAX),
+        apart: pool(usize::MAX),
+        fresh: pool(0),
         ahead,
     })
 }
@@ -143,6 +145,8 @@ pub(in crate::s3) fn apart<F: Future>(request: F) -> impl Future<Output = F::Out
 struct Transport {
     usual: legacy::Client<Connect, SdkBody>,
     apart: legacy::Client<Connect, SdkBody>,
+    /// Opens a new one for each request.
+    fresh: legacy::Client<Connect, SdkBody>,
     ahead: Arc<Ahead>,
 }
 impl HttpClient for Transport {
@@ -167,9 +171,12 @@ impl HttpConnector for Transport {
             capture.set_connection_retriever(move || metadata(&connection));
         }
         self.ahead.asked(request.uri());
-        let pool = match APART.try_with(|()| ()) {
-            Ok(()) => &self.apart,
-            Err(_) => &self.usual,
+        let pool = if super::super::tuning::is_second_try() {
+            &self.fresh
+        } else if APART.try_with(|()| ()).is_ok() {
+            &self.apart
+        } else {
+            &self.usual
         };
         let response = pool.request(request);
         HttpConnectorFuture::new(async move {
