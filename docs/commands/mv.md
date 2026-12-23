@@ -45,8 +45,9 @@ Syq copies a source and then removes it when a rename can't do the job:
 - one source holds another, as in `syq mv tree tree/file --into dest`.
 
 If some sources need copying and others don't, syq copies first and renames
-the others once that copy has succeeded. With `--copy-metadata` or
-`--widen-dirs` it copies all of them instead. If a rename fails after others
+the others once that copy has succeeded. It copies all of them where that
+could make a difference, for example with `--copy-metadata=hardlinks`,
+`--widen-dirs`, or `--if-exists=error`. If a rename fails after others
 succeeded, syq says which sources moved and which are still in place.
 
 The copy works as `syq cp` would, and the removal as
@@ -86,8 +87,9 @@ To move a symlink itself, name it with `--src-non-dir`; other selectors refuse
 it. With `--follow-src`, syq copies what the link names and then removes the
 link, leaving the file or directory it names where it was.
 
-Files and directories added to the sources while the copy runs, or replaced
-on a filesystem with a different file type or inode, stay where they are, and
+A renamed directory takes along whatever it holds at that moment. In the
+sources that syq copies, files and directories added while the copy runs, or
+replaced on a filesystem with a different file type or inode, stay where they are, and
 so does every directory that holds one; syq lists them when it finishes. The
 copy may or may not have taken them. A file changed in place during the copy,
 a same-kind filesystem replacement that reuses the same inode, or an S3

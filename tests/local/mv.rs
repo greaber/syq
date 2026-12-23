@@ -1045,7 +1045,6 @@ fn mv_leaves_an_existing_file_to_the_copy_when_options_say_how_to_treat_it() {
         assert_eq!(read(&t.path("other")), b"other", "{options:?}");
         assert_eq!(read(&t.path("file")), b"new", "{options:?}");
         assert_eq!(read(&t.path("dest/file")), b"old", "{options:?}");
-        assert!(!t.path("dest/other").exists(), "{options:?}");
     }
     let t = Tmp::new();
     write(&t.path("file"), b"new");
@@ -1114,11 +1113,11 @@ fn mv_keeps_both_sources_that_would_become_one_entry() {
             cat d/File b/file
         done
         [ "$1" = native ] && exit
-        # A source on another mount is copied, with those after it. That copy
-        # must not write the second name onto the first either.
+        # A source on another mount is copied. The renames after that keep the
+        # two names apart too.
         rm -rf d; mkdir d real bound; chattr +F d; mount --bind real bound
-        echo one >a/File; echo x >bound/x; echo two >b/file
-        "$2" mv a/File bound/x b/file --into d && echo moved
+        echo first >first; echo one >a/File; echo x >bound/x; echo two >b/file
+        "$2" mv -q first bound/x a/File b/file --into d && echo moved
         cat d/File bound/x b/file
     "#;
     let mut command = if native {
@@ -1492,7 +1491,7 @@ fn mv_copies_a_source_on_another_mount_and_renames_the_others() {
         if options.is_empty() {
             write(&t.path("dest/first"), b"old");
         }
-        let first = inode(&t.path("first"));
+        let inodes = ["first", "last"].map(|name| (name, inode(&t.path(name))));
         let args = [&["mv"], sources, &["--into", "dest"], options].concat();
         let Some(output) = super::data_safety::syq_with_mounts(&t, &[("real", "bound")], &args)
         else {
@@ -1508,8 +1507,10 @@ fn mv_copies_a_source_on_another_mount_and_renames_the_others() {
                 _ => assert_eq!(read(&there), source.as_bytes()),
             }
         }
-        if sources[0] == "first" {
-            assert_eq!(inode(&t.path("dest/first")), first);
+        for (name, inode) in inodes {
+            if options.is_empty() && sources.contains(&name) {
+                assert_eq!(self::inode(&t.path("dest").join(name)), inode, "{name}");
+            }
         }
         assert!(!t.path("real/file").exists());
     }
@@ -1623,5 +1624,115 @@ fn mv_renames_nothing_that_changed_while_a_directory_was_merged() {
             _ => assert_eq!(read(&t.path("s/pending")), b"pending"),
         }
         assert!(!t.path("one/pending").exists() && !t.path("two/pending").exists());
+    }
+}
+
+/// Moving a symlink onto the one that the destination's path goes through
+/// does not lead the rest of the move elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_keeps_its_destination_when_a_source_replaces_a_link_to_it() {
+    let t = Tmp::new();
+    write(&t.path("real/last"), b"last");
+    write(&t.path("other/last"), b"other");
+    for directory in ["bound", "d"] {
+        fs::create_dir(t.path(directory)).unwrap();
+    }
+    std::os::unix::fs::symlink(".", t.path("d/route")).unwrap();
+    std::os::unix::fs::symlink("../other", t.path("route")).unwrap();
+    let args = [
+        "mv",
+        "--src-non-dir",
+        "route",
+        "--src-non-dir",
+        "bound/last",
+        "--into",
+        "d/route",
+        "--follow-dst",
+    ];
+    let mounts = [("real", "bound")];
+    let Some(output) = super::data_safety::syq_with_mounts(&t, &mounts, &args) else {
+        return;
+    };
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("other/last")), b"other");
+    assert_eq!(read(&t.path("d/last")), b"last");
+    assert_eq!(
+        fs::read_link(t.path("d/route")).unwrap(),
+        Path::new("../other")
+    );
+}
+
+/// Hard links that the options ask for hold between a source that could be
+/// renamed and one on another mount.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_keeps_requested_hard_links_across_mounts() {
+    let t = Tmp::new();
+    write(&t.path("first"), b"linked");
+    fs::create_dir(t.path("real")).unwrap();
+    fs::create_dir(t.path("bound")).unwrap();
+    fs::hard_link(t.path("first"), t.path("real/last")).unwrap();
+    write(&t.path("dest/first"), b"old");
+    let args = [
+        "mv",
+        "first",
+        "bound/last",
+        "--into",
+        "dest",
+        "--copy-metadata=hardlinks",
+    ];
+    let mounts = [("real", "bound")];
+    let Some(output) = super::data_safety::syq_with_mounts(&t, &mounts, &args) else {
+        return;
+    };
+    assert_output_ok(&output);
+    assert_eq!(inode(&t.path("dest/first")), inode(&t.path("dest/last")));
+    assert_eq!(read(&t.path("dest/last")), b"linked");
+}
+
+/// When the first rename after a merge is denied, a copy of the waiting
+/// sources may still find that the destination already has them.
+#[test]
+fn mv_copies_the_waiting_sources_when_their_rename_is_denied() {
+    let t = Tmp::new();
+    write(&t.path("tree/a"), b"a");
+    write(&t.path("file"), b"same");
+    write(&t.path("dest/file"), b"same");
+    fs::create_dir(t.path("dest/tree")).unwrap();
+    fs::set_permissions(t.path("dest"), fs::Permissions::from_mode(0o555)).unwrap();
+    let output = verb(&t, &["mv", "tree", "file", "--into", "dest"])
+        .run()
+        .unwrap();
+    fs::set_permissions(t.path("dest"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("dest/tree/a")), b"a");
+    assert_eq!(read(&t.path("dest/file")), b"same");
+    assert!(!t.path("tree").exists() && !t.path("file").exists());
+}
+
+/// A rename that takes along what another source's path goes through does
+/// not leave that source behind.
+#[test]
+fn mv_finds_every_copied_source_after_renames_that_move_its_path() {
+    for (directory, args) in [
+        ("t", ["mv", "../t", "../merge", "--into", "../dest"]),
+        (".", ["mv", "t", "t/../merge", "--into", "dest"]),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("t/a"), b"a");
+        write(&t.path("merge/b"), b"b");
+        fs::create_dir_all(t.path("dest/merge")).unwrap();
+        let output = verb(&t, &args)
+            .current_dir(t.path(directory))
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("dest/t/a")), b"a", "{args:?}");
+        assert_eq!(read(&t.path("dest/merge/b")), b"b", "{args:?}");
+        assert!(
+            !t.path("t").exists() && !t.path("merge").exists(),
+            "{args:?}"
+        );
     }
 }
