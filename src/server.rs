@@ -1508,8 +1508,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
             // What fails here fails again for the root it concerns.
             let named = named.and_then(Result::ok);
-            if let Some(hold) = &mut request_hold {
-                hold.release_expansion();
+            // The patterns are kept, and copied for each scan.
+            let patterns = 2 * ignore.iter().map(String::len).sum::<usize>();
+            let grown = request_hold.as_mut().map(|hold| hold.grow(patterns));
+            if let Some(Err(error)) = grown {
+                w.write_msg(&Response::Err(format!("{error:#}")))?;
+                continue;
             }
             scans = Some(PendingScans {
                 roots: roots.into(),

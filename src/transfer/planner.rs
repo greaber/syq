@@ -397,7 +397,7 @@ impl<'a> PruneWalk<'a> {
             kind: entry.kind,
             dev: entry.dev,
             ino: entry.ino,
-            directory: (entry.kind == Kind::Dir).then(|| {
+            limited: (entry.kind == Kind::Dir && entry.mode & 0o700 != 0o700).then(|| {
                 entry.path = Vec::new();
                 entry.inode_metadata = None;
                 Box::new(entry)
@@ -414,21 +414,21 @@ impl<'a> PruneWalk<'a> {
 }
 
 /// A destination entry that no source claims. There can be very many of them, and
-/// only of a directory is more needed than this.
+/// more than this is only needed of few.
 pub(super) struct Extra {
     pub(super) path: PathBytes,
     kind: Kind,
     dev: u64,
     ino: u64,
-    /// The rest of a directory's entry.
-    directory: Option<Box<Entry>>,
+    /// The rest of it, for a directory whose owner lacks some permission.
+    limited: Option<Box<Entry>>,
 }
 
 impl Extra {
     /// The path and entry of a directory that lacks some of these permissions
     /// of its owner.
     fn directory_without(&self, permissions: u32) -> Option<(&PathBytes, &Entry)> {
-        let entry = self.directory.as_deref()?;
+        let entry = self.limited.as_deref()?;
         (entry.mode & permissions != permissions).then_some((&self.path, entry))
     }
 }
@@ -5981,60 +5981,73 @@ impl Planner<'_> {
         // another one (`syq rsync --delete a b/ dst`: dst/a inside dst) is left
         // to its own walk, so its patterns apply and nothing is deleted twice.
         // All of them, no more than there are sources, are looked up and walked
-        // together. If one fails, those before it are judged first all the same:
-        // finding that one leads back into a source ends the copy.
+        // together. But what a walk found only holds until something is changed,
+        // and entering directories changes them. Then each is walked once the
+        // one before it has been judged.
+        let mut groups = roots.chunks(if enter { 1 } else { roots.len().max(1) });
+        let mut walks = std::collections::VecDeque::new();
         let mut failure = None;
-        let mut there = Vec::with_capacity(roots.len());
-        // Not there yet (a dry run into a new destination): nothing to delete.
-        match stat_many(&mut *self.dst, roots.clone(), false) {
-            Ok(found) => {
-                let found = roots.iter().zip(found);
-                there.extend(found.filter_map(|(root, entry)| entry.map(|_| root)));
-            }
-            Err(error) if self.dst.is_dead() => return Err(error),
-            Err(_) => {
-                for root in &roots {
-                    match stat_one(&mut *self.dst, root, false) {
-                        Ok(entry) => there.extend(entry.map(|_| root)),
-                        Err(error) => {
-                            failure = Some(error);
-                            break;
+        loop {
+            let Some(mut found_beneath) = walks.pop_front() else {
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                let Some(group) = groups.next() else {
+                    break;
+                };
+                // If one fails, those before it are still judged, in order:
+                // finding that one leads back into a source ends the copy.
+                let mut there = Vec::with_capacity(group.len());
+                // Not there yet (a dry run into a new destination): nothing to delete.
+                match stat_many(&mut *self.dst, group.to_vec(), false) {
+                    Ok(found) => {
+                        let found = group.iter().zip(found);
+                        there.extend(found.filter_map(|(root, entry)| entry.map(|_| root)));
+                    }
+                    Err(error) if group.len() == 1 || self.dst.is_dead() => return Err(error),
+                    Err(_) => {
+                        for root in group {
+                            match stat_one(&mut *self.dst, root, false) {
+                                Ok(entry) => there.extend(entry.map(|_| root)),
+                                Err(error) => {
+                                    failure = Some(error);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        let scans = there.iter().map(|&root| (root.clone(), None));
-        self.dst.queue_scans(scans.collect(), (&ignore, true))?;
-        let mut walks = Vec::with_capacity(there.len());
-        for root in there {
-            let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
-            let mut walk = DeleteWalk::new(root, &roots, walk);
-            let times = save_times.then_some(&mut *original_times);
-            let scanned = walk.scan(
-                &mut *self.dst,
-                root,
-                &ignore,
-                &directories_read,
-                &mut source_paths,
-                times,
-            );
-            if let Err(error) = scanned {
-                if self.dst.is_dead() {
-                    return Err(error);
+                let scans = there.iter().map(|&root| (root.clone(), None));
+                self.dst.queue_scans(scans.collect(), (&ignore, true))?;
+                for root in there {
+                    let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
+                    let mut walk = DeleteWalk::new(root, &roots, walk);
+                    let times = save_times.then_some(&mut *original_times);
+                    let scanned = walk.scan(
+                        &mut *self.dst,
+                        root,
+                        &ignore,
+                        &directories_read,
+                        &mut source_paths,
+                        times,
+                    );
+                    if let Err(error) = scanned {
+                        if self.dst.is_dead() {
+                            return Err(error);
+                        }
+                        failure = Some(error);
+                        break;
+                    }
+                    let complete = !enter || walk.warnings.is_empty();
+                    if complete && walk.walk.entries.is_empty() {
+                        // Only candidates need them, and no more will come.
+                        walk.walk.unmatched = Default::default();
+                    }
+                    walk.walk.unmatched.shrink_to_fit();
+                    walks.push_back(walk);
                 }
-                failure = Some(error);
-                break;
-            }
-            let complete = !enter || walk.warnings.is_empty();
-            if complete && walk.walk.entries.is_empty() {
-                // Only candidates need them, and no more will come.
-                walk.walk.unmatched = Default::default();
-            }
-            walk.walk.unmatched.shrink_to_fit();
-            walks.push(walk);
-        }
-        for mut found_beneath in walks {
+                continue;
+            };
             let root = found_beneath.root.clone();
             let mut found = Deletes::default();
             let mut partial_parents = std::collections::HashMap::new();
@@ -6288,9 +6301,6 @@ impl Planner<'_> {
                 }
             }
             self.deletes.access.extend(access);
-        }
-        if let Some(error) = failure {
-            return Err(error);
         }
         if !access_candidates.is_empty() {
             // Walked directories are listable, so none is reported here as
