@@ -2045,7 +2045,7 @@ impl Engine {
         let comparable = existing
             .as_ref()
             .filter(|o| o.kind() == source.kind() && o.size == size);
-        let stored_hash = comparable.and_then(|o| self.stored_comparison_hash(o));
+        let stored_hash = comparable.and_then(|o| self.comparison_hash(o));
         let comparison_algorithm = (source.kind() != ObjectKind::Dir
             && comparable.is_some()
             && (self.args.checksum || protected_existing || stored_hash.is_some()))
@@ -2226,13 +2226,12 @@ impl Engine {
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
                         .inspect(|object| self.learn(object, clock));
-                    same_contents = object.is_some_and(|object| {
-                        let hash = self.stored_comparison_hash(&object);
-                        (object.kind(), object.size) == (source.kind(), size)
-                            && hash.is_some_and(|(stored, hash)| {
-                                stored == algorithm && hash.eq_ignore_ascii_case(&source_hash)
-                            })
-                    });
+                    let still = |object: &Object| {
+                        let seen = self.seen.get();
+                        object.kind() == source.kind()
+                            && seen.is_some_and(|seen| seen.has_contents_of(&source.key, object))
+                    };
+                    same_contents = object.as_ref().is_some_and(still);
                 }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
@@ -2252,6 +2251,13 @@ impl Engine {
             ))
         );
         if same_contents {
+            // A hash that syq stored is remembered, and compared with the file.
+            let known =
+                |object: &Object| object.metadata.as_ref().is_some_and(|m| m.hash.is_some());
+            if head.is_some() && !existing.as_ref().is_some_and(known) {
+                let object = existing.as_ref().and_then(shown);
+                self.found_same(&source.key, object, &source.meta);
+            }
             return self
                 .prepare_accepted_upload(
                     source,
@@ -4008,7 +4014,7 @@ impl Engine {
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
                     || (explicit.mtime.is_none() && same_time));
             let requested = self.args.checksum || self.args.protects_existing_contents();
-            if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
+            if !unchanged && (requested || self.comparison_hash(&object).is_some()) {
                 match self.verify_download(root, &path, &object, same_time).await {
                     Ok(DownloadCheck::Matched(hashed, matched_by)) => {
                         basis = matched_by;
@@ -4022,6 +4028,9 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
                 unchanged = checked.is_some();
+                if unchanged && !same_time && self.compares_contents(None) {
+                    self.found_same(&job.key, shown(&object), &m);
+                }
             }
         }
         anyhow::ensure!(
@@ -4984,7 +4993,7 @@ impl Engine {
     ) -> Result<DownloadCheck> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
-        let stored = self.stored_comparison_hash(object);
+        let stored = self.comparison_hash(object);
         let requested = self.args.hashing.algorithm;
         let algorithm = stored.map_or(ComparisonAlgorithm::Hash(requested), |(algorithm, _)| {
             algorithm
@@ -5154,6 +5163,15 @@ impl Engine {
             && !self.args.checksum
             && self.args.copy_policy.compare != crate::cli::CopyCompare::Size
             && !self.args.protects_existing_contents()
+    }
+
+    /// [`Self::stored_comparison_hash`], or the MD5 that an ETag can be. Where it
+    /// is something else, no file matches it, and is copied as without it.
+    fn comparison_hash<'a>(&self, object: &'a Object) -> Option<(ComparisonAlgorithm, &'a str)> {
+        let etag = object.etag.trim_matches('"');
+        let md5 = self.uses_provider_checksums() && super::seen::can_be_md5(etag);
+        let md5 = md5.then_some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), etag));
+        self.stored_comparison_hash(object).or(md5)
     }
 
     fn stored_comparison_hash<'a>(
@@ -5735,6 +5753,11 @@ enum LocalReplacement {
     /// The file holds them, but cannot be copied: the object is downloaded
     /// to replace it.
     Download(MatchedFile),
+}
+
+/// What a listing would show of an object that a request reported.
+fn shown(object: &Object) -> Option<super::seen::Shown> {
+    super::seen::Shown::new(object.size, &object.etag, object.mtime)
 }
 
 /// A file as it was before it was hashed: its identity, size and times.

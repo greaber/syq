@@ -23,7 +23,7 @@ use super::client::{Metadata, Object, ObjectKind};
 use super::listing::engine::split::Expected;
 use super::state;
 use crate::hashing::HashAlgorithm;
-use crate::rooted::{RelativePath, Root};
+use crate::rooted::{RelativePath, Root, RootMetadata};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::HashMap,
@@ -34,7 +34,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed},
         Mutex,
     },
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 /// How much older than the service's clock an object must be, in seconds, for
@@ -60,17 +60,38 @@ const MATCHED: usize = usize::MAX;
 const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
-const MAGIC: &[u8; 16] = b"syq s3 seen v2\n\0";
+const MAGIC: &[u8; 16] = b"syq s3 seen v3\n\0";
 const RECORD: usize = 96;
 
 const SAME: u8 = 1;
 const CHANGED: u8 = 2;
 
-/// An object's ETag, in 8 bytes.
+/// An object's size and ETag, in 8 bytes.
 type Tag = [u8; 8];
-fn tag(etag: &str) -> Tag {
+fn tag<const N: usize>(size: u64, etag: &str) -> [u8; N] {
     // Some services quote ETags in responses to HEAD but not in listings.
-    first(blake3::hash(etag.trim_matches('"').as_bytes()))
+    let etag = etag.trim_matches('"');
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&size.to_le_bytes()).update(etag.as_bytes());
+    first(hasher.finalize())
+}
+/// Whether an ETag can be the MD5 of an object's contents. After an upload in
+/// parts, it has another form. One of this form is something else where a
+/// service encrypted the object in some ways.
+pub(super) fn can_be_md5(etag: &str) -> bool {
+    let etag = etag.trim_matches('"').as_bytes();
+    etag.len() == 32 && etag.iter().all(u8::is_ascii_hexdigit)
+}
+/// A local file as it is now: any change gives it another time of change.
+type FileId = [u8; 32];
+fn file_id(file: &RootMetadata) -> FileId {
+    let mut hasher = blake3::Hasher::new();
+    for part in [file.ino, file.len, file.mtime as u64, file.ctime as u64] {
+        hasher.update(&part.to_le_bytes());
+    }
+    hasher.update(&file.mtime_nsec.to_le_bytes());
+    hasher.update(&file.ctime_nsec.to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 type KeyId = [u8; 12];
 fn key_id(key: &str) -> KeyId {
@@ -105,6 +126,9 @@ struct Record {
     stored: bool,
     /// The BLAKE3 hash stored with it.
     hash: Option<[u8; 32]>,
+    /// In place of all that is stored with the object: the local file found to
+    /// have its contents, though not its time.
+    file: Option<FileId>,
 }
 impl Record {
     fn new(
@@ -115,7 +139,7 @@ impl Record {
     ) -> Self {
         Self {
             key: key_id(key),
-            tag: tag(etag),
+            tag: tag(size, etag),
             size,
             modified,
             mtime: stored.map_or(modified, |m| m.mtime),
@@ -130,6 +154,7 @@ impl Record {
             hash: stored
                 .filter(|m| m.hash_algorithm == HashAlgorithm::Blake3)
                 .and_then(|m| Some(*blake3::Hash::from_hex(m.hash.as_deref()?).ok()?.as_bytes())),
+            file: None,
         }
     }
     /// Whether a listed object is still the one recorded.
@@ -139,7 +164,7 @@ impl Record {
         };
         (self.modified - i64::from(self.span)..=self.modified).contains(&modified)
             && entry.size == self.size
-            && tag(etag) == self.tag
+            && tag::<8>(entry.size, etag) == self.tag
     }
     /// The object as the request described it, without what only a request
     /// can tell: its ETag, version, and checksums. It can show whether the
@@ -172,8 +197,10 @@ impl Record {
     }
     fn encode(&self) -> [u8; RECORD] {
         let mut out = [0; RECORD];
-        let flags =
-            self.kind as u8 | u8::from(self.stored) << 7 | u8::from(self.hash.is_some()) << 6;
+        let flags = self.kind as u8
+            | u8::from(self.stored) << 7
+            | u8::from(self.hash.is_some()) << 6
+            | u8::from(self.file.is_some()) << 5;
         let mut rest = &mut out[..];
         for field in [
             &self.key[..],
@@ -187,7 +214,7 @@ impl Record {
             &self.mtime.to_le_bytes(),
             &self.day.to_le_bytes(),
             &[self.span, flags],
-            &self.hash.unwrap_or_default(),
+            &self.file.or(self.hash).unwrap_or_default(),
         ] {
             rest.write_all(field).expect("the fields fill a record");
         }
@@ -208,13 +235,14 @@ impl Record {
             mtime: time(52),
             day: u16::from_le_bytes(bytes[60..62].try_into().unwrap()),
             span: bytes[62],
-            kind: match bytes[63] & 0x3f {
+            kind: match bytes[63] & 0x1f {
                 0 => ObjectKind::File,
                 1 => ObjectKind::Dir,
                 _ => ObjectKind::Symlink,
             },
             stored: bytes[63] >> 7 != 0,
             hash: (bytes[63] >> 6 & 1 != 0).then(|| bytes[64..].try_into().unwrap()),
+            file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[64..].try_into().unwrap()),
         }
     }
 }
@@ -372,42 +400,50 @@ pub(super) struct Seen {
     current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
     /// Listed objects, where [`Self::compare`] asked for them. What comes of
-    /// comparing them is not recorded: their stored times stay unknown, and
-    /// another copy can have other files of the same times.
-    unknown: Mutex<HashMap<KeyId, Listed>>,
+    /// comparing them is recorded only for that very file: the stored times stay
+    /// unknown, and another copy can have other files of the same times.
+    unknown: Mutex<HashMap<KeyId, Shown>>,
     compares: AtomicBool,
     /// Files that did not have the contents of their objects, up to [`MISSES`],
     /// or [`MATCHED`] once one had.
     misses: AtomicUsize,
+    /// When this copy began to look at objects, at the latest.
+    opened: Instant,
 }
 
-/// What a listing shows of an object that is not remembered, if its ETag can
-/// be the MD5 of its contents.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Listed {
+/// What a listing shows of an object, to compare with what is elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Shown {
+    /// Of its size and ETag.
+    tag: [u8; 16],
+    /// Its Last-Modified time, in seconds.
+    modified: u32,
+    /// The largest number stands for all that are larger.
     size: u32,
-    pub md5: [u8; 16],
 }
-impl Listed {
+impl Shown {
     /// Nothing to compare with, or two pages showed different objects.
     const UNSURE: Self = Self {
+        tag: [0; 16],
+        modified: 0,
         size: u32::MAX,
-        md5: [0; 16],
     };
-    /// An ETag of any other form, as of a multipart upload, is no MD5. One of
-    /// this form need not be: where a service makes it otherwise, no contents
-    /// match it.
-    fn new(entry: &super::listing::engine::Entry) -> Option<Self> {
-        let etag = entry.etag.as_deref()?.trim_matches('"');
-        let hex = etag.len() == 32 && etag.bytes().all(|digit| digit.is_ascii_hexdigit());
-        let md5 = hex.then(|| u128::from_str_radix(etag, 16).ok())??;
-        Some(Self {
-            size: entry.size.try_into().ok()?,
-            md5: md5.to_be_bytes(),
+    pub fn new(size: u64, etag: &str, modified: i64) -> Option<Self> {
+        (!etag.trim_matches('"').is_empty()).then_some(Self {
+            tag: tag(size, etag),
+            modified: modified.try_into().ok()?,
+            size: size.try_into().unwrap_or(u32::MAX),
         })
     }
     pub fn size(&self) -> u64 {
         self.size.into()
+    }
+    /// Whether an object of these contents, uploaded in one piece, would have
+    /// this ETag.
+    pub fn has(&self, contents: &[u8]) -> bool {
+        use md5::Digest as _;
+        let md5 = u128::from_be_bytes(md5::Md5::digest(contents).into());
+        self.tag == tag(contents.len() as u64, &format!("{md5:032x}"))
     }
 }
 impl Seen {
@@ -451,6 +487,7 @@ impl Seen {
             unknown: Mutex::default(),
             compares: AtomicBool::new(false),
             misses: AtomicUsize::new(0),
+            opened: Instant::now(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -496,7 +533,54 @@ impl Seen {
     /// only if a listing can show that its metadata is still the same too.
     pub fn object(&self, key: &str, metadata: bool) -> Option<Object> {
         let record = Record::decode(self.at(self.find(key)?));
-        (!metadata || record.span == 0).then(|| record.object(key))
+        (record.file.is_none() && (!metadata || record.span == 0)).then(|| record.object(key))
+    }
+    /// Whether what a request reported at `key` has the contents of the object
+    /// last seen there.
+    pub fn has_contents_of(&self, key: &str, reported: &Object) -> bool {
+        let last = self.find(key).map(|index| Record::decode(self.at(index)));
+        last.is_some_and(|last| last.tag == tag(reported.size, &reported.etag))
+    }
+    /// Whether `file`, as it is, was found to have the contents of the object
+    /// last seen at `key`, and with `listed`, whether a listing has shown that
+    /// this is still there.
+    pub fn same_contents(&self, key: &str, file: &RootMetadata, listed: bool) -> bool {
+        let same = |index: usize| {
+            Record::decode(self.at(index)).file == Some(file_id(file))
+                && (!listed || self.current[index].load(Relaxed) == SAME)
+        };
+        self.find(key).is_some_and(same)
+    }
+    /// Remember that. `clock` is the service's time now.
+    pub fn found_same(&self, key: &str, object: Shown, file: &RootMetadata, clock: i64) {
+        // Before this copy looked at anything, both had to be old enough for a
+        // later change to show in their times.
+        let elapsed = self.opened.elapsed().as_secs() as i64 + 1;
+        let began = clock.saturating_sub(elapsed);
+        let modified = i64::from(object.modified);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if began < modified.saturating_add(SETTLED)
+            || now - elapsed < file.ctime.saturating_add(SKEW)
+        {
+            return;
+        }
+        self.add(Record {
+            key: key_id(key),
+            tag: *object.tag.first_chunk().unwrap(),
+            size: file.len,
+            modified,
+            mtime: 0,
+            nsec: 0,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            day: today(),
+            span: 0,
+            kind: ObjectKind::File,
+            stored: false,
+            hash: None,
+            file: Some(file_id(file)),
+        });
     }
     /// Note what a listing shows. Returns whether the object is still the
     /// one last seen at its key.
@@ -512,13 +596,17 @@ impl Seen {
             // What is remembered to be a symlink is no copy of a file.
             let kind = known.map(|index| Record::decode(self.at(index)).kind);
             let link = same && kind == Some(ObjectKind::Symlink);
-            let listed = Listed::new(entry).filter(|_| entry.size <= COMPARED && !link);
-            let listed = listed.unwrap_or(Listed::UNSURE);
+            let shown = || {
+                let etag = entry.etag.as_deref().filter(|etag| can_be_md5(etag))?;
+                Shown::new(entry.size, etag, entry.last_modified?.0)
+            };
+            let listed = (entry.size <= COMPARED && !link).then(shown).flatten();
+            let listed = listed.unwrap_or(Shown::UNSURE);
             let mut unknown = self.unknown.lock().unwrap();
             // Here too, two pages that differ say nothing, whichever is first.
             if let Some(before) = unknown.get_mut(&id) {
                 if listed != *before {
-                    *before = Listed::UNSURE;
+                    *before = Shown::UNSURE;
                 }
             } else if unknown.len() < UNKNOWN {
                 unknown.insert(id, listed);
@@ -533,12 +621,12 @@ impl Seen {
     pub fn compares(&self) -> bool {
         self.compares.load(Relaxed)
     }
-    pub fn unknown(&self, key: &str) -> Option<Listed> {
+    pub fn unknown(&self, key: &str) -> Option<Shown> {
         if !self.compares() || self.misses.load(Relaxed) == MISSES {
             return None;
         }
         let listed = self.unknown.lock().unwrap().get(&key_id(key)).copied();
-        listed.filter(|listed| *listed != Listed::UNSURE)
+        listed.filter(|listed| *listed != Shown::UNSURE)
     }
     /// Note whether a file has the contents of its listed object. After many
     /// that differ, and none that does not, the ETags are probably no MD5s.
@@ -573,15 +661,14 @@ impl Seen {
         // No service omits the time; without it there is nothing to compare.
         if object.mtime != 0 && clock >= object.mtime.saturating_add(SETTLED) {
             let when = (object.mtime, 0);
-            self.add(
-                &object.etag,
-                Record::new(
+            if !object.etag.trim_matches('"').is_empty() {
+                self.add(Record::new(
                     &object.key,
                     (object.size, &object.etag),
                     when,
                     object.metadata.as_ref(),
-                ),
-            );
+                ));
+            }
         }
     }
     /// Remember an object this copy has just uploaded, `sent` within these
@@ -600,17 +687,17 @@ impl Seen {
             .saturating_sub(*sent.start())
             .saturating_add(2 * SKEW);
         // No response has told the time yet.
-        if *sent.start() == i64::MIN {
+        if *sent.start() == i64::MIN || etag.trim_matches('"').is_empty() {
             return;
         }
         // One that took longer is asked about once.
         if let Ok(span @ ..=60) = u8::try_from(span) {
             let when = (sent.end() + SKEW, span);
-            self.add(etag, Record::new(key, (size, etag), when, Some(stored)));
+            self.add(Record::new(key, (size, etag), when, Some(stored)));
         }
     }
-    fn add(&self, etag: &str, record: Record) {
-        if self.place.is_none() || etag.trim_matches('"').is_empty() {
+    fn add(&self, record: Record) {
+        if self.place.is_none() {
             return;
         }
         let known = self
