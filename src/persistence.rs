@@ -907,19 +907,31 @@ fn prepare_checked_endpoint(
         );
     }
 
-    if let Ok(metadata) = socket.symlink_metadata() {
-        if !socket_is_live(&socket) {
-            if metadata.is_dir() {
-                bail!(
-                    "SSH control socket path {} is unexpectedly a directory",
-                    socket.display()
-                );
-            }
-            std::fs::remove_file(&socket)
-                .with_context(|| format!("remove stale SSH control socket {}", socket.display()))?;
-        }
+    // In this order: where there was none, another command may be making one.
+    if socket.symlink_metadata().is_ok() && !socket_is_live(&socket) {
+        remove_control_socket(&socket)?;
     }
     Ok(socket)
+}
+
+/// Remove the SSH control socket at `socket`, if there is one. Its master or
+/// another command may remove it at the same moment.
+fn remove_control_socket(socket: &Path) -> Result<()> {
+    if socket
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        bail!(
+            "refusing to remove unexpected directory at SSH control path {}",
+            socket.display()
+        );
+    }
+    match std::fs::remove_file(socket) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("remove SSH control socket {}", socket.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn config_path() -> Option<PathBuf> {
@@ -1877,17 +1889,7 @@ fn close_scope_with_timeout(scope: &Path, master_exit_timeout: Duration) -> Resu
         }
     }
     for (key, _) in records {
-        let socket = scope.join(&key);
-        if let Ok(metadata) = socket.symlink_metadata() {
-            if metadata.is_dir() {
-                bail!(
-                    "refusing to remove unexpected directory at SSH control path {}",
-                    socket.display()
-                );
-            }
-            std::fs::remove_file(&socket)
-                .with_context(|| format!("remove SSH control socket {}", socket.display()))?;
-        }
+        remove_control_socket(&scope.join(&key))?;
         let record_path = scope.join(format!("{key}.json"));
         std::fs::remove_file(&record_path)
             .with_context(|| format!("remove endpoint record {}", record_path.display()))?;
@@ -2233,6 +2235,31 @@ mod tests {
             );
             close_scope(&scope).unwrap();
         }
+    }
+
+    /// As when ssh ends at the moment that `persist off` cleans up.
+    #[test]
+    fn a_control_socket_may_vanish_while_it_is_removed() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let socket = directory.path().join("socket");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let master = scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::write(&socket, "");
+                    let _ = std::fs::remove_file(&socket);
+                }
+            });
+            let removed: Result<Vec<()>> = (0..20_000)
+                .map(|_| remove_control_socket(&socket))
+                .collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            master.join().unwrap();
+            removed.unwrap();
+        });
+        std::fs::create_dir(&socket).unwrap();
+        assert!(remove_control_socket(&socket).is_err());
+        assert!(socket.is_dir());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::{hashing::HashAlgorithm, s3::part_sum::Key};
 use http_body::Body as _;
 use std::{collections::HashSet, time::Duration};
 
@@ -85,31 +86,42 @@ async fn chunks_read_the_range_and_reuse_released_buffers() {
     assert_eq!(pool.idle().len(), 1);
 }
 
-/// The hash is that of the body's own range, and there is none before the
-/// body has handed over its last bytes.
+/// The sum is that of the body's own range, and there is none before the body
+/// has handed over its last bytes.
 #[tokio::test]
-async fn a_body_sent_to_its_end_leaves_its_hash() {
+async fn a_body_sent_to_its_end_leaves_its_sum() {
     let temp = crate::test_support::tempdir().unwrap();
     let data = patterned(4 * CHUNK + 300);
     let opened = opened(temp.path(), &data);
     let (offset, length) = (100, 2 * CHUNK + 7);
-    let expected = blake3::hash(&data[offset..][..length]).to_hex().to_string();
-    let hash = SentHash::default();
-    let mut body = body(&opened, offset as u64, length as u64, Some(hash.clone()));
-    for sent in [CHUNK, CHUNK, 7] {
-        assert_eq!(hash.get(), None);
-        assert_eq!(frame(&mut body).await.unwrap().unwrap().len(), sent);
-    }
-    assert_eq!(hash.get(), Some(expected.clone()));
-    // A rerun gets the same from the file, unless it is stopped.
-    let read = |go_on: fn() -> anyhow::Result<()>| {
-        let hash = opened.blake3(offset as u64, length as u64, go_on);
-        hash.map_err(|e| e.to_string())
+    let sent_bytes = &data[offset..][..length];
+    let read = |check: PartCheck, recorded: &str, go_on: fn() -> anyhow::Result<()>| {
+        let sum = check.again(recorded);
+        let sum = opened.part_sum(sum, offset as u64, length as u64, go_on);
+        sum.map_err(|e| e.to_string())
     };
-    assert_eq!(read(|| Ok(())), Ok(expected));
-    assert_eq!(read(|| anyhow::bail!("stopped")), Err("stopped".into()));
+    for key in [None, Some(Key::of(7))] {
+        let check = PartCheck::new(key, HashAlgorithm::Blake3);
+        let sum = SentSum::new(check);
+        let mut body = body(&opened, offset as u64, length as u64, Some(sum.clone()));
+        for sent in [CHUNK, CHUNK, 7] {
+            assert_eq!(sum.get(), None);
+            assert_eq!(frame(&mut body).await.unwrap().unwrap().len(), sent);
+        }
+        let sum = sum.get().unwrap();
+        if key.is_none() {
+            assert_eq!(sum, blake3::hash(sent_bytes).to_hex().as_str());
+        }
+        let mut expected = check.again(&sum);
+        expected.update(sent_bytes);
+        assert_eq!(sum, expected.finish());
+        // A rerun gets the same from the file, unless it is stopped.
+        assert_eq!(read(check, &sum, || Ok(())), Ok(sum.clone()));
+        let stopped = read(check, &sum, || anyhow::bail!("stopped"));
+        assert_eq!(stopped, Err("stopped".into()));
+    }
     std::fs::write(temp.path().join("source"), b"short").unwrap();
-    let error = read(|| Ok(())).unwrap_err();
+    let error = read(HashAlgorithm::Blake3.into(), "", || Ok(())).unwrap_err();
     assert!(error.contains("source changed"), "{error}");
 }
 

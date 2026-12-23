@@ -392,11 +392,14 @@ pub enum NativeRemoveErrorClass {
 }
 
 impl Entry {
+    /// What an entry takes besides its path and what not all have.
+    pub(crate) const FIXED_SIZE: usize = 192;
+
     pub(crate) fn size_hint(&self) -> usize {
         self.path.len()
             + self.link.as_ref().map_or(0, Vec::len)
             + self.inode_metadata.as_ref().map_or(0, |m| m.size_hint())
-            + 192
+            + Self::FIXED_SIZE
     }
     pub fn meta(&self) -> Meta {
         Meta {
@@ -455,6 +458,9 @@ pub struct SmallPut {
     pub replaces: bool,
     /// What the sender's scan found at this path (see `ScannedDestination`).
     pub scanned: ScannedDestination,
+    /// The staged file must have this hash, read back from it, before it is
+    /// published. Not for a file written in place.
+    pub expected_hash: Option<crate::hashing::ExpectedHashes>,
 }
 
 /// What a sender's scan found at the path a file is published to. It spares
@@ -565,6 +571,13 @@ pub struct SmallPatch {
     /// (`SmallPatched::replaced`). A compact update may arrive in pieces,
     /// but must fit a single batch patch and is checked in full at commit.
     pub update_in_place: bool,
+    /// The copy may not replace the existing file, which the patch must
+    /// reproduce (`--if-exists=error-if-different`): the receiver keeps it,
+    /// or the patch fails with nothing written.
+    pub keep_only: bool,
+    /// The whole file must have this hash, whether it is staged or kept, or
+    /// nothing is changed. Not for an update in place or a streamed patch.
+    pub expected_hash: Option<crate::hashing::ExpectedHashes>,
     /// Publish a new file even if the existing one already has the patch's
     /// contents. The planner found that the receiver would not change its
     /// metadata, and other names are to be linked to the result: kept, the
@@ -1623,6 +1636,8 @@ pub enum WireRequest<Data> {
         path: PathBytes,
         expected: crate::hashing::ExpectedHashes,
     },
+    /// Several `ValidateDigest` requests in one.
+    ValidateDigestBatch(Vec<(PathBytes, crate::hashing::ExpectedHashes)>),
     DescriptorCopy(crate::descriptor_copy::Operation),
     /// Reuse a drained stream worker within its original endpoint session.
     /// None releases its file before the control connection publishes it.
@@ -1707,6 +1722,10 @@ pub enum WireRequest<Data> {
         /// so the receiver lets go of the leases it holds for files that
         /// batch compared and no patch came for (`fsops::leases`).
         batch: u64,
+        /// No patch will build on these files (`SmallPatch::keep_only`), so
+        /// they need no lease, and partials to resume from are not looked
+        /// for, which would list their directory.
+        check_only: bool,
     },
     /// Read source files, returning only the blocks that differ from the
     /// destination's hashes. A file stops being compared, with `matching`
@@ -1839,8 +1858,15 @@ pub enum WireRequest<Data> {
     /// `SnapshotNotices`.
     SnapshotNotices,
     /// Read a registered tree in path order, for `syq diff` and `syq
-    /// manifest`. Replies `TreeRows`, then `ScanDone`.
+    /// manifest`. Replies `TreeRows`, then `ScanDone`. If digests are given on
+    /// request, an empty `TreeRows` ends the rows, `TreeDigests` come in between
+    /// and after, and `TreeWants` follow. An empty one ends those, even if
+    /// `ScanDone` came before.
     ReadTree(crate::diff::Tree),
+    /// Whether the digest of the file is needed, for each of the next rows that a
+    /// `ReadTree` has sent. Has no reply of its own, but if the row came without
+    /// that digest, a `TreeDigests` will have it.
+    TreeWants(Vec<bool>),
     /// As `ReadDifferingBatch`, with the same source checks and byte charges,
     /// but stream a patch if its differing data would take the reply
     /// above `COMPACT_PATCH_BYTES` across all the files in the group.
@@ -2187,6 +2213,7 @@ impl Request {
                 | Request::Scans { .. }
                 | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)
+                | Request::TreeWants(_)
                 | Request::TcpListen { .. }
                 | Request::UdpListen { .. }
                 | Request::CreateSendBudget { .. }
@@ -2320,6 +2347,8 @@ pub enum WireResponse<Data> {
         size: u64,
         hash: ContentDigest,
     },
+    /// Whether each file of a `ValidateDigestBatch` has its expected hash.
+    DigestsValidated(Vec<std::result::Result<(), WireError>>),
     /// The size and hash of each file, in request order.
     FileHashBatch(Vec<std::result::Result<(u64, ContentDigest), WireError>>),
     Path(PathBytes),
@@ -2387,6 +2416,8 @@ pub enum WireResponse<Data> {
     NativeFindDone,
     /// Selected entries of a `ReadTree`, in path order.
     TreeRows(Vec<crate::diff::Row>),
+    /// Digests of the files that `TreeWants` asked for, in the same order.
+    TreeDigests(Vec<ContentDigest>),
     /// One bit per offered file; true requests its payload (including empty files).
     SmallFilesPrepared {
         needed: Vec<bool>,
@@ -2836,6 +2867,9 @@ impl SizeHint for Request {
                     .sum::<usize>()
                     + 16
             }
+            Request::ValidateDigestBatch(files) => {
+                files.iter().map(|(path, _)| path.len() + 56).sum::<usize>() + 16
+            }
             Request::PutSmallBatch(puts) => {
                 puts.iter()
                     .map(|put| put.data.len() + put.path.len() + put.meta.size_hint() + 96)
@@ -2866,6 +2900,7 @@ impl SizeHint for Request {
                     + options.root.as_ref().map_or(0, Vec::len)
                     + 128
             }
+            Request::TreeWants(wanted) => wanted.len() + 16,
             Request::ReadTree(tree) => {
                 tree.path.len()
                     + tree.source.relative().len()
@@ -3029,6 +3064,7 @@ impl SizeHint for Response {
             Response::NativeMapData(data) | Response::NativeFindData(data) => data.len() + 16,
             Response::NativeFindUnreadable(message) => message.len() + 16,
             Response::TreeRows(rows) => rows.iter().map(crate::diff::row_size).sum::<usize>() + 16,
+            Response::TreeDigests(digests) => digests.len() * (size_of::<ContentDigest>() + 1) + 16,
             Response::NativeRemoveBatch(v) => {
                 v.iter().map(NativeRemoveOutcome::size_hint).sum::<usize>() + 16
             }

@@ -19,8 +19,10 @@ use super::{
     admission::parallel,
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
     client::{self, Metadata, Object, ObjectKind},
+    file_body::SentSum,
     listing::engine::Page,
     local::{self, Destination, Source},
+    part_sum::{Key, PartCheck, PartSum},
     report::{self, MatchBasis, Outcome},
     state::State,
     tuning::HELD_UPLOAD_LIMIT,
@@ -238,6 +240,13 @@ pub(super) struct Engine {
     discovery: OnceLock<Discovery>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
+    /// What a listing of the source shows, for a copy between buckets.
+    sources: OnceLock<Arc<Seen>>,
+    /// Told once a copy between buckets lists its source.
+    listing: tokio::sync::Notify,
+    listed_source: std::sync::atomic::AtomicBool,
+    /// The first few keys of the destination, under this prefix.
+    sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -329,6 +338,8 @@ struct UploadState {
     metadata: Metadata,
     #[serde(default, skip_serializing_if = "Algorithm::is_sha256")]
     algorithm: Algorithm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_key: Option<Key>,
     // Comes last: `State::add` adds parts at the end of the record.
     #[serde(default)]
     completed: BTreeMap<i32, UploadedPart>,
@@ -337,12 +348,15 @@ struct UploadState {
 struct UploadedPart {
     etag: String,
     // An upload without request checksums identifies parts by ETag alone,
-    // or by their BLAKE3 hash if it does not know the whole file's.
+    // or by their sum if it does not know the hash of the whole file.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     checksum: String,
     length: u64,
 }
 impl UploadState {
+    fn part_check(&self) -> PartCheck {
+        PartCheck::new(self.part_key, HashAlgorithm::Blake3)
+    }
     fn acknowledged_part(&self, number: i32, etag: &str, checksum: &str, length: u64) -> bool {
         self.completed
             .get(&number)
@@ -460,8 +474,15 @@ struct DownloadState {
     ino: u64,
     #[serde(default)]
     hash_algorithm: HashAlgorithm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_key: Option<Key>,
     // Comes last: `State::add` adds parts at the end of the record.
     parts: BTreeMap<u64, String>,
+}
+impl DownloadState {
+    fn part_check(&self) -> PartCheck {
+        PartCheck::new(self.part_key, self.hash_algorithm)
+    }
 }
 
 fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S::Error> {
@@ -638,6 +659,10 @@ impl Engine {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -658,9 +683,9 @@ impl Engine {
         let work = async move {
             let result = engine.clone().copy().await;
             // What was learned holds however the copy ended.
-            if let Some(seen) = engine.seen.get().filter(|_| !engine.args.dry_run) {
-                seen.save();
-            }
+            let seen = engine.seen.get().into_iter().chain(engine.sources.get());
+            seen.filter(|_| !engine.args.dry_run)
+                .for_each(|seen| seen.save());
             result
         };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
@@ -768,7 +793,7 @@ impl Engine {
             let unknown = plan
                 .iter()
                 .filter(|source| self.remembered_upload(source).is_none())
-                .filter(|source| !self.comparable(source));
+                .filter(|source| !recall::Compared::shown(*source, &self));
             let many = discovery::BACKGROUND_KEYS;
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
@@ -1527,7 +1552,8 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        if plan.len() < 2 {
+        // A copy between buckets may have listed all of it beside the source.
+        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -1591,7 +1617,13 @@ impl Engine {
                 }
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
-                let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
+                // A copy between buckets may have had a look at it already.
+                let (prefix, first) = match self.sampled.lock().unwrap().take() {
+                    Some((prefix, page)) => (prefix, Some(page)),
+                    None => (prefixes[0].clone(), None),
+                };
+                let whole = discovery::Segment::whole(prefix, &keys);
+                let keys = keys.after(first);
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -1982,7 +2014,7 @@ impl Engine {
         multipart_files: usize,
         position: Option<usize>,
     ) -> Result<UploadPreparation> {
-        if (self.args.ignore_existing && matches!(listed, Listed::Present(_)))
+        if (self.args.ignore_existing && matches!(listed, Listed::Present(_) | Listed::Copied(_)))
             || (self.args.existing && listed == Listed::Absent)
         {
             return Ok(UploadPreparation::Finished(Outcome::existence_skip(
@@ -1999,7 +2031,7 @@ impl Engine {
                 Listed::Unknown => true,
                 // A later listing knows better.
                 Listed::Absent => false,
-                Listed::Present(size) => size == object.size,
+                Listed::Present(size) | Listed::Copied(size) => size == object.size,
             });
         if remembered.is_none() && listed != Listed::Absent {
             let size = match listed {
@@ -2022,7 +2054,7 @@ impl Engine {
                 && match listed {
                     Listed::Unknown => true,
                     Listed::Absent => false,
-                    Listed::Present(listed_size) => listed_size == source.meta.len,
+                    Listed::Present(size) | Listed::Copied(size) => size == source.meta.len,
                 };
             let unresolved = position.filter(|_| {
                 ask_checksums
@@ -2564,14 +2596,11 @@ impl Engine {
                 let sent_before = |index: u64| {
                     let number = index as i32 + 1;
                     let length = part_size.min(size - index * part_size);
-                    unread
-                        && uploaded.get(&number).is_some_and(|(etag, _, listed)| {
-                            *listed == Some(length)
-                                && upload
-                                    .completed
-                                    .get(&number)
-                                    .is_some_and(|part| part.etag == *etag && part.length == length)
-                        })
+                    let (etag, _, listed) = uploaded.get(&number).filter(|_| unread)?;
+                    let same = |part: &&UploadedPart| {
+                        part.etag == *etag && part.length == length && *listed == Some(length)
+                    };
+                    upload.completed.get(&number).filter(same)
                 };
                 // Both streams below can send parts of this file.
                 let sending = tokio::sync::Semaphore::new(self.part_workers());
@@ -2604,11 +2633,12 @@ impl Engine {
                                 // part from this exact source/recovery record.
                                 Algorithm::Md5 | Algorithm::None => {
                                     let now;
-                                    let checksum = if sent_before(index) {
+                                    let checksum = if let Some(part) = sent_before(index) {
                                         now = self
-                                            .part_hash(
+                                            .part_sum(
                                                 payload.as_ref(),
                                                 source,
+                                                upload.part_check().again(&part.checksum),
                                                 (offset, length),
                                                 failed,
                                             )
@@ -2672,7 +2702,7 @@ impl Engine {
                                                 .await?;
                                             }
                                             let sent =
-                                                unread.then(super::file_body::SentHash::default);
+                                                unread.then(|| SentSum::new(upload.part_check()));
                                             let body =
                                                 upload_body(payload, offset, length, sent.clone());
                                             let body = report.on(body);
@@ -2739,7 +2769,7 @@ impl Engine {
                 };
                 // Check the parts sent before while the others are sent.
                 let (check, send) =
-                    (0..size.div_ceil(part_size)).partition(|&index| sent_before(index));
+                    (0..size.div_ceil(part_size)).partition(|&index| sent_before(index).is_some());
                 let results =
                     stream::select(run(send, self.part_workers()), run(check, PART_CHECKS))
                         .inspect(|result| {
@@ -2809,11 +2839,12 @@ impl Engine {
             Ok(())
         }
     }
-    /// The hash of a part that an earlier run has sent, as the file has it now.
-    async fn part_hash(
+    /// The sum of a part that an earlier run has sent, as the file has it now.
+    async fn part_sum(
         &self,
         payload: Option<&Payload>,
         source: &Source,
+        sum: PartSum,
         (offset, length): (u64, u64),
         failed: &Failed,
     ) -> Result<String> {
@@ -2826,7 +2857,7 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             // The read goes on if the copy no longer waits for it.
             let _turn = turn;
-            opened.blake3(offset, length, go_on)
+            opened.part_sum(sum, offset, length, go_on)
         })
         .await?
     }
@@ -3015,6 +3046,8 @@ impl Engine {
                 .context("create multipart upload")?;
             let record = UploadState {
                 schema: algorithm.schema(),
+                // Only the parts of a file that was not read before have sums.
+                part_key: is_unread(&digest).then(Key::random).flatten(),
                 digest,
                 part_size,
                 metadata: metadata.clone(),
@@ -3082,12 +3115,16 @@ impl Engine {
         let locations = &self.args.native.locations;
         let sources = &locations[..locations.len() - 1];
         self.recall_downloads(base, sources);
+        self.listed_source.store(true, Relaxed);
+        self.listing.notify_one();
         if let Some(seen) = self.seen.get().filter(|_| here) {
             self.compare(seen);
         }
         let bucket = self.options.route.source_bucket();
-        // The names after this one are looked up meanwhile.
-        let requests = (sources.len() > 1).then(|| self.source_requests());
+        // The names after this one are looked up meanwhile, or the destination
+        // is listed.
+        let both = self.lists_both();
+        let requests = (sources.len() > 1 || both).then(|| self.source_requests());
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
@@ -3105,12 +3142,17 @@ impl Engine {
                 slots: None,
                 requests,
                 first,
-                seen: self.seen.get().map(Arc::as_ref),
-                // With records but no note, there were not several. What
-                // decides about deletions takes no shortcut without one.
-                again: here
-                    && !self.args.delete
-                    && self.seen.get().is_some_and(|seen| seen.is_empty()),
+                seen: self.source_records().map(Arc::as_ref),
+                // With records, or a note that names none, there were not
+                // several. What decides about deletions takes no shortcut without one.
+                again: (both
+                    && sources.len() == 1
+                    && self.sources.get().is_some_and(|seen| !seen.knows_places()))
+                    || (here
+                        && !self.args.delete
+                        && self.seen.get().is_some_and(|seen| seen.is_empty())),
+                beside: both,
+                decided: false,
             },
         )
         .await
@@ -4387,18 +4429,13 @@ impl Engine {
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
-            let (parts, algorithm) = (old.parts.clone(), old.hash_algorithm);
+            // Sums with a key stay as they are, and so does the key.
+            record.part_key = old.part_key.or(record.part_key);
+            let (parts, checks) = (old.parts.clone(), (old.part_check(), record.part_check()));
             let downloaded = recorded_bytes(&parts, size, part_size);
-            let new_algorithm = record.hash_algorithm;
             let output = file.try_clone()?;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(
-                    &donor,
-                    &output,
-                    (size, part_size),
-                    &parts,
-                    (algorithm, new_algorithm),
-                )
+                seed_download_parts(&donor, &output, (size, part_size), &parts, checks)
             })
             .await
             .map_err(anyhow::Error::from)
@@ -4448,7 +4485,7 @@ impl Engine {
         if state.has_record() && earlier.is_none() {
             cleanup.disarm();
         }
-        let range_algorithm = record.hash_algorithm;
+        let part_check = record.part_check();
         let part_size = record.part_size;
         let reused_partial = !record.parts.is_empty();
         // Fetch only missing parts on resume, even when just one half of
@@ -4532,7 +4569,6 @@ impl Engine {
             .take_while(|_| std::future::ready(!siblings.failed.load(Relaxed)))
             .map(|(index, range_slot)| {
                 let output = output.clone();
-                let file = file.clone();
                 let record = record.clone();
                 let object = object.clone();
                 let engine = self.clone();
@@ -4559,18 +4595,6 @@ impl Engine {
                         self.progress.bytes_unchanged.fetch_add(length, Relaxed);
                         return Ok::<_, anyhow::Error>((index, None));
                     }
-                    let previous = record.lock().await.parts.get(&index).cloned();
-                    if let Some(hash) = previous {
-                        let f = file.clone();
-                        let actual = tokio::task::spawn_blocking(move || {
-                            hash_range(&f, offset, length, range_algorithm)
-                        })
-                        .await??;
-                        if actual == hash {
-                            self.progress.bytes_unchanged.fetch_add(length, Relaxed);
-                            return Ok::<_, anyhow::Error>((index, None));
-                        }
-                    }
                     // Hash ranges on more than one executor thread, as
                     // `admission::parallel` does objects.
                     let parallel = limit > 1;
@@ -4584,7 +4608,7 @@ impl Engine {
                                 length,
                                 initial,
                                 slot,
-                                Some((range_algorithm, part_size)),
+                                Some((part_check, part_size)),
                                 tree.as_mut(),
                                 sample.as_deref().map(|r| (r, index)),
                                 Some(&siblings),
@@ -4878,7 +4902,7 @@ impl Engine {
                         object.size,
                         initial,
                         initial_slot,
-                        algorithm.map(|algorithm| (algorithm, object.size)),
+                        algorithm.map(|algorithm| (algorithm.into(), object.size)),
                         None,
                         None,
                         None,
@@ -5057,6 +5081,7 @@ impl Engine {
             ino: m.ino(),
             parts: BTreeMap::new(),
             hash_algorithm: self.args.hashing.algorithm,
+            part_key: Key::random(),
         };
         if let Err(error) = file.set_len(object.size) {
             let _ = remove_partial(root, &record);
@@ -5704,12 +5729,7 @@ async fn request_payload(payload: Option<&Payload>, source: &Source) -> Result<P
     }
 }
 /// The body sending `length` bytes of the payload from `offset`.
-fn upload_body(
-    payload: &Payload,
-    offset: u64,
-    length: u64,
-    hash: Option<super::file_body::SentHash>,
-) -> ByteStream {
+fn upload_body(payload: &Payload, offset: u64, length: u64, hash: Option<SentSum>) -> ByteStream {
     ByteStream::new(match payload {
         Payload::Held(held) => {
             debug_assert_eq!((offset, length), (0, held.size()));
@@ -5722,6 +5742,9 @@ fn upload_body(
 /// recorded parts has a hash of its own.
 fn unread_identity(size: u64, part_size: u64) -> String {
     format!("unread:{size}:{part_size}")
+}
+fn is_unread(identity: &str) -> bool {
+    identity.starts_with("unread:")
 }
 fn upload_identity(
     algorithm: Algorithm,
@@ -5778,25 +5801,12 @@ async fn content_md5(
     tokio::task::spawn_blocking(move || opened.md5(offset, length, go_on)).await?
 }
 
-fn hash_range(file: &File, offset: u64, length: u64, algorithm: HashAlgorithm) -> Result<String> {
-    let mut buffer = super::file_body::scratch();
-    let mut done = 0;
-    let mut hash = algorithm.hasher();
-    while done < length {
-        let n = buffer.len().min((length - done) as usize);
-        file.read_exact_at(&mut buffer[..n], offset + done)?;
-        hash.update(&buffer[..n]);
-        done += n as u64;
-    }
-    Ok(Digest::from_hash(algorithm, &hash.finalize()).value)
-}
-
 /// The most threads seeding a new partial.
 const SEED_THREADS: usize = 4;
 
 /// Copy into the new partial `output` the parts of an earlier run's partial
-/// `donor` that its record vouches for, and return each kept part's hash in
-/// `new_algorithm`. The donor is only a hint: each part is hashed as the new
+/// `donor` that its record vouches for, and return the sum of each kept part
+/// for the new record. The donor is only a hint: each part is hashed as the new
 /// partial now holds it, in bounded pieces, and one that does not match its
 /// record is not kept, so that a download overwrites it. The donor is cloned
 /// where the filesystem can, and its parts are otherwise copied in the
@@ -5807,7 +5817,7 @@ fn seed_download_parts(
     output: &File,
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
-    (algorithm, new_algorithm): (HashAlgorithm, HashAlgorithm),
+    (recorded, new): (PartCheck, PartCheck),
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
     if let Some(fault) = std::env::var_os("SYQ_TEST_FAIL_DOWNLOAD_SEED") {
@@ -5833,25 +5843,24 @@ fn seed_download_parts(
         if !cloned {
             crate::fsops::copy_donor_range(donor, output, offset, offset + length)?;
         }
-        let mut recorded = algorithm.hasher();
-        let mut converted = (new_algorithm != algorithm).then(|| new_algorithm.hasher());
+        let mut sum = recorded.again(hash);
+        let mut converted = (!new.keeps(hash, recorded)).then(|| new.sum());
         let mut done = 0;
         while done < length {
             let piece = (length - done).min(buffer.len() as u64) as usize;
             output.read_exact_at(&mut buffer[..piece], offset + done)?;
-            recorded.update(&buffer[..piece]);
+            sum.update(&buffer[..piece]);
             if let Some(converted) = &mut converted {
                 converted.update(&buffer[..piece]);
             }
             done += piece as u64;
         }
-        if Digest::from_hash(algorithm, &recorded.finalize()).value != *hash {
+        if sum.finish() != *hash {
             return Ok(None);
         }
-        Ok(Some(match converted {
-            Some(converted) => Digest::from_hash(new_algorithm, &converted.finalize()).value,
-            None => hash.clone(),
-        }))
+        Ok(Some(
+            converted.map_or_else(|| hash.clone(), PartSum::finish),
+        ))
     };
     let mut copied = std::thread::scope(|scope| -> Result<Vec<(u64, String)>> {
         let workers: Vec<_> = (0..threads)
@@ -6115,6 +6124,10 @@ mod tests {
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
             seen: OnceLock::new(),
+            sources: OnceLock::new(),
+            listing: Default::default(),
+            listed_source: Default::default(),
+            sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
@@ -6285,8 +6298,9 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let failed = Failed::default();
         let check = || async {
-            let hash = engine.part_hash(None, &source, (0, 8), &failed).await;
-            hash.unwrap_err().to_string()
+            let sum = PartCheck::from(HashAlgorithm::Blake3).sum();
+            let sum = engine.part_sum(None, &source, sum, (0, 8), &failed).await;
+            sum.unwrap_err().to_string()
         };
         let missing = check().await;
         assert!(missing.contains("source"), "{missing}");
@@ -6345,11 +6359,50 @@ mod tests {
         );
     }
 
+    /// But a hash of an algorithm that this run does not use is replaced, and a
+    /// part that changed is left out.
+    #[test]
+    fn a_new_partial_takes_over_the_sums_of_its_parts() {
+        const PART: usize = 1000;
+        let data: Vec<u8> = (0..3 * PART).map(|i| (i % 251) as u8).collect();
+        let dir = crate::test_support::tempdir().unwrap();
+        std::fs::write(dir.path().join("donor"), &data).unwrap();
+        let donor = File::open(dir.path().join("donor")).unwrap();
+        let sum = |mut sum: PartSum, part: usize| {
+            sum.update(&data[part * PART..][..PART]);
+            sum.finish()
+        };
+        let key = Some(Key::of(7));
+        let old = PartCheck::new(key, HashAlgorithm::Xxh3);
+        let keyed = sum(old.again("gmac-1-"), 0);
+        let hash = sum(PartCheck::from(HashAlgorithm::Xxh3).sum(), 1);
+        let changed = sum(PartCheck::from(HashAlgorithm::Xxh3).sum(), 0);
+        let parts = BTreeMap::from([(0, keyed.clone()), (1, hash.clone()), (2, changed)]);
+        let seed = |new: PartCheck| {
+            let output = tempfile::tempfile().unwrap();
+            output.set_len(data.len() as u64).unwrap();
+            let sizes = (data.len() as u64, PART as u64);
+            seed_download_parts(&donor, &output, sizes, &parts, (old, new)).unwrap()
+        };
+        assert_eq!(seed(old), [(0, keyed.clone()), (1, hash.clone())]);
+        for key in [key, None] {
+            let new = PartCheck::new(key, HashAlgorithm::Blake3);
+            let copied = seed(new);
+            let [(0, first), (1, second)] = &copied[..] else {
+                panic!("{copied:?}");
+            };
+            assert_eq!(*first, keyed);
+            assert_ne!(*second, hash);
+            assert_eq!(*second, sum(new.again(second), 1));
+        }
+    }
+
     /// `State::add` relies on it.
     #[test]
     fn records_end_with_their_parts() {
-        let upload: UploadState =
+        let mut upload: UploadState =
             serde_json::from_str(include_str!("../../tests/fixtures/s3-upload-v1.json")).unwrap();
+        upload.part_key = Some(Key::of(7));
         let download = DownloadState {
             schema: 2,
             etag: "etag".into(),
@@ -6360,6 +6413,7 @@ mod tests {
             dev: 1,
             ino: 1,
             hash_algorithm: HashAlgorithm::Blake3,
+            part_key: upload.part_key,
             parts: BTreeMap::new(),
         };
         let upload = serde_json::to_string(&upload).unwrap();

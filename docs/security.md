@@ -159,6 +159,13 @@ server's SSH address. Syq doesn't look up names a server lists, and doesn't
 connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine.
 
+When a copy between machines compares a file with the one it would replace,
+the source can receive hashes of the existing file's blocks. They don't contain
+the file's contents, but let the source check whether a block matches contents
+it knows or guesses, even if it doesn't know the rest of the file. In a
+download, the source is the server; in an upload, it is your own machine; and
+in a copy between two servers, it is the source server.
+
 ## Downloaded executables
 
 Syq uses a downloaded executable only if it matches a release manifest signed
@@ -345,8 +352,8 @@ HostA can:
 - Overwrite files where the signed copy permits overwriting.
 - Omit a source file and, if pruning is authorized, cause its destination copy
   to be deleted.
-- Inspect destination entries, as copy planning requires, and use up the
-  allowed space.
+- Inspect destination entries and get hashes of the files there, as planning
+  and comparing require, and use up the allowed space.
 - Ignore `--where` and `--copy-if`; hostB enforces only the destination, the
   write and deletion permissions, and the limits.
 - Stop the transfer or withhold hostB's reports, which fails the copy.
