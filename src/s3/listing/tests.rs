@@ -1247,7 +1247,7 @@ async fn a_token_without_truncation_cannot_end_a_listing_or_decide_a_destination
             store.page("p/", false, None, None).await,
             engine::read(&store, "p/", true, None).await,
         ] {
-            let error = result.err().expect("contradictory listing was accepted");
+            let error = result.expect_err("contradictory listing was accepted");
             assert!(
                 format!("{error:#}").contains("incomplete S3 listing"),
                 "{ending:?}: {error:#}"
