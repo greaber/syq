@@ -34,15 +34,14 @@
 //!
 //! - a refused request whose backoff has ended. It ends no later than it would
 //!   have alone, but the request then waits for a slot;
+//! - one that was refused time and again, perhaps for what it asks. These wait
+//!   for a limit of their own as well (`apart`);
 //! - a request that was refused before another was accepted, even if its
 //!   backoff has not ended, while such requests are mostly accepted (`early`).
 //!   One that the service told how long to wait waits that long. So does a last
 //!   attempt for its backoff, and it makes up for the time saved before: no
 //!   request gives up sooner than it would have alone;
 //! - a new request.
-//!
-//! Requests that are refused time and again, perhaps for what they ask, wait
-//! for a limit of their own as well (`apart`).
 //!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
@@ -874,8 +873,7 @@ impl State {
     }
     /// When `keep_time` has to look next: at the end of a pause or a rest, and
     /// after a second at most while any request waits, as one may still have to
-    /// line up, or rest behind another. `None` once none waits and the limit is
-    /// back where it was.
+    /// line up. `None` once none waits and the limit is back where it was.
     fn wake(&self, now: Instant) -> Option<Instant> {
         let waiting = (self.refused > 0).then(|| now + Duration::from_secs(1));
         let pressure = self.pressure.as_ref().map(|pressure| pressure.alarm(now));
@@ -905,7 +903,10 @@ impl State {
         loop {
             let turn = match self.next(now) {
                 Next::Nobody => None,
-                Next::Due => self.due.pop_front().or_else(|| self.apart.next_due()),
+                Next::Due => self.due.pop_front().or_else(|| {
+                    let next = self.apart.next(now, |_| false);
+                    next.map(|(turn, _)| turn)
+                }),
                 Next::Anyone => self.next_refused(now),
             };
             let Some(turn) = turn else {
@@ -1192,8 +1193,12 @@ impl Turn {
             if waited {
                 let mut state = self.budget.state.lock().unwrap();
                 let now = Instant::now();
-                self.place.lock().unwrap().since = now;
-                state.apart.quiet_from(now);
+                let mut place = self.place.lock().unwrap();
+                place.since = now;
+                if place.apart.is_some() {
+                    state.apart.quiet_from(now);
+                }
+                drop(place);
                 if let Some(pressure) = &mut state.pressure {
                     pressure.quiet_from(now);
                 }

@@ -21,7 +21,9 @@
 //!   has ended, and runs out of retries like that.
 //! - A busy service may refuse any request, and some of them three times by
 //!   chance. Fewer of these at once would not help. So the limit does not hold
-//!   while many requests are refused that are sent for the first time.
+//!   while many requests are refused that are sent for the first time. If only
+//!   some of the keys are limited, but enough of them for that, these requests
+//!   soon turn out to be refused much more often. From then on it holds.
 use super::{
     early::Tries,
     pressure::{Change, Pressure},
@@ -38,134 +40,166 @@ const START_EARLY: usize = 2;
 const REST: Duration = Duration::from_millis(100);
 /// For how long the limit holds them back while none is accepted.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// If this share of the last hundred answers to first tries is refusals,
-/// chance explains others.
+/// A refusal that takes this long shows that requests in flight for as long do
+/// not count as accepted.
+const LATE: Duration = Duration::from_secs(1);
+/// If this share of first tries is refused, chance explains other refusals,
+/// unless their share is larger by so much, among so many answers at least.
 const BY_CHANCE: f64 = 0.25;
-const LATELY: f64 = 100.0;
+const BEYOND_CHANCE: f64 = 0.3;
+const ENOUGH: f64 = 20.0;
 
 pub(super) struct Apart<T> {
-    /// Those that wait, in the order of refusal.
-    line: VecDeque<Waiting<T>>,
+    /// Those whose backoff has ended, and those that may go before that, each
+    /// in the order in which they came.
+    due: VecDeque<T>,
+    early: VecDeque<Waiting<T>>,
     limit: Pressure,
     in_flight: usize,
     /// Counts the rounds of `limit`.
     round: u64,
-    /// When one was last accepted, or the first of those here came.
-    accepted: Instant,
     /// How those fare that go early.
     tries: Tries,
-    /// The share of refusals among the last answers to requests sent for the
-    /// first time, and how many of them there are.
-    chance: f64,
-    answers: f64,
+    /// Since when they have waited without that one was accepted, if they have,
+    /// and when what was in flight last counted as accepted.
+    refused: Option<Instant>,
+    quiet: Option<Instant>,
+    /// How often requests are refused that are sent for the first time, and how
+    /// often these are when the limit does not hold.
+    first: Share,
+    these: Share,
+    /// Whether these were refused much more often.
+    more: bool,
     /// Whether the service has accepted any request.
     accepts: bool,
 }
 struct Waiting<T> {
     request: T,
     refused: Instant,
-    /// How often it has gone early.
+    /// How often it has gone early, and when it may do so again.
     tries: u32,
-    /// When it may do so again. `None` once its backoff has ended.
-    rested: Option<Instant>,
+    rested: Instant,
+}
+/// The share of refusals among the answers so far. From the hundredth on, each
+/// new one counts for a hundredth.
+#[derive(Default)]
+struct Share {
+    refused: f64,
+    answers: f64,
+}
+impl Share {
+    fn count(&mut self, refused: bool) {
+        self.answers = (self.answers + 1.0).min(100.0);
+        self.refused += (f64::from(u8::from(refused)) - self.refused) / self.answers;
+    }
 }
 
 impl<T> Apart<T> {
     /// No more than `most` can be in flight.
     pub fn new(most: usize, now: Instant) -> Self {
         Self {
-            line: VecDeque::new(),
+            due: VecDeque::new(),
+            early: VecDeque::new(),
             limit: Pressure::new(most, START, now),
             in_flight: 0,
             round: 0,
-            accepted: now,
             tries: Tries::new(START_EARLY),
-            chance: 0.0,
-            answers: 0.0,
+            refused: None,
+            quiet: None,
+            first: Share::default(),
+            these: Share::default(),
+            more: false,
             accepts: false,
         }
     }
     /// Forget how earlier requests fared. Those that are here stay.
     pub fn restart(&mut self, most: usize, now: Instant) {
         self.tries.restart(START_EARLY);
-        (self.chance, self.answers, self.accepts) = (0.0, 0.0, false);
+        (self.refused, self.quiet) = (None, None);
+        (self.first, self.these) = Default::default();
+        (self.more, self.accepts) = (false, false);
         self.limit = Pressure::new(most, START, now);
         self.round += 1;
     }
-    /// Find the limit anew.
-    fn reopen(&mut self, now: Instant) {
-        self.limit = Pressure::new(self.limit.goal(), START, now);
+    /// Find the limit anew, from `limit` on.
+    fn reopen(&mut self, limit: usize, now: Instant) {
+        self.limit = Pressure::new(self.limit.goal(), limit, now);
         self.round += 1;
     }
     /// A request sent for the first time was refused or not.
     pub fn first_try(&mut self, refused: bool) {
-        self.answers = (self.answers + 1.0).min(LATELY);
-        self.chance += (f64::from(u8::from(refused)) - self.chance) / self.answers;
+        self.first.count(refused);
+        // In an outage, none of either is accepted.
+        if !refused && self.these.answers >= ENOUGH {
+            self.more |= self.these.refused > self.first.refused + BEYOND_CHANCE;
+        }
     }
     /// The service accepted a request, whichever it was.
     pub fn accepts(&mut self, now: Instant) {
         if !std::mem::replace(&mut self.accepts, true) {
             // It was down so far, or full with the first requests, which says
             // nothing about these. They can go together.
-            self.reopen(now);
-            self.tries.restart(self.line.len().max(START_EARLY));
+            self.reopen(START, now);
+            let waiting = self.due.len() + self.early.len();
+            self.tries.restart(waiting.max(START_EARLY));
         }
     }
-    /// Add a refused `request`, which has gone early `tries` times. If its
-    /// backoff has ended, it is `due`.
+    /// Add a request that was refused at `refused` and has gone early `tries`
+    /// times. If its backoff has ended, it is `due`.
     pub fn push(&mut self, request: T, tries: u32, refused: Instant, due: bool, now: Instant) {
-        if self.is_idle() {
-            self.accepted = now;
+        self.refused.get_or_insert(now);
+        if due {
+            return self.due.push_back(request);
         }
         let rest = match tries.checked_sub(2) {
             Some(more) => REST * 5u32.saturating_pow(more),
             None => Duration::ZERO,
         };
-        self.line.push_back(Waiting {
+        self.early.push_back(Waiting {
             request,
             refused,
             tries,
-            rested: (!due).then(|| now + rest),
+            rested: now + rest,
         });
     }
     /// The backoff has ended of the request in line for which `is` holds.
     pub fn due(&mut self, is: impl Fn(&T) -> bool) {
-        if let Some(waiting) = self.line.iter_mut().find(|waiting| is(&waiting.request)) {
-            waiting.rested = None;
-        }
+        let place = self.early.iter().position(|waiting| is(&waiting.request));
+        let waiting = place.and_then(|place| self.early.remove(place));
+        self.due.extend(waiting.map(|waiting| waiting.request));
     }
     /// Take the request out for which `is` holds.
     pub fn remove(&mut self, is: impl Fn(&T) -> bool) {
-        self.line.retain(|waiting| !is(&waiting.request));
+        self.due.retain(|request| !is(request));
+        self.early.retain(|waiting| !is(&waiting.request));
+    }
+    /// Whether the service may yet accept them.
+    fn patient(&self, now: Instant) -> bool {
+        let since = self.refused.map(|at| at.max(self.quiet.unwrap_or(at)));
+        since.is_none_or(|since| now < since + PATIENCE)
+    }
+    /// Whether they may be refused as any others are.
+    fn by_chance(&self) -> bool {
+        self.first.refused >= BY_CHANCE && !self.more
     }
     /// The next request to go, and whether it goes early. That takes the service
     /// to be `ready` for one that was refused at the time given.
     pub fn next(&mut self, now: Instant, ready: impl Fn(Instant) -> bool) -> Option<(T, bool)> {
-        let patient = now < self.accepted + PATIENCE;
-        let holds = patient && self.chance < BY_CHANCE;
-        if holds && !self.limit.free(self.in_flight, now) {
+        let patient = self.patient(now);
+        if patient && !self.by_chance() && !self.limit.free(self.in_flight, now) {
             return None;
         }
-        if let Some(request) = self.next_due() {
+        if let Some(request) = self.due.pop_front() {
             return Some((request, false));
         }
         if !patient || !self.tries.free(now) {
             return None;
         }
-        let goes = |waiting: &Waiting<T>| {
-            waiting.rested.is_some_and(|at| now >= at) && ready(waiting.refused)
-        };
-        let line = self.line.iter().enumerate();
-        let rested = line.filter(|(_, waiting)| goes(waiting));
-        let (place, _) = rested.min_by_key(|(_, waiting)| waiting.tries)?;
+        let line = self.early.iter().enumerate();
+        let goes = line.filter(|(_, waiting)| now >= waiting.rested && ready(waiting.refused));
+        let (place, _) = goes.min_by_key(|(_, waiting)| waiting.tries)?;
         self.tries.sent();
-        self.line.remove(place).map(|first| (first.request, true))
-    }
-    /// The first whose backoff has ended, whatever the limit.
-    pub fn next_due(&mut self) -> Option<T> {
-        let due = |waiting: &Waiting<T>| waiting.rested.is_none();
-        let place = self.line.iter().position(due)?;
-        self.line.remove(place).map(|first| first.request)
+        self.early.remove(place).map(|first| (first.request, true))
     }
     /// One is in flight from now on. Returns the round for `answered`.
     pub fn sent(&mut self, now: Instant) -> u64 {
@@ -188,7 +222,12 @@ impl<T> Apart<T> {
         now: Instant,
     ) {
         if !refused {
-            self.accepted = now;
+            (self.refused, self.quiet) = (None, None);
+        } else if took >= LATE {
+            self.quiet = None;
+        }
+        if self.by_chance() {
+            self.these.count(refused);
         }
         let (current, in_flight) = (round == self.round, self.in_flight);
         let change = self
@@ -209,7 +248,7 @@ impl<T> Apart<T> {
     pub fn tick(&mut self, now: Instant) {
         let change = self.limit.tick(self.in_flight, now);
         if change != Change::None {
-            self.accepted = now;
+            self.quiet = Some(now);
         }
         self.apply(change, now);
     }
@@ -217,20 +256,23 @@ impl<T> Apart<T> {
         match change {
             Change::None => {}
             Change::Round => self.round += 1,
-            Change::Over => self.reopen(now),
+            Change::Over => self.reopen(self.limit.goal(), now),
         }
     }
     /// When to look again, if any wait: at the end of a pause or a rest, and
     /// after a second at most.
     pub fn alarm(&self, now: Instant) -> Option<Instant> {
-        let rests = self.line.iter().filter_map(|waiting| waiting.rested);
+        if self.due.is_empty() && self.early.is_empty() {
+            return None;
+        }
+        let rests = self.early.iter().map(|waiting| waiting.rested);
         let ends = rests.filter(|end| *end > now).chain(self.tries.paused(now));
-        let tick = self.limit.alarm(now);
-        (!self.line.is_empty()).then(|| ends.fold(tick, Instant::min))
+        Some(ends.fold(self.limit.alarm(now), Instant::min))
     }
     /// Whether none waits or is in flight.
+    #[cfg(test)]
     pub fn is_idle(&self) -> bool {
-        self.line.is_empty() && self.in_flight == 0
+        self.due.is_empty() && self.early.is_empty() && self.in_flight == 0
     }
 }
 
@@ -240,49 +282,71 @@ mod tests {
 
     const ROUND_TRIP: Duration = Duration::from_millis(25);
 
-    /// Send as many as may go at once. Returns each with its round, and whether
-    /// it went early.
-    fn send(apart: &mut Apart<u32>, now: Instant) -> Vec<(u32, u64, bool)> {
+    struct Sent {
+        request: u32,
+        early: bool,
+        round: u64,
+        at: Instant,
+    }
+
+    /// So many requests are in line, whose backoffs have ended. The service has
+    /// accepted others.
+    fn waiting(requests: u32, now: Instant) -> Apart<u32> {
+        let mut apart = Apart::new(4096, now);
+        apart.accepts(now);
+        (0..requests).for_each(|request| apart.push(request, 0, now, true, now));
+        apart
+    }
+    /// Send as many as may go at once.
+    fn send(apart: &mut Apart<u32>, now: Instant) -> Vec<Sent> {
         std::iter::from_fn(|| {
             let (request, early) = apart.next(now, |_| true)?;
-            Some((request, apart.sent(now), early))
+            Some(Sent {
+                request,
+                early,
+                round: apart.sent(now),
+                at: now,
+            })
         })
         .collect()
     }
-    fn answer(apart: &mut Apart<u32>, sent: (u32, u64, bool), refused: bool, now: Instant) {
+    fn answer(apart: &mut Apart<u32>, sent: &Sent, refused: bool, now: Instant) {
         apart.left();
-        if sent.2 {
+        if sent.early {
             apart.ended(Some(refused), 4096, now);
         }
-        apart.answered(refused, sent.1, ROUND_TRIP, || 0.5, now);
+        apart.answered(refused, sent.round, now - sent.at, || 0.5, now);
     }
-    /// Those in the line, whose backoffs have ended, while the service takes so
-    /// many of them at once. Returns how many it took and refused.
-    fn drain(apart: &mut Apart<u32>, accepts: usize, now: &mut Instant) -> (usize, usize) {
-        let sent = send(apart, *now);
-        let refused = sent.len().saturating_sub(accepts);
+    /// Refuse one, which is back in line at once.
+    fn refuse(apart: &mut Apart<u32>, sent: Sent, now: Instant) {
+        answer(apart, &sent, true, now);
+        apart.push(sent.request, 0, now, true, now);
+    }
+    /// The service takes so many of them at once. Returns how many it refused.
+    fn round(apart: &mut Apart<u32>, accepts: usize, now: &mut Instant) -> usize {
+        let mut sent = send(apart, *now);
+        let refused = sent.split_off(accepts.min(sent.len()));
         *now += ROUND_TRIP;
-        for (i, one) in sent.into_iter().enumerate() {
-            answer(apart, one, i >= accepts, *now);
-            if i >= accepts {
-                apart.push(one.0, 0, *now, true, *now);
-            }
+        for one in sent {
+            answer(apart, &one, false, *now);
+        }
+        let count = refused.len();
+        for one in refused {
+            refuse(apart, one, *now);
         }
         apart.tick(*now);
-        (accepts.min(refused + accepts), refused)
+        count
     }
 
     #[test]
     fn they_wait_in_line_for_a_limit_of_their_own() {
         let mut now = Instant::now();
-        let mut apart = Apart::new(4096, now);
-        (0..400).for_each(|request| apart.push(request, 0, now, true, now));
-        apart.accepts(now);
+        let mut apart = waiting(400, now);
         let (mut rounds, mut refused) = (0, 0);
         while !apart.is_idle() {
-            refused += drain(&mut apart, 4, &mut now).1;
+            refused += round(&mut apart, 4, &mut now);
             rounds += 1;
-            assert!(rounds < 200, "{} still wait", apart.line.len());
+            assert!(rounds < 200, "{} still wait", apart.due.len());
         }
         // The best is 100. All that went together at first were refused, and few
         // after that.
@@ -291,23 +355,33 @@ mod tests {
     }
 
     #[test]
+    fn the_limit_is_back_after_a_few_refusals_among_many_acceptances() {
+        let mut now = Instant::now();
+        let mut apart = waiting(1000, now);
+        apart.restart(8, now);
+        for accepts in [vec![8; 60], vec![2; 3], vec![8; 20]].concat() {
+            round(&mut apart, accepts, &mut now);
+        }
+        assert_eq!(send(&mut apart, now).len(), 8);
+    }
+
+    #[test]
     fn those_whose_backoff_has_ended_go_first() {
         let now = Instant::now();
-        let mut apart = Apart::new(4096, now);
+        let mut apart = waiting(0, now);
         for request in 1..=4 {
             apart.push(request, 0, now, request == 3, now);
         }
         apart.due(|request| *request == 2);
-        let went: Vec<_> = send(&mut apart, now)
-            .iter()
-            .map(|one| (one.0, one.2))
-            .collect();
-        assert_eq!(went, [(2, false), (3, false), (1, true), (4, true)]);
+        let sent = send(&mut apart, now);
+        let went: Vec<_> = sent.iter().map(|one| (one.request, one.early)).collect();
+        assert_eq!(went, [(3, false), (2, false), (1, true), (4, true)]);
         // Of the others only two may go at once.
         (5..9).for_each(|request| apart.push(request, 0, now, false, now));
-        assert_eq!(send(&mut apart, now), []);
-        apart.remove(|request| *request == 6);
-        assert_eq!(apart.line.len(), 3);
+        assert!(send(&mut apart, now).is_empty());
+        apart.push(9, 0, now, true, now);
+        apart.remove(|request| [6, 9].contains(request));
+        assert_eq!((apart.due.len(), apart.early.len()), (0, 3));
     }
 
     #[test]
@@ -315,17 +389,17 @@ mod tests {
         let now = Instant::now();
         let mut rests = Vec::new();
         for tries in 0..6 {
-            let mut apart = Apart::new(4096, now);
+            let mut apart = waiting(0, now);
             apart.push(tries, tries, now, false, now);
             let mut waits = (0..20_000).map(Duration::from_millis);
             let goes = |wait: &Duration| apart.next(now + *wait, |_| true).is_some();
             rests.push(waits.find(goes).unwrap().as_millis());
         }
         assert_eq!(rests, [0, 0, 100, 500, 2500, 12_500]);
-        let mut apart = Apart::new(4096, now);
+        let mut apart = waiting(0, now);
         // However often that was, it is still a time that can be told.
         apart.push(1000, 1000, now, false, now);
-        assert_eq!(apart.line[0].rested, Some(now + REST * u32::MAX));
+        assert_eq!(apart.early[0].rested, now + REST * u32::MAX);
         // Those that did so least often go first, once the service accepts
         // others.
         for tries in [4, 3, 2] {
@@ -338,37 +412,106 @@ mod tests {
         assert_eq!(apart.next(rested, |_| true), Some((3, true)));
     }
 
+    #[test]
+    fn late_answers_say_nothing_about_the_next_round() {
+        let mut now = Instant::now();
+        let mut apart = waiting(8, now);
+        let sent = send(&mut apart, now);
+        now += Duration::from_secs(1);
+        apart.tick(now);
+        for one in sent {
+            refuse(&mut apart, one, now);
+        }
+        assert_eq!(apart.limit.limit(), START);
+    }
+
     /// The service may refuse them for good, which has to end.
     #[test]
     fn the_limit_holds_none_back_after_a_minute_of_refusals() {
         let mut now = Instant::now();
-        let mut apart = Apart::new(4096, now);
-        apart.accepts(now);
+        let mut apart = waiting(100, now);
         let end = now + PATIENCE;
-        (0..100).for_each(|request| apart.push(request, 0, now, true, now));
         let mut refused = 0;
         while now < end - ROUND_TRIP {
-            refused += drain(&mut apart, 0, &mut now).1;
+            refused += round(&mut apart, 0, &mut now);
         }
         // One at a time, about once a second.
         assert!((50..250).contains(&refused), "{refused}");
-        assert!(send(&mut apart, now).len() <= 1);
-        assert!(send(&mut apart, end).len() >= 99);
-        // If one is accepted after all, it holds the others back again.
-        apart.answered(false, 0, ROUND_TRIP, || 0.5, end);
-        (0..9).for_each(|request| apart.push(request, 0, end, true, end));
-        assert_eq!(send(&mut apart, end), []);
+        let mut sent = send(&mut apart, now);
+        assert!(sent.len() <= 1);
+        // One whose backoff has not ended waits for that.
+        apart.push(100, 0, end, false, end);
+        sent.extend(send(&mut apart, end));
+        assert_eq!((sent.len(), apart.early.len()), (100, 1));
+        // If one is accepted after all, the limit holds the others back again.
+        answer(&mut apart, &sent.pop().unwrap(), false, end);
+        for one in sent {
+            refuse(&mut apart, one, end);
+        }
+        assert!(send(&mut apart, end).len() <= 1);
     }
 
-    /// If it refuses others as well, a limit does not help.
+    /// One in flight may have been accepted, unless it is refused after all.
     #[test]
-    fn the_limit_does_not_hold_while_first_tries_are_refused_as_well() {
+    fn the_minute_starts_again_for_as_long_as_one_is_in_flight() {
+        for late in [false, true] {
+            let mut now = Instant::now();
+            let mut apart = waiting(100, now);
+            for _ in 0..10 {
+                round(&mut apart, 0, &mut now);
+            }
+            now += Duration::from_secs(2);
+            let long = send(&mut apart, now).remove(0);
+            let mut refused = 0;
+            for _ in 0..100 {
+                now += Duration::from_secs(1);
+                apart.tick(now);
+                for one in send(&mut apart, now) {
+                    refuse(&mut apart, one, now);
+                    refused += 1;
+                }
+            }
+            // Those that go beside it are refused, and few do.
+            assert!(refused < 20, "{refused}");
+            answer(&mut apart, &long, late, now);
+            let others = send(&mut apart, now).len();
+            assert_eq!(others > 90, late, "{others}");
+        }
+    }
+
+    /// There may be none in line for a while, as each backs off.
+    #[test]
+    fn the_minute_goes_on_while_none_is_in_line() {
+        let start = Instant::now();
+        let mut apart = waiting(3, start);
+        let mut together = Vec::new();
+        for tens in 0..=6 {
+            let mut now = start + tens * Duration::from_secs(10);
+            let mut sent = send(&mut apart, now);
+            together.push(sent.len());
+            let mut refused = Vec::new();
+            while !sent.is_empty() {
+                for one in sent {
+                    answer(&mut apart, &one, true, now);
+                    refused.push(one.request);
+                }
+                now += Duration::from_secs(1);
+                sent = send(&mut apart, now);
+            }
+            for request in refused {
+                apart.push(request, 0, now, true, now);
+            }
+        }
+        assert_eq!(together, [3, 3, 1, 1, 1, 1, 3]);
+    }
+
+    /// If the service refuses others as well, a limit does not help.
+    #[test]
+    fn the_limit_does_not_hold_while_first_tries_are_refused_as_often() {
         let mut now = Instant::now();
-        let mut apart = Apart::new(4096, now);
-        apart.accepts(now);
-        (0..100).for_each(|request| apart.push(request, 0, now, true, now));
+        let mut apart = waiting(100, now);
         for _ in 0..10 {
-            drain(&mut apart, 0, &mut now);
+            round(&mut apart, 0, &mut now);
         }
         // One in five is refused, one in three, and one in five again.
         for (one_in, holds) in [(5, true), (3, false), (5, true)] {
@@ -376,9 +519,38 @@ mod tests {
             let sent = send(&mut apart, now);
             assert_eq!(sent.len() <= 1, holds, "{one_in}: {} went", sent.len());
             for one in sent {
-                answer(&mut apart, one, true, now);
-                apart.push(one.0, 0, now, true, now);
+                refuse(&mut apart, one, now);
             }
+        }
+    }
+
+    /// If enough of the keys are limited, many first tries are refused as well.
+    #[test]
+    fn the_limit_holds_once_they_are_refused_much_more_often() {
+        // So many times as many first tries are asked for as are refused, and so
+        // many times as many of these.
+        for (first, these, holds) in [(3, 1, true), (3, 3, false), (1, 1, false)] {
+            let mut now = Instant::now();
+            let mut apart = waiting(100, now);
+            let mut went = Vec::new();
+            for _ in 0..3 {
+                (0..100).for_each(|asked| apart.first_try(asked % first == 0));
+                let sent = send(&mut apart, now);
+                went.push(sent.len());
+                now += ROUND_TRIP;
+                for (asked, one) in sent.into_iter().enumerate() {
+                    if asked % these == 0 {
+                        refuse(&mut apart, one, now);
+                    } else {
+                        answer(&mut apart, &one, false, now);
+                        apart.push(one.request, 0, now, true, now);
+                    }
+                }
+            }
+            assert_eq!(went[0], 100);
+            // In an outage, or by chance, none of them waits.
+            assert_eq!(went[2] <= 1, holds, "{went:?}");
+            assert_eq!(went[2] == 100, !holds, "{went:?}");
         }
     }
 
@@ -389,16 +561,16 @@ mod tests {
         let mut apart = Apart::new(4096, now);
         (0..50).for_each(|request| apart.push(request, 1, now, true, now));
         for _ in 0..10 {
-            drain(&mut apart, 0, &mut now);
+            round(&mut apart, 0, &mut now);
         }
         assert_eq!(apart.limit.limit(), 1);
-        for waiting in &mut apart.line {
-            waiting.rested = Some(now);
+        for request in std::mem::take(&mut apart.due) {
+            apart.push(request, 1, now, false, now);
         }
         apart.accepts(now);
         assert_eq!(send(&mut apart, now).len(), 50);
         // Only the first one says so.
-        (0..50).for_each(|request| apart.push(request, 1, now, true, now));
+        (0..50).for_each(|request| apart.push(request, 1, now, false, now));
         let before = apart.limit.limit();
         apart.accepts(now);
         assert_eq!(apart.limit.limit(), before);
@@ -407,19 +579,27 @@ mod tests {
     #[test]
     fn a_new_batch_starts_afresh() {
         let mut now = Instant::now();
-        let mut apart = Apart::new(4096, now);
-        apart.accepts(now);
-        (0..100).for_each(|request| apart.push(request, 0, now, true, now));
+        let mut apart = waiting(100, now);
         for _ in 0..10 {
-            drain(&mut apart, 0, &mut now);
+            round(&mut apart, 0, &mut now);
         }
         now += Duration::from_secs(2);
         assert_eq!(send(&mut apart, now).len(), 1);
         (0..20).for_each(|_| apart.first_try(true));
+        // None may go early for now.
+        for _ in 0..5 {
+            apart.tries.sent();
+            apart.ended(Some(true), 4096, now);
+        }
         apart.restart(30, now);
-        assert_eq!((apart.chance, apart.accepts), (0.0, false));
+        assert_eq!((apart.first.refused, apart.accepts), (0.0, false));
+        assert!(apart.refused.is_none());
         // Those here stay, and the one in flight counts.
+        (100..110).for_each(|request| apart.push(request, 0, now, false, now));
         assert_eq!(send(&mut apart, now).len(), 29);
-        assert_eq!(apart.line.len(), 70);
+        assert_eq!(apart.due.len(), 70);
+        apart.restart(4096, now);
+        apart.due.clear();
+        assert_eq!(send(&mut apart, now).len(), START_EARLY);
     }
 }

@@ -410,15 +410,118 @@ async fn refused_early(budget: &Arc<Budget>, times: usize) -> Permit {
 
 #[tokio::test(start_paused = true)]
 async fn a_request_is_judged_apart_once_it_was_refused_three_times() {
-    let budget = new_budget(None, None);
-    budget.configure(8, 4096, false);
-    let mut apart = Vec::new();
-    for times in 1..5 {
-        let request = refused_early(&budget, times).await;
-        apart.push(request.turn.place.lock().unwrap().apart.is_some());
-        assert_eq!(budget.state.lock().unwrap().apart.is_idle(), times < 3);
+    let backoff = Duration::from_secs(5);
+    for early in [true, false] {
+        let budget = new_budget(None, None);
+        budget.configure(8, 4096, false);
+        let mut apart = Vec::new();
+        for times in 1..5 {
+            let request = budget.acquire().await;
+            for _ in 0..times {
+                answer(&request, 503);
+                if early {
+                    accept_another(&budget).await;
+                }
+                let start = Instant::now();
+                request.back_off(backoff).await;
+                assert_eq!(start.elapsed() < backoff, early);
+            }
+            apart.push(request.turn.place.lock().unwrap().apart.is_some());
+            assert_eq!(budget.state.lock().unwrap().apart.is_idle(), times < 3);
+        }
+        assert_eq!(apart, [false, false, true, true]);
     }
-    assert_eq!(apart, [false, false, true, true]);
+}
+
+/// So many requests that were refused time and again.
+async fn often_refused(budget: &Arc<Budget>, count: usize) -> Vec<Permit> {
+    let mut requests = Vec::new();
+    for _ in 0..count {
+        let request = budget.acquire().await;
+        request.turn.place.lock().unwrap().refusals = apart::OFTEN;
+        requests.push(request);
+    }
+    requests
+}
+
+/// The service goes on to refuse so many of them, for as long as the result is
+/// kept. Each backs off for a second then. Counts how often they are sent.
+async fn refuse_always(
+    budget: &Arc<Budget>,
+    count: usize,
+) -> (tokio::task::JoinSet<()>, Arc<AtomicUsize>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let mut requests = tokio::task::JoinSet::new();
+    for request in often_refused(budget, count).await {
+        let sent = sent.clone();
+        requests.spawn(async move {
+            loop {
+                sent.fetch_add(1, Relaxed);
+                tokio::time::sleep(ROUND_TRIP).await;
+                answer(&request, 503);
+                request.back_off(Duration::from_secs(1)).await;
+            }
+        });
+    }
+    (requests, sent)
+}
+
+/// While the service is down, nothing shows how many requests it would take.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_wait_in_line_during_an_outage() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let (_requests, sent) = refuse_always(&budget, 20).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    // They go together at first, and then about one each second.
+    let sent = sent.load(Relaxed);
+    assert!((40..100).contains(&sent), "{sent}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn others_go_early_while_requests_refused_time_and_again_wait_in_line() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let _others = accept_others(&budget);
+    let (_requests, sent) = refuse_always(&budget, 20).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for _ in 0..10 {
+        let start = Instant::now();
+        let request = budget.acquire().await;
+        answer(&request, 503);
+        request.back_off(Duration::from_secs(5)).await;
+        assert!(start.elapsed().as_secs() < 1, "{:?}", start.elapsed());
+        answer(&request, 200);
+    }
+    let sent = sent.load(Relaxed);
+    assert!(sent < 60, "{sent}");
+}
+
+/// Those in flight for long count as accepted, and others can go beside them.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_do_not_wait_for_long_ones_to_end() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let requests = often_refused(&budget, 10).await;
+    accept_another(&budget).await;
+    let start = Instant::now();
+    let mut waits = tokio::task::JoinSet::new();
+    for request in requests {
+        waits.spawn(async move {
+            for _ in 0..2 {
+                tokio::time::sleep(ROUND_TRIP).await;
+                answer(&request, 503);
+                request.back_off(Duration::from_secs(1)).await;
+            }
+            // From now on the service takes them all, each for a minute.
+            let waited = start.elapsed();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            answer(&request, 200);
+            waited
+        });
+    }
+    let last = waits.join_all().await.into_iter().max().unwrap();
+    assert!(last < Duration::from_secs(20), "{last:?}");
 }
 
 /// The limit can be back where it was long before a request has rested, and
