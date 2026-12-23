@@ -994,6 +994,13 @@ struct LocalAccount {
     home: String,
 }
 
+/// What `~` stands for in ssh's settings, or most likely so where a statically
+/// linked syq does not find the account.
+pub(crate) fn ssh_home() -> Option<PathBuf> {
+    let account = local_account().ok().map(|account| account.home.into());
+    account.or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
 fn local_account() -> Result<LocalAccount> {
     const MAX_ACCOUNT_BUFFER: usize = 1024 * 1024;
 

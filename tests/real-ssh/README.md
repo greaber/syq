@@ -42,11 +42,13 @@ scripts/test-real-ssh.py --skip-case 'shell completion'
 ```
 
 Shell functions that more than one case calls are defined before the first case
-in `scenarios.sh`. A case that needs this machine to receive as `@laptop` calls
-`receive_on_laptop`, or `receive_unattended` to have copies approved
-automatically. A few cases also build on files from earlier cases of their
-group: if a selected case fails before its own checks, add those. A subset is for
-iteration: run the whole suite when it is relevant to a change.
+in `scenarios.sh`. Four of them set up what earlier cases leave for later ones,
+such as this machine receiving as `@laptop`, an enrollment on the destination or
+connections kept open: `receive_on_laptop`, `continue_after_forward_copies`,
+`receive_unattended` and `continue_after_receiving`. A few cases also build on
+files from earlier cases of their group: if a selected case fails before its own
+checks, add those. A subset is for iteration: run the whole suite when it is
+relevant to a change.
 
 When you add a case, put it in the group it builds on. Start a new group with the
 line `# The cases from here on run in another lab.` when the case takes long, so

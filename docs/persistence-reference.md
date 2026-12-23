@@ -321,7 +321,7 @@ a name not already connected to that server account.
 
 `--pscope` refuses an `--rsh` command that sets up its own connection sharing,
 turns on debug output, or asks for agent, port, or tunnel forwarding, because
-syq keeps no connection open for such a command.
+a scope keeps no connection open for such a command.
 
 `persist off` on such a scope closes its connections and deletes its
 settings and remembered permissions; the path cannot be reused. On the default

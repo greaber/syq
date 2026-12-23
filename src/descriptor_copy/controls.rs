@@ -45,7 +45,9 @@ pub(crate) struct Controls {
     pub expected: super::check::Expected,
     pub settings: Settings,
     pub pipeline: usize,
+    /// The number of requests the user set, and the one the user capped.
     pub s3_requests: Option<usize>,
+    pub s3_request_limit: Option<usize>,
     pub s3_objects: usize,
     pub progress: Arc<Progress>,
     pub parent_progress: Option<Arc<Progress>>,
@@ -85,12 +87,14 @@ impl Controls {
                 let _ = progress.tuning_history.set(history);
             }
         }
+        let s3_request_limit = (args.transfer.resource_limits.as_ref()).and_then(|l| l.s3_requests);
         if args.verbose > 0 && !args.quiet {
             if let Some(options) = &args.storage.options {
+                use crate::s3::stream::{most_parts, part_size};
                 crate::output::diagnostic!(
                     "stream: one object, up to {} concurrent parts, {} bytes per part",
-                    options.concurrency,
-                    options.part_size
+                    most_parts(options),
+                    part_size(options)
                 );
             } else {
                 crate::output::diagnostic!(
@@ -116,16 +120,8 @@ impl Controls {
             expected: Default::default(),
             settings,
             pipeline: tuning.pipeline_depth(),
-            s3_requests: tuning
-                .s3_requests
-                .into_iter()
-                .chain(
-                    args.transfer
-                        .resource_limits
-                        .as_ref()
-                        .and_then(|l| l.s3_requests),
-                )
-                .min(),
+            s3_requests: tuning.s3_requests,
+            s3_request_limit,
             s3_objects: tuning.s3_object_workers.unwrap_or(32).min(
                 args.transfer
                     .resource_limits

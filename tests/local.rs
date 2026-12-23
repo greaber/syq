@@ -381,9 +381,11 @@ fn wait_for_child_output(mut child: std::process::Child, timeout: std::time::Dur
 
 /// The private directories syq left in `tmp`, a copy's `TMPDIR` without
 /// `XDG_RUNTIME_DIR`: its own `syq-*` directories, and the socket
-/// directories of copies in this account's `syq-UID`, which stays.
+/// directories of copies in this account's `syq-UID` and `syq-persist-UID`,
+/// which stay.
 fn private_temporary_leftovers(tmp: &Path) -> Vec<String> {
-    let account = format!("syq-{}", unsafe { libc::geteuid() });
+    let user = unsafe { libc::geteuid() };
+    let accounts = [format!("syq-{user}"), format!("syq-persist-{user}")];
     let names = |directory: &Path| -> Vec<String> {
         match fs::read_dir(directory) {
             Ok(entries) => entries
@@ -395,13 +397,15 @@ fn private_temporary_leftovers(tmp: &Path) -> Vec<String> {
     };
     let mut left: Vec<String> = names(tmp)
         .into_iter()
-        .filter(|name| name.starts_with("syq-") && *name != account)
+        .filter(|name| name.starts_with("syq-") && !accounts.contains(name))
         .collect();
-    left.extend(
-        names(&tmp.join(&account))
-            .into_iter()
-            .map(|name| format!("{account}/{name}")),
-    );
+    for account in &accounts {
+        left.extend(
+            names(&tmp.join(account))
+                .into_iter()
+                .map(|name| format!("{account}/{name}")),
+        );
+    }
     left
 }
 
@@ -1358,6 +1362,9 @@ mod hashing;
 #[path = "local/input_fds.rs"]
 mod input_fds;
 #[cfg(debug_assertions)]
+#[path = "local/kept_login.rs"]
+mod kept_login;
+#[cfg(debug_assertions)]
 #[path = "local/late_writes.rs"]
 mod late_writes;
 #[path = "local/local_copy_selection.rs"]
@@ -1399,6 +1406,8 @@ mod sparse;
 mod ssh_persistence;
 #[path = "local/tuning.rs"]
 mod tuning;
+#[path = "local/udp.rs"]
+mod udp;
 
 #[path = "local/mv.rs"]
 mod mv;

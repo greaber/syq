@@ -329,6 +329,7 @@ fn double_verbose_dry_run_reports_ssh_fallback_without_extra_connection() {
         .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
         .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
         .expect("run double-verbose dry-run with TCP fallback");
 

@@ -388,10 +388,7 @@ fn process_clock() -> u64 {
 
 enum EndpointSource {
     Local(Arc<Registry>),
-    Remote(
-        Arc<RemoteSample>,
-        Option<std::sync::Weak<std::net::TcpStream>>,
-    ),
+    Remote(Arc<RemoteSample>, Option<crate::conn::WatchedSocket>),
 }
 struct Endpoint {
     label: String,
@@ -807,13 +804,9 @@ impl Observations {
         &self,
         label: String,
         sample: Arc<RemoteSample>,
-        socket: Option<std::sync::Weak<std::net::TcpStream>>,
+        socket: Option<crate::conn::WatchedSocket>,
     ) {
-        let previous_tcp = socket
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .as_deref()
-            .and_then(crate::conn::tcp_socket_stats);
+        let previous_tcp = socket.as_ref().and_then(crate::conn::WatchedSocket::stats);
         self.endpoints.lock().unwrap().push(Endpoint {
             label,
             source: EndpointSource::Remote(sample, socket),
@@ -887,9 +880,7 @@ impl Observations {
                                 .map(|(at, _)| at.elapsed().as_millis() as u64),
                             socket
                                 .as_ref()
-                                .and_then(std::sync::Weak::upgrade)
-                                .as_deref()
-                                .and_then(crate::conn::tcp_socket_stats)
+                                .and_then(crate::conn::WatchedSocket::stats)
                                 .or_else(|| sample.final_tcp.lock().unwrap().clone()),
                         )
                     }

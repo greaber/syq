@@ -267,22 +267,110 @@ fn read(source: Option<RegisteredPath>, length: u32) -> Request {
     }
 }
 
+/// So it is for a restricted receiver: each scan is held to the grant.
 #[test]
-fn file_scans_require_an_ordinary_control_and_exact_regular_selections() {
+fn a_restricted_receiver_checks_each_of_several_scans() {
+    let dir = crate::test_support::tempdir().unwrap();
+    for path in ["target/one", "target/two", "outside"] {
+        fs::create_dir_all(dir.path().join(path)).unwrap();
+        fs::write(dir.path().join(path).join("file"), b"data").unwrap();
+    }
+    let authority = crate::restricted::tests::time_preserving_test_authority(dir.path());
+    let checker = Checker::Destination(Arc::new(authority));
+    let (client, server) = UnixStream::pair().unwrap();
+    let thread = std::thread::spawn(move || {
+        let session = checker.connection_session();
+        let result = serve(
+            server.try_clone().unwrap(),
+            server,
+            ServeSession {
+                over_ssh: true,
+                checker: Some(checker.clone()),
+                ..ServeSession::new(session.clone())
+            },
+        );
+        checker.end_connection(&session, true);
+        result
+    });
+    let mut control = Channel::new(client, thread);
+    let hello = control.request(Request::Hello {
+        compress: true,
+        debug: false,
+        token: Vec::new(),
+        role: ConnectionRole::Control,
+    });
+    assert!(matches!(hello, Response::HelloOk { .. }));
+    let path = |name: &str| dir.path().join(name).as_os_str().as_bytes().to_vec();
+    // How many entries are given and scans completed, and whether one is refused.
+    let mut answers = |names: &[&str]| {
+        let request = Request::Scans {
+            roots: names.iter().map(|name| (path(name), None)).collect(),
+            ignore: Vec::new(),
+            report_ignored: true,
+        };
+        control.writer.write_msg(&request).unwrap();
+        let (mut entries, mut done, mut refused) = (0, 0, false);
+        while done < names.len() && !refused {
+            match control.reader.read_msg().unwrap() {
+                Response::ScanBatch(batch) => entries += batch.len(),
+                Response::ScanDone => done += 1,
+                Response::Err(_) => refused = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        // Nothing of those after a refusal follows.
+        let paths = vec![path("target/one")];
+        let next = control.request(Request::PruneLookup { paths });
+        assert!(matches!(next, Response::Stats(found) if found[0].is_some()));
+        (entries, done, refused)
+    };
+    assert_eq!(answers(&["target/one", "target/two"]), (4, 2, false));
+    let some = ["target/one", "outside", "target/two"];
+    assert_eq!(answers(&some), (2, 1, true));
+    control.shutdown();
+}
+
+/// Several scans in one request are each held to what one alone is, and the
+/// first that fails ends them.
+#[test]
+fn several_scans_are_answered_in_turn_until_one_fails() {
     let dir = crate::test_support::tempdir().unwrap();
     let file = dir.path().join("file");
     fs::write(&file, b"data").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/other"), b"more").unwrap();
+    let scans = |sources: Vec<RegisteredPath>, ignore: &[&str]| Request::Scans {
+        roots: sources
+            .into_iter()
+            .map(|source| (b"source".to_vec(), Some(source)))
+            .collect(),
+        ignore: ignore.iter().map(ToString::to_string).collect(),
+        report_ignored: false,
+    };
+    let sizes = |response: Response| match response {
+        Response::ScanBatch(batch) => batch
+            .into_iter()
+            .map(|entry| (entry.path, entry.size))
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
     let policy = source_policy(&file);
-    let mut restricted = SourceServer::new(policy.clone());
-    let registered = restricted.register(registration(&policy));
-    let request = Request::ScanFiles(vec![registered[0].selection.clone()]);
+    let mut approved = SourceServer::new(policy.clone());
+    let registered = approved.register(registration(&policy));
+    let exact = registered[0].selection.clone();
+    let beneath = exact.join(b"extra").unwrap();
+    let request = scans(vec![exact.clone(), beneath, exact.clone()], &[]);
     assert!(request.control_only());
     assert!(!request.allowed_on_source_worker());
-    assert!(matches!(
-        restricted.control.request(request),
-        Response::Err(_)
-    ));
-    restricted.control.shutdown();
+    assert_eq!(sizes(approved.control.request(request)), [(vec![], 4)]);
+    let next = |control: &mut Channel| control.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(next(&mut approved.control), Response::ScanDone));
+    assert!(matches!(next(&mut approved.control), Response::Err(_)));
+    // Nothing of the third one follows.
+    let hashing = Request::ConfigureHashing(policy.hashing);
+    let answer = approved.control.request(hashing);
+    assert!(matches!(answer, Response::Ok), "{answer:?}");
+    approved.control.shutdown();
 
     let (client, server) = UnixStream::pair().unwrap();
     let thread = std::thread::spawn(move || {
@@ -308,31 +396,36 @@ fn file_scans_require_an_ordinary_control_and_exact_regular_selections() {
         panic!("source registration failed");
     };
     let exact = &roots[0].selection;
-    let directory = &roots[1].selection;
+    let sub = roots[1].selection.join(b"sub").unwrap();
     for rejected in [
         vec![],
-        vec![exact.clone(); MAX_FILE_SCANS + 1],
-        vec![directory.clone()],
-        vec![directory.join(b"file").unwrap()],
-        vec![exact.join(b"extra").unwrap()],
+        vec![exact.clone(); crate::descriptor_broker::MAX_SOURCE_ROOTS + 1],
     ] {
         assert!(matches!(
-            control.request(Request::ScanFiles(rejected)),
+            control.request(scans(rejected, &[])),
             Response::Err(_)
         ));
     }
-    // A later refusal neither loses the first result nor sends the third.
-    let files = vec![exact.clone(), directory.clone(), exact.clone()];
-    assert!(matches!(control.request(Request::ScanFiles(files)),
-        Response::ScanBatch(batch) if batch.len() == 1 && batch[0].path.is_empty() && batch[0].size == 4));
-    assert!(matches!(
-        control.reader.read_msg::<Response>().unwrap(),
-        Response::ScanDone
-    ));
-    assert!(matches!(
-        control.reader.read_msg::<Response>().unwrap(),
-        Response::Err(_)
-    ));
+    // One for the destination, which this session has none of.
+    let destination = Request::Scans {
+        roots: vec![(b"dst".to_vec(), None)],
+        ignore: vec![],
+        report_ignored: true,
+    };
+    assert!(matches!(control.request(destination), Response::Err(_)));
+    // A later refusal neither loses the first results nor sends the last one.
+    let gone = roots[1].selection.join(b"gone").unwrap();
+    let request = scans(
+        vec![exact.clone(), sub.clone(), gone, exact.clone()],
+        &["other"],
+    );
+    assert_eq!(sizes(control.request(request)), [(vec![], 4)]);
+    assert!(matches!(next(&mut control), Response::ScanDone));
+    let found = sizes(next(&mut control));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(matches!(next(&mut control), Response::ScanIgnoredCount(1)));
+    assert!(matches!(next(&mut control), Response::ScanDone));
+    assert!(matches!(next(&mut control), Response::Err(_)));
     assert!(matches!(
         control.request(Request::ConfigureHashing(crate::hashing::HashPolicy {
             algorithm: Default::default(),
