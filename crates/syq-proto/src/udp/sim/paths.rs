@@ -4,84 +4,202 @@
 //! `cargo test -p syq-proto --lib udp::sim::paths::report -- --ignored
 //! --nocapture`.
 
+use super::super::connection::Broken;
+use super::super::packet;
 use super::*;
 
 /// Requests and their replies, as workers copy small files: each connection
 /// sends its next request once the reply to the one before has arrived.
-/// Returns how many round trips the slowest connection's exchanges took.
+#[derive(Clone)]
+struct Exchanges {
+    megabits: f64,
+    connections: usize,
+    /// How many of the connections make only one.
+    idle: usize,
+    /// How many the others make, and how large their two parts are.
+    count: usize,
+    request: usize,
+    reply: usize,
+    loss: f64,
+    seed: u64,
+    /// From this time on nothing gets through that this end sends on the
+    /// connection with this id.
+    muted: Option<(Time, usize, u32)>,
+}
+
+/// What came of them.
+struct Exchanged {
+    time: Time,
+    /// The longest that no reply arrived.
+    pause: Time,
+    /// When a connection failed, at which end and why.
+    failures: Vec<(Time, usize, &'static str)>,
+}
+
+/// How many round trips the slowest connection's exchanges took.
 fn exchanges(count: usize, request: usize, reply: usize, loss: f64, seed: u64) -> f64 {
-    const CONNECTIONS: usize = 16;
-    let round_trip = 150 * MILLISECOND;
-    let mut links = [(); 2].map(|()| Link::new(500.0, round_trip / 2, 30 * MILLISECOND));
-    for link in &mut links {
-        link.loss = loss;
-    }
-    let mut rng = Rng::new(seed);
-    let mut engines = [
-        Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), 1472),
-        Engine::new(Side::Server, &[9; 32], 0, None, 1472),
-    ];
-    for id in 0..CONNECTIONS {
-        engines[0].open(0, id as u32 + 1);
-        engines[0].connection(id).write(vec![1; request]);
-    }
-    let sizes = [reply, request];
-    // For each end, the bytes that arrived on each connection.
-    let mut arrived = [[0usize; CONNECTIONS]; 2];
-    let mut slots = [0; CONNECTIONS];
-    let mut events: BinaryHeap<Reverse<Scheduled>> = BinaryHeap::new();
-    let mut order = 0;
-    let mut now = 0;
-    let mut out = Vec::new();
-    while arrived[0].iter().any(|bytes| *bytes < count * reply) {
-        for end in 0..2 {
-            while engines[end].transmit(now, &mut out).is_some() {
-                for datagram in out.chunks(engines[end].sent_segment()) {
-                    if let Some(at) = links[1 - end].send(now, datagram.len(), &mut rng) {
-                        order += 1;
-                        let event = Event::Datagram(1 - end, datagram.to_vec());
-                        events.push(Reverse(Scheduled(at, order, event)));
+    let exchanges = Exchanges {
+        megabits: 500.0,
+        connections: 16,
+        idle: 0,
+        count,
+        request,
+        reply,
+        loss,
+        seed,
+        muted: None,
+    };
+    let done = exchanges.run();
+    assert!(done.failures.is_empty());
+    done.time as f64 / Exchanges::ROUND_TRIP as f64
+}
+
+impl Exchanges {
+    const ROUND_TRIP: Time = 150 * MILLISECOND;
+
+    fn run(self) -> Exchanged {
+        let Self {
+            megabits,
+            connections,
+            idle,
+            count,
+            request,
+            reply,
+            loss,
+            seed,
+            muted,
+        } = self;
+        let round_trip = Self::ROUND_TRIP;
+        let mut links = [(); 2].map(|()| Link::new(megabits, round_trip / 2, 30 * MILLISECOND));
+        for link in &mut links {
+            link.loss = loss;
+        }
+        let mut rng = Rng::new(seed);
+        let mut engines = [
+            Engine::new(Side::Client, &[9; 32], 0, Some(round_trip), 1472),
+            Engine::new(Side::Server, &[9; 32], 0, None, 1472),
+        ];
+        for id in 0..connections {
+            engines[0].open(0, id as u32 + 1);
+            engines[0].connection(id).write(vec![1; request]);
+        }
+        let count = |id: usize| if id < connections - idle { count } else { 1 };
+        let sizes = [reply, request];
+        // For each end, the bytes that arrived on each connection.
+        let mut arrived = vec![vec![0usize; connections]; 2];
+        let mut slots = [vec![None; connections], vec![None; connections]];
+        let mut failed = vec![false; connections];
+        let mut failures = Vec::new();
+        let (mut replied, mut pause) = (0, 0);
+        let mut events: BinaryHeap<Reverse<Scheduled>> = BinaryHeap::new();
+        let mut order = 0;
+        let mut now = 0;
+        let mut out = Vec::new();
+        while (0..connections).any(|id| !failed[id] && arrived[0][id] < count(id) * reply) {
+            assert!(now < 1000 * SECOND, "no end in sight");
+            for end in 0..2 {
+                loop {
+                    let sent = engines[end].transmit(now, &mut out).is_some();
+                    if !sent {
+                        let Some((slot, Broken(reason))) = engines[end].take_failed().pop() else {
+                            break;
+                        };
+                        // As the reactor does.
+                        failures.push((now, end, reason));
+                        let id = slots[end].iter().position(|known| *known == Some(slot));
+                        failed[id.expect("a known connection")] = true;
+                        engines[end].reset(slot, &mut out);
+                        engines[end].close(slot);
+                    }
+                    for datagram in out.chunks(engines[end].sent_segment()) {
+                        let id = packet::header(datagram).expect("a header").0;
+                        if muted.is_some_and(|(from, by, muted)| {
+                            now >= from && (by, muted) == (end, id)
+                        }) {
+                            continue;
+                        }
+                        if let Some(at) = links[1 - end].send(now, datagram.len(), &mut rng) {
+                            order += 1;
+                            let event = Event::Datagram(1 - end, datagram.to_vec());
+                            events.push(Reverse(Scheduled(at, order, event)));
+                        }
+                    }
+                }
+                assert!(engines[end].deadline(now) > now, "end {end} at {now}");
+            }
+            let wake = engines[0].deadline(now).min(engines[1].deadline(now));
+            match events.peek() {
+                Some(Reverse(next)) if next.0 <= wake => now = next.0,
+                _ => {
+                    now = wake;
+                    continue;
+                }
+            }
+            let Some(Reverse(Scheduled(_, _, Event::Datagram(end, mut datagram)))) = events.pop()
+            else {
+                unreachable!("only datagrams are sent");
+            };
+            let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
+            let slot = match engines[end].receive(now, now, &mut datagram) {
+                Received::Ignored | Received::Probe(_) => continue,
+                Received::Known(slot) | Received::Opened(slot) => slot,
+            };
+            slots[end][id] = Some(slot);
+            let connection = engines[end].connection(slot);
+            while let Some(segment) = connection.take() {
+                if end == 0 {
+                    pause = pause.max(now - replied);
+                    replied = now;
+                }
+                let before = arrived[end][id] / sizes[end];
+                arrived[end][id] += segment.bytes().len();
+                let whole = arrived[end][id] / sizes[end];
+                // Each whole message calls for the next one.
+                for message in before..whole {
+                    if end == 1 || message + 1 < count(id) {
+                        connection.write(vec![1; sizes[1 - end]]);
                     }
                 }
             }
-            assert!(engines[end].take_failed().is_empty());
-            assert!(engines[end].deadline(now) > now, "end {end} at {now}");
+            let read = connection.taken();
+            connection.read_to(now, read);
         }
-        let wake = engines[0].deadline(now).min(engines[1].deadline(now));
-        match events.peek() {
-            Some(Reverse(next)) if next.0 <= wake => now = next.0,
-            _ => {
-                now = wake;
-                continue;
-            }
-        }
-        let Some(Reverse(Scheduled(_, _, Event::Datagram(end, mut datagram)))) = events.pop()
-        else {
-            unreachable!("only datagrams are sent");
-        };
-        let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
-        let slot = match engines[end].receive(now, now, &mut datagram) {
-            Received::Ignored | Received::Probe(_) => continue,
-            Received::Known(slot) => slot,
-            Received::Opened(slot) => {
-                slots[id] = slot;
-                slot
-            }
-        };
-        let connection = engines[end].connection(slot);
-        while let Some(segment) = connection.take() {
-            let before = arrived[end][id] / sizes[end];
-            arrived[end][id] += segment.bytes().len();
-            let whole = arrived[end][id] / sizes[end];
-            // Each whole message calls for the next one.
-            for message in before..whole {
-                if end == 1 || message + 1 < count {
-                    connection.write(vec![1; sizes[1 - end]]);
-                }
-            }
+        Exchanged {
+            time: now,
+            pause,
+            failures,
         }
     }
-    now as f64 / round_trip as f64
+}
+
+/// As when a router on the way forgets one connection in one direction. Both
+/// ends still hear something, though not that their own packets arrive.
+#[test]
+fn a_connection_muted_one_way_fails_and_leaves_the_path_to_others() {
+    let large = (20.0, 2 << 20, 40);
+    let small = (500.0, 20_000, 300);
+    let ways = [(0, large), (0, small), (1, large), (1, small)];
+    let cases = ways.into_iter().flat_map(|case| [(0, case), (1, case)]);
+    for (idle, (by, (megabits, reply, count))) in cases {
+        let exchanges = Exchanges {
+            megabits,
+            connections: 2,
+            idle,
+            count,
+            request: 200,
+            reply,
+            loss: 0.0,
+            seed: 1,
+            muted: Some((2 * SECOND, by, 1)),
+        };
+        let done = exchanges.run();
+        let ends: Vec<_> = done.failures.iter().map(|failure| failure.1).collect();
+        assert!(!ends.is_empty() && ends.len() <= 2, "{:?}", done.failures);
+        let first = done.failures[0].0;
+        assert!(first < 40 * SECOND, "{:?}", done.failures);
+        let pause = done.pause as f64 / 1e9;
+        assert!(idle > 0 || pause < 3.0, "{pause:.1} s");
+    }
 }
 
 #[test]
@@ -686,6 +804,7 @@ fn crowd(megabits: f64, times: (u64, u64), copies: u64, cubic: usize, bbr: usize
         cubic,
         bbr,
         time: 24 * SECOND,
+        counted: 12 * SECOND,
         seed: 1,
         trace: false,
     }
@@ -868,4 +987,36 @@ fn crowd_trace() {
         shares.copies,
         100.0 * shares.dropped
     );
+}
+
+/// A path that becomes much slower behind a buffer of `megabytes`, after ten
+/// seconds. Counts from two seconds later on.
+fn falls(from: f64, to: f64, megabytes: f64, round_trip: u64) -> Crowd {
+    let mut crowd = crowd(from, (round_trip, 1), 1, 0, 0);
+    crowd.there.queue = megabytes * 1e6;
+    crowd.there.rates.push((10 * SECOND, to * 125_000.0));
+    crowd.time = 70 * SECOND;
+    crowd.counted = 12 * SECOND;
+    crowd
+}
+
+/// Old measurements must not count for long behind a queue that takes seconds
+/// to empty.
+#[test]
+fn a_path_that_becomes_much_slower_is_not_flooded() {
+    let cases = [
+        (500.0, 10.0, 8.0, 60),
+        (500.0, 1.0, 4.0, 150),
+        (500.0, 5.0, 8.0, 150),
+        (100.0, 1.0, 4.0, 150),
+        (100.0, 10.0, 1.0, 150),
+    ];
+    let crowds =
+        cases.map(|(from, to, megabytes, round_trip)| falls(from, to, megabytes, round_trip));
+    for (case, shares) in cases.iter().zip(share_all(crowds.into())) {
+        let dropped = shares.dropped * shares.offered / 8.0 * 58.0;
+        assert!(dropped < 20.0, "{case:?}: {dropped:.0} MB dropped");
+        let used = shares.copies[0] / case.1;
+        assert!(used > 0.6, "{case:?}: {used:.2} of the path");
+    }
 }

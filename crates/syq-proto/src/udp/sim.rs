@@ -693,12 +693,14 @@ struct Crowd {
     cubic: usize,
     bbr: usize,
     time: Time,
+    /// From when on it counts what happens.
+    counted: Time,
     seed: u64,
     /// Print what the copies are doing every twentieth of a second.
     trace: bool,
 }
 
-/// What came of the second half of the time, in megabits a second.
+/// What came of the time that counts, in megabits a second.
 #[derive(Debug)]
 struct Shares {
     copies: Vec<f64>,
@@ -722,6 +724,7 @@ impl Crowd {
             cubic,
             bbr,
             time,
+            counted,
             seed,
             trace,
         } = self;
@@ -751,7 +754,7 @@ impl Crowd {
         let mut order = 0;
         let mut now = 0;
         let mut out = Vec::new();
-        let mut half = None;
+        let mut before = None;
         let mut traced = 0;
         while now < time {
             if trace && now >= traced {
@@ -760,12 +763,12 @@ impl Crowd {
                     println!("{:6.2}s {}", now as f64 / 1e9, ends[0].path().describe());
                 }
             }
-            if half.is_none() && now >= time / 2 {
+            if before.is_none() && now >= counted {
                 let tcp = cubic.iter().map(|flow| flow.delivered).sum::<u64>();
                 let other = bbr.iter().map(|flow| flow.delivered).sum::<u64>();
                 let link = &links[1];
                 let so_far = (link.offered, link.overflowed, link.waited);
-                half = Some((delivered.clone(), tcp, other, so_far));
+                before = Some((delivered.clone(), tcp, other, so_far));
             }
             for (copy, ends) in engines.iter_mut().enumerate() {
                 if now < copies[copy] {
@@ -855,8 +858,8 @@ impl Crowd {
                 }
             }
         }
-        let (before, tcp, other, (offered, overflowed, waited)) = half.expect("half of the time");
-        let megabits = |bytes: f64| bytes * 8.0 / 1e6 / ((time - time / 2) as f64 / SECOND as f64);
+        let (before, tcp, other, (offered, overflowed, waited)) = before.expect("time that counts");
+        let megabits = |bytes: f64| bytes * 8.0 / 1e6 / ((time - counted) as f64 / SECOND as f64);
         let link = &links[1];
         let packets = (link.offered - offered) as f64;
         let after = cubic.iter().map(|flow| flow.delivered).sum::<u64>();

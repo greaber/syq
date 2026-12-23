@@ -55,7 +55,9 @@ const UP_GAINS: std::ops::RangeInclusive<f64> = 1.1..=2.0;
 const FAIR_STEP: f64 = 16.0 * PACKET as f64;
 /// Round trips at the measured rate between looking for more.
 const CRUISE_ROUNDS: u64 = 6;
-/// Round trips a rate measurement counts for.
+/// Round trips a rate measurement counts for. While packets queue, that is
+/// round trips without the queue: when a path becomes much slower, its queue
+/// can make each of them last for seconds.
 const RATE_ROUNDS: u64 = 10;
 /// Loss beyond what the path always loses that means it is overfull.
 const LOSS_MARGIN: f64 = 0.02;
@@ -86,7 +88,7 @@ const MAX_QUANTUM: u64 = 65_000;
 const PACKET: u64 = 1500;
 /// Never have more than this in flight, which bounds the memory it takes:
 /// 10 Gbit/s for a fifth of a second.
-const MOST_IN_FLIGHT: u64 = 256 << 20;
+pub(super) const MOST_IN_FLIGHT: u64 = 256 << 20;
 const SENSING_BURST: u64 = 16 * PACKET;
 
 /// How many packets the usual share of lost ones is taken over.
@@ -130,8 +132,9 @@ enum Phase {
     Up { began: Time },
     /// Waiting to see how the packets sent between these times fared.
     Settle { began: Time, ended: Time },
-    /// Keeping little in flight to see the round trip without a queue.
-    Look { until: Time, shortest: Time },
+    /// Keeping little in flight to see the round trip without a queue: until
+    /// then, once no more than that is.
+    Look { until: Option<Time>, shortest: Time },
 }
 
 pub(super) struct Controller {
@@ -186,7 +189,6 @@ pub(super) struct Controller {
     round: u64,
     round_began: Time,
     round_starved: bool,
-    latest_rate: f64,
     /// What had been delivered when the round began, and how fast data
     /// arrived in the last two.
     round_delivered: u64,
@@ -305,7 +307,6 @@ impl Controller {
             round: 0,
             round_began: now,
             round_starved: false,
-            latest_rate: 0.0,
             round_delivered: 0,
             round_rates: [0.0; 2],
             tallies: VecDeque::from([Tally::new(now, TallyKind::Other)]),
@@ -339,6 +340,12 @@ impl Controller {
 
     pub(super) fn round_trip(&self) -> Time {
         self.round_trip
+    }
+
+    /// The usual and the shortest round trip, if one was ever measured.
+    pub(super) fn known_round_trips(&self) -> Option<(Time, Time)> {
+        self.measured_round_trip
+            .then_some((self.round_trip, self.min_round_trip))
     }
 
     pub(super) fn round_trip_deviation(&self) -> Time {
@@ -744,7 +751,11 @@ impl Controller {
         if self.trip.queue() <= self.small_queue() {
             self.queued_since = None;
         } else {
-            self.queued_since.get_or_insert(now);
+            let since = *self.queued_since.get_or_insert(now);
+            let while_queued = now.saturating_sub(RATE_ROUNDS * self.min_round_trip);
+            if since <= while_queued {
+                self.rates.expire_before(while_queued);
+            }
         }
         self.advance(now, &newest);
     }
@@ -756,7 +767,7 @@ impl Controller {
         self.outage_over = now;
         let half = self.measured_rate() / 2.0;
         self.rates = MaxRate::default();
-        self.rates.add(self.round, half);
+        self.rates.add(self.round, now, half);
         self.ceiling = f64::INFINITY;
         self.bursts = Bursts::default();
         self.full_rate = 0.0;
@@ -797,12 +808,11 @@ impl Controller {
         }
         let bytes = self.delivered - newest.delivered;
         let rate = bytes as f64 * SECOND as f64 / interval as f64;
-        self.latest_rate = rate;
         // With too little to send, less than the path carries arrives.
         if newest.starved && rate <= self.rates.max() {
             return;
         }
-        self.rates.add(self.round, rate);
+        self.rates.add(self.round, now, rate);
         if self.sent_in_up(newest) {
             self.up_best = self.up_best.max(rate);
         }
@@ -819,7 +829,7 @@ impl Controller {
         // another for the rate over a whole one.
         let window = (self.min_round_trip / 8).clamp(5 * MILLISECOND, 25 * MILLISECOND);
         if let Some(rate) = self.arrivals.add(self.arrived_at, self.delivered, window) {
-            self.rates.add(self.round, rate);
+            self.rates.add(self.round, self.latest, rate);
         }
     }
 
@@ -1015,13 +1025,19 @@ impl Controller {
                     self.judge_up(now);
                 }
             }
-            Phase::Look { until, shortest } => {
-                if now >= until && shortest != Time::MAX {
+            Phase::Look { until, shortest } => match until {
+                None if self.inflight <= self.cap() => {
+                    let until = Some(now + LOOK_TIME.max(self.round_trip));
+                    let shortest = Time::MAX;
+                    self.phase = Phase::Look { until, shortest };
+                }
+                Some(until) if now >= until && shortest != Time::MAX => {
                     self.min_round_trip = shortest;
                     self.near_shortest_at = now;
                     self.cruise(now);
                 }
-            }
+                _ => {}
+            },
         }
     }
 
@@ -1038,7 +1054,7 @@ impl Controller {
         self.enter(
             now,
             Phase::Look {
-                until: now + LOOK_TIME.max(self.round_trip),
+                until: None,
                 shortest: Time::MAX,
             },
         );
@@ -1218,16 +1234,17 @@ impl Loss {
     }
 }
 
-/// The highest of the rates measured over the last rounds.
+/// The highest of the rates measured over the last rounds, and lower ones
+/// measured since.
 #[derive(Default)]
-struct MaxRate(VecDeque<(u64, f64)>);
+struct MaxRate(VecDeque<(u64, Time, f64)>);
 
 impl MaxRate {
-    fn add(&mut self, round: u64, rate: f64) {
-        while self.0.back().is_some_and(|last| last.1 <= rate) {
+    fn add(&mut self, round: u64, at: Time, rate: f64) {
+        while self.0.back().is_some_and(|last| last.2 <= rate) {
             self.0.pop_back();
         }
-        self.0.push_back((round, rate));
+        self.0.push_back((round, at, rate));
     }
 
     fn expire(&mut self, round: u64) {
@@ -1236,32 +1253,41 @@ impl MaxRate {
         }
     }
 
+    fn expire_before(&mut self, time: Time) {
+        while self.0.len() > 1 && self.0[0].1 < time {
+            self.0.pop_front();
+        }
+    }
+
     fn max(&self) -> f64 {
-        self.0.front().map_or(0.0, |first| first.1)
+        self.0.front().map_or(0.0, |first| first.2)
     }
 }
 
 /// How fast bursts arrived.
 #[derive(Default)]
-struct Bursts(VecDeque<f64>);
+struct Bursts {
+    recent: VecDeque<f64>,
+    rate: Option<f64>,
+}
 
 impl Bursts {
     fn add(&mut self, rate: f64) {
-        if self.0.len() == 31 {
-            self.0.pop_front();
+        if self.recent.len() == 31 {
+            self.recent.pop_front();
         }
-        self.0.push_back(rate);
+        self.recent.push_back(rate);
+        if self.recent.len() >= 3 {
+            let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
+            sorted.sort_by(f64::total_cmp);
+            self.rate = Some(sorted[sorted.len() / 3]);
+        }
     }
 
     /// What most of them exceeded, once there are enough to tell. Packets that
     /// were held up and then released together make some look too fast.
     fn rate(&self) -> Option<f64> {
-        if self.0.len() < 3 {
-            return None;
-        }
-        let mut sorted: Vec<f64> = self.0.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        Some(sorted[sorted.len() / 3])
+        self.rate
     }
 }
 

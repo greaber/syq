@@ -31,6 +31,8 @@ const DOUBT: Time = if cfg!(test) {
 };
 /// How often to check whether to stop when nothing else happens.
 const CHECK: Time = 50 * MILLISECOND;
+/// A server that nobody has asked for anything after this long is not needed.
+const UNASKED: Time = 30 * SECOND;
 
 /// A reactor asks for help when it had less than one part in `SPARE_TIME` of
 /// the last `WATCH_TIME` left.
@@ -51,6 +53,8 @@ pub(super) struct Accepting {
     /// Takes a new connection, or returns false when there are too many.
     pub(super) accept: Box<dyn FnMut(Stream) -> bool + Send>,
     pub(super) stopped: Box<dyn Fn() -> bool + Send>,
+    /// Since when it waits for a client's first packet.
+    pub(super) unasked_since: Option<Time>,
 }
 
 struct Entry {
@@ -236,11 +240,11 @@ impl Reactor {
     }
 
     fn stopped(&self) -> bool {
-        self.mailbox.stopped.load(Ordering::SeqCst)
-            || self
-                .accepting
-                .as_ref()
-                .is_some_and(|accepting| (accepting.stopped)())
+        let over = |accepting: &Accepting| {
+            let unasked = accepting.unasked_since;
+            (accepting.stopped)() || unasked.is_some_and(|since| now() > since + UNASKED)
+        };
+        self.mailbox.stopped.load(Ordering::SeqCst) || self.accepting.as_ref().is_some_and(over)
     }
 
     // Other threads.
@@ -341,7 +345,8 @@ impl Reactor {
             // What it left unread must not hold up the sender.
             state.read = connection.taken();
         }
-        if state.read > state.reported {
+        let read = state.read > state.reported;
+        if read {
             state.reported = state.read;
             connection.read_to(now, state.read);
         }
@@ -359,6 +364,9 @@ impl Reactor {
             entry.finished_at.get_or_insert(now);
         }
         drop(state);
+        if read {
+            self.engine.note_unread();
+        }
         self.report(slot);
     }
 
@@ -371,9 +379,10 @@ impl Reactor {
         let (rate, report) = {
             let path = self.engine.path();
             let rate = path.rate();
+            let (round_trip, shortest_round_trip) = path.known_round_trips().unwrap_or_default();
             let report = Report {
-                round_trip: path.round_trip(),
-                shortest_round_trip: path.min_round_trip(),
+                round_trip,
+                shortest_round_trip,
                 rate: rate as u64,
                 ..Report::default()
             };
@@ -464,6 +473,7 @@ impl Reactor {
                 }
             })
             .map(|_| ());
+        let asked = !(replies.is_empty() && opened.is_empty());
         for (reply, from) in replies {
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
@@ -471,6 +481,9 @@ impl Reactor {
             if error.kind() == io::ErrorKind::ConnectionRefused {
                 self.engine.connection(slot).refused(now());
             }
+        }
+        if let Some(accepting) = self.accepting.as_mut().filter(|_| asked) {
+            accepting.unasked_since = None;
         }
         for (slot, from) in opened {
             self.accept(slot, listener, from);
@@ -598,13 +611,16 @@ impl Reactor {
         if self.unsent.is_some_and(|(unsent, _)| unsent == slot) {
             self.unsent = None;
         }
-        let mut packet = Vec::new();
-        self.engine.close(slot, reset.then_some(&mut packet));
         if reset {
-            std::mem::swap(&mut self.packets, &mut packet);
-            let _ = self.send_packets(slot, 0);
-            std::mem::swap(&mut self.packets, &mut packet);
+            let others = std::mem::take(&mut self.packets);
+            // Nobody confirms it, and it can get lost.
+            for _ in 0..3 {
+                self.engine.reset(slot, &mut self.packets);
+                let _ = self.send_packets(slot, 0);
+            }
+            self.packets = others;
         }
+        self.engine.close(slot);
         if let Some(entry) = self.entries[slot].take() {
             self.slots.remove(&entry.shared.id);
             entry.shared.fail(io::ErrorKind::ConnectionReset, CLOSED);
@@ -711,4 +727,27 @@ fn spawn(
         .name("syq-udp".into())
         .spawn(move || reactor.run())?;
     Ok(mailbox)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_nobody_asks_stops() {
+        let stopped = |unasked_since| {
+            let accepting = Accepting {
+                listeners: Vec::new(),
+                accept: Box::new(|_| true),
+                stopped: Box::new(|| false),
+                unasked_since,
+            };
+            let engine = Engine::new(Side::Server, &[1; 32], now(), None, 1200);
+            let mailbox = Mailbox::new().unwrap();
+            Reactor::new(engine, mailbox, Some(accepting), None).stopped()
+        };
+        assert!(stopped(Some(now() - UNASKED - 1)));
+        assert!(!stopped(Some(now())));
+        assert!(!stopped(None));
+    }
 }

@@ -199,17 +199,28 @@ pub(super) fn is_full(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOBUFS)
 }
 
+/// Whether the system can split one large buffer into packets itself. Linux
+/// before 4.18 cannot, and ignores being asked to with the buffer.
+#[cfg(target_os = "linux")]
+fn splits_bursts(socket: &UdpSocket) -> bool {
+    // Zero is what it is to begin with.
+    set_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT, 0).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn splits_bursts(_socket: &UdpSocket) -> bool {
+    false
+}
+
 /// Sends packets of `segment` bytes each, the last maybe shorter.
 pub(super) struct Sender {
-    /// The system splits one large buffer into packets itself.
-    offload: bool,
+    /// Whether the system splits them, once that is known.
+    offload: Option<bool>,
 }
 
 impl Sender {
     pub(super) fn new() -> Self {
-        Self {
-            offload: cfg!(target_os = "linux"),
-        }
+        Self { offload: None }
     }
 
     /// Send as much of `packets` as there is room for, to `to` unless the
@@ -222,16 +233,17 @@ impl Sender {
         packets: &[u8],
         segment: usize,
     ) -> io::Result<usize> {
-        if self.offload && packets.len() > segment {
+        let several = packets.len() > segment;
+        if several && *self.offload.get_or_insert_with(|| splits_bursts(socket)) {
             match send_message(socket, to, packets, Some(segment)) {
-                // The network device or an old kernel cannot do it.
+                // The network device cannot do it.
                 Err(error)
                     if matches!(
                         error.raw_os_error(),
-                        Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+                        Some(libc::EIO | libc::EINVAL | libc::EOPNOTSUPP)
                     ) =>
                 {
-                    self.offload = false;
+                    self.offload = Some(false);
                 }
                 result => return result.map(|()| packets.len()),
             }
@@ -680,13 +692,17 @@ mod tests {
             };
             let client = connected(server.local_addr().unwrap()).unwrap();
             let burst: Vec<u8> = (0..40 * 1200 + 77).map(|at| (at / 1200) as u8).collect();
-            let sent = Sender::new().send(&client, None, &burst, 1200).unwrap();
-            assert_eq!(sent, burst.len());
-            let packets = receive_all(&mut Receiver::new(), &server, burst.len());
-            assert_eq!(packets.len(), 41);
-            for (index, packet) in packets.iter().enumerate() {
-                assert_eq!(packet.len(), if index == 40 { 77 } else { 1200 });
-                assert!(packet.iter().all(|byte| *byte == index as u8));
+            // Whether or not the system helps with that.
+            for offload in [None, Some(false)] {
+                let mut sender = Sender { offload };
+                let sent = sender.send(&client, None, &burst, 1200).unwrap();
+                assert_eq!(sent, burst.len());
+                let packets = receive_all(&mut Receiver::new(), &server, burst.len());
+                assert_eq!(packets.len(), 41);
+                for (index, packet) in packets.iter().enumerate() {
+                    assert_eq!(packet.len(), if index == 40 { 77 } else { 1200 });
+                    assert!(packet.iter().all(|byte| *byte == index as u8));
+                }
             }
         }
     }

@@ -17,7 +17,8 @@ const PIECE: usize = 64 << 10;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Report {
     pub counters: Counters,
-    /// The round trip now and the shortest one, in nanoseconds.
+    /// The round trip now and the shortest one, in nanoseconds. Zero while
+    /// this end has not measured any.
     pub round_trip: u64,
     pub shortest_round_trip: u64,
     /// Bytes per second all connections to this peer send together.

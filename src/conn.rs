@@ -1236,7 +1236,10 @@ impl RemoteConn {
     /// Note that `error` ended this connection.
     fn lost(&mut self, error: &anyhow::Error) {
         self.dead = true;
-        if let Some(udp) = &self.udp {
+        // Stopping the copy cuts its connections short as well.
+        let stop = self.transport_stop.as_ref();
+        let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
+        if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
             udp.connection_failed(error);
         }
     }
@@ -2478,6 +2481,13 @@ pub(crate) struct TransportPacing {
     pub(crate) remote_sender: bool,
     pub(crate) source_budget: Option<crate::descriptor_broker::DescriptorTicket>,
     pub(crate) scheduler: std::sync::Weak<crate::sched::Sched>,
+}
+
+impl TransportPacing {
+    /// Whether the copy has been stopped.
+    fn is_over(&self) -> bool {
+        self.scheduler.upgrade().is_none_or(|s| s.is_aborted())
+    }
 }
 
 impl std::fmt::Debug for TransportPacing {
@@ -4349,7 +4359,7 @@ fn probe_candidates(
         let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
         Some((listener, probes))
     });
-    let unanswered = probe_resolved(&mut candidates, &resolved, wait)?;
+    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait)?;
     let udp = udp.and_then(|(listener, probes)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
@@ -4358,6 +4368,7 @@ fn probe_candidates(
         let addresses: Vec<SocketAddr> = chosen
             .filter(|(candidate, _)| candidate.selected)
             .flat_map(|(_, addresses)| addresses)
+            .filter(|address| accepted.contains(address))
             .collect();
         (!addresses.is_empty()).then(|| UdpRoute::new(listener, probes, addresses))
     });
@@ -4473,7 +4484,7 @@ fn probe_reachable_with(
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
     let resolved = resolve_candidates(candidates, port, wait, resolve)?;
-    probe_resolved(candidates, &resolved, wait)
+    Ok(probe_resolved(candidates, &resolved, wait)?.0)
 }
 
 /// The socket addresses of each candidate, looking names up with `resolve`.
@@ -4531,12 +4542,12 @@ fn resolve_candidates(
 /// Concurrently probe which candidates accept a TCP connection at one of
 /// their `resolved` addresses within `wait`, preserving the server's priority
 /// order. Used once per endpoint. Returns whether some address gave no answer
-/// at all.
+/// at all, and which ones accepted a connection by the time that settled it.
 fn probe_resolved(
     candidates: &mut [TcpCandidate],
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
-) -> Result<bool> {
+) -> Result<(bool, Vec<SocketAddr>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
     // for every candidate that led there.
@@ -4558,14 +4569,19 @@ fn probe_resolved(
         }
     }
 
+    let accepted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (tx, rx) = std::sync::mpsc::channel();
     for (t, (addr, _)) in targets.iter().enumerate() {
         let tx = tx.clone();
         let addr = *addr;
+        let accepted = accepted.clone();
         std::thread::Builder::new()
             .spawn(move || {
                 let answer = match TcpStream::connect_timeout(&addr, wait) {
-                    Ok(_) => ProbeAnswer::Accepted,
+                    Ok(_) => {
+                        accepted.lock().unwrap().push(addr);
+                        ProbeAnswer::Accepted
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                         ProbeAnswer::NoAnswer
                     }
@@ -4578,13 +4594,15 @@ fn probe_resolved(
     }
     drop(tx);
 
-    Ok(collect_probe_results(
+    let unanswered = collect_probe_results(
         candidates,
         &targets,
         remaining,
         rx,
         std::time::Instant::now() + wait + TCP_PROBE_COLLECTION,
-    ))
+    );
+    let accepted = accepted.lock().unwrap().clone();
+    Ok((unanswered, accepted))
 }
 
 /// Note which advertised addresses the SSH target name resolved to, and

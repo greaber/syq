@@ -28,6 +28,8 @@ pub(super) struct RequestedUdp {
 /// Where a UDP listener is, and the secret it shares with this copy.
 pub(super) struct UdpListener {
     port: u16,
+    /// Those it could have had.
+    ports: (u16, u16),
     secret: Vec<u8>,
     /// A round trip over the control connection. One over the network alone
     /// takes no longer.
@@ -88,6 +90,8 @@ enum Choice {
     Open(udp::Probes),
     /// The first connection makes the client.
     Udp(udp::Route, Option<Arc<udp::Client>>),
+    /// It answers, but over a short path.
+    Near(udp::Route),
     Tcp,
 }
 
@@ -97,8 +101,8 @@ enum Trouble {
 }
 
 impl UdpRoute {
-    /// A route to the first of `addresses` that answers `probes`. They are
-    /// where TCP connections would go.
+    /// A route to the first of `addresses` that answers `probes`. They all
+    /// accept TCP connections.
     pub(super) fn new(
         listener: UdpListener,
         probes: udp::Probes,
@@ -134,7 +138,7 @@ impl UdpRoute {
         *choice = match probes.first(&listening, deadline) {
             Some(route) if self.is_long(route.round_trip) => Choice::Udp(route, None),
             // SSH takes longer, over a detour or because the server is busy.
-            Some(_) => Choice::Tcp,
+            Some(route) => Choice::Near(route),
             None if last => {
                 *self.unsaid.lock().unwrap() = Some(Trouble::NoAnswer);
                 Choice::Tcp
@@ -151,13 +155,18 @@ impl UdpRoute {
     pub(crate) fn describe(&self) -> String {
         self.choose(Instant::now(), false);
         let port = self.listener.port;
+        let answered = |route: &udp::Route| {
+            let milliseconds = route.round_trip.as_secs_f64() * 1000.0;
+            format!("UDP {}: answered in {milliseconds:.1} ms", route.address)
+        };
         match &*self.choice.lock().unwrap() {
             Choice::Open(_) => format!("UDP port {port}: no answer yet"),
-            Choice::Udp(route, _) => {
-                let milliseconds = route.round_trip.as_secs_f64() * 1000.0;
-                format!("UDP {}: answered in {milliseconds:.1} ms", route.address)
+            Choice::Udp(route, _) => answered(route),
+            Choice::Near(route) => {
+                let shortest = self.listener.shortest.as_millis();
+                format!("{}; used from {shortest} ms on", answered(route))
             }
-            Choice::Tcp => format!("UDP port {port}: not used"),
+            Choice::Tcp => format!("UDP port {port}: no answer"),
         }
     }
 
@@ -202,11 +211,7 @@ impl UdpRoute {
 
     /// Use TCP from now on after `error` ended a connection.
     pub(super) fn connection_failed(&self, error: &anyhow::Error) {
-        // Stopping the copy cuts its connections short as well.
-        let cancelled = error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionAborted);
-        if !cancelled && !self.failed.swap(true, Ordering::Relaxed) {
+        if !self.failed.swap(true, Ordering::Relaxed) {
             *self.unsaid.lock().unwrap() = Some(Trouble::Lost(format!("{error:#}")));
         }
     }
@@ -234,14 +239,14 @@ impl UdpRoute {
                 // SSH can be slow to answer from nearby as well.
                 let round_trip = tcp_socket_stats(stream).and_then(|stats| stats.rtt_us);
                 let round_trip = round_trip.map_or(self.listener.round_trip, Duration::from_micros);
-                let port = self.listener.port;
                 if loss_slows(sender.as_deref()) && self.is_long(round_trip) {
+                    let (low, high) = self.listener.ports;
                     let option = self.listener.no_udp_option;
                     crate::output::diagnostic!(
-                        "syq: {label}: no answer over UDP on port {port}; sending file data over TCP instead, which can be slower over this distance. Let UDP through firewalls as you do TCP, or skip trying it with {option}"
+                        "syq: {label}: no answer over UDP; sending file data over TCP instead, which can be slower over this distance. Let UDP ports {low}-{high} through firewalls as you do TCP, or skip trying it with {option}"
                     );
                 } else if debug {
-                    crate::output::diagnostic!("syq: {label}: no answer over UDP on port {port}");
+                    crate::output::diagnostic!("syq: {label}: no answer over UDP");
                 }
             }
         }
@@ -321,6 +326,7 @@ impl RemoteSpec {
                 );
                 Ok(Some(UdpListener {
                     port,
+                    ports,
                     secret,
                     round_trip,
                     shortest: if forced() {
@@ -359,10 +365,11 @@ impl RemoteSpec {
         };
         match self.connect_udp(info, udp, &client, route.address, compress, role.clone()) {
             Ok(conn) => Ok(Some(conn)),
-            // These would fail over TCP too.
+            // These would fail over TCP too, or the copy was stopped.
             Err(error)
                 if is_worker_initialization_error(&error)
-                    || crate::resources::exhausted(&error) =>
+                    || crate::resources::exhausted(&error)
+                    || info.pacing.as_ref().is_some_and(TransportPacing::is_over) =>
             {
                 Err(error)
             }
@@ -451,6 +458,7 @@ mod tests {
         fn listener(&self, round_trip: u64, shortest: u64) -> UdpListener {
             UdpListener {
                 port: self.port,
+                ports: (self.port, self.port),
                 secret: self.secret.clone(),
                 round_trip: Duration::from_millis(round_trip),
                 shortest: Duration::from_millis(shortest),
@@ -513,6 +521,6 @@ mod tests {
         let route = route.unwrap();
         route.choose(Instant::now() + HELLO_WAIT, false);
         assert!(!route.works());
-        assert!(route.describe().ends_with("not used"));
+        assert!(route.describe().ends_with("; used from 8 ms on"));
     }
 }

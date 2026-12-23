@@ -7,10 +7,9 @@ access, and use test data when comparing settings.
 
 ## Make TCP and UDP reachable
 
-During a copy, syq on the server listens for file data on one free port in
-`47600–47699`, over TCP and over UDP; choose another range with
-`--tcp-ports LO-HI`. For a server using ufw, an administrator can allow a
-trusted client:
+During a copy, syq on the server listens for file data on a free TCP port and a
+free UDP port in `47600–47699`; choose another range with `--tcp-ports LO-HI`.
+For a server using ufw, an administrator can allow a trusted client:
 
 ```sh
 sudo ufw allow from <trusted-client-address> to any port 47600:47699 proto tcp
@@ -26,13 +25,17 @@ Syq sends data over UDP when a round trip to the server takes 8 ms or more. Over
 such distances TCP can slow down a lot when the network loses packets, even a few in
 ten thousand, and some networks take TCP connections apart and handle them
 their own way. UDP needs the TCP range open too: a copy switches to TCP if UDP
-stops getting through. Where UDP is blocked, copies use TCP, and say so if the
-sender's TCP is one that loss slows down. A few networks let UDP through but
-limit it to a low speed. If a distant copy is slower than it should be, compare
-it with `--no-udp`, which keeps data on TCP.
+stops getting through, except that a stream from `--src-fd` or to `--as-fd`
+fails, as it does when its TCP connection breaks. Where UDP is blocked, copies
+use TCP, and say so if the sender's TCP is one that loss slows down.
+
+`--no-udp` keeps data on TCP. If a distant copy is slower than it should be,
+compare the two. TCP can be faster where a network limits UDP to a low speed,
+on servers with several fast network cards, of which UDP uses only one, and on
+fast routes without loss when the sender runs short of CPU time.
 
 [Restricted copies](remote-to-remote.md) between servers, and copies to or from
-your laptop through a [receiving connection](receive.md), always use TCP.
+your laptop through a [receiving connection](receive.md), never use UDP.
 
 ### Tailscale
 

@@ -8,7 +8,7 @@
 use super::buffer::{ReceiveBuffer, Segment, SendBuffer};
 use super::packet::{self, Ack, AckRanges, After, Keys, Packet, Side, DATA_OVERHEAD, UDP_OVERHEAD};
 use super::ranges::RangeSet;
-use super::rate::{Controller, Stamp};
+use super::rate::{Controller, Stamp, MOST_IN_FLIGHT};
 use super::{Time, MILLISECOND, SECOND};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -46,6 +46,9 @@ const SILENCE: Time = 900 * SECOND;
 /// How long a connection may get nowhere although the path works: it is not
 /// answered while others are, or answers arrive but no data does.
 pub(super) const STUCK: Time = 30 * SECOND;
+/// When nothing arrives for this long, the path is down. A client sends
+/// something three times as often.
+pub(super) const PAUSE: Time = 15 * SECOND;
 /// How long a peer has to show that it is there after the network said that
 /// nobody listens at its address. That may be forged.
 const REFUSED: Time = 2 * SECOND;
@@ -123,8 +126,10 @@ pub(super) struct Connection {
     /// Packets that asked for an acknowledgement and are neither
     /// acknowledged nor lost.
     outstanding: RangeSet,
-    /// Packets taken for lost whose acknowledgement could still arrive.
+    /// Packets taken for lost whose acknowledgement could still arrive. Those
+    /// before `held_back` only because nothing was answered.
     lost: RangeSet,
+    held_back: u64,
     /// The newest packet acknowledged, and when it was sent.
     newest_acked: Option<(u64, Time)>,
     /// The burst it was sent in, when the first packet of that known to have
@@ -135,8 +140,10 @@ pub(super) struct Connection {
     reorder_eighths: u64,
     /// When a packet that asks for an acknowledgement was last sent.
     asked_at: Time,
-    /// Consecutive probes without an answer.
+    /// Consecutive probes without an answer, and since when this end waits
+    /// for one.
     backoff: u32,
+    asking_since: Option<Time>,
     /// Probes to send now, whatever the rate allows.
     probes: u8,
     /// The first packet of the burst being sent.
@@ -208,11 +215,13 @@ impl Connection {
             first_number: 0,
             outstanding: RangeSet::default(),
             lost: RangeSet::default(),
+            held_back: 0,
             newest_acked: None,
             burst_arrived: (u64::MAX, 0, 0),
             reorder_eighths: 1,
             asked_at: now,
             backoff: 0,
+            asking_since: None,
             probes: 0,
             burst: 0,
             repeated: 0,
@@ -403,7 +412,7 @@ impl Connection {
             let oldest = self.arrived.pop_first().expect("more than none");
             self.forgotten = oldest.1;
         }
-        if now >= self.heard_at + STUCK / 2 {
+        if now >= self.heard_at + PAUSE {
             // The path was down until now.
             self.progress_at = now;
         }
@@ -444,7 +453,7 @@ impl Connection {
                 // they arrive.
                 if self.wanted_by.is_none_or(|by| by < number) {
                     self.wanted_by = Some(number);
-                    self.wanted_window = demand.max(MINIMUM_WINDOW);
+                    self.wanted_window = demand.clamp(MINIMUM_WINDOW, 2 * MOST_IN_FLIGHT);
                     self.told_segment = Some(segment.into());
                 }
                 self.arrived_asking(now, arrival, number);
@@ -525,7 +534,7 @@ impl Connection {
                 for number in from..to {
                     let packet = settle(number);
                     path.arrived_after_all(&packet.stamp, packet.size);
-                    mistaken += 1;
+                    mistaken += u32::from(number >= self.held_back);
                 }
             });
             if mistaken > 0 {
@@ -538,6 +547,9 @@ impl Connection {
         self.resend.remove(0, ack.next, |_, _| {});
         self.output.release(self.acked_prefix());
 
+        if answered {
+            self.asking_since = (!self.outstanding.is_empty()).then_some(now);
+        }
         if fresh > 0 {
             self.progress_at = now;
         }
@@ -684,8 +696,32 @@ impl Connection {
         self.resend.is_empty() && self.unsent < self.output.end() && self.unsent >= self.peer_window
     }
 
+    /// Nothing is answered, so what is on its way counts as lost. Only probes
+    /// go out until there is an answer. Otherwise one connection that gets
+    /// nothing through would take the path from all others.
+    fn hold_back(&mut self, path: &mut Controller) {
+        let outstanding = std::mem::take(&mut self.outstanding);
+        for number in outstanding.iter().flat_map(|(start, end)| start..end) {
+            let packet = &self.sent[(number - self.first_number) as usize];
+            path.abandoned(packet.size);
+            let resend = &mut self.resend;
+            self.acked.gaps(packet.start, packet.end, |start, end| {
+                resend.insert(start, end);
+            });
+            self.lost.insert(number, number + 1);
+        }
+        self.held_back = self.next_number;
+    }
+
     /// Act on every timer that has run out. An error means the peer is gone.
-    pub(super) fn tick(&mut self, now: Time, path: &mut Controller) -> Result<(), Broken> {
+    /// `arriving` is since when and until when something arrived on any
+    /// connection, without a long pause.
+    pub(super) fn tick(
+        &mut self,
+        now: Time,
+        path: &mut Controller,
+        arriving: (Time, Time),
+    ) -> Result<(), Broken> {
         if self.loss_deadline(path).is_some_and(|at| at <= now) {
             self.find_losses(now, path);
             path.settle(now);
@@ -699,6 +735,9 @@ impl Connection {
             if self.backoff >= 2 {
                 path.unanswered(now);
             }
+            if self.is_unanswered() {
+                self.hold_back(path);
+            }
         }
         if self.side == Side::Client && now >= self.asked_at + KEEPALIVE {
             self.probes = self.probes.max(1);
@@ -710,12 +749,16 @@ impl Connection {
         if self.refused_at.is_some_and(|at| now >= at + REFUSED) {
             return Err(Broken("nobody listens at the other end any more"));
         }
-        let heard = now < self.heard_at + STUCK / 2;
+        let heard = now < self.heard_at + PAUSE;
         if heard && self.has_missing() && now >= self.progress_at + STUCK {
             return Err(Broken("data does not get through"));
         }
-        let ignored = self.is_unanswered() && now >= self.heard_at + STUCK;
-        if ignored && !path.is_silent(now, STUCK / 2) {
+        // Unless the whole path is down, or was until now.
+        let (since, last) = arriving;
+        let ignored = self
+            .asking_since
+            .is_some_and(|asking| now >= asking.max(since) + STUCK);
+        if ignored && self.is_unanswered() && now < last + PAUSE {
             return Err(Broken("no answer on this connection"));
         }
         Ok(())
@@ -745,9 +788,10 @@ impl Connection {
 
     /// Whether there is data that may be sent now.
     pub(super) fn has_data(&self) -> bool {
-        !self.resend.is_empty()
+        let waiting = !self.resend.is_empty()
             || self.unsent < self.output.end().min(self.peer_window)
-            || (self.finished && self.unsent == self.output.end())
+            || (self.finished && self.unsent == self.output.end());
+        waiting && !self.is_unanswered()
     }
 
     pub(super) fn ack_is_due(&self, now: Time) -> bool {
@@ -843,8 +887,9 @@ impl Connection {
         }
         // After a while, a question that takes no room as well: if only that
         // is answered, packets of the usual size do not get through.
-        let small = self.probes == 0 && self.backoff >= DOUBTFUL_SIZE;
-        match missing.filter(|_| !small && !self.outstanding.is_empty()) {
+        let small = self.probes == 0 && self.is_unanswered();
+        let worthwhile = !self.outstanding.is_empty() || self.is_unanswered();
+        match missing.filter(|_| worthwhile && !small) {
             Some((start, end)) => {
                 let room = (segment - DATA_OVERHEAD) as u64;
                 let start = if self.probes == 0 {
@@ -1062,6 +1107,7 @@ impl Connection {
             self.counters.bytes_resent += u64::from(size);
         }
         self.asked_at = now;
+        self.asking_since.get_or_insert(now);
     }
 
     fn record(&mut self, size: u32, range: (u64, u64), ping: bool, copy: Copy, stamp: Stamp) {

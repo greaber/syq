@@ -136,20 +136,40 @@ fn a_bandwidth_limit_holds_over_udp() {
 #[test]
 fn a_copy_goes_on_over_tcp_when_udp_fails() {
     // UDP stops before a worker is connected, or once data was written. A
-    // lone worker has to connect again then.
-    for (name, value, tuning) in [
-        ("SYQ_TEST_UDP_CONNECT_FAILS", "1", "request-size=1M"),
+    // lone worker has to connect again then. With a bandwidth limit it learns
+    // of that while it waits to send.
+    for (name, value, tuning, limits, size) in [
+        (
+            "SYQ_TEST_UDP_CONNECT_FAILS",
+            "1",
+            "request-size=1M",
+            None,
+            40 << 20,
+        ),
         (
             "SYQ_TEST_DROP_AFTER_REQUEST",
             "write",
             "request-size=1M,workers=1",
+            None,
+            40 << 20,
+        ),
+        (
+            "SYQ_TEST_DROP_AFTER_REQUEST",
+            "write",
+            "request-size=1M,workers=1",
+            Some("bandwidth=5M"),
+            6 << 20,
         ),
     ] {
         let t = Tmp::new();
         // More than one write, so that the copy has more to do afterwards.
-        let data = prng(40 << 20, 12);
+        let data = prng(size, 12);
         write(&t.path("src/file"), &data);
-        let out = command(&t, false)
+        let mut command = command(&t, false);
+        if let Some(limits) = limits {
+            command.args(["--resource-limits", limits]);
+        }
+        let out = command
             .args(["--no-compress", "--performance-tuning", tuning])
             .env(name, value)
             .env("SYQ_TEST_DROP_MARKER", t.path("dropped"))

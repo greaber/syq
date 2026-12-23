@@ -1,6 +1,6 @@
 //! All of one end's connections and the pace they share.
 
-use super::connection::{Broken, Connection, Counters};
+use super::connection::{Broken, Connection, Counters, PAUSE};
 use super::packet::{self, After, Keys, Packet, Side, UDP_OVERHEAD};
 use super::rate::Controller;
 use super::{Time, MILLISECOND};
@@ -39,6 +39,28 @@ struct Common {
     threads: AtomicUsize,
     hungry: [AtomicBool; MOST_THREADS],
     unread: [AtomicU64; MOST_THREADS],
+    /// Since when and until when something arrived, without a long pause.
+    arriving: [AtomicU64; 2],
+}
+
+impl Common {
+    /// Note that the peer sent something that arrived.
+    fn arrived(&self, now: Time) {
+        let [since, last] = &self.arriving;
+        let before = last.load(Ordering::Relaxed);
+        if now >= before + PAUSE {
+            since.store(now, Ordering::Relaxed);
+        }
+        // Most packets can do without a write to memory that threads share.
+        if now >= before + MILLISECOND {
+            last.store(now, Ordering::Relaxed);
+        }
+    }
+
+    fn arriving(&self) -> (Time, Time) {
+        let [since, last] = &self.arriving;
+        (since.load(Ordering::Relaxed), last.load(Ordering::Relaxed))
+    }
 }
 
 /// One thread's connections. The pace is the same for all of them.
@@ -84,6 +106,7 @@ impl Engine {
                 threads: AtomicUsize::new(1),
                 hungry: Default::default(),
                 unread: Default::default(),
+                arriving: [now, now].map(AtomicU64::new),
             }),
             thread: 0,
             segment,
@@ -152,6 +175,7 @@ impl Engine {
     pub(super) fn release(&mut self, slot: usize) -> Connection {
         let connection = self.connections[slot].take().expect("an open connection");
         self.slots.remove(&connection.id());
+        self.note_unread();
         connection
     }
 
@@ -216,15 +240,21 @@ impl Engine {
             .map_or(0, Connection::backlog)
     }
 
-    /// Forget a connection. Append a packet that tells the peer to `out` if
-    /// the connection was cut short.
-    pub(super) fn close(&mut self, slot: usize, out: Option<&mut Vec<u8>>) {
+    /// Fill `out` with a packet that tells the peer that this connection is
+    /// cut short.
+    pub(super) fn reset(&mut self, slot: usize, out: &mut Vec<u8>) {
+        out.clear();
+        if let Some(connection) = &mut self.connections[slot] {
+            connection.push_reset(out, &self.common.keys);
+        }
+    }
+
+    /// Forget a connection.
+    pub(super) fn close(&mut self, slot: usize) {
         if let Some(mut connection) = self.connections[slot].take() {
-            if let Some(out) = out {
-                connection.push_reset(out, &self.common.keys);
-            }
             connection.abandon(&mut self.common.path.lock().unwrap());
             self.slots.remove(&connection.id());
+            self.note_unread();
         }
     }
 
@@ -251,6 +281,7 @@ impl Engine {
         let Some(packet) = common.keys.open(datagram).and_then(packet::parse) else {
             return Received::Ignored;
         };
+        common.arrived(now);
         let slot = known.unwrap_or_else(|| {
             self.used.insert(id);
             self.open(now, id)
@@ -317,7 +348,7 @@ impl Engine {
                 continue;
             };
             if connection.deadline(path) <= now {
-                if let Err(broken) = connection.tick(now, path) {
+                if let Err(broken) = connection.tick(now, path, self.common.arriving()) {
                     self.failed.push((slot, broken));
                     continue;
                 }
@@ -347,11 +378,17 @@ impl Engine {
         None
     }
 
-    /// Bytes that readers could read now, on all threads.
-    fn unread(&self) -> u64 {
+    /// Tell other threads how much readers could read of this one's
+    /// connections now.
+    pub(super) fn note_unread(&self) {
         let own = self.connections.iter().flatten();
         let own = own.map(Connection::unread).sum();
         self.common.unread[self.thread].store(own, Ordering::Relaxed);
+    }
+
+    /// Bytes that readers could read now, on all threads.
+    fn unread(&self) -> u64 {
+        self.note_unread();
         let all = self.common.unread.iter();
         all.map(|unread| unread.load(Ordering::Relaxed)).sum()
     }
@@ -491,7 +528,7 @@ mod tests {
             Received::Probe(_)
         ));
         // A copy of an old packet does not start a connection again.
-        server.close(0, None);
+        server.close(0);
         assert_eq!(server.receive(2, 2, &mut packet), Received::Ignored);
     }
 }

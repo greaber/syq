@@ -135,7 +135,8 @@ pub fn bind(low: u16, high: u16, loopback_only: bool) -> io::Result<(u16, Vec<Ud
     Err(last)
 }
 
-/// Serve connections that arrive at `listeners` until `stopped` says so.
+/// Serve connections that arrive at `listeners` until `stopped` says so, or
+/// until nobody has asked for anything in the first half minute.
 /// `accept` takes each new one, or returns false to turn it away. Both are
 /// called on the thread that moves packets, so they must not wait.
 pub fn serve(
@@ -148,6 +149,7 @@ pub fn serve(
         listeners,
         accept: Box::new(accept),
         stopped: Box::new(stopped),
+        unasked_since: Some(socket::now()),
     };
     // The client says what datagrams the path takes with its first packet.
     reactor::start(
