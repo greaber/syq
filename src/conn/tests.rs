@@ -4690,6 +4690,65 @@ fn route_probes_give_up_on_a_silent_address_after_their_bound() {
     drop(listener);
 }
 
+/// From a firewall that drops packets, to an open port, to one behind a relay
+/// that takes longer than the short wait.
+#[test]
+fn a_blocked_data_port_is_remembered_until_an_address_answers() {
+    let cache = crate::test_support::tempdir().unwrap();
+    let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let look_up = || {
+        let addresses = ["127.0.0.1"].into_iter();
+        blocked_port::BlockedPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
+    };
+    let usual_wait = std::time::Duration::from_secs(1);
+    let finish = |answers: bool| {
+        let candidate = TcpCandidate {
+            address: "127.0.0.1".into(),
+            speed_mbps: 0,
+            source: DataAddressSource::RemoteInterface,
+            reachable: Some(answers),
+            selected: false,
+            same_as_ssh_target: false,
+        };
+        let probed = ProbedRoutes {
+            candidates: vec![candidate],
+            unanswered_after: (!answers).then_some(std::time::Duration::from_millis(200)),
+            udp: None,
+        };
+        spec.finish_tcp_setup(PendingTcpSetup {
+            pacing: None,
+            reverse: None,
+            port,
+            key: None,
+            token: Vec::new(),
+            congestion_control: None,
+            remote_congestion_control: None,
+            probe: std::thread::spawn(move || Ok(probed)),
+            blocked: look_up(),
+            usual_wait,
+            _lookup: None,
+        })
+        .is_ok()
+    };
+    assert!(!finish(false));
+    assert!(look_up().is_remembered());
+    assert!(finish(true));
+    assert!(!look_up().is_remembered());
+
+    assert!(!finish(false));
+    assert!(look_up().is_remembered());
+    // It goes over SSH as well, but by now the address answers.
+    assert!(!finish(false));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while look_up().is_remembered() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(server.accept().is_ok());
+}
+
 /// A resolver that does not answer for the SSH target's name holds the
 /// probes no longer than the longest probe wait, and the advertised
 /// literal is still probed and found.
