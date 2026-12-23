@@ -664,7 +664,10 @@ async fn small_downloads_of_any_size_reuse_buffers() {
     let (_, first) = service(1, 4096, Duration::from_millis(1), false);
     for size in 1..50 {
         let (service, mut session) = service(1, size * 1000, Duration::from_millis(1), false);
-        session.options.automatic_part_size = true;
+        (
+            session.options.part_size,
+            session.options.automatic_part_size,
+        ) = (16 << 20, true);
         session.window = first.window.clone();
         let output = tempfile::tempfile().unwrap();
         let other = output.try_clone().unwrap();
