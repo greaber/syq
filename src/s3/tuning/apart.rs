@@ -1241,6 +1241,18 @@ mod tests {
         assert!(apart.out());
         again(&mut apart, false);
         assert!(!apart.out());
+        // Those that were sent after one that it accepts still count.
+        refuse_new(&mut apart, 16);
+        let middle = apart.send(false);
+        refuse_new(&mut apart, 16);
+        assert!(apart.out());
+        apart.another_try(Kind::Put, false, middle);
+        assert!(!apart.out());
+        refuse_new(&mut apart, 15);
+        assert!(!apart.out());
+        refuse_new(&mut apart, 1);
+        assert!(apart.out());
+        again(&mut apart, false);
         refuse_new(&mut apart, 31);
         assert!(!apart.out());
         again(&mut apart, false);
