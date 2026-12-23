@@ -1763,53 +1763,99 @@ fn workers_share_even_a_few_slow_entries() {
     assert_eq!(outcomes.len(), 1 + 16 + 1);
 }
 
+/// What was found in a directory, in the order of its names.
+fn found_in_order(job: &Arc<DirectoryJob>) -> Arc<Contents> {
+    let mut contents = found_in(job);
+    let inside = Arc::get_mut(&mut contents).unwrap();
+    let names = inside.names.clone();
+    let name = |&start: &usize| found_name(&names, start).to_owned();
+    inside.entries.sort_by_key(name);
+    contents
+}
+
+/// While a worker frees a huge file, another takes its place. If enough others
+/// are at the rest afterwards, it leaves that to them.
+#[test]
+fn a_worker_whose_place_was_taken_leaves_after_its_huge_file() {
+    let temp = crate::test_support::tempdir().unwrap();
+    for (name, size) in [("a", HUGE_FILE), ("b", 1), ("c", 1)] {
+        let file = File::create(temp.path().join(name)).unwrap();
+        file.set_len(size as u64).unwrap();
+    }
+    let contents = found_in_order(&scan_job(temp.path()));
+    contents.workers.store(DIRECTORY_WORKERS, Ordering::Relaxed);
+    let (pool, queued, _sent) = pool_of(1, 8);
+    work_through(&mut Worker::new(&pool), contents.clone());
+    assert!(matches!(queued.try_recv(), Ok(Task::Contents(_))));
+    assert_eq!(names_left(temp.path()), ["b", "c"]);
+    let workers = contents.workers.load(Ordering::Relaxed);
+    assert_eq!(workers, DIRECTORY_WORKERS);
+}
+
 /// Before a huge file goes, others are asked to join in. That can take a
 /// moment, and something else can take the file's place meanwhile.
 #[test]
 fn a_huge_file_is_checked_again_after_asking_others_to_join() {
-    let temp = crate::test_support::tempdir().unwrap();
-    for (name, size) in [("large", HUGE_FILE), ("small", 1)] {
-        let file = File::create(temp.path().join(name)).unwrap();
-        file.set_len(size as u64).unwrap();
-    }
-    let mut job = scan_job(temp.path());
-    // A move has copied both.
-    let mut listed = Listed::default();
-    for name in [&b"large"[..], b"small"] {
-        let identity = metadata_at(job.directory.as_raw_fd(), name).unwrap();
-        listed.insert(listed_key(identity, name));
-    }
-    Arc::get_mut(&mut job).unwrap().shared = Arc::new(Shared {
-        listed: Some(Arc::new(listed)),
-        ..Shared::default()
-    });
-    let mut contents = found_in(&job);
-    let inside = Arc::get_mut(&mut contents).unwrap();
-    let names = inside.names.clone();
-    inside
-        .entries
-        .sort_by_key(|&start| found_name(&names, start).to_owned());
-    let (pool, _queued, sent) = pool_of(1, 2);
-    std::thread::scope(|scope| {
-        // To ask others, the worker needs this lock.
-        let pending = pool.pending.lock().unwrap();
-        let worker = scope.spawn(|| process_task(&pool, Task::Contents(contents.clone())));
-        // It does so once it has looked at the large one. Then another part of
-        // the directory's removal is counted.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while job.remaining.load(Ordering::SeqCst) != 2 {
-            assert!(Instant::now() < deadline, "it does not ask others");
-            std::thread::sleep(Duration::from_millis(1));
+    for moves in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let large = temp.path().join("large");
+        for (name, size) in [("large", HUGE_FILE), ("small", 1)] {
+            let file = File::create(temp.path().join(name)).unwrap();
+            file.set_len(size as u64).unwrap();
         }
-        fs::write(temp.path().join("new"), b"not copied").unwrap();
-        fs::rename(temp.path().join("new"), temp.path().join("large")).unwrap();
-        drop(pending);
-        worker.join().unwrap();
-    });
-    let outcomes = sent.try_iter().filter_map(Result::unwrap).flatten();
-    assert_eq!(kept(&outcomes.collect::<Vec<_>>()), ["large"]);
-    assert_eq!(names_left(temp.path()), ["large"]);
-    assert_eq!(fs::read(temp.path().join("large")).unwrap(), b"not copied");
+        let mut job = scan_job(temp.path());
+        if moves {
+            // It has copied both.
+            let mut listed = Listed::default();
+            for name in [&b"large"[..], b"small"] {
+                let identity = metadata_at(job.directory.as_raw_fd(), name).unwrap();
+                listed.insert(listed_key(identity, name));
+            }
+            Arc::get_mut(&mut job).unwrap().shared = Arc::new(Shared {
+                listed: Some(Arc::new(listed)),
+                ..Shared::default()
+            });
+        }
+        let contents = found_in_order(&job);
+        let (pool, queued, sent) = pool_of(1, 2);
+        std::thread::scope(|scope| {
+            // To ask others, the worker needs this lock.
+            let pending = pool.pending.lock().unwrap();
+            let worker = scope.spawn(|| process_task(&pool, Task::Contents(contents.clone())));
+            // It does so once it has looked at the large one. Then another part
+            // of the directory's removal is counted.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while job.remaining.load(Ordering::SeqCst) != 2 {
+                assert!(Instant::now() < deadline, "it does not ask others");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if moves {
+                // While the old one is there, this one has another inode.
+                fs::write(temp.path().join("new"), b"not copied").unwrap();
+                fs::rename(temp.path().join("new"), &large).unwrap();
+            } else {
+                fs::remove_file(&large).unwrap();
+                fs::create_dir(&large).unwrap();
+            }
+            drop(pending);
+            worker.join().unwrap();
+        });
+        for task in std::iter::from_fn(|| queued.try_recv().ok()) {
+            process_task(&pool, task);
+        }
+        let outcomes = sent.try_iter().filter_map(Result::unwrap).flatten();
+        let outcomes: Vec<_> = outcomes.collect();
+        assert_eq!(outcomes.len(), 2);
+        if moves {
+            assert_eq!(kept(&outcomes), ["large"]);
+            assert_eq!(names_left(temp.path()), ["large"]);
+            assert_eq!(fs::read(&large).unwrap(), b"not copied");
+        } else {
+            let removed = NativeRemoveDisposition::Removed;
+            assert!(outcomes.iter().all(|o| o.disposition == removed));
+            assert!(names_left(temp.path()).is_empty());
+        }
+    }
 }
 
 /// If nobody can join in, the worker must not do their part before the huge
