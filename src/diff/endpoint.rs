@@ -77,12 +77,16 @@ pub(crate) enum Wanted {
 /// Waits for the reader up to the given time.
 pub(crate) type Wants<'a> = dyn FnMut(Duration) -> Result<Wanted> + Send + 'a;
 
-/// The window of a helper, which bounds how many files are compared per round
-/// trip, and that of a tree in this process, where there is none to make up for.
+/// The window of a helper, about 70,000 rows with usual paths. No more files than
+/// that are compared per round trip.
 pub(crate) const REMOTE_WINDOW: usize = 16 << 20;
-pub(crate) const LOCAL_WINDOW: usize = 4 << 20;
+/// That of a tree in this process, where there is no round trip to make up for,
+/// but maybe another tree that is still connecting.
+pub(crate) const LOCAL_WINDOW: usize = 3 << 20;
 
-/// What may be hashed unasked if either tree is not in this process.
+/// What may be hashed unasked if either tree is not in this process. An equal tree
+/// with more contents than this takes up to one round trip longer than it would
+/// without a limit, and one that has nothing in common reads this much in vain.
 pub(crate) const UNASKED: u64 = 64 << 20;
 /// What a file takes of that at least, since to open it takes time as well.
 const UNASKED_FILE: u64 = 1 << 10;
