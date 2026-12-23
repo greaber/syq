@@ -41,10 +41,11 @@ permissions, except set-ID bits. Syq follows up to ten redirects, but refuses
 one from HTTPS to HTTP.
 
 If the server supports it, syq downloads a large file over several
-connections. It opens more only while that makes the download faster, up to
-32, and asks again for what is missing when one breaks. The copy fails if the
-file changes on the server and syq can't get the rest of the version it began
-with, or if the file arrives at a different length than announced.
+connections. It starts with up to 16, depending on the size of the file and
+how far away the server is, and opens up to 32 if that makes the download
+faster. When one breaks, syq asks again for what is missing. The copy fails if
+the file changes on the server and syq can't get the rest of the version it
+began with, or if the file arrives at a different length than announced.
 
 To copy a local path that starts with `http://` or `https://`, write it as
 `./http://…` or `./https://…`.
