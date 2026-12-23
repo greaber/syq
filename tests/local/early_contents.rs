@@ -129,7 +129,7 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     fs::create_dir(t.path("empty-too")).unwrap();
     std::os::unix::fs::symlink("empty-too", t.path("link")).unwrap();
     let args = ["rsync", "-t", "--syq-no-tcp", &rsync, "skipped"];
-    pull(&t, &args, &[]);
+    assert_output_ok(&pull(&t, &args, &[]));
     assert_eq!(counts(&t), (None, 0, 0));
     for into in [["--into", "link"], ["--into-existing", "missing"]] {
         let args = [&from[..], &["--srcs-in", &src], &into].concat();
@@ -140,6 +140,23 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     let args = [&args[..], &["--follow-dst"]].concat();
     assert_output_ok(&pull(&t, &args, &[]));
     assert_eq!(counts(&t), all);
+    // A link in the exact place is not followed even so.
+    fs::create_dir(t.path("target")).unwrap();
+    fs::create_dir(t.path("holds")).unwrap();
+    for (source, place) in [
+        (&file, ["--as", "latest"]),
+        (&file, ["--into", "holds"]),
+        (&src, ["--into", "holds"]),
+    ] {
+        for link in ["latest", "holds/f3", "holds/src"] {
+            let _ = fs::remove_file(t.path(link));
+            std::os::unix::fs::symlink(t.path("target"), t.path(link)).unwrap();
+        }
+        let args = [&from[..], &[source], &place, &["--follow-dst"]].concat();
+        pull(&t, &args, &[]);
+        assert_eq!(counts(&t).0, None, "{args:?}");
+        assert_eq!(fs::read_dir(t.path("target")).unwrap().count(), 0);
+    }
 }
 
 /// Attributes count as well, which can be much larger than such files.

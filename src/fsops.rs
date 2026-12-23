@@ -181,6 +181,13 @@ impl Drop for StageScope {
     }
 }
 
+/// What `FsOps::look_in_operator_directory` finds.
+pub(crate) enum FoundThere {
+    NoDirectory,
+    Nothing,
+    Something,
+}
+
 /// Compare at the decimal precision suggested by the destination timestamp.
 /// Trailing zeros may reflect either filesystem truncation or a round timestamp;
 /// this is the size/mtime shortcut, not a content verification.
@@ -2772,18 +2779,34 @@ impl FsOps {
         })
     }
 
-    /// Whether the operator's directory at `path` is empty. None if nothing is
-    /// there. An error for anything else, or if links on the way are refused.
-    pub(crate) fn operator_directory_empty(
+    /// Look at what the operator's directory at `path` holds, or whether it
+    /// holds `name`. An error if anything else is there, or if links on the
+    /// way are refused. `name` itself is not followed.
+    pub(crate) fn look_in_operator_directory(
         path: &[u8],
+        name: Option<&[u8]>,
         symlink_policy: OperatorSymlinkPolicy,
-    ) -> Result<Option<bool>> {
+    ) -> Result<FoundThere> {
         let (selection, _) = select_operator_directory(path, true, symlink_policy)?;
         if !selection.missing.is_empty() {
-            return Ok(None);
+            return Ok(FoundThere::NoDirectory);
         }
-        let empty = Self::selected_directory_empty(&selection.directory);
-        Ok(Some(empty.context("read the selected directory")?))
+        let directory = selection.directory;
+        let empty = match name {
+            Some(name) => {
+                let name = RelativePath::new(name)?;
+                anyhow::ensure!(!name.is_empty(), "no name");
+                let found = Root::from_directory(directory)?.metadata_optional(&name)?;
+                found.is_none()
+            }
+            None => {
+                Self::selected_directory_empty(&directory).context("read the selected directory")?
+            }
+        };
+        Ok(match empty {
+            true => FoundThere::Nothing,
+            false => FoundThere::Something,
+        })
     }
 
     /// Inspect emptiness through the retained directory itself. The result can

@@ -2199,9 +2199,9 @@ impl Conn for RemoteConn {
                 Response::ScanContents(files) if contents.is_some() && !saw_root => {
                     let source = source.context("contents of an unregistered source")?;
                     let (most, contents) = contents.take().unwrap();
-                    let bytes: usize = files.iter().map(|(_, block)| block.data.len()).sum();
+                    let bytes = files.iter().map(|(_, block)| block.bytes_with_attributes());
                     anyhow::ensure!(
-                        bytes <= most as usize,
+                        bytes.sum::<u64>() <= u64::from(most),
                         "{}: remote scan sent more contents than it was asked for",
                         self.label
                     );

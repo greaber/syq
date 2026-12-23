@@ -2554,8 +2554,7 @@ impl FsOps {
             .zip(blocks)
             .filter_map(|(read, block)| Some((read.path, block.ok()?)))
             .take_while(|(_, block)| {
-                let attributes = block.source.as_ref().map_or(0, attributes);
-                let left = room.checked_sub(block.data.len() as u64 + attributes);
+                let left = room.checked_sub(block.bytes_with_attributes());
                 room = left.unwrap_or(0);
                 left.is_some()
             })

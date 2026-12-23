@@ -19,14 +19,22 @@ use crate::conn::ListedContents;
 /// goes, but does find what it has to. This is only a guess, on which nothing
 /// but the contents that are asked for depends.
 pub(super) fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> bool {
+    use crate::fsops::{FoundThere, FsOps};
+    let root = clean_root(&dst.path);
+    let exact = args.native.placement == Placement::As;
+    let (directory, name) = if exact {
+        (parent_path(&root), Some(dst.basename()))
+    } else if source.copies_contents() {
+        (root, None)
+    } else {
+        (root, Some(source.basename()))
+    };
     let policy = destination_operator_symlink_policy(args, true);
-    let empty = |path: &[u8]| crate::fsops::FsOps::operator_directory_empty(path, policy);
-    match empty(&dst.path) {
-        Ok(None) => args.native.target_existence != Existence::Existing,
-        Ok(Some(_)) if args.native.placement == Placement::As => false,
-        Ok(Some(empty)) if source.copies_contents() => empty,
-        Ok(Some(_)) => matches!(empty(&join(&dst.path, &source.basename())), Ok(None)),
-        Err(_) => false,
+    let has_to_exist = args.native.target_existence == Existence::Existing;
+    match FsOps::look_in_operator_directory(&directory, name.as_deref(), policy) {
+        Ok(FoundThere::NoDirectory) => !has_to_exist,
+        Ok(FoundThere::Nothing) => !(exact && has_to_exist),
+        Ok(FoundThere::Something) | Err(_) => false,
     }
 }
 
@@ -37,14 +45,17 @@ pub(super) fn take(
     jobs: &[WorkerJob],
 ) -> Vec<Option<std::result::Result<SmallBlock, WireError>>> {
     let mut contents = contents.lock().unwrap();
-    let taken: Vec<_> = jobs
-        .iter()
-        .map(|job| contents.remove(job.source().relative()).map(Ok))
-        .collect();
+    let taken: Vec<_> = if contents.is_empty() {
+        Vec::new()
+    } else {
+        jobs.iter()
+            .map(|job| contents.remove(job.paths.source_relative()).map(Ok))
+            .collect()
+    };
     #[cfg(debug_assertions)]
     let _ = crate::fsops::record_test_event(
         "SYQ_TEST_LISTED_CONTENTS",
-        format_args!("used {} of {}", taken.iter().flatten().count(), taken.len()),
+        format_args!("used {} of {}", taken.iter().flatten().count(), jobs.len()),
     );
     taken
 }

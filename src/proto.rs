@@ -657,6 +657,14 @@ pub(crate) struct SmallBlock {
     pub hash: ContentDigest,
 }
 
+impl SmallBlock {
+    /// What it takes with the attributes of the file.
+    pub(crate) fn bytes_with_attributes(&self) -> u64 {
+        let attributes = (self.source.as_ref()).and_then(|entry| entry.inode_metadata.as_ref());
+        (self.data.len() + attributes.map_or(0, |attributes| attributes.size_hint())) as u64
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub(crate) struct Meta {
     pub mode: u32,
