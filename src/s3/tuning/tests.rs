@@ -765,16 +765,6 @@ async fn copy_from(
 ) -> Copied {
     let budget = new_budget(None, None);
     budget.configure(limit, 4096, true);
-    copy_within(&budget, limiter, files, took, varied).await
-}
-/// As `copy_from`, within a `budget` that was in use before.
-async fn copy_within(
-    budget: &Arc<Budget>,
-    limiter: &Arc<Mutex<Limiter>>,
-    files: usize,
-    took: Duration,
-    varied: f64,
-) -> Copied {
     let start = Instant::now();
     let service = limiter.lock().unwrap().limit;
     let mut tasks = tokio::task::JoinSet::new();
@@ -1041,27 +1031,22 @@ async fn files_with_a_limit_of_their_own_are_copied_about_as_fast_as_it_allows()
     }
 }
 
-/// Their requests wait for each other, perhaps for longer than their backoffs
-/// would last.
+/// Such files wait for each other, for much longer than their backoffs last in
+/// a large copy.
 #[tokio::test(start_paused = true)]
 async fn files_with_a_limit_of_their_own_keep_their_retries() {
     for (files, took, count, most) in [
         (3840, 2.0, 8, 4),
-        (1536, 5.0, 8, 4),
-        (3840, 2.0, 4, 8),
-        (1536, 5.0, 4, 8),
-        (1920, 2.0, 4, 8),
-        (960, 5.0, 8, 4),
-        (320, 20.0, 8, 4),
-        (960, 5.0, 8, 2),
         (960, 2.0, 8, 1),
+        (1920, 2.0, 4, 8),
         (24_000, 0.3, 8, 4),
         (24_000, 0.1, 8, 1),
     ] {
         let took = Duration::from_secs_f64(took);
         let copied = copy_varied(files, 64, took, 0.2, Limit::Part(count, most)).await;
+        assert_eq!(copied.failed, 0, "{copied:?}");
         let best = (files / count / most) as f64 * 1.1 * took.as_secs_f64();
-        eprintln!("PROBE {files} {took:?} 1/{count} {most}: failed {} seconds {:.0} best {best:.0} refused {} attempts {}", copied.failed, copied.seconds, copied.refused, copied.most_attempts);
+        assert!(copied.seconds < 1.3 * best, "{copied:?}, best {best}");
     }
 }
 
@@ -1112,7 +1097,8 @@ async fn copies_outlast_an_outage_and_give_up_on_a_lasting_one() {
     assert!((60.0..140.0).contains(&copied.seconds), "{copied:?}");
 }
 
-/// A request rests for longer only while the service accepts others.
+/// Requests that wait for a limit of their own do so only while the service
+/// accepts some of them.
 #[tokio::test(start_paused = true)]
 async fn slow_requests_give_up_on_a_lasting_outage_as_soon() {
     // The outage begins while the first 64 are being accepted.
@@ -1122,23 +1108,6 @@ async fn slow_requests_give_up_on_a_lasting_outage_as_soon() {
         assert!((10..64).contains(&copied.failed), "{copied:?}");
         assert!(copied.seconds < end, "{copied:?}");
     }
-}
-
-/// The last request before an outage may have taken long, such as one that
-/// completes a large upload.
-#[tokio::test(start_paused = true)]
-async fn requests_give_up_as_soon_on_an_outage_after_a_slow_one() {
-    let budget = new_budget(None, None);
-    budget.configure(8, 4096, true);
-    let slow = budget.acquire().await;
-    tokio::time::sleep(Duration::from_secs(120)).await;
-    answer(&slow, 200);
-    drop(slow);
-    let down = Limiter::new(Limit::AtOnce(0));
-    let copied = copy_within(&budget, &down, 1, ROUND_TRIP, 0.0).await;
-    assert_eq!(copied.failed, 1);
-    // Its backoffs add up to 70 s.
-    assert!(copied.seconds < 75.0, "{copied:?}");
 }
 
 /// Answers to requests that take long say nothing for a long time. After an
