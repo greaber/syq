@@ -19,6 +19,8 @@ impl Stored {
     }
 }
 
+type Change = fn(&mut BTreeMap<String, Stored>);
+
 struct State {
     objects: Mutex<BTreeMap<String, Stored>>,
     /// The service's clock, which only the test moves.
@@ -35,8 +37,8 @@ struct State {
     from_start_only: AtomicBool,
     /// Refuse every listing.
     unlisted: AtomicBool,
-    /// Remove every object once a listing has shown it.
-    vanishing: AtomicBool,
+    /// What another client does right after a page of a listing.
+    then: Mutex<Option<Change>>,
 }
 
 /// A small service that stores what it is sent.
@@ -228,8 +230,8 @@ fn respond(
                 "<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{out}</ListBucketResult>"
             );
             reply(socket, 200, &[date], text.as_bytes(), false);
-            if state.vanishing.load(Ordering::Relaxed) {
-                objects.clear();
+            if let Some(then) = *state.then.lock().unwrap() {
+                then(&mut objects);
             }
         }
         "COPY" => {
@@ -298,7 +300,7 @@ impl Store {
             slow: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
-            vanishing: AtomicBool::new(false),
+            then: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -697,7 +699,7 @@ fn a_file_that_could_be_a_symlinks_target_is_asked_about() {
 
 /// Bytes that match can still be another kind of object than the one uploaded.
 #[test]
-fn a_symlink_object_with_a_files_bytes_is_replaced() {
+fn an_object_of_another_kind_with_the_same_bytes_is_asked_about() {
     let store = uploaded(20);
     store.edit("backup/tree/00003", |object| {
         object.modified += 1;
@@ -706,24 +708,44 @@ fn a_symlink_object_with_a_files_bytes_is_replaced() {
     set_time(&store.path("tree/00003"), 1_600_000_000);
     assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
     assert_eq!(store.stored("backup/tree/00003", "syq-kind"), "file");
+    // The other way around.
+    let path = store.path("tree/00004");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("contents 4", &path).unwrap();
+    store.upload(&[]);
+    store.edit("backup/tree/00004", |object| {
+        object.modified += 1;
+        object.metadata.insert("syq-kind".into(), "file".into());
+    });
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "contents 4").unwrap();
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
 }
 
 /// The listing that looks for new files comes after the one that finds the
 /// unchanged ones, and knows better.
 #[test]
-fn a_changed_file_is_uploaded_when_its_object_has_gone() {
-    let store = uploaded(100);
-    store.wait(60);
-    store.upload(&TIMES);
-    for i in 0..10 {
-        set_time(&store.path(&format!("tree/{i:05}")), 1_600_000_000);
+fn a_changed_file_is_uploaded_when_its_object_has_gone_or_changed() {
+    let gone: Change = |objects| objects.clear();
+    let changed: Change = |objects| {
+        for object in objects.values_mut() {
+            object.bytes[0] = b'X';
+            object.metadata.remove("syq-blake3");
+        }
+    };
+    for then in [gone, changed] {
+        let store = uploaded(100);
+        store.wait(60);
+        store.upload(&TIMES);
+        // The first in the order of keys, which the second listing starts with.
+        set_time(&store.path("tree/00000"), 1_600_000_000);
+        for i in 0..70 {
+            std::fs::write(store.path(&format!("tree/new{i:02}")), "new").unwrap();
+        }
+        *store.state.then.lock().unwrap() = Some(then);
+        let again = store.upload(&[]);
+        assert_eq!(asked(&again, "PUT"), 71, "{again:?}");
     }
-    for i in 0..70 {
-        std::fs::write(store.path(&format!("tree/new{i:02}")), "new").unwrap();
-    }
-    store.state.vanishing.store(true, Ordering::Relaxed);
-    let again = store.upload(&[]);
-    assert_eq!(asked(&again, "PUT"), 80, "{again:?}");
 }
 
 /// A tool can change a file and set its old time again.
@@ -788,6 +810,17 @@ fn a_request_limit_holds_for_the_first_listing_too() {
         only_lists(&store.upload(&[option, "s3-requests=1"]));
         assert_eq!(store.state.most.load(Ordering::Relaxed), 1, "{option}");
     }
+    // Also for one that prunes and knows where to look.
+    for i in 0..600 {
+        let directory = store.path(&format!("tree/{}", i % 3));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(i.to_string()), "contents").unwrap();
+    }
+    store.upload(&["--prune"]);
+    store.upload(&["--prune"]);
+    store.state.most.store(0, Ordering::Relaxed);
+    only_lists(&store.upload(&["--prune", "--resource-limits", "s3-requests=1"]));
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 1);
 }
 
 /// Without a `Date`, nothing tells how old an object is.
@@ -1003,7 +1036,7 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
         "--as",
         "out",
     ];
-    for limit in [2, 4] {
+    for limit in [1, 2, 4] {
         let limits = format!("s3-requests={limit}");
         let limited = [&download[..], &["--resource-limits", &limits]].concat();
         assert_eq!(asked(&store.cp(&limited), "GET"), 0);
@@ -1040,6 +1073,12 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     assert_eq!(asked(&again, "GET"), 2, "{again:?}");
     assert!(store.path("out/new/one").exists() && store.path("out/beside").exists());
     assert!(store.path("out/a/00001").exists() && !store.path("out/b/00001").exists());
+    // Once there is only one directory, nothing is looked for elsewhere.
+    let mut objects = store.state.objects.lock().unwrap();
+    objects.retain(|key, _| key.starts_with("backup/tree/a/"));
+    drop(objects);
+    store.download();
+    assert_eq!(asked(&store.download(), "LIST"), 1);
 }
 
 /// Objects from other tools have no stored time: a download gives them their

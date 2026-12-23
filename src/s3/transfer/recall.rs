@@ -211,13 +211,15 @@ impl Engine {
         if source.kind() == ObjectKind::Dir || source.expected_hash.is_some() {
             return None;
         }
-        let metadata = self.matches_metadata(source.metadata);
-        let object = find(&source.key, metadata)?;
+        let object = find(&source.key, false)?;
         let size = source.object_size();
         if object.size != size {
             return Some(object);
         }
-        if metadata {
+        // Right after an upload of its bytes, it may have become another kind
+        // of object.
+        let sure = object.kind() == source.kind() || find(&source.key, true).is_some();
+        if !sure || self.matches_metadata(source.metadata) {
             return None;
         }
         let hashed = object.metadata.as_ref().is_some_and(|m| m.hash.is_some());

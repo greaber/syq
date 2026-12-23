@@ -453,8 +453,11 @@ impl Engine {
                 .map(|prefix| crate::s3::listing::first_page_request(prefix, None)),
         )
         .await?;
-        let concurrency = self.destination_listing_concurrency();
-        let slots = tokio::sync::Semaphore::new(concurrency.clamp(1, client::LISTING_REQUESTS));
+        let concurrency = self
+            .destination_listing_concurrency()
+            .min(self.tuning.request_limit())
+            .clamp(1, client::LISTING_REQUESTS);
+        let slots = tokio::sync::Semaphore::new(concurrency);
         let mut listings = stream::iter(&prefixes)
             .map(|prefix| {
                 client::list_sharing(

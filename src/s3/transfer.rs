@@ -1492,7 +1492,6 @@ impl Engine {
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
                 let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
-                let keys = keys.telling(self.seen.get().cloned());
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -1623,7 +1622,8 @@ impl Engine {
             &self.options,
             &self.args,
             segments,
-            keys,
+            // They know better than an earlier listing.
+            keys.telling(self.seen.get().cloned()),
             self.cancelled.clone(),
             self.progress.clone(),
         )
@@ -2206,7 +2206,9 @@ impl Engine {
                     same_contents = object.is_some_and(|object| {
                         let hash = self.stored_comparison_hash(&object);
                         (object.kind(), object.size) == (source.kind(), size)
-                            && hash.is_some_and(|(_, hash)| hash.eq_ignore_ascii_case(&source_hash))
+                            && hash.is_some_and(|(stored, hash)| {
+                                stored == algorithm && hash.eq_ignore_ascii_case(&source_hash)
+                            })
                     });
                 }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
@@ -3088,8 +3090,9 @@ impl Engine {
             if here {
                 self.compare_downloads();
             }
-            // Then a request about the name itself runs beside the listing.
-            let beside = usize::from(first.is_none() && self.expects_directory(locations, here));
+            // Without a first page, a request about the name itself runs beside
+            // the listing.
+            let beside = usize::from(first.is_none());
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
@@ -3117,14 +3120,6 @@ impl Engine {
             let prefix = self.args.mapping.input.is_none() && directory(selector.2);
             if let Some(store) = ahead {
                 let path = prefix_for(&selector.0);
-                let here = recall::holds_files(destination, &selector.1);
-                if self.expects_directory(locations, here) {
-                    let ((), listed) = tokio::try_join!(
-                        check_prefix(&selector.0),
-                        list(&path, &selector.1, None)
-                    )?;
-                    return Ok((selector, None, None, Some(Early::Whole(listed))));
-                }
                 let ((), first) = tokio::try_join!(
                     check_prefix(&selector.0),
                     super::listing::engine::read(store, &path, false, None)
@@ -3204,9 +3199,13 @@ impl Engine {
                     Some(list(&prefix, &path, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
-                    let ((), listed) =
-                        tokio::try_join!(check_prefix(&key), list(&prefix, &path, None))?;
-                    Some(listed)
+                    let check = check_prefix(&key);
+                    if self.tuning.request_limit() == 1 {
+                        check.await?;
+                        Some(list(&prefix, &path, None).await?)
+                    } else {
+                        Some(tokio::try_join!(check, list(&prefix, &path, None))?.1)
+                    }
                 }
             } else {
                 early
