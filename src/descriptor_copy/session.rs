@@ -77,12 +77,14 @@ impl Resources {
 pub(crate) struct Session {
     pub endpoint: Endpoint,
     pub args: Args,
-    control: Mutex<Control>,
     abandoned: Mutex<Vec<u64>>,
     next_entry: AtomicU64,
     // Idle data connections. Callers hold a `Resources.workers` permit for
     // each leased one, so that semaphore bounds them.
     connections: Mutex<Vec<Box<dyn Conn>>>,
+    // Closed after those connections: some of them can be sessions on its SSH
+    // login, which ends only after them.
+    control: Mutex<Control>,
     data_started: Mutex<bool>,
     pub budget: Arc<Semaphore>,
     // Keep the previous FIFO reuse order as entries share the buffer cache.

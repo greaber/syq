@@ -5301,7 +5301,12 @@ impl Endpoint {
     }
 
     pub(crate) fn connect_control(&self, compress: bool) -> Result<Box<dyn Conn>> {
-        self.connect_with_role(compress, ConnectionRole::Control, false, None)
+        match self {
+            Endpoint::Remote(spec) => Ok(Box::new(spec.connect(compress)?)),
+            Endpoint::Local { .. } => {
+                self.connect_with_role(compress, ConnectionRole::Control, false, None)
+            }
+        }
     }
 
     pub(crate) fn connect_stream(

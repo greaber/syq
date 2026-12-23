@@ -1380,6 +1380,8 @@ mod network_directories;
 mod own_files;
 #[path = "local/persistence.rs"]
 mod persistence;
+#[path = "local/piped.rs"]
+mod piped;
 #[path = "local/progress.rs"]
 mod progress;
 #[path = "local/receiver_process.rs"]

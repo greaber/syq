@@ -31,6 +31,11 @@ struct Job {
     data: Vec<u8>,
     _credit: OwnedSemaphorePermit,
 }
+/// A stream over SSH that ends before this needs only the login that is there
+/// already. It has two requests at most, and another login takes longer than
+/// it saves, also on a path that loses packets.
+const ONE_LOGIN: u64 = 4 << 20;
+
 struct Prepared {
     entry: Entry,
     ticket: DescriptorTicket,
@@ -38,6 +43,9 @@ struct Prepared {
     source_meta: Option<crate::proto::Meta>,
     workers: usize,
     worker_limit: usize,
+    /// How many of the `workers` start at once. The others wait until the
+    /// input turns out longer than `ONE_LOGIN`.
+    first: usize,
 }
 fn prepare(
     session: Arc<Session>,
@@ -140,6 +148,17 @@ fn prepare(
     } else {
         worker_limit
     };
+    let over_ssh = matches!(endpoint, Endpoint::Remote(spec) if spec.data_transport() == conn::DataTransport::Ssh);
+    let length = controls.length();
+    let first = if args.transfer.connections_default
+        && plan.source.is_some()
+        && over_ssh
+        && length.is_none_or(|length| length <= ONE_LOGIN)
+    {
+        1
+    } else {
+        workers
+    };
     if !args.transfer.connections_default {
         crate::fsops::require_source_descriptor_capacity(1, workers, 0, 0)?;
     }
@@ -164,6 +183,7 @@ fn prepare(
         source_meta,
         workers,
         worker_limit,
+        first,
     }))
 }
 
@@ -573,9 +593,12 @@ pub(crate) async fn execute(
             result
         });
     };
-    for id in gate.begin_warming(prepared.workers) {
+    for id in gate.begin_warming(prepared.first) {
         spawn(&mut tasks, id);
     }
+    let reads_ahead = callback.is_none() && prepared.first < prepared.workers;
+    let long = Arc::new(tokio::sync::Notify::new());
+    let input_is_long = long.clone();
     let mut policy = tune::Policy::new(prepared.workers, 1, prepared.worker_limit);
     let mut trace = tune::trace::Trace::new(
         controls.progress.tuning_history.get().cloned(),
@@ -589,7 +612,11 @@ pub(crate) async fn execute(
     let transfer = async {
         // An entry must have a worker before reserving shared payload memory:
         // queued entries must not starve the entries holding the connections.
-        ready.notified().await;
+        // A single stream has no others. Whether it is long decides how many
+        // workers it needs, so find that out meanwhile.
+        if !reads_ahead {
+            ready.notified().await;
+        }
         let size = if let Some(mut input) = input {
             let (controls, budget, session, cancelled) = (
                 controls.clone(),
@@ -627,9 +654,13 @@ pub(crate) async fn execute(
                             _credit: permit,
                         })
                         .map_err(|_| anyhow::anyhow!("stream workers stopped"))?;
+                    let before = off;
                     off = off
                         .checked_add(len as u64)
                         .context("stream length overflow")?;
+                    if before <= ONE_LOGIN && off > ONE_LOGIN {
+                        input_is_long.notify_one();
+                    }
                 }
                 check.finish()
             })
@@ -693,6 +724,9 @@ pub(crate) async fn execute(
             tokio::select! {
                 value = &mut transfer => break value?,
                 value = tasks.join_next(), if !tasks.is_empty() => { value.unwrap()??; }
+                _ = long.notified(), if prepared.first < prepared.workers => {
+                    for id in gate.begin_warming(prepared.workers) { spawn(&mut tasks, id); }
+                }
                 _ = interval.tick(), if args.transfer.connections_default => {
                     let now = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
@@ -727,6 +761,15 @@ pub(crate) async fn execute(
                 }
             }
         };
+        // While draining, no worker starts any more. One has to write what was
+        // read ahead, unless it has done so by now.
+        if reads_ahead && size > 0 {
+            tokio::select! {
+                biased;
+                () = ready.notified() => {}
+                value = tasks.join_next() => value.context("the stream has no worker")???,
+            }
+        }
         draining.store(true, Relaxed);
         while let Some(result) = tasks.join_next().await { result??; }
         let mut commit = commit;
