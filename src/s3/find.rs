@@ -15,7 +15,7 @@
 //! the queue is full.
 use super::{
     client, listing, local,
-    lookups::{apart, Lookups, AHEAD},
+    lookups::{Lookups, AHEAD},
     tuning::Permit,
 };
 use crate::cli::Args;
@@ -806,8 +806,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         Ok(())
     }
 
-    /// Look up what `queued` needs, one request after another unless it needs
-    /// two in any case. `slot` is for the first.
+    /// Look up what `queued` needs. `slot` is for the first request.
     async fn load(
         &self,
         queued: Queued,
@@ -822,6 +821,7 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             store, requests, ..
         } = self.finder;
         let mut first = Some(slot);
+        let (mut early_head, mut early_tags) = (None, None);
         // User metadata is read from the HEAD response as sent. syq's stored
         // Unix metadata is decoded only when a field or the output needs it,
         // so that metadata syq cannot decode does not stop `s3_meta`.
@@ -830,10 +830,29 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         let mut tags = None;
         let no_metadata = HashMap::new();
         loop {
+            // Where both lookups are needed in any case, the second starts
+            // now. What it gives counts only once the expression gets to it,
+            // so everything ends as if it had followed the first.
+            match need {
+                Need::HeadAndTags => {
+                    early_tags.get_or_insert_with(|| self.tags(&entry.key, None));
+                    need = Need::Head;
+                }
+                Need::TagsAndHead => {
+                    if head.is_none() {
+                        early_head.get_or_insert_with(|| requests.head(store, &entry.key, None));
+                    }
+                    need = Need::Tags;
+                }
+                _ => {}
+            }
             // An object removed after it was listed ends its lookups.
             match need {
                 Need::Head if head.is_none() => {
-                    let Some(output) = requests.head(store, &entry.key, first.take()).await? else {
+                    let lookup = early_head
+                        .take()
+                        .unwrap_or_else(|| requests.head(store, &entry.key, first.take()));
+                    let Some(output) = lookup.await? else {
                         return Ok(None);
                     };
                     head = Some(output);
@@ -849,27 +868,16 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
                         .map(|head| client::from_head(&entry.key, head))
                         .transpose()?;
                 }
-                Need::HeadAndTags | Need::TagsAndHead if head.is_none() => {
-                    let output = requests.head(store, &entry.key, first.take());
-                    let found = self.tags(&entry.key, None);
-                    let both = if matches!(need, Need::HeadAndTags) {
-                        in_turn(output, found).await?
-                    } else {
-                        let both = in_turn(found, output).await?;
-                        both.map(|(found, output)| (output, found))
-                    };
-                    let Some((output, found)) = both else {
-                        return Ok(None);
-                    };
-                    (head, tags) = (Some(output), Some(found));
-                }
-                // Stored metadata may still have to be decoded after this.
-                Need::Tags | Need::HeadAndTags | Need::TagsAndHead => {
-                    let Some(found) = self.tags(&entry.key, first.take()).await? else {
+                Need::Tags => {
+                    let lookup = early_tags
+                        .take()
+                        .unwrap_or_else(|| self.tags(&entry.key, first.take()));
+                    let Some(found) = lookup.await? else {
                         return Ok(None);
                     };
                     tags = Some(found);
                 }
+                Need::HeadAndTags | Need::TagsAndHead => unreachable!("one of them comes first"),
                 Need::Xattr(_) | Need::HasXattr(_) => unreachable!("filesystem attribute on S3"),
             }
             let file = object.as_ref().map(|o| {
@@ -897,61 +905,41 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
         }
     }
 
-    /// The object's tags, as [`Lookups::head`] gives its metadata.
-    async fn tags(
+    /// Start a request for the object's tags, as [`Lookups::head`] does for its
+    /// metadata.
+    fn tags(
         &self,
         key: &str,
         slot: Option<Permit>,
-    ) -> Result<Option<HashMap<String, String>>> {
+    ) -> impl Future<Output = Result<Option<HashMap<String, String>>>> {
         use aws_sdk_s3::error::ProvideErrorMetadata;
-        let slot = match slot {
-            Some(slot) => slot,
-            None => self.finder.requests.slot().await,
-        };
-        let listing::S3 { client, bucket, .. } = self.finder.store;
-        let request = client.get_object_tagging().bucket(&**bucket).key(key);
-        match apart(async move { slot.run(request.send()).await }).await? {
-            Ok(output) => Ok(Some(
-                output
-                    .tag_set
-                    .into_iter()
-                    .map(|tag| (tag.key, tag.value))
-                    .collect(),
-            )),
-            // Other errors, including a missing bucket, fail the listing.
-            Err(error) if error.code() == Some("NoSuchKey") => Ok(None),
-            Err(error) => {
-                let detail = client::failure("S3 GetObjectTagging", &error);
-                Err(anyhow::Error::new(error.into_service_error())
-                    .context(detail)
-                    .context(format!("read S3 tags for {key:?}")))
+        let Finder {
+            store, requests, ..
+        } = self.finder;
+        let key = key.to_owned();
+        let request = (store.client.get_object_tagging())
+            .bucket(&*store.bucket)
+            .key(&key);
+        requests.start(slot, async move {
+            match request.send().await {
+                Ok(output) => Ok(Some(
+                    output
+                        .tag_set
+                        .into_iter()
+                        .map(|tag| (tag.key, tag.value))
+                        .collect(),
+                )),
+                // Other errors, including a missing bucket, fail the listing.
+                Err(error) if error.code() == Some("NoSuchKey") => Ok(None),
+                Err(error) => {
+                    let detail = client::failure("S3 GetObjectTagging", &error);
+                    Err(anyhow::Error::new(error.into_service_error())
+                        .context(detail)
+                        .context(format!("read S3 tags for {key:?}")))
+                }
             }
-        }
+        })
     }
-}
-
-/// Run two lookups at once, and end as if `second` had followed `first`: if
-/// that fails or finds the object gone, `second` does not matter.
-async fn in_turn<A, B>(
-    first: impl Future<Output = Result<Option<A>>>,
-    second: impl Future<Output = Result<Option<B>>>,
-) -> Result<Option<(A, B)>> {
-    tokio::pin!(first, second);
-    let mut early = None;
-    let first = loop {
-        tokio::select! {
-            result = &mut first => break result?,
-            result = &mut second, if early.is_none() => early = Some(result),
-        }
-    };
-    let Some(first) = first else {
-        return Ok(None);
-    };
-    let second = match early {
-        Some(second) => second,
-        None => second.await,
-    };
-    Ok(second?.map(|second| (first, second)))
 }
 
 fn select_object(

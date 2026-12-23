@@ -64,33 +64,37 @@ impl Lookups {
         self.requests.acquire().await
     }
 
-    /// The HEAD response for `key`, or `None` if there is no such object.
-    /// Uses `slot`, or waits for one.
-    pub async fn head(
+    /// Start a request for the metadata of `key`, which gives `None` if there
+    /// is no such object. It uses `slot`, or waits for one.
+    pub fn head(
         &self,
         store: &listing::S3,
         key: &str,
         slot: Option<Permit>,
-    ) -> Result<Option<HeadObjectOutput>> {
-        let slot = match slot {
-            Some(slot) => slot,
-            None => self.slot().await,
-        };
+    ) -> impl Future<Output = Result<Option<HeadObjectOutput>>> {
         let (client, bucket, key) = (store.client.clone(), store.bucket.clone(), key.to_owned());
-        apart(async move {
-            let request = client::head_output(&client, &bucket, &key, None);
-            slot.run(request).await
+        self.start(slot, async move {
+            client::head_output(&client, &bucket, &key, None).await
         })
-        .await?
     }
-}
 
-/// Run `request` as a task of its own, as making and reading requests takes
-/// more than one thread when there are many. Dropping the result stops it.
-pub(super) fn apart<T: Send + 'static>(
-    request: impl Future<Output = T> + Send + 'static,
-) -> impl Future<Output = Result<T>> {
-    let mut task = tokio::task::JoinSet::new();
-    task.spawn(request);
-    async move { Ok(task.join_next().await.expect("one task was started")?) }
+    /// Start `request` in `slot`, or in the next that is free, as a task of its
+    /// own: making and reading requests takes more than one thread when there
+    /// are many. Dropping the result stops it.
+    pub fn start<T: Send + 'static>(
+        &self,
+        slot: Option<Permit>,
+        request: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> impl Future<Output = Result<T>> {
+        let requests = self.requests.clone();
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(async move {
+            let slot = match slot {
+                Some(slot) => slot,
+                None => requests.acquire().await,
+            };
+            slot.run(request).await
+        });
+        async move { task.join_next().await.expect("one task was started")? }
+    }
 }

@@ -422,22 +422,10 @@ impl<W: Write> Mapping<'_, W> {
                 more,
             }
         };
-        // A key that cannot be a mapping path ends the listing where it is
-        // met, before any request for the keys after it.
-        let keys = stream::try_unfold(keys, |mut keys| async move {
-            let Some(key) = keys.next().await? else {
-                return Ok(None);
-            };
-            if key.key.ends_with('/') && !client::is_directory_marker(&key.key, key.size) {
-                bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", key.key);
-            }
-            Ok::<_, anyhow::Error>(Some((key, keys)))
-        });
         let source_path = &source_path;
         // Each entry as the listing shows it. One that needs a lookup comes
         // with its key, and with whether the lookup decides if it is selected.
-        let listed = keys.map(|entry| {
-            let entry = entry?;
+        let show = &|entry: Key| {
             let marker = client::is_directory_marker(&entry.key, entry.size);
             if contents && entry.key == prefix {
                 return Ok(None);
@@ -484,6 +472,18 @@ impl<W: Write> Mapping<'_, W> {
                 marker,
             };
             Ok::<_, anyhow::Error>(Some((record, lookup)))
+        };
+        // A key that cannot be a mapping path, or that the selection fails on,
+        // ends the listing where it is met, before any request for the keys
+        // after it.
+        let listed = stream::try_unfold(keys, |mut keys| async move {
+            let Some(key) = keys.next().await? else {
+                return Ok(None);
+            };
+            if key.key.ends_with('/') && !client::is_directory_marker(&key.key, key.size) {
+                bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", key.key);
+            }
+            Ok::<_, anyhow::Error>(Some((show(key)?, keys)))
         });
         // As in `find`, one entry at a time waits for a slot.
         let records = listed

@@ -1498,38 +1498,90 @@ fn tag_lookups_skip_removed_objects_and_fail_on_a_missing_bucket() {
     );
 }
 
-/// Metadata and tags that are requested together end the lookups as if one
-/// had followed the other: here HEAD is refused and tagging says that the
-/// object is gone.
+/// Metadata and tags that are requested together count in the order of the
+/// expression, as if one had followed the other.
 #[test]
 fn lookups_made_together_keep_the_order_of_the_expression() {
     let temp = test_support::tempdir().unwrap();
-    let bucket = Bucket::start(
-        BUCKET,
-        Faults {
-            list_only: true,
-            tagging_error: Some("NoSuchKey"),
-            ..Faults::default()
-        },
-    );
-    for (expression, skipped) in [
-        ("s3_tag('Project') = s3_meta('Project')", true),
-        ("s3_meta('Project') = s3_tag('Project')", false),
+    let gone = Faults {
+        tagging_error: Some("NoSuchKey"),
+        ..Faults::default()
+    };
+    let refused = Faults {
+        list_only: true,
+        ..gone
+    };
+    // HEAD is refused, or gives metadata that syq cannot read, while tagging
+    // says that the object is gone. An object that is gone is skipped.
+    for (faults, expression, error) in [
+        (refused, "s3_tag('Project') = s3_meta('Project')", None),
+        (
+            refused,
+            "s3_meta('Project') = s3_tag('Project')",
+            Some("403"),
+        ),
+        (gone, "has_s3_tag('Project') = (mode = 0o644)", None),
+        (
+            gone,
+            "(mode = 0o644) = has_s3_tag('Project')",
+            Some("metadata version 3"),
+        ),
     ] {
-        let output = bucket.find(
-            temp.path(),
-            &[
-                "find",
-                "--on",
-                "s3://bucket",
-                "top.txt",
-                "--where",
-                expression,
-            ],
-        );
-        assert_eq!(output.status.success(), skipped, "{}", output_text(&output));
+        let bucket = Bucket::start(&[("rawmeta", "x")], faults);
+        let args = ["find", "--on", "s3://bucket", "--where", expression];
+        let output = bucket.find(temp.path(), &args);
         assert!(output.stdout.is_empty());
+        let text = output_text(&output);
+        match error {
+            None => assert!(output.status.success(), "{expression}: {text}"),
+            Some(error) => assert!(
+                !output.status.success() && text.contains(error),
+                "{expression}: {text}"
+            ),
+        }
     }
+    // The first also goes first where only one request is made at a time.
+    let bucket = Bucket::start(&[("rawmeta", "x")], Faults::default());
+    for (expression, order) in [
+        ("s3_tag('Project') = s3_meta('Project')", ["TAGS", "HEAD"]),
+        ("s3_meta('Project') = s3_tag('Project')", ["HEAD", "TAGS"]),
+    ] {
+        let args = ["find", "--on", "s3://bucket", "--where", expression];
+        let one = ["--performance-tuning", "s3-requests=1"];
+        let output = bucket.find(temp.path(), &[&args[..], &one].concat());
+        assert_eq!(printed(&output), ["rawmeta"]);
+        let order = order.map(|kind| format!("{kind} rawmeta"));
+        assert_eq!(bucket.take()[1..], order);
+    }
+}
+
+/// An object that the selection fails on ends the mapping, before requests
+/// for the objects after it.
+#[test]
+fn a_mapping_looks_up_nothing_after_an_object_its_selection_fails_on() {
+    let temp = test_support::tempdir().unwrap();
+    let mut objects = vec![("k/a", "xx"), ("k/b", "x")];
+    let keys: Vec<String> = (0..50).map(|i| format!("k/c{i:02}")).collect();
+    objects.extend(keys.iter().map(|key| (key.as_str(), "xx")));
+    let bucket = Bucket::start(&objects, Faults::default());
+    let output = bucket.find(
+        temp.path(),
+        &[
+            "map",
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "k",
+            "--where",
+            "2B / (src.size / 1B - 1) > 0B and src.kind = 'file'",
+        ],
+    );
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(text.contains("division by zero"), "{text}");
+    let mut requests = bucket.take();
+    requests.retain(|request| request.starts_with("HEAD"));
+    assert_eq!(requests, ["HEAD k", "HEAD k/a"]);
 }
 
 /// The implicit base, `.` and `./` all validate the same bucket with one LIST.
