@@ -89,26 +89,27 @@ fn shorten(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Give a stage that may hold older contents another length with `resize`, and
-/// declare it `len` bytes long, while nothing writes it or hashes its end.
-fn resize_stage(file: &File, len: u64, resize: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    let length = crate::write_gate::length_of(file, None)?;
-    let mut declared = length.alone();
-    resize()?;
-    declared.declare(len);
+/// Before new bytes end at `len`, inside a unit of a stage: empty what the
+/// stage has of that unit at once. The write that follows can take several
+/// steps, and none of them leaves old bytes beside new ones.
+fn empty_end(file: &File, len: u64) -> io::Result<()> {
+    let start = unit_start(len);
+    if start < len && file.metadata()?.len() > start {
+        file.set_len(start)?;
+        file.set_len(len)?;
+    }
     Ok(())
 }
 
-/// Before new bytes end at `len`, inside a unit of the existing file at
-/// `target`, which is updated in place and goes on there: clear that unit in one
-/// write, so that it never holds old bytes beside new ones. The rest of the old
-/// end stays until the update is finished, which shows an unfinished one by its
-/// length. A file that has another name, or that its own no longer leads to,
-/// is not the copy's to clear.
+/// The same for the existing file at `target`, which is updated in place: the
+/// unit is cleared in one write. What the file holds after it stays until the
+/// update is finished, which shows an unfinished one by its length. A file that
+/// has another name, or that its own no longer leads to, is not the copy's to
+/// clear.
 fn clear_end_in_place(target: &RootedTarget, file: &File, len: u64) -> Result<()> {
     let current = file.metadata()?;
     let start = unit_start(len);
-    if start < len && current.len() > len {
+    if start < len && current.len() > start {
         require_only_name(target, &current)?;
         let end = current.len().min(start + MIN_HASH_BLOCK_BYTES);
         file.write_all_at(&vec![0; (end - start) as usize], start)
@@ -1099,6 +1100,7 @@ impl FsOps {
     /// show the rest of it.
     pub(crate) fn require_whole_unit_writes(&mut self) {
         self.whole_unit_writes = true;
+        crate::write_gate::keep_lengths();
     }
 
     /// The length of `file`, for a receiver with such a sender.
@@ -4683,6 +4685,9 @@ impl FsOps {
             {
                 let _hash = self.operation.span(Stage::Hashing);
                 hashes.push(match digest {
+                    // The file's end is for who asks for just that, and holds
+                    // it still (`hash_file_blocks`).
+                    _ if got < want && self.whole_unit_writes => algorithm.hash(&[]),
                     Some(h) => h.finalize(),
                     None => algorithm.hash(&buf[..got]),
                 });

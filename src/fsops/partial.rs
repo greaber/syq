@@ -1098,10 +1098,13 @@ impl FsOps {
             // seeding it. Give sparse stages their full length as on first
             // creation: a trailing hole need not write anything at EOF.
             if old_size > size || (self.sparse && old_size < size) {
-                resize_stage(&file, size, || {
-                    shorten(&file, size)?;
-                    self.set_copy_length(&file, size)
-                })?;
+                let length = self.guarded_length(&file, None)?;
+                let mut declared = length.as_ref().map(|length| length.alone());
+                shorten(&file, size)?;
+                self.set_copy_length(&file, size)?;
+                if let Some(declared) = &mut declared {
+                    declared.declare(size);
+                }
             }
         } else {
             self.preallocate_new_partial(&file, size)?;
@@ -3554,12 +3557,20 @@ impl FsOps {
                     )));
                 }
             }
+            // An in-place request whose name held another file writes a stage
+            // (`create_inplace_output`).
+            let in_place = match end.is_some().then(|| stages::get(held)).transpose()? {
+                None => false,
+                Some(Some(held)) => inplace && held.relative == rooted.relative,
+                // Published since. Its end is not to be written any more.
+                Some(None) => return Ok(Err(stages::not_held(label))),
+            };
             if let Some(end) = &end {
                 // What the file holds in that unit goes first.
-                let cut = if inplace {
+                let cut = if in_place {
                     clear_end_in_place(&rooted, file.file(), end.size)
                 } else {
-                    shorten(file.file(), end.size).map_err(Into::into)
+                    empty_end(file.file(), end.size).map_err(Into::into)
                 };
                 if let Err(error) = cut {
                     return Ok(Err(error));
@@ -3584,7 +3595,7 @@ impl FsOps {
             let result = result.map(|_| ());
             if result.is_ok() {
                 writing.bytes(len);
-                if let Some(end) = end.as_mut().filter(|_| inplace) {
+                if let Some(end) = end.as_mut().filter(|_| in_place) {
                     end.written_end = Some(end.size);
                 }
             }

@@ -706,6 +706,11 @@ pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
         && patch.reuse.iter().all(Option::is_some)
 }
 
+/// Whether a patch carries the last bytes of its file.
+fn writes_end(patch: &SmallPatch) -> bool {
+    patch.reuse.last().is_some_and(Option::is_none)
+}
+
 /// Refuse a patch that reuses a last block shorter than a unit
 /// (`proto::MIN_HASH_BLOCK_BYTES`) unless the file it takes the block from,
 /// `len` bytes long, ends there too, as well as the one it was compared with,
@@ -1439,9 +1444,8 @@ impl FsOps {
         if let Some(declared) = &mut declared {
             declared.declare(patch.len);
         }
-        let writes_end = patch.reuse.last().is_some_and(Option::is_none);
         if self.whole_unit_writes {
-            if writes_end {
+            if writes_end(patch) {
                 clear_end_in_place(target, file, patch.len)?;
             } else {
                 // The file may have grown since its blocks were checked.
@@ -1459,7 +1463,7 @@ impl FsOps {
         writing.bytes(written);
         drop(writing);
         check_written_file(&target.root, Some(dev), file, &target.label)?;
-        let written_end = writes_end.then_some(patch.len);
+        let written_end = writes_end(patch).then_some(patch.len);
         let current =
             self.finish_update_length(target, file, file.metadata()?, patch.len, written_end)?;
         finish_updated_metadata(target, file, &current, &patch.meta, patch.flags)?;
@@ -1684,6 +1688,9 @@ impl FsOps {
         if stage.cloned && self.whole_unit_writes {
             // It is the whole old file, before any new block is written.
             shorten(&stage.file, patch.len)?;
+            if writes_end(patch) {
+                empty_end(&stage.file, patch.len)?;
+            }
         }
         let unchanged =
             || -> Result<bool> { Ok(fingerprint(&source.old.metadata()?) == source.basis) };
@@ -1739,7 +1746,9 @@ impl FsOps {
             let patch = source.patch;
             // The blocks an ordinary patch reuses can end past the last whole
             // unit. Nothing hashes its stage.
-            let len = if self.whole_unit_writes {
+            let len = if self.whole_unit_writes && writes_end(patch) {
+                source.basis.len.min(unit_start(patch.len))
+            } else if self.whole_unit_writes {
                 reusable_len(source.basis.len, patch.len)
             } else {
                 let reusable = patch

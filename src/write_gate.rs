@@ -142,6 +142,18 @@ thread_local! {
     pub(crate) static INODES_COLLIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+static KEEPS_LENGTHS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep the lengths of held files from now on: this process serves a restricted
+/// receiver.
+pub(crate) fn keep_lengths() {
+    KEEPS_LENGTHS.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn keeps_lengths() -> bool {
+    KEEPS_LENGTHS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The length of `file`, whose metadata is `known` if that was read already.
 pub(crate) fn length_of(file: &File, known: Option<&std::fs::Metadata>) -> io::Result<Arc<Length>> {
     static LENGTHS: OnceLock<Mutex<ByInode<Length>>> = OnceLock::new();

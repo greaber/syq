@@ -346,11 +346,13 @@ fn hold_if(
 ) -> io::Result<Option<crate::write_gate::InUse>> {
     let file = file.try_clone()?;
     let in_use = crate::write_gate::InUse::default();
-    let length = crate::write_gate::length_of(&file, opened.as_ref())?;
-    if again {
-        in_use.keep(length);
-    } else {
-        in_use.declare(length, declared);
+    if crate::write_gate::keeps_lengths() {
+        let length = crate::write_gate::length_of(&file, opened.as_ref())?;
+        if again {
+            in_use.keep(length);
+        } else {
+            in_use.declare(length, declared);
+        }
     }
     let mut released = Vec::new();
     {

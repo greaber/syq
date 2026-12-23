@@ -16343,6 +16343,21 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
             "{off} {len} {block}"
         );
     }
+    // A block that the file ends in does not show that end.
+    let past = Request::HashBlocks {
+        off: 2 * UNIT as u64,
+        path: path_bytes(&path),
+        source: None,
+        which: proto::Which::Final,
+        copy_id: id,
+        block: UNIT as u64,
+        len: UNIT as u64,
+        attempt: 0,
+    };
+    assert_eq!(
+        hashes(call(&authority, &mut ops, past).unwrap()),
+        [digest(b"")]
+    );
     let request = window(&path, true, UNIT, 1, UNIT);
     let mut other = authority.test_ops();
     assert!(!hashes(call(&authority, &mut other, request).unwrap()).contains(&part));
@@ -16513,9 +16528,10 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
     }
 
     // Nor does the stage of a streamed patch hold a unit of both before the
-    // patch ends. It has a name that other connections can ask about.
-    {
-        let long: Vec<u8> = (0..32 * UNIT).map(|at| (at % 251 + 1) as u8).collect();
+    // patch ends, or the old end that the patch replaces. It has a name that
+    // other connections can ask about.
+    for old_len in [32 * UNIT, 18 * UNIT - 1] {
+        let long: Vec<u8> = (0..old_len).map(|at| (at % 251 + 1) as u8).collect();
         let (authority, mut ops, path) = fresh(false);
         fs::write(&path, &long).unwrap();
         let len = 18 * UNIT - 1;
@@ -16531,8 +16547,8 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         };
         let existing = existing[0].as_ref().unwrap();
         let mut reuse: Vec<_> = existing.hashes.iter().copied().map(Some).collect();
-        assert_eq!(reuse.len(), 17);
-        reuse.push(None);
+        reuse.resize(18, None);
+        reuse[17] = None;
         let mut patch = small_patch(&path, len as u64, UNIT as u64, reuse, &[]);
         patch.basis = existing.fingerprint;
         let begin = Request::PatchBegin {
