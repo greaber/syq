@@ -16,6 +16,9 @@ mod mv;
 #[path = "s3/listing.rs"]
 mod listing;
 
+#[path = "support/nofile.rs"]
+mod nofile;
+
 #[path = "s3/compare.rs"]
 mod compare;
 
@@ -377,6 +380,7 @@ fn serve(
             first.split_whitespace().nth(1).unwrap(),
             &headers,
             &gate,
+            &requests,
         );
         return;
     }

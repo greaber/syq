@@ -56,6 +56,8 @@ struct Store {
     temp: tempfile::TempDir,
     /// Whether syq takes the service to list in byte order, in debug builds.
     divides: &'static str,
+    /// Whether it takes files to be in memory.
+    in_memory: &'static str,
     /// What the last copy printed.
     said: Mutex<String>,
 }
@@ -355,6 +357,7 @@ impl Store {
             worker: Some(worker),
             temp: test_support::tempdir().unwrap(),
             divides: "0",
+            in_memory: "1",
             said: Mutex::default(),
         }
     }
@@ -392,7 +395,7 @@ impl Store {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
-            .env("SYQ_TEST_S3_FILES_IN_MEMORY", "1")
+            .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
             .current_dir(self.temp.path())
             .capture_output()
             .unwrap()
@@ -553,12 +556,9 @@ fn new_files_beside_remembered_ones_need_no_request_each() {
         for i in 0..new {
             std::fs::write(store.path(&format!("tree/new{i:05}")), "new").unwrap();
         }
-        let again = store.upload(&["--dry-run"]);
-        // How many depends on how busy this machine is.
-        assert!(
-            asked(&again, "HEAD") < new * 3 / 4,
-            "{known} {new} {again:?}"
-        );
+        // With few requests at once, the listing answers before most of them.
+        let again = store.upload(&["--dry-run", "--resource-limits", "s3-requests=16"]);
+        assert!(asked(&again, "HEAD") < new / 2, "{known} {new} {again:?}");
     }
 }
 
@@ -598,9 +598,10 @@ fn a_small_upload_into_a_large_prefix_reads_one_page() {
     assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
 }
 
-/// Another client stores the same bytes without syq's metadata.
+/// Another client stores the same bytes without syq's metadata. Equal contents
+/// are left alone, unless the time is asked for.
 #[test]
-fn an_upload_restores_metadata_that_another_client_dropped() {
+fn an_upload_restores_metadata_that_another_client_dropped_if_asked_to() {
     let store = uploaded(100);
     store.wait(10);
     let now = store.state.clock.load(Ordering::Relaxed);
@@ -608,7 +609,13 @@ fn an_upload_restores_metadata_that_another_client_dropped() {
         object.modified = now;
         object.metadata.clear();
     });
-    assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
+    let again = store.upload(&TIMES);
+    assert_eq!(
+        (asked(&again, "PUT"), asked(&again, "COPY")),
+        (0, 1),
+        "{again:?}"
+    );
     assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), "1700000007");
 }
 
@@ -708,6 +715,108 @@ fn an_empty_file_is_no_directory() {
     ];
     let output = store.run(&args);
     assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+}
+
+/// Another tool stored these, without a time. What syq does with files of the
+/// same contents and other times depends on nothing but their contents.
+#[test]
+fn equal_contents_are_left_alone_however_syq_finds_out() {
+    let large = "a line of text\n".repeat(20_000);
+    let contents = ["short", "short\n", "", large.as_str()];
+    for (in_memory, remembers) in [("1", true), ("1", false), ("0", true), ("0", false)] {
+        let mut store = Store::new();
+        store.in_memory = in_memory;
+        std::fs::create_dir(store.path("tree")).unwrap();
+        for i in 0..40 {
+            let path = store.path(&format!("tree/{i:05}"));
+            std::fs::write(&path, contents[i % contents.len()]).unwrap();
+        }
+        store.upload(&[]);
+        for object in store.state.objects.lock().unwrap().values_mut() {
+            object.metadata.clear();
+        }
+        store.wait(60);
+        store.download();
+        let retime = || {
+            for tree in ["tree", "out"] {
+                for i in 0..40 {
+                    set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+                }
+            }
+        };
+        retime();
+        let case = format!("in memory: {in_memory}, remembers: {remembers}");
+        for _ in 0..3 {
+            if !remembers {
+                store.forget();
+            }
+            let up = store.upload(&[]);
+            assert_eq!(
+                (asked(&up, "PUT"), asked(&up, "COPY")),
+                (0, 0),
+                "{case} {up:?}"
+            );
+            let down = store.download();
+            assert_eq!(asked(&down, "GET"), 0, "{case} {down:?}");
+            assert_eq!(time(&store.path("out/00003")), 1_500_000_000, "{case}");
+        }
+        // One that differs is copied, whatever its size.
+        for (i, text) in contents
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| !text.is_empty())
+        {
+            for tree in ["tree", "out"] {
+                let path = store.path(&format!("{tree}/{i:05}"));
+                std::fs::write(&path, text.to_uppercase()).unwrap();
+                set_time(&path, 1_500_000_000);
+            }
+        }
+        assert_eq!(asked(&store.download(), "GET"), 3, "{case}");
+        for i in [0, 1, 3] {
+            let path = store.path(&format!("tree/{i:05}"));
+            std::fs::write(&path, contents[i].to_uppercase()).unwrap();
+        }
+        assert_eq!(asked(&store.upload(&[]), "PUT"), 3, "{case}");
+    }
+}
+
+/// A file with another time than its object is read again only if it changed.
+#[test]
+fn a_comparison_is_remembered_for_the_file_it_was_about() {
+    let mut store = Store::new();
+    store.in_memory = "0";
+    store.files(20);
+    store.upload(&[]);
+    for object in store.state.objects.lock().unwrap().values_mut() {
+        object.metadata.clear();
+    }
+    store.wait(60);
+    store.download();
+    for i in 0..20 {
+        set_time(&store.path(&format!("out/{i:05}")), 1_500_000_000);
+    }
+    store.forget();
+    // A change right after this could leave the file's times as they are.
+    thread::sleep(Duration::from_secs(5));
+    let first = [store.upload(&[]), store.download()];
+    assert_eq!(first.map(|counts| asked(&counts, "HEAD")), [20, 21]);
+    only_lists(&store.upload(&[]));
+    assert_eq!(asked(&store.download(), "HEAD"), 1);
+    // The same size and time, and other contents.
+    for tree in ["tree", "out"] {
+        let path = store.path(&format!("{tree}/00003"));
+        let set = time(&path);
+        std::fs::write(&path, "CONTENTS 3").unwrap();
+        set_time(&path, set);
+    }
+    let down = store.download();
+    assert_eq!(
+        (asked(&down, "HEAD"), asked(&down, "GET")),
+        (2, 1),
+        "{down:?}"
+    );
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
 }
 
 /// What matched says nothing about other files of the same times and sizes.

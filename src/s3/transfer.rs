@@ -1,6 +1,7 @@
 use super::Route;
 mod authorization;
 mod checkpoint;
+pub(in crate::s3) mod comparison;
 mod cross_copy;
 mod directory_permissions;
 mod discovery;
@@ -535,6 +536,26 @@ impl Engine {
     }
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
         let setup = super::diagnostics::start();
+        let (engine, note) = Self::connect(args, progress).await?;
+        let (args, progress) = (&engine.args, &engine.progress);
+        if let Some(note) = note.filter(|_| args.verbose > 0) {
+            progress.println(&note);
+        }
+        // With a bandwidth limit, requests wait for each other.
+        if matches!(engine.options.route, Route::Upload | Route::Download)
+            && engine.options.retries > 0
+            && args.transfer.bwlimit_bytes == 0
+        {
+            let progress = progress.clone();
+            engine
+                .tuning
+                .follow_requests(move || (progress.bytes_left(), progress.files_left()));
+        }
+        super::diagnostics::elapsed(setup, "client_setup", 0);
+        Ok(Arc::new(engine))
+    }
+    /// An engine with its connections, and what to tell the user about them.
+    async fn connect(args: Arc<Args>, progress: Arc<Progress>) -> Result<(Self, Option<String>)> {
         let mut options = args.storage.options.clone().unwrap();
         // A delegated signing request carries the caller's endpoint. For a
         // local client, leave environment and profile resolution to the SDK.
@@ -556,9 +577,6 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
-        if let Some(note) = note.filter(|_| args.verbose > 0) {
-            progress.println(&note);
-        }
         anyhow::ensure!(
             authorization.is_none() || (options.ambient() && options.source_service.is_none()),
             "only s3:// buckets can be used with --auth-from"
@@ -590,17 +608,8 @@ impl Engine {
             tuning.requests.share(shared.clone());
             source.tuning.requests.share(shared);
         }
-        // With a bandwidth limit, requests wait for each other.
-        if matches!(options.route, Route::Upload | Route::Download)
-            && options.retries > 0
-            && args.transfer.bwlimit_bytes == 0
-        {
-            let progress = progress.clone();
-            tuning.follow_requests(move || (progress.bytes_left(), progress.files_left()));
-        }
-        super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
-        Ok(Arc::new(Self {
+        let engine = Self {
             tuning,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
@@ -633,7 +642,8 @@ impl Engine {
             destination_unordered: Default::default(),
             checkpoints: Default::default(),
             checkpoints_left: Default::default(),
-        }))
+        };
+        Ok((engine, note))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let engine = self.clone();
@@ -2053,7 +2063,7 @@ impl Engine {
         let comparable = existing
             .as_ref()
             .filter(|o| o.kind() == source.kind() && o.size == size);
-        let stored_hash = comparable.and_then(|o| self.stored_comparison_hash(o));
+        let stored_hash = comparable.and_then(|o| self.comparison_hash(o));
         let comparison_algorithm = (source.kind() != ObjectKind::Dir
             && comparable.is_some()
             && (self.args.checksum || protected_existing || stored_hash.is_some()))
@@ -2234,13 +2244,12 @@ impl Engine {
                         .map(|head| client::from_head(&source.key, &head))
                         .transpose()?
                         .inspect(|object| self.learn(object, clock));
-                    same_contents = object.is_some_and(|object| {
-                        let hash = self.stored_comparison_hash(&object);
-                        (object.kind(), object.size) == (source.kind(), size)
-                            && hash.is_some_and(|(stored, hash)| {
-                                stored == algorithm && hash.eq_ignore_ascii_case(&source_hash)
-                            })
-                    });
+                    let still = |object: &Object| {
+                        let seen = self.seen.get();
+                        object.kind() == source.kind()
+                            && seen.is_some_and(|seen| seen.has_contents_of(&source.key, object))
+                    };
+                    same_contents = object.as_ref().is_some_and(still);
                 }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
@@ -2260,6 +2269,13 @@ impl Engine {
             ))
         );
         if same_contents {
+            // A hash that syq stored is remembered, and compared with the file.
+            let known =
+                |object: &Object| object.metadata.as_ref().is_some_and(|m| m.hash.is_some());
+            if head.is_some() && !existing.as_ref().is_some_and(known) {
+                let object = existing.as_ref().and_then(shown);
+                self.found_same(&source.key, object, &source.meta);
+            }
             return self
                 .prepare_accepted_upload(
                     source,
@@ -4025,7 +4041,7 @@ impl Engine {
                 && (self.args.copy_policy.compare == crate::cli::CopyCompare::Size
                     || (explicit.mtime.is_none() && same_time));
             let requested = self.args.checksum || self.args.protects_existing_contents();
-            if !unchanged && (requested || self.stored_comparison_hash(&object).is_some()) {
+            if !unchanged && (requested || self.comparison_hash(&object).is_some()) {
                 match self.verify_download(root, &path, &object, same_time).await {
                     Ok(DownloadCheck::Matched(hashed, matched_by)) => {
                         basis = matched_by;
@@ -4039,6 +4055,9 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
                 unchanged = checked.is_some();
+                if unchanged && !same_time && self.compares_contents(None) {
+                    self.found_same(&job.key, shown(&object), &m);
+                }
             }
         }
         anyhow::ensure!(
@@ -5001,7 +5020,7 @@ impl Engine {
     ) -> Result<DownloadCheck> {
         let file = root.open_regular_read(path)?;
         let state = FileState::of(&file.metadata()?);
-        let stored = self.stored_comparison_hash(object);
+        let stored = self.comparison_hash(object);
         let requested = self.args.hashing.algorithm;
         let algorithm = stored.map_or(ComparisonAlgorithm::Hash(requested), |(algorithm, _)| {
             algorithm
@@ -5012,7 +5031,8 @@ impl Engine {
             (hash.to_owned(), None)
         } else {
             // Different times suggest an update. Always compare hashes.
-            self.read_for_hash(object, requested, !same_time).await?
+            self.read_for_hash(object, requested, !same_time, None)
+                .await?
         };
         if !actual.eq_ignore_ascii_case(&expected) {
             return Ok(DownloadCheck::Different(body));
@@ -5172,6 +5192,15 @@ impl Engine {
             && !self.args.protects_existing_contents()
     }
 
+    /// [`Self::stored_comparison_hash`], or the MD5 that an ETag can be. Where it
+    /// is something else, no file matches it, and is copied as without it.
+    fn comparison_hash<'a>(&self, object: &'a Object) -> Option<(ComparisonAlgorithm, &'a str)> {
+        let etag = object.etag.trim_matches('"');
+        let md5 = self.uses_provider_checksums() && super::seen::can_be_md5(etag);
+        let md5 = md5.then_some((ComparisonAlgorithm::Hash(HashAlgorithm::Md5), etag));
+        self.stored_comparison_hash(object).or(md5)
+    }
+
     fn stored_comparison_hash<'a>(
         &self,
         object: &'a Object,
@@ -5205,38 +5234,51 @@ impl Engine {
         object: &Object,
         algorithm: HashAlgorithm,
     ) -> Result<String> {
-        Ok(self.read_for_hash(object, algorithm, false).await?.0)
+        Ok(self.read_for_hash(object, algorithm, false, None).await?.0)
     }
 
+    /// Hash `object`, whose whole body may be on its way already as `initial`.
     async fn read_for_hash(
         self: &Arc<Self>,
         object: &Object,
         algorithm: HashAlgorithm,
         retain: bool,
+        initial: Option<(ByteStream, super::tuning::Permit)>,
     ) -> Result<(String, Option<SingleBody>)> {
         // The hash of any range that starts at a whole MiB fits in the tree.
         let range = self.part_size(object.size).next_multiple_of(1 << 20);
         let at_once = self.part_workers().min(self.tuning.request_capacity());
-        if algorithm == HashAlgorithm::Blake3 && object.size > range && at_once > 1 {
+        if initial.is_none()
+            && algorithm == HashAlgorithm::Blake3
+            && object.size > range
+            && at_once > 1
+        {
             return Ok((self.blake3_in_ranges(object, range).await?, None));
         }
-        let mut slot = self.tuning.requests.acquire().await;
+        let (mut initial, mut slot) = match initial {
+            Some((body, slot)) => (Some(body), slot),
+            None => (None, self.tuning.requests.acquire().await),
+        };
         let mut attempt = 0;
         loop {
             self.check_cancelled()?;
-            let mut answered = false;
+            let mut answered = initial.is_some();
             let mut retry_delay = None;
             let mut unanswerable = false;
             let result: Result<(String, Option<ComparedBody>)> = async {
-                let mut body = slot
-                    .run(self.get_pinned_body(
-                        object,
-                        attempt,
-                        &mut answered,
-                        &mut retry_delay,
-                        &mut unanswerable,
-                    ))
-                    .await?;
+                let mut body = match initial.take() {
+                    Some(body) => body,
+                    None => {
+                        slot.run(self.get_pinned_body(
+                            object,
+                            attempt,
+                            &mut answered,
+                            &mut retry_delay,
+                            &mut unanswerable,
+                        ))
+                        .await?
+                    }
+                };
                 // Only reserve memory once the pinned response has arrived.
                 // A failed attempt drops its bytes before the retry.
                 let mut saved =
@@ -5738,6 +5780,11 @@ enum LocalReplacement {
     /// The file holds them, but cannot be copied: the object is downloaded
     /// to replace it.
     Download(MatchedFile),
+}
+
+/// What a listing would show of an object that a request reported.
+fn shown(object: &Object) -> Option<super::seen::Shown> {
+    super::seen::Shown::of(object.size, &object.etag, object.mtime)
 }
 
 /// A file as it was before it was hashed: its identity, size and times.

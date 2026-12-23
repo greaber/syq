@@ -206,8 +206,8 @@ syq cp --from s3://backups/backup/project notes.txt --into pulled -nv
 To check the whole upload, [`syq diff`](commands/diff.md) with
 `--compare hash` can use a hash stored with an object, and downloads objects
 [without one](integrity-checking.md#comparison), such as most large files. Use
-`--compare hash,rehash` to read the current bytes of every object. Downloads
-can incur charges.
+`--compare hash,rehash` to read the current bytes of every object whose size
+matches. Downloads can incur charges.
 
 ```sh
 syq diff project --to s3://backups --into backup --compare hash,rehash
@@ -292,23 +292,27 @@ with one HEAD request for the bucket itself.
   change to succeed. Changing an existing object's metadata rewrites it. See
   [Copies between S3 buckets](#copies-between-s3-buckets). Special files are
   unsupported.
-- **Unchanged files:** Syq remembers the objects a copy uploaded, downloaded
-  or checked. When you repeat the copy on the same machine, it finds
-  unchanged files from the bucket listing, without a request for each. It
-  still checks an object that the listing shows was replaced, and any it
-  doesn't remember. With `--copy-metadata`, the first repeat after an upload
-  checks every object once.
+- **Unchanged files:** A file whose size and time match those of its object
+  counts as unchanged. If only the times differ, syq compares the contents. If
+  they are the same, it leaves the file and the object as they are, with their
+  times; add `--copy-metadata=times` to make these match. Otherwise it copies
+  the file again.
 
-  Syq also compares files of up to 128 KiB that it doesn't remember, as on
-  another machine, with the MD5 checksums that most services show in a
-  listing. It does so if the files are in memory and yours, and checks the
-  others with a request each, as it does with `--copy-metadata`,
-  `--compare hash` or `--compare size`. A file or object with the same
-  contents stays as it is, also when another tool uploaded the object and no
-  file time is stored with it. Some checksums are not of the contents, as
-  after a multipart upload or with some kinds of encryption; syq checks those
-  objects with requests. So it does for files under 4 KiB that don't end with
-  a line break, since they could be the target of a symlink.
+  To compare, syq uses the hash it stored with the object, or else a checksum
+  or MD5 that the service reports. If there is none, it copies the file again.
+  That is so for objects that another tool uploaded in parts, usually large
+  ones, unless the service reports a checksum, and with some kinds of
+  encryption.
+
+  Syq doesn't need a request for each file to find this out. It goes by the
+  bucket listing, and by what earlier copies on the same machine found. This
+  changes how long a copy takes, not what it does. There is one exception: if
+  syq hasn't seen an object before, it takes a symlink's object for a file's if
+  the target ends in a line break and the file has the same contents. Copies
+  with `--compare hash`, `--integrity-checking`, `--copy-if`,
+  `--only-existing`, any `--if-exists` other than `update` or `--auth-from`,
+  and `syq mv`, look at each object. So does the first repeat after an upload
+  with `--copy-metadata`.
 
   To save time over long distances, a repeated copy of a directory with 500
   objects or more asks for its directories' listings at the same time. It
@@ -316,18 +320,14 @@ with one HEAD request for the bucket itself.
   directories' names have little in common, instead of one for each 1,000.
   The first repeat of a download on another machine can send up to 30 more.
 
-  Since it goes by the listing, it doesn't notice an object that someone else
-  replaces after syq has listed it, or that the listing doesn't show as
-  replaced yet; the next copy does. If someone else stores the same contents
-  with other metadata within seconds of syq's own upload, later copies can
-  miss that too. A repeated copy doesn't report an object that you may no
-  longer read, and replaces it if your file changed. `--compare hash`,
-  `--integrity-checking`, `--copy-if`, `--only-existing`, any `--if-exists`
-  other than `update`, `syq mv`, `--auth-from` and copies between buckets
-  don't use what syq remembers. To check every object against its stored hash,
-  use `--compare hash`. What syq remembers is in `~/.cache/syq/s3-seen/`,
-  which holds 96 bytes per object and the names of some directories, and which
-  you can delete.
+  Since it goes by the listing, a repeated copy doesn't notice an object that
+  someone else replaces after syq has listed it, or that the listing doesn't
+  show as replaced yet; the next copy does. If someone else stores the same
+  contents with other metadata within seconds of syq's own upload, later
+  copies can miss that too. A repeated copy doesn't report an object that you
+  may no longer read, and replaces it if your file changed. What syq remembers
+  is in `~/.cache/syq/s3-seen/`, which holds 96 bytes per object and the names
+  of some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
@@ -535,12 +535,13 @@ change is not found again: remove its parts with provider tools or a
 lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags
-and storage class are copied only when selected with `--copy-metadata`. Syq
-also stores its own metadata with each object: the source's, or for an object
-without it, the source's Last-Modified time as its modification time. It
-checks the data against a hash the source stores, and with
-`--integrity-checking transfer=ALGORITHM` each request also sends a checksum
-of what it writes for the destination to check.
+and storage class are copied only when selected with `--copy-metadata`.
+Backblaze B2 doesn't store tags, so with `tags` selected, copying an object
+that has tags to B2 fails. Syq also stores its own metadata with each object:
+the source's, or for an object without it, the source's Last-Modified time as
+its modification time. It checks the data against a hash the source stores,
+and with `--integrity-checking transfer=ALGORITHM` each request also sends a
+checksum of what it writes for the destination to check.
 
 A rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the

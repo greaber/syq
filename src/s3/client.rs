@@ -578,15 +578,6 @@ async fn bucket_region(client: &Client, bucket: &str) -> std::result::Result<Str
 }
 
 /// Also returns a note for verbose output when the region lookup got no answer.
-pub(super) async fn connect(
-    options: &mut Options,
-    control: std::sync::Arc<super::tuning::ControlSamples>,
-    uploads: std::sync::Arc<super::cancel::Cancellation>,
-) -> Result<(Client, Option<String>)> {
-    let (client, note, _) = connect_authorized(options, control, uploads, None, None).await?;
-    Ok((client, note))
-}
-
 pub(super) async fn connect_authorized(
     options: &mut Options,
     control: std::sync::Arc<super::tuning::ControlSamples>,
@@ -627,7 +618,7 @@ pub(super) async fn connect_authorized(
     .await
 }
 
-/// Connects with this machine's own configuration, like [`connect`], and also
+/// Connects with this machine's own configuration, and also
 /// returns the credentials provider the client signs with.
 pub(super) async fn connect_local(
     options: &mut Options,
@@ -1928,13 +1919,10 @@ pub(super) fn metadata_update_request(
         head.missing_meta().unwrap_or(0) == 0,
         "cannot update S3 metadata: the service omitted existing metadata (x-amz-missing-meta); replacing it would lose those entries"
     );
-    let encode = |text: &str| {
-        percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
-    };
     let mut request = super::authorization::Unsigned::new("PUT", key)
         .header(
             "x-amz-copy-source",
-            &format!("{}/{}", encode(bucket), encode(key)),
+            &super::metadata_copy::copy_source(bucket, key, None),
         )
         .header(
             "x-amz-copy-source-if-match",

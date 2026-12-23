@@ -7,16 +7,16 @@
 //! order. Elsewhere its pages are read one at a time, each asked for with the
 //! continuation token of the one before.
 use super::listing::ordered::{Listing, Misordered, Object as Key};
-use super::{client, listing, local};
+use super::{
+    client, listing, local,
+    lookups::{Lookups, AHEAD},
+};
 use crate::cli::{Args, SourceSelection};
 use crate::native_map::{Emitter, Field, Options};
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use futures_util::{stream, StreamExt, TryStreamExt};
-use std::{collections::HashSet, io::Write, sync::Arc};
-
-/// Objects whose requested metadata is read at a time, ahead of the output.
-const LOOKUPS: usize = 32;
+use std::{collections::HashSet, io::Write};
 
 pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Result<()> {
     let mut storage = args.storage.options.clone().expect("S3 map options");
@@ -32,8 +32,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
         .enable_all()
         .build()?
         .block_on(async {
-            let (client, note) =
-                client::connect(&mut storage, Arc::default(), Arc::default()).await?;
+            let (client, note, lookups) = Lookups::connect(&mut storage, None).await?;
             if let Some(note) = note {
                 crate::output::diagnostic!("syq map: {note}");
             }
@@ -110,6 +109,7 @@ pub(crate) fn run(args: &Args, options: &Options, out: &mut impl Write) -> Resul
                 options,
                 client: &client,
                 store: &store,
+                lookups: &lookups,
                 bucket: &storage.bucket,
                 concurrency: storage.concurrency.min(client::LISTING_REQUESTS),
                 base: &base,
@@ -259,6 +259,7 @@ struct Mapping<'a, W> {
     options: &'a Options,
     client: &'a aws_sdk_s3::Client,
     store: &'a listing::S3,
+    lookups: &'a Lookups,
     bucket: &'a str,
     /// The most listing requests at a time.
     concurrency: usize,
@@ -380,7 +381,14 @@ impl<W: Write> Mapping<'_, W> {
         claims: &mut Claims,
     ) -> Result<()> {
         let (args, client, bucket) = (self.args, self.client, self.bucket);
+        let (store, lookups) = (self.store, self.lookups);
         let details = self.details();
+        let selection = args.selection.expressions.requirements();
+        // Without lookups, entries are written as soon as they are listed.
+        let ahead = match details || selection.needs_s3_head {
+            true => AHEAD,
+            false => 1,
+        };
         let service_time = self.options.include.contains(&Field::S3LastModified)
             || args.selection.expressions.uses_source_s3_time();
         let source_path = local::key_path(&source.path)?;
@@ -415,86 +423,97 @@ impl<W: Write> Mapping<'_, W> {
                 more,
             }
         };
-        // A key that cannot be a mapping path ends the listing where it is
-        // met, before any request for the keys after it.
-        let keys = stream::try_unfold(keys, |mut keys| async move {
-            let Some(key) = keys.next().await? else {
-                return Ok(None);
-            };
-            if key.key.ends_with('/') && !client::is_directory_marker(&key.key, key.size) {
-                bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", key.key);
-            }
-            Ok::<_, anyhow::Error>(Some((key, keys)))
-        });
         let source_path = &source_path;
-        let records = keys
-            .map(|entry| async move {
-                let entry = entry?;
-                let marker = client::is_directory_marker(&entry.key, entry.size);
-                if contents && entry.key == prefix {
-                    return Ok(None);
-                }
-                let relative = entry
-                    .key
-                    .strip_prefix(prefix)
-                    .context("S3 listing returned a key outside the requested prefix")?;
-                let suffix = if marker {
-                    relative.strip_suffix('/').unwrap_or(relative)
-                } else {
-                    relative
-                };
-                let src = if contents {
-                    suffix.to_owned()
-                } else {
-                    local::join(source_path, suffix)
-                };
-                let dst = local::join(destination, suffix);
-                let object_time = entry.last_modified.filter(|_| service_time);
-                let expression_path =
-                    crate::expression::source_path(source_path.as_bytes(), suffix.as_bytes());
-                let selected = args.selection.expressions.selects_known(
-                    crate::expression::Facts::S3Listing {
-                        size: entry.size,
-                        directory_marker: marker,
-                        last_modified: object_time,
-                    },
-                    expression_path,
-                )?;
-                if selected == Some(false) {
-                    return Ok(None);
-                }
-                let object = if details || selected.is_none() {
-                    Some(
-                        client::head(client, bucket, &entry.key)
-                            .await?
-                            .context("S3 source disappeared during mapping generation")?,
-                    )
-                } else {
-                    None
-                };
-                if selected.is_none()
-                    && !args.selection.expressions.selects(
-                        &object
-                            .as_ref()
-                            .expect("expression metadata")
-                            .expression_file(),
-                        expression_path,
-                    )?
-                {
-                    return Ok(None);
-                }
-                Ok::<_, anyhow::Error>(Some(Record {
-                    path: suffix.to_owned(),
-                    relative: relative.to_owned(),
-                    src: src.into_bytes(),
-                    dst: dst.into_bytes(),
+        // Each entry as the listing shows it. One that needs a lookup comes
+        // with its key, and with whether the lookup decides if it is selected.
+        let show = &|entry: Key| {
+            let marker = client::is_directory_marker(&entry.key, entry.size);
+            if contents && entry.key == prefix {
+                return Ok(None);
+            }
+            let relative = entry
+                .key
+                .strip_prefix(prefix)
+                .context("S3 listing returned a key outside the requested prefix")?;
+            let suffix = if marker {
+                relative.strip_suffix('/').unwrap_or(relative)
+            } else {
+                relative
+            };
+            let src = if contents {
+                suffix.to_owned()
+            } else {
+                local::join(source_path, suffix)
+            };
+            let dst = local::join(destination, suffix);
+            let object_time = entry.last_modified.filter(|_| service_time);
+            let expression_path =
+                crate::expression::source_path(source_path.as_bytes(), suffix.as_bytes());
+            let selected = args.selection.expressions.selects_known(
+                crate::expression::Facts::S3Listing {
                     size: entry.size,
-                    object,
-                    object_time,
-                    marker,
-                }))
+                    directory_marker: marker,
+                    last_modified: object_time,
+                },
+                expression_path,
+            )?;
+            if selected == Some(false) {
+                return Ok(None);
+            }
+            let record = Record {
+                path: suffix.to_owned(),
+                relative: relative.to_owned(),
+                src: src.into_bytes(),
+                dst: dst.into_bytes(),
+                size: entry.size,
+                object: None,
+                object_time,
+                marker,
+            };
+            let lookup = (details || selected.is_none()).then_some((entry.key, selected.is_none()));
+            Ok::<_, anyhow::Error>(Some((record, lookup)))
+        };
+        // A key that cannot be a mapping path, or that the selection fails on,
+        // ends the listing where it is met, before any request for the keys
+        // after it. Keys that are ruled out take no place among those ahead.
+        let listed = stream::try_unfold(keys, |mut keys| async move {
+            while let Some(key) = keys.next().await? {
+                if key.key.ends_with('/') && !client::is_directory_marker(&key.key, key.size) {
+                    bail!("S3 object {:?} ends in '/' but is not a directory marker and cannot be represented as a mapping path", key.key);
+                }
+                if let Some(shown) = show(key)? {
+                    return Ok(Some((shown, keys)));
+                }
+            }
+            Ok::<_, anyhow::Error>(None)
+        });
+        // As in `find`, one entry at a time waits for a slot.
+        let records = listed
+            .then(|listed| async move {
+                let slot = match &listed {
+                    Ok((_, Some(_))) => Some(lookups.slot().await),
+                    _ => None,
+                };
+                (listed, slot)
             })
-            .buffered(LOOKUPS);
+            .map(|(listed, slot)| async move {
+                let (mut record, lookup) = listed?;
+                let Some((key, undecided)) = lookup else {
+                    return Ok(Some(record));
+                };
+                let head = lookups.head(store, &key, slot).await?;
+                let head = head.context("S3 source disappeared during mapping generation")?;
+                let object = client::from_head(&key, &head)?;
+                let (root, relative) = (source_path.as_bytes(), record.path.as_bytes());
+                let path = crate::expression::source_path(root, relative);
+                let expressions = &args.selection.expressions;
+                if undecided && !expressions.selects(&object.expression_file(), path)? {
+                    return Ok(None);
+                }
+                record.object = Some(object);
+                Ok::<_, anyhow::Error>(Some(record))
+            })
+            .buffered(ahead);
         let mut records = std::pin::pin!(records);
         while let Some(record) = records.try_next().await? {
             if let Some(record) = record {

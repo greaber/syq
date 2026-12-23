@@ -28,7 +28,7 @@ use super::{
     Download, Engine, Object, ObjectKind,
 };
 use crate::cli::{CopyCompare, IfExists, Location};
-use crate::rooted::{RelativePath, Root};
+use crate::rooted::{RelativePath, Root, RootMetadata};
 use anyhow::{ensure, Context, Result};
 use futures_util::{
     future::{select, Either},
@@ -134,7 +134,9 @@ impl Engine {
         let mut keys: Vec<&str> = plan
             .iter()
             .filter(|source| {
-                self.upload_matches(source, find) || self.compared_upload(source, find).is_some()
+                self.upload_matches(source, find)
+                    || self.compared_upload(source, find).is_some()
+                    || self.same_upload(source, false)
             })
             .map(|source| source.key.as_str())
             .collect();
@@ -169,6 +171,26 @@ impl Engine {
         self.optional_listing(read)?;
         Ok(failure)
     }
+    /// Whether `source`, as it is, was found to have the contents of its object,
+    /// and that is all that has to match. With `listed`, a listing has to show
+    /// that the object is still there.
+    fn same_upload(&self, source: &Source, listed: bool) -> bool {
+        source.kind() == ObjectKind::File
+            && source.expected_hash.is_none()
+            && self.compares_contents(source.metadata)
+            && self
+                .seen
+                .get()
+                .is_some_and(|seen| seen.same_contents(&source.key, &source.meta, listed))
+    }
+    /// Remember that a file has the contents of an object, though not its time.
+    pub(super) fn found_same(&self, key: &str, object: Option<Shown>, file: &RootMetadata) {
+        let saves = !self.args.dry_run && self.compares_contents(None);
+        let seen = self.seen.get().filter(|_| saves);
+        if let (Some(seen), Some(object)) = (seen, object) {
+            seen.found_same(key, object, file, self.tuning.service_clock());
+        }
+    }
     /// Whether the object that `find` gives for `source` needs nothing from it.
     fn upload_matches(
         &self,
@@ -187,7 +209,10 @@ impl Engine {
         let Some(seen) = self.seen.get().filter(|seen| !seen.is_empty()) else {
             return Vec::new();
         };
-        let same = |source: &Source| self.upload_matches(source, |key, m| seen.current(key, m));
+        let same = |source: &Source| {
+            self.upload_matches(source, |key, m| seen.current(key, m))
+                || self.same_upload(source, true)
+        };
         // A plan can hold millions of files: move the smaller part of it.
         let mut found = 0;
         for index in 0..plan.len() {
@@ -260,7 +285,7 @@ impl Engine {
                 let file = source.open().ok()?;
                 let same = is_copy(self.seen.get()?, &file, &listed)?;
                 source.check(&file).ok()?;
-                same.then_some(MatchBasis::Hash)?
+                same.then_some(MatchBasis::StoredHash)?
             }
             // An empty object with a directory's name is its marker, whatever
             // is stored with it.
@@ -270,6 +295,9 @@ impl Engine {
             }
             _ => return None,
         };
+        if source.kind() == ObjectKind::File {
+            self.found_same(&source.key, Some(listed), &source.meta);
+        }
         self.progress
             .bytes_unchanged
             .fetch_add(listed.size(), Relaxed);
@@ -287,8 +315,14 @@ impl Engine {
         if job.kind != ObjectKind::File || job.source_object.is_some() {
             return None;
         }
-        let listed = self.seen.get()?.unknown(&job.key)?;
+        let seen = self.seen.get()?;
         let existing = existing.filter(|m| m.is_file() && job.mapping.is_none())?;
+        let nothing = local::MetadataChange::None;
+        let same = seen.same_contents(&job.key, &existing, true);
+        if same && self.compares_contents(None) && existing.len == job.size {
+            return Some(self.kept(job.size, nothing, MatchBasis::StoredHash));
+        }
+        let listed = seen.unknown(&job.key)?;
         let sizes = (existing.len, job.size);
         if sizes != (listed.size(), listed.size()) || self.matches_metadata(None) {
             return None;
@@ -297,8 +331,8 @@ impl Engine {
         if !is_copy(self.seen.get()?, &file, &listed)? {
             return None;
         }
-        let nothing = local::MetadataChange::None;
-        Some(self.kept(listed.size(), nothing, MatchBasis::Hash))
+        self.found_same(&job.key, Some(listed), &existing);
+        Some(self.kept(listed.size(), nothing, MatchBasis::StoredHash))
     }
     /// List where the objects of `plan`, which is in key order, would be, if
     /// the first few that the destination showed are copies of what is planned:
@@ -577,7 +611,10 @@ impl Engine {
                 let result = checked.map(|()| {
                     let size = source.object_size();
                     engine.progress.bytes_unchanged.fetch_add(size, Relaxed);
-                    let basis = MatchBasis::quick(kind, engine.args.copy_policy.compare);
+                    let basis = match engine.same_upload(&source, true) {
+                        true => MatchBasis::StoredHash,
+                        false => MatchBasis::quick(kind, engine.args.copy_policy.compare),
+                    };
                     Outcome::Matched(basis)
                 });
                 engine.settle(&source.label, &source.key, kind, &result, None);
@@ -614,9 +651,13 @@ impl Engine {
     /// Keep what listings show of objects to compare with the files here, if
     /// that is all that has to match.
     pub(super) fn compare(&self, seen: &Seen) {
-        if !self.matches_metadata(None) && self.args.copy_policy.compare != CopyCompare::Size {
+        if self.compares_contents(None) {
             seen.compare();
         }
+    }
+    /// Whether all that has to match are the contents, but these do.
+    pub(super) fn compares_contents(&self, explicit: Option<crate::mapping::Metadata>) -> bool {
+        !self.matches_metadata(explicit) && self.args.copy_policy.compare != CopyCompare::Size
     }
     /// The listed object of `job`, from what is remembered about it, if the
     /// existing file or directory at its path needs no contents from it.
@@ -732,8 +773,8 @@ fn in_memory(file: &File, size: usize) -> bool {
     }
     // ZFS, where the tests may run, does not say.
     #[cfg(debug_assertions)]
-    if std::env::var_os("SYQ_TEST_S3_FILES_IN_MEMORY").is_some() {
-        return true;
+    if let Some(set) = std::env::var_os("SYQ_TEST_S3_FILES_IN_MEMORY") {
+        return set == "1";
     }
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     let mut resident = vec![0u8; size.div_ceil(page)];

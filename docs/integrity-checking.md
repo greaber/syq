@@ -47,10 +47,8 @@ object that is already there and unchanged.
 In copies between local files and S3, when sizes match but timestamps differ,
 syq compares the local file with the stored hash, if the object has one,
 instead of copying it. For an object without one, it uses a full-object
-checksum that S3 reports, and copies the file again if there is none. It
-compares [small files](object-storage.md#filesystem-differences) that it
-doesn't remember with the MD5 that a bucket listing shows, instead of asking
-about the object. With
+checksum that S3 reports, or else the MD5 that the ETag of an object uploaded
+in one piece usually is. If there is none, it copies the file again. With
 `--compare hash`, it compares every file whose size matches, downloading any
 object without a stored BLAKE3 hash. For large objects, that can take hundreds
 of requests and a few hundred megabytes of memory. It counts toward a
