@@ -515,6 +515,30 @@ if [ "$logins" -ne 1 ] && [ "${SYQ_REAL_SSH_PROFILE:-default}" != max-sessions-1
     exit 1
 fi
 
+printf 'case: the next command finds syq running on the server\n'
+rm -f /tmp/syq-kept-sessions
+printf 'waited\n' >/tmp/syq-waited.txt
+for copy in 1 2 3; do
+    # The lab's own ssh is a script, for which none waits.
+    env PATH=/usr/bin:/bin SYQ_TEST_KEPT_SESSIONS=/tmp/syq-kept-sessions \
+        /usr/local/bin/syq cp --no-tcp --syq-path /usr/local/bin/syq \
+        /tmp/syq-waited.txt --to destination --as "/tmp/syq-real-ssh/waited-$copy"
+    # shellcheck disable=SC2029
+    ssh destination "cmp - /tmp/syq-real-ssh/waited-$copy" </tmp/syq-waited.txt
+    sleep 1
+done
+if [ "$(cat /tmp/syq-kept-sessions)" != 'used
+used' ]; then
+    echo 'expected the second and the third copy to use a session that waited' >&2
+    cat /tmp/syq-kept-sessions >&2
+    exit 1
+fi
+# shellcheck disable=SC2016
+if ! ssh destination 'for _ in $(seq 40); do pgrep -f "[s]yq --server" >/dev/null || exit 0; sleep 0.25; done; exit 1'; then
+    echo 'expected the last session to end after five seconds' >&2
+    exit 1
+fi
+
 printf 'case: an interrupted command ends its login\n'
 ssh destination 'rm -f /tmp/syq-real-ssh/hanging; cat > /tmp/syq-real-ssh/hanging-helper; chmod 0700 /tmp/syq-real-ssh/hanging-helper' <<'EOF'
 #!/bin/sh

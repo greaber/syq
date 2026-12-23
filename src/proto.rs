@@ -33,9 +33,12 @@ pub(crate) const METADATA_BATCH_BYTES: usize = 6 * 1024 * 1024;
 /// `failed_path_hint`, `failed_set_meta_hint` and `failed_small_file_hint`:
 /// half a metadata frame, so that the reply still fits should an error come to say more than that allows for.
 pub(crate) const METADATA_REPLY_BYTES: usize = MAX_METADATA_FRAME / 2;
-/// Supported comparison granularity floor, enforced by receivers as well as the CLI.
-/// Smaller blocks increase the number of hashes per file; this is a protocol
-/// policy, not a minimum input size imposed by the hash algorithm.
+/// The smallest comparison block, and the unit in which a restricted receiver
+/// has existing contents hashed, reused and written over. The hash of a few
+/// bytes shows what they are to whoever tries every value, so a peer gets none
+/// of fewer bytes than a unit, unless the file itself ends there
+/// (`ends_short`), and a restricted receiver's sender none of a unit that holds
+/// both old bytes and bytes it chose (`FsOps::require_whole_unit_writes`).
 pub(crate) const MIN_HASH_BLOCK_BYTES: u64 = 64 * 1024;
 /// Requests default to the comparison block size. Keep their data plus metadata
 /// within MAX_FRAME, just as MAX_READ_BYTES does for explicit requests.
@@ -81,8 +84,28 @@ pub(crate) fn is_preamble_error(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<PreambleError>())
 }
 
-/// Windows may use sub-block requests for bandwidth pacing, but cannot ask
-/// for an unbounded number of digests or allocate an unbounded read buffer.
+/// `bytes` rounded down to whole units (`MIN_HASH_BLOCK_BYTES`), at least one.
+pub(crate) const fn whole_units(bytes: u64) -> u64 {
+    let units = bytes / MIN_HASH_BLOCK_BYTES;
+    (if units == 0 { 1 } else { units }) * MIN_HASH_BLOCK_BYTES
+}
+
+/// Where the unit that `end` falls in starts: a file cut there holds whole
+/// units only.
+pub(crate) const fn unit_start(end: u64) -> u64 {
+    end / MIN_HASH_BLOCK_BYTES * MIN_HASH_BLOCK_BYTES
+}
+
+/// Whether `len` bytes, hashed in blocks of `block`, end in a block shorter
+/// than that and than a whole unit. Such a block has a hash only if the file
+/// ends with it. Otherwise it would show the start of what the file holds
+/// there, however short.
+pub(crate) fn ends_short(len: u64, block: u64) -> bool {
+    !(len % block).is_multiple_of(MIN_HASH_BLOCK_BYTES)
+}
+
+/// A window cannot ask for an unbounded number of digests or allocate an
+/// unbounded read buffer.
 pub(crate) fn hash_window_fits(off: u64, len: u32, block: u64) -> bool {
     len > 0
         && u64::from(len) <= MAX_READ_BYTES
@@ -1209,6 +1232,38 @@ pub(crate) struct Preparation {
 }
 
 pub(crate) use syq_proto::payload::SparseExtent;
+
+/// `extents`, of a range of `len` bytes that starts where a unit does, grown to
+/// whole units (`MIN_HASH_BLOCK_BYTES`) with the zeros around them. A unit that
+/// the range ends in is one of them. What is left of the gaps is whole units.
+pub(crate) fn whole_unit_extents(len: u64, extents: &[SparseExtent]) -> Vec<SparseExtent> {
+    let mut units: Vec<SparseExtent> = Vec::with_capacity(extents.len() + 1);
+    let end = SparseExtent {
+        off: len as u32,
+        data: Vec::new(),
+    };
+    let ends_in_unit = !len.is_multiple_of(MIN_HASH_BLOCK_BYTES);
+    for extent in extents.iter().chain(ends_in_unit.then_some(&end)) {
+        let start = unit_start(u64::from(extent.off));
+        let stop = u64::from(extent.off) + extent.data.len() as u64;
+        let stop = stop.next_multiple_of(MIN_HASH_BLOCK_BYTES).min(len);
+        // The last unit of one extent can be the first of the next.
+        let shared = units
+            .last()
+            .is_some_and(|last| u64::from(last.off) + last.data.len() as u64 > start);
+        if !shared {
+            units.push(SparseExtent {
+                off: start as u32,
+                data: Vec::new(),
+            });
+        }
+        let unit = units.last_mut().expect("an extent to grow");
+        unit.data.resize((stop - u64::from(unit.off)) as usize, 0);
+        let at = (extent.off - unit.off) as usize;
+        unit.data[at..at + extent.data.len()].copy_from_slice(&extent.data);
+    }
+    units
+}
 
 /// Validate sparse extents against their declared logical length `len`.
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {

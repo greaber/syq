@@ -275,6 +275,22 @@ impl HoleWrite {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called before each request that this thread's writes make.
+    pub(crate) static BEFORE_REQUEST: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_request() {
+    BEFORE_REQUEST.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook()
+        }
+    });
+}
+
 /// One ordered request, including both its wire gaps and its scanned extents.
 pub(crate) struct RangeWriter<'a> {
     file: &'a File,
@@ -345,6 +361,8 @@ impl RangeWriter<'_> {
         if len == 0 {
             return Ok(0);
         }
+        #[cfg(test)]
+        before_request();
         #[cfg(target_os = "linux")]
         let zeros = || write_zeros_at(file, offset, len).map(|()| len);
         match self.mode {
@@ -399,6 +417,8 @@ impl RangeWriter<'_> {
     }
 
     pub(crate) fn write_data(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
+        #[cfg(test)]
+        before_request();
         self.finish_write(self.file.write_all_at(data, offset))
     }
 }
@@ -528,6 +548,8 @@ impl Planned<'_> {
         };
         let mut written = 0;
         for request in &self.requests {
+            #[cfg(test)]
+            before_request();
             match request {
                 Request::Write(range) => {
                     let result = write(&self.data[range.clone()], self.offset + range.start as u64);

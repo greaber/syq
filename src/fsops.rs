@@ -65,6 +65,78 @@ fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// How much of a file of `old_len` bytes a new one of `len` may take over. With
+/// `whole_units`, as for a restricted receiver, that is whole units
+/// (`proto::MIN_HASH_BLOCK_BYTES`), or all of a file that is as long. The source
+/// sends what follows, as it gets no hash of it.
+fn reusable_len(old_len: u64, len: u64, whole_units: bool) -> u64 {
+    let common = old_len.min(len);
+    if whole_units && old_len != len {
+        unit_start(common)
+    } else {
+        common
+    }
+}
+
+/// Leave of a file with older contents only what one of `len` bytes may take
+/// over. Whoever cuts it gives it its new length afterwards.
+fn keep_reusable(file: &File, len: u64, whole_units: bool) -> io::Result<()> {
+    let old_len = file.metadata()?.len();
+    let reusable = reusable_len(old_len, len, whole_units);
+    if reusable < old_len {
+        file.set_len(reusable)?;
+    }
+    Ok(())
+}
+
+/// How many bytes the existing file at `target`, which is updated in place, holds
+/// after `len` in the unit that the new one ends in. Zeros replace them together
+/// with that unit's new bytes (`write_padded`). A file that has another name, or
+/// that its own no longer leads to, is not the copy's to clear.
+fn end_padding(target: &RootedTarget, file: &File, len: u64) -> Result<usize> {
+    let start = unit_start(len);
+    let current = file.metadata()?;
+    if start == len || current.len() <= len {
+        return Ok(0);
+    }
+    require_only_name(target, &current)?;
+    Ok((current.len().min(start + MIN_HASH_BLOCK_BYTES) - len) as usize)
+}
+
+/// `write` the bytes `data` at `off`, where a unit starts, and `padding` zeros
+/// after them, in one request with what the last unit has of `data`.
+fn write_padded(
+    data: &[u8],
+    off: u64,
+    padding: usize,
+    write: impl Fn(&[u8], u64) -> io::Result<()>,
+) -> io::Result<()> {
+    if padding == 0 {
+        return write(data, off);
+    }
+    let (whole, end) = data.split_at(unit_start(data.len() as u64) as usize);
+    if !whole.is_empty() {
+        write(whole, off)?;
+    }
+    let mut end = end.to_vec();
+    end.resize(end.len() + padding, 0);
+    write(&end, off + whole.len() as u64)
+}
+
+/// Fail unless `target` names the file updated in place that has the metadata
+/// `current`, which has no other name.
+fn require_only_name(target: &RootedTarget, current: &fs::Metadata) -> Result<()> {
+    let named = target.root.metadata(&target.relative)?;
+    anyhow::ensure!(
+        (named.dev, named.ino) == (current.dev(), current.ino())
+            && named.nlink == 1
+            && named.len == current.len(),
+        "destination {} changed during update",
+        target.label.display()
+    );
+    Ok(())
+}
+
 /// Clone all of `input` into `output`, if the filesystem can.
 pub(crate) fn clone_donor(input: &File, output: &File, len: u64) -> bool {
     #[cfg(target_os = "linux")]
@@ -714,6 +786,8 @@ pub struct FsOps {
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
     stage_scope: u64,
+    /// `require_whole_unit_writes`.
+    whole_unit_writes: bool,
     /// This connection's number, which the files it publishes are
     /// remembered by (`stages`).
     stage_connection: u64,
@@ -1050,6 +1124,61 @@ impl FsOps {
         self.stage_scope
     }
 
+    /// Take only writes of whole units (`proto::MIN_HASH_BLOCK_BYTES`), and of
+    /// the file's last bytes, from a sender that may not read what the
+    /// destination holds. A file being written can hold blocks of the one it
+    /// replaces. Writing over part of a unit, and asking for its hash, would
+    /// show the rest of it.
+    pub(crate) fn require_whole_unit_writes(&mut self) {
+        self.whole_unit_writes = true;
+        crate::write_gate::keep_lengths();
+    }
+
+    /// Whether each unit such a sender writes also changes in one request, so
+    /// that no hash can show a few old bytes among its own. A write that keeps
+    /// holes, as in a sparse copy, does not: they would be written as zeros and
+    /// punched afterwards, which takes XFS several times as long.
+    fn writes_units_at_once(&self) -> bool {
+        self.whole_unit_writes && !self.sparse
+    }
+
+    /// The length of `file`, for a receiver with such a sender.
+    fn guarded_length(
+        &self,
+        file: &File,
+        known: Option<&fs::Metadata>,
+    ) -> io::Result<Option<Arc<crate::write_gate::Length>>> {
+        self.whole_unit_writes
+            .then(|| crate::write_gate::length_of(file, known))
+            .transpose()
+    }
+
+    /// What `read` finds in the last bytes of `file`, short of a whole unit,
+    /// which end at `end`. `None` if the file, whose metadata was `known`, does
+    /// not end there: they are the start of what it holds.
+    fn read_end<T>(
+        &self,
+        file: &File,
+        known: &fs::Metadata,
+        end: u64,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let length = self.guarded_length(file, Some(known))?;
+        let _alone = length.as_ref().map(|length| length.alone());
+        let len = match length {
+            Some(_) => file.metadata()?.len(),
+            None => known.len(),
+        };
+        if len != end {
+            return Ok(None);
+        }
+        let found = read()?;
+        // Another process, such as the receiver of another copy, waits for no
+        // lock of this one.
+        let ended = !self.whole_unit_writes || file.metadata()?.len() == end;
+        Ok(ended.then_some(found))
+    }
+
     /// This connection's number, which no other in this process has.
     pub(crate) fn stage_connection(&self) -> u64 {
         self.stage_connection
@@ -1155,6 +1284,7 @@ impl FsOps {
             held_basis: None,
             snapshot_links: Default::default(),
             stage_scope: 0,
+            whole_unit_writes: false,
             stage_connection: stages::new_connection(),
             stop: Stop::default(),
             finalize_repeated: false,
@@ -4842,6 +4972,9 @@ impl FsOps {
             {
                 let _hash = self.operation.span(Stage::Hashing);
                 hashes.push(match digest {
+                    // The file's end is for who asks for just that, and holds
+                    // it still (`hash_file_blocks`).
+                    _ if got < want && self.whole_unit_writes => algorithm.hash(&[]),
                     Some(h) => h.finalize(),
                     None => algorithm.hash(&buf[..got]),
                 });
