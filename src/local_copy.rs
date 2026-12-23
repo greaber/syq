@@ -38,19 +38,24 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     let mut off = 0;
     let mut shared = 0;
     let mut next = block;
+    let mut looked = 0;
     while off < length {
         let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
-        // By now the kernel has compared a block, so it can share between
-        // these two files. Places on different filesystems would say nothing
-        // about each other.
-        if off > 0 && share_extents(source, destination, off, end - off) {
-            shared += end - off;
-            off = end;
-            next = block;
-            continue;
+        // Look once for each of these ranges, and only after the kernel has
+        // compared a block, which shows that it can share between these two
+        // files. Places on different filesystems would say nothing about each
+        // other.
+        if off > 0 && looked < end {
+            looked = end;
+            if share_extents(source, destination, off, end - off) {
+                shared += end - off;
+                off = end;
+                next = block;
+                continue;
+            }
         }
         // What is read past a difference is wasted, so read nothing ahead for
-        // the first block, then a little, and twice as much after each match.
+        // the first block, and then at most four times as much as has matched.
         let n = next.min(end - off);
         if next > block {
             read_ahead(source, off, n);
@@ -59,7 +64,7 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
         if let Some(bytes) = share_range(source, destination, off, n)? {
             off += bytes;
             shared += bytes;
-            next = (next * 2).clamp(ADVICE_BYTES, MAX_RANGE);
+            next = (next * 4).min(MAX_RANGE);
         } else {
             off = end;
             next = block;
@@ -292,11 +297,18 @@ mod tests {
             }
             result => result.unwrap() as usize,
         };
-        // Each difference is met after one block and 128 + 256 + 512 KiB, or
-        // that and 1 + 2 MiB. The rest of its 16 MiB is not compared.
+        // Ranges grow fourfold from one block until one holds a difference.
+        // The rest of that 16 MiB is not compared.
         let block = (donor.metadata().unwrap().blksize() as usize).clamp(4 * KIB, 64 * KIB);
-        let ahead = 2 * block + 2 * 896 * KIB + 3 * MIB;
-        assert_eq!(shared, ahead + 17 * MIB);
+        let before = |difference| {
+            let (mut off, mut next) = (0, block);
+            while off + next <= difference {
+                off += next;
+                next *= 4;
+            }
+            off
+        };
+        assert_eq!(shared, before(MIB) + before(4 * MIB) + 17 * MIB);
         for (file, expected) in [(&donor, &bytes), (&target, &changed)] {
             let mut held = vec![0; expected.len()];
             file.read_exact_at(&mut held, 0).unwrap();
