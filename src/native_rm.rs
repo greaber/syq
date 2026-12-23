@@ -504,7 +504,7 @@ impl Contents {
         Arc::new(Self {
             job: job.clone(),
             names: names.clone(),
-            left: Mutex::new(vec![0..entries.len()]),
+            left: Mutex::new(std::iter::once(0..entries.len()).collect()),
             entries,
             workers: AtomicUsize::new(1),
             look_up,
