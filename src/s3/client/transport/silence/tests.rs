@@ -434,8 +434,11 @@ async fn linux_tells_how_often_it_asked_in_vain() {
 async fn macos_ends_no_connection_that_is_there() {
     let (stream, _other_end) = connected().await;
     assert_eq!(stream.asked(SECOND), None);
-    assert!(!stream.ends(true));
-    sleep(10 * SECOND).await;
+    // To set the limit again and again must not put off the questions.
+    for _ in 0..50 {
+        assert!(!stream.ends(true));
+        sleep(SECOND / 5).await;
+    }
     let read = stream.inner().try_read(&mut [0]);
     assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
