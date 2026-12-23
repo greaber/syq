@@ -3078,9 +3078,12 @@ assert_same_tree source /tmp/syq-real-ssh/inplace-small \
     destination /tmp/syq-real-ssh/inplace-small inplace-small
 
 # Final checks after every selected case.
-if ssh source 'pgrep -x syq >/dev/null' || ssh destination 'pgrep -x syq >/dev/null'; then
-    echo 'a remote syq process survived the attached test suite' >&2
-    exit 1
-fi
+# One that waits for the next command ends five seconds after the last.
+for host in source destination; do
+    if ! ssh "$host" 'for _ in $(seq 60); do pgrep -x syq >/dev/null || exit 0; sleep 0.25; done; exit 1'; then
+        echo "a syq process survived the attached test suite at the $host" >&2
+        exit 1
+    fi
+done
 
 printf 'real-SSH smoke suite passed\n'
