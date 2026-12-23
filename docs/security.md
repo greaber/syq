@@ -411,9 +411,9 @@ configuration don't apply to such a connection.
 A connection through a jump host or another proxy closes with its command. So
 does one made with SSH debug output or a log file, with an `--rsh` command that
 asks for port or tunnel forwarding, or with SSH settings that name a file by a
-relative path. To close another connection with its command, add `--rsh 'ssh -o
-ControlPersist=no'` if the command takes `--rsh`. Each of its data connections
-over SSH then logs in separately.
+relative path. To close another connection with its command, add
+`--rsh 'ssh -o ControlPersist=no'` if the command takes `--rsh`. Each of its
+data connections over SSH then logs in separately.
 
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your
