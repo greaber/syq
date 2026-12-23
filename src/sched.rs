@@ -477,6 +477,9 @@ pub struct Jobs {
     /// One bit for each job that has no snapshot file to link
     /// (`looked_up_snapshot`).
     snapshots_looked_up: Vec<u64>,
+    /// One bit for each job whose snapshot file changed before its link
+    /// (`snapshot_changed`).
+    snapshots_changed: Vec<u64>,
 }
 
 /// Set the bit for job `idx`, and return whether it was clear.
@@ -611,6 +614,16 @@ impl Jobs {
 
     pub fn has_looked_up_snapshot(&self, idx: usize) -> bool {
         is_marked(&self.snapshots_looked_up, idx)
+    }
+
+    /// The snapshot file held for job `idx` changed before it was linked.
+    /// Whichever worker looks again compares the contents then.
+    pub fn snapshot_changed(&mut self, idx: usize) {
+        mark(&mut self.snapshots_changed, idx);
+    }
+
+    pub fn has_changed_snapshot(&self, idx: usize) -> bool {
+        is_marked(&self.snapshots_changed, idx)
     }
 
     pub fn is_empty(&self) -> bool {

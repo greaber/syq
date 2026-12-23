@@ -3524,6 +3524,45 @@ fn hardlink_publication_removes_a_temporary_that_names_another_file() {
     }
 }
 
+/// What the filesystem gives a new file can depend on the permissions it is
+/// created with, as an NFSv4 access list does. Nothing is left of the file.
+#[test]
+fn a_probe_is_created_with_the_permissions_asked_for() {
+    let tree = TestDir::new("probe-mode");
+    let directory = File::open(tree.path()).unwrap();
+    for mode in [0o600, 0o700, 0o400] {
+        let seen = with_new_file(&directory, mode, |file| file.metadata().unwrap().mode());
+        assert_eq!(seen.unwrap() & 0o7777, mode);
+    }
+    assert_eq!(fs::read_dir(tree.path()).unwrap().count(), 0);
+}
+
+/// On Linux a name that is not there is linked at once, whatever the
+/// condition allows it to replace.
+#[cfg(target_os = "linux")]
+#[test]
+fn hardlink_publication_makes_no_temporary_for_a_new_name() {
+    let tree = TestDir::new("hardlink-new-name");
+    let root = Root::open(tree.path()).unwrap();
+    fs::write(tree.path().join("source"), b"payload").unwrap();
+    let source = relative(b"source");
+    let original = root.metadata(&source).unwrap();
+    let identity = (original.dev, original.ino);
+    for condition in [crate::TargetCondition::Any, crate::TargetCondition::Absent] {
+        let target = relative(b"new");
+        let _hook = install_publication_test_hook(
+            root.identity(),
+            &target,
+            PublicationTestPoint::AfterHardlinkTemporary,
+            || panic!("a temporary was made"),
+        );
+        root.publish_hardlink(&source, &target, identity, condition)
+            .unwrap();
+        assert_eq!(root.metadata(&target).unwrap().ino, original.ino);
+        fs::remove_file(tree.path().join("new")).unwrap();
+    }
+}
+
 /// A restricted receiver binds a new name to its existing-object policy:
 /// no replacement, or replacement of exactly the object it observed.
 #[test]

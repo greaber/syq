@@ -14151,14 +14151,17 @@ fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
         |o| o.restricted_source = true,
         |o| o.hardlinks = true,
         |o| o.sparse = true,
+        // A local copy.
+        |o| {
+            o.src_remote = false;
+            o.same_host = true;
+        },
     ] {
         assert!(candidate(set));
     }
     for set in [
         (|o| o.restricted_receiver = true) as fn(&mut Opts),
         |o| o.dst_remote = true,
-        |o| o.src_remote = false,
-        |o| o.same_host = true,
         |o| o.dry_run = true,
     ] {
         assert!(!candidate(set));
