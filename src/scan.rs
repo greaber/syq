@@ -145,8 +145,8 @@ fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool)
 /// Inspect `entries` in an open directory, in order, each with its path beneath
 /// `parent`. Entries carrying macOS `getattrlistbulk` metadata skip `fstatat`;
 /// symlinks still read and confirm their targets when `read_symlink_target` is
-/// set. Only batches with enough entries requiring syscalls enter the shared
-/// stat pool.
+/// set. What `selects` says of an entry comes with it. Only batches with enough
+/// entries requiring syscalls enter the shared stat pool.
 pub(crate) fn inspect_descriptor_entries(
     root: &Root,
     directory: &File,
@@ -154,30 +154,33 @@ pub(crate) fn inspect_descriptor_entries(
     entries: &[RootDirectoryEntry],
     parallel: bool,
     read_symlink_target: bool,
-) -> Vec<(PathBytes, Result<(Entry, RootMetadata)>)> {
-    let inspect = |entry: &RootDirectoryEntry| {
-        let relative = join(parent, &entry.name);
+    selects: Option<&(dyn Fn(&RootDirectoryEntry, &Entry) -> Option<bool> + Sync)>,
+) -> Vec<(PathBytes, Result<(Entry, RootMetadata, Option<bool>)>)> {
+    let inspect = |listed: &RootDirectoryEntry| {
+        let name = &listed.name;
+        let relative = join(parent, name);
         let result = (|| {
-            let metadata = match entry.metadata() {
+            let metadata = match listed.metadata() {
                 Some(metadata) => metadata,
-                None => root.metadata_in_directory(directory, &entry.name)?,
+                None => root.metadata_in_directory(directory, name)?,
             };
             let entry = rooted_entry_in_directory(
                 root,
                 directory,
-                &entry.name,
+                name,
                 relative.clone(),
                 metadata,
                 read_symlink_target,
             )?;
-            Ok((entry, metadata))
+            let selected = selects.and_then(|selects| selects(listed, &entry));
+            Ok((entry, metadata, selected))
         })();
         (relative, result)
     };
     let needs_syscall = parallel
         && entries
             .iter()
-            .filter(|entry| inspection_takes_calls(entry, read_symlink_target))
+            .filter(|entry| selects.is_some() || inspection_takes_calls(entry, read_symlink_target))
             .take(DESCRIPTOR_STAT_PAR_MIN)
             .count()
             >= DESCRIPTOR_STAT_PAR_MIN;
@@ -344,14 +347,14 @@ impl Events {
         let mut left_out = left_out.into_iter().peekable();
         for found in entries.into_iter().flatten() {
             let path = match &found {
-                Ok((entry, _)) => &entry.path,
+                Ok((entry, ..)) => &entry.path,
                 Err((path, _)) => path,
             };
             while let Some(ignored) = left_out.next_if(|ignored| ignored < path) {
                 self.push(ScanEvent::Ignored(ignored))?;
             }
             self.push(match found {
-                Ok((entry, directory)) => {
+                Ok((entry, directory, _)) => {
                     directory.into_iter().for_each(&mut below);
                     ScanEvent::Entry(entry)
                 }
@@ -743,6 +746,7 @@ impl Scans {
             report_ignored,
             link_targets: true,
             depth: None,
+            selects: None,
             order: Order::Nested,
             hold: Some(source),
         };
@@ -1448,6 +1452,7 @@ mod tests {
                 report_ignored: true,
                 link_targets: true,
                 depth: None,
+                selects: None,
                 order: Order::Nested,
                 hold: None,
             },
