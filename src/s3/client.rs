@@ -1624,6 +1624,10 @@ pub(super) struct ListOptions<'a> {
     /// Whether another listing goes on at the same time. Then one that looks in
     /// several places at once starts with half as many requests.
     pub beside: bool,
+    /// Whether the copy takes what the listing leaves out to be absent. Then the
+    /// last page has to show that it is the last beyond doubt
+    /// ([`super::listing::engine::Page::ensure_decided`]).
+    pub decided: bool,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1653,6 +1657,7 @@ pub(super) async fn list_limited(
         seen,
         again,
         beside,
+        decided,
     } = options;
     use super::listing::{
         self,
@@ -1680,6 +1685,7 @@ pub(super) async fn list_limited(
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+        decided: bool,
     }
     impl Store for Checked<'_> {
         fn ordered(&self) -> bool {
@@ -1719,6 +1725,12 @@ pub(super) async fn list_limited(
                     self.discovery_denied.store(true, Relaxed);
                 }
             })
+            .and_then(|page| {
+                if self.decided && !delimiter {
+                    page.ensure_decided()?;
+                }
+                Ok(page)
+            })
         }
     }
     // One that filters does not list everything, and one whose first page is
@@ -1736,6 +1748,7 @@ pub(super) async fn list_limited(
         first: std::sync::Mutex::new(first),
         slots,
         requests,
+        decided,
     };
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,

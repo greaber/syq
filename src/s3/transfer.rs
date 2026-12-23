@@ -3137,6 +3137,7 @@ impl Engine {
                         && !self.args.delete
                         && self.seen.get().is_some_and(|seen| seen.is_empty())),
                 beside: both,
+                decided: false,
             },
         )
         .await

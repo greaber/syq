@@ -47,6 +47,10 @@ struct State {
     unreadable: Mutex<Option<&'static str>>,
     /// Leave out that a page is the last.
     undecided: AtomicBool,
+    /// Give the last page an empty token, which could stand for more.
+    empty_token: AtomicBool,
+    /// An object that listings leave out.
+    unlisted_key: Mutex<Option<&'static str>>,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
 }
@@ -204,7 +208,9 @@ fn respond(
                 // No test has a thousand directories.
                 false => 100_000,
             };
-            let mut keys: Vec<_> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
+            let hidden = *state.unlisted_key.lock().unwrap();
+            let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
+            let mut keys: Vec<_> = objects.keys().filter(listed).collect();
             let mut after = text("start-after");
             let status = state.undivided.load(Ordering::Relaxed);
             if status != 0 && (!delimiter.is_empty() || prefix != "backup/tree/") {
@@ -255,6 +261,8 @@ fn respond(
                     "<NextContinuationToken>{}</NextContinuationToken>",
                     from + most
                 )
+            } else if state.empty_token.load(Ordering::Relaxed) {
+                "<NextContinuationToken></NextContinuationToken>".into()
             } else {
                 String::new()
             };
@@ -347,6 +355,8 @@ impl Store {
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
             undecided: AtomicBool::new(false),
+            empty_token: AtomicBool::new(false),
+            unlisted_key: Mutex::default(),
             then: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -1977,6 +1987,46 @@ fn a_changed_source_that_cannot_be_read_is_an_error() {
                 );
             }
         }
+    }
+}
+
+/// An object is not written over because a page left it out that may not have
+/// been the last.
+#[test]
+fn only_a_whole_listing_shows_that_a_copy_between_buckets_is_missing() {
+    for (count, remembers, empty) in [
+        (20, true, true),
+        (20, true, false),
+        (20, false, true),
+        (60, true, true),
+        (60, true, false),
+        (60, false, true),
+    ] {
+        let store = uploaded(count);
+        store.wait(10);
+        let args = ["--srcs-in", "backup/tree"];
+        store.between(&args);
+        store.between(&args);
+        store.edit("copy/00003", |object| {
+            object.metadata.insert("note".into(), "mine".into());
+        });
+        *store.state.unlisted_key.lock().unwrap() = Some("copy/00003");
+        let doubt = match empty {
+            true => &store.state.empty_token,
+            false => &store.state.undecided,
+        };
+        // Without IsTruncated, the listing of the source is refused too, and
+        // nothing is copied.
+        doubt.store(true, Ordering::Relaxed);
+        if !remembers {
+            store.forget();
+        }
+        let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+        let into = ["--to", "s3://bucket", "--into", "copy"];
+        let output = store.run(&[&from[..], &into].concat());
+        let case = format!("{count} {remembers} {empty} {}", output_text(&output));
+        assert_eq!(output.status.success(), empty, "{case}");
+        assert_eq!(store.stored("copy/00003", "note"), "mine", "{case}");
     }
 }
 
