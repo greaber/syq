@@ -38,10 +38,10 @@ In particular:
 - **A directory becomes a symlink during copying.** Syq either continues
   through the directory it already opened or refuses to traverse the link. It
   does not write into the link's target.
-- **A new directory is swapped.** When syq creates the directory that a copy
-  goes into, it checks that the one it then opens shows the same owner as what
-  it creates. If another account's directory took its place in between, the
-  copy stops. This needs a filesystem that shows who owns what.
+- **A new destination is swapped.** When syq creates the directory that
+  `--into` names, it checks that the one it then opens shows the same owner as
+  what it creates. If another account's directory took its place in between,
+  the copy stops. This needs a filesystem that shows who owns what.
 - **An entry changes during removal.** If a file selected for removal becomes
   a symlink, removing it leaves the link's target alone. If it becomes a
   directory, syq does not delete that directory's contents.
@@ -125,8 +125,10 @@ instead of publishing it.
 entries in a directory can swap in a new entry between syq's check and its
 removal, so syq removes the new entry instead, and publishing a copied file
 can replace another writer's new file. Syq never follows a swapped-in symlink,
-but a concurrent writer's changes can be lost. If they matter, copy into a
-destination other processes cannot modify.
+but a concurrent writer's changes can be lost. A directory inside the
+destination that is swapped for another one receives what is copied there
+afterwards. If this matters, copy into a destination other processes cannot
+modify.
 
 **Named pipes.** Swapping an input file for a named pipe just before syq opens
 it can discard data the pipe's writer sends. Keep pipes used by sensitive

@@ -353,16 +353,19 @@ wait $copy"#;
 fn a_new_destination_may_show_another_owner_as_all_new_files_do() {
     let t = Tmp::new();
     write(&t.path("src/file"), b"file");
+    fs::create_dir(t.path("pipe")).unwrap();
+    mkfifo(&t.path("pipe/file"));
     let other = (unsafe { libc::geteuid() } + 1).to_string();
     let syq = env!("CARGO_BIN_EXE_syq");
     for command in [
-        "cp --srcs-in src --into-new a/b",
-        "cp --src-fd 0 --as c/d/file < src/file",
-        "mv src/file --into-new e/f",
+        "syq cp --srcs-in src --into-new a/b",
+        "syq cp --src-fd 0 --as c/d/file < src/file",
+        "cat src/file > pipe/file & syq cp pipe/file --into-new e/f",
+        "syq mv src/file --into-new g/h",
     ] {
         let _ = fs::remove_file(t.path("probes"));
         let out = Command::new("sh")
-            .args(["-c", &format!("exec '{syq}' {command}")])
+            .args(["-c", &format!("syq() {{ '{syq}' \"$@\"; }}; {command}")])
             .current_dir(t.path(""))
             .env("SYQ_TEST_OWN_UID", &other)
             .env("SYQ_TEST_PROBE_LOG", t.path("probes"))
@@ -373,7 +376,7 @@ fn a_new_destination_may_show_another_owner_as_all_new_files_do() {
         let probes = fs::read_to_string(t.path("probes")).unwrap_or_default();
         assert!(probes.lines().count() >= 2, "{command}: {probes}");
     }
-    for copy in ["a/b/file", "c/d/file", "e/f/file"] {
+    for copy in ["a/b/file", "c/d/file", "e/f/file", "g/h/file"] {
         assert_eq!(read(&t.path(copy)), b"file", "{copy}");
     }
     let hidden = fs::read_dir(t.path("")).unwrap().filter_map(Result::ok);
