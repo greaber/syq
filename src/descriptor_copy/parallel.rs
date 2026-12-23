@@ -682,12 +682,16 @@ impl Workers {
         } else {
             1
         };
+        // A connection starts slowly. One that joins others takes on more only as
+        // it delivers, or their output would wait for it.
+        let joins = self.controls.progress.bytes_done.load(Relaxed) > 0;
+        let mut depth = if joins { 1 } else { window };
         let mut ended = false;
         loop {
             // The output waits for the slowest worker, so none may take more than
             // its share of the requests that there is memory for.
             let share = BUFFER_BYTES / self.controls.settings.request_size / self.gate.active();
-            while !ended && pending.len() < window.min(share.max(1)) {
+            while !ended && pending.len() < depth.min(share.max(1)) {
                 let job = if first.is_some() {
                     first.take()
                 } else if pending.is_empty() {
@@ -735,6 +739,7 @@ impl Workers {
                 _ => bail!("invalid stream range response"),
             }
             bytes += job.len as u64;
+            depth = window.min(depth + 1);
             self.results
                 .blocking_send(job)
                 .map_err(|_| anyhow::anyhow!("stream output closed"))?;
