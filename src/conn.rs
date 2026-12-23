@@ -3747,7 +3747,11 @@ impl RemoteSpec {
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
         let round_trip = Some(arrived.saturating_duration_since(sent));
-        let blocked = blocked_port::BlockedPort::look_up(&self.host, self.port, ports);
+        let blocked = if self.local_process {
+            Default::default()
+        } else {
+            blocked_port::BlockedPort::look_up(&self.rsh, &self.host, self.port, ports)
+        };
         let wait = blocked.wait(round_trip, self.route_probe_wait(round_trip));
         let (port, advertised, remote_congestion_control) = match reply {
             Response::TcpCongestionRejected(error) => return Err(TcpCongestionError(error).into()),
@@ -3909,7 +3913,11 @@ impl RemoteSpec {
         if addrs.is_empty() {
             // A refusal comes back at once and costs a copy no time.
             if unanswered_after.is_some() {
-                blocked.did_not_answer();
+                if blocked.is_remembered() {
+                    await_late_answer(blocked, candidates, port);
+                } else {
+                    blocked.did_not_answer();
+                }
             }
             return Err(NoTcpRoute { unanswered_after }.into());
         }
@@ -4270,6 +4278,22 @@ fn probe_candidates(
         candidates,
         unanswered_after: unanswered.then_some(wait),
     })
+}
+
+/// This copy sends its data over SSH, after a short wait. Find out meanwhile
+/// whether an address only answers later than that, as one behind a relay may,
+/// so that the next copy waits for it.
+fn await_late_answer(blocked: blocked_port::BlockedPort, candidates: Vec<TcpCandidate>, port: u16) {
+    // It leaves nothing behind if the copy ends first.
+    let _ = std::thread::Builder::new()
+        .name("syq-late-answer".into())
+        .spawn(move || {
+            let answered = probe_candidates(candidates, port, TCP_PROBE_CEILING)
+                .is_ok_and(|routes| routes.candidates.iter().any(|c| c.reachable == Some(true)));
+            if answered {
+                blocked.answered();
+            }
+        });
 }
 
 /// Whether this machine dials an address the remote host advertised for its

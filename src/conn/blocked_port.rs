@@ -4,16 +4,19 @@
 //! waits for an answer much longer than one usually takes, and then sends its
 //! data over SSH. Where that happened within the last day, a copy waits only
 //! as long as an answer usually takes. So it still notices if the port has
-//! been opened, or if this computer is on another network now.
+//! been opened, or if this computer is on another network now. An answer that
+//! comes later than that is for the next copy.
 //!
 //! The memory is an empty file for each server in the cache directory. A copy
 //! works without it.
 
+use crate::state_file::{open_private_dir, DirRule, Durability, Publish};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a server is remembered. The first copy after that waits as long as
-/// if it were a new one, so a server that always answers late is found again.
+/// How long a server is remembered.
 const REMEMBERED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What an answer may take beyond a round trip over SSH on a busy machine.
@@ -28,65 +31,93 @@ pub(crate) struct BlockedPort {
 }
 
 impl BlockedPort {
-    /// The data `ports` of the server that SSH reaches as `host` at `port`.
-    pub(super) fn look_up(host: &str, port: Option<u16>, ports: (u16, u16)) -> Self {
+    /// The data `ports` of the server that `rsh` reaches as `host` at `port`.
+    pub(super) fn look_up(
+        rsh: &[String],
+        host: &str,
+        port: Option<u16>,
+        ports: (u16, u16),
+    ) -> Self {
         crate::user_dirs::cache_dir()
-            .map(|cache| Self::look_up_in(&cache.join("syq/no-tcp"), host, port, ports))
+            .map(|cache| Self::look_up_in(&cache, rsh, host, port, ports))
             .unwrap_or_default()
     }
 
-    fn look_up_in(directory: &Path, host: &str, port: Option<u16>, ports: (u16, u16)) -> Self {
+    fn look_up_in(
+        cache: &Path,
+        rsh: &[String],
+        host: &str,
+        port: Option<u16>,
+        ports: (u16, u16),
+    ) -> Self {
         use sha2::{Digest, Sha256};
-        let server = format!("{host}\n{port:?}\n{ports:?}");
+        let server = format!("{rsh:?}\n{host}\n{port:?}\n{ports:?}");
         let name: String = Sha256::digest(server.as_bytes())[..16]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let mark = directory.join(name);
+        let mark = cache.join("syq/no-tcp").join(name);
         Self {
-            remembered: is_recent(&mark),
+            remembered: open_directory(&mark, false).is_some() && is_recent(&mark),
             mark: Some(mark),
         }
+    }
+
+    pub(super) fn is_remembered(&self) -> bool {
+        self.remembered
     }
 
     /// How long to wait for an answer: `usual`, or less if none came last time.
     pub(super) fn wait(&self, round_trip: Option<Duration>, usual: Duration) -> Duration {
         match round_trip {
-            Some(time) if self.remembered => (time + time / 2 + MARGIN).min(usual),
+            Some(time) if self.remembered => time
+                .saturating_add(time / 2)
+                .saturating_add(MARGIN)
+                .min(usual),
             _ => usual,
         }
     }
 
     /// An address accepted a connection.
     pub(super) fn answered(&self) {
-        if let Some(mark) = self.mark.as_ref().filter(|_| self.remembered) {
+        if let Some(mark) = &self.mark {
             let _ = std::fs::remove_file(mark);
         }
     }
 
-    /// No address accepted a connection in time. A short wait is no reason to
-    /// remember that any longer.
+    /// No address accepted a connection in the usual time.
     pub(super) fn did_not_answer(&self) {
-        let Some(mark) = self.mark.as_ref().filter(|_| !self.remembered) else {
+        let Some((mark, name)) = self.mark.as_ref().and_then(|m| Some((m, m.file_name()?))) else {
             return;
         };
-        let Some(directory) = mark.parent() else {
-            return;
-        };
-        if std::fs::create_dir_all(directory).is_err() {
-            return;
+        if let Some(directory) = open_directory(mark, true) {
+            let _ = write_mark(&directory, name);
         }
-        for old in std::fs::read_dir(directory).into_iter().flatten().flatten() {
-            if !is_recent(&old.path()) {
-                let _ = std::fs::remove_file(old.path());
-            }
-        }
-        let _ = std::fs::write(mark, "");
     }
 }
 
+/// The directory of `mark`, if only this user can change what is in it.
+fn open_directory(mark: &Path, create: bool) -> Option<File> {
+    let directory = mark.parent()?;
+    let rule = if create {
+        // Like the other caches here.
+        let caches = directory.parent()?;
+        std::fs::create_dir_all(caches.parent()?).ok()?;
+        open_private_dir(caches, "cache directory", true, DirRule::Tighten).ok()??;
+        DirRule::Tighten
+    } else {
+        DirRule::NoGroupOther
+    };
+    open_private_dir(directory, "cache directory", create, rule).ok()?
+}
+
+fn write_mark(directory: &File, name: &OsStr) -> std::io::Result<bool> {
+    let (publish, durability) = (Publish::Replace, Durability::RenameOnly);
+    crate::state_file::write_atomic_at(directory, name, b"", 0o600, publish, durability)
+}
+
 fn is_recent(mark: &Path) -> bool {
-    std::fs::metadata(mark)
+    std::fs::symlink_metadata(mark)
         .and_then(|mark| mark.modified())
         // A mark from the future was made before the clock was set back.
         .is_ok_and(|made| made.elapsed().is_ok_and(|age| age < REMEMBERED))
@@ -98,30 +129,40 @@ mod tests {
 
     const PORTS: (u16, u16) = (47600, 47699);
 
+    fn look_up(cache: &Path, host: &str) -> BlockedPort {
+        BlockedPort::look_up_in(cache, &["ssh".into()], host, None, PORTS)
+    }
+
     #[test]
     fn a_server_is_remembered_until_it_answers() {
         let cache = crate::test_support::tempdir().unwrap();
-        let directory = cache.path().join("syq/no-tcp");
-        let look_up = |host: &str| BlockedPort::look_up_in(&directory, host, None, PORTS);
+        let cache = cache.path().join("cache");
+        let look_up = |host: &str| look_up(&cache, host);
         let first = look_up("box");
         assert!(!first.remembered);
         first.did_not_answer();
         assert!(look_up("box").remembered);
         assert!(!look_up("other").remembered);
-        for (port, ports) in [(Some(22), PORTS), (None, (50000, 50010))] {
-            assert!(!BlockedPort::look_up_in(&directory, "box", port, ports).remembered);
+        let ssh = ["ssh".to_owned()];
+        for (rsh, port, ports) in [
+            (&ssh[..], Some(22), PORTS),
+            (&ssh[..], None, (50000, 50010)),
+            (&["ssh".to_owned(), "-4".to_owned()][..], None, PORTS),
+        ] {
+            assert!(!BlockedPort::look_up_in(&cache, rsh, "box", port, ports).remembered);
         }
         look_up("box").answered();
         assert!(!look_up("box").remembered);
         // One that always answered makes no file.
         look_up("other").answered();
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        let marks = std::fs::read_dir(cache.join("syq/no-tcp")).unwrap();
+        assert_eq!(marks.count(), 0);
     }
 
     #[test]
     fn a_server_is_forgotten_after_a_day() {
         let cache = crate::test_support::tempdir().unwrap();
-        let look_up = |host: &str| BlockedPort::look_up_in(cache.path(), host, None, PORTS);
+        let look_up = |host: &str| look_up(cache.path(), host);
         look_up("box").did_not_answer();
         let mark = look_up("box").mark.unwrap();
         let set_age = |age: Duration| {
@@ -131,15 +172,18 @@ mod tests {
         };
         let hour = Duration::from_secs(3600);
         set_age(REMEMBERED - hour);
-        let remembered = look_up("box");
-        assert!(remembered.remembered);
-        // The short wait does not make the mark any younger.
-        remembered.did_not_answer();
-        let made = std::fs::metadata(&mark).unwrap().modified().unwrap();
-        assert!(made.elapsed().unwrap() > REMEMBERED - 2 * hour);
+        assert!(look_up("box").remembered);
         set_age(REMEMBERED + hour);
+        let forgotten = look_up("box");
+        assert!(!forgotten.remembered);
+        forgotten.did_not_answer();
+        assert!(look_up("box").remembered);
+        // The clock was set back since. The next answer still counts.
+        let ahead = std::time::SystemTime::now() + hour;
+        let file = std::fs::File::options().write(true).open(&mark).unwrap();
+        file.set_modified(ahead).unwrap();
         assert!(!look_up("box").remembered);
-        look_up("other").did_not_answer();
+        look_up("box").answered();
         assert!(!mark.exists());
     }
 
@@ -158,21 +202,38 @@ mod tests {
         assert_eq!(wait(true, Some(40)), Duration::from_millis(80));
         assert_eq!(wait(true, Some(400)), usual);
         assert_eq!(wait(true, None), usual);
+        assert_eq!(wait(true, Some(u64::MAX)), usual);
     }
 
     #[test]
-    fn a_copy_works_without_a_cache() {
-        let cache = crate::test_support::tempdir().unwrap();
-        let file = cache.path().join("file");
-        std::fs::write(&file, "").unwrap();
+    fn a_copy_works_without_a_cache_of_its_own() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let temporary = crate::test_support::tempdir().unwrap();
+        let path = |name: &str| temporary.path().join(name);
+        std::fs::write(path("file"), "").unwrap();
+        // Someone else's files, behind a link where the marks would be.
+        std::fs::create_dir_all(path("linked/syq")).unwrap();
+        std::fs::create_dir(path("theirs")).unwrap();
+        std::fs::write(path("theirs/old"), "kept").unwrap();
+        symlink(path("theirs"), path("linked/syq/no-tcp")).unwrap();
         for port in [
             BlockedPort::default(),
-            BlockedPort::look_up_in(&file, "box", None, PORTS),
+            look_up(&path("file"), "box"),
+            look_up(&path("linked"), "box"),
         ] {
             port.did_not_answer();
             port.answered();
             assert!(!port.remembered);
         }
-        assert!(file.is_file());
+        assert!(!look_up(&path("linked"), "box").remembered);
+        let theirs: Vec<_> = std::fs::read_dir(path("theirs")).unwrap().collect();
+        assert_eq!(theirs.len(), 1);
+        // A directory that others can write to is not believed.
+        look_up(&path("own"), "box").did_not_answer();
+        let marks = path("own/syq/no-tcp");
+        std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!look_up(&path("own"), "box").remembered);
+        look_up(&path("own"), "box").did_not_answer();
+        assert!(look_up(&path("own"), "box").remembered);
     }
 }

@@ -2958,6 +2958,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
             .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
             .run()
             .unwrap();
@@ -4240,6 +4241,7 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
         .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
         .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
         .expect("run syq with no reachable TCP data address");
     assert_output_ok(&out);
@@ -4273,6 +4275,7 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
         .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
         .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
         .expect("run quiet syq with no reachable TCP data address");
     assert_output_ok(&quiet);
@@ -4911,6 +4914,7 @@ fn streaming_remote_scan_starts_after_transport_setup() {
                 },
             )
             .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
             // A small plan needs no data route.
             .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_SETUP_EVENTS", &events)
