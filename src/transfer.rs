@@ -39,6 +39,7 @@ mod directory_stream;
 mod dry_run;
 #[cfg(test)]
 mod dst;
+mod early_contents;
 mod early_lookups;
 mod foreseen;
 mod hardlinks;
@@ -680,6 +681,8 @@ pub struct Opts {
     hashed_ahead: foreseen::HashedAhead,
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
+    /// What came with the listing of a small source (`early_contents`).
+    listed_contents: crate::conn::ListedContents,
     pub mapping_metadata: std::collections::HashMap<PathBytes, crate::mapping::Metadata>,
     pub mapping_expected_hashes: std::collections::HashMap<PathBytes, crate::hashing::Digest>,
     // Installed only for mapping assertions on hardlinked files, before those
@@ -3829,6 +3832,7 @@ fn run_transfer(
         local_copy_fd_budget: true,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
+        listed_contents: Default::default(),
         mapping_metadata: mapping_entries
             .as_ref()
             .map(|entries| {
@@ -4544,6 +4548,8 @@ fn run_transfer(
                         benchmark: Default::default(),
                         cached_clone_staging: false,
                         fast_batch_files,
+                        one_request: false,
+                        answered: std::time::Instant::now(),
                         batch_budget: WorkBudget::default(),
                         sharing: None,
                         range_budget: None,
@@ -4816,10 +4822,26 @@ fn run_transfer(
             if scan_at_once {
                 #[cfg(debug_assertions)]
                 requested("scan")?;
+                // What one worker would receive over this connection anyway.
+                let contents = (!dst_ep.is_remote()
+                    && !opts.dry_run
+                    && !opts.existing
+                    // `rsync` skips a directory without `--recursive`.
+                    && (opts.recursive || !srcs[0].copies_contents())
+                    && !opts.hardlinks
+                    && args.transfer.tuning_options.is_none()
+                    && early_contents::finds_nothing(&args, &srcs[0], dst))
+                .then(|| {
+                    // Larger files are not copied in a batch.
+                    let bytes = control_copy_bytes(true, tcp_ports.is_some())
+                        .min(fast_file_size_limit(&opts, None));
+                    (bytes as u32, opts.listed_contents.clone())
+                });
                 src_ctl.scan_registered(
                     &srcs[0].path,
                     srcs[0].follows_root(args.follows_native_source_paths()),
                     srcs[0].selection == crate::cli::SourceSelection::File,
+                    contents,
                 )?;
             }
             let roots = take_source_roots(&mut *src_ctl, registration, srcs, &args)?;
@@ -6552,6 +6574,12 @@ fn run_transfer(
     let streaming_batch_limit = fast_file_size_limit(&opts, bwlimit.as_deref());
     if local_batches {
         sched.set_small_file_limit(streaming_batch_limit);
+    }
+    // A remote receiver's workers wait for the link too, which its turns do
+    // not show, and files written in place take none.
+    if network_destination && opts.same_host && !opts.inplace {
+        let reads_fast = source_filesystem.as_ref().is_some_and(|fs| !fs.network);
+        sched.spread_over_directories(streaming_batch_limit, reads_fast);
     }
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);

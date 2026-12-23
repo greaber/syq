@@ -106,7 +106,7 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
-pub(crate) use small_batch::reproduces_basis;
+pub(crate) use small_batch::{reproduces_basis, PARALLEL_WRITES};
 mod source_selection;
 mod stages;
 pub(crate) mod vouch;
@@ -186,6 +186,13 @@ impl Drop for StageScope {
 /// still have to wait for the others.
 const HASHED_AHEAD_FILES: usize = 64;
 const HASHED_AHEAD_BYTES: u64 = 4 << 20;
+
+/// What `FsOps::look_in_operator_directory` finds.
+pub(crate) enum FoundThere {
+    NoDirectory,
+    Nothing,
+    Something,
+}
 
 /// Compare at the decimal precision suggested by the destination timestamp.
 /// Trailing zeros may reflect either filesystem truncation or a round timestamp;
@@ -665,6 +672,9 @@ pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     prepared_small_copy: Option<PreparedSmallCopy>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
+    /// How the current batch's turns in directories went, if they are on a
+    /// network filesystem.
+    directory_turns: Option<crate::proto::DirectoryTurns>,
     /// The patch whose new data is arriving in pieces, between `PatchBegin`
     /// and `PatchEnd`.
     patch_stream: Option<Box<small_batch::PatchStream>>,
@@ -1147,6 +1157,7 @@ impl FsOps {
             inherited_acls: Default::default(),
             prepared_small_copy: None,
             small_writers: OnceLock::new(),
+            directory_turns: None,
             patch_stream: None,
             compared_files: Default::default(),
             operator_selection: None,
@@ -2953,6 +2964,36 @@ impl FsOps {
             link_counts_trusted: profile.link_counts_trusted,
             // FAT has no hard links.
             inode_numbers_trusted: profile.link_counts_trusted && profile.hard_links,
+        })
+    }
+
+    /// Look at what the operator's directory at `path` holds, or whether it
+    /// holds `name`. An error if anything else is there, or if links on the
+    /// way are refused. `name` itself is not followed.
+    pub(crate) fn look_in_operator_directory(
+        path: &[u8],
+        name: Option<&[u8]>,
+        symlink_policy: OperatorSymlinkPolicy,
+    ) -> Result<FoundThere> {
+        let (selection, _) = select_operator_directory(path, true, symlink_policy)?;
+        if !selection.missing.is_empty() {
+            return Ok(FoundThere::NoDirectory);
+        }
+        let directory = selection.directory;
+        let empty = match name {
+            Some(name) => {
+                let name = RelativePath::new(name)?;
+                anyhow::ensure!(!name.is_empty(), "no name");
+                let found = Root::from_directory(directory)?.metadata_optional(&name)?;
+                found.is_none()
+            }
+            None => {
+                Self::selected_directory_empty(&directory).context("read the selected directory")?
+            }
+        };
+        Ok(match empty {
+            true => FoundThere::Nothing,
+            false => FoundThere::Something,
         })
     }
 

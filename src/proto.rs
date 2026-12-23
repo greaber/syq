@@ -657,6 +657,14 @@ pub(crate) struct SmallBlock {
     pub hash: ContentDigest,
 }
 
+impl SmallBlock {
+    /// What it takes with the attributes of the file.
+    pub(crate) fn bytes_with_attributes(&self) -> u64 {
+        let attributes = (self.source.as_ref()).and_then(|entry| entry.inode_metadata.as_ref());
+        (self.data.len() + attributes.map_or(0, |attributes| attributes.size_hint())) as u64
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub(crate) struct Meta {
     pub mode: u32,
@@ -1898,6 +1906,10 @@ pub(crate) enum WireRequest<Data> {
         /// The sender refuses a directory, so nothing in one is to be read.
         /// Its scan is empty.
         refuses_directory: bool,
+        /// Also send the contents of the files (`ScanContents`) if together
+        /// and with their attributes they take no more bytes than this. A
+        /// source that would take long to read them sends some or none.
+        contents: u32,
     },
     /// Look files up in the snapshot directories, on the local receiver only,
     /// which can use none but those opened at launch. The files that match
@@ -2277,6 +2289,14 @@ pub(crate) type ApplyResult = Result<Applied, WireError>;
 
 pub(crate) type Response = WireResponse<Payload>;
 
+/// How long a batch stood in line for its files' directories, and how long
+/// it held them, changing one entry after another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryTurns {
+    pub waited: std::time::Duration,
+    pub held: std::time::Duration,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(bound(
     serialize = "Data: serde_bytes::Serialize",
@@ -2331,6 +2351,8 @@ pub(crate) enum WireResponse<Data> {
         others: Option<Vec<Option<Entry>>>,
     },
     Applied(Vec<ApplyResult>),
+    /// `Applied` for small files on a network filesystem.
+    AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
     BasisKept(KeptFile),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
@@ -2460,6 +2482,9 @@ pub(crate) enum WireResponse<Data> {
     ReceiverUser(u32),
     /// A scan warning with its path.
     ScanWarnAt(ScanWarning),
+    /// Files of the scan that follows, by their paths in it, as `SmallBlocks`
+    /// would return them.
+    ScanContents(Vec<(PathBytes, SmallBlock)>),
     /// Reply to NewFileOwner.
     NewFileOwner(NewFileOwner),
     /// The planner should request directory and leaf metadata separately.
@@ -3052,6 +3077,7 @@ impl SizeHint for Response {
             Response::Block { .. }
             | Response::SparseBlock { .. }
             | Response::SmallBlocks(_)
+            | Response::ScanContents(_)
             | Response::ExistingHashes(_)
             | Response::DifferingBlocks(_)
             | Response::Hashes(_)
@@ -3080,6 +3106,18 @@ impl SizeHint for Response {
                                 + 40
                         }
                         Err(error) => error.message.len() + 16,
+                    })
+                    .sum::<usize>()
+                    + 16
+            }
+            Response::ScanContents(files) => {
+                files
+                    .iter()
+                    .map(|(path, block)| {
+                        path.len()
+                            + block.data.len()
+                            + block.source.as_ref().map_or(1, Entry::size_hint)
+                            + 48
                     })
                     .sum::<usize>()
                     + 16
