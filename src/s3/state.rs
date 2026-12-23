@@ -88,7 +88,7 @@ impl State {
     fn peek_at<T: DeserializeOwned>(path: &std::path::Path, identity: &[u8]) -> Option<T> {
         check_private(path).ok()?;
         let record = RelativePath::new(format!("{}.json", record_name(identity)).as_bytes());
-        let text = read_record(&Root::open(path).ok()?, &record.ok()?).ok()??;
+        let (_, text) = read_record(&Root::open(path).ok()?, &record.ok()?, false).ok()??;
         Some(parse(&text).ok()?.0)
     }
     fn open_at(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
@@ -155,11 +155,17 @@ impl State {
         Ok(())
     }
     /// Get ready to add parts to the record that was loaded as `value`. If an
-    /// earlier version wrote it, or its end is broken, it is saved again.
+    /// earlier version wrote it, or its end is broken, it is saved again. So it
+    /// is if it has become long: parts that were sent again are in it twice.
     pub fn go_on_with<T: Serialize>(&self, value: &T) -> Result<()> {
-        match self.persistent.get() {
-            Some(state) if state.end.lock().unwrap().is_none() => self.save(value),
-            _ => Ok(()),
+        let ready = self.persistent.get().is_none_or(|state| {
+            let end = state.end.lock().unwrap();
+            end.as_ref().is_some_and(|end| end.length < MAX_RECORD / 2)
+        });
+        if ready {
+            Ok(())
+        } else {
+            self.save(value)
         }
     }
     /// Add a finished part to the map that ends the record. It replaces one of
@@ -272,21 +278,29 @@ fn record_name(identity: &[u8]) -> String {
     blake3::hash(identity).to_hex().to_string()
 }
 /// The text of a record, `None` if there is none, or an empty one if it is
-/// too large to be a record.
-fn read_record(root: &Root, path: &RelativePath) -> Result<Option<Vec<u8>>> {
+/// too large to be a record. With `write`, also its file, if that can be
+/// written.
+fn read_record(
+    root: &Root,
+    path: &RelativePath,
+    write: bool,
+) -> Result<Option<(Option<File>, Vec<u8>)>> {
     if root.metadata_optional(path)?.is_none() {
         return Ok(None);
     }
-    let file = root.open_regular_read(path)?;
+    let (file, writable) = match write.then(|| root.open_regular_read_write(path)) {
+        Some(Ok(file)) => (file, true),
+        _ => (root.open_regular_read(path)?, false),
+    };
     let m = file.metadata()?;
     if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
         bail!("S3 recovery record is not a private file owned by this user");
     }
     let mut text = Vec::new();
     if m.len() <= MAX_RECORD {
-        file.take(MAX_RECORD + 1).read_to_end(&mut text)?;
+        (&file).take(MAX_RECORD + 1).read_to_end(&mut text)?;
     }
-    Ok(Some(text))
+    Ok(Some((writable.then_some(file), text)))
 }
 
 /// A record ends with the map of its finished parts, each on a line of its
@@ -383,8 +397,7 @@ impl PersistentState {
         RelativePath::new(format!("{}.json", self.name).as_bytes())
     }
     pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
-        let path = self.path()?;
-        let Some(text) = read_record(&self.root, &path)? else {
+        let Some((file, text)) = read_record(&self.root, &self.path()?, true)? else {
             return Ok(None);
         };
         let invalid = || {
@@ -395,11 +408,8 @@ impl PersistentState {
         };
         let (value, whole) =
             parse(&text).map_err(|error| anyhow::Error::new(error).context(invalid()))?;
-        let file = self.root.open_regular_read_write(&path);
-        *self.end.lock().unwrap() = file
-            .ok()
-            .filter(|_| whole)
-            .and_then(|file| End::of(file, &text));
+        let file = file.filter(|_| whole);
+        *self.end.lock().unwrap() = file.and_then(|file| End::of(file, &text));
         Ok(Some(value))
     }
     pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
@@ -595,6 +605,17 @@ mod tests {
                 }
             }
         }
+        // Parts that are sent again and again do not make it too long to read.
+        let long = |part: u64| json!({"etag": "e".repeat(1 << 20), "length": part});
+        for part in 0..9 {
+            state.add(7, &long(part)).unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_RECORD / 2);
+        let record: Value = state.load().unwrap().unwrap();
+        assert_eq!(record["parts"]["7"]["length"], 8);
+        state.go_on_with(&record).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < MAX_RECORD / 8);
+        assert_eq!(state.load().unwrap(), Some(record));
         // If nothing of it was on the disk yet, the user has to decide.
         std::fs::write(&path, b"").unwrap();
         assert!(blocked(&state.load::<Value>().unwrap_err()));
