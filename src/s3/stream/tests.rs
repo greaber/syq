@@ -471,6 +471,7 @@ struct Seen {
     asked: AtomicUsize,
     active: AtomicUsize,
     most: AtomicUsize,
+    refused: AtomicUsize,
     parts: Mutex<BTreeMap<usize, Vec<u8>>>,
 }
 /// A service that takes `each` for a request, or if they share a path, for each
@@ -480,6 +481,8 @@ struct Service {
     object: Arc<Vec<u8>>,
     each: Duration,
     path: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// It refuses more requests at once.
+    accepts: usize,
     seen: Arc<Seen>,
 }
 impl aws_smithy_runtime_api::client::http::HttpConnector for Service {
@@ -520,6 +523,15 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for Service {
             let seen = &service.seen;
             seen.asked.fetch_add(1, Relaxed);
             let active = seen.active.fetch_add(1, Relaxed) + 1;
+            if active > service.accepts {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                seen.active.fetch_sub(1, Relaxed);
+                seen.refused.fetch_add(1, Relaxed);
+                // As the interceptor of a real client does.
+                super::super::tuning::attempted(Some(503), Duration::ZERO);
+                let body = SdkBody::from("<Error><Code>SlowDown</Code></Error>");
+                return Ok(HttpResponse::new(503.try_into().unwrap(), body));
+            }
             seen.most.fetch_max(active, Relaxed);
             {
                 let _turn = match &service.path {
@@ -529,6 +541,7 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for Service {
                 tokio::time::sleep(service.each).await;
             }
             seen.active.fetch_sub(1, Relaxed);
+            super::super::tuning::attempted(Some(200), Duration::ZERO);
             if let Some(number) = part {
                 let body = request.body().bytes().unwrap().to_vec();
                 seen.parts.lock().unwrap().insert(number, body);
@@ -553,15 +566,20 @@ fn service(parts: usize, part: usize, each: Duration, path: bool) -> (Service, S
         object: Arc::new(object),
         each,
         path: path.then(Arc::default),
+        accepts: usize::MAX,
         seen: Arc::default(),
     };
+    let session = session(&service, part);
+    (service, session)
+}
+fn session(service: &Service, part: usize) -> Session {
     let client = super::super::upload_send::tests::client(
         service.clone(),
         aws_sdk_s3::config::Credentials::new("a", "b", None, None, "fixture"),
     );
     let mut options = arguments(false).storage.options.unwrap();
     (options.part_size, options.automatic_part_size) = (part as u64, false);
-    let session = Session {
+    Session {
         authorization: None,
         client,
         window: Arc::new(Window::new(&options, 1, None, None)),
@@ -570,8 +588,7 @@ fn service(parts: usize, part: usize, each: Duration, path: bool) -> (Service, S
         objects: tokio::sync::Semaphore::new(1).into(),
         bandwidth: None,
         content_md5: Default::default(),
-    };
-    (service, session)
+    }
 }
 
 /// Where each connection is slow, a stream uses many. On a path that one part
@@ -608,6 +625,34 @@ async fn a_stream_uses_as_many_requests_as_pay() {
             }
             assert!(got == *service.object, "{upload} {path}");
         }
+    }
+}
+
+/// A service that refuses some of the requests gets fewer, and all the parts.
+#[tokio::test(start_paused = true)]
+async fn a_stream_makes_do_with_the_requests_that_are_accepted() {
+    use std::io::Read;
+    for upload in [false, true] {
+        let (service, _) = service(1500, 4096, Duration::from_millis(200), false);
+        let service = Service {
+            accepts: 12,
+            ..service
+        };
+        let session = session(&service, 4096);
+        let mut file = input(if upload { &service.object } else { b"" });
+        let other = file.try_clone().unwrap();
+        copy(&session, "object", other, upload, None).await.unwrap();
+        let refused = service.seen.refused.load(Relaxed);
+        assert!((1..300).contains(&refused), "{refused} refused, {upload}");
+        let mut got = Vec::new();
+        if upload {
+            let parts = std::mem::take(&mut *service.seen.parts.lock().unwrap());
+            got = parts.into_values().flatten().collect();
+        } else {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.read_to_end(&mut got).unwrap();
+        }
+        assert!(got == *service.object, "{upload}");
     }
 }
 
