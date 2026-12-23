@@ -459,8 +459,6 @@ impl<W: Write> Mapping<'_, W> {
             if selected == Some(false) {
                 return Ok(None);
             }
-            let lookup =
-                (details || selected.is_none()).then(|| (entry.key.clone(), selected.is_none()));
             let record = Record {
                 path: suffix.to_owned(),
                 relative: relative.to_owned(),
@@ -471,6 +469,8 @@ impl<W: Write> Mapping<'_, W> {
                 object_time,
                 marker,
             };
+            let lookup =
+                (details || selected.is_none()).then_some((entry.key, selected.is_none()));
             Ok::<_, anyhow::Error>(Some((record, lookup)))
         };
         // A key that cannot be a mapping path, or that the selection fails on,
