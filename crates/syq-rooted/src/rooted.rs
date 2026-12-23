@@ -47,7 +47,9 @@ use std::io;
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
@@ -975,6 +977,18 @@ impl Root {
         };
         open_metadata_at(directory, &component_cstring(leaf))
             .with_context(|| format!("open confined metadata handle {}", path.label()))
+    }
+
+    /// Look at `path` itself without opening it, with `held` as for
+    /// `open_metadata_held`.
+    pub fn metadata_held(
+        &self,
+        path: &RelativePath,
+        held: &mut Option<HeldParent>,
+    ) -> Result<RootMetadata> {
+        let (parent, leaf) = self.hold_parent(path, held)?;
+        metadata_at(parent.directory.as_raw_fd(), &component_cstring(leaf))
+            .with_context(|| format!("stat confined path {}", path.label()))
     }
 
     /// The directory `path` is in, which `held` keeps open for the next name
@@ -4466,27 +4480,20 @@ fn probe_created_owner_unnamed(directory: &File) -> Option<(u64, u32)> {
 
 /// Create a file in `directory` with the permissions `mode` and call `read`
 /// with it, to learn what the filesystem gives such files there: a security
-/// label, or on NFSv4 an access list that holds the permissions. Linux makes
-/// the file unnamed where the filesystem can; elsewhere a named file is
-/// created, closed and removed, which leaves the directory's modification
-/// time changed.
+/// label, or on NFSv4 an access list. Linux makes the file unnamed where the
+/// filesystem can; elsewhere a named file is created, closed and removed,
+/// which leaves the directory's modification time changed.
 pub fn with_new_file<T>(
     directory: &File,
     mode: u32,
     read: impl FnOnce(&File) -> T,
 ) -> io::Result<T> {
-    // As a file that is copied, it starts out private. A filesystem that
-    // refuses the permissions still shows what does not depend on them.
-    let read = |file: &File| {
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
-        read(file)
-    };
     #[cfg(target_os = "linux")]
     if let Ok(file) = open_at(
         directory.as_raw_fd(),
         c".",
         libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
-        0o600,
+        mode,
     ) {
         note_probe_for_test();
         return Ok(read(&file));
@@ -4506,7 +4513,7 @@ pub fn with_new_file<T>(
         directory.as_raw_fd(),
         &name,
         libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0o600,
+        mode,
     )?;
     let created = file.metadata()?;
     let value = read(&file);

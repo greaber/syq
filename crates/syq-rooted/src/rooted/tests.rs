@@ -3485,16 +3485,15 @@ fn hardlink_publication_removes_a_temporary_that_names_another_file() {
     }
 }
 
-/// What the filesystem gives a new file can depend on its permissions, as an
-/// NFSv4 access list does, so they are set before it is looked at. Nothing
-/// is left of it.
+/// What the filesystem gives a new file can depend on the permissions it is
+/// created with, as an NFSv4 access list does. Nothing is left of the file.
 #[test]
-fn a_probe_has_the_permissions_it_is_asked_for() {
+fn a_probe_is_created_with_the_permissions_asked_for() {
     let tree = TestDir::new("probe-mode");
     let directory = File::open(tree.path()).unwrap();
-    for mode in [0o600, 0o644, 0o444, 0o4755] {
+    for mode in [0o600, 0o700, 0o400] {
         let seen = with_new_file(&directory, mode, |file| file.metadata().unwrap().mode());
-        assert_eq!(seen.unwrap() & 0o7777, mode & 0o777);
+        assert_eq!(seen.unwrap() & 0o7777, mode);
     }
     assert_eq!(fs::read_dir(tree.path()).unwrap().count(), 0);
 }

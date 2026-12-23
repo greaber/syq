@@ -2597,46 +2597,69 @@ impl Worker {
         // A snapshot file with several names is held reserved from choosing
         // it through linking it.
         let mut turn = None;
+        let mut turns = snapshots::SNAPSHOT_TURNS;
         loop {
             let request = Request::TrySnapshots {
                 files: vec![file.clone()],
                 first: true,
             };
             let mut replies = self.snapshot_requests(request, 1)?;
-            match replies.pop().expect("one reply")? {
-                SnapshotReply::Ready { .. } => break,
+            let mut reply = replies.pop().expect("one reply")?;
+            let ready = matches!(reply, SnapshotReply::Ready { .. });
+            if ready {
+                reply = self.link_ready_snapshot(job)?;
+            }
+            let key = match reply {
                 SnapshotReply::NeedsHash if file.plan.hash.is_none() => {
                     let response = self.src.call(self.snapshot_hash_request(job))?;
                     let Some(hash) = self.snapshot_source_hash(job, response)? else {
                         return Ok(UNUSED);
                     };
                     file.plan.hash = Some(hash);
+                    continue;
+                }
+                // It got or lost a name just before the link. Look again.
+                SnapshotReply::Shared(key) if ready && turns > 0 => {
+                    turns -= 1;
+                    if file.reserved == Some(key) {
+                        continue;
+                    }
+                    key
                 }
                 SnapshotReply::Shared(key)
-                    if file.reserved != Some(key) && !file.ruled_out.contains(&key) =>
+                    if !ready && file.reserved != Some(key) && !file.ruled_out.contains(&key) =>
                 {
                     file.ruled_out.extend(file.reserved);
-                    // Wait for another worker only while holding nothing.
-                    drop(turn.take());
-                    turn = self.sched.reserve_donor(key, true);
-                    if turn.is_none() {
-                        return Ok(UNUSED);
-                    }
-                    file.reserved = Some(key);
+                    key
                 }
+                reply if ready => return Ok(reply),
                 reply @ SnapshotReply::Unused { .. } => return Ok(reply),
                 other => bail!("unexpected snapshot lookup reply {other:?}"),
+            };
+            // Wait for another worker only while holding nothing.
+            drop(turn.take());
+            turn = self.sched.reserve_donor(key, true);
+            if turn.is_none() {
+                return Ok(UNUSED);
             }
+            file.reserved = Some(key);
         }
+    }
+
+    /// Link the snapshot file that is held for `job` if the source has not
+    /// changed.
+    fn link_ready_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+        #[cfg(debug_assertions)]
+        crate::fsops::test_race_barrier(
+            "SYQ_TEST_SNAPSHOT_READY_FILE",
+            "SYQ_TEST_SNAPSHOT_CONTINUE_FILE",
+            "snapshot source check",
+        )?;
         let request = super::publication::source_recheck_request(std::slice::from_ref(job));
         let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
         if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
             return Ok(UNUSED);
         }
-        self.publish_snapshot(job)
-    }
-
-    fn publish_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
         let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
         let mut replies = self.snapshot_requests(request, 1)?;
         replies.pop().expect("one reply")
@@ -2646,10 +2669,8 @@ impl Worker {
         // As in `publication_checks`: a source file this copy writes named
         // as one of this file's partials is not an earlier copy's.
         let path = job.dst();
-        let has_none =
-            job.attempt == 0 && job.scanned == crate::proto::ScannedDestination::NewDirectory;
         SnapshotLink {
-            remove_partials: !has_none && !self.writes_partial_named_payload_for(&path),
+            remove_partials: !self.writes_partial_named_payload_for(&path),
             path,
         }
     }

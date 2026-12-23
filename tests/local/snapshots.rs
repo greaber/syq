@@ -811,8 +811,7 @@ fn a_link_keeps_a_selected_file_named_as_its_partial() {
 
 /// A local copy checks its sources and links in groups too, although files
 /// of 80 directories take turns by their size. It looks for partials of
-/// earlier copies only in directories that were there before it, once for the
-/// files that a group has of each.
+/// earlier copies once in each directory.
 #[cfg(debug_assertions)]
 #[test]
 fn local_snapshots_are_made_in_groups() {
@@ -850,10 +849,15 @@ fn local_snapshots_are_made_in_groups() {
                 );
             }
         }
-        let [checks, scans] = logs.map(|log| fs::read_to_string(log).unwrap_or_default());
-        assert_eq!(checks, "64\n".repeat(6) + "16\n");
-        let scans = scans.lines().count();
-        assert!(scans <= if existing { 160 } else { 0 }, "{scans}");
+        let [checks, scans] = logs.map(|log| fs::read_to_string(log).unwrap());
+        // With few open files allowed, a group is smaller.
+        let groups: Vec<usize> = checks.lines().map(|n| n.parse().unwrap()).collect();
+        assert_eq!(groups.iter().sum::<usize>(), 400);
+        assert!(
+            groups.iter().all(|&n| n <= 64) && groups.len() <= 30,
+            "{groups:?}"
+        );
+        assert_eq!(scans.lines().count(), 80);
     }
 }
 
@@ -887,6 +891,99 @@ fn a_local_snapshot_links_every_name_of_one_file() {
         let names = tree.path("old/basis").metadata().unwrap().nlink();
         assert_eq!(names, 601, "{existing}");
     }
+}
+
+/// A snapshot file that gets or loses another name while it is held, as when
+/// another copy links it or the oldest snapshot is deleted, is linked all the
+/// same. But nothing else about it may change, and never is another file
+/// linked that takes its place.
+#[cfg(debug_assertions)]
+#[test]
+fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
+    let names = ["gained", "lost", "replaced", "mode", "contents"];
+    // Files looked up together, and one that is compared with an existing
+    // file first.
+    for single in [None, Some("gained"), Some("replaced"), Some("contents")] {
+        let tree = Tmp::new();
+        for name in names
+            .iter()
+            .filter(|name| single.is_none_or(|one| one == **name))
+        {
+            fixture(&tree, &format!("src/{name}"), b"good");
+            fixture(&tree, &format!("old/{name}"), b"good");
+            fs::hard_link(tree.path(&format!("old/{name}")), tree.path(name)).unwrap();
+            if single.is_some() {
+                fixture(&tree, &format!("dst/{name}"), b"evil");
+            }
+        }
+        let (ready, go) = (tree.path("ready"), tree.path("continue"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&tree.0)
+            .args(["cp", "--link-dest=old", "--compare=hash"])
+            .args(["--performance-tuning=workers=1"])
+            .args(["--srcs-in", "src", "--into", "dst"])
+            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+            .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "held snapshot files");
+        let there = |name: &str| single.is_none_or(|one| one == name);
+        if there("gained") {
+            fs::hard_link(tree.path("gained"), tree.path("another")).unwrap();
+        }
+        if there("lost") {
+            fs::remove_file(tree.path("lost")).unwrap();
+        }
+        if there("replaced") {
+            fs::remove_file(tree.path("old/replaced")).unwrap();
+            fixture(&tree, "old/replaced", b"evil");
+        }
+        if there("mode") {
+            fs::remove_file(tree.path("mode")).unwrap();
+            fs::set_permissions(tree.path("old/mode"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if there("contents") {
+            fs::remove_file(tree.path("contents")).unwrap();
+            fixture(&tree, "old/contents", b"evil");
+        }
+        release_confinement_barrier(&go);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        for name in names.into_iter().filter(|name| there(name)) {
+            let (new, old) = (format!("dst/{name}"), format!("old/{name}"));
+            assert_eq!(read(&tree.path(&new)), b"good", "{name}, {single:?}");
+            let linked = inode(&tree, &new) == inode(&tree, &old);
+            assert_eq!(
+                linked,
+                ["gained", "lost"].contains(&name),
+                "{name}, {single:?}"
+            );
+        }
+    }
+}
+
+/// Linking a file needs no permission to read it, as leaving an unchanged one
+/// alone does not. Comparing its contents does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_file_that_cannot_be_read_is_linked() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let tree = Tmp::new();
+    for name in ["src/file", "old/file"] {
+        fixture(&tree, name, b"good");
+        fs::set_permissions(tree.path(name), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let args = ["--link-dest=old", "--srcs-in", "src", "--into"];
+    copy(&tree, &[&args[..], &["dst"]].concat());
+    assert_eq!(inode(&tree, "dst/file"), inode(&tree, "old/file"));
+    let compared = [&["--compare=hash"], &args[..], &["compared"]].concat();
+    let output = syq_cp_in(&tree.0, &compared, None);
+    assert_eq!(output.status.code(), Some(23));
+    assert!(!tree.path("compared/file").exists());
 }
 
 /// The single-name donors are held before we change anything. The shared

@@ -16,11 +16,16 @@ use crate::transfer::publication::{source_recheck_reply, source_recheck_request}
 /// the others waiting for seconds.
 const LOCAL_GROUP_FILES: usize = 64;
 
+/// How often to look at a snapshot file again because it got or lost another
+/// name just before the link. Then the file is copied.
+pub(super) const SNAPSHOT_TURNS: usize = 16;
+
 /// What is known of a claimed file.
 enum Probe {
     /// Not looked up yet.
     Lookup,
-    /// Its snapshot file has other names, one of which is being linked.
+    /// Its snapshot file has other names, one of which is being linked, or
+    /// has just come or gone.
     Shared((u64, u64)),
     /// Its snapshot file matches, but for the contents. Hash the source.
     NeedsHash,
@@ -39,6 +44,8 @@ struct Claimed {
     partials: bool,
     /// Snapshot files that were reserved for it and did not match after all.
     ruled_out: Vec<(u64, u64)>,
+    /// How often to look again if its snapshot file gets or loses a name.
+    turns: usize,
     /// The source's hash, where a link needs equal contents.
     hash: Option<Digest>,
 }
@@ -126,6 +133,7 @@ impl Worker {
                 probe: Probe::Lookup,
                 partials: false,
                 ruled_out: Vec::new(),
+                turns: SNAPSHOT_TURNS,
                 hash: None,
             })
             .collect();
@@ -485,6 +493,11 @@ impl Worker {
             let replies =
                 self.snapshot_requests(Request::PublishSnapshots(links), unchanged.len())?;
             for ((file, job), reply) in unchanged.into_iter().zip(replies) {
+                if let (Ok(SnapshotReply::Shared(key)), 1..) = (&reply, file.turns) {
+                    file.turns -= 1;
+                    file.probe = Probe::Shared(*key);
+                    continue;
+                }
                 match reply.and_then(|reply| self.snapshot_linked(file.idx, &job, reply)) {
                     Ok(true) => {
                         file.probe = Probe::Settled;
@@ -547,7 +560,7 @@ impl Worker {
                 self.record_hardlink_identity(idx, job, Some((dev, ino)))?;
                 Ok(true)
             }
-            SnapshotReply::Unused { .. } => Ok(false),
+            SnapshotReply::Unused { .. } | SnapshotReply::Shared(_) => Ok(false),
             other => bail!("unexpected snapshot reply {other:?}"),
         }
     }

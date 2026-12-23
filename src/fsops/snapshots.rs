@@ -186,19 +186,20 @@ impl PendingLink {
 }
 
 /// The directories of the last file of a request, kept open for the next one
-/// in them, with what was read of them: its own and the snapshot's.
+/// in them, with what was read of them: its own and those in each snapshot.
 #[derive(Default)]
 pub(super) struct Nearby {
     target: Option<HeldParent>,
-    donor: Option<HeldParent>,
+    donors: Vec<Option<HeldParent>>,
 }
 
 /// Whether other workers may be linking other names of a snapshot file.
 #[derive(Clone, Copy)]
 enum Turn {
-    /// Tell the worker the identity of a file with this many links or more,
-    /// to reserve it.
-    Discover(u64),
+    /// Tell the worker the identity of a file with several names, to reserve
+    /// it. Two of the snapshot directories can also lead to a file with one
+    /// name: `publish_snapshot` notices once another worker has linked it.
+    Discover,
     /// The worker holds this file reserved.
     Reserved((u64, u64)),
     /// It does, but the file does not match after all. Go on to the next.
@@ -237,15 +238,27 @@ impl FsOps {
             notice(pending.passed_over | raised);
             Ok(SnapshotReply::Unused { partials: false })
         };
+        let identity = (pending.checked.dev, pending.checked.ino);
         // The source was rechecked while we kept this exact candidate open.
         // Fall back to copying if the candidate changed during that round trip.
         let current = root_metadata_from_std(&pending.file.metadata()?)?;
         if !pending.checked.same_except_access_time(current)
             || (pending.preserve_atime && pending.checked.atime != current.atime)
         {
+            // Another name of it came or went, as when another copy links the
+            // same files, or the oldest snapshot is deleted meanwhile. The
+            // worker looks at this same file again.
+            let relinked = RootMetadata {
+                nlink: current.nlink,
+                ctime: current.ctime,
+                ctime_nsec: current.ctime_nsec,
+                ..pending.checked
+            };
+            if current.nlink != pending.checked.nlink && relinked.same_except_access_time(current) {
+                return Ok(SnapshotReply::Shared(identity));
+            }
             return unused(0);
         }
-        let identity = (pending.checked.dev, pending.checked.ino);
         let linked = target.root.publish_open_hardlink(
             (pending.root, &pending.donor, &pending.file, current),
             &target.relative,
@@ -304,8 +317,7 @@ impl FsOps {
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
         // An unknown scan does not show that there are none.
-        let partials = plan.scanned != ScannedDestination::NewDirectory
-            && self.descriptor_session.partials.contains(&target) != Some(false);
+        let partials = self.descriptor_session.partials.contains(&target) != Some(false);
         let held = self.snapshot_links.len();
         if held >= MAX_HELD_SNAPSHOTS
             || self.snapshot_links.iter().any(|link| link.targets(&target))
@@ -326,26 +338,16 @@ impl FsOps {
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
         let mut turn = match *reserved {
             Some(identity) => Turn::Reserved(identity),
-            // With overlapping snapshot roots even a single name can be
-            // reached by two different relative paths.
-            None => Turn::Discover(if snapshots.roots.len() > 1 { 1 } else { 2 }),
+            None => Turn::Discover,
         };
+        nearby.donors.resize_with(snapshots.roots.len(), || None);
         // Notices for directories passed over, raised only if no later one
         // gives the link.
         let mut passed_over = 0;
-        for root in &snapshots.roots {
-            // Not opened to be read, which would wait for the writer of a
-            // FIFO, and on NFSv4 can have the server lend the file to this
-            // client: it takes it back, after a delay, before a link.
-            let Ok(file) = root.open_metadata_held(&lookup, &mut nearby.donor) else {
+        for (root, directory) in snapshots.roots.iter().zip(&mut nearby.donors) {
+            let Some((file, metadata)) = hold_donor(root, &lookup, directory) else {
                 continue;
             };
-            let Ok(metadata) = file.metadata() else {
-                continue;
-            };
-            if !metadata.is_file() {
-                continue;
-            }
             let identity = (metadata.dev(), metadata.ino());
             // Directories often hold the same file.
             if ruled_out.contains(&identity) {
@@ -459,7 +461,8 @@ impl FsOps {
             )?
             || crate::inode_metadata::would_change_besides_atime(file, inode, meta.mode)?
             || crate::inode_metadata::donor_only_attributes(file, inode, &mut || {
-                new_file_attributes(parent.directory(), &parent_metadata, meta.mode)
+                let created = partial::staged_file_mode(&meta, flags);
+                new_file_attributes(parent.directory(), &parent_metadata, (created, meta.mode))
             })?
         {
             return Ok(None);
@@ -473,7 +476,7 @@ impl FsOps {
             // file while we inspected its metadata. Repeat the entire
             // lookup under the reservation before holding a donor, and
             // read the contents only then.
-            Turn::Discover(links) if before.nlink >= links => {
+            Turn::Discover if before.nlink > 1 => {
                 return Ok(Some(Candidate::Shared(identity)));
             }
             Turn::Rejected(rejected) if rejected != identity => {
@@ -493,13 +496,9 @@ impl FsOps {
                 "SYQ_TEST_SNAPSHOT_READS",
                 format_args!("{}", String::from_utf8_lossy(target.relative.as_bytes())),
             )?;
-            let Some(mut contents) = open_donor(root, name) else {
+            let Some(mut contents) = open_held_donor(root, name, file, identity) else {
                 return Ok(None);
             };
-            let opened = contents.metadata()?;
-            if (opened.dev(), opened.ino()) != identity {
-                return Ok(None);
-            }
             crate::inode_metadata::prepare_read(&contents, self.inode_preservation.open_noatime);
             if hash.verify_reader(&mut contents).is_err() {
                 return Ok(None);
@@ -517,10 +516,11 @@ impl FsOps {
     }
 }
 
-/// What a probe in each directory, by its identity, showed a new file with
-/// some permissions gets: its extended attributes, or None where none could
-/// be created.
-type NewFileAttributes = HashMap<(u64, u64, u32), Option<crate::inode_metadata::AttributeList>>;
+/// What a probe in each directory, by its identity, showed a new file gets:
+/// its extended attributes, or None where that cannot be learned. By its
+/// permissions as well, where the attributes can depend on them.
+type NewFileAttributes =
+    HashMap<(u64, u64, Option<(u32, u32)>), Option<crate::inode_metadata::AttributeList>>;
 
 /// The extended attributes a new file gets in each directory, as
 /// `new_file_attributes` learned them. Every connection of the receiver
@@ -528,35 +528,51 @@ type NewFileAttributes = HashMap<(u64, u64, u32), Option<crate::inode_metadata::
 static NEW_FILE_ATTRIBUTES: Mutex<Option<NewFileAttributes>> = Mutex::new(None);
 const NEW_FILE_ATTRIBUTES_MAX: usize = 4096;
 
-/// The extended attributes a new file in `directory` with the permissions
-/// `mode` gets, from one created there once (`rooted::with_new_file`); None
-/// where none can be created.
+/// The extended attributes a file that a copy makes in `directory` gets, from
+/// one created there once (`rooted::with_new_file`) with the permissions
+/// `created`, and then given the permissions `mode` if it has others; None
+/// where that cannot be learned. On NFSv4 both steps shape the access list: a
+/// server can narrow what a file inherits in one, and drop it in the other.
 fn new_file_attributes(
     directory: &File,
     metadata: &fs::Metadata,
-    mode: u32,
+    (created, mode): (u32, u32),
 ) -> Option<crate::inode_metadata::AttributeList> {
-    let key = (metadata.dev(), metadata.ino(), mode & 0o777);
+    let (created, mode) = (created & 0o777, mode & 0o777);
+    let key = |permissions| (metadata.dev(), metadata.ino(), permissions);
     let cache = || {
         NEW_FILE_ATTRIBUTES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     };
-    let known = cache().as_ref().and_then(|known| known.get(&key).cloned());
+    let known = cache().as_ref().and_then(|known| {
+        let any = known.get(&key(None));
+        any.or_else(|| known.get(&key(Some((created, mode)))))
+            .cloned()
+    });
     if let Some(attributes) = known {
         return attributes;
     }
-    let attributes = crate::rooted::with_new_file(directory, mode, |file| {
-        crate::inode_metadata::attributes(file).ok()
+    let attributes = crate::rooted::with_new_file(directory, created, |file| {
+        if file.metadata()?.mode() & 0o777 != mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        crate::inode_metadata::attributes(file)
     })
     .ok()
-    .flatten();
+    .and_then(Result::ok);
+    // Only system attributes hold permissions.
+    let depends = attributes.as_ref().is_none_or(|attributes| {
+        let mut names = attributes.iter().map(|(name, _)| name);
+        names.any(|name| name.starts_with(b"system."))
+    });
     let mut cache = cache();
     let cache = cache.get_or_insert_with(HashMap::new);
     if cache.len() >= NEW_FILE_ATTRIBUTES_MAX {
         cache.clear();
     }
-    cache.insert(key, attributes.clone());
+    let permissions = depends.then_some((created, mode));
+    cache.insert(key(permissions), attributes.clone());
     attributes
 }
 
@@ -575,6 +591,57 @@ fn snapshot_path(snapshots: &Snapshots, target: &RootedTarget, lookup: &[u8]) ->
             path
         }
         _ => target.relative.clone(),
+    }
+}
+
+/// Hold the regular file `name`, and look at it. `directory` keeps its
+/// directory for the next one.
+fn hold_donor(
+    root: &Root,
+    name: &RelativePath,
+    directory: &mut Option<HeldParent>,
+) -> Option<(File, fs::Metadata)> {
+    // Holding a file on macOS opens it, which lets the writer of a FIFO go on
+    // and loses what it writes.
+    #[cfg(not(target_os = "linux"))]
+    if !root.metadata_held(name, directory).ok()?.is_file() {
+        return None;
+    }
+    // On Linux it does not. Opened to be read, NFSv4 can have the server lend
+    // the file to this client: it takes it back, after a delay, before a link.
+    let file = root.open_metadata_held(name, directory).ok()?;
+    let metadata = file.metadata().ok()?;
+    // But opening it also has an NFS client ask whether another client has
+    // changed it since it last asked, up to a minute ago. Another filesystem
+    // can be mounted below the root.
+    #[cfg(target_os = "linux")]
+    let metadata = if root.on_network_file_system() || metadata.dev() != root.identity().dev {
+        crate::sys::refresh_attributes(&file).ok()?;
+        file.metadata().ok()?
+    } else {
+        metadata
+    };
+    metadata.is_file().then_some((file, metadata))
+}
+
+/// Open the file that `held` holds, with this `identity`, to read it.
+fn open_held_donor(
+    root: &Root,
+    name: &RelativePath,
+    held: &File,
+    identity: (u64, u64),
+) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (root, name, identity);
+        File::open(crate::sys::proc_fd_path(held)).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = held;
+        let file = open_donor(root, name)?;
+        let opened = file.metadata().ok()?;
+        ((opened.dev(), opened.ino()) == identity).then_some(file)
     }
 }
 
@@ -630,6 +697,24 @@ pub(super) fn dedupe(target: &RootedTarget, file: &File) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One look serves the files of all permissions in a directory where the
+    /// filesystem gives new files nothing that depends on them.
+    #[test]
+    fn a_directory_is_probed_once_unless_permissions_matter() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let opened = File::open(directory.path()).unwrap();
+        let metadata = opened.metadata().unwrap();
+        let before = crate::rooted::probes_for_test();
+        let mut seen = Vec::new();
+        for permissions in [(0o600, 0o644), (0o644, 0o644), (0o755, 0o755)] {
+            seen.push(new_file_attributes(&opened, &metadata, permissions).unwrap());
+        }
+        let system = |(name, _): &(Vec<u8>, Vec<u8>)| name.starts_with(b"system.");
+        let probes = if seen[0].iter().any(system) { 3 } else { 1 };
+        assert_eq!(crate::rooted::probes_for_test() - before, probes);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn snapshot_path_drops_the_as_name_of_a_directory_copy() {

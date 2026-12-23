@@ -479,9 +479,6 @@ pub enum ScannedDestination {
     Absent,
     /// A regular file with these permission bits.
     File(u32),
-    /// Nothing, in a directory that this copy created: earlier ones left no
-    /// partials there either. Only a copy with `--link-dest` tells.
-    NewDirectory,
 }
 
 /// An existing file's identity and change time. Any later write to the
@@ -1972,6 +1969,8 @@ pub enum SnapshotReply {
     },
     /// Look this file up again after reserving the identity of its donor,
     /// which other names may share. Its contents are not compared before.
+    /// `PublishSnapshots` says so too if another name of it came or went since
+    /// the lookup.
     Shared((u64, u64)),
     /// The receiver holds as many candidates open as it may. Ask again once
     /// some of them are published.
