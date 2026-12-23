@@ -568,6 +568,10 @@ pub struct SmallPatch {
     /// (`SmallPatched::replaced`). A compact update may arrive in pieces,
     /// but must fit a single batch patch and is checked in full at commit.
     pub update_in_place: bool,
+    /// The copy may not replace the existing file, which the patch must
+    /// reproduce (`--if-exists=error-if-different`): the receiver keeps it,
+    /// or the patch fails with nothing written.
+    pub keep_only: bool,
     /// Publish a new file even if the existing one already has the patch's
     /// contents. The planner found that the receiver would not change its
     /// metadata, and other names are to be linked to the result: kept, the
@@ -1710,6 +1714,10 @@ pub enum WireRequest<Data> {
         /// so the receiver lets go of the leases it holds for files that
         /// batch compared and no patch came for (`fsops::leases`).
         batch: u64,
+        /// No patch will build on these files (`SmallPatch::keep_only`), so
+        /// they need no lease, and partials to resume from are not looked
+        /// for, which would list their directory.
+        check_only: bool,
     },
     /// Read source files, returning only the blocks that differ from the
     /// destination's hashes. A file stops being compared, with `matching`

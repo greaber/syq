@@ -11636,6 +11636,7 @@ fn a_failed_small_file_says_no_more_than_its_batch_allowed_for() {
         unchanged_flags: 0,
         condition: TargetCondition::Any,
         update_in_place,
+        keep_only: false,
         replace: false,
     };
     // Each result as its reply carries it.

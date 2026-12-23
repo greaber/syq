@@ -135,6 +135,9 @@ fn check_stream_layout(patch: &SmallPatch, data_len: u64) -> Result<()> {
     if !patch.data.is_empty() {
         bail!("a streamed patch carries its data in pieces");
     }
+    if patch.keep_only {
+        bail!("a patch that may only keep its file carries no new data");
+    }
     if patch.update_in_place && patch.len > MAX_DIFFERING_FILE_BYTES {
         bail!("an in-place update exceeds the single-patch limit");
     }

@@ -5409,6 +5409,54 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
     }
 }
 
+/// Once either connection is lost, the source can still owe replies to
+/// earlier requests, so it is asked nothing more: kept files leave their
+/// source checks to the next connection.
+#[test]
+fn kept_files_are_not_checked_on_a_lost_connection() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    for n in 0..300 {
+        let mut job = pipeline_job(format!("file-{n}").as_bytes(), 8);
+        job.dst_entry = Some(job.entry.to_entry());
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    worker.src = Box::new(AnsweringConn {
+        answer: |request| panic!("the source was asked for {request:?}"),
+        replies: Default::default(),
+    });
+    let mut lost = FailingConn::new(Box::new(AnsweringConn {
+        answer: |request| panic!("the destination was asked for {request:?}"),
+        replies: Default::default(),
+    }));
+    lost.dead = true;
+    worker.dst = Box::new(lost);
+    let mut claimed = Vec::new();
+    for _ in 0..300 {
+        let Item::File(idx) = sched.next() else {
+            panic!("a file to claim")
+        };
+        claimed.push(idx);
+    }
+    let kept = claimed.iter().map(|&idx| {
+        let kept = KeptFile {
+            identity: None,
+            metadata: MetadataOutcome::default(),
+        };
+        (idx, kept)
+    });
+    assert!(worker.recheck_kept(kept.collect()).is_err());
+    for _ in 0..300 {
+        let Item::Finish { idx, matched } = sched.next() else {
+            panic!("a kept file to finish")
+        };
+        assert!(matched.is_some());
+        claimed.retain(|&claimed| claimed != idx);
+    }
+    assert!(claimed.is_empty());
+}
+
 /// A dry run compares small files in groups for which each side hashes its
 /// own files and learns nothing of the other's. A file a side could not hash
 /// fails with that error and is not tried again. Files too large to group,
