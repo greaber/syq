@@ -168,6 +168,36 @@ fn objects_in_progress_have_enough_parts_together() {
     files[7] = 20 * MIB;
     assert_eq!(plan(&fewer, &files), (32, 37, 32));
 
+    // Between two services, each part passes through memory.
+    let relay = relay_engine(u64::MAX, &[]);
+    assert_eq!(plan(&relay, &[17 * MIB; 1000]), (85, 64, 85));
+    assert_eq!(relay.part_size(17 * MIB), 8 * MIB);
+    let mut files = [5 * MIB; 400];
+    files[7] = 20 * MIB;
+    assert_eq!(plan(&relay, &files), (74, 37, 254));
+    assert_eq!(relay.part_size(20 * MIB), 5 * MIB);
+    assert_eq!(relay.part_size(16 * MIB), 16 * MIB);
+    // Where few may be in flight, smaller parts would only take more of them. It
+    // takes twice as many parts to keep both services busy.
+    for (parts, limits) in [
+        (128, &["--resource-limits=s3-requests=64"][..]),
+        (8, &["--performance-tuning=s3-requests=4"]),
+        (64, &["--resource-limits=s3-parts-per-object=64"]),
+        (64, &["--performance-tuning=s3-parts-per-object=64"]),
+        (
+            128,
+            &[
+                "--resource-limits=s3-requests=4",
+                "--performance-tuning=s3-parts-per-object=128",
+            ],
+        ),
+    ] {
+        let few = relay_engine(u64::MAX, limits);
+        plan(&few, &[17 * MIB; 1000]);
+        let planned = (few.relay_workers(), few.part_size(17 * MIB));
+        assert_eq!(planned, (parts, 16 * MIB), "{limits:?}");
+    }
+
     // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
@@ -176,9 +206,11 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&download, &files).1, 32 + 1 + 25);
 
     // Nearby, objects hardly wait for an answer.
-    for engine in [upload, download] {
+    for (engine, part) in [(upload, 16), (download, 64), (relay, 16)] {
         engine.tuning.observe_control(Duration::from_millis(1));
         assert_eq!(plan(&engine, &[100 * MIB; 1000]), (32, 64, 32));
+        plan(&engine, &[100 * MIB]);
+        assert_eq!(engine.part_size(100 * MIB), part * MIB);
     }
 }
 
@@ -203,8 +235,8 @@ async fn whole_files_are_read_in_turn() {
     assert!(engine.turn_to_read_first().await.is_err());
 }
 
-/// Where memory or open files are scarce, and between two services, objects of
-/// few parts are in progress in the same number as those of many.
+/// Where memory or open files are scarce, objects of few parts are in progress
+/// in the same number as those of many.
 #[test]
 fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
@@ -220,11 +252,9 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
     assert_eq!(objects(&upload), MULTIPART_OBJECTS);
 
-    let mut relay = planning_engine(&[]);
-    relay.options.route = Route::Relay {
-        source_bucket: "source".into(),
-    };
-    assert_eq!(objects(&relay), MULTIPART_OBJECTS);
+    for (memory, expected) in [(4 << 30, 85), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
+        assert_eq!(objects(&relay_engine(memory, &[])), expected);
+    }
 
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(objects(&download), 85);
@@ -581,6 +611,17 @@ fn route_engine(route: &str, extra: &[&str]) -> (Engine, Option<tempfile::TempDi
             None,
         ),
     }
+}
+
+/// An engine for a copy between two services, with this much memory.
+fn relay_engine(memory: u64, extra: &[&str]) -> Engine {
+    let mut engine = planning_engine(extra);
+    engine.options.route = Route::Relay {
+        source_bucket: "source".into(),
+    };
+    engine.tuning =
+        tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || memory);
+    engine
 }
 
 #[test]
@@ -1240,4 +1281,23 @@ async fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
     let fixed = planning_engine(&["--performance-tuning", "s3-requests=6"]);
     refuse_one(&fixed).await;
     assert_eq!(fixed.tuning.request_limit(), 6);
+}
+
+/// Connections that deletions leave open must not make a count fail that
+/// was fine before them.
+#[test]
+fn a_fixed_count_of_small_uploads_is_settled_before_pruning() {
+    let sizes = || [10, 20].into_iter();
+    let planned = |options: &[&str], largest| {
+        let argv = ["cp", "source", "--to", "s3://bucket", "--into", "backup"];
+        let argv = [&argv[..], &["--prune-before"], options].concat();
+        let engine = super::super::tests::engine(&argv);
+        let workers = engine.workers_before_pruning(largest, sizes(), 32).unwrap();
+        workers.map(|workers| workers.objects)
+    };
+    let fixed = ["--performance-tuning", "s3-objects=3"];
+    assert_eq!(planned(&fixed, 20), Some(3));
+    // Preparation left only the small files of a larger batch.
+    assert_eq!(planned(&fixed, SMALL_UPLOAD + 1), Some(3));
+    assert_eq!(planned(&[], 20), None);
 }

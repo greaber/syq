@@ -2785,7 +2785,11 @@ impl Planner<'_> {
                     most = 1;
                 }
             }
-            let count = independent(&left[..known], into, numbers).max(1);
+            // A preview lists one source after the other.
+            let count = match self.opts.dry_run {
+                true => 1,
+                false => independent(&left[..known], into, numbers).max(1),
+            };
             let sent = self.dst.requests_sent();
             let mut batch = buffered.next().expect("a batch is left");
             for next in buffered.by_ref().take(count - 1) {
@@ -2797,6 +2801,7 @@ impl Planner<'_> {
             // What was found for the others holds until something is changed.
             // Do not look up all that are left each time.
             if known > 0
+                && !self.opts.dry_run
                 && !self.destination_children_known_missing
                 && self.dst.requests_sent() != sent
             {
@@ -2812,13 +2817,12 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// How many of these batches may be applied as one: those that start sources
-    /// with names of their own, as many as the scan of one directory puts in a
-    /// batch. The later batches of a source, and a source that fills the
-    /// destination itself, can hold what another one does.
+    /// How many of these batches may be looked up and applied as one: those that
+    /// start sources with names of their own, as many as the scan of one
+    /// directory puts in a batch. The later batches of a source, and a source
+    /// that fills the destination itself, can hold what another one does.
     fn joinable(&self, batches: &[Mapped]) -> usize {
-        // A preview lists one source after the other.
-        if self.opts.dry_run || self.mapping_mode {
+        if self.mapping_mode {
             return 1;
         }
         let (mut entries, mut bytes) = (0, 0);
@@ -2847,20 +2851,22 @@ impl Planner<'_> {
         if self.destination_children_known_missing {
             return Ok(true);
         }
-        if self.opts.dry_run
-            // What was found must not be used once something has been changed.
-            || self.dst.requests_sent().is_none()
+        // What was found must not be used once something has been changed.
+        if self.dst.requests_sent().is_none()
             // An inaccessible child must not be taken for absent.
             || self.container_access.is_some()
             || self.compares_two_lookups()
+            || self.previews_access_times()
+            // A preview uses nothing in a destination that it cannot search.
+            || self.opts.dry_run && self.blocked_directory_paths.contains(&self.dst_root)
         {
             return Ok(false);
         }
         // This lookup leaves out all leaves if a directory is missing. Several
         // sources can only go together if it is known what each of them is, so
         // ask for those that are no directories by themselves.
-        let single = batches.len() == 1;
-        let by_itself = |batch: &Mapped| !single && batch.dirs.is_empty();
+        let joins = batches.len() > 1 && !self.opts.dry_run;
+        let by_itself = |batch: &Mapped| joins && batch.dirs.is_empty();
         let (mut directories, mut others, mut named) = (Vec::new(), Vec::new(), Vec::new());
         for batch in &*batches {
             directories.extend(batch.dirs.iter().map(|(path, _, _)| path.clone()));
@@ -2873,8 +2879,7 @@ impl Planner<'_> {
         }
         let mut asked = None;
         if !directories.is_empty() || !others.is_empty() {
-            let strict = self.opts.expressions.update.is_some();
-            let Some(request) = Request::plan_batch(&directories, &others, strict) else {
+            let Some(request) = batch_lookup(self.opts, &directories, &others) else {
                 return Ok(false);
             };
             self.count_batch_lookup();
@@ -2882,7 +2887,7 @@ impl Planner<'_> {
         }
         // A plain lookup, as in `inspect_mutation_root`.
         let mut root = None;
-        if !single && !directories.is_empty() && into.is_none() {
+        if joins && !directories.is_empty() && into.is_none() {
             let paths = vec![self.dst_root.clone()];
             root = Some(self.dst.send_pending(Request::PruneLookup { paths })?);
         }
@@ -3028,10 +3033,8 @@ impl Planner<'_> {
                     root_entry.as_ref(),
                     dirs.iter().map(|(path, _, _)| path),
                 )?
-            } else if let Some(stats) = dir_stats {
-                stats
             } else {
-                self.stat_directories_with_dry_run_overlay(&dirs, dst_root)?
+                self.stat_directories_with_dry_run_overlay(&dirs, dir_stats, dst_root)?
             };
             let fill = self.fill_access();
             if opts.widens_inside_copy()
@@ -3043,7 +3046,7 @@ impl Planner<'_> {
                 self.prepare_existing_directories(
                     dirs.iter().map(|(path, _, _)| path.clone()).collect(),
                 )?;
-                stats = self.stat_directories_with_dry_run_overlay(&dirs, dst_root)?;
+                stats = self.stat_directories_with_dry_run_overlay(&dirs, None, dst_root)?;
                 // Previously unsearchable children may now be visible.
                 other_stats = None;
             }
@@ -5336,8 +5339,8 @@ impl Planner<'_> {
     pub(super) fn batch_lookups_configured(&self) -> bool {
         self.opts.dst_remote
             && !self.compares_two_lookups()
+            && !self.previews_access_times()
             && self.buffer.is_none()
-            && !self.opts.dry_run
             && !self.destination_children_known_missing
     }
 
@@ -5380,11 +5383,7 @@ impl Planner<'_> {
                     if directories.is_empty() && others.is_empty() {
                         return Ok(());
                     }
-                    let Some(request) = Request::plan_batch(
-                        &directories,
-                        &others,
-                        self.opts.expressions.update.is_some(),
-                    ) else {
+                    let Some(request) = batch_lookup(self.opts, &directories, &others) else {
                         return Ok(());
                     };
                     self.count_batch_lookup();
@@ -5397,6 +5396,13 @@ impl Planner<'_> {
             mapped.other_stats = stats.others;
         }
         Ok(())
+    }
+
+    /// Looking at a symlink can change its access time. A preview that
+    /// compares those must not look twice, as it has to if a lookup of a whole
+    /// batch fails.
+    fn previews_access_times(&self) -> bool {
+        self.opts.dry_run && self.opts.inode_preservation.atimes
     }
 
     /// With both options stat_many compares the strict observation's
@@ -5416,11 +5422,26 @@ impl Planner<'_> {
             Some(_) => "inspect destination for --copy-if",
             None => "plan destination batch",
         };
-        match ok(response, what)? {
-            Response::BatchPlan {
+        match ok(response, what) {
+            Ok(Response::BatchPlan {
+                directories: mut dir_stats,
+                others: _,
+            }) if self.opts.dry_run && dir_stats.len() == directories + others => {
+                let others = dir_stats.split_off(directories);
+                let found = dir_stats.iter().chain(&others).flatten();
+                self.progress.observe_destination_devices(found);
+                Ok(Some(BatchStats {
+                    dirs: dir_stats,
+                    others: Some(others),
+                }))
+            }
+            // The batch then asks again for what matters, and reports what it
+            // cannot look up.
+            Err(_) if self.opts.dry_run => Ok(None),
+            Ok(Response::BatchPlan {
                 directories: dir_stats,
                 others: other_stats,
-            } if dir_stats.len() == directories
+            }) if dir_stats.len() == directories
                 && other_stats
                     .as_ref()
                     .is_none_or(|stats| stats.len() == others) =>
@@ -5436,7 +5457,7 @@ impl Planner<'_> {
                     others: other_stats,
                 }))
             }
-            Response::BatchPlanDeferred => {
+            Ok(Response::BatchPlanDeferred) => {
                 // A long link target can fill an ordinary reply. The next
                 // batch can still use early lookups.
                 self.early_lookups.rich_batch_deferred = self.opts.inode_preservation.any();
@@ -5447,7 +5468,8 @@ impl Planner<'_> {
                 );
                 Ok(None)
             }
-            other => bail!("unexpected response {other:?}"),
+            Ok(other) => bail!("unexpected response {other:?}"),
+            Err(error) => Err(error),
         }
     }
 
@@ -6634,8 +6656,7 @@ impl Planner<'_> {
     }
 
     pub(super) fn stat_many(&mut self, mut paths: Vec<PathBytes>) -> Result<Vec<Option<Entry>>> {
-        let strict_preview =
-            self.opts.dry_run && (self.opts.restricted_receiver || self.opts.rsync_creation);
+        let strict_preview = self.opts.strict_preview();
         let preserve = self.opts.inode_preservation.any();
         let entries = if self.opts.expressions.update.is_some() {
             // This existing endpoint operation distinguishes absence from an
@@ -6782,16 +6803,21 @@ impl Planner<'_> {
         Ok(results)
     }
 
-    /// Stat dry-run directories parent-depth first, hiding descendants of
-    /// obstructing leaves. The planner reports the parent conflict and skips
-    /// its subtree without following an intermediate symlink.
+    /// What is there for these directories, which is `known` if they have been
+    /// looked up. For a preview go through them parent-depth first, hiding
+    /// descendants of obstructing leaves. The planner reports the parent
+    /// conflict and skips its subtree without following an intermediate symlink.
     pub(super) fn stat_directories_with_dry_run_overlay(
         &mut self,
         dirs: &[(PathBytes, PathBytes, Entry)],
+        known: Option<Vec<Option<Entry>>>,
         dst_root: &[u8],
     ) -> Result<Vec<Option<Entry>>> {
         if !self.opts.dry_run {
-            return self.stat_many(dirs.iter().map(|(path, _, _)| path.clone()).collect());
+            return match known {
+                Some(known) => Ok(known),
+                None => self.stat_many(dirs.iter().map(|(path, _, _)| path.clone()).collect()),
+            };
         }
         let existing = self.opts.existing;
         let ignore_existing = self.opts.ignore_existing;
@@ -6810,7 +6836,6 @@ impl Planner<'_> {
 
         let mut results = vec![None; dirs.len()];
         for indexes in by_depth.into_values() {
-            let mut visible = Vec::new();
             let mut visible_indexes = Vec::new();
             for &index in &indexes {
                 let path = &dirs[index].0;
@@ -6819,10 +6844,14 @@ impl Planner<'_> {
                     (existing || ignore_existing) && Self::under_any(&missing, path, dst_root);
                 if !hidden_by_conflict && !hidden_by_option {
                     visible_indexes.push(index);
-                    visible.push(path.clone());
                 }
             }
-            for (index, entry) in visible_indexes.into_iter().zip(self.stat_many(visible)?) {
+            let visible = visible_indexes.iter();
+            let found = match &known {
+                Some(known) => visible.map(|&index| known[index].clone()).collect(),
+                None => self.stat_many(visible.map(|&index| dirs[index].0.clone()).collect())?,
+            };
+            for (index, entry) in visible_indexes.into_iter().zip(found) {
                 results[index] = entry;
             }
             // Directories found uninspectable by those lookups hide theirs.
@@ -7605,6 +7634,21 @@ impl Planner<'_> {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// A lookup of a whole batch. The receiver answers for the `others` only if all
+/// directories are there, since creating one can change what is found. A
+/// preview creates none, so it asks for everything in the same way.
+pub(super) fn batch_lookup(
+    opts: &Opts,
+    directories: &[PathBytes],
+    others: &[PathBytes],
+) -> Option<Request> {
+    let strict = opts.expressions.update.is_some() || opts.strict_preview();
+    if opts.dry_run {
+        return Request::plan_batch(&[directories, others].concat(), &[], strict);
+    }
+    Request::plan_batch(directories, others, strict)
 }
 
 /// Whether an ignore pattern matches the same names from any directory, so a

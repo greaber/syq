@@ -124,7 +124,7 @@ pub(crate) fn bounded(work: impl FnOnce(Instant)) {
 
 /// Run the `add_first` cleanups on a thread of their own, waiting for them
 /// at most `limit`, so that one that stalls cannot hold the process.
-fn run_first(limit: Duration) {
+pub(crate) fn run_first(limit: Duration) {
     let first: Vec<Action> = cleanups()
         .iter()
         .filter(|((later, _), _)| !later)

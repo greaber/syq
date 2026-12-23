@@ -134,6 +134,7 @@ mod integration_tests {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
             no_udp_option: None,
             quiet: true,
             pacing: Default::default(),
@@ -482,6 +483,89 @@ mod integration_tests {
                 if double { vec![2, 4] } else { vec![2] }
             );
         }
+    }
+
+    #[test]
+    fn a_short_ssh_copy_connects_its_first_doubling_in_time_to_use_it() {
+        struct Copy {
+            sched: Arc<Sched>,
+            gate: Arc<Gate>,
+            start: Instant,
+            tcp: bool,
+        }
+        impl Meter for Copy {
+            fn bytes(&self) -> u64 {
+                let elapsed = self.start.elapsed();
+                // A full measurement would end here.
+                if elapsed >= SAMPLE || self.gate.active() == 4 {
+                    self.sched.abort();
+                }
+                (elapsed.as_secs_f64() * (64 << 20) as f64) as u64
+            }
+            fn files(&self) -> u64 {
+                0
+            }
+            fn set_active(&self, _: usize) {}
+            fn allows_short_ssh_sample(&self) -> bool {
+                !self.tcp
+            }
+        }
+
+        let check = |mebibytes: u64, tcp: bool, opened: &[usize], peak| {
+            let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+            for i in 0..16 {
+                sched.push_file(crate::sched::tests::test_job(
+                    format!("file{i}").as_bytes(),
+                    (mebibytes << 20) / 16 - FILE_CREDIT,
+                ));
+            }
+            sched.scan_done();
+            let gate = Gate::new(2);
+            for id in 0..2 {
+                gate.mark_ready(id);
+            }
+            let copy = Arc::new(Copy {
+                sched: sched.clone(),
+                gate: gate.clone(),
+                start: Instant::now(),
+                tcp,
+            });
+            let connected = Mutex::new(Vec::new());
+            let policy = run_with_interval(
+                Policy::new(2, 1, 8).with_transport(TransportProfile::Ssh),
+                gate.clone(),
+                sched,
+                copy,
+                |id| {
+                    connected.lock().unwrap().push(id);
+                    gate.mark_warming(id);
+                    let gate = gate.clone();
+                    // A failed login is tried again only if it is still
+                    // needed after a poll or more.
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        if gate.connection_needed(id) {
+                            gate.mark_ready(id);
+                        } else {
+                            gate.mark_absent(id);
+                        }
+                    });
+                },
+                SAMPLE,
+            );
+            assert_eq!(connected.into_inner().unwrap(), opened);
+            assert_eq!(policy.peak, peak);
+        };
+        std::thread::scope(|scope| {
+            // At the initial rate, 6.5 or 8 seconds are left.
+            scope.spawn(|| check(416, false, &[2, 3], 4));
+            scope.spawn(|| check(512, false, &[2, 3], 4));
+            // Enough for a regular probe after a full measurement.
+            scope.spawn(|| check(800, false, &[2, 3], 2));
+            // Five seconds are too few, and TCP keeps the usual timing.
+            scope.spawn(|| check(320, false, &[], 2));
+            scope.spawn(|| check(416, true, &[], 2));
+        });
     }
 
     #[test]

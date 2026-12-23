@@ -106,6 +106,8 @@ struct Directories {
     /// Marker directories this download created, recorded before creating
     /// them so a marker job never mistakes one for an existing directory.
     created: std::sync::Mutex<HashSet<Vec<u8>>>,
+    /// The markers that have been copied, or left out on purpose.
+    settled: std::sync::Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Directories {
@@ -130,6 +132,7 @@ impl Directories {
             metadata: Mutex::new(Vec::new()),
             markers,
             created: Default::default(),
+            settled: Default::default(),
         })
     }
 
@@ -189,6 +192,22 @@ impl Directories {
 
     fn created(&self, path: &[u8]) -> bool {
         self.created.lock().unwrap().contains(path)
+    }
+
+    fn settle_marker(&self, path: &str) -> Result<()> {
+        let path = directory_key(&RelativePath::new(path.as_bytes())?);
+        self.settled.lock().unwrap().insert(path);
+        Ok(())
+    }
+
+    /// The new directories to give the usual permissions, unless their markers
+    /// ask for others, and those that stay private, since their markers have
+    /// not been read and may ask for that.
+    fn by_marker(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let settled = self.settled.lock().unwrap();
+        let created = self.created.lock().unwrap();
+        let known = |path: &Vec<u8>| !self.markers.contains(path) || settled.contains(path);
+        created.iter().cloned().partition(known)
     }
 
     fn create_missing_parents(&self, root: &Root, path: &RelativePath) -> Result<()> {
@@ -682,15 +701,22 @@ impl Engine {
             _ = outage.stopped() => None,
             _ = source_stopped => None,
         };
-        self.cancelled.store(true, Relaxed);
-        self.cancel_wake.notify_waiters();
-        self.uploads.cancel();
+        // Its requests fail together where the copy has ended by itself.
+        let ended = self.cancelled.load(Relaxed);
+        self.cancel();
         // Drain started requests before exit.
-        let _ = work.await;
+        let result = work.await;
         match interrupted {
+            None if ended && result.is_err() => result,
             Some(interrupted) => bail!("S3 copy {interrupted}; rerun the command to continue"),
             None => bail!("{}", super::outage::Outage::message()),
         }
+    }
+    /// Stop the requests under way, and begin no others.
+    fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+        self.cancel_wake.notify_waiters();
+        self.uploads.cancel();
     }
     fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(!self.cancelled.load(Relaxed), "S3 copy cancelled");
@@ -947,11 +973,9 @@ impl Engine {
             let DownloadPlan {
                 jobs: mut plan,
                 mut prune,
-                service_times,
+                mut service_times,
                 single_object: _,
             } = self.download_plan(&destination.prefix).await?;
-            self.authorize_downloads(&mut plan).await?;
-            self.finish_authorization().await?;
             let workers = self.object_workers(plan.iter().map(|s| s.size))?;
             self.progress.files_total.store(plan.len() as u64, Relaxed);
             self.progress
@@ -960,6 +984,19 @@ impl Engine {
             self.progress.scan_done.store(true, Relaxed);
             let report = !self.args.quiet || self.progress.results_writer().is_some();
             let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
+            let overlaps = self.copies_during_lookups();
+            if self.authorization.is_some() {
+                // Each object is looked up first, and shows its time itself.
+                service_times.clear();
+            }
+            if self.authorization.is_some() && !overlaps {
+                let (ready, mut signed) = tokio::sync::mpsc::channel(plan.len().max(1));
+                self.authorize_downloads(plan, ready).await?;
+                plan = Vec::with_capacity(signed.len());
+                while let Some(job) = signed.recv().await {
+                    plan.push(job);
+                }
+            }
             // --if-exists=keep widens like any other policy; it only leaves
             // existing directory metadata alone. `rsync` widens the
             // destination itself only when a contents source fills it.
@@ -973,7 +1010,7 @@ impl Engine {
                 fills_destination,
                 self.args.delete,
             );
-            let mut copies_finished = false;
+            let mut finishes = false;
             let transferred = async {
                 if self.args.copy_policy.prune_before {
                     directory_access.prepare(&destination, &plan)?;
@@ -989,7 +1026,7 @@ impl Engine {
                 } else {
                     None
                 };
-                parallel(plan, workers, |mut job| {
+                let copy = |mut job: Download| {
                     let service_time = service_times.next().flatten();
                     let engine = self.clone();
                     let dst = destination.clone();
@@ -997,13 +1034,21 @@ impl Engine {
                     // Admission invokes this closure in plan order. Preparing
                     // here keeps queued downloads' directories untouched and
                     // needs no lock shared by the running file transfers.
-                    let prepared = directory_access.prepare(&dst, std::slice::from_ref(&job));
+                    let prepared = self
+                        .check_cancelled()
+                        .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)));
                     async move {
                         engine.check_cancelled()?;
                         let result = match prepared {
                             Ok(()) => {
                                 match engine
-                                    .download(&mut job, &dst, dirs, service_time, local_limit)
+                                    .download(
+                                        &mut job,
+                                        &dst,
+                                        dirs.clone(),
+                                        service_time,
+                                        local_limit,
+                                    )
                                     .await
                                 {
                                     Err(error) => Err(engine.archive_error(&job.key, error).await),
@@ -1041,6 +1086,9 @@ impl Engine {
                             }
                             error
                         });
+                        if job.kind == ObjectKind::Dir && result.is_ok() {
+                            dirs.settle_marker(&job.path)?;
+                        }
                         if matches!(result, Ok(Outcome::Skipped(_))) {
                             engine.progress.bytes_skipped.fetch_add(job.size, Relaxed);
                         }
@@ -1053,9 +1101,27 @@ impl Engine {
                         );
                         Ok(())
                     }
-                })
-                .await?;
-                copies_finished = true;
+                };
+                if overlaps {
+                    let (ready, signed) = tokio::sync::mpsc::channel(plan.len().max(1));
+                    let signing = async {
+                        let result = self.authorize_downloads(plan, ready).await;
+                        if result.is_err() && !self.cancelled.load(Relaxed) {
+                            // The rest cannot be signed for, which ends the
+                            // copy. The directories it has filled are done.
+                            finishes = true;
+                            self.cancel();
+                        }
+                        result
+                    };
+                    let copying =
+                        super::admission::parallel_stream(signed, Vec::new(), workers, copy);
+                    let (signing, copying) = tokio::join!(signing, copying);
+                    signing.and(copying)?;
+                } else {
+                    parallel(plan, workers, copy).await?;
+                }
+                finishes = true;
                 self.progress.finish_transfer();
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
@@ -1078,13 +1144,17 @@ impl Engine {
                     &destination,
                     &directories,
                     directory_access.into_restorations(),
-                    !copies_finished,
+                    !finishes,
                 )
                 .await;
             // The destination's ancestors are restored last.
             let restored = path_access.restore();
-            finished?;
+            if let (Err(_), Err(error)) = (&transferred, &finished) {
+                // The copy ended for another reason, which it returns.
+                self.progress.error(&format!("{error:#}"));
+            }
             transferred?;
+            finished?;
             restored?;
         }
         Ok(())
@@ -1115,8 +1185,25 @@ impl Engine {
                 .collect::<Result<_>>()?
         };
         if !aborted {
-            for path in directories.created.lock().unwrap().iter() {
-                entries.entry(path.clone()).or_insert(None);
+            let (open, mut private) = directories.by_marker();
+            // One may have failed to be created.
+            private.retain(|path| {
+                RelativePath::new(path)
+                    .is_ok_and(|path| destination.root.metadata(&path).is_ok_and(|m| m.is_dir()))
+            });
+            for path in open {
+                entries.entry(path).or_insert(None);
+            }
+            if let Some(first) = private.first() {
+                self.progress.warning(&format!(
+                    "{} stays private (mode 0700), because its directory marker was not applied{}",
+                    crate::output::display_name(first),
+                    match private.len() - 1 {
+                        0 => String::new(),
+                        1 => "; so does 1 other new directory".into(),
+                        others => format!("; so do {others} other new directories"),
+                    }
+                ));
             }
         }
         for path in widened.keys() {

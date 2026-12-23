@@ -101,6 +101,9 @@ impl Server {
     fn with_source(fault: &'static str, source: Option<&Path>) -> Self {
         let source = source.map(Arc::<Path>::from);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        if fault.starts_with("held-up") {
+            held_up::keep_buffers_small(&listener);
+        }
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -1478,7 +1481,9 @@ fn serve(
             } else if fault == "remove-unexpected-key-marker" {
                 "<ListVersionsResult><IsTruncated>false</IsTruncated><NextKeyMarker>tree/key</NextKeyMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-unexpected-version-marker" {
-                "<ListVersionsResult><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+                "<ListVersionsResult><IsTruncated>false</IsTruncated><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+            } else if fault == "remove-undecided" {
+                "<ListVersionsResult><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-no-cursor" {
                 "<ListVersionsResult><IsTruncated>true</IsTruncated><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if first.contains("version-id-marker=v1") {
@@ -5831,6 +5836,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
         ("remove-no-cursor", 1, 1),
         ("remove-unexpected-key-marker", 1, 1),
         ("remove-unexpected-version-marker", 1, 1),
+        ("remove-undecided", 1, 1),
         ("remove-denied", 23, 3),
         ("remove-ok", 0, 4),
         ("remove-null", 0, 4),
@@ -5865,6 +5871,13 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{fault}");
+        if fault == "remove-undecided" {
+            let text = output_text(&output);
+            assert!(
+                text.contains("nothing was deleted: incomplete S3 version listing"),
+                "{text}"
+            );
+        }
         if fault == "remove-outside" {
             assert!(output_text(&output).contains("Removed 0 entries, 0 paths missing, 1 error\n"));
         }

@@ -287,6 +287,8 @@ receive_on_laptop() {
     syq persist receive remove "$(hostname)"
     syq persist receive wait source --timeout 30
     ssh source 'syq persist destinations wait laptop --timeout 30'
+    # syq made the TCP connection for the login that stays up.
+    pgrep -f '/ssh .*--ssh-connect .* -R ' >/dev/null
 }
 
 # continue_after_forward_copies
@@ -1579,7 +1581,8 @@ direct_logins() {
         $1 == "phase=end" &&
         $3 == "host=source" &&
         $4 == "control_master=auto" &&
-        $8 == "status=0" { count++ }
+        $8 == "status=0" &&
+        $11 == "query=no" { count++ }
         END { print count + 0 }
     ' "$trace"
 }
@@ -1609,6 +1612,12 @@ completion_login_ended() {
 if ! wait_until 5 'the first completion login to end' completion_login_ended ||
     [ "$(direct_logins)" -ne 1 ]; then
     echo "first completion login count: expected 1, observed $(direct_logins)" >&2
+    cat "$trace" >&2
+    exit 1
+fi
+# syq makes the TCP connection for a login that could become the master.
+if ! grep -q '^phase=end.*	status=0	.*query=no	syq_connects=yes$' "$trace"; then
+    echo 'ssh made the TCP connection for the first completion login by itself:' >&2
     cat "$trace" >&2
     exit 1
 fi
