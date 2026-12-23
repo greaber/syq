@@ -836,12 +836,11 @@ impl Discovery {
         let planned = first.entries.iter().map(|entry| &entry.key);
         let planned = planned.filter_map(|key| walk.keys.find(key));
         let sample = (first.entries.len(), planned.collect());
-        // A small plan reaches its keys before a page could come back.
-        let more = !complete
-            && walk
-                .segments
-                .iter()
-                .any(|segment| segment.range.len() >= BACKGROUND_KEYS);
+        // A small plan reaches its keys before a page could come back, unless
+        // the first ones show that one page is all it needs.
+        let least = if compares { asked + 1 } else { BACKGROUND_KEYS };
+        let mut segments = walk.segments.iter();
+        let more = !complete && segments.any(|segment| segment.range.len() >= least);
         let (sender, reach) = watch::channel(Reach {
             decided: walk.decided,
             finished: !more,

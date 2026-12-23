@@ -351,6 +351,7 @@ impl Engine {
                 .await?;
             self.compare_plan(&plan).await?;
         }
+        let places = self.new_places(&plan)?;
         let workers = self.object_workers(plan.iter().map(|p| p.size))?;
         self.progress.files_total.store(plan.len() as u64, Relaxed);
         self.progress
@@ -436,6 +437,11 @@ impl Engine {
         self.progress.finish_transfer();
         if !self.args.copy_policy.prune_before {
             self.prune(prune, None).await?;
+        }
+        if let (Some(places), Some(seen)) = (places, self.seen.get()) {
+            if self.progress.errors.load(Relaxed) == 0 {
+                seen.found(&self.copies_prefix()?, Some(places));
+            }
         }
         Ok(())
     }

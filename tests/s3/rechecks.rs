@@ -1611,7 +1611,15 @@ fn a_rerun_between_buckets_needs_only_the_listings() {
 /// The same without anything remembered, and for few objects.
 #[test]
 fn a_first_rerun_between_buckets_needs_only_the_listings() {
-    for (count, divides) in [(8, "0"), (20, "0"), (40, "0"), (63, "1"), (100, "0")] {
+    for (count, divides) in [
+        (8, "0"),
+        (20, "0"),
+        (40, "0"),
+        (41, "0"),
+        (63, "0"),
+        (63, "1"),
+        (100, "0"),
+    ] {
         let mut store = uploaded(count);
         store.divides = divides;
         store.wait(10);
@@ -1685,10 +1693,34 @@ fn another_destination_is_not_asked_about_names_it_does_not_get() {
         let (_, log) = copy("other", &["--ignore", "secret/"]);
         assert!(!log.contains("other/secret"), "{log}");
     }
+    // Nor is one where nothing came to be.
+    let into = ["--to", "s3://bucket", "--into-existing", "fourth"];
+    let refused = store.run(&[&from[..], &into].concat());
+    assert!(!refused.status.success());
+    let (_, log) = copy("fourth", &["--ignore", "secret/"]);
+    assert!(!log.contains("fourth/secret"), "{log}");
+    // Or a directory with nothing in it that would be copied.
+    let mut objects = store.state.objects.lock().unwrap();
     for i in (2..600).step_by(3) {
-        let key = format!("backup/tree/secret/{i:05}");
-        store.state.objects.lock().unwrap().remove(&key);
+        objects.remove(&format!("backup/tree/secret/{i:05}"));
     }
+    let marker = Stored {
+        bytes: Vec::new(),
+        ..objects["backup/tree/public/a/00000"].clone()
+    };
+    objects.insert("backup/tree/secret/".into(), marker);
+    drop(objects);
+    for _ in 0..2 {
+        let (_, log) = copy("fifth", &["--s3-directory-markers", "none"]);
+        assert!(!log.contains("fifth/secret"), "{log}");
+    }
+    let removed = store
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .remove("backup/tree/secret/");
+    assert!(removed.is_some());
     for _ in 0..2 {
         let (_, log) = copy("third", &[]);
         assert!(!log.contains("third/secret"), "{log}");

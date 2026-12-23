@@ -1619,6 +1619,9 @@ pub(super) struct ListOptions<'a> {
     /// Whether the prefix probably holds several directories, as when an
     /// earlier copy made one here.
     pub again: bool,
+    /// Whether another listing goes on at the same time. Then one that knows
+    /// where to look at once sends half as many requests.
+    pub beside: bool,
     /// Whether a page has to say whether it is the last, because the copy goes
     /// by what the listing leaves out.
     pub decided: bool,
@@ -1650,6 +1653,7 @@ pub(super) async fn list_limited(
         first,
         seen,
         again,
+        beside,
         decided,
     } = options;
     use super::listing::{
@@ -1754,13 +1758,16 @@ pub(super) async fn list_limited(
         _ => None,
     };
     let concurrency = concurrency.min(LISTING_REQUESTS);
+    let width = if beside {
+        concurrency.div_ceil(2)
+    } else {
+        concurrency
+    };
     let mut plan = places
         .and_then(|seen| seen.expected(prefix))
-        .and_then(|expected| expected.plan(&store, concurrency));
-    let mut ahead = again
-        && places.is_some()
-        && plan.is_none()
-        && engine::split::goes_ahead(&store, concurrency);
+        .and_then(|expected| expected.plan(&store, width));
+    let mut ahead =
+        again && places.is_some() && plan.is_none() && engine::split::goes_ahead(&store, width);
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -1783,7 +1790,7 @@ pub(super) async fn list_limited(
             };
             let noted = plan.is_some();
             let listed = match plan.take() {
-                Some(plan) => engine::split::list_expected(&store, plan, concurrency, &mut emit)
+                Some(plan) => engine::split::list_expected(&store, plan, width, &mut emit)
                     .await
                     .map(|()| None),
                 None => {
@@ -1793,7 +1800,7 @@ pub(super) async fn list_limited(
                             seen.expect(place);
                         }
                     };
-                    engine::split::list_ahead(&store, prefix, concurrency, told, &mut emit).await
+                    engine::split::list_ahead(&store, prefix, width, told, &mut emit).await
                 }
             };
             match listed {

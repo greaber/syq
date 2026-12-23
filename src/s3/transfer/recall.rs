@@ -14,7 +14,7 @@ use super::super::{
     client,
     listing::{
         self,
-        engine::{Page, Store},
+        engine::{split::Expected, Page, Store},
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
@@ -450,7 +450,7 @@ impl Engine {
         self.sources.get().or_else(|| self.seen.get())
     }
     /// Where all that a copy between buckets plans will be.
-    fn copies_prefix(&self) -> Result<String> {
+    pub(super) fn copies_prefix(&self) -> Result<String> {
         let (target, sources) = self
             .args
             .native
@@ -471,8 +471,11 @@ impl Engine {
     /// has to turn out large enough first.
     async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
         let prefix = self.copies_prefix()?;
-        // Several sources are not where their copies are.
-        let one = self.args.native.locations.len() == 2;
+        // Several sources are not where their copies are, and the destination
+        // need not hear of a directory with nothing but a marker, if this copy
+        // leaves markers out.
+        let one = self.args.native.locations.len() == 2
+            && self.options.directory_markers != super::super::DirectoryMarkers::None;
         let listed = |keys: HashMap<String, u64>| {
             let prefixes = vec![prefix.clone()];
             let _ = self
@@ -519,6 +522,7 @@ impl Engine {
             requests: Some(&self.tuning.requests),
             seen: Some(seen),
             again: true,
+            beside: true,
             decided: true,
             ..Default::default()
         };
@@ -543,7 +547,8 @@ impl Engine {
             return plan.await;
         };
         let is_planned = AtomicBool::new(false);
-        let (mut plan, mut copies) = (pin!(plan), pin!(self.list_copies(&is_planned)));
+        let mut plan = pin!(plan);
+        let mut copies = Box::pin(self.list_copies(&is_planned));
         let mut planned = None;
         let mut enough = 0;
         let listed = loop {
@@ -577,18 +582,27 @@ impl Engine {
                 _ => {}
             }
         };
+        // Its requests count against the limit that the source's need.
+        drop(copies);
         let plan = match planned {
             Some(plan) => plan,
             None => plan.await?,
         };
         self.optional_listing(listed)?;
-        // What a copy puts where there was nothing is found there next time.
-        // No other destination is asked about names that are not copied to it.
-        let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
-        if self.args.native.locations.len() == 2 && self.upload_keys.get().is_some_and(new) {
-            seen.found_copies(&self.copies_prefix()?, sources);
-        }
         Ok(plan)
+    }
+    /// Where the next copy will find what this one puts where there was nothing,
+    /// once it has.
+    pub(super) fn new_places(&self, plan: &[Download]) -> Result<Option<Expected>> {
+        let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
+        if self.sources.get().is_none() || !self.upload_keys.get().is_some_and(new) {
+            return Ok(None);
+        }
+        let mut keys: Vec<_> = plan.iter().map(copy_destination_key).collect();
+        keys.sort_unstable();
+        let store = self.destination_pages(PAGE).store;
+        let prefix = self.copies_prefix()?;
+        Ok(Expected::new(&store, &prefix, keys.len(), |at| &keys[at]))
     }
     /// Whether a copy between buckets leaves an object as it is if the listings
     /// show that it has the size and ETag of its source, and was written after

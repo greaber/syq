@@ -581,13 +581,6 @@ impl Seen {
     pub fn expect(&self, place: Expected) {
         let _ = self.likely.set(place);
     }
-    /// Note that the objects under `prefix` will be where the one listing of
-    /// `other` found those of which they are copies.
-    pub fn found_copies(&self, prefix: &str, other: &Self) {
-        if let [(_, Some(place))] = &other.found.lock().unwrap()[..] {
-            self.found(prefix, Some(place.moved(prefix)));
-        }
-    }
     /// Note where a listing found the objects under `prefix`.
     pub fn found(&self, prefix: &str, places: Option<Expected>) {
         // A copy between buckets also lists both sooner if it knows that there
