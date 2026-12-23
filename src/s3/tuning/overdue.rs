@@ -199,11 +199,15 @@ struct Moved {
     away: Duration,
     since: Option<Instant>,
     trail: Trail,
+    /// Where it was once its connection had come up to speed.
+    first: Option<Mark>,
     /// It is to go again, or its second try has sent all.
     again: bool,
     /// The connection has met the end of a body that is overdue.
     cut: bool,
+    /// It has a second try, which must not send all any more.
     second_try: bool,
+    alone: bool,
 }
 impl Moved {
     fn add(&mut self, bytes: usize) {
@@ -249,6 +253,7 @@ impl Moving {
             span = span.max(STEPS / pace.usual);
         }
         let mark = pace.mark(took, moved.bytes);
+        let first = *moved.first.get_or_insert(mark);
         // Those from before the connection was up to speed are for `crawls`.
         let then = moved.trail.back(mark, span);
         let then = then.filter(|then| then.took >= RAMP * pace.round)?;
@@ -264,7 +269,14 @@ impl Moving {
             pace.rate
         };
         let end = pace.left / rate;
-        let speed = (moved.bytes - then.bytes) as f64 / (took - then.took);
+        let since = |then: Mark| (moved.bytes - then.bytes) as f64 / (took - then.took);
+        let mut speed = since(then);
+        if self.upload && !pace.busy {
+            // The few that are left do not tell how fast the path is by now. If
+            // it got slower, an upload would lose much, unless it was slow all
+            // along.
+            speed = speed.max(since(first));
+        }
         let left = rest as f64 / speed.max(1.0);
         if self.upload && self.spent + took > LOSES * left {
             return None;
@@ -296,12 +308,13 @@ impl Moving {
         if !self.upload || rest == 0 || moved.again || moved.second_try {
             return None;
         }
-        let mark = pace.mark(moved.took(now)?, moved.bytes);
-        let average = moved.bytes as f64 / mark.took.max(1e-3);
+        let took = moved.took(now);
+        let took = took.filter(|took| *took >= RAMP * pace.round)?;
+        let mark = pace.mark(took, moved.bytes);
+        let average = moved.bytes as f64 / took;
         let span = (SOME_STEPS / average.max(1.0)).max(LAST_ROUNDS * pace.round);
         let speed = moved.trail.back(mark, span).map_or(average, |then| {
-            let lately = (mark.bytes - then.bytes) as f64 / (mark.took - then.took);
-            lately.min(average)
+            (mark.bytes - then.bytes) as f64 / (mark.took - then.took)
         });
         let left = rest as f64 / speed.max(1.0);
         let next = (CONNECT + RAMP) * pace.round + self.size as f64 / path;
@@ -385,7 +398,7 @@ impl Overdue {
             total += progress.bytes;
             flying += moving.size;
             there += moving.done + progress.bytes;
-            second_tries += usize::from(progress.second_try);
+            second_tries += usize::from(progress.second_try && !progress.alone);
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
         let span = (self.end / 8.0).clamp(least, least.max(MOST));
@@ -417,9 +430,9 @@ impl Overdue {
         let speed = median(&self.speeds);
         // Those that finished before a slowdown were faster than any is now.
         let usual = speed.map_or(self.share, |speed| speed.min(self.share));
-        let begun = left <= flying;
         // While many are left, it may be the path that is slow.
-        let ending = begun && !busy && active + flight <= limit;
+        let last = left <= flying && !busy;
+        let ending = last && active + flight <= limit;
         let wait = median(&self.waits).filter(|_| ending);
         let left = left.saturating_sub(there) as f64;
         self.end = if self.rate > 0.0 {
@@ -439,14 +452,14 @@ impl Overdue {
             usual: usual.max(1.0),
         };
         let room = self.rate - lately.unwrap_or(self.rate);
-        let slots = second_tries < SECOND_TRIES && active + second_tries < limit;
-        if begun && slots && room > ROOM * self.rate {
+        if last && second_tries < SECOND_TRIES && active < limit && room > ROOM * self.rate {
             self.try_twice(at, pace, room / (second_tries + 1) as f64);
         }
         let mut overdue: Vec<_> = self
             .moving
             .iter()
-            .filter(|moving| !(moving.upload && begun && !busy))
+            // The last uploads have a second try instead, if they may send so much in vain.
+            .filter(|moving| !(last && moving.upload && self.affords(moving.size)))
             .filter_map(|moving| {
                 let left = match wait {
                     Some(wait) if !moving.upload => moving.crawls(at, pace, wait),
@@ -464,6 +477,10 @@ impl Overdue {
             }
         }
     }
+    /// Whether uploads may send so many more `bytes` in vain.
+    fn affords(&self, bytes: u64) -> bool {
+        self.vain + bytes <= self.done / TWICE
+    }
     /// Give the upload that will take longest a second try with this share of the
     /// `path` if that would be done sooner, unless uploads have sent enough in vain.
     fn try_twice(&mut self, now: Instant, pace: Pace, path: f64) {
@@ -473,11 +490,10 @@ impl Overdue {
             return;
         };
         // One of both tries will be.
-        let vain = self.vain + moving.size;
-        if vain > self.done / TWICE {
+        if !self.affords(moving.size) {
             return;
         }
-        self.vain = vain;
+        self.vain += moving.size;
         let mut progress = moving.progress();
         progress.second_try = true;
         moving.late.notify_one();
@@ -496,11 +512,10 @@ impl Overdue {
             return false;
         }
         if moving.upload {
-            let vain = self.vain + progress.bytes;
-            if vain > self.done / TWICE {
+            if !self.affords(progress.bytes) {
                 return false;
             }
-            self.vain = vain;
+            self.vain += progress.bytes;
         }
         progress.again = true;
         moving.overdue.notify_one();
@@ -695,13 +710,20 @@ impl Permit {
             () = attempt.overdue() => return None,
             () = attempt.late() => {}
         }
-        // It takes kilobytes, which other uploads do not need.
-        let mut second = Box::pin(SECOND_TRY.scope((), send(attempt.report_second())));
-        // What becomes of the first one counts, unless the second one has sent all.
+        // It has a slot of its own, and takes kilobytes that other uploads do not need.
+        let mut second = Box::pin(async {
+            let slot = budget.acquire().await;
+            let sending = SECOND_TRY.scope((), send(attempt.report_second()));
+            let result = slot.run(sending).await;
+            slot.unused();
+            result
+        });
         Some(tokio::select! {
             biased;
-            result = &mut first => if attempt.is_overdue() { second.await } else { result },
-            result = &mut second => if attempt.is_overdue() { result } else { first.await },
+            // The second one has sent all.
+            () = attempt.overdue() => second.await,
+            result = &mut first => if attempt.goes_alone() { result } else { second.await },
+            result = &mut second => if attempt.goes_alone() { first.await } else { result },
         })
     }
     /// Give the slot up, and wait in line for another to send the request
@@ -748,7 +770,7 @@ tokio::task_local! {
     static SECOND_TRY: ();
 }
 /// Whether the current task makes the second try of an upload. That takes a new
-/// connection, and no slot.
+/// connection.
 pub(in crate::s3) fn is_second_try() -> bool {
     SECOND_TRY.try_with(|()| ()).is_ok()
 }
@@ -800,6 +822,14 @@ impl Attempt {
             sent,
             ..self.report()
         }
+    }
+    /// Let the first try count from now on, unless the second one has sent all.
+    fn goes_alone(&self) -> bool {
+        self.0.as_ref().is_none_or(|followed| {
+            let mut progress = followed.moving.progress();
+            progress.alone = !progress.again;
+            progress.alone
+        })
     }
     /// Completes when the upload is to have a second try.
     async fn late(&self) {
@@ -879,8 +909,8 @@ impl http_body::Body for Reporting {
         let mut progress = moving.progress();
         let ends = |why: &str| Poll::Ready(Some(Err(why.into())));
         // The service must not get two whole bodies, nor one that will be sent again.
-        if sent.is_some() && progress.bytes >= moving.size {
-            return ends("the first try has sent all");
+        if sent.is_some() && (progress.alone || progress.bytes >= moving.size) {
+            return ends("the first try counts");
         }
         if sent.is_none() && progress.again {
             progress.cut = !progress.second_try;
@@ -894,7 +924,10 @@ impl http_body::Body for Reporting {
         match (sent, &frame) {
             (Some(sent), _) => {
                 *sent += taken as u64;
-                progress.again |= *sent >= moving.size;
+                if *sent >= moving.size {
+                    progress.again = true;
+                    moving.overdue.notify_one();
+                }
             }
             // It could take more than the file has given so far.
             (None, Poll::Pending) => progress.pause(),

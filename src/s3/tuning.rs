@@ -1122,10 +1122,6 @@ tokio::task_local! {
 /// HTTP 429 or 503 means that it refused the request for want of room.
 /// Requests that take no slot, such as listings, have no effect.
 pub(super) fn attempted(status: Option<u16>, wait: Duration) {
-    if is_second_try() {
-        // It has no slot, and the first one goes on.
-        return;
-    }
     let _ = CURRENT.try_with(|turn| match status {
         Some(429 | 503) => turn.budget.refuse(turn, wait),
         status => {

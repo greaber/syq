@@ -272,22 +272,26 @@ async fn requests_that_have_just_begun_are_not_judged() {
 
 #[tokio::test(start_paused = true)]
 async fn nothing_goes_again_while_the_whole_path_is_down() {
-    let mut copy = Fixture::new(16, 4096 * MIB);
-    for _ in 0..16 {
-        copy.send(false, 256 * MIB, 20 * MIB).await;
+    for upload in [false, true] {
+        let mut copy = Fixture::new(17, 4096 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for _ in 0..16 {
+            copy.send(upload, 256 * MIB, 20 * MIB).await;
+        }
+        copy.run(1.0).await;
+        for request in &mut copy.requests {
+            request.speed = 0;
+        }
+        copy.run(20.0).await;
+        assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
+        assert!(copy.late().is_empty(), "{:?}", copy.late());
+        // All but one recover.
+        for request in &mut copy.requests[1..] {
+            request.speed = 20 * MIB;
+        }
+        copy.run(3.0).await;
+        assert_eq!(copy.overdue(), [0]);
     }
-    copy.run(1.0).await;
-    for request in &mut copy.requests {
-        request.speed = 0;
-    }
-    copy.run(20.0).await;
-    assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
-    // All but one recover.
-    for request in &mut copy.requests[1..] {
-        request.speed = 20 * MIB;
-    }
-    copy.run(3.0).await;
-    assert_eq!(copy.overdue(), [0]);
 }
 
 /// The connection is not to blame if the disk is slow.
@@ -457,7 +461,27 @@ async fn requests_stay_when_the_path_slows_down_for_all() {
         }
         copy.run(1.5).await;
         assert!(copy.overdue().is_empty(), "{upload}: {:?}", copy.overdue());
+        assert!(copy.late().is_empty(), "{upload}: {:?}", copy.late());
     }
+}
+
+/// The last uploads do not start over because the path got slower for them.
+/// Those that are too large for a second try can.
+#[tokio::test(start_paused = true)]
+async fn the_last_uploads_go_again_only_if_they_were_always_slow() {
+    let mut copy = Fixture::new(16, 100_000 * MIB);
+    copy.budget.state.lock().unwrap().overdue.done = 8 * 63 * MIB;
+    for i in 0..16 {
+        let speed = if i == 0 { 2 * MIB } else { 20 * MIB };
+        copy.send(true, 64 * MIB, speed).await;
+    }
+    copy.run(1.5).await;
+    assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
+    copy.requests.truncate(2);
+    copy.left.store(2 * 64 * MIB, Relaxed);
+    copy.requests[1].speed = 2 * MIB;
+    copy.run(4.0).await;
+    assert_eq!(copy.overdue(), [0]);
 }
 
 /// Once nothing is left to begin, the slowest uploads have a second try, if there is room
@@ -555,8 +579,17 @@ async fn one_of_two_tries_sends_all() {
         assert!(sends(&mut bodies, winner));
         assert!(!sends(&mut bodies, 1 - winner));
         assert_eq!(attempt.is_overdue(), winner == 1);
+        assert_eq!(attempt.goes_alone(), winner == 0);
         assert!(!attempt.is_cut());
     }
+    // A connection can still send what is left of a try that has ended.
+    let attempt = permit.attempt(true, 8 * MIB, 0);
+    let mut bodies = vec![body(attempt.report()), body(attempt.report_second())];
+    for _ in 0..3 {
+        assert!(sends(&mut bodies, 1));
+    }
+    assert!(attempt.goes_alone());
+    assert!(!sends(&mut bodies, 1) && sends(&mut bodies, 0));
 }
 
 /// How the first try of an upload ends counts, unless the second one has sent all.
@@ -571,6 +604,10 @@ async fn the_second_try_counts_once_it_has_sent_all() {
         let copy = Fixture::new(4, 1000 * MIB);
         let permit = copy.budget.acquire().await;
         let tries = std::cell::RefCell::new(VecDeque::from([first, second]));
+        let active = || {
+            let state = copy.budget.state.lock().unwrap();
+            state.active + state.refused
+        };
         let result = permit.upload(8 * MIB, None, |report| {
             let (seconds, result) = tries.borrow_mut().pop_front().unwrap();
             let tries = &tries;
@@ -581,12 +618,21 @@ async fn the_second_try_counts_once_it_has_sent_all() {
                     moving.late.notify_one();
                 } else if all {
                     moving.progress().again = true;
+                    moving.overdue.notify_one();
                 }
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if is_second_try() {
+                    // It has a slot, and what the service answers is its own.
+                    let refused = result.is_err().then_some(503);
+                    assert_eq!(active(), 2);
+                    super::super::attempted(refused.or(Some(200)), Duration::ZERO);
+                }
                 Ok(result)
             }
         });
         let result = result.await.unwrap();
+        assert_eq!(active(), 1);
+        assert!(!permit.turn.refused());
         result.map_err(|error| *error.raw_response().unwrap())
     };
     assert_eq!(
@@ -956,7 +1002,7 @@ async fn last(upload: bool, answer: f64) -> Fixture {
 /// The last request of a copy crawls, while the connections of the others have
 /// nothing to do. It does not take long to see that it had better go on there,
 /// unless no slot is free or the copy has more to do. An upload would have to
-/// start over.
+/// start over, and has a second try instead.
 #[tokio::test(start_paused = true)]
 async fn the_last_slow_download_moves_to_an_idle_connection() {
     for (upload, limit, left, overdue) in [
