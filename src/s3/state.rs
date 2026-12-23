@@ -218,9 +218,8 @@ const MAX_RECORD: u64 = 16 * 1024 * 1024;
 fn record_name(identity: &[u8]) -> String {
     blake3::hash(identity).to_hex().to_string()
 }
-/// The file of a record and its text, which is empty if it is too large to be
-/// a record. `None` if there is no record, or if the machine stopped before
-/// anything of it was on the disk.
+/// The file of a record and its text, `None` if there is none. The text is
+/// empty if the file is too large to be a record.
 fn read_record(root: &Root, path: &RelativePath) -> Result<Option<(File, Vec<u8>)>> {
     if root.metadata_optional(path)?.is_none() {
         return Ok(None);
@@ -231,9 +230,6 @@ fn read_record(root: &Root, path: &RelativePath) -> Result<Option<(File, Vec<u8>
     let m = file.metadata()?;
     if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
         bail!("S3 recovery record is not a private file owned by this user");
-    }
-    if m.len() == 0 {
-        return Ok(None);
     }
     let mut text = Vec::new();
     if m.len() <= MAX_RECORD {
@@ -485,10 +481,9 @@ mod tests {
                 assert_eq!(parts(&state), lines(&text[..length]), "{length}");
             }
         }
-        // Nothing of it was on the disk yet: there is nothing to go on with.
+        // If nothing of it was on the disk yet, the user has to decide.
         std::fs::write(&path, b"").unwrap();
-        assert!(state.load::<Value>().unwrap().is_none());
-        assert!(!state.has_record());
+        assert!(blocked(&state.load::<Value>().unwrap_err()));
     }
 
     #[test]
