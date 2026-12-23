@@ -12283,6 +12283,45 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
     assert!(ops.destination_root.is_none());
 }
 
+/// The same for a stage that is resumed for a shorter file, whose blocks can end
+/// inside the unit where it is cut.
+#[test]
+fn seeded_hashes_match_a_stage_that_gets_shorter() {
+    for block in [100_000, MIN_HASH_BLOCK_BYTES] {
+        let tree = crate::test_support::tempdir().unwrap();
+        let path = tree.path().join("file");
+        let old: Vec<u8> = (0..2_300_000).map(|at| (at % 251 + 1) as u8).collect();
+        fs::write(&path, &old).unwrap();
+        let mut ops = destination_ops(tree.path());
+        for len in [old.len(), 2_200_000, 2_150_123] {
+            let reply = ops.handle(&Request::SeedBasis {
+                path: path_bytes(&path),
+                copy_id: [7; 16],
+                len: len as u64,
+                final_ranges: None,
+                block,
+                attempt: 0,
+                clone_final: false,
+            });
+            let Response::SeededBasis(basis) = reply else {
+                panic!("{reply:?}");
+            };
+            let held = fs::read(partial_path(&path, &[7; 16]).unwrap()).unwrap();
+            assert_eq!(held.len(), len);
+            assert!(basis.hashes.len() as u64 >= len as u64 / block - 1, "{len}");
+            for (at, (hash, held)) in basis
+                .hashes
+                .iter()
+                .zip(held.chunks(block as usize))
+                .enumerate()
+            {
+                let kept = ops.hash_policy.algorithm.hash(held);
+                assert_eq!(*hash, kept, "block {at} of {block} bytes, {len} in all");
+            }
+        }
+    }
+}
+
 /// Seeding a stage returns the hashes of what the stage holds, also when the
 /// file it is seeded from grows meanwhile: after its last block was read, or
 /// before.
@@ -12317,7 +12356,7 @@ fn seeding_from_a_growing_file_hashes_what_the_stage_keeps() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let mut growing = File::options().append(true).open(&path).unwrap();
-            growing.write_all(b"more").unwrap();
+            std::io::Write::write_all(&mut growing, b"more").unwrap();
             fs::write(&resume, b"").unwrap();
             seeding.join().unwrap()
         });

@@ -1558,6 +1558,11 @@ impl FsOps {
             None => 0,
         };
         let reusable = reusable_len(old_len, len);
+        if input.is_none() {
+            // The stage's own contents, before anything is hashed: the hashes
+            // tell what it keeps.
+            shorten(&output, len)?;
+        }
         // Another process can change the donor all the same. A sender that may
         // read what the destination holds learns nothing from that.
         let donor = input
@@ -1618,7 +1623,6 @@ impl FsOps {
             if donor_changed()? {
                 shorten(&output, unit_start(reusable))?;
             }
-            shorten(&output, len)?;
             ensure_copy_length(&output, len)?;
             if let Some(declared) = &mut seeding {
                 declared.declare(len);
@@ -1673,7 +1677,7 @@ impl FsOps {
         #[cfg(not(target_os = "linux"))]
         let cloned = false;
         if cloned && donor_changed()? {
-            // Before anything is hashed: the hashes tell what the stage keeps.
+            // Before anything is hashed, too.
             shorten(&output, unit_start(reusable))?;
         }
         if basis_size.unwrap_or(0) == 0 && !cloned {
@@ -1741,7 +1745,7 @@ impl FsOps {
                 }
             }
         }
-        shorten(&output, len)?;
+        // It is no longer than that. Nothing hashed goes.
         ensure_copy_length(&output, len)?;
         if let Some(declared) = &mut seeding {
             declared.declare(len);

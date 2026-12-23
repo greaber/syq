@@ -1063,10 +1063,13 @@ impl FsOps {
             )?;
         }
         let algorithm = self.hash_policy.algorithm;
-        // Only blocks both files hold whole are hashed, and the last one if
-        // both end there (`proto::ends_short`). They are read, and then
-        // hashed, a chunk at a time.
-        let end = if fingerprint.len == read.len {
+        // Only blocks both files hold whole are hashed, and the source's last
+        // one if the file ends there too or it is whole units
+        // (`proto::ends_short`). They are read, and then hashed, a chunk at a
+        // time.
+        let end = if fingerprint.len == read.len
+            || (fingerprint.len > read.len && !ends_short(read.len, block))
+        {
             read.len
         } else {
             fingerprint.len.min(read.len) / block * block
@@ -3095,6 +3098,30 @@ mod tests {
             assert!(results[1].is_err(), "{case}: {:?}", results[1]);
             assert_eq!(fs::read(directory.join("raced")).unwrap(), raced, "{case}");
             assert_eq!(entries(directory), 2, "{case}");
+        }
+    }
+
+    /// The last block of a file that is shorter than the old one is compared if
+    /// it is whole units, even if it is not a whole block.
+    #[test]
+    fn a_last_block_of_whole_units_is_compared_inside_a_longer_file() {
+        let unit = MIN_HASH_BLOCK_BYTES;
+        let temporary = crate::test_support::tempdir().unwrap();
+        fs::write(temporary.path().join("file"), vec![7; 6 * unit as usize]).unwrap();
+        let mut ops = receiver(temporary.path());
+        for (len, hashed) in [
+            (3 * unit, 1),
+            (3 * unit + 1, 0),
+            (5 * unit, 2),
+            (6 * unit, 2),
+        ] {
+            let read = ExistingRead {
+                path: b"file".to_vec(),
+                len,
+                condition: TargetCondition::Any,
+            };
+            let found = ops.hash_existing_batch(4 * unit, &[read], 0);
+            assert_eq!(found[0].as_ref().unwrap().hashes.len(), hashed, "{len}");
         }
     }
 
