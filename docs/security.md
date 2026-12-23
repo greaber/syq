@@ -401,12 +401,13 @@ Without persistence, and for such an `--rsh` command, a command's SSH
 connection stays open for five seconds after the command ends, so that commands
 in a loop don't each log in. The next command uses it only if it would log in
 to the same account with the same SSH settings and the same agent, and only
-within a minute of the login. An interrupted command closes its connection at
-once. While the connection is open, your processes can use it as described
-above. If your SSH settings forward your agent, the server can use it until the
-connection closes. A server that keeps using the agent can hold the connection
-open longer, with or without these five seconds. Port forwards in your SSH
-configuration don't apply to such a connection.
+within a minute of the login. Until then, changes to your account on the
+server, such as a new group, don't apply to it. An interrupted command closes
+its connection at once. While the connection is open, your processes can use it
+as described above. If your SSH settings forward your agent, the server can use
+it until the connection closes. A server that keeps using the agent can hold
+the connection open longer, with or without these five seconds. Port forwards
+in your SSH configuration don't apply to such a connection.
 
 A connection through a jump host or another proxy closes with its command. So
 does one made with SSH debug output or a log file, with an `--rsh` command that

@@ -250,6 +250,15 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
             add(&agent.ino().to_be_bytes());
         }
     }
+    // The same address can lead to another machine in another container, and the
+    // same path to another key.
+    #[cfg(target_os = "linux")]
+    for namespace in ["/proc/self/ns/net", "/proc/self/ns/mnt"] {
+        if let Ok(namespace) = std::fs::metadata(namespace) {
+            add(&namespace.dev().to_be_bytes());
+            add(&namespace.ino().to_be_bytes());
+        }
+    }
     // Who the user is for Kerberos, the display that a login forwards, and what
     // some builds of ssh print only the name of.
     for name in ["KRB5CCNAME", "DISPLAY", SECURITY_KEYS] {

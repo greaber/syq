@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 /// does. A control connection gets a byte for a session, unless the file
 /// `answers` says otherwise. The remote command runs here.
 const SSH: &str = r#"#!/usr/bin/env python3
-import os, socket, struct, subprocess, sys, time
+import os, signal, socket, struct, subprocess, sys, time
 arguments = sys.argv[1:]
 options, words, control = {}, [], None
 rest = iter(arguments)
@@ -55,6 +55,9 @@ if master == 'no' and options.get('ProxyCommand') == 'false':
     log('joins' if joined else 'cannot join', '-A' * ('-A' in words) + ' forwards' * forwards)
     if not joined:
         sys.exit(255)
+    # A client of another ssh ends like this on a signal.
+    signal.signal(signal.SIGINT, lambda *_: os._exit(255))
+    sys.exit(subprocess.call(['/bin/sh', '-c', arguments[-1]]))
 elif master == 'yes':
     if 'ProxyCommand' in options:
         ours, theirs = socket.socketpair()
@@ -312,18 +315,36 @@ fn a_command_that_cannot_use_the_login_makes_its_own() {
 /// By itself it would wait for the server to end the session.
 #[test]
 fn an_interrupted_command_ends_its_login() {
+    interrupt(&Server::new(), KEPT);
+}
+
+/// What the signal does to its ssh does not mean that the login is of no use.
+#[test]
+fn an_interrupted_command_ends_a_login_it_took_over_and_makes_none() {
     let server = Server::new();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    interrupt(&server, "joins");
+}
+
+/// Interrupt a command whose remote syq hangs, once its ssh has logged `ready`.
+fn interrupt(server: &Server, ready: &str) {
     let hangs = server.t.path("hangs");
-    executable(&hangs, b"#!/bin/sh\nexec sleep 60\n");
+    let script = format!("#!/bin/sh\n: > {}\nexec sleep 60\n", server.t.s("hanging"));
+    executable(&hangs, script.as_bytes());
     fs::create_dir_all(server.t.runtime()).unwrap();
     write(&server.t.path("source"), b"payload");
     let log = server.t.path("ssh.log");
-    let logged = |line: &str| {
+    let until = |what: &str, done: &dyn Fn() -> bool| {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !fs::read_to_string(&log).is_ok_and(|log| log.contains(line)) {
-            assert!(Instant::now() < deadline, "{line}");
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    };
+    let logged = |line: &str| {
+        until(line, &|| {
+            fs::read_to_string(&log).is_ok_and(|log| log.contains(line))
+        })
     };
     let mut syq = server
         .syq(&["cp", "--no-tcp", "source", "--to", "server", "--as", "copy"])
@@ -334,10 +355,16 @@ fn an_interrupted_command_ends_its_login() {
         .process_group(0)
         .spawn_guarded()
         .unwrap();
-    logged(KEPT);
+    logged(ready);
+    until("the remote syq", &|| server.t.path("hanging").exists());
     unsafe { libc::kill(-(syq.id() as i32), libc::SIGINT) };
     assert!(!syq.wait().unwrap().success());
     logged("is told to end");
+    // Whatever syq started has had its time.
+    std::thread::sleep(Duration::from_millis(300));
+    let log = fs::read_to_string(&log).unwrap();
+    let log: Vec<_> = log.lines().map(str::trim).collect();
+    assert_eq!(log, [ready, "is told to end"]);
 }
 
 #[test]

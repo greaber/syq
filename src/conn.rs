@@ -3572,6 +3572,13 @@ impl RemoteSpec {
             if !served && !interrupted {
                 if let Some(mux) = &self.ssh_multiplexer {
                     mux.connections.leave_to_ssh();
+                    if let Some(kept) = mux
+                        .kept
+                        .as_ref()
+                        .filter(|_| ssh_connection == SshConnection::Control)
+                    {
+                        kept.end_with_command();
+                    }
                 }
                 return self.connect_once(
                     compress,
@@ -3660,6 +3667,8 @@ impl RemoteSpec {
             // The other command's login is gone, allows no further session, or
             // does not answer.
             (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
+                // Or a signal has ended its ssh, and is about to end syq.
+                crate::process::termination::wait_if_terminating();
                 if let Some(mux) = &self.ssh_multiplexer {
                     if std::time::Instant::now() >= by {
                         end_open_login(&mux.path);
