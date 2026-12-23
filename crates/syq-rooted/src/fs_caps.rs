@@ -1035,22 +1035,24 @@ pub fn kind_sets_symlink_times(kind: &str) -> bool {
 /// relied on, but for FAT and exFAT, which can give a file a new one when nobody
 /// has it open.
 pub fn kind_numbers_files(kind: &str) -> bool {
-    !renumbered_in_this_test()
-        && matches!(
-            kind,
-            "ext"
-                | "xfs"
-                | "tmpfs"
-                | "btrfs"
-                | "overlay"
-                | "zfs"
-                | "f2fs"
-                | "ntfs3"
-                | "ceph"
-                | "nfs"
-                | "apfs"
-                | "hfs"
-        )
+    if renumbered_in_this_test() {
+        return false;
+    }
+    matches!(
+        kind,
+        "ext"
+            | "xfs"
+            | "tmpfs"
+            | "btrfs"
+            | "overlay"
+            | "zfs"
+            | "f2fs"
+            | "ntfs3"
+            | "ceph"
+            | "nfs"
+            | "apfs"
+            | "hfs"
+    )
 }
 
 /// Whether the filesystem that `file` is on is known to give a file another inode

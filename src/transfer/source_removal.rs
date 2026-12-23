@@ -283,7 +283,6 @@ impl Opts {
 
 /// Tell `syq mv`, if this is its copy, that the file it was to copy from `path`
 /// is at the destination. `source` is that file's device, inode and change time.
-/// is at the destination. `source` is that file's device, inode and change time.
 /// The file is also known by its `looks`, if it can get another inode number.
 fn tell_moved(
     progress: &crate::progress::Progress,

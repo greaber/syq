@@ -1,5 +1,6 @@
 use super::spelling::spelling;
 use super::*;
+use crate::native_rm::{source_key, source_lookalike_key};
 
 /// A control connection. The planner alone uses it during the scan and
 /// finalization. Between those phases a worker may own it, after all lookups
@@ -1303,17 +1304,14 @@ impl Planner<'_> {
                     let copied = |entry: &&Entry| {
                         entry.kind != Kind::File && !(contents && entry.path.is_empty())
                     };
-                    let key = |entry: &Entry| {
-                        let identity = (entry.dev, entry.ino, entry.mode);
-                        crate::native_rm::source_key(src_root, &entry.path, identity)
-                    };
-                    results.emit_sources(batch.iter().filter(copied).map(key));
-                    let renumbered = |entry: &&Entry| !pl.opts.numbers_files(entry.dev);
-                    let others = batch.iter().filter(copied).filter(renumbered);
-                    results.emit_sources(others.filter_map(|entry| {
-                        let identity = (entry.dev, entry.ino, entry.mode);
-                        let (path, looks) = (&entry.path, Default::default());
-                        crate::native_rm::source_lookalike_key(src_root, path, identity, looks)
+                    results.emit_sources(batch.iter().filter(copied).flat_map(|entry| {
+                        let (path, identity) = (&entry.path, (entry.dev, entry.ino, entry.mode));
+                        // Of a directory, that needs nothing but its name.
+                        let other = (!pl.opts.numbers_files(entry.dev)).then(|| {
+                            source_lookalike_key(src_root, path, identity, Default::default())
+                        });
+                        let key = source_key(src_root, path, identity);
+                        std::iter::once(key).chain(other.flatten())
                     }));
                 }
                 pl.handle_scanned_batch(batch, src_root, &sub, dst_root, shown)
