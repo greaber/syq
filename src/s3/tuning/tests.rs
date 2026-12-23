@@ -201,6 +201,77 @@ fn each_batch_starts_where_planning_chose_within_its_ceiling() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_batch_goes_on_from_what_it_measured_under_another_ceiling() {
+    let budget = new_budget(None, None);
+    budget.configure(256, 4096, true);
+    assert_eq!(budget.objects(), None);
+    budget.set_limit(1000);
+    budget.fit(2000, 1500);
+    assert_eq!((budget.limit(), budget.capacity()), (1000, 2000));
+    assert_eq!(budget.objects(), Some(1500));
+    // Those above a lower ceiling end first. It is still time for small steps.
+    let mut requests = Vec::new();
+    for _ in 0..300 {
+        requests.push(budget.acquire().await);
+    }
+    budget.fit(256, 32);
+    assert_eq!((budget.limit(), budget.room()), (256, 256));
+    assert!(budget.gradual());
+    assert!(budget.acquire().now_or_never().is_none());
+    requests.truncate(255);
+    let last = budget.acquire().now_or_never().unwrap();
+    assert!(budget.acquire().now_or_never().is_none());
+    // With more room, only measurements add requests.
+    budget.fit(512, 64);
+    assert_eq!((budget.limit(), budget.capacity()), (256, 512));
+    drop((requests, last));
+    // Admission hears of room for more objects also where the limit stays.
+    let mut room = budget.subscribe();
+    room.mark_unchanged();
+    budget.fit(512, 64);
+    assert!(!room.has_changed().unwrap());
+    budget.fit(512, 65);
+    assert!(room.has_changed().unwrap());
+    // The next batch begins afresh.
+    budget.configure(32, 128, false);
+    assert_eq!((budget.limit(), budget.objects()), (32, None));
+
+    // Neither what the user allows nor a count they fixed is exceeded.
+    let capped = new_budget(None, Some(100));
+    capped.configure(32, 4096, false);
+    capped.fit(256, 256);
+    assert_eq!(capped.capacity(), 100);
+    let fixed = new_budget(Some(300), None);
+    fixed.fit(256, 256);
+    assert_eq!((fixed.limit(), fixed.capacity()), (300, 300));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_that_accepts_requests_again_gets_no_more_than_a_new_ceiling() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let mut requests = Vec::new();
+    for _ in 0..64 {
+        requests.push(budget.acquire().await);
+    }
+    answer(&requests[0], 503);
+    assert!(budget.state.lock().unwrap().pressure.is_some());
+    budget.fit(16, 16);
+    drop(requests);
+    while budget.state.lock().unwrap().pressure.is_some() {
+        let requests: Vec<_> = std::iter::from_fn(|| budget.acquire().now_or_never()).collect();
+        assert!(requests.len() <= 16);
+        for mut request in requests {
+            answer(&request, 200);
+            tokio::time::advance(Duration::from_millis(10)).await;
+            request.completed(1 << 20);
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+    }
+    assert!(budget.limit() <= 16, "{}", budget.limit());
+}
+
+#[tokio::test(start_paused = true)]
 async fn refusals_before_a_batch_do_not_cut_it() {
     let budget = new_budget(None, None);
     // Checks of the last batch, or before this one, were refused.

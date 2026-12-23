@@ -780,11 +780,8 @@ fn credentials_come_through_a_proxy() {
     let service = "http://127.0.0.1:9/keys";
     thread::spawn(move || {
         for socket in proxy.incoming() {
-            let (mut socket, mut raw) = (socket.unwrap(), Vec::new());
-            let mut byte = [0];
-            while !raw.ends_with(b"\r\n\r\n") && socket.read(&mut byte).unwrap_or(0) > 0 {
-                raw.push(byte[0]);
-            }
+            let mut socket = socket.unwrap();
+            let raw = read_head(&mut socket);
             assert!(raw.starts_with(format!("GET {service} ").as_bytes()));
             let keys = r#"{"AccessKeyId": "src-key", "SecretAccessKey": "A", "Token": "T", "Expiration": "2100-01-01T00:00:00Z"}"#;
             reply(&mut socket, 200, &[], keys.as_bytes(), false);

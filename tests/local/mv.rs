@@ -1996,6 +1996,39 @@ fn mv_removes_every_name_of_a_hard_linked_file() {
     }
 }
 
+/// Names that are linked at the destination already are looked at once more all
+/// the same: one that is written after the comparison stays.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_a_linked_file_that_is_written_during_the_copy() {
+    let t = Tmp::new();
+    for root in ["tree", "dest/tree"] {
+        write(&t.path(&format!("{root}/a")), b"linked");
+        set_mtime(&t.path(&format!("{root}/a")), 1_600_000_000);
+        for name in ["b", "c"] {
+            let name = t.path(&format!("{root}/{name}"));
+            fs::hard_link(t.path(&format!("{root}/a")), name).unwrap();
+        }
+    }
+    let (ready, go) = (t.path("ready"), t.path("continue"));
+    let args = ["mv", "tree", "--into", "dest", "--copy-metadata=hardlinks"];
+    let mut child = verb(&t, &args)
+        .env("SYQ_TEST_FINALIZATION_READY_FILE", &ready)
+        .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &go)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "links to be completed");
+    write(&t.path("tree/b"), b"written later");
+    release_confinement_barrier(&go);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{}", stderr_of(&output));
+    for name in ["a", "b", "c"] {
+        assert_eq!(read(&t.path(&format!("tree/{name}"))), b"written later");
+    }
+}
+
 /// When a rename after a merge is denied, nothing is removed. Moving the
 /// sources separately then works: a copy finds that the destination already
 /// has the file.

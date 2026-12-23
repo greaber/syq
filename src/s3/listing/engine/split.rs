@@ -53,7 +53,7 @@ use std::{
 };
 
 /// Keys in a full ListObjectsV2 page.
-const PAGE: usize = 1000;
+pub(in crate::s3) const PAGE: usize = 1000;
 /// Most listings a split starts at once, with a lower concurrency.
 const LISTINGS: usize = 32;
 /// Most listings a split starts when its directories cannot be grouped into
