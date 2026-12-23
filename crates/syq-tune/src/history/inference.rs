@@ -418,16 +418,18 @@ pub(super) fn starting_count(
                 }
                 let searches = std::mem::take(&mut evidence.searches);
                 pooled.push_run(run, decay, evidence);
-                for search in searches.into_iter().rev().filter(|search| search.counts) {
+                let searches = searches.into_iter().rev();
+                for search in searches.filter(|search| search.counts(default_start)) {
                     if !pooled.runs.is_empty() {
                         // Newer comparisons began where this search ended.
                         break 'runs;
                     }
-                    if found.is_none_or(|found| found.workers < search.workers) {
+                    let limit = !search.rejected.is_empty();
+                    if (found.as_ref()).is_none_or(|found| found.workers < search.workers) {
                         found = Some(search);
                     }
                     // Without a limit, it only says that so many workers pay.
-                    if search.limit {
+                    if limit {
                         break 'runs;
                     }
                 }
@@ -543,7 +545,8 @@ impl Eligibility {
             evidence.push(*observation);
         }
         evidence.finish_segment();
-        evidence.searches.iter().any(|search| search.counts) || !evidence.edges().is_empty()
+        let mut searches = evidence.searches.iter();
+        searches.any(|search| search.counts(evidence.usual)) || !evidence.edges().is_empty()
     }
 
     pub(super) fn has_comparison(&self) -> bool {
@@ -567,8 +570,6 @@ pub(super) struct Observation {
 /// and too short to count.
 const STAYED: i64 = 2;
 const GIVEN_UP: i64 = 3;
-/// More workers with less than this share of the speed are clearly slower.
-const SLOWER: f64 = 0.9;
 
 impl Observation {
     pub(super) fn from_event(event: &Value) -> Option<Self> {
@@ -612,24 +613,31 @@ impl Observation {
 }
 
 /// Where a search by first files ended (`first_files`).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Search {
     workers: usize,
-    /// Whether it says anything about the next start. It does if it got to the
-    /// usual one, or came down to this count because fewer were faster. Small
-    /// copies begin with few workers. If more did not pay then, a pause can be
-    /// the reason, or files so large that a few workers fill the bandwidth.
-    /// Two larger counts have to fail, and one has to be clearly slower.
-    counts: bool,
-    /// Whether more workers did not pay. If not, it was cut short.
-    limit: bool,
-    /// How many larger counts it gave up, and whether one was clearly slower.
-    given_up: usize,
-    slower: bool,
+    /// Larger counts that did not pay, and how fast they were. Without any, it
+    /// was cut short.
+    rejected: BTreeMap<usize, f64>,
+    /// Whether it came down to this count, because fewer were faster.
+    down: bool,
     /// The score of this count, and its place in the history.
     rate: f64,
     run: i64,
     sequence: i64,
+}
+
+impl Search {
+    /// Whether it says anything about the next start. Small copies begin with
+    /// fewer workers than usual. If more did not pay then, a pause can be the
+    /// reason, or files so large that a few workers fill the bandwidth. So two
+    /// larger counts have to fail, and one has to be clearly slower.
+    fn counts(&self, usual: usize) -> bool {
+        let slower = |&rate: &f64| rate < crate::first_files::LOSS * self.rate;
+        self.workers >= usual
+            || self.down
+            || self.rejected.len() > 1 && self.rejected.values().any(slower)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -744,37 +752,31 @@ impl RunEvidence {
     /// A score from first files. It `begins` a search after ordinary
     /// measurements, or if the last count is scored again. Others are trials.
     fn first_files(&mut self, score: Observation, stayed: bool, begins: bool) {
-        let mut found = Search {
-            workers: score.workers,
-            counts: score.workers >= self.usual,
-            limit: false,
-            given_up: 0,
-            slower: false,
-            rate: score.rate,
-            run: self.run,
-            sequence: self.sequence,
-        };
         let last = self.searches.last_mut();
         match last.filter(|last| !begins && last.workers != score.workers) {
             Some(last) if stayed => {
-                let down = score.workers < last.workers;
-                found.counts |= down;
-                found.limit = last.limit || down;
-                (found.given_up, found.slower) = (last.given_up, last.slower);
-                *last = found;
+                last.rejected.insert(last.workers, last.rate);
+                last.rejected.retain(|&workers, _| workers > score.workers);
+                last.down = score.workers < last.workers;
+                (last.workers, last.rate) = (score.workers, score.rate);
+                last.sequence = self.sequence;
             }
             Some(last) if score.workers > last.workers => {
-                last.limit = true;
-                last.given_up += 1;
-                last.slower |= score.rate < SLOWER * last.rate;
-                last.counts |= last.given_up > 1 && last.slower;
+                last.rejected.insert(score.workers, score.rate);
             }
-            Some(_) => {}
-            None if stayed => self.searches.push(found),
-            // Its start is not among the observations.
-            None => return,
+            None if stayed => self.searches.push(Search {
+                workers: score.workers,
+                rejected: BTreeMap::new(),
+                down: false,
+                rate: score.rate,
+                run: self.run,
+                sequence: self.sequence,
+            }),
+            // Fewer were slower, or its start is not among the observations.
+            _ => {}
         }
-        if self.searches.last().is_some_and(|search| search.counts) {
+        let counts = |search: &Search| search.counts(self.usual);
+        if self.searches.last().is_some_and(counts) {
             // Storage can have changed since.
             self.segments.clear();
             self.spans.clear();
@@ -1756,10 +1758,11 @@ mod tests {
         for (tried, expected) in [
             (&[(4, 100.), (-16, 60.), (-8, 95.)][..], Some(4)),
             (&[(2, 100.), (-16, 60.), (4, 130.), (-8, 100.)], Some(4)),
-            (&[(4, 100.), (-16, 95.), (-8, 95.)], None),
+            (&[(4, 100.), (-16, 80.), (-8, 85.)], None),
             // Once can be a pause.
             (&[(4, 100.), (-16, 10.)], None),
             (&[(4, 100.), (-16, 10.), (8, 190.)], None),
+            (&[(4, 100.), (-16, 10.), (8, 190.), (-16, 100.)], None),
             (&[(16, 100.), (-32, 10.), (-8, 50.)], None),
         ] {
             assert_eq!(taught(&[scored(tried)]), expected, "{tried:?}");
@@ -1781,6 +1784,7 @@ mod tests {
             (&[&[32, 64, -128], &[64]], Some(64)),
             (&[&[32, -64], &[32, 64, 128]], Some(128)),
             (&[all, &[32, 64, -128], &[64, 128]], Some(128)),
+            (&[all, &[4, -16, 8, 16, 32]], Some(256)),
             // It says nothing about the usual start.
             (&[all, &[4, -16, -8]], Some(256)),
             (&[all, &[32, -64], &[5, 16]], Some(32)),
@@ -1792,7 +1796,7 @@ mod tests {
             assert_eq!(taught(&[copies.concat()]), expected, "{searches:?}");
         }
         // However many copies say nothing about it.
-        let many = [vec![search(all)], vec![search(&[5, 16]); 70]].concat();
+        let many = [vec![search(all)], vec![search(&[4, 8]); 70]].concat();
         assert_eq!(taught(&many), Some(256));
         // The next one can begin at once.
         let two = [&search(&[32, -64, 16, -8])[..4], &search(&[16, -32])].concat();

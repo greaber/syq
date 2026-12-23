@@ -11461,6 +11461,20 @@ fn learned_local_updates_start_at_most_one_worker_per_group() {
 }
 
 #[test]
+fn small_local_updates_start_no_more_learned_workers_than_they_have_work_for() {
+    let usual = tune::start_local();
+    let start = |workers, files, bytes| {
+        start_rule(workers, false).learned_small_update(files, bytes, 8 << 20)
+    };
+    assert_eq!(start(256, 4, 4 * 4096), usual);
+    assert_eq!(start(256, 100, 100 * 4096), 100);
+    assert_eq!(start(256, 500, 500 * 4096), 256);
+    // A few large files are copied in ranges.
+    assert_eq!(start(256, 2, 10 << 30), 256);
+    assert_eq!(start(4, 100, 100 * 4096), 4);
+}
+
+#[test]
 fn fast_destinations_keep_their_starting_counts() {
     const KIB: u64 = 1024;
     let rule = start_rule(32, false);

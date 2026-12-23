@@ -713,26 +713,31 @@ fn a_small_first_copy_teaches_that_storage_serves_few_requests() {
 
 #[test]
 fn a_first_copy_of_larger_files_does_not_slow_down_updates_of_small_ones() {
-    // Three workers fill the bandwidth, but only with these files.
-    let larger = Spec {
-        sizes: vec![32 << 10],
-        read_us: 5_000,
-        read_bps: 10 << 20,
-        ..first_copy(300)
-    };
-    let small = Spec {
-        sizes: vec![1 << 10],
-        new: false,
-        files: 4096,
-        ..larger.clone()
-    };
-    let tmp = crate::test_support::tempdir().unwrap();
-    let path = tmp.path().join("history.sqlite");
-    let first = run(&larger, 1, 0, 256, Some(&path));
-    assert!(first.path.last().unwrap().1 < 8, "{first:?}");
-    let alone = run(&small, 1, 0, 256, None);
-    let next = run(&small, 1, 0, 256, Some(&path));
-    assert_eq!(next.elapsed_us, alone.elapsed_us, "{next:?}");
+    // A few workers fill the bandwidth, but only with these files.
+    for (megabytes, size) in [(5, 16), (8, 32), (10, 32), (11, 64), (30, 64)] {
+        let larger = Spec {
+            sizes: vec![size << 10],
+            read_us: 5_000,
+            read_bps: megabytes << 20,
+            ..first_copy(300)
+        };
+        let small = Spec {
+            sizes: vec![1 << 10],
+            new: false,
+            files: 4096,
+            ..larger.clone()
+        };
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let first = run(&larger, 1, 0, 256, Some(&path));
+        let alone = run(&small, 1, 0, 256, None);
+        let next = run(&small, 1, 0, 256, Some(&path));
+        assert!(
+            next.elapsed_us <= alone.elapsed_us,
+            "{megabytes} MB/s, {size} KB: {:?}, {next:?}",
+            first.path
+        );
+    }
 }
 
 #[test]

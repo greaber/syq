@@ -5,10 +5,10 @@
 //! time (`WorkSource::slow_reads`), and two files for each worker show how
 //! fast a count is. A search can then end within about a second, while a copy
 //! of a few thousand files still has work left. Its scores are rough, so more
-//! workers have to be clearly faster to stay, and every trial doubles or halves
-//! the count. Once one fails, ordinary scores take over. Storage can have
-//! paused just then, or change later, so the search repeats now and then, and
-//! as soon as a score is far lower than before.
+//! workers have to be clearly faster to stay, and trials double or halve the
+//! count where they can. Once one fails, ordinary scores take over. Storage can
+//! have paused just then, or change later, so the search repeats now and then,
+//! and as soon as a score is far lower than before.
 
 use super::*;
 

@@ -2295,6 +2295,51 @@ fn tuning_history_infers_start_from_measurements_and_honors_explicit_controls() 
     assert!(event["data"]["hint"].is_null(), "{event}");
 }
 
+#[test]
+fn a_small_update_starts_only_the_learned_workers_that_it_has_files_for() {
+    let t = Tmp::new();
+    let write_all = |seed: u64| {
+        for n in 0..100 {
+            write(&t.path(&format!("source/file-{n}")), &prng(4096, seed + n));
+        }
+    };
+    let copy = || {
+        let mut command = history_command(&t);
+        command.args(["cp", "--srcs-in", &t.s("source"), "--into", &t.s("copy")]);
+        assert_output_ok(&command.arg("--no-progress").run().unwrap());
+    };
+    write_all(0);
+    copy();
+    let db = rusqlite::Connection::open(t.path("history.sqlite")).unwrap();
+    db.execute("DELETE FROM measurements", []).unwrap();
+    db.execute("UPDATE runs SET eligible=4", []).unwrap();
+    // This copy taught 256 workers.
+    for (sequence, workers, rate) in [
+        (1, 128, 50.0),
+        (2, 128, 50.0),
+        (3, 256, 100.0),
+        (4, 256, 100.0),
+    ] {
+        db.execute(
+            "INSERT INTO measurements VALUES(1,?1,?2,0,?3,2.5,?4,1)",
+            rusqlite::params![sequence, sequence * 2_500_000, workers, rate],
+        )
+        .unwrap();
+    }
+    write_all(1000);
+    copy();
+    let workers = |kind: &str| -> i64 {
+        let query = format!(
+            "SELECT json_extract(data,'$.data.workers') FROM events
+             WHERE run=2 AND json_extract(data,'$.kind')='{kind}'"
+        );
+        db.query_row(&query, [], |row| row.get(0)).unwrap()
+    };
+    let learned = workers("starting_count");
+    assert!(learned > 100, "{learned}");
+    assert_eq!(workers("workers_start"), 100);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn tuning_history_records_tcp_preflight_for_push_and_pull() {

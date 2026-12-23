@@ -89,10 +89,16 @@ impl Spec {
     }
 
     // Mirror StartRule for a local replacement, including the discontinuity:
-    // below the streaming threshold a replacement gets the full start.
+    // below the streaming threshold a replacement gets the full start, unless
+    // an earlier copy taught more than it has files for.
     fn start(&self, visible: usize, target: usize, learned: bool) -> usize {
         if self.files < 512 && !self.new {
-            return target;
+            let most = if learned {
+                self.files.max(START_LOCAL)
+            } else {
+                target
+            };
+            return target.min(most);
         }
         let group = if learned && self.update() { 64 } else { 128 };
         target.min(

@@ -208,6 +208,14 @@ impl StartRule {
             self.batch_bytes,
         )
     }
+
+    /// Workers for a same-machine update that is planned completely before any
+    /// start. An earlier copy can have taught far more than so few files can
+    /// use, and even a worker without a file or a range has to connect.
+    fn learned_small_update(&self, files: usize, bytes: u64, min_split: u64) -> usize {
+        let pieces = files.saturating_add((bytes / min_split) as usize);
+        self.workers.min(pieces.max(tune::start_local()))
+    }
 }
 
 /// The first fixed worker or first two automatic workers can use the
@@ -6943,8 +6951,11 @@ fn run_transfer(
                             let jobs = sched.jobs.lock().unwrap();
                             jobs.len() == 1
                         };
+                    let rule = start_rule(connections.get());
                     let mut initial = if multiplex_small_files {
-                        start_rule(connections.get()).batched(file_jobs, file_bytes)
+                        rule.batched(file_jobs, file_bytes)
+                    } else if learned_start.get() && opts.same_host {
+                        rule.learned_small_update(file_jobs, file_bytes, sched.min_split)
                     } else {
                         connections.get()
                     };
