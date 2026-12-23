@@ -184,9 +184,11 @@ fn response_start_precedes_payload_and_buffered_replies_have_no_wait() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let (keep_open, empty) = std::sync::mpsc::channel();
@@ -243,9 +245,11 @@ fn try_recv_takes_arrived_deferred_replies_and_waits_for_none() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     // Should a read wait after all, end it rather than the test run.
@@ -988,9 +992,11 @@ fn inactive_remote_stream_fence_does_not_write_or_take_the_reader() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: true,
     };
     let fence = conn.fence_streaming_writes();
@@ -1109,9 +1115,11 @@ fn remote_streaming_reuses_the_connection_reader_across_large_ranges() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     assert!(matches!(conn.recv().unwrap(), Response::HelloOk { .. }));
@@ -1249,6 +1257,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         restricted_grant: None,
         helper_install: Default::default(),
         ssh_multiplexer: None,
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -1268,6 +1277,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         failed: false,
         failure: None,
         next: Default::default(),
+        udp: None,
     };
 
     let error = spec
@@ -1332,6 +1342,7 @@ fn only_the_local_receiver_disables_requested_tcp_compression() {
                 failed: false,
                 failure: None,
                 next: Default::default(),
+                udp: None,
             };
             let conn = spec
                 .connect_tcp(&info, requested, ConnectionRole::Control)
@@ -1417,9 +1428,11 @@ fn hello_carries_destination_initialization_before_readiness() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let conn = hello(
@@ -1476,9 +1489,11 @@ fn unexpected_hello_response_reports_version_skew_without_retry() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let error = hello(conn, false, Vec::new(), ConnectionRole::Control)
@@ -1554,9 +1569,11 @@ fn ssh_exit_255_wins_over_a_missing_wire_preamble() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let missing = FrameReader::new(std::io::empty())
@@ -1610,9 +1627,11 @@ fn dropping_a_pipe_connection_closes_stdin_before_waiting_for_the_peer() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let (done, finished) = std::sync::mpsc::channel();
@@ -1758,9 +1777,11 @@ fn a_full_reply_byte_limit_still_drains_replies_while_requests_are_sent() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     assert!(matches!(conn.recv().unwrap(), Response::HelloOk { .. }));
@@ -1918,9 +1939,11 @@ fn repeatedly_retiring_timed_out_tcp_connections_joins_their_readers() {
             rpc_observation: None,
             write_stream: None,
             peer: None,
-            tcp_socket: Some(std::sync::Arc::new(tcp_socket)),
+            data_socket: Some(tcp_socket.into()),
+            udp: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             detached: false,
         };
         let timeout = std::time::Duration::from_millis(5);
@@ -1999,9 +2022,11 @@ fn hostile_scan_cannot_deliver_excluded_entries_to_the_planner() {
             rpc_observation: None,
             write_stream: None,
             peer: None,
-            tcp_socket: None,
+            data_socket: None,
+            udp: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             detached: false,
         };
         remote = receive_hello(remote, false).unwrap();
@@ -2329,6 +2354,7 @@ fn ssh_inherits_host_key_policy() {
         restricted_grant: None,
         helper_install: Default::default(),
         ssh_multiplexer: None,
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -2384,6 +2410,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
         restricted_grant: None,
         helper_install: Default::default(),
         ssh_multiplexer: None,
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: std::sync::Arc::new(std::sync::Mutex::new(Some(TcpInfo {
@@ -2397,6 +2424,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
             failed: false,
             failure: None,
             next: Default::default(),
+            udp: None,
         }))),
         diagnostics: Default::default(),
         primed_control: Default::default(),
@@ -2435,6 +2463,7 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
         restricted_grant: None,
         helper_install: Default::default(),
         ssh_multiplexer: Some(multiplexer),
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -2529,6 +2558,7 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
         restricted_grant: Some("signed".into()),
         helper_install: Default::default(),
         ssh_multiplexer: Some(std::sync::Arc::new(multiplexer)),
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -3015,6 +3045,7 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         restricted_grant: None,
         helper_install: Default::default(),
         ssh_multiplexer: Some(std::sync::Arc::new(multiplexer)),
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -3148,6 +3179,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         restricted_grant: None,
         helper_install: Default::default(),
         ssh_multiplexer: Some(std::sync::Arc::new(multiplexer)),
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -3429,9 +3461,11 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: None,
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     receive_hello(conn, false).unwrap()
@@ -3505,6 +3539,52 @@ fn queued_named_sources_are_scanned_as_they_were_found() {
     );
     assert!(failed.is_err() && conn.named.is_none());
     assert_eq!(scan(&mut conn, &sources[1], &[]), [(Vec::new(), 5)]);
+}
+
+/// The scan sent along with a registration is the next one of that source.
+#[test]
+fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session
+        .register(std::fs::File::open(temporary.path()).unwrap())
+        .unwrap();
+    let source = RegisteredPath::new(ticket.root_id(), b"source".to_vec()).unwrap();
+    let other = RegisteredPath::new(ticket.root_id(), b"other".to_vec()).unwrap();
+    for (registered, scanned, follow_root, expected) in [
+        (true, &source, true, true),
+        (true, &other, true, false),
+        (true, &source, false, false),
+        // It belongs to no source until the registration has succeeded.
+        (false, &source, true, false),
+    ] {
+        let mut conn = connection_replaying(&[
+            Response::Ok,
+            Response::ScanBatch(vec![entry(b"")]),
+            Response::ScanDone,
+        ]);
+        let sent = conn.requests_sent().unwrap();
+        let registration = conn.send_pending(Request::TransportStats).unwrap();
+        conn.scan_registered(b"root", true, false).unwrap();
+        // Its reply comes first, and the scan waits behind it.
+        assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
+        if registered {
+            conn.registered_scan_is_of(&source);
+        }
+        assert!(conn.send(Request::TransportStats).is_err());
+        let result = conn.scan(
+            b"root",
+            Some(scanned),
+            follow_root,
+            &[],
+            false,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |warning| panic!("{warning}"),
+        );
+        assert_eq!(result.is_ok(), expected);
+        assert_eq!(conn.requests_sent(), Some(sent + 2));
+    }
 }
 
 #[test]
@@ -3775,6 +3855,7 @@ fn only_sessions_within_a_run_use_the_handshake_platform() {
         restricted_grant: None,
         helper_install: Default::default(),
         ssh_multiplexer: None,
+        no_udp_option: None,
         quiet: false,
         pacing: Default::default(),
         tcp: Default::default(),
@@ -3878,6 +3959,7 @@ fn ssh_remote_shells_share_connections_unless_they_configure_sharing() {
         "ssh -ocontrolpath=/tmp/socket",
         "ssh -o 'ControlPersist 10'",
         "ssh -o ' ControlPath=none'",
+        "ssh -o '\"ControlMaster\" auto'",
         "tsh ssh",
         "ssh host",
         "ssh -- -p",
@@ -4119,9 +4201,11 @@ fn batch_acknowledgments_reach_progress_before_the_worker_consumes_them() {
         label: "batch progress test".into(),
         dead: false,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: Some(client),
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
         write_stream: None,
     };
@@ -4675,9 +4759,11 @@ fn connection_with_peer() -> (
         label: "peer test".into(),
         dead: false,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: Some(client),
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
         write_stream: None,
     };
@@ -4851,9 +4937,11 @@ fn a_failed_tree_read_does_not_wait_for_its_requests() {
         rpc_observation: None,
         write_stream: None,
         peer: None,
-        tcp_socket: None,
+        data_socket: None,
+        udp: None,
         named_socket: Some(socket),
         multiplexed_ssh: false,
+        own_ssh: false,
         detached: false,
     };
     let root = crate::test_support::tempdir().unwrap();

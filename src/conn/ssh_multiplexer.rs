@@ -102,9 +102,11 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
                 }
                 if letter == b'o' {
                     let (name, setting) = option_name(value);
+                    // OpenSSH also takes a quoted name.
+                    let unquoted = name.replace('"', "");
                     if ["ControlMaster", "ControlPath", "ControlPersist"]
                         .iter()
-                        .any(|sharing| name.eq_ignore_ascii_case(sharing))
+                        .any(|sharing| unquoted.eq_ignore_ascii_case(sharing))
                     {
                         return None;
                     }
