@@ -4799,10 +4799,9 @@ fn route_probes_wait_a_few_ssh_round_trips_within_fixed_bounds() {
 
 /// A listener whose accept queue is full makes Linux drop new connection
 /// attempts without answering, as a firewall that silently drops packets
-/// does. Probes give up on it after their bound, not the old fixed second.
+/// does. Returns it with its address and the connection that fills the queue.
 #[cfg(target_os = "linux")]
-#[test]
-fn route_probes_give_up_on_a_silent_address_after_their_bound() {
+fn silent_listener() -> (socket2::Socket, SocketAddr, TcpStream) {
     use socket2::{Domain, Socket, Type};
     let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     listener
@@ -4810,17 +4809,69 @@ fn route_probes_give_up_on_a_silent_address_after_their_bound() {
         .unwrap();
     listener.listen(0).unwrap();
     let address = listener.local_addr().unwrap().as_socket().unwrap();
-    let _queued = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(10)).unwrap();
+    let queued = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(10)).unwrap();
     // Let the listener queue the completed connection.
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let mut candidates = vec![TcpCandidate {
+    (listener, address, queued)
+}
+
+#[cfg(target_os = "linux")]
+fn local_candidate() -> TcpCandidate {
+    TcpCandidate {
         address: "127.0.0.1".into(),
         speed_mbps: 0,
         source: DataAddressSource::RemoteInterface,
         reachable: None,
         selected: false,
         same_as_ssh_target: false,
-    }];
+    }
+}
+
+#[test]
+fn route_probes_tell_who_accepts_from_who_refuses() {
+    let wait = std::time::Duration::from_secs(20);
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let Ok(listener) = std::net::TcpListener::bind(address) else {
+            continue; // Without IPv6.
+        };
+        let address = listener.local_addr().unwrap();
+        for again in [false, true] {
+            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Accepted);
+        }
+        drop(listener);
+        for again in [false, true] {
+            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Failed);
+        }
+    }
+}
+
+/// As if the first request had been lost.
+#[cfg(target_os = "linux")]
+#[test]
+fn route_probes_ask_again_when_a_packet_was_lost() {
+    let (_silent, silent, _queued) = silent_listener();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = listener.local_addr().unwrap();
+    for (again, wait, expected) in [
+        (true, 3000, (ProbeAnswer::Accepted, 2)),
+        (false, 300, (ProbeAnswer::NoAnswer, 1)),
+    ] {
+        let mut asked = 0;
+        let answer = probe_with(std::time::Duration::from_millis(wait), again, || {
+            asked += 1;
+            begin_to_connect(if asked == 1 { silent } else { open })
+        });
+        assert_eq!((answer, asked), expected);
+    }
+}
+
+/// Probes give up on an address that never answers after their bound, not the
+/// old fixed second.
+#[cfg(target_os = "linux")]
+#[test]
+fn route_probes_give_up_on_a_silent_address_after_their_bound() {
+    let (listener, address, _queued) = silent_listener();
+    let mut candidates = vec![local_candidate()];
     let wait = std::time::Duration::from_millis(200);
     let started = std::time::Instant::now();
     let unanswered = probe_reachable(&mut candidates, address.port(), wait).unwrap();
