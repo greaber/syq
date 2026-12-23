@@ -504,6 +504,46 @@ fn selected_hash_is_independent_of_payload_integrity() {
     }
 }
 
+/// A file that is shorter than it was listed is left out, and a request for it
+/// finds the one that has replaced it meanwhile.
+#[test]
+fn a_file_whose_early_read_failed_is_opened_again() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let selected = directory.path().join("source");
+    fs::create_dir(&selected).unwrap();
+    let path = |name: &str| selected.join(name);
+    fs::write(path("whole"), b"whole").unwrap();
+    fs::write(path("short"), b"shor").unwrap();
+    let (mut worker, selections, _control) = registered_source_worker(&[&selected]);
+    let listed: Vec<_> = ["whole", "short"]
+        .into_iter()
+        .map(|name| Entry {
+            size: 5,
+            ..lstat_entry(name.as_bytes().to_vec(), &path(name)).unwrap()
+        })
+        .collect();
+    let files = worker.read_listed(&selections[0], &listed, 100).unwrap();
+    let names: Vec<_> = files.iter().map(|(path, _)| path.as_slice()).collect();
+    assert_eq!(names, [b"whole"]);
+    assert_eq!(files[0].1.data, b"whole");
+    assert!(worker
+        .read_listed(&selections[0], &listed, 9)
+        .unwrap()
+        .is_empty());
+    fs::write(path("new"), b"newer").unwrap();
+    fs::rename(path("new"), path("short")).unwrap();
+    let response = worker.handle(&Request::ReadSmallBatch(vec![SmallRead {
+        path: b"short".to_vec(),
+        source: Some(selections[0].join(b"short").unwrap()),
+        attempt: 0,
+        len: 5,
+    }]));
+    let Response::SmallBlocks(blocks) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(blocks[0].as_ref().unwrap().data, b"newer");
+}
+
 #[test]
 fn small_batch_reads_sparse_sources_without_seeking_extents() {
     use std::io::Seek;
