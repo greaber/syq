@@ -859,6 +859,7 @@ impl Engine {
                 if self.args.copy_policy.prune_before {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
+                let listing = self.list_beside(&plan);
                 let mut position = 0..;
                 let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
@@ -887,6 +888,9 @@ impl Engine {
                     let (settled, copied) = tokio::join!(settled, copied);
                     settled?;
                     copied?;
+                }
+                if let Some(listing) = listing {
+                    listing.abort();
                 }
             }
             self.progress.finish_transfer();
@@ -1888,6 +1892,11 @@ impl Engine {
         // Under --if-exists=keep, only a complete listing or an empty prefix
         // reports a key absent (`discovery::listed`).
         let remembered = self.remembered_upload(&source);
+        if remembered.is_none() && listed != Listed::Absent {
+            if let Some(outcome) = self.listed_upload(&source) {
+                return Ok(UploadPreparation::Finished(outcome));
+            }
+        }
         let head = if listed == Listed::Absent || remembered.is_some() {
             None
         } else {
@@ -3674,6 +3683,11 @@ impl Engine {
             )? {
                 let basis = MatchBasis::quick(ObjectKind::File, args.copy_policy.compare);
                 return Ok(self.kept(object.size, change, basis));
+            }
+        }
+        if marker.is_none() && selected == Some(true) && permitted == Some(true) {
+            if let Some(outcome) = self.listed_download(job, root, &path, existing) {
+                return Ok(outcome);
             }
         }
         let mut initial_slot = None;

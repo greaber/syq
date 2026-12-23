@@ -336,6 +336,7 @@ impl Store {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
+            .env("SYQ_TEST_S3_FILES_IN_MEMORY", "1")
             .current_dir(self.temp.path())
             .capture_output()
             .unwrap()
@@ -585,6 +586,56 @@ fn changed_files_are_uploaded_without_asking_first() {
     let again = store.upload(&TIMES);
     assert_eq!(asked(&again, "COPY"), 1, "{again:?}");
     assert_eq!(store.stored("backup/tree/00020", "syq-mtime"), "1600000001");
+}
+
+/// On another machine nothing is remembered, and a checkout has times of its
+/// own. The listing still shows the MD5 of what is stored.
+#[test]
+fn another_machine_recognizes_small_files_by_their_contents() {
+    let store = Store::new();
+    std::fs::create_dir(store.path("tree")).unwrap();
+    for i in 0..1000 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    store.download();
+    let elsewhere = || {
+        std::fs::remove_dir_all(store.path("cache")).unwrap();
+        for tree in ["tree", "out"] {
+            for i in 0..1000 {
+                set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+            }
+        }
+    };
+    elsewhere();
+    let again = store.download();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
+    // An upload asks about the files it comes to before the listing answers.
+    elsewhere();
+    let again = store.upload(&["--performance-tuning", "s3-requests=8"]);
+    assert_eq!(asked(&again, "PUT"), 0, "{again:?}");
+    assert!(asked(&again, "HEAD") < 900, "{again:?}");
+    // Contents that differ do, and what matched is remembered.
+    std::fs::write(store.path("out/00007"), "LINE 7\n").unwrap();
+    let again = store.download();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (2, 1));
+}
+
+/// A symlink is stored as its target, with the kind in its metadata: a file
+/// with the same contents is not it.
+#[test]
+fn a_file_that_could_be_a_symlinks_target_is_asked_about() {
+    let store = Store::new();
+    store.files(20);
+    std::os::unix::fs::symlink("00001", store.path("tree/link")).unwrap();
+    store.upload(&[]);
+    std::fs::create_dir(store.path("out")).unwrap();
+    std::fs::write(store.path("out/link"), "00001").unwrap();
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    store.download();
+    let link = std::fs::read_link(store.path("out/link")).unwrap();
+    assert_eq!(link.to_str(), Some("00001"));
 }
 
 /// A tool can change a file and set its old time again.

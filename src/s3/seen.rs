@@ -25,11 +25,12 @@ use crate::hashing::HashAlgorithm;
 use crate::rooted::{RelativePath, Root};
 use anyhow::{ensure, Context, Result};
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
         Mutex,
     },
     time::SystemTime,
@@ -47,6 +48,9 @@ const KEEP_DAYS: u16 = 90;
 /// Fewer objects than this are not worth a listing, which costs about as
 /// much as this many HEAD requests.
 pub(super) const FEW: usize = 12;
+/// The largest file whose contents are compared with an ETag. Hashing it takes
+/// less time than a request about it takes this machine and the service.
+const COMPARED: u64 = 256 << 10;
 const MAGIC: &[u8; 16] = b"syq s3 seen v2\n\0";
 const RECORD: usize = 96;
 
@@ -335,6 +339,37 @@ pub(super) struct Seen {
     /// [`SAME`] or [`CHANGED`].
     current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
+    /// Listed objects without a record that shows them, where
+    /// [`Self::compare`] asked for them.
+    unknown: Mutex<HashMap<KeyId, Listed>>,
+    compares: AtomicBool,
+}
+
+/// What a listing shows of an object that is not remembered, if its ETag can
+/// be the MD5 of its contents.
+#[derive(Clone, Copy)]
+pub(super) struct Listed {
+    pub size: u64,
+    pub md5: [u8; 16],
+    modified: i64,
+}
+impl Listed {
+    /// An ETag of any other form, as of a multipart upload, is no MD5. One of
+    /// this form need not be: where a service makes it otherwise, no contents
+    /// match it.
+    fn new(entry: &super::listing::engine::Entry) -> Option<Self> {
+        let etag = entry.etag.as_deref()?.trim_matches('"');
+        let hex = etag.len() == 32 && etag.bytes().all(|digit| digit.is_ascii_hexdigit());
+        let md5 = hex.then(|| u128::from_str_radix(etag, 16).ok())??;
+        Some(Self {
+            size: entry.size,
+            md5: md5.to_be_bytes(),
+            modified: entry.last_modified?.0,
+        })
+    }
+    fn etag(&self) -> String {
+        format!("{:032x}", u128::from_be_bytes(self.md5))
+    }
 }
 impl Seen {
     /// What is remembered about the objects of `bucket` that copies under
@@ -370,6 +405,8 @@ impl Seen {
             place,
             old,
             learned: Mutex::default(),
+            unknown: Mutex::default(),
+            compares: AtomicBool::new(false),
         }
     }
     /// How many objects are remembered.
@@ -413,13 +450,37 @@ impl Seen {
     /// Note what a listing shows. Returns whether the object is still the
     /// one last seen at its key.
     pub fn listed(&self, entry: &super::listing::engine::Entry) -> bool {
-        let Some(index) = self.find(&entry.key) else {
-            return false;
-        };
-        let same = Record::decode(self.at(index)).shows(entry);
-        // Of two pages that show different objects, one is out of date.
-        self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
+        let known = self.find(&entry.key);
+        let same = known.is_some_and(|index| Record::decode(self.at(index)).shows(entry));
+        if let Some(index) = known {
+            // Of two pages that show different objects, one is out of date.
+            self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
+        }
+        if !same && entry.size <= COMPARED && self.compares.load(Relaxed) {
+            if let Some(listed) = Listed::new(entry) {
+                let mut unknown = self.unknown.lock().unwrap();
+                unknown.insert(key_id(&entry.key), listed);
+            }
+        }
         same
+    }
+    /// Keep what listings show of small objects that are not remembered.
+    pub fn compare(&self) {
+        self.compares.store(true, Relaxed);
+    }
+    pub fn unknown(&self, key: &str) -> Option<Listed> {
+        if !self.compares.load(Relaxed) {
+            return None;
+        }
+        self.unknown.lock().unwrap().get(&key_id(key)).copied()
+    }
+    /// Remember that a listed object has the contents of a file of this time.
+    pub fn matched(&self, key: &str, listed: Listed, file: &Metadata) {
+        // Its own metadata is still unknown, as after an upload.
+        let etag = listed.etag();
+        let what = (listed.size, etag.as_str());
+        let record = Record::new(key, what, (listed.modified, 1), Some(file));
+        self.add(&etag, record);
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {

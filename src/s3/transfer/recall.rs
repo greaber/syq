@@ -12,13 +12,14 @@
 use super::super::{
     admission::{parallel, Concurrency},
     client,
+    client::Metadata,
     listing::{
         self,
         engine::{split::Expected, Page, Store},
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
-    seen::{Seen, FEW},
+    seen::{Listed, Seen, FEW},
     Route,
 };
 use super::{discovery::predecessor, Download, Engine, Object, ObjectKind};
@@ -26,10 +27,17 @@ use crate::cli::{CopyCompare, IfExists, Location};
 use crate::rooted::{RelativePath, Root};
 use anyhow::{ensure, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
-use std::sync::{
-    atomic::{AtomicBool, Ordering::Relaxed},
-    Arc,
+use md5::Digest as _;
+use std::{
+    fs::File,
+    io::Read as _,
+    os::fd::AsRawFd as _,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
 };
+use tokio::task::AbortHandle;
 
 /// The most and the fewest keys to ask for on a page. A connection starts out
 /// slowly, so over a long distance several small pages arrive sooner than a
@@ -204,6 +212,121 @@ impl Engine {
             && (differs || (hashed && !metadata));
         settles.then_some(object)
     }
+    /// Whether `source` has the contents of the object that a listing shows at
+    /// its key, though nothing is remembered of that object. A copy that only
+    /// needs the contents to match leaves such an object as it is.
+    pub(super) fn listed_upload(&self, source: &Source) -> Option<Outcome> {
+        let seen = self.seen.get()?;
+        let listed = seen.unknown(&source.key)?;
+        let compares = source.kind() == ObjectKind::File
+            && source.object_size() == listed.size
+            && source.expected_hash.is_none()
+            && !self.matches_metadata(source.metadata);
+        if !compares || !has_contents(&source.open().ok()?, &listed)? {
+            return None;
+        }
+        seen.matched(&source.key, listed, &source.metadata(None));
+        self.progress
+            .bytes_unchanged
+            .fetch_add(listed.size, Relaxed);
+        Some(Outcome::Matched(MatchBasis::Hash))
+    }
+    /// The same for a download to the file at `path`.
+    pub(super) fn listed_download(
+        &self,
+        job: &Download,
+        root: &Root,
+        path: &RelativePath,
+        existing: Option<crate::rooted::RootMetadata>,
+    ) -> Option<Outcome> {
+        let seen = self.seen.get()?;
+        let listed = seen.unknown(&job.key)?;
+        let existing = existing.filter(|m| m.is_file() && job.mapping.is_none())?;
+        let sizes = (existing.len, job.size);
+        if sizes != (listed.size, listed.size) || self.matches_metadata(None) {
+            return None;
+        }
+        let file = root.open_regular_read(path).ok()?;
+        if !has_contents(&file, &listed)? {
+            return None;
+        }
+        let metadata = Metadata {
+            kind: ObjectKind::File,
+            mode: existing.mode,
+            uid: existing.uid,
+            gid: existing.gid,
+            mtime: existing.mtime,
+            nsec: existing.mtime_nsec,
+            hash: None,
+            hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
+        };
+        seen.matched(&job.key, listed, &metadata);
+        let nothing = local::MetadataChange::None;
+        Some(self.kept(listed.size, nothing, MatchBasis::Hash))
+    }
+    /// Show the files of `plan`, in key order, what is at their keys while the
+    /// copy asks about them: those it has not come to yet need not ask. One
+    /// page tells first whether most of the files are there at all.
+    pub(super) fn list_beside(self: &Arc<Self>, plan: &[Source]) -> Option<AbortHandle> {
+        let seen = self.seen.get()?;
+        if plan.len() < MANY || self.args.delete || self.matches_metadata(None) {
+            return None;
+        }
+        seen.compare();
+        let requests = self
+            .destination_listing_concurrency()
+            .min(self.tuning.request_limit())
+            .clamp(1, client::LISTING_REQUESTS);
+        let store = self.destination_pages(page_size(plan.len(), requests));
+        if store.slash_only() {
+            return None;
+        }
+        let first: Vec<String> = plan
+            .iter()
+            .take(SMALL_PAGE)
+            .map(|s| s.key.clone())
+            .collect();
+        let room = store.most / ROOM;
+        let starts = plan.iter().step_by(store.most - room);
+        let starts: Vec<String> = starts.map(|source| predecessor(&source.key)).collect();
+        let prefix = self.destination_prefixes().ok()?.swap_remove(0);
+        let engine = self.clone();
+        let task = tokio::spawn(async move {
+            let seen = engine.seen.get().expect("opened above");
+            let mut starts = starts.into_iter();
+            let page = |start: String| {
+                let (store, prefix) = (&store, &prefix);
+                async move { store.page(prefix, false, None, Some(&start)).await }
+            };
+            let Ok(shown) = page(starts.next().unwrap_or_default()).await else {
+                return;
+            };
+            let there = |key: &&String| shown.entries.iter().any(|entry| entry.key == **key);
+            let found = first.iter().filter(there).count();
+            shown.entries.iter().for_each(|entry| {
+                seen.listed(entry);
+            });
+            if found * 2 < first.len() {
+                return;
+            }
+            let pages = stream::iter(starts).map(page).buffer_unordered(requests);
+            tokio::pin!(pages);
+            while let Some(Ok(page)) = pages.next().await {
+                page.entries.iter().for_each(|entry| {
+                    seen.listed(entry);
+                });
+            }
+        });
+        Some(task.abort_handle())
+    }
+    fn destination_pages(&self, most: usize) -> Pages {
+        let store = listing::S3 {
+            client: self.client.clone(),
+            bucket: self.options.bucket.as_str().into(),
+            divides: false,
+        };
+        Pages { store, most }
+    }
     pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
         let objects = self.object_limit().map_or(CHECKS, |most| most.min(CHECKS));
         let workers = Concurrency {
@@ -264,7 +387,15 @@ impl Engine {
         path: &str,
         destination: Option<&Root>,
     ) -> Option<Expected> {
-        let (root, keys) = (destination?, self.seen.get()?.known());
+        let (root, seen) = (destination?, self.seen.get()?);
+        let place = RelativePath::new(path.as_bytes()).ok()?;
+        if root.metadata_optional(&place).ok()?.is_none() {
+            return None;
+        }
+        if !self.matches_metadata(None) {
+            seen.compare();
+        }
+        let keys = seen.known();
         if keys < MANY || self.tuning.request_limit() < LEVELS + 2 {
             return None;
         }
@@ -326,6 +457,59 @@ impl Engine {
             }
         };
         same.then_some(object)
+    }
+}
+
+/// Whether `file` has the contents of a listed object, going by its ETag.
+/// `None` where only the object itself can tell, or where telling would take
+/// reading from a disk: a request can be sooner than that.
+fn has_contents(file: &File, listed: &Listed) -> Option<bool> {
+    let size = usize::try_from(listed.size).ok()?;
+    if file.metadata().ok()?.len() != listed.size {
+        return Some(false);
+    }
+    if !in_memory(file, size) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size + 1);
+    let mut rest = file.take(listed.size + 1);
+    rest.read_to_end(&mut bytes).ok()?;
+    // A symlink is stored as its target. These could be the contents of one.
+    let target = size < libc::PATH_MAX as usize && !bytes.contains(&0) && !bytes.contains(&b'\n');
+    if target {
+        return None;
+    }
+    Some(bytes.len() == size && md5::Md5::digest(&bytes)[..] == listed.md5)
+}
+
+/// Whether the first `size` bytes of `file` are in the page cache.
+fn in_memory(file: &File, size: usize) -> bool {
+    if size == 0 {
+        return true;
+    }
+    // ZFS, where the tests may run, does not say.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_S3_FILES_IN_MEMORY").is_some() {
+        return true;
+    }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut resident = vec![0; size.div_ceil(page)];
+    // The mapping is never accessed, so a concurrent truncation cannot fault.
+    unsafe {
+        let start = libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        );
+        if start == libc::MAP_FAILED {
+            return false;
+        }
+        let status = libc::mincore(start, size, resident.as_mut_ptr().cast());
+        libc::munmap(start, size);
+        status == 0 && resident.iter().all(|page| page & 1 != 0)
     }
 }
 
