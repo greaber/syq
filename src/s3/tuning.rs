@@ -31,14 +31,16 @@
 //! service. So a free slot goes to the first of
 //!
 //! - a refused request whose backoff has ended. It ends no later than it would
-//!   have alone, but the request then waits for a slot. Only one that is refused
-//!   time and again while others are accepted rests for longer (`State::rest`);
+//!   have alone, but the request then waits for a slot;
 //! - a request that was refused before another was accepted, even if its
 //!   backoff has not ended, while such requests are mostly accepted (`early`).
 //!   One that the service told how long to wait waits that long. So does a last
 //!   attempt for its backoff, and it makes up for the time saved before: no
 //!   request gives up sooner than it would have alone;
 //! - a new request.
+//!
+//! Requests that are refused time and again, perhaps for what they ask, wait
+//! for a limit of their own as well (`apart`).
 //!
 //! A window starts only once nearly all requests admitted before the last
 //! change have finished, so a change is never judged by the requests that
@@ -50,6 +52,7 @@
 //! that accounting. It adds no work or completed request. Requests that
 //! stay in flight only bound that wait, to at most `UNCOVERED_WAIT`.
 use super::{Options, Route};
+use apart::Apart;
 use early::Early;
 use pressure::{Change, Next, Pressure};
 use std::{
@@ -66,6 +69,7 @@ use tokio::{
     time::Instant,
 };
 
+mod apart;
 mod early;
 mod pressure;
 
@@ -668,12 +672,6 @@ impl Control {
     }
 }
 
-/// A request refused this often rests at least as long as accepted ones take,
-/// if they take this long, and the longest that it rests.
-const STUBBORN: u32 = 5;
-const LONG: Duration = Duration::from_millis(100);
-const LONGEST_REST: Duration = Duration::from_secs(45);
-
 struct State {
     /// Requests in flight.
     active: usize,
@@ -691,14 +689,13 @@ struct State {
     pressure: Option<Pressure>,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
-    /// How long the last accepted request took, and when it ended.
-    took: Duration,
-    accepted: Option<Instant>,
     /// Refused requests that will be sent again.
     refused: usize,
     /// Those of them that may go in the next free slot, in order: the ones
-    /// whose backoff has ended, and the ones that need not wait for that.
+    /// whose backoff has ended, the ones refused time and again, which have a
+    /// limit of their own, and the ones that need not wait for their backoff.
     due: VecDeque<Arc<Turn>>,
+    apart: Apart<Arc<Turn>>,
     early: Early<Arc<Turn>>,
     /// What `Budget::room` holds.
     room: usize,
@@ -774,6 +771,9 @@ impl State {
     /// The request at `place` left the service.
     fn leave(&mut self, place: &Place) {
         self.active -= 1;
+        if place.apart.is_some() {
+            self.apart.left();
+        }
         if place.generation != self.generation {
             self.old = self.old.saturating_sub(1);
         }
@@ -781,48 +781,40 @@ impl State {
     /// The request at `place` was refused or not, or did not get an answer. That
     /// ends an early try.
     fn tried(&mut self, place: &mut Place, refused: Option<bool>, now: Instant) {
-        if let Some(apart) = place.early.take() {
-            let most = self.most();
-            self.early.ended(apart, refused, most, now);
+        if !std::mem::take(&mut place.early) {
+            return;
+        }
+        let most = self.most();
+        if place.apart.is_some() {
+            self.apart.ended(refused, most, now);
+        } else {
+            self.early.ended(refused, most, now);
         }
     }
     /// The most requests that may be in flight or refused at once.
     fn most(&self) -> usize {
         self.control.as_ref().map_or(self.limit, |c| c.max)
     }
-    /// Tell `pressure` of an answer to a request sent at `place`, which has
-    /// left the service.
+    /// Tell `pressure`, and the limit of its own that the request may have, of
+    /// an answer to one sent at `place`, which has left the service.
     fn answered(&mut self, refused: bool, place: &Place, now: Instant) {
         let took = now.saturating_duration_since(place.since);
+        let jitter = super::retry::jitter;
+        if place.refusals == 0 {
+            self.apart.first_try(refused);
+        }
         if !refused {
-            (self.took, self.accepted) = (took, Some(now));
+            self.apart.accepts(now);
+        }
+        if let Some(round) = place.apart {
+            self.apart.answered(refused, round, took, jitter, now);
         }
         let Some(pressure) = &mut self.pressure else {
             return;
         };
         let current = place.generation == self.generation;
-        let jitter = super::retry::jitter;
         let change = pressure.answered(refused, current, self.active, took, jitter, now);
         self.apply(change, now);
-    }
-    /// How long a request rests at least that was refused `times` times. The
-    /// service may limit it together with others, such as those for the same
-    /// key, while it accepts all else. Then there is room for it only once one
-    /// of those has ended. If that takes long, the requests that wait would use
-    /// up their retries on the same few slots. So from the fifth time on, each
-    /// rests about as long as the last accepted request took, and twice as long
-    /// each time.
-    fn rest(&self, times: u32, now: Instant) -> Duration {
-        let lately = pressure::DOWN.max(2 * self.took);
-        let accepts = self.accepted.is_some_and(|at| now < at + lately);
-        match times.checked_sub(STUBBORN) {
-            Some(more) if accepts && self.took >= LONG => {
-                let rest = self.took.saturating_mul(2u32.saturating_pow(more));
-                rest.min(LONGEST_REST)
-                    .mul_f64(0.75 + 0.5 * super::retry::jitter())
-            }
-            _ => Duration::ZERO,
-        }
     }
     /// Take over a change `pressure` made to the limit.
     fn apply(&mut self, change: Change, now: Instant) {
@@ -849,7 +841,12 @@ impl State {
     fn wake(&self, now: Instant) -> Option<Instant> {
         let waiting = (self.refused > 0).then(|| now + Duration::from_secs(1));
         let pressure = self.pressure.as_ref().map(|pressure| pressure.alarm(now));
-        let ends = [waiting, pressure, self.early.alarm(now)];
+        let ends = [
+            waiting,
+            pressure,
+            self.apart.alarm(now),
+            self.early.alarm(now),
+        ];
         ends.into_iter().flatten().min()
     }
     /// Who may be sent now.
@@ -870,7 +867,7 @@ impl State {
         loop {
             let turn = match self.next(now) {
                 Next::Nobody => None,
-                Next::Due => self.due.pop_front(),
+                Next::Due => self.due.pop_front().or_else(|| self.apart.next_due()),
                 Next::Anyone => self.next_refused(now),
             };
             let Some(turn) = turn else {
@@ -888,13 +885,18 @@ impl State {
             return Some(turn);
         }
         let (pressure, active) = (self.pressure.as_ref(), self.active);
-        let (turn, apart) = self.early.next(now, |turn| {
-            pressure.is_none_or(|p| p.accepting(turn.place.lock().unwrap().since, active, now))
-        })?;
-        let mut place = turn.place.lock().unwrap();
-        place.skipped += 1;
-        place.early = Some(apart);
-        drop(place);
+        let ready = |refused| pressure.is_none_or(|p| p.accepting(refused, active, now));
+        let next = self.apart.next(now, ready).or_else(|| {
+            let refused = |turn: &Arc<Turn>| turn.place.lock().unwrap().since;
+            let turn = self.early.next(now, |turn| ready(refused(turn)))?;
+            Some((turn, true))
+        });
+        let (turn, early) = next?;
+        if early {
+            let mut place = turn.place.lock().unwrap();
+            place.skipped += 1;
+            place.early = true;
+        }
         Some(turn)
     }
     /// A request is in flight from now on.
@@ -904,6 +906,8 @@ impl State {
             pressure.sent(self.active, now);
         }
         self.active += 1;
+        let often = place.refusals >= apart::OFTEN;
+        place.apart = often.then(|| self.apart.sent(now));
         place.status = Status::Sent;
         place.accepted = false;
         place.generation = self.generation;
@@ -944,13 +948,16 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
+    /// How often it was refused, and if that is why it is judged apart, the
+    /// round there in which it was last sent.
+    refusals: u32,
+    apart: Option<u64>,
     /// Retries left after the next one, how often it went again before its
-    /// backoff ended, whether such a try without an answer yet is judged apart,
-    /// how much time they saved, and until when it has to wait, as the service
-    /// asked for that or it was refused so often.
+    /// backoff ended, whether such a try has no answer yet, how much time they
+    /// saved, and until when the service asked it to wait.
     retries: u32,
     skipped: u32,
-    early: Option<bool>,
+    early: bool,
     saved: Duration,
     until: Instant,
     /// Its place within a ceiling shared with another budget, while in flight.
@@ -984,7 +991,7 @@ pub(super) fn attempted(status: Option<u16>, wait: Duration) {
             let mut place = turn.place.lock().unwrap();
             place.accepted = !failed;
             place.retries = place.retries.saturating_sub(failed.into());
-            let early = place.early.is_some();
+            let early = place.early;
             drop(place);
             if early {
                 turn.budget.tried(turn);
@@ -1097,10 +1104,10 @@ impl Turn {
         let mut state = self.budget.state.lock().unwrap();
         let mut place = self.place.lock().unwrap();
         if place.status == Status::Waiting {
-            state.due.retain(|turn| !Arc::ptr_eq(turn, self));
-            state
-                .early
-                .remove(place.skipped, |turn| Arc::ptr_eq(turn, self));
+            let is = |turn: &Arc<Self>| Arc::ptr_eq(turn, self);
+            state.due.retain(|turn| !is(turn));
+            state.apart.remove(is);
+            state.early.remove(is);
         }
         if place.status != Status::Sent {
             state.refused -= 1;
@@ -1115,8 +1122,7 @@ impl Turn {
                 self.0.resume();
             }
         }
-        // The SDK heeds the time a service names only with HTTP 429, and knows
-        // of no other reason to wait for longer.
+        // The SDK heeds the time a service names only with HTTP 429.
         let until = self.place.lock().unwrap().until;
         let due = (Instant::now() + delay).max(until) + self.owed();
         let in_line = InLine(self);
@@ -1144,6 +1150,7 @@ impl Turn {
                 let mut state = self.budget.state.lock().unwrap();
                 let now = Instant::now();
                 self.place.lock().unwrap().since = now;
+                state.apart.quiet_from(now);
                 if let Some(pressure) = &mut state.pressure {
                     pressure.quiet_from(now);
                 }
@@ -1164,6 +1171,7 @@ impl Budget {
                 (INITIAL_REQUESTS.min(max), Some(control))
             }
         };
+        let most = control.as_ref().map_or(limit, |control| control.max);
         Self {
             state: Mutex::new(State {
                 active: 0,
@@ -1174,11 +1182,10 @@ impl Budget {
                 control,
                 pressure: None,
                 alarm: None,
-                took: Duration::ZERO,
-                accepted: None,
                 refused: 0,
                 room: limit,
                 due: VecDeque::new(),
+                apart: Apart::new(most, now),
                 early: Early::default(),
             }),
             changed: Notify::new(),
@@ -1226,7 +1233,7 @@ impl Budget {
         *control = Control::new(max, control.ceiling, now);
         control.policy.settled = gradual;
         state.pressure = None;
-        state.accepted = None;
+        state.apart.restart(max, now);
         state.early.restart();
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
@@ -1308,9 +1315,11 @@ impl Budget {
                         generation: 0,
                         since: now,
                         accepted: false,
+                        refusals: 0,
+                        apart: None,
                         retries: self.retries,
                         skipped: 0,
-                        early: None,
+                        early: false,
                         saved: Duration::ZERO,
                         until: now,
                         shared: None,
@@ -1353,8 +1362,7 @@ impl Budget {
             .pressure
             .get_or_insert_with(|| Pressure::new(before, in_flight, now));
         place.retries = place.retries.saturating_sub(1);
-        let times = self.retries.saturating_sub(place.retries);
-        place.until = now + wait.max(state.rest(times, now));
+        place.until = now + wait;
         place.status = Status::Refused {
             early: wait.is_zero() && place.retries > 0,
         };
@@ -1363,6 +1371,7 @@ impl Budget {
         state.leave(&place);
         state.tried(&mut place, Some(true), now);
         state.answered(true, &place, now);
+        place.refusals += 1;
         place.since = now;
         drop(place);
         self.publish(&mut state, before, now);
@@ -1376,20 +1385,31 @@ impl Budget {
     fn line_up(&self, turn: &Arc<Turn>, due: bool) {
         let mut state = self.state.lock().unwrap();
         let mut place = turn.place.lock().unwrap();
-        match place.status {
+        let waited = match place.status {
             Status::Sent => return,
-            Status::Refused { early } if early || due => place.status = Status::Waiting,
-            Status::Refused { .. } => return,
-            Status::Waiting => state
-                .early
-                .remove(place.skipped, |early| Arc::ptr_eq(early, turn)),
-        }
-        let (skipped, until, now) = (place.skipped, place.until, Instant::now());
+            Status::Refused { early } if !early && !due => return,
+            Status::Refused { .. } => false,
+            Status::Waiting => true,
+        };
+        place.status = Status::Waiting;
+        let (apart, skipped, refused) =
+            (place.refusals >= apart::OFTEN, place.skipped, place.since);
         drop(place);
-        if due {
-            state.due.push_back(turn.clone());
-        } else {
-            state.early.push(turn.clone(), skipped, now.max(until));
+        let (is, turn) = (|other: &Arc<Turn>| Arc::ptr_eq(other, turn), turn.clone());
+        let now = Instant::now();
+        match (apart, waited) {
+            (true, true) => state.apart.due(is),
+            (true, false) => state.apart.push(turn, skipped, refused, due, now),
+            (false, waited) => {
+                if waited {
+                    state.early.remove(is);
+                }
+                if due {
+                    state.due.push_back(turn);
+                } else {
+                    state.early.push(turn, skipped);
+                }
+            }
         }
         let limit = state.limit;
         self.publish(&mut state, limit, now);
@@ -1448,6 +1468,7 @@ impl Budget {
                 let change = pressure.tick(active, now);
                 state.apply(change, now);
             }
+            state.apart.tick(now);
         }
         // The task is awake, and need not be told.
         state.alarm = None;

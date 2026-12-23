@@ -56,7 +56,7 @@ const QUIET: Duration = Duration::from_secs(1);
 /// rate may wait seconds for one. And after a try that is refused late, it
 /// takes as long again and a quarter more until what else is in flight counts
 /// as accepted.
-pub(super) const DOWN: Duration = Duration::from_secs(10);
+const DOWN: Duration = Duration::from_secs(10);
 
 /// Slots stay open for others if one is freed no more often than this, and no
 /// longer than that.
@@ -90,8 +90,9 @@ pub(super) struct Pressure {
     limit: usize,
     round: Round,
     began: Instant,
-    /// This round has more slots than the last, to see whether that pays.
-    tried: bool,
+    /// How many more slots this round has than the last, to see whether that
+    /// pays.
+    added: usize,
     /// The last round, if this one has fewer slots to see whether that helps.
     before: Option<Round>,
     /// The share of refusals that fewer slots did not prevent.
@@ -123,8 +124,6 @@ pub(super) struct Pressure {
 
 /// The requests sent since the round began, and the answers to them so far. In
 /// the first round, answers to those that were in flight before count as well.
-/// If any is refused, the service counts as full until a try shows that it
-/// accepts more.
 #[derive(Clone, Copy, Debug, Default)]
 struct Round {
     size: usize,
@@ -155,7 +154,7 @@ impl Pressure {
                 ..Round::default()
             },
             began: now,
-            tried: false,
+            added: 0,
             before: None,
             usual: 0.0,
             held: 0,
@@ -188,12 +187,16 @@ impl Pressure {
         self.accepted
             .is_some_and(|at| at.min(self.began) >= refused || (in_flight == 0 && now < at + DOWN))
     }
+    /// Whether another request may be sent, with `in_flight` out.
+    pub fn free(&self, in_flight: usize, now: Instant) -> bool {
+        let paused = self.until.is_some_and(|until| now < until);
+        in_flight + self.open(now) < self.limit && !paused
+    }
     /// Who may be sent next, with `in_flight` requests out.
     pub fn next(&self, in_flight: usize, now: Instant) -> Next {
-        let paused = self.until.is_some_and(|until| now < until);
         let lately = DOWN.max(self.slowest * 3);
         let down = self.limit == 1 && self.accepted.is_none_or(|at| now >= at + lately);
-        if in_flight + self.open(now) < self.limit && !paused {
+        if self.free(in_flight, now) {
             Next::Anyone
         } else if down || self.by_chance(in_flight) {
             // Nothing shows how many requests the service would accept. They
@@ -229,7 +232,7 @@ impl Pressure {
     }
     /// A request was sent with `in_flight` out.
     pub fn sent(&mut self, in_flight: usize, now: Instant) {
-        let used = in_flight + 1 + self.open(now) + self.round.refused;
+        let used = in_flight + 1 + self.round.refused;
         if in_flight == 0 || used > self.round.used {
             // It is alone or one more than before. The time before says
             // nothing about it.
@@ -250,8 +253,7 @@ impl Pressure {
         }
         self.accepted = Some(now);
         self.end_pause();
-        let used = in_flight + self.open(now) + self.round.refused;
-        self.round.used = self.round.used.max(used);
+        self.round.used = self.round.used.max(in_flight + self.round.refused);
         self.round.answered = self.round.answered.max(self.round.sent).max(1);
         self.end_round(true, now)
     }
@@ -270,6 +272,7 @@ impl Pressure {
     ) -> Change {
         if refused {
             self.quiet = now;
+            self.refusals += 1;
             self.slowest = took.min(DOWN).max(self.slowest / 2);
             // More are in flight than there are slots only once some went for
             // which there was none. The others keep theirs.
@@ -309,7 +312,6 @@ impl Pressure {
         self.round.used = self.round.used.max(in_flight + 1 + self.round.refused);
         self.round.answered += 1;
         self.round.refused += usize::from(refused);
-        self.refusals += usize::from(refused);
         let least = if self.round.refused > 0 {
             LEAST_ANSWERS
         } else {
@@ -326,7 +328,8 @@ impl Pressure {
     /// Judge the round, which was `quiet` if it ended without an answer.
     fn end_round(&mut self, quiet: bool, now: Instant) -> Change {
         let (round, share) = (self.round, self.round.share());
-        let tried = std::mem::take(&mut self.tried);
+        let added = std::mem::take(&mut self.added);
+        let tried = added > 0;
         let longest = if quiet {
             LONGEST_QUIET_WAIT
         } else {
@@ -344,15 +347,15 @@ impl Pressure {
         // Beside many requests that take the place of others, those that a try
         // adds are few. It has failed nevertheless once the service refuses as
         // many, unless it does so anyway.
-        let failed = quiet && tried && self.usual == 0.0 && round.refused >= self.step;
+        let failed = quiet && tried && self.usual == 0.0 && round.refused >= added;
         if failed || share > FEW_REFUSED + 1.25 * self.usual {
             // The slots that refusals took stay gone. Nor would those that
             // nobody used have helped.
             let used = round.used.saturating_sub(round.refused);
             let left = used.clamp(1, self.limit);
-            (self.held, self.usual) = (0, 0.0);
+            (self.held, self.usual, self.step) = (0, 0.0, 1);
             if tried {
-                (self.wait, self.step, self.fast) = (longer, 1, 0);
+                (self.wait, self.fast) = (longer, 0);
             } else if left < round.size {
                 if quiet {
                     // These slots were fine so far. Only tries of more had to
@@ -390,14 +393,15 @@ impl Pressure {
         if !try_more {
             return self.begin(round.size, now);
         }
-        (self.held, self.tried) = (0, true);
+        self.held = 0;
         let more = if quiet {
             self.step.min(round.size)
         } else {
             let double = round.size.min(self.fast.saturating_sub(round.size));
             double.max(round.size / 8).max(1)
         };
-        self.begin((round.size + more).min(self.goal), now)
+        self.added = more.min(self.goal - round.size);
+        self.begin(round.size + self.added, now)
     }
     fn begin(&mut self, size: usize, now: Instant) -> Change {
         if size > 1 {
@@ -704,7 +708,7 @@ mod tests {
             }
         }
         client.now += QUIET;
-        client.pressure.tick(in_flight, client.now);
+        client.last = client.pressure.tick(in_flight, client.now);
         size
     }
 
@@ -733,6 +737,38 @@ mod tests {
             // Beside many others, the first refusal can pass for chance.
             assert!(sizes.iter().all(|size| (100..=102).contains(size)));
         }
+    }
+
+    #[test]
+    fn a_try_that_the_goal_cuts_short_fails_as_any_other() {
+        let mut client = Client::new(64, 48);
+        client.answer(true, 47);
+        let mut sizes = Vec::new();
+        while client.pressure.limit() < 64 {
+            sizes.push(second(&mut client, 1, 64, |_| false));
+        }
+        // The next would have been 78.
+        assert_eq!(sizes[sizes.len() - 4..], [48, 50, 54, 62]);
+        // Of the many requests sent then, the service refuses only the two for
+        // which it has no room.
+        second(&mut client, 60, 62, |_| false);
+        assert_eq!(client.last, Change::Round);
+        assert_eq!(client.pressure.limit(), 62);
+    }
+
+    #[test]
+    fn the_first_try_after_a_loss_is_a_small_one() {
+        let mut client = Client::new(256, 101);
+        client.answer(true, 100);
+        while client.pressure.limit() < 160 {
+            second(&mut client, 1, usize::MAX, |_| false);
+        }
+        // Another copy begins to use the service.
+        second(&mut client, 1, 100, |_| false);
+        while client.pressure.limit() <= 100 {
+            second(&mut client, 1, 100, |_| false);
+        }
+        assert_eq!(client.pressure.limit(), 101);
     }
 
     #[test]
@@ -767,6 +803,20 @@ mod tests {
         // Once the service accepts requests, they wait for a slot.
         client.answer(false, 60);
         assert_eq!(client.pressure.next(61, client.now), Next::Nobody);
+    }
+
+    /// The limit may have changed right before the first refusal.
+    #[test]
+    fn refusals_of_requests_sent_before_count_as_well() {
+        let Client {
+            mut pressure, now, ..
+        } = Client::new(64, 8);
+        for (more, next) in [(8, Next::Due), (1, Next::Nobody)] {
+            for _ in 0..more {
+                pressure.answered(true, false, 8, ROUND_TRIP, || 0.5, now);
+            }
+            assert_eq!(pressure.next(8, now), next);
+        }
     }
 
     #[test]
@@ -806,9 +856,17 @@ mod tests {
         assert_eq!(client.pressure.next(31, client.now), Next::Nobody);
         assert_eq!(client.pressure.alarm(client.now), end);
         assert_eq!(client.pressure.next(31, end), Next::Anyone);
-        // It counts as used, so that it does not keep the limit down.
-        client.pressure.sent(30, client.now);
-        assert_eq!(client.pressure.round.used, 32);
+    }
+
+    /// It may be sent only once the open slot is free again.
+    #[test]
+    fn the_last_request_of_a_round_has_as_long_to_be_refused() {
+        let mut client = after_one_that_took(Duration::from_secs(60), 32);
+        client.pressure.begin(33, client.now);
+        client.pressure.sent(31, client.now);
+        client.now += LONGEST_OPEN;
+        client.pressure.sent(32, client.now);
+        assert_eq!(client.pressure.alarm(client.now), client.now + QUIET);
     }
 
     #[test]
