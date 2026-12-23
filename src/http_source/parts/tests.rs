@@ -358,19 +358,21 @@ fn a_new_part_of_the_first_connection_does_not_look_slow() {
 }
 
 #[test]
-fn the_first_connection_does_not_read_for_long_for_nothing() {
-    let (mut plan, start) = plan(64 * MIB, 4);
-    let now = start + Duration::from_secs(1);
-    plan.free = BTreeMap::from([(24 * MIB, 64 * MIB)]);
-    plan.ranged = true;
-    let arrived = |plan: &mut Plan, to| plan.arrived(FIRST, to - MIB..to, true, now).1;
-    // At this speed that takes 14 and 1.1 seconds, and then less than one.
-    assert!(!arrived(&mut plan, 2 * MIB));
-    assert!(!arrived(&mut plan, 11 * MIB));
-    assert!(arrived(&mut plan, 13 * MIB));
-    // It is needed when the server has refused something.
-    plan.most = 4;
-    assert!(arrived(&mut plan, 2 * MIB));
+fn others_join_when_there_is_something_to_compare_with() {
+    let (mut plan, now) = plan(8 * MIB, 8);
+    plan.running = 1;
+    assert!(plan.go_on(&(0..1), now));
+    assert!(!plan.wanted(now) && plan.wanted(now + LOOK));
+    // They can still come before anything else has, and then a few are enough.
+    plan.joined(now);
+    assert_eq!((plan.limit, plan.trial.is_none()), (FEW, true));
+    let (mut plan, now) = self::plan(8 * MIB, 8);
+    plan.running = 1;
+    assert!(plan.go_on(&(0..1), now));
+    plan.arrived(FIRST, 0..RECORD, true, now);
+    assert!(plan.wanted(now));
+    plan.joined(now + LOOK);
+    assert_eq!((plan.limit, plan.trial.is_some()), (8, true));
 }
 
 /// Bytes arrive in pieces that do not end where parts do.

@@ -12,8 +12,7 @@
 //! - The first connection goes on past what is there, and joins others in what
 //!   they have not finished. If it closed instead, it could leave the last part
 //!   to one that is not up to speed yet. It also needs nothing more from a
-//!   server that stops sending ranges. It only gives up when it would take long
-//!   to get to something that is missing, and nothing was refused.
+//!   server that stops sending ranges.
 //! - Where one connection fills the link, others only take from it. So before
 //!   they ask for more than a little, it is seen what they add.
 //! - Once nothing else is left, an idle connection takes the end off the part
@@ -62,9 +61,6 @@ const LEAST: u64 = 1 << 20;
 /// the first one fills, it brings that slowly, and the first has to read past
 /// it.
 const TRIAL: u64 = 128 << 10;
-/// How long the first response may be read for nothing until it comes to
-/// something that is missing, at least.
-const NEAR: Duration = Duration::from_secs(1);
 /// Less than this is not divided unless it was asked for some time ago. It
 /// looks slow while it gets up to speed, and would be cut into ever smaller
 /// pieces.
@@ -90,6 +86,10 @@ const TRIED: Duration = Duration::from_millis(100);
 /// until it is complete. On a slow link that is much of what the first
 /// connection has when others join it.
 const RECORD: u64 = 16 << 10;
+/// How long to wait at most for one of them before others join.
+const LOOK: Duration = Duration::from_millis(100);
+/// The connections to go on with where it cannot be told whether more pay.
+const FEW: usize = 3;
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
 /// The time that shows how fast a connection is now.
@@ -479,20 +479,6 @@ impl Plan {
         true
     }
 
-    /// Whether the first response, which has been read as far as `at`, would
-    /// need long to get to something that is missing. Its connection can do
-    /// more by asking for that, if the server has not refused any so far.
-    fn far(&self, at: u64, now: Instant) -> bool {
-        let parts = self.parts.values().filter(|part| part.left() > 0);
-        let missing = (self.free.keys().copied())
-            .chain(parts.map(|part| part.next))
-            .filter(|start| *start >= at)
-            .min();
-        let seconds = (now - self.began).as_secs_f64();
-        let gap = missing.map_or(0, |missing| missing - at) as f64 / at.max(1) as f64 * seconds;
-        self.ranged && self.most == MOST && gap > NEAR.max(self.setup * 4).as_secs_f64()
-    }
-
     fn add(&mut self, range: &Range<u64>, now: Instant) -> usize {
         self.taken += 1;
         self.parts.insert(self.taken, Part::new(range, now));
@@ -507,18 +493,35 @@ impl Plan {
         }
     }
 
+    /// Whether others may join the first connection. Near the server they would
+    /// do that before it is seen how fast that one is.
+    fn ready(&self, now: Instant) -> bool {
+        let seen = |part: &Part| part.read >= RECORD;
+        self.tried
+            || self.setup >= LOOK
+            || now - self.began >= LOOK
+            || self.parts.get(&self.first).is_none_or(seen)
+    }
+
     /// A further connection got an answer, and shares the link from now on.
     fn joined(&mut self, now: Instant) {
-        let first = self.parts.get(&self.first);
-        if let Some(part) = first.filter(|_| self.trial.is_none() && !self.tried) {
-            let seconds = (now - part.began).as_secs_f64().max(1e-3);
-            self.tried = true;
-            self.trial = Some(Trial {
-                alone: (part.read + RECORD) as f64 / seconds,
-                joined: now,
-                together: None,
-            });
+        if std::mem::replace(&mut self.tried, true) {
+            return;
         }
+        let Some(part) = self.parts.get(&self.first) else {
+            return;
+        };
+        if part.read < RECORD {
+            // Nothing to compare with. More can be tried again if these pay.
+            self.limit = self.limit.min(FEW);
+            return;
+        }
+        let seconds = (now - part.began).as_secs_f64().max(1e-3);
+        self.trial = Some(Trial {
+            alone: (part.read + RECORD) as f64 / seconds,
+            joined: now,
+            together: None,
+        });
     }
 
     /// The others have had time to get up to speed.
@@ -556,7 +559,7 @@ impl Plan {
             self.limit = 1;
         } else if ratio < most.min(4.5) {
             // Three may be right. If not, more can be tried again.
-            self.limit = self.limit.min(3);
+            self.limit = self.limit.min(FEW);
         }
         self.trial = None;
     }
@@ -685,7 +688,7 @@ impl Plan {
                 // on the way. It is up to speed, and nothing has to be asked
                 // for again if the server stops sending ranges.
                 if part.is_none() && !self.go_on(&(at..bytes.end), now) {
-                    return (wanted, !self.far(bytes.end, now));
+                    return (wanted, true);
                 }
             } else {
                 // Of two that read a part, the one behind gives up.
@@ -826,7 +829,7 @@ impl Plan {
     /// Whether a further connection would find something to do.
     fn wanted(&self, now: Instant) -> bool {
         let resumed = self.resume.is_none_or(|resume| now >= resume);
-        self.running < self.allowed(now) && resumed && !self.quiet(now)
+        self.running < self.allowed(now) && resumed && !self.quiet(now) && self.ready(now)
     }
 }
 
@@ -911,11 +914,17 @@ pub(super) fn download(
         // Do not ask for even more while the server has yet to send a range.
         if plan.running > 0 && (plan.ranged || plan.limit == 1) {
             tuner.lower(plan.limit, now);
+            if plan.running > plan.limit {
+                tuner.postpone(now);
+            }
             plan.limit = tuner.observe(plan.done, plan.most, now);
             pause = pause.min(tuner.pause(now));
         }
         if plan.limit != before && crate::output::debug() {
             crate::output::diagnostic!("HTTP connections: {before} → {}", plan.limit);
+        }
+        if !plan.ready(now) {
+            pause = pause.min(Duration::from_millis(1));
         }
         while plan.wanted(now) {
             plan.running += 1;
@@ -1089,7 +1098,13 @@ impl Download {
         while at < end {
             let mut filled = 0;
             let waiting = Instant::now();
-            let room = (end - at).min(buffer.len() as u64) as usize;
+            // The first bytes of all show how fast the first connection is.
+            let most = if whole && at == 0 {
+                RECORD
+            } else {
+                buffer.len() as u64
+            };
+            let room = (end - at).min(most) as usize;
             let result = loop {
                 // Others judge a slow connection by what it has claimed.
                 if filled == room || (filled > 0 && waiting.elapsed() >= flush) {

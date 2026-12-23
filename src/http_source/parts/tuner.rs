@@ -73,6 +73,12 @@ impl Tuner {
         }
     }
 
+    /// More connections than that are still at work, so there is nothing to
+    /// measure yet.
+    pub fn postpone(&mut self, now: Instant) {
+        self.settle(now);
+    }
+
     fn window(&self) -> Duration {
         let few = (MANY / self.limit).max(1) as u32;
         (WINDOW * few).max(self.setup * 3 / 2)

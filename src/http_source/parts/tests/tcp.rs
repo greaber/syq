@@ -166,6 +166,9 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
         plan.follow_trial(time);
         if plan.ranged || plan.limit == 1 {
             tuner.lower(plan.limit, time);
+            if plan.running > plan.limit {
+                tuner.postpone(time);
+            }
             plan.limit = tuner.observe(plan.done, plan.most, time);
         }
         while plan.wanted(time) {
@@ -173,10 +176,8 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             readers.push(reader(now, false));
         }
         readers.retain(|reader| {
-            if reader.connection.state == State::Idle && reader.known.pace.is_some() {
-                plan.try_out(time);
-            }
-            let leaves = reader.connection.state == State::Idle && plan.running > plan.limit;
+            let leaves =
+                reader.connection.state == State::Idle && plan.running > plan.allowed(time);
             plan.running -= usize::from(leaves);
             !leaves
         });
@@ -212,7 +213,9 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             let left = reader.range.end - reader.range.start;
             let filled = (reader.buffer as u64).min(left);
             let wait = if reader.whole { FLUSH } else { POLL };
-            let flush = filled >= CHUNK as u64
+            let first = reader.whole && reader.range.start == 0 && filled >= RECORD;
+            let flush = first
+                || filled >= CHUNK as u64
                 || filled == left
                 || now - reader.since >= wait.as_secs_f64();
             if reader.connection.state != State::Reading || filled == 0 || !flush {
@@ -243,6 +246,9 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             };
             reader.connection.state = State::Idle;
             reader.whole = false;
+            if reader.known.pace.is_some() {
+                plan.try_out(time);
+            }
             if cut {
                 let lost = reader.connection.window.min(link.each * link.round_trip);
                 closed.push(Connection::new(State::Closed(lost)));
@@ -320,6 +326,27 @@ fn a_link_that_one_connection_fills_is_about_as_fast_with_several() {
 #[test]
 fn a_link_that_is_too_long_for_one_connection_is_faster_with_several() {
     Comparison::of(&[300.0, 900.0], 1e9, false).assert(0.9, 1.2, 0.1);
+}
+
+/// What is seen of the first connection before others join it is very little
+/// near such a server.
+#[test]
+fn a_low_limit_near_the_server_is_overcome() {
+    for each in [64e3, 256e3, 512e3, 2e6] {
+        for round_trip in [0.0005, 0.001, 0.005, 0.02] {
+            let link = Link {
+                round_trip,
+                rate: 125e6,
+                each,
+            };
+            let (several, _) = several(&link, 16 * MIB);
+            let share = several / single(&link, 16 * MIB);
+            assert!(
+                share < 0.2,
+                "{each} bytes a second each, {round_trip} s: {share:.2}"
+            );
+        }
+    }
 }
 
 #[test]
