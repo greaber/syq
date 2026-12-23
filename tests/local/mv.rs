@@ -1882,6 +1882,42 @@ fn mv_keeps_requested_hard_links_across_mounts() {
     assert_eq!(read(&t.path("dest/last")), b"linked");
 }
 
+/// The copy reads only one name of a file with several, and links the others to
+/// that, unless they are linked at the destination already. All of them go.
+#[test]
+fn mv_removes_every_name_of_a_hard_linked_file() {
+    for there in [&[][..], &["a", "b"], &["a", "b", "sub/c"], &["sub/c"]] {
+        for contents in ["linked", "old"] {
+            let t = Tmp::new();
+            let names = ["a", "b", "sub/c"];
+            write(&t.path("tree/a"), b"linked");
+            fs::create_dir(t.path("tree/sub")).unwrap();
+            for name in &names[1..] {
+                fs::hard_link(t.path("tree/a"), t.path(&format!("tree/{name}"))).unwrap();
+            }
+            fs::create_dir_all(t.path("dest/tree/sub")).unwrap();
+            if let Some((first, others)) = there.split_first() {
+                let first = t.path(&format!("dest/tree/{first}"));
+                write(&first, contents.as_bytes());
+                for name in others {
+                    fs::hard_link(&first, t.path(&format!("dest/tree/{name}"))).unwrap();
+                }
+            }
+            let args = ["mv", "tree", "--into", "dest", "--copy-metadata=hardlinks"];
+            let output = verb(&t, &args).run().unwrap();
+            assert_output_ok(&output);
+
+            let left = fs::symlink_metadata(t.path("tree"));
+            assert!(left.is_err(), "{there:?}: {}", stderr_of(&output));
+            for name in names {
+                let moved = t.path(&format!("dest/tree/{name}"));
+                assert_eq!(read(&moved), b"linked", "{there:?} {contents}: {name}");
+                assert_eq!(inode(&moved), inode(&t.path("dest/tree/a")), "{name}");
+            }
+        }
+    }
+}
+
 /// When a rename after a merge is denied, nothing is removed. Moving the
 /// sources separately then works: a copy finds that the destination already
 /// has the file.

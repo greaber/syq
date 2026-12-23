@@ -634,6 +634,20 @@ fn fatal_classification(
 mod tests {
     use super::*;
 
+    /// What the removal starts, such as ssh, does not get the socket that
+    /// `syq mv` passed to it.
+    #[test]
+    fn the_socket_of_a_move_goes_no_further() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (_mv, rm) = UnixStream::pair().unwrap();
+        let fd = rm.into_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        let socket = move_socket(fd).unwrap();
+        let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        assert!(move_socket(-1).is_err());
+    }
+
     /// Of what a move has listed, only what its copy tells of is removed, and
     /// nothing before word that the copy is complete.
     #[test]
