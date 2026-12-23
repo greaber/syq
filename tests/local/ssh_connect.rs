@@ -66,9 +66,11 @@ if commands:
     assert helper.wait() == 0
     connection = socket.socket(fileno=descriptors[0])
     nodelay = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
-    # Python has no name for this option of macOS.
-    after = connection.getsockopt(socket.IPPROTO_TCP, getattr(socket, 'TCP_KEEPIDLE', 0x10))
-    print('the system asks after', after, file=asks, flush=True)
+    # On macOS, the option has another name, which older Pythons do not know.
+    option = getattr(socket, 'TCP_KEEPIDLE', getattr(socket, 'TCP_KEEPALIVE', 0x10))
+    after = connection.getsockopt(socket.IPPROTO_TCP, option)
+    if connection.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE):
+        print('the system asks after', after, file=asks, flush=True)
     print('syq connected to', connection.getpeername()[1], 'nodelay', nodelay, *receives, file=log, flush=True)
 else:
     print('ssh connects', file=log, flush=True)
@@ -277,34 +279,27 @@ fn every_login_of_a_copy_asks_for_signs_of_life() {
 /// The first login lasts as long as the copy, which the source coordinates.
 #[test]
 fn every_login_of_a_copy_between_servers_asks_for_signs_of_life() {
-    for (config, fails) in [("", true), ("proxyjump bastion", false)] {
-        let t = Tmp::new();
-        let (_server, port) = listen();
-        fake_ssh(&t, port, config);
-        write(&t.path("source"), b"payload");
-        let mut copy = syq(&t);
-        copy.args(["cp", "--peer-auth", "full-agent", "--no-tcp"])
-            .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--from", "one"])
-            .arg(t.path("source"))
-            .args(["--to", "two", "--as"])
-            .arg(t.path("copy"));
-        if fails {
-            copy.env("FAKE_NO_FETCH", "1");
+    for authentication in ["own-credentials", "full-agent"] {
+        for (config, fails) in [("", true), ("proxyjump bastion", false)] {
+            let t = Tmp::new();
+            let (_server, port) = listen();
+            fake_ssh(&t, port, config);
+            write(&t.path("source"), b"payload");
+            let mut copy = syq(&t);
+            copy.args(["cp", "--peer-auth", authentication, "--no-tcp"])
+                .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--from", "one"])
+                .arg(t.path("source"))
+                .args(["--to", "two", "--as"])
+                .arg(t.path("copy"));
+            if fails {
+                copy.env("FAKE_NO_FETCH", "1");
+            }
+            assert_output_ok(&copy.capture_output().unwrap());
+            let asks = lines_of(&t.path("rsh.log.asks"));
+            let options = "ssh asks ServerAliveInterval=30 ServerAliveCountMax=30";
+            let all = asks.len() > 1 && asks.iter().all(|asks| asks == options);
+            assert!(all, "{authentication} {config:?}: {asks:?}");
         }
-        assert_output_ok(&copy.capture_output().unwrap());
-        let asks = lines_of(&t.path("rsh.log.asks"));
-        assert!(asks.len() > 1, "{config:?}: {asks:?}");
-        let all = asks.iter().all(|asks| {
-            let limits = [(30, 30), (15, 3)];
-            limits.iter().any(|(every, times)| {
-                let options = [
-                    format!("ServerAliveInterval={every}"),
-                    format!("ServerAliveCountMax={times}"),
-                ];
-                *asks == format!("ssh asks {}", options.join(" "))
-            })
-        });
-        assert!(all, "{config:?}: {asks:?}");
     }
 }
 

@@ -132,7 +132,7 @@ impl Connections {
     /// the offer to `serve` it with. The command also gets
     /// `options`, which take precedence. The offer's socket goes in
     /// `directory`, if there is a private one. There is no offer if ssh has to
-    /// ask about the host's key, and so to connect itself. None if ssh would
+    /// ask about the host's key, and so to connect `by_itself`. None if ssh would
     /// do more than connect to one of the host's addresses, if anything here
     /// is unclear, or once `cancelled`. Then `login` does it all.
     pub(crate) fn offer(
@@ -516,7 +516,8 @@ impl Known {
             let argument = argument.to_string_lossy().to_ascii_lowercase();
             argument.contains("serveralive")
         };
-        let waits = config.is_some_and(waits_for_good) && !arguments.iter().any(chooses);
+        let mut options = arguments.iter().take_while(|argument| *argument != "--");
+        let waits = config.is_some_and(waits_for_good) && !options.any(chooses);
         match self.asked.iter_mut().find(|(same, _)| same == arguments) {
             Some((_, known)) => *known = waits,
             None => self.asked.push((arguments.to_vec(), waits)),

@@ -409,10 +409,10 @@ the final check, syq reports a failure and can leave even a complete file
 under a temporary name.
 
 If connections die without notice, for example because your laptop joined
-another network, syq can take a quarter of an hour to find out. If you don't
-want to wait, interrupt the copy and rerun the command. With
-`ServerAliveInterval 15` in your SSH configuration, syq finds out within about a
-minute when it has lost its SSH connection to the server.
+another network, syq can take a quarter of an hour to find out, and in rare
+cases half an hour. If you don't want to wait, interrupt the copy and rerun the
+command. For copies over SSH, `ServerAliveInterval 15` in your SSH
+configuration makes it about a minute.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and

@@ -4056,11 +4056,12 @@ fn both_ends_of_a_data_connection_ask_for_signs_of_life() {
 
     // The ports of each connection, and which timer runs for so many hundredths
     // of a second.
+    let localhost = format!("{:08X}:", u32::from_ne_bytes([127, 0, 0, 1]));
     let connections = || {
         let connection = |line: &str| {
             let fields: Vec<_> = line.split_whitespace().collect();
             let hex = |text: &str| u64::from_str_radix(text, 16).ok();
-            let port = |address: &str| hex(address.rsplit_once(':')?.1);
+            let port = |address: &str| hex(address.strip_prefix(&localhost)?);
             let (kind, left) = fields.get(5)?.split_once(':')?;
             let established = fields[3] == "01";
             established.then_some((port(fields[1])?, port(fields[2])?, hex(kind)?, hex(left)?))
@@ -4074,7 +4075,7 @@ fn both_ends_of_a_data_connection_ask_for_signs_of_life() {
         let client = all.iter().find(|(_, to, ..)| *to == port).unwrap();
         let server = all.iter().find(|end| (end.0, end.1) == (port, client.0));
         let asks = |(_, _, kind, left): &(u64, u64, u64, u64)| *kind == 2 && *left <= 30 * 100;
-        if asks(client) && asks(server.unwrap()) {
+        if asks(client) && server.is_some_and(asks) {
             break;
         }
         // Something may still be on its way.
