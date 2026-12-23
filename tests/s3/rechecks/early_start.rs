@@ -1,0 +1,287 @@
+//! Downloads that begin while their source is still being listed.
+use super::*;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+/// A store with these objects, whose contents are their names, that lists `page`
+/// of them at a time.
+fn listed(keys: &[&str], page: usize) -> Store {
+    let store = Store::new();
+    for key in keys {
+        store.put(key, key.as_bytes(), &[]);
+    }
+    store.state.page.store(page, Ordering::Relaxed);
+    store
+}
+
+impl Store {
+    fn put(&self, key: &str, bytes: &[u8], metadata: &[(&str, &str)]) {
+        let metadata = metadata.iter();
+        let object = Stored {
+            bytes: bytes.to_vec(),
+            modified: START,
+            parts: false,
+            metadata: metadata
+                .map(|(name, value)| (format!("syq-{name}"), (*value).to_owned()))
+                .collect(),
+        };
+        let mut objects = self.state.objects.lock().unwrap();
+        objects.insert(key.to_owned(), object);
+    }
+    /// Let each page after the first come only once `ready` says so. It is told how
+    /// many keys come before the page.
+    fn hold(&self, ready: impl Fn(&State, usize) -> bool + Send + Sync + 'static) {
+        *self.state.later.lock().unwrap() = Some(Arc::new(ready));
+    }
+    /// The requests of the last copy.
+    fn log(&self) -> Vec<String> {
+        self.state.log.lock().unwrap().clone()
+    }
+    /// Check that `name` holds a file for each of `keys`, and nothing else.
+    fn holds(&self, name: &str, keys: &[&str]) {
+        fn walk(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => walk(&path, found),
+                    false => found.push(path),
+                }
+            }
+        }
+        let root = self.path(name);
+        let mut found = Vec::new();
+        walk(&root, &mut found);
+        found.sort();
+        let mut wanted: Vec<_> = keys.iter().map(|key| root.join(&key[2..])).collect();
+        wanted.sort();
+        assert_eq!(found, wanted, "{:?}", self.log());
+        for key in keys {
+            let contents = std::fs::read(root.join(&key[2..])).unwrap();
+            assert_eq!(contents, key.as_bytes(), "{key}");
+        }
+    }
+}
+
+const KEYS: [&str; 7] = ["d/a", "d/b", "d/c", "d/e/f", "d/g", "d/h/i", "d/j"];
+
+/// Whether all files among the first `count` keys are being read.
+fn read(state: &State, count: usize) -> bool {
+    let log = state.log.lock().unwrap().clone();
+    let objects = state.objects.lock().unwrap();
+    let files = objects.keys().take(count).filter(|key| !key.ends_with('/'));
+    let mut files = files.map(|key| format!("GET {key}"));
+    files.all(|read| log.contains(&read))
+}
+
+/// Each page is copied while the store still holds the next one back. That is so
+/// however the source is named, and for a copy that repeats an earlier one.
+#[test]
+fn a_download_copies_each_page_before_the_next_one_comes() {
+    for source in [&["d"][..], &["--src-dir=d"], &["--srcs-in=d"]] {
+        let store = listed(&KEYS, 3);
+        store.hold(read);
+        let at = if source == ["--srcs-in=d"] {
+            "--into"
+        } else {
+            "--as"
+        };
+        for out in ["one", "two"] {
+            let args = [&["--from", "s3://bucket"][..], source, &[at, out]].concat();
+            let counts = store.cp(&args);
+            assert_eq!(asked(&counts, "LIST"), 3, "{args:?}");
+            assert_eq!(asked(&counts, "GET"), KEYS.len(), "{args:?}");
+            store.holds(out, &KEYS);
+        }
+    }
+}
+
+/// So does one that goes on where an earlier one was interrupted.
+#[test]
+fn a_download_that_goes_on_copies_what_is_missing_from_the_first_page() {
+    let store = listed(&KEYS, 3);
+    let copy = || store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+    copy();
+    for key in ["b", "c", "j"] {
+        std::fs::remove_file(store.path("out").join(key)).unwrap();
+    }
+    store.hold(|state, _| {
+        let log = state.log.lock().unwrap();
+        ["GET d/b", "GET d/c"]
+            .iter()
+            .all(|read| log.iter().any(|entry| entry == read))
+    });
+    assert_eq!(asked(&copy(), "GET"), 3);
+    store.holds("out", &KEYS);
+}
+
+/// A name turns out to be an object's while what lies beneath it is listed, as
+/// where an earlier copy found a directory. None of that is copied.
+#[test]
+fn what_lies_beneath_an_object_that_is_copied_is_not() {
+    let store = listed(&KEYS, 3);
+    let copy = |out| store.cp(&["--from", "s3://bucket", "d", "--as", out]);
+    copy("one");
+    store.put("d", b"an object", &[]);
+    copy("two");
+    assert_eq!(std::fs::read(store.path("two")).unwrap(), b"an object");
+    assert!(!store.log().iter().any(|entry| entry.starts_with("GET d/")));
+}
+
+/// A key that no copy can place ends a download that has begun. What has been
+/// copied by then stays.
+#[test]
+fn a_name_that_no_file_can_have_ends_a_download_that_has_begun() {
+    for (key, problem) in [
+        ("d/x//y", "nonempty components"),
+        ("d/b/z", "file/directory collision"),
+    ] {
+        let store = listed(&[&KEYS[..], &[key]].concat(), 2);
+        let first = store.path("out/a");
+        store.hold(move |_, _| first.exists());
+        let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let text = output_text(&output);
+        assert!(!output.status.success(), "{key}: {text}");
+        assert!(text.contains(problem), "{key}: {text}");
+        assert_eq!(std::fs::read(store.path("out/a")).unwrap(), b"d/a", "{key}");
+        let left = std::fs::read_dir(store.path("out")).unwrap();
+        for entry in left {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.contains("syq"), "{key}: {name} is left over");
+        }
+    }
+}
+
+/// So does a listing that fails. The directories filled by then are finished: a
+/// new one is open to others as usual, unless its marker says otherwise.
+#[test]
+fn a_listing_that_fails_ends_a_download_that_has_begun() {
+    let store = listed(&["d/p/f", "d/q/", "d/q/f", "d/r/f", "d/s/f"], 2);
+    store.put("d/q/", b"", &PRIVATE);
+    let first = store.path("out/p/f");
+    store.hold(move |_, _| first.exists());
+    store.state.refuses.store(true, Ordering::Relaxed);
+    let output = store.run(&["--from", "s3://bucket", "d", "--as", "out"]);
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("AccessDenied"), "{text}");
+    let mode = |name| std::fs::metadata(store.path(name)).unwrap().mode() & 0o777;
+    assert_eq!(std::fs::read(store.path("out/p/f")).unwrap(), b"d/p/f");
+    assert_eq!(mode("out/p") & 0o700, 0o700);
+    assert_eq!(mode("out/p"), mode("out"));
+    if store.path("out/q").exists() {
+        assert_eq!(mode("out/q"), 0o700);
+    }
+    // The rest follows once that works.
+    store.state.refuses.store(false, Ordering::Relaxed);
+    store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+    store.holds("out", &["d/p/f", "d/q/f", "d/r/f", "d/s/f"]);
+}
+
+/// The metadata of a directory that only its owner may enter.
+const PRIVATE: [(&str, &str); 7] = [
+    ("format", "1"),
+    ("kind", "dir"),
+    ("mode", "448"),
+    ("uid", "0"),
+    ("gid", "0"),
+    ("mtime", "1700000000"),
+    ("mtime-nsec", "0"),
+];
+
+/// A directory whose marker comes on a later page is private from the start.
+#[test]
+fn a_directory_is_never_more_open_than_its_marker_on_a_later_page() {
+    let store = listed(&["d/a", "d/b", "d/c", "d/p/", "d/p/f", "d/p/g", "d/p/h"], 2);
+    store.put("d/p/", b"", &PRIVATE);
+    store.hold(read);
+    let directory = store.path("out/p");
+    let seen = std::thread::scope(|scope| {
+        let copy = scope.spawn(|| store.cp(&["--from", "s3://bucket", "d", "--as", "out"]));
+        let mut seen = std::collections::BTreeSet::new();
+        while !copy.is_finished() {
+            if let Ok(found) = std::fs::metadata(&directory) {
+                seen.insert(found.permissions().mode() & 0o777);
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+        copy.join().unwrap();
+        seen
+    });
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0o700]);
+    store.holds("out", &["d/a", "d/b", "d/c", "d/p/f", "d/p/g", "d/p/h"]);
+}
+
+/// Where a store lists in another order than bytes, a marker could come after
+/// what is in its directory. Then the copy waits for the whole listing.
+#[test]
+fn a_download_waits_for_a_listing_in_another_order() {
+    let store = Store::listing(true);
+    for key in KEYS {
+        store.put(key, key.as_bytes(), &[]);
+    }
+    store.state.page.store(3, Ordering::Relaxed);
+    store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+    store.holds("out", &KEYS);
+    let log = store.log();
+    let first = log.iter().position(|entry| entry.starts_with("GET"));
+    let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
+    assert!(last < first, "{log:?}");
+}
+
+/// A policy refuses the listings of directories that take the place of one of
+/// everything. That starts over, and nothing is copied or counted twice.
+#[test]
+fn a_listing_that_starts_over_copies_nothing_twice() {
+    let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
+    let keys: Vec<_> = ["d/a".into(), "d/b".into()]
+        .into_iter()
+        .chain(directories)
+        .collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let store = listed(&keys, 0);
+    *store.state.only.lock().unwrap() = Some("d/");
+    let some = "--where=src.name = 'a' or src.path glob '**/e0?/79'";
+    let counts = store.cp(&["--from", "s3://bucket", "d", some, "--as", "out"]);
+    let log = store.log();
+    let apart = log.iter().any(|entry| entry.starts_with("LIST d/e"));
+    assert!(apart, "not by directory: {log:?}");
+    let copied: Vec<_> = (0..10).map(|d| format!("d/e{d:02}/79")).collect();
+    let copied: Vec<_> = copied.iter().map(String::as_str).chain(["d/a"]).collect();
+    assert_eq!(asked(&counts, "GET"), copied.len());
+    store.holds("out", &copied);
+    let said = store.said.lock().unwrap().clone();
+    assert!(said.contains("3,191"), "{said}");
+}
+
+/// Pages after the first count against a limit that the user sets.
+#[test]
+fn a_request_limit_holds_for_a_listing_beside_copies() {
+    let store = listed(&KEYS, 2);
+    store.state.slow.store(20, Ordering::Relaxed);
+    let limit = "--resource-limits=s3-requests=2";
+    let args = ["--from", "s3://bucket", "--srcs-in", ".", "--into", "out"];
+    store.cp(&[&args[..], &[limit]].concat());
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 2);
+    let log = store.log();
+    let first = log.iter().position(|entry| entry.starts_with("GET"));
+    let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
+    assert!(first < last, "{log:?}");
+}
+
+/// Pruning needs the whole plan, several sources are all looked up first, and a
+/// preview begins nothing.
+#[test]
+fn other_downloads_list_everything_first() {
+    for options in [&["--prune"][..], &["other"], &["--dry-run"]] {
+        let store = listed(&[&KEYS[..], &["other/k"]].concat(), 3);
+        let args = [
+            &["--from", "s3://bucket", "d"][..],
+            options,
+            &["--into", "out"],
+        ];
+        store.cp(&args.concat());
+        let log = store.log();
+        let first = log.iter().position(|entry| entry.starts_with("GET"));
+        let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
+        assert!(first.is_none() || last < first, "{options:?} {log:?}");
+    }
+}

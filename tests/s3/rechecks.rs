@@ -3,6 +3,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::{atomic::AtomicI64, Mutex};
 
+#[path = "rechecks/early_start.rs"]
+mod early_start;
+
 #[derive(Clone)]
 struct Stored {
     bytes: Vec<u8>,
@@ -53,7 +56,18 @@ struct State {
     unlisted_key: Mutex<Option<&'static str>>,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
+    /// The most keys on a page, unless it is 0.
+    page: AtomicUsize,
+    /// When a page may come that starts after so many keys, and whether it is
+    /// refused then.
+    later: Mutex<Option<Arc<Later>>>,
+    refuses: AtomicBool,
+    /// Refuse to list a narrower prefix than this, but not to name what is
+    /// directly in it.
+    only: Mutex<Option<&'static str>>,
 }
+
+type Later = dyn Fn(&State, usize) -> bool + Send + Sync;
 
 /// A small service that stores what it is sent.
 struct Store {
@@ -161,6 +175,18 @@ fn respond(
         i64::MIN => (START, ("X-No-Date".to_owned(), String::new())),
         now => (now, ("Date".to_owned(), http_date(now))),
     };
+    let later = state.later.lock().unwrap().clone();
+    if let (Some(later), Some(from)) = (later, query.get("continuation-token")) {
+        let from = from.parse().unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !later(state, from) && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if state.refuses.load(Ordering::Relaxed) || !later(state, from) {
+            let text = b"<Error><Code>AccessDenied</Code></Error>";
+            return reply(socket, 403, &[date], text, false);
+        }
+    }
     let mut objects = state.objects.lock().unwrap();
     let list = query.contains_key("list-type");
     let copied = headers.get("x-amz-copy-source");
@@ -208,6 +234,15 @@ fn respond(
                 // No test has a thousand directories.
                 false => 100_000,
             };
+            let most = match state.page.load(Ordering::Relaxed) {
+                0 => most,
+                page => most.min(page),
+            };
+            let only = *state.only.lock().unwrap();
+            if only.is_some_and(|only| only != prefix) {
+                let text = b"<Error><Code>AccessDenied</Code></Error>";
+                return reply(socket, 403, &[date], text, false);
+            }
             let hidden = *state.unlisted_key.lock().unwrap();
             let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
             let mut keys: Vec<_> = objects.keys().filter(listed).collect();
@@ -358,6 +393,10 @@ impl Store {
             empty_token: AtomicBool::new(false),
             unlisted_key: Mutex::default(),
             then: Mutex::default(),
+            page: AtomicUsize::new(0),
+            later: Mutex::default(),
+            refuses: AtomicBool::new(false),
+            only: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());

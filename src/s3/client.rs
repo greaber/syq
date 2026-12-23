@@ -1522,16 +1522,23 @@ impl ListingObjects {
             Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
-    /// Where these objects are, once sorted.
-    fn places(&self, store: &impl Store, prefix: &str) -> Option<Expected> {
+    /// Where these objects are, once sorted, and those with the keys `taken`.
+    fn places(&self, taken: &[String], store: &impl Store, prefix: &str) -> Option<Expected> {
         let count = match self {
             Self::Plain(objects) => objects.len(),
             Self::Timed(objects) => objects.len(),
         };
-        Expected::new(store, prefix, count, |at| match self {
-            Self::Plain(objects) => &objects[at].0,
-            Self::Timed(objects) => &objects[at].0,
-        })
+        let key = |at: usize| match self {
+            Self::Plain(objects) => objects[at].0.as_str(),
+            Self::Timed(objects) => objects[at].0.as_str(),
+        };
+        if taken.is_empty() {
+            return Expected::new(store, prefix, count, key);
+        }
+        let taken = taken.iter().map(String::as_str);
+        let mut keys: Vec<_> = (0..count).map(key).chain(taken).collect();
+        keys.sort_unstable();
+        Expected::new(store, prefix, keys.len(), |at| keys[at])
     }
 }
 impl Listing {
@@ -1628,7 +1635,19 @@ pub(super) struct ListOptions<'a> {
     /// last page has to show that it is the last beyond doubt
     /// ([`super::listing::engine::Page::ensure_decided`]).
     pub decided: bool,
+    /// Given each object as its page arrives, if more pages follow the first.
+    /// The listing then returns only the others.
+    ///
+    /// A directory's marker comes before anything in the directory. So this gets
+    /// nothing from a store whose listings are divided otherwise than by
+    /// directory, nor anything more once a page is out of order.
+    pub each: Option<&'a mut Each<'a>>,
+    /// The request limit that pages count against once more follow, as copies
+    /// can begin then.
+    pub beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
 }
+/// What takes the objects of a listing as they arrive.
+pub(super) type Each<'a> = dyn FnMut(&super::listing::engine::Entry) -> Result<()> + Send + 'a;
 
 /// Delimiter requests a filtered listing may spend looking past a first page
 /// in which every object is in an ignored directory. Deep chains must not
@@ -1658,6 +1677,8 @@ pub(super) async fn list_limited(
         again,
         beside,
         decided,
+        each,
+        beside_copies,
     } = options;
     use super::listing::{
         self,
@@ -1685,7 +1706,33 @@ pub(super) async fn list_limited(
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+        beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
+        /// Whether copies begin once a page shows that more follow.
+        copies_begin: bool,
         decided: bool,
+        /// Whether a page has shown that more follow, and whether one was out of
+        /// order.
+        goes_on: AtomicBool,
+        disordered: AtomicBool,
+    }
+    impl Checked<'_> {
+        fn note(&self, page: &Page) {
+            if page.next.is_some() {
+                self.goes_on.store(true, Relaxed);
+            }
+            if !page.entries.is_sorted_by(|a, b| a.key < b.key) {
+                self.disordered.store(true, Relaxed);
+            }
+        }
+        fn goes_on_in_order(&self) -> bool {
+            self.goes_on.load(Relaxed) && !self.disordered.load(Relaxed)
+        }
+        /// The request limit that a page counts against, if any.
+        fn limit(&self) -> Option<&std::sync::Arc<super::tuning::Budget>> {
+            let beside_copies = self.beside_copies;
+            self.requests
+                .or_else(|| beside_copies.filter(|_| self.goes_on.load(Relaxed)))
+        }
     }
     impl Store for Checked<'_> {
         fn ordered(&self) -> bool {
@@ -1708,6 +1755,7 @@ pub(super) async fn list_limited(
             // A retry or fallback starts a new listing.
             if prefix == self.root && !delimiter && token.is_none() && start_after.is_none() {
                 if let Some(page) = self.first.lock().unwrap().take() {
+                    self.note(&page);
                     return Ok(page);
                 }
             }
@@ -1716,7 +1764,13 @@ pub(super) async fn list_limited(
                 None => None,
             };
             let page = self.inner.page(prefix, delimiter, token, start_after);
-            let page = match self.requests {
+            let page = async {
+                match self.copies_begin && self.goes_on.load(Relaxed) {
+                    true => transport::apart(page).await,
+                    false => page.await,
+                }
+            };
+            let page = match self.limit() {
                 Some(requests) => requests.acquire().await.run(page).await,
                 None => page.await,
             };
@@ -1729,6 +1783,7 @@ pub(super) async fn list_limited(
                 if self.decided && !delimiter {
                     page.ensure_decided()?;
                 }
+                self.note(&page);
                 Ok(page)
             })
         }
@@ -1737,19 +1792,29 @@ pub(super) async fn list_limited(
     // all there is has no use for this.
     let goes_on = first.as_ref().is_none_or(|page| page.next.is_some());
     let mut places = seen.filter(|_| matcher.is_none() && goes_on);
+    // A listing in parts can reach what is in a directory before its marker.
+    let divides = listing::lists_in_byte_order(endpoint, bucket);
+    let mut each = each.filter(|_| listing::lists_in_key_order(bucket) && !divides);
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
             bucket: bucket.into(),
-            divides: listing::lists_in_byte_order(endpoint, bucket),
+            divides,
         },
         root: prefix,
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
         slots,
         requests,
+        beside_copies,
+        copies_begin: each.is_some(),
         decided,
+        goes_on: AtomicBool::new(false),
+        disordered: AtomicBool::new(false),
     };
+    // The keys that `each` got, for as long as they matter, and how many it got
+    // that are not in a directory below the prefix.
+    let (mut taken, mut any, mut direct): (Vec<String>, _, _) = (Vec::new(), false, 0);
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
         prefix,
@@ -1812,7 +1877,7 @@ pub(super) async fn list_limited(
                 Ok(None) => {
                     objects.sort();
                     if let Some(seen) = places {
-                        seen.found(prefix, objects.places(&store, prefix));
+                        seen.found(prefix, objects.places(&[], &store, prefix));
                     }
                     return Ok(Listing {
                         found: !objects.is_empty(),
@@ -1837,6 +1902,9 @@ pub(super) async fn list_limited(
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
+        // A listing that starts over shows again what was taken.
+        taken.sort_unstable();
+        let before = taken.len();
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
@@ -1857,13 +1925,31 @@ pub(super) async fn list_limited(
                         if let Some(seen) = seen {
                             seen.listed(&entry);
                         }
-                        objects.push(entry.key, entry.size, entry.last_modified);
+                        if taken[..before].binary_search(&entry.key).is_ok() {
+                            return Ok(());
+                        }
+                        match each.as_mut().filter(|_| store.goes_on_in_order()) {
+                            Some(each) => {
+                                each(&entry)?;
+                                any = true;
+                                direct += usize::from(!entry.key[prefix.len()..].contains('/'));
+                                match direct > engine::split::PAGE {
+                                    true => taken.clear(),
+                                    false => taken.push(entry.key),
+                                }
+                            }
+                            None => objects.push(entry.key, entry.size, entry.last_modified),
+                        }
                     }
                 }
                 Ok(())
             },
         )
         .await;
+        // A prefix with more objects than a page shows beside its directories is
+        // not listed by directory, now or later. So where these were matters to
+        // nobody, and there is no other way to list it.
+        let forgotten = any && taken.is_empty();
         match outcome {
             Ok(pruned) => {
                 for child in pruned {
@@ -1875,13 +1961,13 @@ pub(super) async fn list_limited(
                 // which concurrent subtrees complete.
                 objects.sort();
                 if let Some(seen) = places {
-                    let places = objects.places(&store, prefix);
+                    let places = objects.places(&taken, &store, prefix);
                     // Where a policy refuses such requests, they are no use.
                     let refused = store.discovery_denied.load(Relaxed);
                     seen.found(prefix, places.filter(|_| !refused));
                 }
                 return Ok(Listing {
-                    found: !objects.is_empty() || excluded > 0,
+                    found: !objects.is_empty() || any || excluded > 0,
                     objects,
                     excluded,
                 });
@@ -1889,7 +1975,12 @@ pub(super) async fn list_limited(
             // Exact-prefix IAM policies can permit the original LIST while
             // denying discovery or child prefixes. No caller has consumed the
             // plan yet.
-            Err(error) if !fallback && store.discovery_denied.load(Relaxed) && denied(&error) => {
+            Err(error)
+                if !fallback
+                    && !forgotten
+                    && store.discovery_denied.load(Relaxed)
+                    && denied(&error) =>
+            {
                 fallback = true;
                 forget();
             }

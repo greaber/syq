@@ -91,17 +91,40 @@ fn client(mut config: rustls::ClientConfig, short_of_memory: bool) -> SharedHttp
     tcp.set_nodelay(true);
     // The TLS connector handles both kinds of addresses.
     tcp.enforce_http(false);
-    let client = legacy::Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .build(Connect {
-            connector: HttpsConnector::from((tcp, config)),
-            short_of_memory,
-        });
-    SharedHttpClient::new(Transport(client))
+    let connect = Connect {
+        connector: HttpsConnector::from((tcp, config)),
+        short_of_memory,
+    };
+    let pool = || {
+        legacy::Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .build(connect.clone())
+    };
+    SharedHttpClient::new(Transport {
+        usual: pool(),
+        apart: pool(),
+    })
 }
 
+tokio::task_local! {
+    /// Present while the current task makes a request [`apart`].
+    static APART: ();
+}
+
+/// Make `request` on a connection that only such requests use. A page of a
+/// listing takes several round trips on a connection that has moved nothing but
+/// small objects, and copies beside the listing would leave it no other.
+pub(in crate::s3) fn apart<F: Future>(request: F) -> impl Future<Output = F::Output> {
+    APART.scope((), request)
+}
+
+/// The connections that are open, those for requests made [`apart`] by
+/// themselves.
 #[derive(Clone, Debug)]
-struct Transport(legacy::Client<Connect, SdkBody>);
+struct Transport {
+    usual: legacy::Client<Connect, SdkBody>,
+    apart: legacy::Client<Connect, SdkBody>,
+}
 impl HttpClient for Transport {
     fn http_connector(
         &self,
@@ -123,7 +146,11 @@ impl HttpConnector for Transport {
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             capture.set_connection_retriever(move || metadata(&connection));
         }
-        let response = self.0.request(request);
+        let pool = match APART.try_with(|()| ()) {
+            Ok(()) => &self.apart,
+            Err(_) => &self.usual,
+        };
+        let response = pool.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
             HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
