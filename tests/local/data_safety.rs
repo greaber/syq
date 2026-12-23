@@ -215,6 +215,258 @@ fn prune_protects_an_exact_source_beneath_another_sources_destination() {
     assert!(!t.path("backup/other").exists());
 }
 
+/// Each `(directory, place)` to bind-mount, arguments for syq, and a path in
+/// the destination.
+#[cfg(target_os = "linux")]
+type MountedCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
+
+/// Run syq in `t` with each `(directory, place)` bind-mounted, in a mount
+/// namespace of its own that ends with it. None where this account may not
+/// mount in one, except on GitHub, whose workflows allow it.
+#[cfg(target_os = "linux")]
+fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
+    let run = |mounts: &[(&str, &str)], command: &[&str]| {
+        let mut unshare = Command::new("unshare");
+        unshare
+            .args(["--user", "--map-root-user", "--mount"])
+            .args(["--propagation", "private", "sh", "-euc"])
+            .arg("while [ \"$1\" != -- ]; do mount --bind \"$1\" \"$2\"; shift 2; done; shift; exec \"$@\"")
+            .arg("sh");
+        for (directory, place) in mounts {
+            unshare.args([directory, place]);
+        }
+        unshare.arg("--").args(command).current_dir(t.path(""));
+        unshare.run()
+    };
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    let allowed = ALLOWED.get_or_init(|| {
+        let probe = run(&[(".", ".")], &["true"]);
+        let allowed = probe.as_ref().is_ok_and(|out| out.status.success());
+        assert!(
+            allowed || std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI must allow mounts in a user namespace (kernel.apparmor_restrict_unprivileged_userns=0): {probe:?}"
+        );
+        if !allowed {
+            eprintln!("skipping bind mounts: not allowed here: {probe:?}");
+        }
+        allowed
+    });
+    if !allowed {
+        return None;
+    }
+    Some(run(mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat()).unwrap())
+}
+
+/// A second mount gives a source directory a path in the destination that its
+/// own path and parents do not show. Pruning there would delete the source.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
+    let whole: &[&str] = &["--srcs-in", "src", "--into", "dst"];
+    // What is mounted where, what is copied, and where the source shows.
+    let cases: &[MountedCase] = &[
+        (&[("src", "dst/m")], whole, "dst/m"),
+        // Only a part of the source, or what holds the source.
+        (&[("src/sub", "dst/m")], whole, "dst/m"),
+        (
+            &[("above", "dst/m")],
+            &["--srcs-in", "above/src", "--into", "dst"],
+            "dst/m/src",
+        ),
+        // The source lies in the destination, and its name is the mount.
+        (
+            &[("dst/real", "view")],
+            &["--srcs-in", "view", "--into", "dst"],
+            "dst/real",
+        ),
+        // As there, with nothing in the source but itself to delete.
+        (
+            &[("dst/empty", "view")],
+            &["--srcs-in", "view", "--into", "dst"],
+            "dst/empty",
+        ),
+        // The destination itself is a part of the source.
+        (&[("src/sub", "dst")], whole, "dst"),
+        // Another source directory lies where the copy of `sub` goes.
+        (&[("src/other", "dst/sub")], whole, "dst/sub"),
+        // One directory is mounted in both.
+        (
+            &[("above", "src/other"), ("above", "dst/m")],
+            whole,
+            "dst/m",
+        ),
+        // The directory of a file named as a source, beside another source.
+        (
+            &[("above", "dst/src/m")],
+            &["src", "above/named", "--into", "dst"],
+            "dst/src/m",
+        ),
+    ];
+    for (mounts, copied, shown) in cases {
+        for options in [
+            &["cp", "--prune"][..],
+            &["cp", "--prune-before"],
+            &["cp", "--prune", "-n"],
+        ] {
+            let t = Tmp::new();
+            // `src/sub/file` and `src/other/file` are where a copy of another
+            // source file lands when its directory is mounted in the destination.
+            let sources = [
+                "src/file",
+                "src/sub/file",
+                "src/sub/only",
+                "src/sub/deep/file",
+                "src/other/file",
+                "src/other/unmatched",
+                "above/named",
+                "above/src/file",
+                "dst/real/file",
+            ];
+            for path in sources {
+                write(&t.path(path), path.as_bytes());
+            }
+            write(&t.path("dst/extra"), b"extra");
+            for directory in ["view", "dst/empty", "dst/m", "dst/sub", "dst/src/m"] {
+                fs::create_dir_all(t.path(directory)).unwrap();
+            }
+            let args = [options, copied].concat();
+            let Some(out) = syq_with_mounts(&t, mounts, &args) else {
+                return;
+            };
+            // Pruning first finds this before the copy has written anything.
+            let before = options.contains(&"--prune-before");
+            let status = if before { 1 } else { 23 };
+            assert_eq!(
+                out.status.code(),
+                Some(status),
+                "{mounts:?} {args:?}: {out:?}"
+            );
+            let message = format!("the copy also reads from {shown:?}");
+            assert!(
+                stderr_of(&out).contains(&message),
+                "{mounts:?} {args:?}: {out:?}"
+            );
+            for path in sources {
+                // Copying first can write into the source through its mount.
+                if before || options.contains(&"-n") {
+                    assert_eq!(read(&t.path(path)), path.as_bytes(), "{mounts:?} {args:?}");
+                }
+                assert!(t.path(path).exists(), "{path}: {mounts:?} {args:?}");
+            }
+            assert!(
+                !before || !t.path("dst/file").exists(),
+                "{mounts:?} {args:?}"
+            );
+            assert!(t.path("dst/empty").is_dir(), "{mounts:?} {args:?}");
+            assert_eq!(read(&t.path("dst/extra")), b"extra", "{mounts:?} {args:?}");
+        }
+    }
+}
+
+/// `syq rsync` prunes the same way, here in one source's copy inside another's.
+#[cfg(target_os = "linux")]
+#[test]
+fn rsync_delete_refuses_a_mounted_source_in_a_nested_copy() {
+    let t = Tmp::new();
+    for path in ["src/sub/file", "named/file", "dst/named/extra", "dst/extra"] {
+        write(&t.path(path), path.as_bytes());
+    }
+    fs::create_dir(t.path("dst/named/m")).unwrap();
+    let args = ["rsync", "-a", "--delete", "named", "src/", "dst/"];
+    let Some(out) = syq_with_mounts(&t, &[("src/sub", "dst/named/m")], &args) else {
+        return;
+    };
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert!(
+        stderr_of(&out).contains("the copy also reads from \"dst/named/m\""),
+        "{out:?}"
+    );
+    for path in ["src/sub/file", "dst/named/extra", "dst/extra"] {
+        assert_eq!(read(&t.path(path)), path.as_bytes(), "{path}");
+    }
+}
+
+/// Two paths on one SSH host can overlap through a mount as local ones can.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_refuses_a_mounted_source_when_both_paths_are_on_one_ssh_host() {
+    let t = Tmp::new();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\nshift\nHOME=\"${0%/*}/remote-home\" exec /bin/sh -c \"$1\"\n",
+    );
+    write(&t.path("src/sub/file"), b"source");
+    write(&t.path("dst/extra"), b"extra");
+    for directory in ["dst/m", "remote-home"] {
+        fs::create_dir_all(t.path(directory)).unwrap();
+    }
+    let args = [
+        "cp",
+        "--prune",
+        "--no-tcp",
+        "--rsh",
+        &t.s("rsh"),
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+        "--from",
+        "host",
+        "--srcs-in",
+        &t.s("src"),
+        "--to",
+        "host",
+        "--into",
+        &t.s("dst"),
+    ];
+    let Some(out) = syq_with_mounts(&t, &[("src", "dst/m")], &args) else {
+        return;
+    };
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert!(
+        stderr_of(&out).contains(&format!("the copy also reads from {:?}", t.s("dst/m"))),
+        "{out:?}"
+    );
+    assert_eq!(read(&t.path("src/sub/file")), b"source");
+    assert_eq!(read(&t.path("dst/sub/file")), b"source");
+    assert_eq!(read(&t.path("dst/extra")), b"extra");
+}
+
+/// A mount of the source in the destination does not stop a prune that
+/// deletes nothing there, nor does an ignored one that holds the destination.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_deletes_beside_a_mounted_source() {
+    let cases: &[MountedCase] = &[
+        (&[("src/sub", "dst/sub")], &[], "dst"),
+        (&[("src", "dst/m")], &["--ignore", "m"], "dst"),
+        (
+            &[("disk", "src/disk")],
+            &["--ignore", "disk"],
+            "disk/backup",
+        ),
+    ];
+    for (mounts, options, destination) in cases {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        write(&t.path("src/sub/file"), b"nested");
+        for directory in ["src/disk", "dst/sub", "dst/m", "disk/backup"] {
+            fs::create_dir_all(t.path(directory)).unwrap();
+        }
+        let extra = t.path(destination).join("extra");
+        write(&extra, b"extra");
+        let copied = ["cp", "--prune", "--srcs-in", "src", "--into", destination];
+        let args = [&copied, *options].concat();
+        let Some(out) = syq_with_mounts(&t, mounts, &args) else {
+            return;
+        };
+        assert_output_ok(&out);
+        assert!(!extra.exists(), "{mounts:?}: {out:?}");
+        assert_eq!(read(&t.path("src/file")), b"file");
+        assert_eq!(read(&t.path("src/sub/file")), b"nested");
+        assert_eq!(read(&t.path(destination).join("file")), b"file");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn prune_rechecks_names_after_destination_permissions_are_repaired() {

@@ -138,8 +138,12 @@ pub(super) fn serve(
         "PUT" => {
             let length: usize = headers["content-length"].parse().unwrap();
             let mut body = vec![0; length];
-            socket.read_exact(&mut body).unwrap();
+            let received = socket.read_exact(&mut body);
             if case == "from-server-hold" {
+                // The copy can be killed while it sends another upload.
+                if received.is_err() {
+                    return;
+                }
                 // Say an upload is in flight, and keep it there.
                 gate.0.store(true, Ordering::Release);
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -148,6 +152,7 @@ pub(super) fn serve(
                 }
                 return;
             }
+            received.unwrap();
             // A key ending in a slash marks a directory.
             if let Some(name) = path.rsplit('/').next().filter(|name| !name.is_empty()) {
                 std::fs::write(directory.join(name), body).unwrap();
@@ -159,8 +164,9 @@ pub(super) fn serve(
 }
 
 struct Lab {
-    temp: tempfile::TempDir,
+    // Ends first, as it keeps a log in the directory.
     server: Server,
+    temp: tempfile::TempDir,
 }
 
 impl Lab {
