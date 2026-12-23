@@ -16,6 +16,7 @@ pub(super) const PARTS_IN_PROGRESS: usize = 256;
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 
 const LOCAL_PART: u64 = 64 << 20;
+const TIGRIS_PART: u64 = 16 << 20;
 const LOCAL_WORKERS: usize = 4;
 // Stay within the same bound as the parallel writer (8 MiB in active
 // batches, or 16 MiB in direct buffers, plus the queue and SDK buffers).
@@ -201,6 +202,11 @@ impl RangeHasher {
     }
 }
 
+/// With smaller parts, an object of this size would have more than S3 allows.
+fn least_part(size: u64) -> u64 {
+    size.div_ceil(10_000).next_multiple_of(1 << 20)
+}
+
 impl Engine {
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
@@ -214,10 +220,18 @@ impl Engine {
         self.plan_batch(sizes, listed, 0)
     }
 
-    /// If either small batch needs the whole-batch allowance, plan its
-    /// workers before deleting and reserve room for the DELETE connections.
-    /// Check against the descriptors open now, including the ones held by
-    /// preparation. A count that already fails must not trigger deletions.
+    /// Plan the workers of a small batch with a fixed count before deleting. A
+    /// count that fails must not trigger deletions, nor may one fail afterwards
+    /// because their connections are still open. Check against the descriptors
+    /// open now, including the ones held by preparation.
+    ///
+    /// If either small batch needs the whole-batch allowance, also reserve room
+    /// for the DELETE connections. Otherwise there is room for them beside the
+    /// workers' three other descriptors each, as long as they take no more than
+    /// a quarter of the free ones. Deletions keep to that, or to the ten they may
+    /// always have, unless the user fixed the number of requests. Then reserve
+    /// room for those connections that are more than the workers can take over.
+    ///
     /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(
         &self,
@@ -241,12 +255,19 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
-            return self
-                .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
-                .map(Some);
+        if largest > SMALL_UPLOAD {
+            return Ok(None);
         }
-        Ok(None)
+        let limit = crate::deletion::Concurrency::s3(&self.args);
+        let reserve = if workers > tuning::small_object_capacity(largest)? {
+            deletes
+        } else if limit.automatic {
+            0
+        } else {
+            deletes.min(limit.maximum).saturating_sub(workers)
+        };
+        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
+            .map(Some)
     }
 
     fn plan_batch(
@@ -552,12 +573,12 @@ impl Engine {
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
-                Route::Download if self.tuning.tigris() => 16 * 1024 * 1024,
+                Route::Download if self.tuning.tigris() => TIGRIS_PART,
                 Route::Download if size > tuning::DOWNLOAD_PART => self.tuning.download_part(),
                 Route::Download => tuning::DOWNLOAD_PART,
             }
         };
-        seed.max(size.div_ceil(10_000).next_multiple_of(1024 * 1024))
+        seed.max(least_part(size))
     }
 
     /// Only a lone object needs to fill the path by itself. Keep existing
@@ -593,18 +614,17 @@ impl Engine {
             })
     }
 
-    /// The HEAD needed for recovery can change the latency estimate. Keep
-    /// the original plan outside the window where balancing changes it. The
-    /// rest of a batch, which may have changed, only divides parts further.
+    /// Whether a download that is `planned` with parts of this size can go on
+    /// with parts of the `saved` size. Of the sizes that syq chooses, any will
+    /// do: the rest of a batch changes how far parts are divided, and a nearby
+    /// endpoint, which gets larger parts, can seem farther away in another run.
     pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
+        let least = least_part(size).max(tuning::MIN_DOWNLOAD_PART);
+        let balanced = self.balanced_part(size).unwrap_or(least);
+        let others = [LOCAL_PART, TIGRIS_PART, least, balanced];
+        let chosen = |part| tuning::automatic_download_part(part) || others.contains(&part);
         saved == planned
-            || (self.options.automatic_part_size
-                && [planned, saved].map(tuning::automatic_download_part) == [true; 2])
-            || self.balanced_part(size).is_some_and(|balanced| {
-                (saved == balanced || planned == balanced)
-                    && (tuning::automatic_download_part(saved)
-                        || [16 << 20, LOCAL_PART, balanced].contains(&saved))
-            })
+            || (self.options.automatic_part_size && [planned, saved].map(chosen) == [true; 2])
     }
 
     // On a distant path, halve the round trips for large downloads, leaving

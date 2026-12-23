@@ -1,5 +1,10 @@
 use super::*;
-use crate::s3::authorization::Unsigned;
+use crate::s3::{
+    authorization::{Unsigned, EXCHANGE_REQUESTS},
+    tuning::{small_object_capacity, Budget},
+};
+use futures_util::future::Either;
+use tokio::sync::mpsc;
 
 /// An existence check for each of `keys`, the plan in order, except those
 /// `known` already reports absent.
@@ -13,28 +18,20 @@ pub(super) fn upload_checks<'a>(
 }
 
 impl Engine {
-    pub(super) async fn authorize_requests(&self, mut requests: Vec<Unsigned>) -> Result<()> {
-        let Some(authorization) = &self.authorization else {
-            return Ok(());
-        };
-        for request in &mut requests {
-            // Use the same canonical fields as the executing HTTP transport.
-            // Content headers still travel with metadata updates, but are not
-            // part of this authorization lookup key.
-            request
-                .headers
-                .retain(|name, _| crate::s3::authorization::signed_header(name, &request.method));
-            let headers = self
-                .options
-                .headers_for(&request.method, request.query.keys().map(String::as_str));
-            for super::super::Header(name, value) in headers {
-                if crate::s3::authorization::signed_header(name, &request.method) {
-                    request.headers.insert(name.clone(), value.clone());
-                }
-            }
+    pub(super) async fn authorize_requests(&self, requests: Vec<Unsigned>) -> Result<()> {
+        match &self.authorization {
+            Some(authorization) => authorization.prepare(&self.options, requests).await,
+            None => Ok(()),
         }
-        let authorization = authorization.clone();
-        tokio::task::spawn_blocking(move || authorization.authorize(requests)).await?
+    }
+    /// Fails if nothing more can be signed for, because the copy has been
+    /// cancelled or its authorization has expired.
+    fn check_signing(&self) -> Result<()> {
+        self.check_cancelled()?;
+        match &self.authorization {
+            Some(authorization) => authorization.check_expiry(),
+            None => Ok(()),
+        }
     }
     pub(super) async fn finish_authorization(&self) -> Result<()> {
         let Some(authorization) = &self.authorization else {
@@ -51,8 +48,7 @@ impl Engine {
         if self.authorization.is_none() {
             return Ok(());
         }
-        let limit = crate::s3::authorization::EXCHANGE_REQUESTS;
-        for exchange in crate::s3::authorization::exchanges(requests, limit) {
+        for exchange in crate::s3::authorization::exchanges(requests, EXCHANGE_REQUESTS) {
             self.check_cancelled()?;
             self.authorize_requests(exchange).await?;
         }
@@ -147,46 +143,178 @@ impl Engine {
         }
         requests
     }
-    pub(super) async fn authorize_downloads(&self, jobs: &mut [Download]) -> Result<()> {
-        if self.authorization.is_none() {
-            return Ok(());
-        }
-        self.authorize_requests(
-            jobs.iter()
-                .map(|job| {
-                    let head = Unsigned::new("HEAD", &job.key);
-                    match &self.options.source_version {
-                        Some(version) => head.query("versionId", version),
-                        None => head,
-                    }
-                })
-                .collect(),
+    /// Whether a download that another machine signs may copy objects while it
+    /// looks others up. Then both have requests of their own in flight, and hold
+    /// connections and files. So it looks all of them up first where the user
+    /// limits requests or objects, which covers both, and where few files can
+    /// be open. Large objects would also hold lookups up within a limit that
+    /// both share, and with them the moment when the signing machine may
+    /// disconnect. Pruning before the copy waits for all of them as well: what
+    /// fails until then deletes nothing.
+    pub(super) fn copies_during_lookups(&self) -> bool {
+        // The usual ceilings of downloads in parts, on requests and on files,
+        // take half of the files that this leaves room for.
+        const ROOM: usize = 256;
+        self.authorization.is_some()
+            && !self.args.copy_policy.prune_before
+            && self.request_limits() == (None, None)
+            && self.object_limit().is_none()
+            && small_object_capacity(1).is_ok_and(|room| room >= ROOM)
+    }
+    /// The number of requests that the user fixed, and the most they allow.
+    fn request_limits(&self) -> (Option<usize>, Option<usize>) {
+        let transfer = &self.args.transfer;
+        let limits = transfer.resource_limits.as_ref();
+        (
+            transfer.tuning_options.and_then(|t| t.s3_requests),
+            limits.and_then(|limits| limits.s3_requests),
         )
-        .await?;
-        let objects = stream::iter(jobs.iter().enumerate())
-            .map(|(index, job)| async move {
+    }
+    /// Looks up the objects of `jobs`, has the GET of each signed, and sends
+    /// each on as `ready` to be copied, in order. Where the bucket has
+    /// versions, that GET names the one that was looked up.
+    ///
+    /// Lookups run ahead of signing. Whatever they have found when one exchange
+    /// with the signing machine ends goes into the next, so signing waits for no
+    /// more than the exchange under way however many objects there are. An
+    /// object that cannot be looked up is reported as failed, and not signed
+    /// for. An error means that the rest could not be signed. Once copying has
+    /// stopped, this stops too, and leaves the authorization unfinished.
+    pub(super) async fn authorize_downloads(
+        self: &Arc<Self>,
+        jobs: Vec<Download>,
+        ready: mpsc::Sender<Download>,
+    ) -> Result<()> {
+        type LookedUp = (Download, Result<()>);
+        let (fixed, ceiling) = self.request_limits();
+        let requests = Budget::new(fixed, ceiling).retries(self.options.retries);
+        requests.configure_lookups(self.tuning.far());
+        let requests = Arc::new(requests);
+        // Each step ends when the one after it has.
+        let (known, mut to_look_up) = mpsc::unbounded_channel::<Download>();
+        let (found, looked_up) = mpsc::unbounded_channel::<LookedUp>();
+        let signing_lookups = async {
+            let known = known;
+            let mut jobs = jobs.into_iter();
+            loop {
+                let group: Vec<_> = jobs.by_ref().take(EXCHANGE_REQUESTS).collect();
+                if group.is_empty() {
+                    break;
+                }
                 self.check_cancelled()?;
-                let object = self
-                    .source_head(&job.key, false)
-                    .await?
-                    .map(|(object, _)| object)
-                    .context("S3 source disappeared during authorization")?;
-                Ok::<_, anyhow::Error>((index, object))
-            })
-            .buffer_unordered(self.options.concurrency.max(1))
-            .collect::<Vec<_>>()
-            .await;
-        let mut requests = Vec::with_capacity(jobs.len());
-        for object in objects {
-            let (index, object) = object?;
-            let mut request = Unsigned::new("GET", &object.key);
-            if let Some(version) = &object.version {
-                request = request.query("versionId", version);
+                self.authorize_requests(self.lookups_of(&group)).await?;
+                if group.into_iter().any(|job| known.send(job).is_err()) {
+                    break;
+                }
             }
-            requests.push(request);
-            jobs[index].source_object = Some(Box::new(object));
+            Ok::<_, anyhow::Error>(())
+        };
+        let looking_up = async {
+            let found = found;
+            let jobs = stream::poll_fn(move |cx| to_look_up.poll_recv(cx));
+            let lookups = jobs.map(|mut job| {
+                if self.is_looked_up(&job) {
+                    return Either::Left(Ok((job, Ok(()))));
+                }
+                let (engine, requests) = (self.clone(), requests.clone());
+                Either::Right(async move {
+                    engine.check_cancelled()?;
+                    let found = engine
+                        .source_head_within(&requests, &job.key, false)
+                        .await
+                        .and_then(|found| Ok(found.ok_or_else(disappeared)?.0))
+                        .map(|object| job.source_object = Some(Box::new(object)));
+                    Ok::<LookedUp, anyhow::Error>((job, found))
+                })
+            });
+            // A number of requests that the user fixed can be more than the open
+            // files leave room for. The usual number fits in any case.
+            let most = self.object_limit().unwrap_or(usize::MAX);
+            let most = most.min(lookup_room()).max(self.options.concurrency);
+            let results = crate::s3::admission::in_order(lookups, requests.clone(), most);
+            let mut results = std::pin::pin!(results);
+            while let Some(result) = results.next().await {
+                if found.send(result?).is_err() {
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let signing = async {
+            let mut looked_up = looked_up;
+            let ready = ready;
+            let mut group = Vec::new();
+            while looked_up.recv_many(&mut group, EXCHANGE_REQUESTS).await > 0 {
+                self.check_signing()?;
+                let mut jobs = Vec::with_capacity(group.len());
+                for (job, found) in group.drain(..) {
+                    match found {
+                        Ok(()) => jobs.push(job),
+                        Err(error) => self.settle(
+                            job.key.as_bytes(),
+                            &job.path,
+                            job.kind,
+                            &Err(error),
+                            job.expected_hash(),
+                        ),
+                    }
+                }
+                let gets = jobs.iter().filter_map(|job| {
+                    let object = job.source_object.as_ref()?;
+                    // A directory marker holds nothing to read.
+                    if object.kind() == ObjectKind::Dir {
+                        return None;
+                    }
+                    let get = Unsigned::new("GET", &object.key);
+                    Some(match &object.version {
+                        Some(version) => get.query("versionId", version),
+                        None => get,
+                    })
+                });
+                self.authorize_requests(gets.collect()).await?;
+                for job in jobs {
+                    if ready.send(job).await.is_err() {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(true)
+        };
+        let ((), (), signed) = tokio::try_join!(signing_lookups, looking_up, signing)?;
+        if signed {
+            self.check_signing()?;
+            self.finish_authorization().await?;
         }
-        self.authorize_requests(requests).await?;
         Ok(())
     }
+    /// An object named by its key has been looked up to plan the copy. Look
+    /// again before pruning, which must not delete anything for one that has
+    /// gone meanwhile.
+    fn is_looked_up(&self, job: &Download) -> bool {
+        job.source_object.is_some() && !self.args.copy_policy.prune_before
+    }
+    /// The HEAD of each of `jobs` that has yet to be looked up.
+    fn lookups_of(&self, jobs: &[Download]) -> Vec<Unsigned> {
+        jobs.iter()
+            .filter(|job| !self.is_looked_up(job))
+            .map(|job| {
+                let head = Unsigned::new("HEAD", &job.key);
+                match &self.options.source_version {
+                    Some(version) => head.query("versionId", version),
+                    None => head,
+                }
+            })
+            .collect()
+    }
 }
+
+fn disappeared() -> anyhow::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "S3 source disappeared after listing",
+    )
+    .into()
+}
+
+#[cfg(test)]
+mod tests;

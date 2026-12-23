@@ -5463,7 +5463,13 @@ fn a_switch_whose_control_login_needs_the_user_waits_for_the_user() {
     // No answer.
     let hung = t.path("ssh.pid");
     let started = std::time::Instant::now();
-    let mut waiting = switch().env("FAKE_SSH_HANG", &hung).spawn().unwrap();
+    let temporary = t.path("temporary");
+    fs::create_dir(&temporary).unwrap();
+    let mut waiting = switch()
+        .env("FAKE_SSH_HANG", &hung)
+        .env("TMPDIR", &temporary)
+        .spawn()
+        .unwrap();
     wait_for(
         "its login to start",
         std::time::Duration::from_secs(20),
@@ -5476,6 +5482,8 @@ fn a_switch_whose_control_login_needs_the_user_waits_for_the_user() {
     assert_eq!(status.code(), Some(78), "{status:?}: {stderr}");
     assert!(started.elapsed() < std::time::Duration::from_secs(6));
     assert!(stderr.contains("did not finish logging in"), "{stderr}");
+    let left: Vec<_> = fs::read_dir(&temporary).unwrap().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
     wait_for("ssh to end", std::time::Duration::from_secs(10), || {
         ended(ssh)
     });

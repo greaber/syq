@@ -53,13 +53,7 @@ impl Lookups {
     pub async fn slot(&self) -> Permit {
         if !self.started.replace(true) {
             let far = self.control.fastest() >= tuning::HIGH_LATENCY.as_nanos() as u64;
-            let (initial, gradual) = tuning::small_object_requests(far);
-            // A lookup holds a connection and no payload. Where few files can
-            // be open, allow at least the usual start.
-            let ceiling = tuning::small_object_capacity(1)
-                .unwrap_or(0)
-                .max(tuning::INITIAL_REQUESTS);
-            self.requests.configure(initial, ceiling, gradual);
+            self.requests.configure_lookups(far);
         }
         self.requests.acquire().await
     }

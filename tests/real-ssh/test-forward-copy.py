@@ -728,7 +728,8 @@ assert len(destination_enrollments()) == 1
 print("case: an outdated enrollment refuses a dry run before approval, and approving updates it", flush=True)
 records = [(path.parent, json.loads(path.read_bytes()))
            for path in (Path.home() / ".local/state/syq/enrollments").glob("*/enrollment.json")]
-directories = [directory for directory, record in records if record["host"] == "destination"]
+directories = [directory for directory, record in records
+               if (record["target_login"], record["host"]) == ("syq", "destination")]
 assert len(directories) == 1, records
 refreshing = directories[0] / "refreshing"
 refreshing.touch(mode=0o600)

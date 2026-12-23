@@ -1326,6 +1326,14 @@ impl Budget {
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
     }
+    /// Start with as many requests as lookups of single objects do on an
+    /// endpoint that is `far` away or not. A lookup holds a connection and no
+    /// payload. Where few files can be open, allow at least the usual start.
+    pub fn configure_lookups(&self, far: bool) {
+        let (initial, gradual) = small_object_requests(far);
+        let ceiling = small_object_capacity(1).unwrap_or(0).max(INITIAL_REQUESTS);
+        self.configure(initial, ceiling, gradual);
+    }
     /// Hand out free slots, and let admission follow a change of the limit.
     /// The state lock is held, so that changes reach admission in the order
     /// they happened: otherwise `4 → 2` could publish after `2 → 1`, leaving
@@ -1589,7 +1597,7 @@ pub(super) fn small_object_capacity_reserving(
         largest,
     );
     if reserve > 0 && capacity == 0 {
-        anyhow::bail!("insufficient file descriptors for S3 objects with {reserve} pending deletions. Prune after the copy or increase the open-file limit");
+        anyhow::bail!("insufficient file descriptors for S3 objects beside {reserve} connections for deletions. Prune after the copy or increase the open-file limit");
     }
     anyhow::ensure!(capacity > 0, "insufficient file descriptors for S3 objects; raise the open-file limit or reduce source selectors");
     Ok(capacity)
