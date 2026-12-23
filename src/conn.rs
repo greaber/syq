@@ -1227,6 +1227,19 @@ impl RemoteConn {
         self.worker_setup.take();
         let detail = format!("{e:#}");
         let preamble = ConnectFailure::of(&e) == Some(ConnectFailure::Preamble);
+        // Only `kept_login::Answer` has a time limit. This ssh would wait on.
+        let late = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+        if let Some(child) = self.child.as_mut().filter(|_| late) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return SshConnectError {
+                message: format!("{}: {detail}", self.label),
+                failure: None,
+            }
+            .into();
+        }
         // If the child has exited (or does so shortly), that's usually the
         // more useful error. A multiplexed SSH refusal in particular must win
         // over the missing-preamble EOF so the caller can retry independently.
@@ -2796,7 +2809,10 @@ impl RemoteSpec {
                 _ => None,
             };
             if let Some((multiplexer, master)) = multiplex {
-                if multiplexer.existing_only || (master && multiplexer.login_is_open()) {
+                if multiplexer.existing_only
+                    || connection == SshConnection::TakenControl
+                    || (master && multiplexer.login_is_open())
+                {
                     cmd.args(["-o", "ControlMaster=no", "-S"])
                         .arg(crate::persistence::openssh_control_path(&multiplexer.path));
                 } else if master && multiplexer.persistent {
@@ -2830,10 +2846,8 @@ impl RemoteSpec {
                 }
                 if multiplexer.persistent {
                     cmd.args(PERSISTENT_NO_FORWARDING);
-                } else if multiplexer.kept.is_some() {
-                    // The port forwards of any of its sessions would stay with
-                    // the login.
-                    cmd.args(["-o", "ClearAllForwardings=yes"]);
+                } else if multiplexer.login_goes_on() {
+                    cmd.args(["-o", kept_login::NO_FORWARDS]);
                 }
             } else {
                 // Large-file data connections need independent TCP streams and
@@ -3419,8 +3433,8 @@ impl RemoteSpec {
                 .map(|authorization| authorization.begin())
                 .transpose()?
         };
-        // On the login of the command before: the time it has to answer.
-        let mut answer = None;
+        // On the login of the command before: when it has to have answered.
+        let mut answer_by = None;
         let mut cmd = if let Some(login) = &login {
             let mut command = login.command()?;
             command.arg(self.session_command(&server_args));
@@ -3457,10 +3471,7 @@ impl RemoteSpec {
             };
             command.arg(&remote_command);
             if ssh_connection == SshConnection::Control && self.take_login(&command, setups) {
-                answer = self
-                    .ssh_multiplexer
-                    .as_ref()
-                    .map(|mux| kept_login::limit_answer(mux, &self.rsh[0], &self.host));
+                answer_by = Some(std::time::Instant::now() + kept_login::ANSWER);
                 command = self.ssh_command(SshConnection::TakenControl, false);
                 command.arg(&remote_command);
             }
@@ -3473,7 +3484,7 @@ impl RemoteSpec {
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
         let mut offer = None;
-        if !self.local_process && login.is_none() && answer.is_none() {
+        if !self.local_process && login.is_none() && answer_by.is_none() {
             if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
                 cmd = command;
                 offer = Some(offered);
@@ -3579,9 +3590,17 @@ impl RemoteSpec {
                 SshConnection::Worker | SshConnection::OptionalChannel
             ),
             admission,
-            ..Transport::new(output, input, self.label(), pacing)
+            ..Transport::new(
+                kept_login::Answer {
+                    output,
+                    by: answer_by,
+                },
+                input,
+                self.label(),
+                pacing,
+            )
         };
-        let new_login = answer.is_some().then(|| (role.clone(), setups));
+        let new_login = answer_by.map(|by| (by, role.clone()));
         let conn = self.open(transport, compress, role, |conn| {
             let mut conn = conn.map_err(|mut error| {
                 // Drain diagnostics before reporting any error, including helper
@@ -3636,11 +3655,14 @@ impl RemoteSpec {
             }
             Ok(conn)
         });
-        drop(answer);
         let conn = match (conn, new_login) {
-            // The other command's login is gone, or allows no further session.
-            (Err(error), Some((role, setups))) if error.is::<SshConnectError>() => {
+            // The other command's login is gone, allows no further session, or
+            // does not answer.
+            (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
                 if let Some(mux) = &self.ssh_multiplexer {
+                    if std::time::Instant::now() >= by {
+                        kept_login::end(&self.rsh[0], &mux.path);
+                    }
                     mux.forget_login();
                 }
                 return self.connect_once(

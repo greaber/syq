@@ -1309,8 +1309,9 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                             .then(|| SshMultiplexer::handing_on().ok())
                             .flatten()?;
                         // Such a login does not run in this directory.
-                        if let Some(ssh) = &ssh {
-                            rsh.splice(1.., ssh.options.iter().cloned());
+                        if let Ok(directory) = std::env::current_dir() {
+                            let options = crate::conn::absolute_ssh_files(&rsh[1..], &directory);
+                            rsh.splice(1.., options);
                         }
                         Some(multiplexer)
                     };

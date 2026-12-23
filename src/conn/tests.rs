@@ -3144,7 +3144,7 @@ fn only_a_session_on_another_commands_login_must_not_log_in() {
         (SshConnection::TakenControl, true),
     ] {
         assert!(has(connection, "ControlMaster=no"), "{connection:?}");
-        assert!(has(connection, "ClearAllForwardings=yes"), "{connection:?}");
+        assert!(has(connection, kept_login::NO_FORWARDS), "{connection:?}");
         assert_eq!(
             has(connection, "ProxyCommand=false"),
             strict,
@@ -3152,6 +3152,41 @@ fn only_a_session_on_another_commands_login_must_not_log_in() {
         );
     }
     assert!(socket.exists());
+    let kept = spec.ssh_multiplexer.as_ref().unwrap().kept.as_ref();
+    kept.unwrap().end_with_command();
+    assert!(!has(SshConnection::Control, kept_login::NO_FORWARDS));
+    assert!(!has(SshConnection::Worker, kept_login::NO_FORWARDS));
+}
+
+#[test]
+fn only_the_files_of_i_and_f_are_named_from_the_root() {
+    let words = |command: &str| shell_words::split(command).unwrap();
+    let absolute = |options: &str, directory: &str| {
+        shell_words::join(absolute_ssh_files(
+            &words(options),
+            std::path::Path::new(directory),
+        ))
+    };
+    for (options, expected) in [
+        ("-i key", "-i /d/key"),
+        ("-ikey -p 22 -Fconfig", "-i/d/key -p 22 -F/d/config"),
+        ("-4Ai ../key -F ./config", "-4Ai /d/../key -F /d/./config"),
+        ("-l -i -i key", "-l -i -i /d/key"),
+    ] {
+        assert_eq!(absolute(options, "/d"), expected);
+    }
+    for unchanged in [
+        "-i /key -i ~/key -i %d/key -i none -F none",
+        "-o IdentityFile=key -oIdentityFile=key",
+        "-o IdentityAgent=SSH_AUTH_SOCK -o SecurityKeyProvider=internal",
+        "-I opensc-pkcs11.so -E log -A",
+        "-i",
+    ] {
+        assert_eq!(words(&absolute(unchanged, "/d")), words(unchanged));
+    }
+    assert_eq!(absolute("-i key", "/a b"), "-i '/a b/key'");
+    // ssh would expand the directory's name.
+    assert_eq!(absolute("-i key", "/100%"), "-i key");
 }
 
 #[test]

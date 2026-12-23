@@ -24,11 +24,15 @@ const KEPT: Duration = Duration::from_secs(5);
 
 /// How long the remote syq may take to answer on another command's login
 /// before this command logs in itself. The network may have changed since.
-const ANSWER: Duration = Duration::from_secs(10);
+pub(super) const ANSWER: Duration = Duration::from_secs(10);
 
 /// The options of a login that may go on to another command: it stays open for
-/// `KEPT`. OpenSSH moves it to the background once it has logged in.
-const OPTIONS: &[&str] = &["-o", "ControlPersist=5"];
+/// `KEPT`. OpenSSH moves it to the background once it has logged in. Its port
+/// forwards would stay as long.
+const OPTIONS: &[&str] = &["-o", "ControlPersist=5", "-o", NO_FORWARDS];
+
+/// For every session on such a login: ssh would add its forwards to the login.
+pub(super) const NO_FORWARDS: &str = "ClearAllForwardings=yes";
 
 #[derive(Debug)]
 pub(super) struct KeptLogin {
@@ -60,10 +64,15 @@ impl KeptLogin {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Whether this command's login can go on to another one.
+    pub(super) fn goes_on(&self) -> bool {
+        self.state().key.is_some()
+    }
+
     /// Whether this command has a login at `socket` that further sessions,
     /// also control sessions, can use.
     pub(super) fn is_open(&self, socket: &Path) -> bool {
-        self.state().key.is_some() && crate::persistence::socket_is_ready(socket).unwrap_or(true)
+        self.goes_on() && crate::persistence::socket_is_ready(socket).unwrap_or(true)
     }
 
     /// Take over a login for `key` at `socket`. If there is none, the login
@@ -82,7 +91,7 @@ impl KeptLogin {
         let now = now();
         let mut waiting: Vec<_> = self
             .waiting()
-            .filter(|login| login.key == key && login.age(now).is_some_and(|age| age < KEPT))
+            .filter(|login| login.key == key && login.since.abs_diff(now) < KEPT)
             .collect();
         waiting.sort_by_key(|login| std::cmp::Reverse(login.since));
         waiting.iter().any(|login| {
@@ -102,15 +111,14 @@ impl KeptLogin {
 
     /// The options for this command's own login.
     pub(super) fn options(&self) -> &'static [&'static str] {
-        if self.state().key.is_some() {
+        if self.goes_on() {
             OPTIONS
         } else {
             &[]
         }
     }
 
-    /// The login at `socket` does not work for this command. It may still
-    /// have other sessions, and ends after them.
+    /// The login at `socket` does not work for this command.
     pub(super) fn forget(&self, socket: &Path) {
         *self.state() = State {
             key: None,
@@ -136,7 +144,7 @@ impl KeptLogin {
         let _ = std::fs::rename(socket, self.waiting.join(name));
         // OpenSSH cannot remove a socket that was moved.
         for login in self.waiting() {
-            if login.age(now).is_none_or(|age| age > 2 * KEPT) {
+            if login.since.abs_diff(now) > 2 * KEPT {
                 let _ = std::fs::remove_file(login.path);
             }
         }
@@ -162,16 +170,10 @@ impl KeptLogin {
 /// A login that belongs to no command.
 struct Waiting {
     key: String,
-    /// By the wall clock, which goes on while the computer sleeps.
+    /// By the wall clock, which goes on while the computer sleeps. This can be
+    /// later than when another command began to look.
     since: Duration,
     path: PathBuf,
-}
-
-impl Waiting {
-    /// None if the clock was set back.
-    fn age(&self, now: Duration) -> Option<Duration> {
-        now.checked_sub(self.since)
-    }
 }
 
 fn now() -> Duration {
@@ -203,12 +205,14 @@ pub(super) fn key(rsh: &[String], config: &str) -> Option<String> {
     for line in config.lines().filter(|line| !line.starts_with("control")) {
         add(line.as_bytes());
     }
-    let agent = std::env::var_os("SSH_AUTH_SOCK").unwrap_or_default();
-    add(agent.as_bytes());
-    // A link can lead to another agent than before.
-    if let Ok(agent) = std::fs::metadata(&agent) {
-        add(&agent.dev().to_be_bytes());
-        add(&agent.ino().to_be_bytes());
+    let agent = crate::agent_broker::configured_agent_socket(config.as_bytes()).ok()?;
+    if let Some(agent) = agent {
+        add(agent.as_os_str().as_bytes());
+        // A link can lead to another agent than before.
+        if let Ok(agent) = std::fs::metadata(&agent) {
+            add(&agent.dev().to_be_bytes());
+            add(&agent.ino().to_be_bytes());
+        }
     }
     // Who the user is for Kerberos.
     add(std::env::var_os("KRB5CCNAME")
@@ -259,10 +263,11 @@ fn same_anywhere(
         variable("PATH")
             .is_some_and(|path| std::env::split_paths(&path).all(|path| path.is_absolute()))
     };
+    // ssh looks for a program without a `/` in its name in `PATH`.
     let variable_is_absolute = |name: &str| {
         variable(name).is_none_or(|value| {
             let value = value.as_bytes();
-            value.starts_with(b"/") || !value.contains(&b'/')
+            value.starts_with(b"/") || (name != "SSH_AUTH_SOCK" && !value.contains(&b'/'))
         })
     };
     program_is_absolute
@@ -274,43 +279,48 @@ fn same_anywhere(
         && !config.contains("${")
         && crate::ssh_config::entries(config).all(|(name, value)| match name {
             "knownhostscommand" => value == "none",
+            // The output would end when the login goes to the background.
+            "loglevel" => !value.starts_with("DEBUG"),
             name if FILE.contains(&name) => absolute(value),
             name if FILES.contains(&name) => value.split(' ').all(absolute),
             _ => true,
         })
 }
 
-/// End the login that `multiplexer` took over if the remote syq has not
-/// answered on it in time, which is when the returned sender is dropped. Only
-/// the end of the login ends such a session: OpenSSH gives the session's pipes
-/// to the process that has the login.
-pub(super) fn limit_answer(
-    multiplexer: &std::sync::Arc<SshMultiplexer>,
-    ssh: &str,
-    host: &str,
-) -> std::sync::mpsc::Sender<()> {
-    let (answered, answer) = std::sync::mpsc::channel();
+/// Reads what ssh prints. On another command's login, reading times out unless
+/// the first of it comes `by` then. To end that ssh would not end the output:
+/// OpenSSH gives the session's pipes to the process that has the login.
+pub(super) struct Answer {
+    pub(super) output: std::process::ChildStdout,
+    /// Until something came.
+    pub(super) by: Option<std::time::Instant>,
+}
+
+impl Read for Answer {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(by) = self.by {
+            crate::agent_socket::wait(&self.output, libc::POLLIN, by)?;
+        }
+        let read = self.output.read(out)?;
+        self.by = None;
+        Ok(read)
+    }
+}
+
+/// Ask OpenSSH to end the login at `socket`, which no longer answers. It would
+/// otherwise wait for the network for many minutes.
+pub(super) fn end(ssh: &str, socket: &Path) {
     let mut exit = Command::new(ssh);
-    exit.args(["-q", "-O", "exit", "-S"])
-        .arg(crate::persistence::openssh_control_path(&multiplexer.path))
-        .args(["--", host]);
-    // The command's end must not wait for this thread to leave the login.
-    let multiplexer = std::sync::Arc::downgrade(multiplexer);
-    let _ = std::thread::Builder::new()
-        .name("syq-login-answer".into())
-        .spawn(move || {
-            let late = std::sync::mpsc::RecvTimeoutError::Timeout;
-            if answer.recv_timeout(ANSWER) == Err(late) && multiplexer.strong_count() > 0 {
-                let _ = crate::process::capture_output_bounded(
-                    "ending an SSH login",
-                    &mut exit,
-                    std::time::Instant::now() + ANSWER,
-                    &|| false,
-                    64 * 1024,
-                );
-            }
-        });
-    answered
+    exit.args(["-q", "-F", "none", "-O", "exit", "-S"])
+        .arg(crate::persistence::openssh_control_path(socket))
+        .args(["--", "none"]);
+    let _ = crate::process::capture_output_bounded(
+        "ending an SSH login",
+        &mut exit,
+        std::time::Instant::now() + Duration::from_secs(1),
+        &|| false,
+        64 * 1024,
+    );
 }
 
 #[cfg(test)]
@@ -397,6 +407,23 @@ mod tests {
         assert_eq!(left[2], "not_a_login");
     }
 
+    /// A command can leave its login after another one looked at the clock.
+    #[test]
+    fn a_login_from_a_moment_ahead_is_neither_removed_nor_ignored() {
+        let parent = crate::test_support::short_tempdir().unwrap();
+        let (command, socket) = command(parent.path(), "command");
+        let logins = parent.path().join("logins");
+        std::fs::create_dir(&logins).unwrap();
+        let ahead = (now() + Duration::from_secs(2)).as_millis();
+        let _ahead = UnixListener::bind(logins.join(format!("key-{ahead}-1-0"))).unwrap();
+        assert!(!command.take(some("other"), &socket));
+        let own = UnixListener::bind(&socket).unwrap();
+        command.leave(&socket);
+        drop(own);
+        assert_eq!(waiting(parent.path()).len(), 2);
+        assert!(command.take(some("key"), &socket));
+    }
+
     #[test]
     fn after_a_login_that_did_not_work_a_command_makes_its_own() {
         let parent = crate::test_support::short_tempdir().unwrap();
@@ -480,6 +507,7 @@ sendenv LANG
             "revokedhostkeys revoked",
             "knownhostscommand /bin/keys %H",
             "forwardagent agent.sock",
+            "loglevel DEBUG",
         ] {
             assert!(!kept("ssh", line, none), "{line}");
         }
@@ -487,6 +515,7 @@ sendenv LANG
             ("PATH", "/usr/bin:bin"),
             ("PATH", "/usr/bin:"),
             ("SSH_AUTH_SOCK", "run/agent"),
+            ("SSH_AUTH_SOCK", "agent"),
             ("SSH_ASKPASS", "./askpass"),
         ] {
             assert!(!kept("ssh", "", set), "{set:?}");

@@ -50,6 +50,8 @@ def ask(request):
 
 if '-O' in words:
     log('exit')
+    if 'FAKE_EXIT_FAILS' in os.environ:
+        sys.exit(255)
     ask(b'exit')
     sys.exit()
 forwards = options.get('ClearAllForwardings') != 'yes'
@@ -91,7 +93,7 @@ elif master == 'yes':
                 answer = 'y'
             if answer == 'never':
                 silent.append(connection)
-                listener.settimeout(None)
+                listener.settimeout(30)
             elif request and answer:
                 connection.sendall(answer.encode())
 else:
@@ -223,6 +225,15 @@ fn a_command_with_other_settings_logs_in_itself() {
     assert_eq!(agent("agent1"), ["joins"]);
     server.configure("user bob");
     assert_eq!(server.copy(|_| ()), [KEPT]);
+    // A link that leads to another agent than before.
+    let link = server.t.path("agent");
+    server.configure(&format!("identityagent {}", link.display()));
+    std::os::unix::fs::symlink("agent1", &link).unwrap();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    assert_eq!(server.copy(|_| ()), ["joins"]);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("agent2", &link).unwrap();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
 }
 
 /// Its output or its port forwards would go on after the command, or it
@@ -237,10 +248,16 @@ fn some_logins_end_with_their_command() {
         });
         assert_eq!(debug, [OWN]);
     }
-    for line in ["proxyjump bastion", "identityfile key"] {
+    // ssh knows best what these name.
+    for option in ["IdentityFile=key", "IdentityAgent=SSH_AUTH_SOCK"] {
+        for _ in 0..2 {
+            assert_eq!(server.rsh(&format!("ssh -o {option}")), [OWN], "{option}");
+        }
+    }
+    for line in ["proxyjump bastion", "identityfile key", "loglevel DEBUG"] {
         server.configure(line);
         for _ in 0..2 {
-            assert_eq!(server.copy(|_| ()), ["logs in no"], "{line}");
+            assert_eq!(server.copy(|_| ()), [OWN], "{line}");
         }
     }
 }
@@ -269,11 +286,17 @@ fn a_command_that_cannot_use_the_login_makes_its_own() {
     fs::remove_file(server.t.path("answers")).unwrap();
     assert_eq!(server.copy(|_| ()), ["joins"]);
 
-    // The network has changed since, for instance.
+    // The network has changed since, for instance. The command goes on even if
+    // the other login cannot be ended.
     write(&server.t.path("answers"), b"never");
     let started = Instant::now();
-    assert_eq!(server.copy(|_| ()), ["exit", "cannot join", KEPT]);
-    assert!(started.elapsed() >= Duration::from_secs(10));
+    let log = server.copy(|syq| {
+        syq.env("FAKE_EXIT_FAILS", "1");
+    });
+    assert_eq!(log, ["exit", KEPT]);
+    let took = started.elapsed();
+    // The other login would end after 30 seconds.
+    assert!((10..30).contains(&took.as_secs()), "{took:?}");
 }
 
 #[test]

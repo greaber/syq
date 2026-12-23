@@ -76,6 +76,9 @@ pub(crate) struct SshSharing<'a> {
     pub(crate) keep: bool,
 }
 
+/// The option letters that take a value in OpenSSH's ssh(1).
+const VALUED: &[u8] = b"bceilmopBDEFIJLOPQRSwW";
+
 /// The options of an `--rsh` command that syq can treat as its default `ssh`
 /// plus those options: shared and persistent connections work as usual, with
 /// persistent ones kept separately for each set of options. None when the
@@ -87,8 +90,6 @@ pub(crate) fn shareable_ssh_options(rsh: &[String]) -> Option<SshSharing<'_>> {
     if !program.ends_with("ssh") {
         return None;
     }
-    // The option letters that take a value in OpenSSH's ssh(1).
-    const VALUED: &[u8] = b"bceilmopBDEFIJLOPQRSwW";
     let (mut persist, mut keep) = (true, true);
     let mut index = 0;
     while index < options.len() {
@@ -168,6 +169,53 @@ pub(crate) fn rsh_persists_connections(rsh: &str) -> bool {
         .is_ok_and(|words| shareable_ssh_options(&words).is_some_and(|sharing| sharing.persist))
 }
 
+/// `options` with the relative files of `-i` and `-F` found from `directory`,
+/// so that they also work in another one. Everything else stays as it is: only
+/// ssh knows whether another value is a path, and how to quote it.
+pub(crate) fn absolute_ssh_files(options: &[String], directory: &std::path::Path) -> Vec<String> {
+    let absolute = |path: &str| {
+        let absolute = directory.join(path).to_str()?.to_owned();
+        // ssh expands these, also in the directory's name.
+        let as_written = path.starts_with(['/', '~', '%', '$'])
+            || path.eq_ignore_ascii_case("none")
+            || absolute.contains(['%', '$']);
+        (!as_written).then_some(absolute)
+    };
+    let mut found = options.to_vec();
+    let mut index = 0;
+    while index < found.len() {
+        let argument = found[index].clone();
+        index += 1;
+        let Some(at) = argument
+            .bytes()
+            .skip(1)
+            .position(|letter| VALUED.contains(&letter))
+            .map(|at| at + 1)
+        else {
+            continue;
+        };
+        let names_file = matches!(argument.as_bytes()[at], b'i' | b'F');
+        let inline = at + 1 < argument.len();
+        let value = if inline {
+            &argument[at + 1..]
+        } else {
+            index += 1;
+            match found.get(index - 1) {
+                Some(value) => value.as_str(),
+                None => break,
+            }
+        };
+        if let Some(path) = names_file.then(|| absolute(value)).flatten() {
+            if inline {
+                found[index - 1] = format!("{}{path}", &argument[..=at]);
+            } else {
+                found[index - 1] = path;
+            }
+        }
+    }
+    found
+}
+
 /// The options that identify a persistent connection. Relative paths to local
 /// files, as in `-F ssh.conf` or `-i key`, resolve against the working
 /// directory, so they are made absolute: the same options given in another
@@ -197,7 +245,6 @@ pub(crate) fn persistent_ssh_options(
         "UserKnownHostsFile",
         "XAuthLocation",
     ];
-    const VALUED: &[u8] = b"bceilmopBDEFIJLOPQRSwW";
     let absolute = |path: &str| -> Option<String> {
         if path.starts_with(['/', '~', '%', '$']) || path.eq_ignore_ascii_case("none") {
             return Some(path.to_owned());
@@ -539,6 +586,11 @@ impl SshMultiplexer {
         self.kept
             .as_ref()
             .is_some_and(|kept| kept.is_open(&self.path))
+    }
+
+    /// Whether this run's own login goes on to the next command.
+    pub(super) fn login_goes_on(&self) -> bool {
+        self.kept.as_ref().is_some_and(|kept| kept.goes_on())
     }
 
     /// The next control session makes a new login.

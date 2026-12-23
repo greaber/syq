@@ -402,14 +402,15 @@ after the command ends, so that commands in a loop don't each log in. The next
 command uses it only if it would log in to the same account with the same SSH
 settings and the same agent. For those five seconds, your processes can use the
 connection as described above. If your SSH settings forward your agent, the
-server can use it for as long as commands keep the connection open. The
-connection forwards no ports.
+server can use it for as long as commands keep the connection open. Port
+forwards in your SSH configuration don't apply to such a connection.
 
 A connection through a jump host or another proxy closes with its command. So
-does one made with SSH debug output, or with an `--rsh` command that asks for
-port or tunnel forwarding. To close any other command's connection with the
-command, add `--rsh 'ssh -o ControlPersist=no'`. Each of the command's data
-connections over SSH then logs in separately.
+does one made with SSH debug output, with an `--rsh` command that asks for port
+or tunnel forwarding, or with SSH settings that name a file by a relative path.
+To close another connection with its command, add
+`--rsh 'ssh -o ControlPersist=no'` if the command takes `--rsh`. Each of its
+data connections over SSH then logs in separately.
 
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your
