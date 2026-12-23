@@ -196,7 +196,7 @@ fn named_pulls_find_the_first_wrong_operand_in_a_few_requests() {
     // Fewer at a time, until the first problem is found.
     assert_eq!(
         fs::read_to_string(t.path("stats")).unwrap(),
-        "7\n1\n1\n1\n1\n"
+        "15\n7\n7\n3\n1\n1\n1\n"
     );
     assert!(!t.path("dst").exists());
 }
@@ -231,7 +231,11 @@ fn named_file_pulls_validate_held_leaves_before_creating_the_destination() {
         stderr_of(&out).contains("registered source leaf changed identity"),
         "{out:?}"
     );
-    assert_eq!(fs::read_to_string(t.path("stats")).unwrap(), "6\n");
+    // Fewer at a time, until the first problem is found.
+    assert_eq!(
+        fs::read_to_string(t.path("stats")).unwrap(),
+        "6\n3\n1\n1\n1\n"
+    );
     assert!(!t.path("dst").exists());
 }
 
@@ -7091,6 +7095,100 @@ fn named_uploads_look_a_later_batch_up_after_the_first() {
     assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "4\n");
 }
 
+/// What is to be deleted is looked for in many named directories at once, each
+/// with the patterns that apply to it, and also in one that is in another.
+#[cfg(debug_assertions)]
+#[test]
+fn named_directories_are_searched_together_for_what_to_delete() {
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let mut names: Vec<_> = (0..300).map(|i| format!("d{i:03}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}/file")), b"");
+            write(&t.path(&format!("dst/{name}/file")), b"old");
+            write(&t.path(&format!("dst/{name}/extra")), b"");
+            write(&t.path(&format!("dst/{name}/sub/extra")), b"");
+            write(&t.path(&format!("dst/{name}/keep.log")), b"");
+        }
+        // This source fills the destination, with a directory of its own.
+        names.push("contents/".into());
+        write(&t.path("src/contents/inner/file"), b"");
+        write(&t.path("dst/inner/extra"), b"");
+        write(&t.path("dst/other"), b"");
+        let mut command = if remote {
+            let mut command = confinement_remote_command(&t, false);
+            command.args(["-rt", "--delete", "--exclude=*.log"]);
+            command.args(names.iter().map(|name| t.path(&format!("src/{name}"))));
+            command.arg(format!("fake:{}/", t.s("dst")));
+            command
+        } else {
+            let mut command = compat_command();
+            command.args(["-rt", "--delete", "--exclude=*.log"]);
+            command.args(names.iter().map(|name| t.s(&format!("src/{name}"))));
+            command.arg(t.s("dst"));
+            command
+        };
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // A local copy starts the scans of all of its sources as well.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert!(windows.ends_with("256\n45\n"), "{windows}");
+        let left = |path: &str| {
+            let entries = fs::read_dir(t.path(path)).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for name in &names[..300] {
+            assert_eq!(left(&format!("dst/{name}")), ["file", "keep.log"]);
+            assert_eq!(read(&t.path(&format!("dst/{name}/file"))), b"");
+        }
+        assert_eq!(left("dst/inner"), ["file"]);
+        assert!(!t.path("dst/other").exists());
+    }
+}
+
+/// If one of them cannot be read, nothing is deleted in any, and the copy ends
+/// as it would otherwise.
+#[cfg(debug_assertions)]
+#[test]
+fn nothing_is_deleted_in_named_directories_if_one_cannot_be_read() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can read all of them
+    }
+    let t = Tmp::new();
+    let names: Vec<_> = (0..20).map(|i| format!("d{i:02}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), b"");
+        write(&t.path(&format!("dst/{name}/extra/file")), b"");
+    }
+    let closed = t.path("dst/d07/extra");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = confinement_remote_command(&t, false)
+        .args(["-rtp", "--delete"])
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .run()
+        .unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let errors = stderr_of(&out);
+    assert_eq!(errors.matches("Permission denied").count(), 1, "{errors}");
+    for name in &names {
+        assert!(t.path(&format!("dst/{name}/file")).exists());
+        assert!(t.path(&format!("dst/{name}/extra/file")).exists());
+        // The last step of the copy still reached them.
+        let [from, to] = ["src", "dst"].map(|side| t.path(&format!("{side}/{name}")));
+        let [from, to] = [from, to].map(|path| fs::metadata(path).unwrap().mtime());
+        assert_eq!(from, to);
+    }
+}
+
 /// Names that can be one directory, for a receiver that ignores case or how a
 /// letter is composed, do not go together. Each still gets what its source has.
 #[cfg(debug_assertions)]
@@ -7342,8 +7440,8 @@ fn named_directories_share_requests_in_every_form() {
         if matches!(args[0], "--into-new" | "--if-exists=error") {
             continue;
         }
-        // Deletion looks at each of them.
-        let deletes = args.contains(&"--delete");
+        // Deletion looks at all of them once more, and through them.
+        let deletes = usize::from(args.contains(&"--delete"));
         let lookups = || {
             let lookups = fs::read_to_string(t.path("lookups")).unwrap();
             fs::remove_file(t.path("lookups")).unwrap();
@@ -7352,7 +7450,7 @@ fn named_directories_share_requests_in_every_form() {
         lookups();
         assert_output_ok(&copy());
         // The destination, then that again with everything in one round trip.
-        assert!(deletes || lookups() == 3, "{args:?}");
+        assert_eq!(lookups(), 3 + deletes, "{args:?}");
         // However little changed, it does not part them either.
         write(&t.path(&format!("src/{}/new/file", names[0])), b"new");
         std::os::unix::fs::symlink("one", t.path(&format!("src/{}/other", names[20]))).unwrap();
@@ -7361,7 +7459,7 @@ fn named_directories_share_requests_in_every_form() {
         fs::set_permissions(narrow, fs::Permissions::from_mode(0o700)).unwrap();
         assert_output_ok(&copy());
         // Then the files again, after a directory was created.
-        assert!(deletes || lookups() == 4, "{args:?}");
+        assert_eq!(lookups(), 4 + deletes, "{args:?}");
         assert_eq!(fs::read_to_string(&requests).unwrap(), "140\n1\n");
         let copied = |name: &String, path: &str| dst.join(name).join(path);
         assert_eq!(read(&copied(&names[0], "new/file")), b"new");
