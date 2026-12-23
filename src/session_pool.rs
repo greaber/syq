@@ -438,8 +438,8 @@ struct Pool {
     last_failure: Option<Instant>,
     idle: Duration,
     login: Option<Login>,
-    /// How many spares to keep now.
-    depth: usize,
+    /// The commands come right after each other.
+    in_loop: bool,
     /// A command wanted room for its own sessions. So the next one gets none
     /// opened beside it either.
     crowded: bool,
@@ -554,7 +554,7 @@ pub(crate) fn run(argv: &[OsString]) -> Result<()> {
             None => idle,
         },
         login,
-        depth: DEPTH,
+        in_loop: false,
         crowded: false,
         endpoint,
         control,
@@ -605,11 +605,6 @@ impl Pool {
         if self.drop_ended() {
             // An SSH process can start and then refuse the session.
             self.last_failure = Some(Instant::now());
-            if let Some(login) = &self.login {
-                // There may be no room for as many.
-                let waits = usize::from(login.waits.is_some());
-                self.depth = self.spares.len().max(waits);
-            }
             let ready = |login: &Login| crate::persistence::socket_is_ready(&login.path);
             if (self.login.as_ref()).is_some_and(|login| matches!(ready(login), Ok(false))) {
                 return Verdict::Exit;
@@ -631,7 +626,7 @@ impl Pool {
             Some(_) => HOUSEKEEPING / 2,
             None => RETRY_AFTER_FAILURE,
         };
-        while self.spares.len() < self.depth
+        while self.spares.len() < self.depth()
             && retry_ready(self.last_failure, Instant::now(), retry)
         {
             match self.open_spare() {
@@ -779,7 +774,7 @@ impl Pool {
             let mut status = "none";
             if self.login.is_some() && request.make_room {
                 self.end_spares();
-                (self.depth, self.crowded) = (0, true);
+                self.crowded = true;
                 #[cfg(debug_assertions)]
                 let _ = crate::fsops::record_test_event(
                     "SYQ_TEST_KEPT_SESSIONS",
@@ -800,7 +795,6 @@ impl Pool {
                 self.drop_ended();
                 self.last_handoff = Instant::now();
                 self.last_failure = None;
-                self.depth = self.depth.max(DEPTH);
                 status = "waiting";
             }
             self.reply(&stream, status, &[]);
@@ -814,13 +808,7 @@ impl Pool {
                 self.reply(&stream, "none", &[]);
                 return Verdict::Exit;
             }
-            // Outside a loop the next one is opened once this command ends. It
-            // would take the place of a session of the command's own, and wait
-            // in vain if the command takes long.
-            self.depth = match self.last_handoff.elapsed() < IN_LOOP && !self.crowded {
-                true => DEPTH_IN_LOOP,
-                false => 0,
-            };
+            self.in_loop = self.last_handoff.elapsed() < IN_LOOP;
         }
         if program != self.endpoint.program {
             // Serve what commands actually run; the spares opened for the
@@ -863,9 +851,7 @@ impl Pool {
 
     /// There is no session for this command, which opens its own now.
     fn refuse(&mut self, stream: &UnixStream) {
-        if self.login.is_some() {
-            self.depth = 0;
-        }
+        self.in_loop = false;
         self.reply(stream, "none", &[]);
     }
 
@@ -889,6 +875,21 @@ impl Pool {
             return false;
         };
         send_message(stream.as_raw_fd(), &payload, descriptors).is_ok()
+    }
+
+    /// How many spares to keep now.
+    fn depth(&self) -> usize {
+        let Some(login) = &self.login else {
+            return DEPTH;
+        };
+        match (login.waits.is_some(), self.in_loop && !self.crowded) {
+            (_, true) => DEPTH_IN_LOOP,
+            (true, false) => DEPTH,
+            // Outside a loop the next one is opened once this command ends. It
+            // would take the place of a session of the command's own, and wait
+            // in vain if the command takes long.
+            (false, false) => 0,
+        }
     }
 
     /// Drop the spares whose sessions have ended, and say whether any had. The
@@ -1199,7 +1200,7 @@ mod tests {
         .map(Option::unwrap);
         let mut pool = Pool {
             login: None,
-            depth: DEPTH,
+            in_loop: false,
             crowded: false,
             endpoint: PoolEndpoint {
                 user: None,
