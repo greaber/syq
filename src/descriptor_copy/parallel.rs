@@ -53,6 +53,9 @@ struct Prepared {
     /// How many of the `workers` start at once. The others wait until the
     /// first one cannot keep up with the input.
     first: usize,
+    /// How many are sessions on the first login. More than a short stream
+    /// needs connections of its own.
+    sharing: usize,
 }
 fn prepare(
     session: Arc<Session>,
@@ -173,6 +176,14 @@ fn prepare(
     } else {
         workers
     };
+    let is_short = size.or(length).is_some_and(|length| length <= ONE_LOGIN);
+    let sharing = if first < workers {
+        1
+    } else if args.transfer.connections_default && single && is_short {
+        2
+    } else {
+        0
+    };
     if !args.transfer.connections_default {
         crate::fsops::require_source_descriptor_capacity(1, workers, 0, 0)?;
     }
@@ -188,6 +199,7 @@ fn prepare(
         workers,
         worker_limit,
         first,
+        sharing,
     }))
 }
 
@@ -231,6 +243,7 @@ struct Workers {
     long: Arc<tokio::sync::watch::Sender<bool>>,
     /// The first worker that joins others, instead of starting with them.
     first: usize,
+    sharing: usize,
     /// The user knows that there are fewer workers than there should be.
     told: Arc<AtomicBool>,
 }
@@ -376,7 +389,7 @@ impl Workers {
         let worker = self.session.worker(
             self.ticket.clone(),
             self.controls.settings,
-            self.args.transfer.connections_default && id < 2,
+            id < self.sharing,
             joined,
             &self.cancelled,
             permit,
@@ -746,6 +759,7 @@ pub(crate) async fn execute(
         channels: Arc::default(),
         long: Arc::default(),
         first: if alone { prepared.first } else { usize::MAX },
+        sharing: prepared.sharing,
         told: Arc::default(),
     };
     let mut tasks = tokio::task::JoinSet::new();

@@ -186,12 +186,37 @@ fn a_short_stream_needs_no_login_of_its_own() {
         assert_eq!(read(&t.path("target")), data);
         assert_eq!(log, ["login", "session"], "{size}");
     }
-    let download = ["--from", "server", &t.s("target"), "--as-fd", "1"];
+    let source = t.s("target");
+    let download = ["--from", "server", &source, "--as-fd", "1"];
     let (data, log) = copy(&t, &download, drop);
     assert_eq!(data, prng(4 << 20, 3));
     // It has two requests, which one worker may have done before another starts.
     assert_eq!(log[0], "login");
     assert!(log[1..].iter().all(|line| line == "session"), "{log:?}");
+}
+
+/// They would share one connection, and so its bandwidth.
+#[test]
+fn no_worker_of_a_longer_stream_shares_the_first_login() {
+    let t = Tmp::new();
+    let data = prng(5 << 20, 13);
+    write(&t.path("source"), &data);
+    let (source, target) = (t.s("source"), t.s("target"));
+    let download = ["--from", "server", &source, "--as-fd", "1"];
+    let (copied, log) = copy(&t, &download, drop);
+    assert_eq!(copied, data);
+    assert!(log.iter().all(|line| line == "login"), "{log:?}");
+    // The length of a file is known, too.
+    let upload = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let output = command(&t, &upload)
+        .stdin(fs::File::open(source).unwrap())
+        .start()
+        .and_then(|child| child.wait_with_output())
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("target")), data);
+    let log = logged(&t);
+    assert!(log.iter().all(|line| line == "login"), "{log:?}");
 }
 
 #[test]
@@ -268,7 +293,7 @@ fn the_workers_of_a_long_stream_log_in_together() {
     });
     assert_eq!(read(&t.path("target")), data);
     log.sort();
-    assert_eq!(log[..7], ["login"; 7], "{log:?}");
+    assert_eq!(log, all_workers());
 }
 
 /// Also if the first of them was refused before.
@@ -280,8 +305,7 @@ fn a_stream_that_becomes_long_gets_the_workers_that_were_refused() {
     let data = prng(5 << 20, 12);
     let (input, log) = (data.clone(), t.path("log"));
     let (refuses, hangs) = (t.path("refuses"), t.path("hangs"));
-    // The second worker also asks for a session before it logs in itself.
-    let go = go_at(&t, 12);
+    let go = go_at(&t, 11);
     let small = ["--performance-tuning", "request-size=32K"];
     let mut log = upload(&t, &small, "target", move |mut pipe| {
         pipe.write_all(&input[..1]).unwrap();
@@ -298,7 +322,7 @@ fn a_stream_that_becomes_long_gets_the_workers_that_were_refused() {
     });
     assert_eq!(read(&t.path("target")), data);
     log.sort();
-    let expected = [&["login"; 9][..], &["refused"; 2], &["session"]].concat();
+    let expected = [&["login"; 9][..], &["refused"], &["session"]].concat();
     assert_eq!(log, expected);
 }
 
@@ -420,8 +444,8 @@ fn some_streams_start_all_workers_at_once() {
     let t = Tmp::new();
     for (options, logins, sessions) in [
         (&["--performance-tuning", "workers=3"][..], 4, 0),
-        (&["--performance-tuning", "pipeline-depth=1"], 7, 2),
-        (&["-A"], 7, 2),
+        (&["--performance-tuning", "pipeline-depth=1"], 9, 0),
+        (&["-A"], 9, 0),
     ] {
         let go = go_at(&t, logins + sessions);
         let mut log = upload(&t, options, "target", move |mut pipe| {
