@@ -145,6 +145,11 @@ impl Controls {
             parent.add_bytes(bytes);
         }
     }
+    /// The length that `set_size` was told, if any.
+    pub fn length(&self) -> Option<u64> {
+        let known = self.progress.scan_done.load(Relaxed);
+        known.then(|| self.progress.bytes_total.load(Relaxed))
+    }
     pub fn set_size(&self, size: u64) {
         let previous = self.progress.bytes_total.swap(size, Relaxed);
         if let Some(parent) = &self.parent_progress {

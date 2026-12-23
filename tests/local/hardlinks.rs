@@ -807,7 +807,7 @@ fn hardlink_events(t: &Tmp) -> (usize, usize, Vec<(usize, usize)>) {
             "kept" => kept += 1,
             "replaced" => replaced += 1,
             // Counted by the tests that expect them.
-            "worker" | "copied" | "retried" | "failed" | "check" => {}
+            "worker" | "copied" | "retried" | "failed" | "check" | "recheck" | "sources" => {}
             "link" => requests.push((
                 words.next().unwrap().parse().unwrap(),
                 words.next().unwrap().parse().unwrap(),
@@ -839,11 +839,9 @@ fn linked_pairs(t: &Tmp, groups: usize) -> Vec<(u64, u64)> {
 
 #[cfg(debug_assertions)]
 #[test]
-fn hardlink_reruns_keep_representatives_in_the_planner_and_send_links_ahead() {
-    // 600 two-name groups take three link requests of at most 256 links.
-    // The receiver, a process of its own even for a local destination, is
-    // sent all three before the first is answered. An unchanged rerun
-    // keeps every representative without a worker, and links again what a
+fn hardlink_reruns_keep_representatives_in_the_planner_and_link_what_is_missing() {
+    // 600 two-name groups take one link request. An unchanged rerun keeps
+    // every representative without a worker, and links again only what a
     // name lost.
     for remote in [true, false] {
         let t = Tmp::new();
@@ -858,22 +856,29 @@ fn hardlink_reruns_keep_representatives_in_the_planner_and_send_links_ahead() {
             )
             .unwrap();
         }
-        let expected = vec![(256, 0), (256, 1), (88, 2)];
         assert_output_ok(&copy_recording_hardlinks(&t, &[], remote).run().unwrap());
+        let linked = vec![(600, 0)];
         assert_eq!(
             hardlink_events(&t),
-            (0, 0, expected.clone()),
+            (0, 0, linked.clone()),
             "remote={remote}"
         );
         let first = linked_pairs(&t, 600);
 
-        assert_output_ok(&copy_recording_hardlinks(&t, &[], remote).run().unwrap());
-        assert_eq!(
-            hardlink_events(&t),
-            (600, 0, expected.clone()),
-            "remote={remote}"
-        );
-        assert_eq!(linked_pairs(&t, 600), first);
+        // Where numbers do not tell files apart, the receiver is asked.
+        for (env, links) in [("NONE", vec![]), ("SYQ_TEST_UNTRUSTED_LINK_COUNTS", linked)] {
+            let output = copy_recording_hardlinks(&t, &[], remote)
+                .env(env, "1")
+                .run()
+                .unwrap();
+            assert_output_ok(&output);
+            assert_eq!(
+                hardlink_events(&t),
+                (600, 0, links),
+                "remote={remote}, {env}"
+            );
+            assert_eq!(linked_pairs(&t, 600), first);
+        }
 
         // A name that lost its link, and a representative whose mode
         // differs, are repaired around the kept file.
@@ -884,13 +889,91 @@ fn hardlink_reruns_keep_representatives_in_the_planner_and_send_links_ahead() {
         fs::set_permissions(t.path("dst/d500/a"), fs::Permissions::from_mode(0o600)).unwrap();
         assert_output_ok(&copy_recording_hardlinks(&t, &[], remote).run().unwrap());
         // The representative whose mode changes is left to a worker.
-        assert_eq!(hardlink_events(&t), (599, 0, expected), "remote={remote}");
+        assert_eq!(
+            hardlink_events(&t),
+            (599, 0, vec![(3, 0)]),
+            "remote={remote}"
+        );
         assert_eq!(linked_pairs(&t, 600), first);
         assert_eq!(
             fs::metadata(t.path("dst/d500/a")).unwrap().mode() & 0o777,
             fs::metadata(t.path("src/d500/a")).unwrap().mode() & 0o777
         );
     }
+}
+
+/// Links go in requests of 4,096, and so do the questions about their
+/// sources, which name a file once for all its links in a request. They are
+/// sent before earlier ones are answered, so that many links do not take a
+/// round trip each time.
+#[cfg(debug_assertions)]
+#[test]
+fn many_hard_links_are_asked_about_and_made_ahead() {
+    let events = |t: &Tmp, what: &str| -> Vec<(usize, usize)> {
+        let events = fs::read_to_string(t.path("hardlink-events")).unwrap_or_default();
+        let events = events
+            .lines()
+            .filter_map(|line| line.strip_prefix(what)?.strip_prefix(' '));
+        let number = |word: Option<&str>| word.unwrap().parse().unwrap();
+        events
+            .map(|numbers| {
+                let mut words = numbers.split(' ');
+                (number(words.next()), number(words.next()))
+            })
+            .collect()
+    };
+    let t = Tmp::new();
+    // One file with 8,000 names, and 300 with two.
+    write(&t.path("src/many"), b"many names");
+    for index in 0..8000 {
+        let name = |name: &str| t.path(&format!("src/d{}/{name}{index}", index / 200));
+        if index < 300 {
+            write(&name("a"), format!("{index}").as_bytes());
+            fs::hard_link(name("a"), name("b")).unwrap();
+        }
+        fs::create_dir_all(name("m").parent().unwrap()).unwrap();
+        fs::hard_link(t.path("src/many"), name("m")).unwrap();
+    }
+    let (from, to) = (format!("host:{}", t.s("src/")), t.s("dst/"));
+    let download = || {
+        let _ = fs::remove_file(t.path("hardlink-events"));
+        let args = ["-aH", "--rsync-path", env!("CARGO_BIN_EXE_syq"), &from, &to];
+        let output = remote_syq_command(&t, &fake_rsh(&t), &args)
+            .env("SYQ_TEST_HARDLINK_EVENTS", t.path("hardlink-events"))
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+    };
+    download();
+    let total = |events: &[(usize, usize)]| events.iter().map(|event| event.0).sum::<usize>();
+    let ahead = |events: &[(usize, usize)]| {
+        // Long paths can make a request smaller.
+        assert!((3..=8).contains(&events.len()), "{events:?}");
+        assert!(events.iter().any(|event| event.1 > 0), "{events:?}");
+    };
+    let links = events(&t, "link");
+    ahead(&links);
+    assert!(links.iter().all(|event| event.0 <= 4096), "{links:?}");
+    assert_eq!(total(&links), 8300);
+    let sources = events(&t, "sources");
+    ahead(&sources);
+    // Each file is asked about once for all its links in a request, and the
+    // one with many names in two requests at least.
+    let asked = total(&sources) - 8300;
+    assert!((302..=300 + sources.len()).contains(&asked), "{sources:?}");
+    let many = identity(&t.path("dst/many"));
+    for index in 0..8000 {
+        let name = |name: &str| t.path(&format!("dst/d{}/{name}{index}", index / 200));
+        assert_eq!(identity(&name("m")), many);
+        if index < 300 {
+            assert_eq!(identity(&name("a")), identity(&name("b")));
+            assert_eq!(read(&name("b")), format!("{index}").as_bytes());
+        }
+    }
+    // With all names in place, only the files are asked about.
+    download();
+    assert!(events(&t, "link").is_empty() && events(&t, "sources").is_empty());
+    assert_eq!(events(&t, "recheck"), [(301, 0)]);
 }
 
 #[cfg(debug_assertions)]
