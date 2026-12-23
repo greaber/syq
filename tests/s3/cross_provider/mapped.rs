@@ -318,9 +318,21 @@ fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
     ] {
         for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
             let ends = Ends::new(Route::Relay, temp.path(), &seeds(&objects), &[]);
-            ends.source.faults.lock().unwrap().page_size = page;
+            {
+                // How far a long listing is divided depends on when it learns
+                // the directories: here, while most of it is still ahead.
+                let mut faults = ends.source.faults.lock().unwrap();
+                faults.page_size = page;
+                faults.directories_before_third_page =
+                    (objects.len() == 12_000).then(Default::default);
+            }
             let arguments = [selector, include].concat();
             let ordered = ends.map(&arguments);
+            ends.source
+                .faults
+                .lock()
+                .unwrap()
+                .directories_before_third_page = None;
             assert!(ordered.status.success(), "{}", output_text(&ordered));
             let starts: Vec<String> = ends
                 .asked_of_source()

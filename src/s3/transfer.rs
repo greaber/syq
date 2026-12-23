@@ -1,6 +1,7 @@
 use super::Route;
 mod authorization;
 mod checkpoint;
+pub(in crate::s3) mod comparison;
 mod cross_copy;
 mod directory_permissions;
 mod discovery;
@@ -216,7 +217,7 @@ pub(super) struct Engine {
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
     /// What earlier copies learned about the objects this one lists.
-    seen: OnceLock<Seen>,
+    seen: OnceLock<Arc<Seen>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -285,6 +286,11 @@ impl Download {
     fn metadata(&self) -> Option<crate::mapping::Metadata> {
         self.mapping.as_ref().and_then(|m| m.metadata)
     }
+}
+/// What was read of a source directory before its turn in the plan.
+enum Early {
+    Page(super::listing::engine::Page),
+    Whole(client::Listing),
 }
 struct DownloadPlan {
     jobs: Vec<Download>,
@@ -523,6 +529,26 @@ impl Engine {
     }
     pub async fn new(args: Arc<Args>, progress: Arc<Progress>) -> Result<Arc<Self>> {
         let setup = super::diagnostics::start();
+        let (engine, note) = Self::connect(args, progress).await?;
+        let (args, progress) = (&engine.args, &engine.progress);
+        if let Some(note) = note.filter(|_| args.verbose > 0) {
+            progress.println(&note);
+        }
+        // With a bandwidth limit, requests wait for each other.
+        if matches!(engine.options.route, Route::Upload | Route::Download)
+            && engine.options.retries > 0
+            && args.transfer.bwlimit_bytes == 0
+        {
+            let progress = progress.clone();
+            engine
+                .tuning
+                .follow_requests(move || (progress.bytes_left(), progress.files_left()));
+        }
+        super::diagnostics::elapsed(setup, "client_setup", 0);
+        Ok(Arc::new(engine))
+    }
+    /// An engine with its connections, and what to tell the user about them.
+    async fn connect(args: Arc<Args>, progress: Arc<Progress>) -> Result<(Self, Option<String>)> {
         let mut options = args.storage.options.clone().unwrap();
         // A delegated signing request carries the caller's endpoint. For a
         // local client, leave environment and profile resolution to the SDK.
@@ -544,9 +570,6 @@ impl Engine {
             Some(outage.clone()),
         )
         .await?;
-        if let Some(note) = note.filter(|_| args.verbose > 0) {
-            progress.println(&note);
-        }
         anyhow::ensure!(
             authorization.is_none() || (options.ambient() && options.source_service.is_none()),
             "only s3:// buckets can be used with --auth-from"
@@ -578,17 +601,8 @@ impl Engine {
             tuning.requests.share(shared.clone());
             source.tuning.requests.share(shared);
         }
-        // With a bandwidth limit, requests wait for each other.
-        if matches!(options.route, Route::Upload | Route::Download)
-            && options.retries > 0
-            && args.transfer.bwlimit_bytes == 0
-        {
-            let progress = progress.clone();
-            tuning.follow_requests(move || (progress.bytes_left(), progress.files_left()));
-        }
-        super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
-        Ok(Arc::new(Self {
+        let engine = Self {
             tuning,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_wake: tokio::sync::Notify::new(),
@@ -617,7 +631,8 @@ impl Engine {
             destination_unordered: Default::default(),
             checkpoints: Default::default(),
             checkpoints_left: Default::default(),
-        }))
+        };
+        Ok((engine, note))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let engine = self.clone();
@@ -722,7 +737,11 @@ impl Engine {
             // The listing that follows the plan first makes sure that there is
             // something to list. After the one above, a few files are sooner
             // asked about at once.
-            if !listed || plan.len() >= discovery::BACKGROUND_KEYS {
+            let unknown = plan
+                .iter()
+                .filter(|source| self.remembered_upload(source).is_none());
+            let many = discovery::BACKGROUND_KEYS;
+            if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {
                     source.key.as_str().into()
                 })
@@ -1610,7 +1629,8 @@ impl Engine {
             &self.options,
             &self.args,
             segments,
-            keys,
+            // They know better than an earlier listing.
+            keys.telling(self.seen.get().cloned()),
             self.cancelled.clone(),
             self.progress.clone(),
         )
@@ -1714,7 +1734,7 @@ impl Engine {
         source: Source,
         (object, head): (
             &Object,
-            &aws_sdk_s3::operation::head_object::HeadObjectOutput,
+            Option<&aws_sdk_s3::operation::head_object::HeadObjectOutput>,
         ),
         refresh_head: bool,
         basis: MatchBasis,
@@ -1756,7 +1776,10 @@ impl Engine {
             }
             (&current, &refreshed)
         } else {
-            (object, head)
+            (
+                object,
+                head.context("metadata of the destination is missing")?,
+            )
         };
         let mut metadata = object.metadata_or_plain();
         if flags & crate::proto::flags::TIMES != 0 {
@@ -1877,7 +1900,15 @@ impl Engine {
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
         // reports a key absent (`discovery::listed`).
-        let head = if listed == Listed::Absent {
+        let remembered = self
+            .remembered_upload(&source)
+            .filter(|object| match listed {
+                Listed::Unknown => true,
+                // A later listing knows better.
+                Listed::Absent => false,
+                Listed::Present(size) => size == object.size,
+            });
+        let head = if listed == Listed::Absent || remembered.is_some() {
             None
         } else {
             // A check is a request like any other: the request limit bounds
@@ -1903,10 +1934,9 @@ impl Engine {
         let existing = head
             .as_ref()
             .map(|head| client::from_head(&source.key, head))
-            .transpose()?;
-        if let Some(object) = &existing {
-            self.learn(object, clock);
-        }
+            .transpose()?
+            .inspect(|object| self.learn(object, clock))
+            .or(remembered);
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
@@ -1992,7 +2022,7 @@ impl Engine {
             return self
                 .prepare_accepted_upload(
                     source,
-                    (existing.as_ref().unwrap(), head.as_ref().unwrap()),
+                    (existing.as_ref().unwrap(), head.as_ref()),
                     false,
                     basis,
                 )
@@ -2171,6 +2201,25 @@ impl Engine {
                     },
                 };
                 same_contents = source_hash.eq_ignore_ascii_case(&destination_hash);
+                // Right after this machine uploaded the object, another client
+                // could have stored the same bytes as something else, such as
+                // the target of a symlink.
+                let seen = || self.seen.get()?.current(&source.key, true);
+                if same_contents && head.is_none() && seen().is_none() {
+                    clock = self.tuning.service_clock();
+                    let head = self.upload_head(&source.key, false, None).await?;
+                    let object = head
+                        .map(|head| client::from_head(&source.key, &head))
+                        .transpose()?
+                        .inspect(|object| self.learn(object, clock));
+                    same_contents = object.is_some_and(|object| {
+                        let hash = self.stored_comparison_hash(&object);
+                        (object.kind(), object.size) == (source.kind(), size)
+                            && hash.is_some_and(|(stored, hash)| {
+                                stored == algorithm && hash.eq_ignore_ascii_case(&source_hash)
+                            })
+                    });
+                }
                 basis = MatchBasis::digest(algorithm, stored_hash.is_some());
             }
         }
@@ -2192,7 +2241,7 @@ impl Engine {
             return self
                 .prepare_accepted_upload(
                     source,
-                    (existing.as_ref().unwrap(), head.as_ref().unwrap()),
+                    (existing.as_ref().unwrap(), head.as_ref()),
                     true,
                     basis,
                 )
@@ -3038,20 +3087,25 @@ impl Engine {
         if locations.len() == 1 {
             self.recall_downloads(&base, locations);
         }
-        let list = async |prefix: &str, first| {
+        let list = async |prefix: &str, first: Option<_>| {
             self.recall_downloads(&base, locations);
+            // Without a first page, a request about the name itself runs beside
+            // the listing.
+            let beside = usize::from(first.is_none());
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
                 source_bucket,
                 prefix,
-                self.source_listing_concurrency(),
+                self.source_listing_concurrency()
+                    .min(self.tuning.request_limit().saturating_sub(beside))
+                    .max(1),
                 client::ListOptions {
                     matcher: matcher.as_ref(),
                     retain_times: self.args.selection.expressions.uses_source_s3_time(),
                     slots: None,
                     first,
-                    seen: self.seen.get(),
+                    seen: self.seen.get().map(Arc::as_ref),
                 },
             )
             .await
@@ -3067,39 +3121,37 @@ impl Engine {
                     check_prefix(&selector.0),
                     super::listing::engine::read(store, &path, false, None)
                 )?;
-                return Ok((selector, None, None, Some(first)));
+                return Ok((selector, None, None, Some(Early::Page(first))));
             }
             let mut copy_source = None;
             let mut exact = None;
-            let mut first = None;
+            let mut early = None;
             if !selector.0.is_empty() && !prefix {
                 // A download compares the exact source with an existing
                 // file; a server copy reads its checksums later if needed.
                 let ask_checksums =
                     !self.options.route.between_buckets() && self.uses_provider_checksums();
                 let head = self.source_head(&selector.0, ask_checksums);
-                // An earlier copy found a directory of this name.
                 let path = prefix_for(&selector.0);
-                let maybe = selector.2 != SourceSelection::File;
-                let page = async {
-                    match maybe {
-                        true => self.expected_page(&path, locations).await,
+                let expected =
+                    selector.2 != SourceSelection::File && self.expects_directory(locations);
+                let listing = async {
+                    match expected {
+                        true => Some(list(&path, None).await),
                         false => None,
                     }
                 };
-                let mut source = match select(pin!(head), pin!(page)).await {
-                    Either::Left((source, page)) => {
-                        // An object, or a failure, decides by itself.
-                        if matches!(source, Ok(None)) {
-                            first = page.await;
-                        }
-                        source?
-                    }
-                    Either::Right((page, head)) => {
-                        first = page;
-                        head.await?
-                    }
+                let (mut source, listed) = match select(pin!(head), pin!(listing)).await {
+                    // An object, or a failure, decides by itself.
+                    Either::Left((source, listing)) => match source? {
+                        None => (None, listing.await),
+                        found => (found, None),
+                    },
+                    Either::Right((listed, head)) => (head.await?, listed),
                 };
+                if source.is_none() {
+                    early = listed.transpose()?.map(Early::Whole);
+                }
                 if source.is_none() && self.args.mapping.input.is_some() {
                     source = self.source_head(&format!("{}/", selector.0), false).await?;
                 }
@@ -3110,7 +3162,7 @@ impl Engine {
                     exact = source.map(|(object, _)| object);
                 }
             }
-            Ok::<_, anyhow::Error>((selector, exact, copy_source, first))
+            Ok::<_, anyhow::Error>((selector, exact, copy_source, early))
         });
         let selectors = if ahead.is_some() {
             directory_checks(checks, pairs).left_stream()
@@ -3124,8 +3176,13 @@ impl Engine {
                 (key, path, selection, declared_kind, expected_hash, metadata),
                 exact,
                 mut copy_source,
-                mut first,
+                early,
             ) = selector?;
+            let (first, early) = match early {
+                Some(Early::Page(page)) => (Some(page), None),
+                Some(Early::Whole(listing)) => (None, Some(listing)),
+                None => (None, None),
+            };
             let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
             } else {
@@ -3134,7 +3191,7 @@ impl Engine {
             let contents = selection == SourceSelection::Contents;
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
-                if let Some(first) = first.take() {
+                if let Some(first) = first {
                     Some(list(&prefix, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
@@ -3142,7 +3199,7 @@ impl Engine {
                     Some(listed)
                 }
             } else {
-                None
+                early
             };
             let from_listing = self.args.mapping.input.is_none() && exact.is_none();
             if from_listing && selection != SourceSelection::File {
@@ -3204,7 +3261,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, first.take()).await?,
+                        None => list(&prefix, None).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -4897,7 +4954,8 @@ impl Engine {
             (hash.to_owned(), None)
         } else {
             // Different times suggest an update. Always compare hashes.
-            self.read_for_hash(object, requested, !same_time).await?
+            self.read_for_hash(object, requested, !same_time, None)
+                .await?
         };
         if !actual.eq_ignore_ascii_case(&expected) {
             return Ok(DownloadCheck::Different(body));
@@ -5090,38 +5148,51 @@ impl Engine {
         object: &Object,
         algorithm: HashAlgorithm,
     ) -> Result<String> {
-        Ok(self.read_for_hash(object, algorithm, false).await?.0)
+        Ok(self.read_for_hash(object, algorithm, false, None).await?.0)
     }
 
+    /// Hash `object`, whose whole body may be on its way already as `initial`.
     async fn read_for_hash(
         self: &Arc<Self>,
         object: &Object,
         algorithm: HashAlgorithm,
         retain: bool,
+        initial: Option<(ByteStream, super::tuning::Permit)>,
     ) -> Result<(String, Option<SingleBody>)> {
         // The hash of any range that starts at a whole MiB fits in the tree.
         let range = self.part_size(object.size).next_multiple_of(1 << 20);
         let at_once = self.part_workers().min(self.tuning.request_capacity());
-        if algorithm == HashAlgorithm::Blake3 && object.size > range && at_once > 1 {
+        if initial.is_none()
+            && algorithm == HashAlgorithm::Blake3
+            && object.size > range
+            && at_once > 1
+        {
             return Ok((self.blake3_in_ranges(object, range).await?, None));
         }
-        let mut slot = self.tuning.requests.acquire().await;
+        let (mut initial, mut slot) = match initial {
+            Some((body, slot)) => (Some(body), slot),
+            None => (None, self.tuning.requests.acquire().await),
+        };
         let mut attempt = 0;
         loop {
             self.check_cancelled()?;
-            let mut answered = false;
+            let mut answered = initial.is_some();
             let mut retry_delay = None;
             let mut unanswerable = false;
             let result: Result<(String, Option<ComparedBody>)> = async {
-                let mut body = slot
-                    .run(self.get_pinned_body(
-                        object,
-                        attempt,
-                        &mut answered,
-                        &mut retry_delay,
-                        &mut unanswerable,
-                    ))
-                    .await?;
+                let mut body = match initial.take() {
+                    Some(body) => body,
+                    None => {
+                        slot.run(self.get_pinned_body(
+                            object,
+                            attempt,
+                            &mut answered,
+                            &mut retry_delay,
+                            &mut unanswerable,
+                        ))
+                        .await?
+                    }
+                };
                 // Only reserve memory once the pinned response has arrived.
                 // A failed attempt drops its bytes before the retry.
                 let mut saved =
