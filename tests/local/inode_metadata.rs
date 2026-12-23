@@ -392,6 +392,26 @@ fn xattrs_preserve_readonly_files_and_directory_permissions() {
     fs::set_permissions(t.path("dst"), fs::Permissions::from_mode(0o750)).unwrap();
 }
 
+/// A directory that a copy has to make writable for a while keeps its mode, as
+/// without `-p`, and still gets what else the copy sets.
+#[test]
+fn a_read_only_directory_gets_its_xattrs_along_with_its_mode() {
+    let t = Tmp::new();
+    write(&t.path("src/directory/file"), b"data");
+    fs::create_dir_all(t.path("dst/directory")).unwrap();
+    fs::set_permissions(t.path("dst/directory"), fs::Permissions::from_mode(0o555)).unwrap();
+    set_attr(&t.path("src/directory"), "user.binary", b"value");
+    run_ok(&["-rX", &t.s("src/"), &t.s("dst/")]);
+    assert_eq!(fs::read(t.path("dst/directory/file")).unwrap(), b"data");
+    assert_eq!(
+        attr(&t.path("dst/directory"), "user.binary"),
+        Some(b"value".to_vec())
+    );
+    let mode = fs::metadata(t.path("dst/directory")).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o555);
+    fs::set_permissions(t.path("dst/directory"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn symlink_metadata_never_comes_from_its_target() {
     let t = Tmp::new();
