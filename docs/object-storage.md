@@ -120,6 +120,14 @@ If 8 requests in a row still fail, syq stops; rerun the command once the
 service is back. In an upload or a download, one object that the service can't
 store or read doesn't stop the others by itself, however many parts it has.
 
+On a crowded network, a few requests can get stuck at a small part of the
+others' speed. If the copy would end up waiting for one, syq sends it again. A
+download goes on from about where it was. An upload starts its part over, or
+its file if that takes only one request, so a copy can send up to an eighth
+more data. The service counts it as another request, which some charge for,
+but it isn't one of the retries. This doesn't happen with `--s3-retries 0`, a
+bandwidth limit or a fixed [request count](tuning.md#s3-copies).
+
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
 from time to time. A fixed [request count](tuning.md#s3-copies) doesn't adapt,
