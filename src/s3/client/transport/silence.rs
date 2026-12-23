@@ -10,7 +10,7 @@
 //! minute although it was asked, while new ones can be made.
 //!
 //! On a very crowded path, answers can be missing for that long, too. But there, shorter
-//! silences come and go before. So it must also last much longer than any of them.
+//! silences come and go before. So it must also last twice as long as any of them.
 //!
 //! After an outage, it can take two more minutes until the system asks again. So it must
 //! also have done that in vain since new ones can be made.
@@ -37,8 +37,8 @@ use tokio::{
 const LOOK: Duration = Duration::from_secs(10);
 /// A connection can end once nothing was heard on it for this many looks, a minute.
 const SILENCE: u32 = 6;
-/// And for so many times as long as others heard nothing before they went on.
-const LONGER: u32 = 3;
+/// And for so many times as long as any that then went on.
+const LONGER: u32 = 2;
 /// The system itself ends a connection after this many questions for a sign of life in
 /// vain, a quarter of an hour. Linux goes on for as long with what it has to send.
 const PATIENCE: u32 = 90;
@@ -272,6 +272,11 @@ impl<S: Write + System + Unpin> Write for Listening<S> {
 impl<S: Connection> Connection for Listening<S> {
     fn connected(&self) -> Connected {
         self.stream.connected()
+    }
+}
+impl<S: std::fmt::Debug> std::fmt::Debug for Listening<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.stream.fmt(f)
     }
 }
 

@@ -59,9 +59,9 @@ class Runs:
                 raise ToolError(f"{situation.name} is too slow to judge: no fixed worker count "
                                 f"finished every draw in {situations.LIMIT_S} s")
 
-    def judge(self, chosen):
+    def judge(self, chosen, fixed=True):
         return [judge.judge(situation, self.results[situation.name], self.base.name,
-                            self.new and self.new.name) for situation in chosen]
+                            self.new and self.new.name, fixed=fixed) for situation in chosen]
 
 
 def draws_of(situation, draws):
@@ -86,14 +86,15 @@ def changes(runs, chosen, draws):
             for situation in chosen}
 
 
-def compare(tunnel, chosen, draws, base, new):
+def compare(tunnel, chosen, draws, base, new, sweep=True):
     runs = Runs(tunnel, base, new)
     runs.add([(situation, build, draws_of(situation, draws)) for situation in chosen
               for build in (base, new) if build], "automatic copies")
-    runs.sweep(chosen, draws)
+    if sweep:
+        runs.sweep(chosen, draws)
     for situation in chosen:
         for name, results in runs.results[situation.name].items():
             if strayed(situation, results):
                 raise ToolError(f"{situation.name} with {name}: nothing shows that the data went "
                                 "over TCP")
-    return runs.judge(chosen)
+    return runs.judge(chosen, fixed=sweep)

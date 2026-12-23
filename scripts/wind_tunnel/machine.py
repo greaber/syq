@@ -10,6 +10,7 @@ results are kept instead of being measured again.
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import fcntl
+import functools
 import hashlib
 import inspect
 import json
@@ -30,7 +31,30 @@ from wind_tunnel import judge
 
 ROOT = Path(__file__).resolve().parents[2]
 GUEST = ROOT / "tests/wind-tunnel"
-WORK = ROOT / "target/wind-tunnel"
+
+
+def cache_directory():
+    override = os.environ.get("SYQ_WIND_TUNNEL_CACHE")
+    if override:
+        return Path(override).expanduser().resolve()
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return (Path(cache).expanduser() / "syq/wind-tunnel").resolve()
+
+
+WORK = cache_directory()
+
+# Matches BINARY_INPUTS in build.rs: changes outside these paths do not change
+# the compiled syq executable.
+BINARY_INPUTS = (
+    "src", "crates", "schemas", "build.rs", "Cargo.toml", "Cargo.lock",
+    ".cargo/config.toml", "rust-toolchain.toml",
+)
+BUILD_ENV_KEYS = (
+    "RUSTC", "CARGO_BUILD_RUSTC", "RUSTUP_TOOLCHAIN", "LIBSQLITE3_FLAGS",
+    "SYQ_RELEASE_BUILD", "SYQ_HELPER_RELEASE", "SYQ_NIX_REVISION",
+)
+# Mount points replaced by prepare_machine() inside the UML guest.
+GUEST_MASKED = (Path("/proc"), Path("/sys"), Path("/tmp"), Path("/run"), Path("/root"))
 
 KERNEL = "6.18.70"
 KERNEL_SHA256 = "92226180b2aebb92a50e71842f84d94d032ac5bbca38adbb9fd975ddeba4c31c"
@@ -127,21 +151,69 @@ def kernel():
     return program
 
 
+@functools.lru_cache(maxsize=8)
+def _rustc_version(compiler, _toolchain, _path):
+    return output(compiler, "-V", cwd=ROOT).strip()
+
+
+def build_flags(release):
+    flags = {name: value for name, value in os.environ.items()
+             if "RUSTFLAGS" in name or name.startswith("CARGO_PROFILE_")}
+    return flags | ({} if release else QUICK)
+
+
+def build_recipe(release, flags=None):
+    """Hash every compiler and build-script environment input that affects the
+    built executable."""
+    inputs = dict(build_flags(release) if flags is None else flags)
+    for key in BUILD_ENV_KEYS:
+        if key in os.environ:
+            inputs[key] = os.environ[key]
+    compiler = os.environ.get("RUSTC") or os.environ.get("CARGO_BUILD_RUSTC") or "rustc"
+    inputs["rustc"] = _rustc_version(
+        compiler, os.environ.get("RUSTUP_TOOLCHAIN"), os.environ.get("PATH"))
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def guest_digest():
+    """Fingerprint of tests/wind-tunnel sources and compiler settings."""
+    files = [GUEST / "Cargo.toml", GUEST / "Cargo.lock",
+             *sorted(path for path in (GUEST / "src").rglob("*") if path.is_file())]
+    parts = [(str(path.relative_to(GUEST)), sha256_file(path)) for path in files]
+    parts.append(("recipe", build_recipe(release=True)))
+    return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def require_guest_visible(path, label):
+    """Reject paths shadowed by the UML guest's mounts before launching a VM."""
+    resolved = Path(path).resolve()
+    for masked in GUEST_MASKED:
+        for candidate in (masked, masked.resolve()):
+            if resolved == candidate or candidate in resolved.parents:
+                raise ToolError(
+                    f"{label} ({resolved}) cannot live under {masked}: the virtual machine "
+                    f"mounts over {masked}; set SYQ_WIND_TUNNEL_CACHE elsewhere")
+
+
 def guest():
-    """The guest program and the library it preloads, from this checkout. A
-    changed guest is installed beside the one that running copies use."""
-    target = WORK / "guest"
-    with Locked(WORK / "guest.lock"):
+    """The guest program and the library it preloads, from this checkout. Built
+    in this checkout's own Cargo target directory so worktrees never share
+    mutable build intermediates, then installed immutably by source digest in
+    the shared cache."""
+    key = guest_digest()
+    slot = WORK / "guest" / key
+    installed = [slot / name for name in ("wind-tunnel", "libwind_tunnel_preload.so")]
+    if all(place.exists() for place in installed):
+        return installed
+    target = ROOT / "target/wind-tunnel/guest"
+    with Locked(WORK / f"guest-{key}.lock"), Locked(target.with_suffix(".lock")):
+        if all(place.exists() for place in installed):
+            return installed
         output("cargo", "build", "--release", "--locked", "--quiet",
-               "--manifest-path", str(GUEST / "Cargo.toml"),
+               "--manifest-path", str(GUEST / "Cargo.toml"), cwd=ROOT,
                env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-        installed = []
-        for name in ("wind-tunnel", "libwind_tunnel_preload.so"):
-            built = target / "release" / name
-            place = target / sha256_file(built)[:12] / name
-            if not place.exists():
-                install(built, place)
-            installed.append(place)
+        for name, place in zip(("wind-tunnel", "libwind_tunnel_preload.so"), installed):
+            install(target / "release" / name, place)
     return installed
 
 
@@ -155,6 +227,15 @@ def host_versions():
 
 def git(*args, **more):
     return output("git", "-C", str(ROOT), *args, **more).strip()
+
+
+def tree_digest(revision, paths):
+    """A 40-hex fingerprint of `paths` at `revision`, or `revision` if none
+    exist there."""
+    listed = git("ls-tree", revision, "--", *paths)
+    if not listed:
+        return revision
+    return hashlib.sha256(listed.encode("utf-8")).hexdigest()[:40]
 
 
 def source_of(name):
@@ -207,13 +288,12 @@ def build(name, source, release=False):
         return Build(name, source.name[:12], source)
     revision = source
     kind = "release" if release else "quick"
-    flags = {name: value for name, value in os.environ.items()
-             if "RUSTFLAGS" in name or name.startswith("CARGO_PROFILE_")}
-    flags |= {} if release else QUICK
-    recipe = hashlib.sha256(json.dumps(flags, sort_keys=True).encode()).hexdigest()[:8]
-    program = WORK / "builds" / f"{revision}-{kind}-{recipe}"
+    flags = build_flags(release)
+    recipe = build_recipe(release, flags)
+    key = tree_digest(revision, BINARY_INPUTS)
+    program = WORK / "builds" / f"{key}-{kind}-{recipe}"
     if not program.exists():
-        with checkout(revision, kind) as tree:
+        with checkout(revision, kind, key) as tree:
             started = time.monotonic()
             if not program.exists():
                 target = WORK / f"cargo-{kind}"
@@ -232,7 +312,7 @@ QUICK = {"CARGO_INCREMENTAL": "1", "SCCACHE_ALLOW_INCREMENTAL": "1",
 
 
 @contextmanager
-def checkout(revision, kind):
+def checkout(revision, kind, identity=None):
     """The files of a revision, for one user at a time. Every revision goes in
     the same place, through an index of its own. Git then touches only the
     files that differ from the one before, and Cargo rebuilds only what they
@@ -244,7 +324,8 @@ def checkout(revision, kind):
             env=os.environ | {"GIT_INDEX_FILE": str(WORK / f"index-{kind}")})
         # Without this a build would take the identity of the checkout around it.
         (tree / ".cargo_vcs_info.json").write_text(
-            json.dumps({"git": {"sha1": revision}, "path_in_vcs": ""}), encoding="utf-8")
+            json.dumps({"git": {"sha1": identity or revision}, "path_in_vcs": ""}),
+            encoding="utf-8")
         yield tree
 
 
@@ -271,9 +352,13 @@ class Tunnel:
     def __init__(self, jobs=None, real=False):
         self.real = real
         # Leave most of a shared machine alone. Virtual machines only take time
-        # nothing else wants, but still get in the way of what others measure.
-        self.jobs = jobs or max(2, os.cpu_count() // (8 if real else 6))
+        # nothing else wants, but still thrash caches and context switches when
+        # many run at once.
+        self.jobs = jobs or (max(2, os.cpu_count() // 8) if real
+                             else min(8, max(2, os.cpu_count() // 6)))
         require("cargo", "unshare" if real else "chrt")
+        if not real:
+            require_guest_visible(WORK, "wind-tunnel cache")
         self.program, self.preload = guest()
         self.kernel = None if real else kernel()
         parts = [self.program, self.preload, *([] if real else [self.kernel])]
@@ -311,6 +396,9 @@ class Tunnel:
                 "con0=fd:0,fd:1", "quiet", "--", "guest", plan, str(directory)]
 
     def _run(self, copy):
+        if not self.real:
+            require_guest_visible(WORK, "wind-tunnel cache")
+            require_guest_visible(copy.build.program, f"build {copy.build.name}")
         (WORK / "vm").mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=WORK / "vm") as directory:
             directory = Path(directory)

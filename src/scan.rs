@@ -27,6 +27,22 @@ pub const BATCH: usize = 4096;
 /// A local copy to memory-backed storage can end with only a few
 /// MiB free for the scanner and workers together.
 pub(crate) const SMALL_BATCH: usize = 128;
+
+/// Maximum entries per scan batch or explicit-list chunk. Debug tests can
+/// lower this via `SYQ_TEST_SCAN_BATCH_ENTRIES` to exercise multi-batch
+/// pipelining without creating tens of thousands of files.
+pub(crate) fn batch_entries() -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(entries) = std::env::var("SYQ_TEST_SCAN_BATCH_ENTRIES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&entries| entries > 0)
+    {
+        return entries.min(BATCH);
+    }
+    BATCH
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Batching {
     #[default]
@@ -41,17 +57,19 @@ pub(crate) enum Batching {
 
 impl Batching {
     fn chunk(self) -> usize {
-        match self {
+        let base = match self {
             Self::Normal | Self::Remote | Self::Compact => FIRST_BATCH,
             Self::Minimal => SMALL_BATCH,
-        }
+        };
+        base.min(self.batch())
     }
     fn batch(self) -> usize {
-        match self {
+        let limit = match self {
             Self::Normal | Self::Remote => BATCH,
             Self::Compact => FIRST_BATCH,
             Self::Minimal => SMALL_BATCH,
-        }
+        };
+        limit.min(batch_entries())
     }
 }
 
@@ -683,7 +701,7 @@ fn receive_scan(
             None if finished => break,
             None => {}
         }
-        let chunk = if first_batch && batch.len() >= FIRST_BATCH {
+        let chunk = if first_batch && batch.len() >= FIRST_BATCH.min(limit) {
             let remaining = FIRST_BATCH_MAX_DELAY.saturating_sub(scan_started.elapsed());
             match incoming.within(remaining) {
                 Ok(chunk) => Some(chunk),
@@ -787,16 +805,17 @@ impl Scans {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(ScanWarning),
     ) -> Result<u64> {
+        let limit = self.batches.batch();
         let mut batch = Vec::with_capacity(if self.batches == Batching::Minimal {
-            SMALL_BATCH + 1
+            (SMALL_BATCH + 1).min(limit + 1)
         } else {
-            FIRST_BATCH
+            FIRST_BATCH.min(limit)
         });
         batch.extend(root);
         let mut ignored_batch = Vec::new();
         let left_out = receive_scan(
             self.rx.as_ref().expect("the producer has not been stopped"),
-            self.batches.batch(),
+            limit,
             Instant::now(),
             &mut batch,
             &mut ignored_batch,
@@ -2196,5 +2215,12 @@ mod tests {
         .unwrap();
         producer.join().unwrap();
         assert_eq!((taken, shown), (2, 1));
+    }
+
+    #[test]
+    fn batch_entries_defaults_to_production_batch_size() {
+        assert_eq!(batch_entries(), BATCH);
+        assert_eq!(Batching::Normal.batch(), BATCH);
+        assert_eq!(Batching::Normal.chunk(), FIRST_BATCH);
     }
 }

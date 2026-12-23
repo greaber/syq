@@ -2315,23 +2315,27 @@ fn directory_time(t: &Tmp, root: &str, index: i64) -> i64 {
 
 #[cfg(debug_assertions)]
 fn final_directory_metadata_goes_ahead_of_the_replies(remote: bool) {
-    // 17,000 directories and the destination itself take five requests of at
-    // most 4,096 directories. The receiver, a process of its own even for a
-    // local destination, is sent four before the first is answered and the
-    // fifth when that reply arrives. Every directory gets its time.
+    // 135 directories and the destination itself take five requests of at
+    // most 32 directories (via the debug batch-size hook). The receiver, a
+    // process of its own even for a local destination, is sent four before
+    // the first is answered and the fifth when that reply arrives. Every
+    // directory gets its time.
+    const BATCH: usize = 32;
+    const DIRS: i64 = 135;
     let t = Tmp::new();
-    timed_directories(&t, "src", 17_000, 1_500_000_000);
+    timed_directories(&t, "src", DIRS, 1_500_000_000);
     set_mtime(&t.path("src"), 1_400_000_000);
     let out = copy_recording_final_metadata(&t, "-a", remote)
+        .env("SYQ_TEST_FINAL_METADATA_BATCH", BATCH.to_string())
         .run()
         .unwrap();
     assert_output_ok(&out);
     assert_eq!(
         final_metadata_requests(&t),
-        [(4096, 0), (4096, 1), (4096, 2), (4096, 3), (617, 3)],
+        [(BATCH, 0), (BATCH, 1), (BATCH, 2), (BATCH, 3), (8, 3)],
         "remote={remote}"
     );
-    for index in 0..17_000 {
+    for index in 0..DIRS {
         assert_eq!(
             directory_time(&t, "dst", index),
             1_500_000_000 + index,
@@ -2362,10 +2366,13 @@ fn a_full_destination_ends_final_directory_metadata(remote: bool) {
     // The first request reports that the destination is full. Three more
     // had been sent by then: those are answered, and their directories keep
     // the times they were given. The fifth request is not sent.
+    const BATCH: usize = 32;
+    const DIRS: i64 = 135;
     let t = Tmp::new();
-    timed_directories(&t, "src", 17_000, 1_500_000_000);
-    timed_directories(&t, "dst", 17_000, 1_000_000_000);
+    timed_directories(&t, "src", DIRS, 1_500_000_000);
+    timed_directories(&t, "dst", DIRS, 1_000_000_000);
     let out = copy_recording_final_metadata(&t, "-a", remote)
+        .env("SYQ_TEST_FINAL_METADATA_BATCH", BATCH.to_string())
         .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "/d00000")
         .run()
         .unwrap();
@@ -2377,18 +2384,18 @@ fn a_full_destination_ends_final_directory_metadata(remote: bool) {
     );
     assert_eq!(
         final_metadata_requests(&t),
-        [(4096, 0), (4096, 1), (4096, 2), (4096, 3)],
+        [(BATCH, 0), (BATCH, 1), (BATCH, 2), (BATCH, 3)],
         "remote={remote}"
     );
     let changed = |index| directory_time(&t, "dst", index) == 1_500_000_000 + index;
     // The first request: the directory that failed, and another.
     assert!(!changed(0), "remote={remote}");
-    assert!(changed(4095), "remote={remote}");
+    assert!(changed((BATCH - 1) as i64), "remote={remote}");
     // The requests sent before its reply arrived.
-    assert!(changed(4096), "remote={remote}");
-    assert!(changed(16_383), "remote={remote}");
+    assert!(changed(BATCH as i64), "remote={remote}");
+    assert!(changed((4 * BATCH - 1) as i64), "remote={remote}");
     // The request never sent.
-    assert!(!changed(16_384), "remote={remote}");
+    assert!(!changed((4 * BATCH) as i64), "remote={remote}");
 }
 
 #[cfg(debug_assertions)]
@@ -2410,11 +2417,15 @@ fn a_failure_in_a_later_final_metadata_request_names_its_directory() {
     // copy has filled it. The four requests sent before any reply are each
     // matched to their own directories: only that one fails, by name, and
     // the rest, in every request, get their times.
+    const BATCH: usize = 32;
+    const DIRS: i64 = 135;
+    const PLANTED: i64 = 75;
     let t = Tmp::new();
-    timed_directories(&t, "src", 17_000, 1_500_000_000);
+    timed_directories(&t, "src", DIRS, 1_500_000_000);
     let ready = t.path("metadata-ready");
     let continuation = t.path("metadata-continue");
     let mut child = copy_recording_final_metadata(&t, "-a", true)
+        .env("SYQ_TEST_FINAL_METADATA_BATCH", BATCH.to_string())
         .env("SYQ_TEST_DIRECTORY_METADATA_READY_FILE", &ready)
         .env("SYQ_TEST_DIRECTORY_METADATA_CONTINUE_FILE", &continuation)
         .stdout(Stdio::piped())
@@ -2422,8 +2433,10 @@ fn a_failure_in_a_later_final_metadata_request_names_its_directory() {
         .start()
         .unwrap();
     wait_for_confinement_marker(&mut child, &ready, "final directory metadata");
-    fs::remove_dir(t.path("dst/d10000")).unwrap();
-    write(&t.path("dst/d10000"), b"planted");
+    let planted_name = format!("d{PLANTED:05}");
+    let planted_path = t.path(&format!("dst/{planted_name}"));
+    fs::remove_dir(&planted_path).unwrap();
+    write(&planted_path, b"planted");
     release_confinement_barrier(&continuation);
 
     let output = child.wait_with_output().unwrap();
@@ -2435,15 +2448,15 @@ fn a_failure_in_a_later_final_metadata_request_names_its_directory() {
         .collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
-        errors[0].contains("d10000") && errors[0].contains("no longer a directory"),
+        errors[0].contains(&planted_name) && errors[0].contains("no longer a directory"),
         "{errors:?}"
     );
     assert_eq!(
         final_metadata_requests(&t),
-        [(4096, 0), (4096, 1), (4096, 2), (4096, 3), (617, 3)]
+        [(BATCH, 0), (BATCH, 1), (BATCH, 2), (BATCH, 3), (8, 3)]
     );
-    assert_eq!(read(&t.path("dst/d10000")), b"planted");
-    for index in (0..17_000).filter(|index| *index != 10_000) {
+    assert_eq!(read(&planted_path), b"planted");
+    for index in (0..DIRS).filter(|index| *index != PLANTED) {
         assert_eq!(
             directory_time(&t, "dst", index),
             1_500_000_000 + index,

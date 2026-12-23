@@ -354,25 +354,25 @@ async fn one_of_several_servers_can_be_gone() {
 /// longer.
 #[tokio::test(start_paused = true)]
 async fn connections_wait_longer_on_a_crowded_path() {
-    let [system, ..] = SYSTEMS;
+    let system = SYSTEMS[2];
     let service = Service::new();
     let mut waiting = tokio::task::JoinSet::new();
     for _ in 0..5 {
         waiting.spawn(ends(service.connect(system)));
         sleep(1300 * SECOND / 1000).await;
     }
-    for silent in [30, 80, 200] {
+    for silent in [45, 80, 140] {
         *service.network() = Network::Changed;
         let ended = timeout(silent * SECOND, waiting.join_next()).await;
         assert!(ended.is_err(), "{silent}");
         *service.network() = Network::Works;
-        // Until all have been asked again.
-        assert!(timeout(4 * MINUTE, waiting.join_next()).await.is_err());
+        assert!(timeout(MINUTE, waiting.join_next()).await.is_err());
     }
     *service.network() = Network::Changed;
     let dead = Instant::now();
     waiting.join_next().await.unwrap().unwrap();
-    let longer = 200 * SECOND * LONGER..=(200 + 120 + 20) * SECOND * LONGER;
+    // The last silence was as long, until the system asked again, and a look later.
+    let longer = 2 * 140 * SECOND..=2 * (140 + 13 + 10) * SECOND + LOOK;
     assert!(longer.contains(&dead.elapsed()), "{:?}", dead.elapsed());
 }
 
