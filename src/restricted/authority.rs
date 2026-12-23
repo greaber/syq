@@ -2862,6 +2862,9 @@ impl RestrictedAuthority {
         if !request.payloads.is_empty() {
             bail!("a restricted small copy sends contents only once they are requested");
         }
+        if request.create_directory.is_some() {
+            bail!("a restricted small copy writes into an existing directory");
+        }
         if request.hash_policy != self.hash_policy() {
             bail!("hash policy differs from the authorized copy");
         }
@@ -4251,7 +4254,9 @@ impl PatchStreamGate {
                 }
             }
             StreamStep::PrepareSmallCopy { sizes } => match response {
-                proto::Response::SmallFilesPrepared(needed) if needed.len() == sizes.len() => {
+                proto::Response::SmallFilesPrepared { needed, .. }
+                    if needed.len() == sizes.len() =>
+                {
                     self.small_copy = Some(PreparedSmallCopy {
                         sizes,
                         needed: needed.clone(),

@@ -1808,3 +1808,183 @@ fn mv_removes_a_source_whose_path_goes_through_another_source() {
     assert_eq!(read(&t.path("d/x/f")), b"f");
     assert!(!t.path("real/x").exists());
 }
+
+/// Sources share the descriptor of the directory that holds them, so a move
+/// can name more of them than the process may open files.
+#[test]
+fn mv_renames_more_sources_than_it_may_open_files() {
+    let t = Tmp::new();
+    let names: Vec<String> = (0..600)
+        .map(|index| format!("d{}/f{index}", index % 3))
+        .collect();
+    for name in &names {
+        write(&t.path(name), name.as_bytes());
+    }
+    let first = inode(&t.path("d0/f0"));
+    let mut args = vec!["mv"];
+    args.extend(names.iter().map(String::as_str));
+    args.extend(["--into", "dest"]);
+    let mut command = verb(&t, &args);
+    set_child_nofile_limit(&mut command, 256);
+    let output = command.run().unwrap();
+    assert_output_ok(&output);
+    assert_eq!(inode(&t.path("dest/f0")), first);
+    for name in &names {
+        let (_, file) = name.split_once('/').unwrap();
+        assert_eq!(read(&t.path("dest").join(file)), name.as_bytes());
+    }
+}
+
+/// A directory that is mounted in two places has different directories
+/// above it in each. A destination that holds a source through one of them
+/// is refused, whichever source comes first.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_refuses_a_destination_that_holds_a_source_through_a_mount() {
+    for sources in [["real/a", "dest/x/view/b"], ["dest/x/view/b", "real/a"]] {
+        for source in [["x", sources[0], sources[1]], [sources[0], sources[1], "x"]] {
+            let t = Tmp::new();
+            write(&t.path("real/a/file"), b"a");
+            write(&t.path("real/b/file"), b"b");
+            write(&t.path("x/new"), b"new");
+            fs::create_dir_all(t.path("dest/x/view")).unwrap();
+            let args = [&["mv"], &source[..], &["--into", "dest"]].concat();
+            let mounts = [("real", "dest/x/view")];
+            let Some(output) = super::data_safety::syq_with_mounts(&t, &mounts, &args) else {
+                return;
+            };
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let stderr = stderr_of(&output);
+            assert!(stderr.contains("which contains it"), "{args:?}: {stderr}");
+            for (path, contents) in [("real/a/file", b"a" as &[u8]), ("real/b/file", b"b")] {
+                assert_eq!(read(&t.path(path)), contents, "{args:?}");
+            }
+            assert_eq!(read(&t.path("x/new")), b"new");
+        }
+    }
+}
+
+/// With few descriptors left, a move still either renames its sources or
+/// refuses to go on. It never passes over the check that a destination holds
+/// a source, whose contents the copy would then overwrite.
+#[test]
+fn mv_checks_every_source_with_few_descriptors() {
+    let t = Tmp::new();
+    let deep: String = (0..24).map(|index| format!("deep{index}/")).collect();
+    let deep = deep.trim_end_matches('/');
+    let mut args = vec!["mv".to_owned(), "-C".into(), deep.into()];
+    for index in 0..120 {
+        let inbox = format!("project{index}/inbox");
+        write(&t.path(&format!("{deep}/{inbox}/f{index}")), b"f");
+        args.extend(["--srcs-in".into(), inbox]);
+    }
+    write(&t.path(&format!("{deep}/project0/inbox/note")), b"original");
+    write(
+        &t.path(&format!("{deep}/project1/inbox/inbox/note")),
+        b"other",
+    );
+    let run = |destination: String, limit| {
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend(["--into", &destination]);
+        let mut command = verb(&t, &args);
+        set_child_nofile_limit(&mut command, limit);
+        command.run().unwrap()
+    };
+    for limit in [160, 200, 256] {
+        let output = run(format!("{deep}/project0"), limit);
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{limit}: {stderr}");
+        assert!(
+            stderr.contains("so it would remove the copy too")
+                || stderr.contains("Too many open files"),
+            "{limit}: {stderr}"
+        );
+        for (path, contents) in [
+            ("project0/inbox/note", b"original" as &[u8]),
+            ("project1/inbox/inbox/note", b"other"),
+        ] {
+            assert_eq!(
+                read(&t.path(&format!("{deep}/{path}"))),
+                contents,
+                "{limit}"
+            );
+        }
+    }
+    let first = inode(&t.path(&format!("{deep}/project0/inbox/f0")));
+    let output = run("dest".into(), 256);
+    assert_output_ok(&output);
+    assert_eq!(inode(&t.path("dest/f0")), first);
+    assert_eq!(read(&t.path("dest/note")), b"original");
+    assert_eq!(read(&t.path("dest/inbox/note")), b"other");
+}
+
+/// Many empty `--srcs-in` directories do not use up the descriptors.
+#[test]
+fn mv_empties_more_directories_than_it_may_open_files() {
+    let t = Tmp::new();
+    let mut args = vec!["mv".to_owned()];
+    for index in 0..300 {
+        let inbox = format!("project{index}/inbox");
+        fs::create_dir_all(t.path(&inbox)).unwrap();
+        args.extend(["--srcs-in".into(), inbox]);
+    }
+    write(&t.path("project7/inbox/file"), b"file");
+    let file = inode(&t.path("project7/inbox/file"));
+    args.extend(["--into".into(), "dest".into()]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut command = verb(&t, &args);
+    set_child_nofile_limit(&mut command, 256);
+    assert_output_ok(&command.run().unwrap());
+    assert_eq!(inode(&t.path("dest/file")), file);
+}
+
+/// An entry that took a source's name after the move was planned does not
+/// replace the file that the source would have.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_a_file_when_the_source_that_replaces_it_changed() {
+    for change in ["pipe", "reused", "symlink", "link", "file"] {
+        let t = Tmp::new();
+        for name in ["first", "second"] {
+            write(&t.path(name), name.as_bytes());
+            write(&t.path(&format!("dest/{name}")), b"old");
+        }
+        let (ready, go) = (t.path("ready"), t.path("continue"));
+        let mut child = verb(&t, &["mv", "first", "second", "--into", "dest"])
+            .env("SYQ_TEST_HOLD_MOVE_RENAME", "0")
+            .env("SYQ_TEST_MOVE_RENAME_READY_FILE", &ready)
+            .env("SYQ_TEST_MOVE_RENAME_CONTINUE_FILE", &go)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "rename");
+        let second = t.path("second");
+        if change == "reused" {
+            // Some filesystems give the next entry the same inode number.
+            fs::remove_file(&second).unwrap();
+        } else {
+            fs::rename(&second, t.path("elsewhere")).unwrap();
+        }
+        match change {
+            "pipe" | "reused" => {
+                let path = std::ffi::CString::new(second.clone().into_os_string().into_vec());
+                assert_eq!(unsafe { libc::mkfifo(path.unwrap().as_ptr(), 0o600) }, 0);
+            }
+            "symlink" => std::os::unix::fs::symlink("missing", &second).unwrap(),
+            "link" => fs::hard_link(t.path("dest/second"), &second).unwrap(),
+            _ => write(&second, b"another"),
+        }
+        release_confinement_barrier(&go);
+        let output = child.wait_with_output().unwrap();
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(1), "{change}: {stderr}");
+        assert!(
+            stderr.contains("it changed after the move was planned"),
+            "{change}: {stderr}"
+        );
+        assert_eq!(read(&t.path("dest/first")), b"first", "{change}");
+        assert_eq!(read(&t.path("dest/second")), b"old", "{change}");
+        assert!(fs::symlink_metadata(&second).is_ok(), "{change}");
+    }
+}
