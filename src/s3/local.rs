@@ -4,7 +4,8 @@ use crate::{
     native_rm::Seen,
     proto::OperatorSymlinkPolicy,
     rooted::{
-        OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath, Root, RootMetadata,
+        root_metadata_from_std, OperatorFinalComponent, OperatorResolver, PinnedPath, RelativePath,
+        Root, RootMetadata,
     },
 };
 use anyhow::{bail, Context, Result};
@@ -17,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use syq_rooted::fs_caps::numbers_files;
 
 /// The file at a source's path is no longer the one selected for the copy.
 #[derive(Debug)]
@@ -40,9 +42,6 @@ pub(super) struct Source {
     pub expected_hash: Option<crate::hashing::Digest>,
     // Keep a selected leaf alive so an unlink cannot recycle its inode.
     _pin: Option<Arc<File>>,
-    /// Whether a file here keeps its inode number while nobody has it open,
-    /// which it does not on a memory card.
-    lasting: bool,
 }
 impl Source {
     pub fn expression_path(&self) -> &[u8] {
@@ -83,31 +82,29 @@ impl Source {
         Ok(file)
     }
     pub fn check(&self, file: &File) -> Result<()> {
-        let m = file.metadata()?;
-        let another = self.lasting && m.ino() != self.meta.ino;
-        if another
-            || (
-                m.dev(),
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-            ) != (
-                self.meta.dev,
-                self.meta.len,
-                self.meta.mtime,
-                self.meta.mtime_nsec as i64,
-                self.meta.ctime,
-                self.meta.ctime_nsec as i64,
-            )
-            || (m.nlink() == 0 && self.meta.nlink > 0)
-        {
-            // Some filesystems, such as ZFS, keep the change time when the
-            // last name of a file is removed.
+        let now = root_metadata_from_std(&file.metadata()?)?;
+        if !self.is_still(now, || numbers_files(file)) {
             return Err(self.changed());
         }
         Ok(())
+    }
+    /// Whether the file or symlink that was selected is what is there `now`, in a
+    /// place where files keep their inode numbers or not. A memory card can give a
+    /// file another number, and exFAT then its modification time for its change
+    /// time, of which it keeps none.
+    fn is_still(&self, now: RootMetadata, numbers_files: impl FnOnce() -> bool) -> bool {
+        let before = self.meta;
+        let changed_at = |file: RootMetadata| (file.ctime, file.ctime_nsec);
+        let modified_at = |file: RootMetadata| (file.mtime, file.mtime_nsec);
+        let renumbered = now.ino != before.ino;
+        let made_up = renumbered && changed_at(now) == modified_at(now);
+        let looks = |file: RootMetadata| (file.dev, file.file_type(), file.len, modified_at(file));
+        looks(now) == looks(before)
+            && (changed_at(now) == changed_at(before) || made_up)
+            // Some filesystems, such as ZFS, keep the change time when the
+            // last name of a file is removed.
+            && (now.nlink > 0 || before.nlink == 0)
+            && !(renumbered && numbers_files())
     }
     /// The error for a source that no longer matches its selected file.
     pub fn changed(&self) -> anyhow::Error {
@@ -134,12 +131,12 @@ impl Source {
             return Ok(Vec::new());
         }
         let path = RelativePath::new(&self.path)?;
-        let unchanged = || -> Result<bool> {
-            Ok(self
-                .root
-                .metadata(&path)?
-                .same_except_access_time(self.meta))
+        let numbered = || {
+            let directory = self.root.parent_directory(&path);
+            directory.map_or(true, |it| numbers_files(&it))
         };
+        let unchanged =
+            || -> Result<bool> { Ok(self.is_still(self.root.metadata(&path)?, numbered)) };
         if !unchanged()? {
             bail!("symlink changed during S3 copy");
         }
@@ -392,9 +389,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         let source = match pinned {
             PinnedPath::Directory(d) => {
                 let meta = d.metadata();
-                let directory = d.into_parts().0;
-                let lasting = syq_rooted::fs_caps::numbers_files(&directory);
-                let root = Root::from_directory(directory)?;
+                let root = Root::from_directory(d.into_parts().0)?;
                 Source {
                     root: Arc::new(root),
                     path: Vec::new(),
@@ -405,12 +400,10 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     expected_hash,
                     metadata,
                     _pin: None,
-                    lasting,
                 }
             }
             PinnedPath::Leaf(l) => {
                 let (parent, name, meta, pin) = l.into_parts();
-                let lasting = syq_rooted::fs_caps::numbers_files(&parent);
                 Source {
                     root: Arc::new(Root::from_directory(parent)?),
                     path: name.as_bytes().to_vec(),
@@ -421,7 +414,6 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     expected_hash,
                     metadata,
                     _pin: pin.map(Arc::new),
-                    lasting,
                 }
             }
             _ => bail!("source cannot be selected for S3 upload"),
@@ -1093,7 +1085,6 @@ mod tests {
             metadata: None,
             expected_hash: None,
             _pin: None,
-            lasting: true,
         }
         .bytes()
     }
@@ -1102,30 +1093,73 @@ mod tests {
     /// its upload. It is still the same file if it is as large and as old.
     #[test]
     fn a_file_is_known_without_its_inode_number_where_that_does_not_last() {
+        use crate::process::CommandExt as _;
+        const TEST: &str =
+            "s3::local::tests::a_file_is_known_without_its_inode_number_where_that_does_not_last";
+        const CARD: &str = "SYQ_TEST_RENUMBERED_FILES";
+        let on_card = std::env::var_os(CARD).is_some();
         let temp = crate::test_support::tempdir().unwrap();
-        let path = temp.path().join("file");
-        std::fs::write(&path, b"photo").unwrap();
-        let words = ["cp", path.to_str().unwrap(), "--to", "s3://b", "--as", "x"];
+        std::fs::write(temp.path().join("file"), b"photo").unwrap();
+        std::os::unix::fs::symlink("file", temp.path().join("link")).unwrap();
+        let tree = temp.path().to_str().unwrap();
+        let words = ["cp", "--srcs-in", tree, "--to", "s3://b", "--into", "x"];
         let args = Args::parse_args(&words.map(std::ffi::OsString::from));
-        let source = upload_plan(&args.unwrap()).unwrap().sources.pop().unwrap();
-        let opened = source.open().unwrap();
-        type Change = fn(&mut RootMetadata);
-        let changes: [(Change, bool); 5] = [
-            (|_| {}, true),
-            (|meta| meta.ino += 1, false),
-            (|meta| meta.len += 1, false),
-            (|meta| meta.mtime += 1, false),
-            (|meta| meta.ctime += 1, false),
-        ];
-        for lasting in [true, false] {
+        let sources = upload_plan(&args.unwrap()).unwrap().sources;
+        assert_eq!(sources.len(), 2);
+        for source in sources {
+            let mut planned = source.clone();
+            planned.meta.mtime -= 10;
+            // Whether what is there now can be the same file on a card. Elsewhere,
+            // that can be only what has not changed.
+            type Change = fn(&mut RootMetadata);
+            let changes: [(Change, bool); 8] = [
+                (|_| {}, true),
+                (|now| now.ino += 1, true),
+                // As exFAT does it, which keeps no change time.
+                (
+                    |now| {
+                        now.ino += 1;
+                        (now.ctime, now.ctime_nsec) = (now.mtime, now.mtime_nsec);
+                    },
+                    true,
+                ),
+                (
+                    |now| (now.ctime, now.ctime_nsec) = (now.mtime, now.mtime_nsec),
+                    false,
+                ),
+                (|now| now.ctime += 1, false),
+                (
+                    |now| (now.ino, now.ctime) = (now.ino + 1, now.ctime + 1),
+                    false,
+                ),
+                (|now| (now.ino, now.len) = (now.ino + 1, now.len + 1), false),
+                (
+                    |now| (now.ino, now.mtime) = (now.ino + 1, now.mtime + 1),
+                    false,
+                ),
+            ];
             for (index, (change, same)) in changes.into_iter().enumerate() {
-                let mut planned = source.clone();
-                planned.lasting = lasting;
-                change(&mut planned.meta);
-                let same = same || (index == 1 && !lasting);
-                let checked = planned.check(&opened);
-                assert_eq!(checked.is_ok(), same, "{lasting}: change {index}");
+                let mut now = planned.meta;
+                change(&mut now);
+                let still = |numbered| planned.is_still(now, || numbered);
+                assert_eq!((still(true), still(false)), (index == 0, same), "{index}");
             }
+            // Both ways to look at one ask about the place where it is.
+            let mut planned = source;
+            planned.meta.ino += 1;
+            let looked = match planned.kind() {
+                ObjectKind::Symlink => planned.bytes().map(drop),
+                _ => planned.open().map(drop),
+            };
+            assert_eq!(looked.is_ok(), on_card, "{looked:?}");
+        }
+        if cfg!(debug_assertions) && !on_card {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CARD, "1")
+                .status_guarded()
+                .unwrap();
+            assert!(status.success(), "with {CARD}");
         }
     }
 

@@ -1131,13 +1131,16 @@ impl Opts {
     /// gets another link or loses one. It misses a directory that stands in for
     /// the file's own, since renaming that changes nothing about the files in
     /// it. And it misses more on filesystems that have no such numbers and times
-    /// of their own, such as SSHFS.
+    /// of their own, such as SSHFS. exFAT has neither: a file there that Linux
+    /// numbers anew gets its modification time for its change time as well.
     fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
         let (dev, ino, changed, changed_nsec) = before.identity();
         let another = |now: &Entry| {
             let same_number = (now.dev, now.ino) == (dev, ino);
             let relinked = same_number && now.nlink != before.nlink();
-            let renamed = (now.ctime, now.ctime_nsec) != (changed, changed_nsec) && !relinked;
+            let changed_now = (now.ctime, now.ctime_nsec);
+            let made_up = !same_number && changed_now == (now.mtime, now.mtime_nsec);
+            let renamed = changed_now != (changed, changed_nsec) && !relinked && !made_up;
             renamed || (!same_number && self.numbers_files(dev))
         };
         source_changed(before, now) || (self.moving && now.is_some_and(another))
