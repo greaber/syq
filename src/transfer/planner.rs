@@ -138,9 +138,12 @@ pub(super) struct Planner<'a> {
     pub(super) selected_root_metadata: bool,
     pub(super) exact_condition: TargetCondition,
     pub(super) mutation_root_condition: TargetCondition,
-    /// The new destination directory, if the receiver holds it open and
-    /// resolves every path beneath it: no other can take its place.
-    pub(super) held_root: Option<Entry>,
+    /// The receiver holds the new destination directory open and resolves
+    /// every path beneath it: no other can take its place.
+    pub(super) root_is_held: bool,
+    /// That directory as it was created, for the first batch. Each batch can
+    /// change it, if only its link count.
+    pub(super) new_root: Option<Entry>,
     /// A missing retained operator directory: (request prefix, creation
     /// condition, whether it is the destination root). Create it only after
     /// final-destination conflict checks. Restricted transfers use the
@@ -573,6 +576,11 @@ pub(super) struct Mapped {
 }
 
 impl Mapped {
+    fn destinations(&self) -> impl Iterator<Item = &PathBytes> {
+        let directories = self.dirs.iter().map(|(path, _, _)| path);
+        directories.chain(self.others.iter().map(|planned| &planned.dst))
+    }
+
     // Only the start of a scan can stand on its own. A continuation
     // may contain leaves below a directory blocked by an earlier batch.
     fn plain_root(&self) -> bool {
@@ -885,10 +893,18 @@ impl Planner<'_> {
         }
     }
 
-    pub(super) fn assert_mutation_root(&mut self) -> Result<Option<Entry>> {
-        if self.held_root.is_some() {
-            return Ok(self.held_root.clone());
+    /// Fail if the destination root is no longer the directory that this copy
+    /// created. Where the receiver holds that one, there is nothing to ask.
+    pub(super) fn assert_mutation_root(&mut self) -> Result<()> {
+        if !self.root_is_held {
+            self.inspect_mutation_root()?;
         }
+        Ok(())
+    }
+
+    /// The same, with the root's entry as the batches before have left it, if
+    /// this copy created it.
+    fn inspect_mutation_root(&mut self) -> Result<Option<Entry>> {
         let (dev, ino) = match self.mutation_root_condition {
             TargetCondition::Matches { dev, ino }
             | TargetCondition::MatchesFingerprint { dev, ino, .. } => (dev, ino),
@@ -2453,14 +2469,15 @@ impl Planner<'_> {
                         .filter(|_| is_destination_root)
                         .unwrap_or(NEW_DIRECTORY_MODE),
                 };
-                let (selection, created) =
-                    create_operator_directory(&mut *self.dst, condition, mode)
+                let (selection, created, anchor, entry) =
+                    create_anchored_directory(&mut *self.dst, condition, mode, root.clone())
                         .map_err(|error| new_root_refused(error, condition, &self.shown_dst_root))
                         .map_err(|error| with_failure_hint(self.opts, error))?;
                 if is_destination_root && !created {
                     self.adopt_existing_root(&root, &selection);
                 }
-                let anchor = activate_control_destination(&mut *self.dst, selection, root.clone())?;
+                self.root_is_held = is_destination_root;
+                self.new_root = Some(entry).filter(|_| is_destination_root);
                 if is_destination_root && created {
                     self.progress.container_created.store(true, Relaxed);
                     self.mutation_root_condition = TargetCondition::Matches {
@@ -2551,7 +2568,7 @@ impl Planner<'_> {
             && self.container_access.is_none()
             && self.dst.requests_sent().is_some()
             && self.root_access_check.is_none()
-            && self.mutation_root_condition == TargetCondition::Any
+            && (self.mutation_root_condition == TargetCondition::Any || self.root_is_held)
             && !opts.src_remote
             && !opts.restricted_receiver
             && !opts.hardlinks
@@ -2643,12 +2660,7 @@ impl Planner<'_> {
             if entries > crate::scan::BATCH || !mapped.plain_root() {
                 break;
             }
-            for path in mapped
-                .dirs
-                .iter()
-                .map(|(p, _, _)| p)
-                .chain(mapped.others.iter().map(|p| &p.dst))
-            {
+            for path in mapped.destinations() {
                 bytes += source_request_bytes(path, None);
             }
             if bytes > SOURCE_BATCH_PATH_BYTES {
@@ -2914,7 +2926,16 @@ impl Planner<'_> {
         if self.collision {
             return Ok(());
         }
-        let root_entry = self.assert_mutation_root()?;
+        // Only a batch for the root itself needs its entry.
+        let created_root = self.new_root.take();
+        let root_entry = if !mapped.destinations().any(|path| *path == self.dst_root) {
+            self.assert_mutation_root()?;
+            None
+        } else if created_root.is_some() {
+            created_root
+        } else {
+            self.inspect_mutation_root()?
+        };
         if !mapped.dirs.is_empty() || !mapped.others.is_empty() {
             self.prepare_container_access()?;
         }
@@ -6265,7 +6286,7 @@ impl Planner<'_> {
         let mut original_times = std::collections::HashMap::new();
         match self
             .assert_mutation_root()
-            .and_then(|_| self.plan_deletes(before, &mut original_times))
+            .and_then(|()| self.plan_deletes(before, &mut original_times))
         {
             Ok(()) if self.delete_walk_failed => {
                 self.progress
