@@ -16,6 +16,9 @@ mod mv;
 #[path = "s3/listing.rs"]
 mod listing;
 
+#[path = "support/nofile.rs"]
+mod nofile;
+
 #[path = "s3/compare.rs"]
 mod compare;
 
@@ -377,6 +380,7 @@ fn serve(
             first.split_whitespace().nth(1).unwrap(),
             &headers,
             &gate,
+            &requests,
         );
         return;
     }
@@ -1334,6 +1338,26 @@ fn serve(
         reply(&mut socket, 200, &[], body, false);
         return;
     }
+    if fault == "remove-refused-batches" {
+        // One data version cannot be deleted, so no delete marker may be.
+        let body = if method == "GET" && !first.contains("delimiter=") {
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><DeleteMarker><Key>tree/key</Key><VersionId>marker</VersionId></DeleteMarker><Version><Key>tree/key</Key><VersionId>v1</VersionId></Version><Version><Key>tree/key</Key><VersionId>v2</VersionId></Version></ListVersionsResult>"
+        } else {
+            "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>"
+        };
+        let status = match method {
+            "GET" => 200,
+            "POST" => 501,
+            _ if first.contains("versionId=v1") => 403,
+            _ => {
+                assert!(first.contains("versionId=v2"), "{first}");
+                204
+            }
+        };
+        let body = if status == 200 { body } else { "" };
+        reply(&mut socket, status, &[], body.as_bytes(), false);
+        return;
+    }
     if fault == "remove-ghost" {
         assert_eq!(method, "GET");
         assert!(first.contains("versions"));
@@ -1356,6 +1380,45 @@ fn serve(
             assert!(first.contains("prefix=tree%2F"));
             reply(&mut socket, 200, &[], b"<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>tree/child</Key><Size>0</Size></Contents></ListBucketResult>", false);
         }
+        return;
+    }
+    if fault == "remove-late-refusal" {
+        // The first key's answer comes after far more failures than stop a
+        // copy. A refusal lowers the limit, so none comes before enough
+        // requests are here.
+        assert_eq!(method, "HEAD");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while requests.load(Ordering::SeqCst) < 20 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if first.contains("/bucket/k00 ") {
+            thread::sleep(Duration::from_millis(300));
+            reply(&mut socket, 403, &[], b"", true);
+        } else {
+            reply(&mut socket, 503, &[], b"", true);
+        }
+        return;
+    }
+    if fault == "remove-head-limit" {
+        // Refuse whatever comes while eight others are being answered. That
+        // takes until six were refused, which is too many of the first 32 to
+        // pass for chance, and a while longer.
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static REFUSED: AtomicUsize = AtomicUsize::new(0);
+        assert_eq!(method, "HEAD");
+        let refused = ACTIVE.fetch_add(1, Ordering::SeqCst) >= 8;
+        if refused {
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+        } else {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while REFUSED.load(Ordering::SeqCst) < 6 && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        let status = if refused { 503 } else { 200 };
+        reply(&mut socket, status, &[], b"", true);
         return;
     }
     if fault == "remove-head-throttle" {
@@ -5404,6 +5467,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
         ("remove-marker-created", 23, 3),
         ("remove-mixed", 23, 3),
         ("remove-omitted", 23, 3),
+        ("remove-refused-batches", 23, 4),
     ] {
         let temp = crate::test_support::tempdir().unwrap();
         let server = Server::start(fault);
@@ -5480,6 +5544,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
                 "remove-ok" | "remove-null" => 3,
                 "remove-mixed"
                 | "remove-omitted"
+                | "remove-refused-batches"
                 | "remove-null-marker-created"
                 | "remove-null-marker-ambiguous"
                 | "remove-marker-created" => 1,
@@ -5492,6 +5557,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
                 "remove-denied" => 3,
                 "remove-mixed"
                 | "remove-omitted"
+                | "remove-refused-batches"
                 | "remove-null-marker-created"
                 | "remove-null-marker-ambiguous"
                 | "remove-marker-created" => 2,
@@ -5568,6 +5634,58 @@ fn s3_remove_retries_bodyless_head_throttling_without_decoding_copy_metadata() {
         .unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+}
+
+/// Lookups side by side heed a service that refuses them, as copies do.
+#[test]
+fn s3_remove_lookups_slow_down_when_the_service_refuses_them() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("remove-head-limit");
+    let output = server
+        .command_for(temp.path(), "rm")
+        .args(["--s3-endpoint", &server.address])
+        .args(["--on", "s3://bucket", "--dry-run"])
+        .args((0..100).map(|i| format!("k{i:02}")))
+        .env("SYQ_S3_DIAGNOSTICS", "1")
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("100 entries"), "{text}");
+    let report = text
+        .lines()
+        .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+    let slowed =
+        report["events"].as_array().unwrap().iter().any(|event| {
+            event["phase"] == "request_pressure" && event["limit"].as_u64().unwrap() < 32
+        });
+    assert!(slowed, "{report}");
+}
+
+/// Keys are looked up side by side, and one that fails late is still the
+/// error if it comes first on the command line, even once so many others
+/// have failed that a copy would stop.
+#[test]
+fn s3_remove_reports_the_first_selector_that_fails_and_deletes_nothing() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("remove-late-refusal");
+    let output = server
+        .command_for(temp.path(), "rm")
+        .args(["--s3-endpoint", &server.address, "--s3-retries", "0"])
+        .args(["--on", "s3://bucket", "--results", "results.ndjson"])
+        .args((0..40).map(|i| format!("k{i:02}")))
+        .capture_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(text.contains("resolve S3 removal key"), "{text}");
+    assert!(text.contains("403") && !text.contains("503"), "{text}");
+    assert!(server.requests.load(Ordering::SeqCst) >= 20);
+    let records = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
+    assert!(!records.contains("selection_result"), "{records}");
+    assert!(!records.contains("removal_result"), "{records}");
 }
 
 #[test]

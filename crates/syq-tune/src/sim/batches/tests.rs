@@ -349,3 +349,438 @@ fn the_history_shows_why_a_remembered_count_was_dropped() {
     );
     assert_eq!(segments, ["1"]);
 }
+
+/// New files, on storage that takes 60 ms for each.
+fn first_copy(files: usize) -> Spec {
+    Spec {
+        new: true,
+        jitter_pct: 20,
+        ..spec(files)
+    }
+}
+
+#[test]
+fn slow_reads_of_new_files_deliver_them_one_by_one() {
+    let mut s = first_copy(16);
+    s.jitter_pct = 0;
+    let result = run(&s, 1, 0, 1, None);
+    assert_eq!(result.first_us, s.setup_us + s.read_us + s.write_us);
+    assert_eq!(result.elapsed_us, s.setup_us + 16 * s.read_us + s.write_us);
+    assert_eq!(result.peak_unacknowledged, 1);
+    // Neither a fixed count nor an update does that.
+    let fixed = run(&s, 1, 1, 32, None);
+    s.new = false;
+    for other in [fixed, run(&s, 1, 0, 1, None)] {
+        assert_eq!(other.peak_unacknowledged, 16);
+        assert_eq!(other.elapsed_us, result.elapsed_us + 15 * s.write_us);
+    }
+}
+
+#[test]
+fn a_first_copy_from_slow_storage_soon_has_enough_workers() {
+    for (files, seconds) in [(500, 1.5), (2000, 2.), (4000, 2.5), (16000, 5.5)] {
+        let result = run(&first_copy(files), 1, 0, 256, None);
+        let time = result.elapsed_us as f64 / 1e6;
+        assert!(time < seconds, "{files} files took {time} s: {result:?}");
+    }
+    // Files that take longer than any portion are judged just as well.
+    let slow = Spec {
+        read_us: 400_000,
+        ..first_copy(2000)
+    };
+    let time = run(&slow, 1, 0, 256, None).elapsed_us as f64 / 1e6;
+    assert!(time < 11., "{time}");
+}
+
+#[test]
+fn a_first_score_covers_all_of_the_first_reads() {
+    // They end just before the tuner looks for the first time, or just after.
+    let [before, after] = [9_000, 11_000].map(|setup_us| {
+        let slow = Spec {
+            read_us: 490_000,
+            setup_us,
+            jitter_pct: 0,
+            ..first_copy(500)
+        };
+        run(&slow, 1, 0, 256, None).elapsed_us as f64 / 1e6
+    });
+    assert!((before - after).abs() < 0.5, "{before} and {after} s");
+}
+
+#[test]
+fn a_first_copy_gives_up_a_count_from_better_times() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let learned = run(&first_copy(4096), 1, 0, 256, Some(&path));
+    assert!(learned.path.last().unwrap().1 >= 128, "{learned:?}");
+    let tight = Spec {
+        read_us: 20_000,
+        read_slots: 4,
+        contention_pct: 60,
+        ..first_copy(16384)
+    };
+    let alone = run(&tight, 1, 0, 256, None);
+    let next = run(&tight, 1, 0, 256, Some(&path));
+    assert!(next.learned.is_some_and(|workers| workers >= 128));
+    assert!(next.path[0].1 > 64, "{next:?}");
+    let ratio = next.elapsed_us as f64 / alone.elapsed_us as f64;
+    assert!(ratio < 1.3, "{ratio}: {:?}, {:?}", next.path, alone.path);
+    // The two scores that dropped the count are no evidence of its speed.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut scores = db
+        .prepare("SELECT usable, workers FROM measurements WHERE run=2 ORDER BY sequence LIMIT 3")
+        .unwrap();
+    let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
+    let start = next.path[0].1 as i64;
+    assert_eq!(scores, [(0, start), (0, start), (4, 32)]);
+}
+
+#[test]
+fn a_start_is_restored_only_against_what_the_first_files_showed() {
+    // The first reads take longer than the usual wait for busy readers.
+    let slow = Spec {
+        read_us: 1_000_000,
+        read_slots: 2,
+        contention_pct: 60,
+        ..first_copy(300)
+    };
+    let copy = run(&slow, 1, 0, 256, None);
+    let fixed = run(&slow, 1, 3, 256, None);
+    let ratio = copy.elapsed_us as f64 / fixed.elapsed_us as f64;
+    assert!(ratio < 1.5, "{ratio}: {:?}", copy.path);
+}
+
+#[test]
+fn a_first_copy_leaves_a_count_that_does_not_help() {
+    // Storage that slows down when more than so many requests come at once,
+    // compared with the best of all counts.
+    for (slots, files, most) in [
+        (2, 300, 1.7),
+        (4, 1000, 1.6),
+        (8, 4000, 1.4),
+        (16, 4000, 1.3),
+    ] {
+        let crowded = Spec {
+            read_us: 20_000,
+            read_slots: slots,
+            contention_pct: 60,
+            ..first_copy(files)
+        };
+        let copy = run(&crowded, 1, 0, 256, None);
+        let best = [1, 2, 4, 8, 16, 32]
+            .map(|workers| run(&crowded, 1, workers, 256, None).elapsed_us)
+            .into_iter()
+            .min()
+            .unwrap();
+        let ratio = copy.elapsed_us as f64 / best as f64;
+        assert!(ratio < most, "{slots} at once: {ratio}, {:?}", copy.path);
+    }
+}
+
+#[test]
+fn a_failed_first_trial_ends_soon() {
+    let crowded = Spec {
+        read_us: 20_000,
+        read_slots: 32,
+        contention_pct: 60,
+        ..first_copy(4000)
+    };
+    // The trial with 2 follows a failed one with 8. It is much slower than 4
+    // workers, which take a quarter of a second for a file. With 8, one takes
+    // twice as long.
+    let few = Spec {
+        read_us: 250_000,
+        read_slots: 4,
+        contention_pct: 25,
+        ..first_copy(500)
+    };
+    for (spec, workers, most) in [(crowded, 64, 0.2), (few, 2, 2.)] {
+        let path = run(&spec, 1, 0, 256, None).path;
+        let longest = path
+            .windows(2)
+            .filter(|pair| pair[0].1 == workers)
+            .map(|pair| (pair[1].0 - pair[0].0) as f64 / 1e6)
+            .fold(0., f64::max);
+        assert!(0. < longest && longest < most, "{longest} s: {path:?}");
+    }
+}
+
+#[test]
+fn a_first_copy_recovers_when_storage_misled_its_first_search() {
+    let lasts = |spec: &Spec| run(spec, 1, 0, 256, None).elapsed_us as f64 / 1e6;
+    let paused = Spec {
+        read_us: 280_000,
+        read_slots: 32,
+        contention_pct: 15,
+        stalls: vec![(900_000, 2_400_000)],
+        ..first_copy(1000)
+    };
+    // It could serve only a few at once in the beginning.
+    let opened = Spec {
+        read_us: 30_000,
+        read_slots: 16,
+        contention_pct: 60,
+        change: Some((1_200_000, 200)),
+        ..first_copy(16000)
+    };
+    // A file alone takes less time than any portion.
+    let quick = Spec {
+        read_us: 20_000,
+        change: Some((800_000, 200)),
+        ..first_copy(8000)
+    };
+    let quick = Spec {
+        read_slots: 16,
+        contention_pct: 60,
+        ..quick
+    };
+    // Without a second search these take 38, 31 and 10 seconds.
+    for (spec, most) in [(paused, 30.), (opened, 12.), (quick, 6.)] {
+        let time = lasts(&spec);
+        assert!(time < most, "{time} s: {spec:?}");
+    }
+}
+
+#[test]
+fn a_cancelled_trial_ends_the_search() {
+    // 128 workers connect for so long that too few files are left for them.
+    let ending = Spec {
+        read_us: 300_000,
+        setup_us: 900_000,
+        read_slots: 64,
+        contention_pct: 5,
+        jitter_pct: 5,
+        ..first_copy(4565)
+    };
+    for seed in 1..=8 {
+        let path = run(&ending, seed, 0, 256, None).path;
+        assert!(path.last().unwrap().1 >= 64, "{path:?}");
+    }
+}
+
+#[test]
+fn a_first_copy_soon_gives_up_workers_when_storage_serves_far_less() {
+    // During the first search and after it, with 256 requests on their way,
+    // and after an ordinary trial raised the count from 64 to 96. Without a
+    // search right then, these take 570, 165 and 295 seconds.
+    for (files, read_us, read_slots, change, most) in [
+        (4000, 60_000, 0, (700_000, 4), 220.),
+        (16000, 60_000, 0, (2_500_000, 8), 110.),
+        (12000, 400_000, 80, (55_000_000, 12), 240.),
+    ] {
+        let spec = Spec {
+            read_us,
+            read_slots,
+            contention_pct: 60,
+            change: Some(change),
+            ..first_copy(files)
+        };
+        let copy = run(&spec, 1, 0, 256, None);
+        let time = copy.elapsed_us as f64 / 1e6;
+        assert!(time < most, "{time} s: {:?}", copy.path);
+    }
+}
+
+#[test]
+fn a_copy_on_storage_that_became_tight_teaches_its_own_count() {
+    // It gives up 256 workers, and finds that so many are best. The second one
+    // goes on for minutes, so that the next copy no longer reads that search.
+    for (files, read_slots) in [(32768, 32), (60000, 4)] {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let copy = |files, read_slots, new| {
+            let spec = Spec {
+                read_us: 20_000,
+                contention_pct: 60,
+                read_slots,
+                new,
+                ..first_copy(files)
+            };
+            run(&spec, 1, 0, 256, Some(&path)).learned
+        };
+        copy(4096, 0, true);
+        assert_eq!(copy(files, read_slots, true), Some(256));
+        // Too short to show that by themselves, updates start with that.
+        let updates = [(); 3].map(|()| copy(128 * read_slots, read_slots, false));
+        assert_eq!(updates, [Some(read_slots); 3]);
+    }
+}
+
+#[test]
+fn a_pause_or_a_change_during_a_copy_teaches_the_right_count() {
+    let long = |from: f64, seconds: f64| {
+        let at = |time: f64| (time * 1e6) as u64;
+        vec![(at(from), at(from + seconds))]
+    };
+    let paused = |files, stalls| Spec {
+        stalls,
+        ..first_copy(files)
+    };
+    let changed = |files, at, slots| Spec {
+        contention_pct: 60,
+        change: Some((at, slots)),
+        ..first_copy(files)
+    };
+    for (first, workers) in [
+        // A pause during the trial with 256 workers, or with 128, or with 64
+        // in a short copy.
+        (paused(60000, long(0.45, 0.5)), 256),
+        (paused(60000, long(0.3, 2.)), 256),
+        (paused(4000, long(0.2, 0.5)), 256),
+        // During the first repeated search, and between two.
+        (paused(80000, long(2.7, 0.6)), 256),
+        (paused(60000, long(3., 3.)), 256),
+        // Two pauses, of which the second drops the count.
+        (paused(60000, [long(3., 2.5), long(5.7, 1.)].concat()), 256),
+        // The copy ends soon after it.
+        (paused(11500, long(2.65, 2.)), 256),
+        // Storage serves fewer at once from then on.
+        (changed(60000, 5_000_000, 128), 128),
+        (changed(40000, 2_500_000, 88), 64),
+        (changed(40000, 2_500_000, 32), 32),
+        (changed(20000, 2_500_000, 8), 8),
+    ] {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let copy = run(&first, 1, 0, 256, Some(&path));
+        let update = Spec {
+            read_slots: first.change.map_or(0, |(_, slots)| slots),
+            contention_pct: first.contention_pct,
+            new: false,
+            ..first_copy(2000)
+        };
+        let learned = run(&update, 1, 0, 256, Some(&path)).learned;
+        assert_eq!(learned, Some(workers), "{first:?}: {:?}", copy.path);
+    }
+}
+
+#[test]
+fn a_small_first_copy_does_not_slow_down_the_next_update() {
+    // Small ones end soon after they went from a few workers to 16. Others start
+    // with almost as many, which is no trial. The last two pause then.
+    for (files, stalls, most) in [
+        (150, vec![], 16),
+        (300, vec![], 16),
+        (565, vec![], 16),
+        (1500, vec![], 32),
+        (1700, vec![], 32),
+        (1900, vec![], 32),
+        (500, vec![(100_000, 1_100_000)], 16),
+        (1500, vec![(100_000, 600_000)], 32),
+    ] {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let first = Spec {
+            read_us: 8_000,
+            setup_gap_us: 3_000,
+            jitter_pct: 0,
+            stalls,
+            ..first_copy(files)
+        };
+        let copy = run(&first, 1, 0, 256, Some(&path));
+        let update = Spec {
+            new: false,
+            read_us: 8_000,
+            ..first_copy(8000)
+        };
+        let alone = run(&update, 1, 0, 256, None).elapsed_us as f64;
+        let next = run(&update, 1, 0, 256, Some(&path));
+        let ratio = next.elapsed_us as f64 / alone;
+        assert!(ratio < 1.05, "{files}: {ratio}, {:?}, {next:?}", copy.path);
+        let reached = copy.path.iter().map(|step| step.1).max();
+        assert!(reached >= Some(most), "{files}: {:?}", copy.path);
+    }
+}
+
+#[test]
+fn a_first_copy_teaches_that_storage_serves_few_requests() {
+    // A small one begins with 2 workers. The other goes down to 1, and goes on
+    // for so long that the next copy only reads a later search.
+    for (files, read_slots) in [(160, 2), (1900, 1)] {
+        let tight = |files, new| Spec {
+            read_us: 200_000,
+            read_slots,
+            contention_pct: 40,
+            new,
+            ..first_copy(files)
+        };
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let first = run(&tight(files, true), 1, 0, 256, Some(&path));
+        let next = run(&tight(1000, false), 1, 0, 256, Some(&path));
+        assert_eq!(next.learned, Some(read_slots), "{first:?}");
+        let alone = run(&tight(1000, false), 1, 0, 256, None);
+        assert!(3 * next.elapsed_us < alone.elapsed_us, "{next:?} {alone:?}");
+    }
+}
+
+#[test]
+fn a_first_copy_of_larger_files_does_not_slow_down_updates_of_small_ones() {
+    // A few workers fill the bandwidth, but only with these files. Storage can
+    // also pause while the copy tries 16 workers.
+    let pause = vec![(100_000, 400_000)];
+    for (megabytes, size, files, stalls) in [
+        (5, 16, 300, vec![]),
+        (8, 32, 300, vec![]),
+        (10, 32, 300, vec![]),
+        (11, 64, 300, vec![]),
+        (30, 64, 300, vec![]),
+        (10, 32, 350, pause.clone()),
+        (10, 32, 600, pause.clone()),
+        (10, 32, 850, pause.clone()),
+        (10, 64, 300, pause),
+    ] {
+        let larger = Spec {
+            sizes: vec![size << 10],
+            read_us: if stalls.is_empty() { 5_000 } else { 20_000 },
+            read_bps: megabytes << 20,
+            stalls,
+            ..first_copy(files)
+        };
+        let small = Spec {
+            sizes: vec![1 << 10],
+            new: false,
+            files: 4096,
+            stalls: vec![],
+            ..larger.clone()
+        };
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let first = run(&larger, 1, 0, 256, Some(&path));
+        let alone = run(&small, 1, 0, 256, None);
+        let next = run(&small, 1, 0, 256, Some(&path));
+        assert!(
+            next.elapsed_us <= alone.elapsed_us,
+            "{files} of {size} KB at {megabytes} MB/s: {:?}, {next:?}",
+            first.path
+        );
+    }
+}
+
+#[test]
+fn first_files_teach_the_next_copy() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let first = run(&first_copy(4000), 1, 0, 256, Some(&path));
+    assert!(first.elapsed_us < 2_500_000, "{first:?}");
+    // Its history has the scores of the search.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut scores = db
+        .prepare("SELECT usable, workers FROM measurements WHERE usable>1 ORDER BY sequence")
+        .unwrap();
+    let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
+    assert_eq!(scores, [(2, 32), (2, 64), (2, 128), (2, 256)]);
+    let update = Spec {
+        new: false,
+        ..first_copy(4000)
+    };
+    let alone = run(&update, 1, 0, 256, None);
+    let next = run(&update, 1, 0, 256, Some(&path));
+    assert!(
+        next.learned.is_some_and(|workers| workers >= 128),
+        "{next:?}"
+    );
+    assert!(next.elapsed_us * 2 < alone.elapsed_us, "{next:?}");
+}

@@ -117,7 +117,7 @@ impl Server {
                         .lock()
                         .unwrap()
                         .push((request.clone(), body.clone()));
-                    if request.starts_with("HEAD /downgrade ") {
+                    if request.starts_with("GET /downgrade ") {
                         write!(tls, "HTTP/1.1 302 Found\r\nLocation: http://{address}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                         tls.flush().unwrap();
                         break;

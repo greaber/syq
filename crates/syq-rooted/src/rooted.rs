@@ -65,6 +65,7 @@ mod operator;
 mod publication;
 
 pub use operator::*;
+pub use publication::rename_flag_unsupported;
 
 static NEXT_SWAP_NAME: AtomicU64 = AtomicU64::new(0);
 
@@ -1723,6 +1724,13 @@ impl Root {
     pub fn metadata_in_directory(&self, directory: &File, name: &[u8]) -> Result<RootMetadata> {
         let name = directory_entry_cstring(name)?;
         metadata_at(directory.as_raw_fd(), &name).context("stat confined directory entry")
+    }
+
+    /// Open a name relative to an already-open directory to read its metadata,
+    /// whatever its type, without following a symlink in that name.
+    pub fn open_metadata_in_directory(&self, directory: &File, name: &[u8]) -> Result<File> {
+        let name = directory_entry_cstring(name)?;
+        open_metadata_at(directory, &name).context("open confined directory entry")
     }
 
     /// The mode a regular file published at `path` takes when the receiver
