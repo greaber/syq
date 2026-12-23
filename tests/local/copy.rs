@@ -1151,7 +1151,7 @@ fn named_local_sources_share_their_requests() {
     for name in &directories {
         write(&t.path(&format!("src/{name}/sub/file")), name.as_bytes());
     }
-    for (names, requests) in [(&files, ""), (&directories, "128\n6\n")] {
+    for (names, requests) in [(&files, ""), (&directories, "134\n")] {
         let dst = format!("dst{}", names.len());
         write(&t.path(&format!("{dst}/extra")), b"keep");
         for again in [false, true] {
@@ -1220,11 +1220,11 @@ fn names_of_one_symlink_keep_its_access_time() {
     assert_eq!(times, [(1_000_000_000, 1_000_000_000); 2]);
 }
 
-/// Local sources are looked up together. What is wrong with them is still
-/// reported in the order they were given.
+/// A source of the wrong type is reported from what registration found,
+/// before any source is looked at again.
 #[cfg(debug_assertions)]
 #[test]
-fn problems_with_named_sources_are_reported_in_their_order() {
+fn a_source_of_the_wrong_type_is_reported_before_a_replaced_one() {
     for directory_first in [true, false] {
         let t = Tmp::new();
         fs::create_dir_all(t.path("src/directory")).unwrap();
@@ -1257,7 +1257,7 @@ fn problems_with_named_sources_are_reported_in_their_order() {
         assert!(!output.status.success());
         let stderr = stderr_of(&output);
         let problems = ["is a directory", "changed identity"].map(|text| stderr.contains(text));
-        assert_eq!(problems, [directory_first, !directory_first], "{stderr}");
+        assert_eq!(problems, [true, false], "{stderr}");
         assert!(!t.path("dst/good").exists());
     }
 }
