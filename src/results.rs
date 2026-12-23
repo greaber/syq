@@ -56,7 +56,11 @@ pub(crate) enum ReceiverListing {
 /// The type of the records that only `syq mv` reads (`emit_sources`).
 pub(crate) const SOURCES: &str = "move_sources";
 
-/// Whether this is the copy of a move, which removes only what it finds.
+/// How many keys one of them holds. It can be passed on from a server, which
+/// limits the length of a line.
+const SOURCES_TOGETHER: usize = 4096;
+
+/// Whether this is the copy of a move, which removes only what that copied.
 pub(crate) fn tells_sources(args: &Args) -> bool {
     args.copy_policy.moving && !args.dry_run
 }
@@ -66,8 +70,10 @@ pub struct ResultsWriter {
     /// A restricted destination reports the changes it settled itself, and
     /// the failures it saw, so this coordinator leaves those records to it.
     destination_reports: bool,
-    /// This is a move's copy, which tells what sources it finds (`emit_sources`).
+    /// This is a move's copy, which tells what sources it copied (`emit_sources`).
     tells_sources: bool,
+    /// Those that wait to be told together, once it has begun to tell.
+    sources: Mutex<Option<Vec<crate::native_rm::EntryKey>>>,
     parent: Option<Arc<ResultsWriter>>,
     phase_result: Mutex<Option<serde_json::Value>>,
     mapping_metadata: std::sync::OnceLock<
@@ -737,6 +743,7 @@ impl ResultsWriter {
             schema_version: SCHEMA_VERSION,
             destination_reports: false,
             tells_sources: false,
+            sources: Mutex::new(None),
             parent: None,
             phase_result: Mutex::new(None),
             mapping_metadata: Default::default(),
@@ -786,22 +793,32 @@ impl ResultsWriter {
         }));
     }
 
-    /// For `syq mv`, whose copy this is: what it finds of its sources, by their
-    /// keys (`native_rm::source_key` or `object_key`). The move removes no
-    /// others. Nothing for any other copy.
+    /// For `syq mv`, whose copy this is: sources that it has copied, by their
+    /// keys (`native_rm::source_key` or `object_key`), or is certain to copy
+    /// unless it fails. The move removes no others. Nothing for any other copy.
     pub(crate) fn emit_sources(&self, keys: impl Iterator<Item = crate::native_rm::EntryKey>) {
         if !self.tells_sources {
             return;
         }
-        let keys: Vec<u8> = keys.flatten().collect();
-        // One line can be passed on from a server, which limits its length.
-        for keys in keys.chunks(4096 * std::mem::size_of::<crate::native_rm::EntryKey>()) {
-            use base64::Engine as _;
-            self.write(serde_json::json!({
-                "type": SOURCES,
-                "keys": base64::engine::general_purpose::STANDARD_NO_PAD.encode(keys),
-            }));
+        // Working them out takes a while, in which others can go on.
+        let keys: Vec<_> = keys.collect();
+        let mut sources = self.sources.lock().unwrap();
+        let waiting = sources.get_or_insert_default();
+        for key in keys {
+            waiting.push(key);
+            if waiting.len() == SOURCES_TOGETHER {
+                self.write_sources(waiting);
+                waiting.clear();
+            }
         }
+    }
+
+    fn write_sources(&self, keys: &[crate::native_rm::EntryKey]) {
+        use base64::Engine as _;
+        self.write(serde_json::json!({
+            "type": SOURCES,
+            "keys": base64::engine::general_purpose::STANDARD_NO_PAD.encode(keys.as_flattened()),
+        }));
     }
 
     pub fn emit_selection_result(&self, selection: &SelectionResultRecord) {
@@ -1010,6 +1027,10 @@ impl ResultsWriter {
 
     /// The terminal record; flushes the stream. Nothing may be written after.
     pub fn emit_result(&self, result: &ResultRecord) {
+        // Even if none are left: this tells that all of them were told.
+        if let Some(waiting) = self.sources.lock().unwrap().take() {
+            self.write_sources(&waiting);
+        }
         self.write_and_seal(result.to_record(), true);
     }
 
@@ -1240,6 +1261,53 @@ mod tests {
         expected.extend(["type", "status"]);
         expected.sort_unstable();
         assert_eq!(keys, expected);
+    }
+
+    /// A move hears of all the sources that its copy tells of before the copy's
+    /// result, and that these are all, even if there are none.
+    #[test]
+    fn a_moves_copy_tells_its_sources_before_its_result() {
+        use base64::Engine as _;
+        let key = |n: usize| (n as u128).to_le_bytes();
+        for (tells, count) in [
+            (true, Some(0)),
+            (true, Some(3)),
+            (true, Some(SOURCES_TOGETHER)),
+            (true, Some(10_000)),
+            (true, None),
+            (false, Some(3)),
+        ] {
+            let sink = Sink::default();
+            let mut writer = ResultsWriter::new(Box::new(sink.clone()));
+            writer.tells_sources = tells;
+            // A scan tells of many at once, and a worker of one.
+            if let Some(count) = count {
+                writer.emit_sources((0..count / 2).map(key));
+                (count / 2..count).for_each(|n| writer.emit_sources(std::iter::once(key(n))));
+            }
+            writer.emit_result(&ResultRecord::new(Status::Success, 0, false));
+            let written = sink.0.lock().unwrap();
+            let lines = written
+                .split(|&byte| byte == b'\n')
+                .filter(|l| !l.is_empty());
+            let mut records: Vec<serde_json::Value> = lines
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            assert_eq!(records.pop().unwrap()["type"], "result");
+            // The move refuses to remove anything if it hears of none.
+            assert_eq!(records.is_empty(), !tells || count.is_none(), "{count:?}");
+            let mut told = Vec::new();
+            for record in records {
+                assert_eq!(record["type"], SOURCES);
+                let keys = base64::engine::general_purpose::STANDARD_NO_PAD
+                    .decode(record["keys"].as_str().unwrap())
+                    .unwrap();
+                assert!(keys.len() <= SOURCES_TOGETHER * 16);
+                told.extend(keys);
+            }
+            let expected = count.filter(|_| tells).unwrap_or(0);
+            assert!(told == (0..expected).flat_map(key).collect::<Vec<u8>>());
+        }
     }
 
     #[test]

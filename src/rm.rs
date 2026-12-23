@@ -18,6 +18,7 @@ use crate::results::{
 };
 use crate::transfer::{connect_ctl, endpoint, io_os_kind, wire_os_kind};
 use anyhow::{bail, Context, Result};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
@@ -77,21 +78,29 @@ impl Kept {
     }
 }
 
-/// `rm --move-fd`'s side of the exchange with `syq mv`: say that everything
-/// is `listed`, then take note of what the copy finds, until word comes that it
-/// has copied all of that. Returns the listed entries that it found, besides
-/// those `certain` to be copied: another one was away when the copy looked. None
-/// if nothing is to be removed: the socket was closed, or said anything else.
-pub(crate) fn listed_then_wait(
-    fd: i32,
-    mut listed: Listed,
-    mut certain: Listed,
-) -> Result<Option<Listed>> {
-    use std::io::{ErrorKind, Read, Write};
+/// The socket that `syq mv` passed as `--move-fd`. What this process starts,
+/// such as ssh, does not get it: that could outlive this one, and `syq mv` would
+/// go on writing to nobody.
+pub(crate) fn move_socket(fd: i32) -> Result<UnixStream> {
     use std::os::fd::FromRawFd;
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        bail!("--move-fd {fd}: {}", std::io::Error::last_os_error());
+    }
     // SAFETY: `syq mv` passed this descriptor to this process for this
     // exchange alone; nothing else here uses or closes it.
-    let mut socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
+}
+
+/// `rm --move-fd`'s side of the exchange with `syq mv`: say that everything
+/// is `listed`, then take note of what the copy has copied, until word comes that
+/// it is done. Returns the listed entries that it copied: another one was away
+/// when the copy looked, or something else was in its place. None if nothing is
+/// to be removed: the socket was closed, or said anything else.
+pub(crate) fn listed_then_wait(
+    mut socket: UnixStream,
+    mut listed: Listed,
+) -> Result<Option<Listed>> {
+    use std::io::{ErrorKind, Read, Write};
     hold_move_for_test("listing")?;
     socket
         .write_all(b"L")
@@ -116,14 +125,13 @@ pub(crate) fn listed_then_wait(
                     if !read(&mut key)? {
                         return Ok(None);
                     }
-                    if listed.take(&key) {
-                        certain.insert(key);
-                    }
+                    listed.mark_copied(&key);
                 }
             }
             b"R" => {
                 hold_move_for_test("removal")?;
-                return Ok(Some(certain));
+                listed.keep_copied();
+                return Ok(Some(listed));
             }
             _ => return Ok(None),
         }
@@ -296,10 +304,8 @@ fn print_summary(args: &Args, progress: &Progress, summary: &RemovalSummary) {
 /// up, so nothing is to be removed. A part of the sources that cannot be
 /// listed fails the move before its copy starts.
 fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<Listed>>> {
+    let socket = move_socket(fd)?;
     let mut listed = Listed::default();
-    // The copy fails if a source named to it is missing. With a link that it
-    // follows, it sees what that leads to and not the link.
-    let mut followed = Listed::default();
     let mut unlisted = 0u64;
     {
         let (endpoint, selections) = endpoint_and_selections(args)?;
@@ -315,13 +321,6 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<Listed>>> {
             &mut |outcomes| {
                 for outcome in outcomes {
                     match (outcome.disposition, outcome.listed_key) {
-                        (NativeRemoveDisposition::WouldRemove, Some(key))
-                            if outcome.kind == Some(Kind::Symlink)
-                                && args.follows_native_source_paths()
-                                && selections[outcome.selector as usize].path == outcome.path =>
-                        {
-                            followed.insert(key)
-                        }
                         (NativeRemoveDisposition::WouldRemove, Some(key)) => listed.insert(key),
                         (NativeRemoveDisposition::Failed, _) => {
                             unlisted += 1;
@@ -345,7 +344,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Arc<Listed>>> {
         bail!("could not list {} of the sources", entry_count(unlisted));
     }
     // The copy can take hours: wait without holding the connection.
-    Ok(listed_then_wait(fd, listed, followed)?.map(Arc::new))
+    Ok(listed_then_wait(socket, listed)?.map(Arc::new))
 }
 
 fn workers(args: &Args) -> usize {
@@ -635,12 +634,11 @@ fn fatal_classification(
 mod tests {
     use super::*;
 
-    /// Of what a move has listed, only what its copy finds as well is removed,
-    /// and nothing before word that the copy is complete.
+    /// Of what a move has listed, only what its copy tells of is removed, and
+    /// nothing before word that the copy is complete.
     #[test]
-    fn a_move_removes_what_it_listed_and_its_copy_found() {
+    fn a_move_removes_what_it_listed_and_its_copy_copied() {
         use std::io::{Read, Write};
-        use std::os::fd::IntoRawFd;
         let key = |n: u8| -> EntryKey { [n; 16] };
         let set = |keys: &[u8]| {
             let mut set = Listed::default();
@@ -655,22 +653,22 @@ mod tests {
             (b"K\x01\0\0\0short", false),
             (b"?", false),
         ] {
-            let (mut mv, rm) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (mut mv, rm) = UnixStream::pair().unwrap();
             // Nobody listed the 9th.
-            for found in [&[2, 9][..], &[3]] {
+            for copied in [&[2, 9][..], &[3]] {
                 mv.write_all(b"K").unwrap();
-                mv.write_all(&(found.len() as u32).to_le_bytes()).unwrap();
-                found.iter().for_each(|&n| mv.write_all(&key(n)).unwrap());
+                mv.write_all(&(copied.len() as u32).to_le_bytes()).unwrap();
+                copied.iter().for_each(|&n| mv.write_all(&key(n)).unwrap());
             }
             mv.write_all(last).unwrap();
             mv.shutdown(std::net::Shutdown::Write).unwrap();
-            let taken = listed_then_wait(rm.into_raw_fd(), set(&[1, 2, 3]), set(&[4])).unwrap();
+            let taken = listed_then_wait(rm, set(&[1, 2, 3])).unwrap();
             let taken = taken.map(|taken| {
                 let mut keys: Vec<_> = taken.keys().copied().collect();
                 keys.sort();
                 keys
             });
-            assert_eq!(taken, removes.then(|| vec![key(2), key(3), key(4)]));
+            assert_eq!(taken, removes.then(|| vec![key(2), key(3)]));
             let mut said = Vec::new();
             mv.read_to_end(&mut said).unwrap();
             assert_eq!(said, b"L");

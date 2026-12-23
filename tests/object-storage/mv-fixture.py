@@ -35,8 +35,10 @@ UPLOADS = {}
 # A key whose first download changes an object: (key, data), or None as data
 # to delete it.
 ON_GET = {}
-# A prefix whose first listing is the last to show an object: its key.
-AFTER_LIST = {}
+# A prefix whose second listing leaves out an object: its key. Of a move's
+# sources, the removal asks for the first and the third, and the copy for that.
+LEFT_OUT = {}
+LISTED = collections.Counter()
 # A key whose first upload calls a function.
 ON_PUT = {}
 # The keys of every deletion.
@@ -143,7 +145,10 @@ class Handler(fake_s3.Handler):
         delimiter = query.get('delimiter', [''])[0]
         after = query.get('start-after', [''])[0] or query.get('continuation-token', [''])[0]
         with LOCK:
-            keys = sorted(key for key in OBJECTS if key.startswith(prefix) and key > after)
+            LISTED[prefix] += 1
+            missing = LEFT_OUT.get(prefix) if LISTED[prefix] == 2 else None
+            keys = sorted(key for key in OBJECTS
+                          if key.startswith(prefix) and key > after and key != missing)
             PAGES['asked'] += 1
             unsaid = PAGES['unsaid'] in ('all', PAGES['asked'])
             size = PAGES['size']
@@ -165,8 +170,6 @@ class Handler(fake_s3.Handler):
                 continue
             with LOCK:
                 data = OBJECTS[key]
-                if AFTER_LIST.get(prefix) == key:
-                    del OBJECTS[AFTER_LIST.pop(prefix)]
             contents.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(data)}</Size>'
                             f'<ETag>{escape(etag(data))}</ETag>'
                             '<LastModified>2020-09-13T12:26:40.000Z</LastModified></Contents>')
@@ -348,42 +351,28 @@ def mv_case(s3):
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
     assert b'kept 1 entry added, replaced or moved in the sources during the move' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
-    # What is away while the copy looks is not copied, and stays if it is back
-    # when the sources are removed: an object that its listing leaves out, and
-    # a file.
-    OBJECTS.update({'away/one': b'one', 'away/other': b'other'})
-    AFTER_LIST['away/'] = 'away/other'
-    ON_GET['away/one'] = ('away/other', b'other')
-    result = run(['mv', '--from', 's3://bucket', *s3, '--src-dir', 'away', '--into', 'home'])
-    assert not AFTER_LIST and not ON_GET, (AFTER_LIST, ON_GET)
-    assert os.listdir(Path(TEMP, 'home', 'away')) == ['one']
-    assert [key for key in OBJECTS if key.startswith('away/')] == ['away/other'], OBJECTS.keys()
-    assert b'away/other' in result.stderr, result.stderr
-    away, aside = Path(TEMP, 'away'), Path(TEMP, 'aside')
-    away.mkdir()
-    (away / 'one').write_bytes(b'one')
-    (away / 'other').write_bytes(b'other')
-    listed, go_on = Path(TEMP, 'listed'), Path(TEMP, 'go-on')
-    hold = {'SYQ_TEST_HOLD_MOVE_REMOVAL': 'listing',
-            'SYQ_TEST_MOVE_REMOVAL_READY_FILE': str(listed),
-            'SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE': str(go_on)}
-
-    def leave():
-        while not listed.exists():
-            time.sleep(0.01)
-        (away / 'other').rename(aside)
-        go_on.touch()
-
-    threading.Thread(target=leave, daemon=True).start()
-    ON_PUT['moved/away/one'] = lambda: aside.rename(away / 'other')
-    ENV.update(hold)
-    result = run(['mv', '--src-dir', 'away', '--to', 's3://bucket', *s3, '--into', 'moved'])
-    for name in hold:
-        del ENV[name]
-    assert OBJECTS['moved/away/one'] == b'one'
-    assert 'moved/away/other' not in OBJECTS, OBJECTS.keys()
-    assert os.listdir(away) == ['other'] and (away / 'other').read_bytes() == b'other'
-    assert b'away/other' in result.stderr, result.stderr
+    # An object that the listing of the copy leaves out is not copied, and stays.
+    # So does the marker of a prefix, although the copy also lists what that
+    # holds: that does not take the marker along.
+    OBJECTS.update({'away/one': b'one', 'away/other': b'other', 'away/sub/': b'', 'away/sub/two': b'two'})
+    sources = ['--from', 's3://bucket', *s3, '--src-dir', 'away', '--srcs-in', 'away/sub']
+    for left_out, home in ('away/other', 'home1'), ('away/sub/', 'home2'):
+        there = {key: data for key, data in OBJECTS.items() if key.startswith('away/')}
+        LISTED.clear()
+        LEFT_OUT['away/'] = left_out
+        result = run(['mv', *sources, '--into', home])
+        assert LISTED['away/'] == 3, LISTED
+        copied = {str(path.relative_to(TEMP)) for path in Path(TEMP, home).rglob('*') if path.is_file()}
+        expected = {f'{home}/{key}' for key in there if key not in (left_out, 'away/sub/')}
+        assert copied == expected | {f'{home}/two'}, copied
+        assert [key for key in OBJECTS if key.startswith('away/')] == [left_out], OBJECTS.keys()
+        assert left_out.encode() in result.stderr, result.stderr
+        OBJECTS.update(there)
+    LEFT_OUT.clear()
+    # A prefix that holds nothing but its marker keeps that.
+    OBJECTS['hollow/'] = b''
+    run(['mv', '--from', 's3://bucket', *s3, '--srcs-in', 'hollow', '--into', 'hollow'])
+    assert 'hollow/' in OBJECTS, OBJECTS.keys()
     # The removal looks a named key up again after the copy. What was created
     # beneath it since was not selected, and stays. One that someone else has
     # deleted is not deleted again.
@@ -453,6 +442,51 @@ def mv_case(s3):
              '--into', 'kept'])
         assert OBJECTS['kept/pair/x'] == contents, OBJECTS['kept/pair/x']
         assert not any(key.startswith('pair/') for key in OBJECTS), OBJECTS.keys()
+
+
+def away_during_upload(s3):
+    """Once the move has listed its sources, take a file away, and put another
+    link in the place of one that it follows. Both are back before they are
+    removed, but the upload has seen neither. Only a debug build waits for this."""
+    away, aside = Path(TEMP, 'away'), Path(TEMP, 'aside')
+    for directory in away, aside:
+        directory.mkdir()
+    for name in 'one', 'other', 'target', 'another':
+        (away / name).write_bytes(name.encode())
+    Path(TEMP, 'link').symlink_to('away/target')
+    Path(TEMP, 'followed').symlink_to('away/target')
+    listed, go_on = Path(TEMP, 'listed'), Path(TEMP, 'go-on')
+    ENV.update(SYQ_TEST_HOLD_MOVE_REMOVAL='listing', SYQ_TEST_MOVE_REMOVAL_READY_FILE=str(listed),
+               SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE=str(go_on))
+
+    def leave():
+        for _ in range(3000):
+            if listed.exists():
+                break
+            time.sleep(0.01)
+        (away / 'other').rename(aside / 'other')
+        Path(TEMP, 'link').rename(aside / 'link')
+        Path(TEMP, 'link').symlink_to('away/another')
+        go_on.touch()
+
+    def come_back():
+        (aside / 'other').rename(away / 'other')
+        (aside / 'link').rename(Path(TEMP, 'link'))
+
+    ON_PUT['moved/away/one'] = come_back
+    leaving = threading.Thread(target=leave, daemon=True)
+    leaving.start()
+    result = run(['mv', '--follow-src', '--src-non-dirs', 'link', 'followed', '--src-dir', 'away',
+                  '--to', 's3://bucket', *s3, '--into', 'moved'])
+    leaving.join()
+    moved = {key: data for key, data in OBJECTS.items() if not key.endswith('/')}
+    assert moved == {'moved/away/one': b'one', 'moved/away/target': b'target', 'moved/away/another': b'another',
+                     'moved/link': b'another', 'moved/followed': b'target'}, moved
+    assert os.listdir(away) == ['other'] and (away / 'other').read_bytes() == b'other'
+    assert os.readlink(Path(TEMP, 'link')) == 'away/target'
+    assert not Path(TEMP, 'followed').is_symlink()
+    for name in 'away/other', 'link':
+        assert name.encode() in result.stderr, result.stderr
 
 
 def undecided(s3):
@@ -555,5 +589,6 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=os.devnull,
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
-    {'mv': mv_case, 'changed': changed_during_comparison, 'undecided': undecided}[CASE](connection(server.server_port))
+    {'mv': mv_case, 'away': away_during_upload, 'changed': changed_during_comparison,
+     'undecided': undecided}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')

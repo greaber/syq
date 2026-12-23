@@ -51,6 +51,7 @@ pub struct PinnedLeaf {
     pub(super) metadata: RootMetadata,
     pub(super) object: Option<File>,
     pub(super) resolved_relative: Option<Vec<u8>>,
+    pub(super) followed_link: Option<RootIdentity>,
 }
 
 impl PinnedLeaf {
@@ -134,6 +135,7 @@ pub struct PinnedDirectory {
     pub(super) entry: Option<PinnedLeaf>,
     pub(super) metadata: RootMetadata,
     pub(super) resolved_relative: Option<Vec<u8>>,
+    pub(super) followed_link: Option<RootIdentity>,
 }
 
 impl PinnedDirectory {
@@ -212,6 +214,15 @@ pub enum PinnedPath {
 }
 
 impl PinnedPath {
+    /// The symlink that the path itself named, if that was followed to get here.
+    pub fn followed_link(&self) -> Option<RootIdentity> {
+        match self {
+            Self::Leaf(leaf) => leaf.followed_link,
+            Self::Directory(directory) => directory.followed_link,
+            Self::Missing(_) | Self::OpenFile(_) => None,
+        }
+    }
+
     /// The descriptors this pinned path holds open.
     pub fn open_descriptors(&self) -> usize {
         match self {
@@ -372,6 +383,7 @@ impl OperatorResolver {
             resolved_relative: Some(Vec::new()),
         }];
         let mut symlink_count = 0usize;
+        let mut followed_link = None;
 
         loop {
             let Some(component) = components.pop_front() else {
@@ -393,6 +405,7 @@ impl OperatorResolver {
                         metadata: entry.metadata,
                         object: None,
                         resolved_relative: resolved_relative.clone(),
+                        followed_link,
                     })
                 } else {
                     None
@@ -405,6 +418,7 @@ impl OperatorResolver {
                     entry,
                     metadata,
                     resolved_relative,
+                    followed_link,
                 }));
             };
 
@@ -502,6 +516,7 @@ impl OperatorResolver {
                         metadata,
                         object,
                         resolved_relative,
+                        followed_link,
                     }));
                 }
                 // Refusal needs no second observation. Policies that follow
@@ -514,6 +529,11 @@ impl OperatorResolver {
                 symlink_count += 1;
                 if symlink_count > 40 {
                     bail!("too many symlink levels in a path you gave");
+                }
+                if final_name {
+                    // Later ones are where this one led.
+                    let RootMetadata { dev, ino, .. } = metadata;
+                    followed_link.get_or_insert(RootIdentity { dev, ino });
                 }
                 let object = open_operator_symlink_at(current.directory.as_raw_fd(), &name)?;
                 let target = if let Some(object) = object {
@@ -610,9 +630,11 @@ impl OperatorResolver {
                             metadata,
                             object: None,
                             resolved_relative: resolved_relative.clone(),
+                            followed_link,
                         }),
                         metadata,
                         resolved_relative,
+                        followed_link,
                     }));
                 }
                 stack.push(OperatorCursor {
@@ -656,6 +678,7 @@ impl OperatorResolver {
                     current.resolved_relative.as_deref(),
                     &component,
                 ),
+                followed_link,
             }));
         }
     }

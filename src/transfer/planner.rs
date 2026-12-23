@@ -1296,7 +1296,10 @@ impl Planner<'_> {
                 }
                 pl.progress.scanned.fetch_add(batch.len() as u64, Relaxed);
                 if let Some(results) = pl.progress.results_writer() {
-                    results.emit_sources(batch.iter().map(|entry| {
+                    // What the scan has seen of these is what is copied. A file is
+                    // told of once that has been read (`Opts::settled_source_job`).
+                    let others = batch.iter().filter(|entry| entry.kind != Kind::File);
+                    results.emit_sources(others.map(|entry| {
                         let identity = (entry.dev, entry.ino, entry.mode);
                         crate::native_rm::source_key(src_root, &entry.path, identity)
                     }));

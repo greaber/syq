@@ -2233,6 +2233,7 @@ impl FsOps {
                     source.expected_leaf,
                     filesystem,
                     directory_mode,
+                    source.followed_link,
                 ),
             ))
         });
@@ -2245,19 +2246,20 @@ impl FsOps {
         let registered: Vec<_> = tickets
             .into_iter()
             .zip(registrations)
-            .map(
-                |((ticket, leaf_ticket), (relative, expected_leaf, filesystem, directory_mode))| {
-                    let selection = RegisteredPath::new(ticket.root_id(), relative)?;
-                    Ok(RegisteredSourceRoot {
-                        filesystem,
-                        ticket,
-                        leaf_ticket,
-                        selection,
-                        expected_leaf,
-                        directory_mode,
-                    })
-                },
-            )
+            .map(|((ticket, leaf_ticket), registration)| {
+                let (relative, expected_leaf, filesystem, directory_mode, followed_link) =
+                    registration;
+                let selection = RegisteredPath::new(ticket.root_id(), relative)?;
+                Ok(RegisteredSourceRoot {
+                    filesystem,
+                    ticket,
+                    leaf_ticket,
+                    selection,
+                    expected_leaf,
+                    directory_mode,
+                    followed_link,
+                })
+            })
             .collect::<Result<_>>()?;
         self.initialize_sources(&registered)?;
         #[cfg(debug_assertions)]

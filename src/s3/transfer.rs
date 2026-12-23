@@ -3523,7 +3523,8 @@ impl Engine {
                     let found = &mut found;
                     Box::new(listed.into_entries().filter_map(
                         move |(object, size, service_time)| {
-                            if tells_sources {
+                            // The prefix's own marker is not among its contents.
+                            if tells_sources && !(contents && object == prefix) {
                                 found.push(crate::native_rm::object_key(&object));
                             }
                             (|| {

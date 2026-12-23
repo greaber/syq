@@ -546,9 +546,10 @@ fn finished(
 }
 
 /// For `rm --move-fd`: list the keys the selectors select now, then wait for
-/// `syq mv`'s copy. Returns those that it found as well, or None when the move
-/// gave up, so nothing is removed.
+/// `syq mv`'s copy. Returns those that it copied, or None when the move gave
+/// up, so nothing is removed.
 fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
+    let socket = crate::rm::move_socket(fd)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -598,7 +599,7 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<Listed>> {
     })?;
     drop(runtime);
     // The copy can take hours: wait without holding connections.
-    crate::rm::listed_then_wait(fd, keys, Listed::default())
+    crate::rm::listed_then_wait(socket, keys)
 }
 
 /// For `rm --move-fd`: split planned entries into those to remove, which

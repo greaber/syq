@@ -681,6 +681,7 @@ fn pipeline_worker(
         itemize: false,
         itemize_root_name: Vec::new(),
         source_removals: None,
+        moving: false,
         inplace_update: false,
     });
     Worker {
@@ -746,6 +747,41 @@ fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     assert_eq!(worker.compare_group_limits(), compact);
     worker.select_windows();
     assert_eq!(worker.compare_group_limits(), normal);
+}
+
+/// A move removes the file that it has read. If that was renamed in the
+/// meantime, another file may have been read in its place.
+#[test]
+fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    let found = Entry {
+        ino: 8,
+        ctime: 1_700_000_001,
+        ctime_nsec: 9,
+        ..pipeline_job(b"source", 4096).entry.to_entry()
+    };
+    for moving in [false, true] {
+        Arc::get_mut(&mut worker.opts).unwrap().moving = moving;
+        type Change = fn(&mut Entry);
+        let changes: [(Change, bool); 6] = [
+            (|_| {}, false),
+            (|e| e.size += 1, true),
+            (|e| e.mtime += 1, true),
+            (|e| e.ctime += 1, moving),
+            (|e| e.ctime_nsec += 1, moving),
+            // Some filesystems, such as exFAT, number a file anew at times.
+            (|e| e.ino += 1, false),
+        ];
+        for (index, (change, changed)) in changes.into_iter().enumerate() {
+            let mut now = found.clone();
+            change(&mut now);
+            let judged = worker.opts.source_changed(&found, Some(&now));
+            assert_eq!(judged, changed, "moving={moving}: change {index}");
+        }
+        assert!(worker.opts.source_changed(&found, None));
+    }
 }
 
 #[test]
@@ -5073,6 +5109,7 @@ fn startup_stats_pipeline_in_argument_order_with_individual_errors_and_follow_fl
         selection: RegisteredPath::new(ticket.root_id(), source.basename()).unwrap(),
         expected_leaf: None,
         directory_mode: None,
+        followed_link: None,
     });
     for strict in [true, false] {
         let state = Arc::new(Mutex::new(PipelineState {

@@ -264,7 +264,8 @@ pub(super) fn filter_directory_markers<T>(
 pub(super) struct UploadPlan {
     pub sources: Vec<Source>,
     /// What a move's copy tells of all that it found, also what it needs no
-    /// object for (`ResultsWriter::emit_sources`).
+    /// object for (`ResultsWriter::emit_sources`). It then uploads nothing else
+    /// in the place of any of them (`Source::check`).
     pub found: Vec<crate::native_rm::EntryKey>,
     pub prune: super::prune::Plan,
     pub ignored: u64,
@@ -337,6 +338,11 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
     }
     let mut out = Vec::new();
     let mut found = Vec::new();
+    let mut find = |label: &[u8], identity| {
+        if crate::results::tells_sources(args) {
+            found.push(crate::native_rm::source_key(label, b"", identity));
+        }
+    };
     let mut claims = BTreeMap::new();
     // Resolve and check every selector before walking any tree, so a bad
     // selector fails at once. Named symlinks are reported together.
@@ -373,6 +379,9 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
             let shown = crate::fsops::source_path_label(base_name, &path, &resolved);
             format!("{}: {shown}", context())
         })?;
+        if let Some(link) = pinned.followed_link() {
+            find(&path, (link.dev, link.ino, crate::sys::MODE_SYMLINK));
+        }
         let source = match pinned {
             PinnedPath::Directory(d) => {
                 let meta = d.metadata();
@@ -464,10 +473,8 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         }
         let mut stack = vec![(source, selection == SourceSelection::Contents, true)];
         while let Some((mut source, contents, selected_root)) = stack.pop() {
-            if crate::results::tells_sources(args) {
-                let identity = (source.meta.dev, source.meta.ino, source.meta.mode);
-                found.push(crate::native_rm::source_key(&source.label, b"", identity));
-            }
+            let meta = &source.meta;
+            find(&source.label, (meta.dev, meta.ino, meta.mode));
             // Directory roots restart anchoring; explicit leaves match their
             // source basename, independently of destination placement.
             let ignored = if selected_root {

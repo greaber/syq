@@ -1481,7 +1481,7 @@ impl Worker {
                             continue;
                         }
                     };
-                    if source_changed(&job.entry, source.as_ref()) {
+                    if self.opts.source_changed(&job.entry, source.as_ref()) {
                         results[idx] = Some(Ok(SmallPutResult::SourceChanged(Box::new(source))));
                         continue;
                     }
@@ -1801,7 +1801,8 @@ impl Worker {
                     self.opts.expected_for(j.rel_bytes()),
                 );
             }
-            self.opts.settled_source_job(j, j.dst_entry.as_deref());
+            self.opts
+                .settled_source_job(&self.progress, j, j.dst_entry.as_deref());
             self.report_completion(j, None);
         }
         result
@@ -2612,7 +2613,7 @@ impl Worker {
         }
         let request = super::publication::source_recheck_request(std::slice::from_ref(job));
         let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-        if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
+        if self.sched.is_aborted() || self.opts.source_changed(&job.entry, now.as_ref()) {
             return Ok(UNUSED);
         }
         self.publish_snapshot(job)
@@ -4474,7 +4475,7 @@ impl Worker {
         now: Option<Entry>,
     ) -> Result<bool> {
         let destination_completed = !matches!(destination, DestinationAtRecheck::Unpublished);
-        let changed = source_changed(&job.entry, now.as_ref());
+        let changed = self.opts.source_changed(&job.entry, now.as_ref());
         if changed {
             // A retry is held to the same condition, which a file this
             // attempt already completed at the destination would fail.
@@ -4514,7 +4515,8 @@ impl Worker {
         job: WorkerJob,
         matched: Option<MetadataOutcome>,
     ) -> Result<()> {
-        self.opts.settled_source_job(&job, job.dst_entry.as_deref());
+        self.opts
+            .settled_source_job(&self.progress, &job, job.dst_entry.as_deref());
         // A retry can match the bytes this copy already wrote. Count the
         // transfer once, including its successful operation record.
         let matched = matched.filter(|_| !job.wrote_in_place);

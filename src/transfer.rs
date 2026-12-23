@@ -809,6 +809,8 @@ pub struct Opts {
     /// `syq rsync --remove-source-files`: the source files this copy
     /// settled, removed once it finishes.
     pub source_removals: Option<source_removal::SourceRemovals>,
+    /// This copy belongs to a `syq mv`, which then removes what it copied.
+    pub moving: bool,
 }
 
 impl Opts {
@@ -1111,6 +1113,19 @@ impl Opts {
                     .is_none_or(|m| m.mtime.is_none())
                     && self.flags & flags::TIMES != 0
                     && self.mtime_matches(source.mtime(), destination.mtime())))
+    }
+
+    /// Whether the source file found as `before` has changed, now `now`.
+    ///
+    /// A move goes on to remove the file, so what was read has to be the file's
+    /// own contents. Another one can stand in for it for a while, and be just as
+    /// large and old. But renaming a file, as anything that is done to it, gives
+    /// it a new change time. Renaming its directory does not, so this misses
+    /// another directory that stands in for that just while the file is read.
+    fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
+        let (.., changed, changed_nsec) = before.identity();
+        let renamed = |now: &Entry| (now.ctime, now.ctime_nsec) != (changed, changed_nsec);
+        source_changed(before, now) || (self.moving && now.is_some_and(renamed))
     }
 
     pub(crate) fn two_second_mtimes(&self) -> bool {
@@ -3891,6 +3906,7 @@ fn run_transfer(
         itemize: args.itemize_changes > 0 && !args.quiet,
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
+        moving: args.copy_policy.moving,
     };
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
@@ -6816,6 +6832,14 @@ fn run_transfer(
     for (source_index, src) in srcs.iter().filter(|_| scans_sources).enumerate() {
         st.active_source = Some(roots[source_index].selection.clone());
         let src_root = src.path.clone();
+        if let Some(results) = progress.results_writer() {
+            // A move removes a link that led to this source, and not the source.
+            let link = roots[source_index].followed_link;
+            results.emit_sources(link.into_iter().map(|(dev, ino)| {
+                let identity = (dev, ino, crate::sys::MODE_SYMLINK);
+                crate::native_rm::source_key(&src_root, b"", identity)
+            }));
+        }
         let contents = src.copies_contents();
         let follow_root = src.follows_root(args.follows_native_source_paths());
         // A bare directory source goes to dest/basename even when dest doesn't

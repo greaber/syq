@@ -1034,6 +1034,45 @@ fn operator_resolver_follows_only_components_requested_by_the_caller() {
     assert_eq!(hops[0].target, b"real");
 }
 
+/// The link that a path names is told apart from those on the way to it, and
+/// from those that it leads to.
+#[test]
+fn operator_resolver_tells_which_named_link_it_followed() {
+    let tree = TestDir::new("operator-followed");
+    fs::create_dir_all(tree.path().join("real/directory")).unwrap();
+    fs::write(tree.path().join("real/file"), b"file").unwrap();
+    for (target, link) in [
+        ("real", "container"),
+        ("file", "real/second"),
+        ("second", "real/first"),
+        ("directory", "real/to-directory"),
+    ] {
+        symlink(target, tree.path().join(link)).unwrap();
+    }
+    let base = File::open(tree.path()).unwrap();
+    let resolver =
+        OperatorResolver::beneath(&base, true, OperatorSymlinkPolicy::FollowAll).unwrap();
+    for (path, follow_symlink, link) in [
+        ("container/first", true, Some("real/first")),
+        ("container/to-directory", true, Some("real/to-directory")),
+        ("container", true, Some("container")),
+        ("container/file", true, None),
+        ("container/directory", true, None),
+        ("container/first", false, None),
+    ] {
+        let last = OperatorFinalComponent::Entry { follow_symlink };
+        let pinned = resolver
+            .resolve(path.as_bytes(), last, false, &mut Vec::new())
+            .unwrap();
+        let followed = pinned.followed_link().map(|link| (link.dev, link.ino));
+        let expected = link.map(|link| {
+            let link = fs::symlink_metadata(tree.path().join(link)).unwrap();
+            (link.dev(), link.ino())
+        });
+        assert_eq!(followed, expected, "{path}");
+    }
+}
+
 #[test]
 fn operator_resolver_reports_the_missing_suffix_from_a_retained_parent() {
     let tree = TestDir::new("operator-missing");

@@ -1681,7 +1681,7 @@ struct Outcome {
     errors: Option<u64>,
     excluded: Option<u64>,
     dry_run: Option<bool>,
-    /// It told what sources it found, and that was passed on.
+    /// It told what sources it copied, and that was passed on.
     told_sources: bool,
 }
 
@@ -1712,7 +1712,7 @@ impl Outcome {
         }
         match self.excluded {
             Some(0) if !dry_run && !self.told_sources => {
-                Some("the copy did not report which sources it found".into())
+                Some("the copy did not report which sources it copied".into())
             }
             Some(0) => None,
             Some(excluded) => Some(format!(
@@ -1807,7 +1807,7 @@ fn run_children(argv: &[OsString], request: &Request, renames: Option<Plan>) -> 
         };
     }
     // List the sources before the copy starts, and have the copy tell which
-    // it finds. The removal takes only what is among both: nothing that was
+    // it copied. The removal takes only what is among both: nothing that was
     // added since, and nothing that was away when the copy looked.
     let (ours, theirs) = crate::process::with_inheritance_guard(UnixStream::pair)?;
     let child = removal(request, Some(theirs.as_raw_fd()))?;
@@ -1884,9 +1884,9 @@ fn removal(request: &Request, socket: Option<RawFd>) -> Result<signals::Running>
     signals::Running::start(&mut command, signals::REMOVAL).context("start syq rm")
 }
 
-/// Run the copy, and tell `removal` what sources it finds. None when it took
-/// every one of them; otherwise the status for the move, which then removes
-/// nothing.
+/// Run the copy, and tell `removal` what sources it copies. None when it took
+/// every one that it found; otherwise the status for the move, which then
+/// removes nothing.
 fn copy(argv: &[OsString], request: &Request, removal: Option<UnixStream>) -> Result<Option<i32>> {
     let (reader, writer) = crate::process::with_inheritance_guard(io::pipe)?;
     // The results option goes first: after `--` it would name a source.
@@ -2068,7 +2068,7 @@ fn read_outcome(reader: io::PipeReader, mut removal: Option<UnixStream>) -> Outc
             let Some(removal) = &mut removal else {
                 continue;
             };
-            let Ok(message) = found_sources(&record) else {
+            let Ok(message) = copied_sources(&record) else {
                 break;
             };
             // If the removal has ended, that shows when it is told to begin.
@@ -2084,9 +2084,9 @@ fn read_outcome(reader: io::PipeReader, mut removal: Option<UnixStream>) -> Outc
     Outcome::default()
 }
 
-/// What to tell the removal, which waits for the sources that the copy finds
+/// What to tell the removal, which waits for the sources that were copied
 /// (`rm::listed_then_wait`).
-fn found_sources(record: &serde_json::Value) -> Result<Vec<u8>> {
+fn copied_sources(record: &serde_json::Value) -> Result<Vec<u8>> {
     use base64::Engine as _;
     const KEY: usize = std::mem::size_of::<crate::native_rm::EntryKey>();
     let keys = record["keys"].as_str().context("the keys are missing")?;
@@ -2114,7 +2114,7 @@ mod tests {
         let complete =
             r#"{"type":"result","status":"success","errors":0,"files_excluded":0,"dry_run":false}"#;
         assert_eq!(outcome(complete).refusal(false), None);
-        // Without word of what it found, nothing is known to be copied.
+        // Without word of its sources, nothing is known to be copied.
         let silent = Outcome {
             told_sources: false,
             ..outcome(complete)
@@ -2143,9 +2143,9 @@ mod tests {
         assert!(Outcome::default().refusal(false).is_some());
     }
 
-    /// What the copy tells of the sources it finds goes on to the removal.
+    /// What the copy tells of the sources it copied goes on to the removal.
     #[test]
-    fn the_removal_hears_what_sources_the_copy_finds() {
+    fn the_removal_hears_what_sources_were_copied() {
         use base64::Engine as _;
         let result =
             r#"{"type":"result","status":"success","errors":0,"files_excluded":0,"dry_run":false}"#;

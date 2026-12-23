@@ -72,13 +72,15 @@ const REPORT_DELAY: Duration = Duration::from_millis(10);
 /// `syq mv`, before its copy): any other entry was created or replaced
 /// since and is kept, and so is every directory that then still holds
 /// something. Each entry is the `listed_key` a dry run reported for it.
+///
+/// The value tells whether the copy of a move has copied the entry so far.
 #[derive(Debug, Default)]
-pub(crate) struct Listed(std::collections::HashSet<EntryKey>);
+pub(crate) struct Listed(HashMap<EntryKey, bool>);
 
 pub(crate) type EntryKey = [u8; 16];
 
 /// The `listed_key` of what a copy found at `relative` beneath the source it
-/// was given as `source`, to tell which of the listed entries it has seen.
+/// was given as `source`, to tell which of the listed entries it copied.
 pub(crate) fn source_key(
     source: &[u8],
     relative: &[u8],
@@ -119,20 +121,27 @@ fn listed_key(identity: Identity, path: &[u8]) -> EntryKey {
 
 impl Listed {
     pub(crate) fn insert(&mut self, key: EntryKey) {
-        self.0.insert(key);
+        self.0.insert(key, false);
     }
 
-    /// Leave an entry out, and tell whether it was there.
-    pub(crate) fn take(&mut self, key: &EntryKey) -> bool {
-        self.0.remove(key)
+    /// Take note that an entry was copied, if it was listed.
+    pub(crate) fn mark_copied(&mut self, key: &EntryKey) {
+        if let Some(copied) = self.0.get_mut(key) {
+            *copied = true;
+        }
+    }
+
+    /// Leave out what was not copied.
+    pub(crate) fn keep_copied(&mut self) {
+        self.0.retain(|_, copied| *copied);
     }
 
     pub(crate) fn contains(&self, key: &EntryKey) -> bool {
-        self.0.contains(key)
+        self.0.contains_key(key)
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &EntryKey> {
-        self.0.iter()
+        self.0.keys()
     }
 
     fn holds(&self, identity: Identity, path: &[u8]) -> bool {
