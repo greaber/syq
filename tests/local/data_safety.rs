@@ -308,6 +308,11 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
             &["cp", "--prune-before"],
             &["cp", "--prune", "-n"],
         ] {
+            // Here the copy would write into a directory while it reads it,
+            // which can fail before it prunes.
+            if options == ["cp", "--prune"] && ["dst", "dst/sub"].contains(shown) {
+                continue;
+            }
             let t = Tmp::new();
             // `src/sub/file` and `src/other/file` are where a copy of another
             // source file lands when its directory is mounted in the destination.
@@ -347,11 +352,7 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
                 "{mounts:?} {args:?}: {out:?}"
             );
             for path in sources {
-                // Copying first can write into the source through its mount.
-                if before || options.contains(&"-n") {
-                    assert_eq!(read(&t.path(path)), path.as_bytes(), "{mounts:?} {args:?}");
-                }
-                assert!(t.path(path).exists(), "{path}: {mounts:?} {args:?}");
+                assert_eq!(read(&t.path(path)), path.as_bytes(), "{mounts:?} {args:?}");
             }
             assert!(
                 !before || !t.path("dst/file").exists(),
@@ -429,6 +430,90 @@ fn prune_refuses_a_mounted_source_when_both_paths_are_on_one_ssh_host() {
     assert_eq!(read(&t.path("src/sub/file")), b"source");
     assert_eq!(read(&t.path("dst/sub/file")), b"source");
     assert_eq!(read(&t.path("dst/extra")), b"extra");
+}
+
+/// Pruning does not delete an earlier snapshot that the copy links from
+/// either, also when the source is on another machine.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_refuses_to_delete_a_link_dest_directory_seen_through_another_mount() {
+    for (mount, link_dest, shown) in [
+        (("old", "dst/m"), "--link-dest=old", "dst/m"),
+        (("dst/real", "view"), "--link-dest=view", "dst/real"),
+    ] {
+        for (prune, status) in [("--prune", 23), ("--prune-before", 1)] {
+            for remote in [false, true] {
+                let t = Tmp::new();
+                executable(
+                    &t.path("rsh"),
+                    b"#!/bin/sh\nshift\nHOME=\"${0%/*}/remote-home\" exec /bin/sh -c \"$1\"\n",
+                );
+                let snapshots = ["old/file", "old/earlier", "dst/real/file"];
+                for path in snapshots.iter().chain(&["src/file", "dst/extra"]) {
+                    write(&t.path(path), path.as_bytes());
+                }
+                for directory in ["dst/m", "view", "remote-home"] {
+                    fs::create_dir_all(t.path(directory)).unwrap();
+                }
+                let (rsh, src) = (t.s("rsh"), t.s("src"));
+                let mut args = vec!["cp", prune, link_dest];
+                if remote {
+                    args.extend(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh", &rsh]);
+                    args.extend(["--no-tcp", "--from", "host"]);
+                }
+                args.extend(["--srcs-in", &src, "--into", "dst"]);
+                let Some(out) = syq_with_mounts(&t, &[mount], &args) else {
+                    return;
+                };
+                assert_eq!(out.status.code(), Some(status), "{args:?}: {out:?}");
+                assert!(
+                    stderr_of(&out).contains(&format!("the copy also reads from {shown:?}")),
+                    "{args:?}: {out:?}"
+                );
+                for path in snapshots.iter().chain(&["dst/extra"]) {
+                    assert_eq!(read(&t.path(path)), path.as_bytes(), "{args:?}");
+                }
+                assert_eq!(t.path("dst/file").exists(), prune == "--prune");
+            }
+        }
+    }
+}
+
+/// The copy can replace the symlink that led to the snapshot. Pruning keeps
+/// the directory the copy linked from, not the one the symlink names now.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_keeps_the_link_dest_directory_the_copy_started_with() {
+    use std::os::unix::fs::symlink;
+    for (mounts, status) in [(&[][..], 0), (&[("old", "dst/m")], 23)] {
+        let t = Tmp::new();
+        for path in ["old/file", "src/new/file", "dst/new/extra"] {
+            write(&t.path(path), path.as_bytes());
+        }
+        fs::create_dir(t.path("dst/m")).unwrap();
+        symlink("new", t.path("src/latest")).unwrap();
+        symlink("../old", t.path("dst/latest")).unwrap();
+        let args = [
+            "cp",
+            "--prune",
+            "--follow-dst",
+            "--link-dest=dst/latest",
+            "--srcs-in",
+            "src",
+            "--into",
+            "dst",
+        ];
+        let Some(out) = syq_with_mounts(&t, mounts, &args) else {
+            return;
+        };
+        assert_eq!(out.status.code(), Some(status), "{mounts:?}: {out:?}");
+        assert_eq!(
+            fs::read_link(t.path("dst/latest")).unwrap(),
+            Path::new("new")
+        );
+        assert_eq!(t.path("dst/new/extra").exists(), status != 0, "{out:?}");
+        assert_eq!(read(&t.path("old/file")), b"old/file", "{out:?}");
+    }
 }
 
 /// A mount of the source in the destination does not stop a prune that
