@@ -4655,18 +4655,75 @@ fn run_transfer(
                 .ok();
         }
     };
+    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
+    let mut requested_tcp_listeners = Vec::new();
+    // A bandwidth limit needs a reply from the source before its listener.
+    // Otherwise that is requested along with registering the sources, and so
+    // is the scan of a single one that nothing else can come before.
+    let source_goes_ahead = opts.src_remote
+        && !opts.restricted_source
+        && early_sources.is_none()
+        && args.transfer.bwlimit_bytes == 0;
+    let scan_at_once = source_goes_ahead
+        && srcs.len() == 1
+        && opts.can_queue_scans()
+        && !helpers_hold_the_only_tcp_port(tcp_ports)
+        && !opts.snapshots.enabled()
+        && args.files_from.is_none()
+        && args.mapping.input.is_none()
+        // The source is looked at again before its new directory is created.
+        && !(args.native.placement == Placement::Into
+            && args.native.target_existence == Existence::New);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
-        None => (
-            register_source_roots(
+        None => {
+            #[cfg(debug_assertions)]
+            let requested = |what: &str| {
+                crate::fsops::record_test_event("SYQ_TEST_SOURCE_REQUESTS", format_args!("{what}"))
+            };
+            let registration = request_source_roots(
                 &mut *src_ctl,
                 srcs,
                 &args,
                 source_shared_workers,
                 source_independent_handoff_workers,
-            )?,
-            None,
-        ),
+            )?;
+            #[cfg(debug_assertions)]
+            requested("register")?;
+            // After the registration, which counts what the source has open.
+            if let (true, Some(ports), Endpoint::Remote(spec)) =
+                (source_goes_ahead, tcp_ports, &src_ep)
+            {
+                #[cfg(debug_assertions)]
+                requested("listen")?;
+                match spec.request_tcp_listener(
+                    &mut *src_ctl,
+                    args.no_tcp_encryption,
+                    ports,
+                    args.tcp_congestion.as_deref(),
+                    None,
+                ) {
+                    Ok(requested) => requested_tcp_listeners.push((true, spec.clone(), requested)),
+                    Err(error) => {
+                        handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?
+                    }
+                }
+            }
+            if scan_at_once {
+                #[cfg(debug_assertions)]
+                requested("scan")?;
+                src_ctl.scan_registered(
+                    &srcs[0].path,
+                    srcs[0].follows_root(args.follows_native_source_paths()),
+                    srcs[0].selection == crate::cli::SourceSelection::File,
+                )?;
+            }
+            let roots = take_source_roots(&mut *src_ctl, registration, srcs, &args)?;
+            if scan_at_once {
+                src_ctl.registered_scan_is_of(&roots[0].selection);
+            }
+            (roots, None)
+        }
     };
     let source_filesystem = registered_sources
         .first()
@@ -4783,15 +4840,16 @@ fn run_transfer(
         gate.set_history(history.clone());
     }
     let setup = progress.clock.setup.begin();
-    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
     // The listener requests share a round trip with the destination root
     // stat; their replies are read once the stat returns.
-    let mut requested_tcp_listeners = Vec::new();
     if let Some(ports) = tcp_ports {
         for (source, ep, ctl) in [
             (true, &src_ep, &mut src_ctl),
             (false, &dst_ep, &mut dst_ctl),
         ] {
+            if source && source_goes_ahead {
+                continue;
+            }
             if let Endpoint::Remote(spec) = ep {
                 match spec.request_tcp_listener(
                     &mut **ctl,
@@ -8086,6 +8144,7 @@ pub(crate) fn source_context(source: &Location, args: &Args) -> String {
     }
 }
 
+/// Register the sources of a copy.
 pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
@@ -8093,14 +8152,41 @@ pub(crate) fn register_source_roots(
     shared_workers: usize,
     independent_handoff_workers: usize,
 ) -> Result<Vec<RegisteredSourceRoot>> {
+    let registration = request_source_roots(
+        conn,
+        sources,
+        args,
+        shared_workers,
+        independent_handoff_workers,
+    )?;
+    take_source_roots(conn, registration, sources, args)
+}
+
+/// `register_source_roots`, up to its reply, for `take_source_roots`.
+fn request_source_roots(
+    conn: &mut dyn Conn,
+    sources: &[Location],
+    args: &Args,
+    shared_workers: usize,
+    independent_handoff_workers: usize,
+) -> Result<crate::conn::PendingReply> {
     let (base, selections, symlink_policy) = source_registration(sources, args);
-    match conn.call(Request::RegisterSourceRoots {
+    conn.send_pending(Request::RegisterSourceRoots {
         base,
         selections,
         symlink_policy,
         shared_workers,
         independent_handoff_workers,
-    })? {
+    })
+}
+
+fn take_source_roots(
+    conn: &mut dyn Conn,
+    registration: crate::conn::PendingReply,
+    sources: &[Location],
+    args: &Args,
+) -> Result<Vec<RegisteredSourceRoot>> {
+    match conn.take_reply(registration)? {
         Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => Ok(roots),
         Response::SourceRootsRegistered(roots) => bail!(
             "source endpoint registered {} roots for {} selections",
