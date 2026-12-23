@@ -604,6 +604,12 @@ impl Plan {
         };
         let piece = known.pace.map_or(TRIAL, |pace| (pace * time) as u64);
         let piece = piece.max(least);
+        // The number may fall to one soon. That one would have to read all the
+        // way to what a connection without an answer has asked for.
+        let unanswered = match self.trial {
+            Some(_) if self.free.is_empty() => self.join(known, now),
+            _ => None,
+        };
         let range = if let Some((start, end)) = self.free.pop_last() {
             let from = end.saturating_sub(piece.max(LEAST)).max(start);
             // Leave nothing behind that is not worth a request.
@@ -612,6 +618,8 @@ impl Plan {
                 self.free.insert(start, from);
             }
             from..end
+        } else if let Some(joined) = unanswered {
+            return Some(joined);
         } else if worth && piece >= TRIAL && ahead > 2 * piece {
             let first = self.parts.get_mut(&self.first)?;
             first.end -= piece;

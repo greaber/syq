@@ -570,6 +570,25 @@ fn nothing_is_compared_before_the_others_are_answered() {
     assert_eq!((plan.limit, plan.trial.is_none()), (1, true));
 }
 
+/// It is not left for the first connection, which may be alone soon and would
+/// have to read through everything before that.
+#[test]
+fn a_part_without_an_answer_is_read_by_another_during_the_comparison() {
+    let (mut plan, start) = plan(64 * MIB, 8);
+    plan.setup = Duration::from_millis(50);
+    assert!(plan.go_on(&(0..1), start));
+    let (_, waiting) = plan.take(new(), start).unwrap();
+    let at = |millis| start + Duration::from_millis(millis);
+    plan.arrived(FIRST, 0..MIB, true, at(300));
+    plan.joined(at(300));
+    let known = Experience {
+        pace: Some(1e6),
+        wait: Duration::from_millis(50),
+    };
+    assert_ne!(plan.take(known, at(150)).unwrap().1, waiting);
+    assert_eq!(plan.take(known, at(300)).unwrap().1, waiting);
+}
+
 #[test]
 fn connections_to_begin_with_have_to_pay() {
     // As fast as before, as far as that can be told.
