@@ -872,6 +872,20 @@ fn a_step_back_waits_for_the_requests_after_it() {
     took(&mut copy.opening.uploads.first, copy.now, &[0.05]);
     let limits = [2.0, 1.5, 1.5].map(|times| copy.after(&(times, 5000.0)));
     assert_eq!(limits, [250, 250, 200]);
+    // They have to take longer twice in a row, also if no more are allowed.
+    let mut copy = Copy::new(200, 200);
+    let limits = [1.2, 1.0, 1.2, 1.2].map(|times| copy.after(&(times, 5000.0)));
+    assert_eq!(limits, [200, 200, 200, 160]);
+    // Not while most of the first ones wait, which may take as long.
+    let mut copy = Copy::new(200, 200);
+    let limits = [(); 3].map(|()| {
+        let sent = copy.now + Duration::from_millis(950);
+        let first = &mut copy.opening.uploads.first;
+        *first = Group::new(LEAST, 0);
+        (0..LEAST).for_each(|_| _ = first.send(sent, 0));
+        copy.after(&(5.0, 5000.0))
+    });
+    assert_eq!(limits, [200; 3]);
     // One is always allowed.
     let mut copy = Copy::new(1, 1);
     assert_eq!([longer; 5].map(|longer| copy.after(&longer)), [1; 5]);
@@ -887,11 +901,14 @@ fn others_count_once_those_before_are_answered() {
     let now = copy.now;
     (0..2000).for_each(|_| _ = copy.opening.sent(now, true));
     copy.goes_on(0.0);
-    let counts = [0.3, 0.001].map(|later| {
-        took(&mut copy.opening.checks.last, copy.now, &[0.04]);
+    let counts = [(0.3, true), (0.001, false), (0.001, true)].map(|(later, some)| {
+        if some {
+            took(&mut copy.opening.checks.last, copy.now, &[0.04]);
+        }
         copy.goes_on(later)
     });
-    assert_eq!(counts, [1500, 1875]);
+    // Only those that are sent from then on do.
+    assert_eq!(counts, [1500, 1500, 1875]);
     // After those, it takes no longer than they do.
     let now = copy.now + Duration::from_secs(1);
     copy.goes_on(1.0);
