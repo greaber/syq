@@ -76,7 +76,9 @@
 //! whether each file matches. One that differs is reported, and one that
 //! matches is patched with `SmallPatch::keep_only`: the receiver keeps it or
 //! writes nothing. A file it does not keep, as one that changed after it was
-//! compared, is compared again on the per-file path.
+//! compared, is compared again on the per-file path. The sources of the files
+//! kept are checked once more before those files count as complete, as the
+//! per-file path does.
 
 use super::*;
 use crate::proto::{COMPACT_PATCH_BYTES, PATCH_PIECE_BYTES};
@@ -547,8 +549,12 @@ impl Worker {
     /// fail it, or queue it again.
     fn settle_outcomes(&mut self, batch: &[usize], outcomes: Vec<Option<Compared>>) -> Result<()> {
         let mut finished = Vec::new();
+        let mut kept = Vec::new();
         for (&i, outcome) in batch.iter().zip(outcomes) {
             match outcome {
+                Some(Compared::Kept(file)) if self.opts.protects_existing_contents() => {
+                    kept.push((i, file));
+                }
                 // The receiver did not keep a file the copy may not replace.
                 Some(Compared::Differs | Compared::StaleCondition)
                     if self.opts.protects_existing_contents() =>
@@ -588,9 +594,78 @@ impl Worker {
                 None => self.sched.requeue(i),
             }
         }
-        finished
+        let completed = finished
             .into_iter()
-            .try_for_each(|(i, outcome)| self.complete_compared(i, outcome))
+            .try_for_each(|(i, outcome)| self.complete_compared(i, outcome));
+        completed.and(self.recheck_kept(kept))
+    }
+
+    /// Complete protected files the receiver kept, once their sources are
+    /// known not to have changed meanwhile. One that did is copied again, as
+    /// on the per-file path. A check that fails is left to that path, which
+    /// makes it for each file.
+    fn recheck_kept(&mut self, kept: Vec<(usize, KeptFile)>) -> Result<()> {
+        let mut kept = kept
+            .into_iter()
+            .map(|(i, file)| (i, self.job(i), file))
+            .collect::<Vec<_>>();
+        while !kept.is_empty() {
+            let rest = kept.split_off(kept.len().min(COMPARE_GROUP_FILES));
+            let group = std::mem::replace(&mut kept, rest);
+            let request = Request::StatMany {
+                paths: group.iter().map(|(_, job, _)| job.src()).collect(),
+                sources: Some(group.iter().map(|(_, job, _)| job.source()).collect()),
+                follow: false,
+            };
+            let checked = self.src.call(request).and_then(|response| {
+                match ok(response, "check kept files' sources")? {
+                    Response::Stats(entries) if entries.len() == group.len() => Ok(entries),
+                    other => bail!("unexpected response {other:?}"),
+                }
+            });
+            let entries = match checked {
+                Ok(entries) => entries,
+                Err(error) => {
+                    let ends =
+                        self.transport_dead() || crate::conn::is_deferred_request_error(&error);
+                    let left = if ends {
+                        std::mem::take(&mut kept)
+                    } else {
+                        Vec::new()
+                    };
+                    for (i, job, file) in group.into_iter().chain(left) {
+                        self.count_kept(&job);
+                        self.sched.requeue_finish(i, Some(file.metadata));
+                    }
+                    if ends {
+                        return Err(error);
+                    }
+                    continue;
+                }
+            };
+            for ((i, job, file), now) in group.into_iter().zip(entries) {
+                if !source_changed(&job.entry, now.as_ref()) {
+                    self.complete_compared(i, Compared::Kept(file))?;
+                    continue;
+                }
+                self.count_kept(&job);
+                if let Err(error) =
+                    self.source_unchanged(i, &job, DestinationAtRecheck::Matched, now)
+                {
+                    self.record_file_failure(i, &error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Count a kept file's bytes as unchanged.
+    fn count_kept(&self, job: &WorkerJob) {
+        job.done().store(job.entry.size, Relaxed);
+        self.progress
+            .bytes_unchanged
+            .fetch_add(job.entry.size, Relaxed);
+        self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
     }
 
     /// Stream a patch the worker that compared its file left for others,
@@ -955,6 +1030,12 @@ impl Worker {
         outcomes: &mut [Option<Compared>],
     ) -> Result<()> {
         for i in files {
+            // Its source is still to be checked (`recheck_kept`).
+            if matches!(outcomes[i], Some(Compared::Kept(_)))
+                && self.opts.protects_existing_contents()
+            {
+                continue;
+            }
             if let Some(
                 Compared::Kept(_)
                 | Compared::Published { .. }
@@ -1947,11 +2028,7 @@ impl Worker {
         if let Err(error) = self.record_hardlink_identity(idx, &job, file.identity) {
             return self.file_error(idx, error);
         }
-        job.done().store(job.entry.size, Relaxed);
-        self.progress
-            .bytes_unchanged
-            .fetch_add(job.entry.size, Relaxed);
-        self.progress.bytes_total.fetch_sub(job.entry.size, Relaxed);
+        self.count_kept(&job);
         self.complete_file(job, Some(file.metadata))
     }
 }
