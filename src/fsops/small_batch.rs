@@ -704,11 +704,13 @@ fn check_patch_layout(patch: &SmallPatch) -> Result<()> {
 /// The copy ID that names the stage of `put`. A file sent again after its
 /// connection dropped can find its first attempt still at work, and a stage
 /// both used could be written after one of them checked and published it. A
-/// file with an expected hash therefore gets a stage of its own each time.
-fn stage_copy_id(put: &SmallPut) -> Result<CopyId> {
+/// file with an expected hash therefore gets a stage of its own each time. So
+/// does every one of a restricted copy (`own`): another connection could fill a
+/// stage both found empty with bytes of the file it replaces.
+fn stage_copy_id(put: &SmallPut, own: bool) -> Result<CopyId> {
     let mut copy_id = put.copy_id;
-    if put.expected_hash.is_some() {
-        getrandom::fill(&mut copy_id).context("name the stage of a checked file")?;
+    if own || put.expected_hash.is_some() {
+        getrandom::fill(&mut copy_id).context("name a stage of its own")?;
     }
     Ok(copy_id)
 }
@@ -2106,7 +2108,8 @@ impl FsOps {
         let mode = staged_file_mode(&put.meta, put.flags);
         let policy = written_stage(put, StagePolicy::new(Sidecar::Stage).mode(mode));
         let _writer = directory.lock().unwrap();
-        let mut stage = self.open_small_stage(target, &stage_copy_id(put)?, policy)?;
+        let mut stage =
+            self.open_small_stage(target, &stage_copy_id(put, self.whole_unit_writes)?, policy)?;
         stage.replaced = replaced;
         self.write_small_stage(put, None, &stage, None)?;
         let published = self.publish_small_stage(put, &stage)?;
@@ -2397,7 +2400,7 @@ impl FsOps {
         fresh: bool,
         reuse_clone_staging: bool,
     ) -> Result<SmallStage> {
-        let copy_id = stage_copy_id(put)?;
+        let copy_id = stage_copy_id(put, self.whole_unit_writes)?;
         #[cfg(not(target_os = "macos"))]
         let _ = reuse_clone_staging;
         #[cfg(target_os = "macos")]
@@ -4301,6 +4304,71 @@ mod tests {
         assert_eq!(fs::read(directory.join("file")).unwrap(), b"good");
         drop(stage);
         assert_eq!(entries(directory), 1);
+    }
+
+    /// Nor does a small file of a restricted copy share one with a connection
+    /// that fills its own with a block of the file it replaces. The stage would
+    /// hold that beside the new bytes, and the sender can ask for its hash.
+    #[test]
+    fn a_small_file_of_a_restricted_copy_shares_no_stage() {
+        const UNIT: usize = MIN_HASH_BLOCK_BYTES as usize;
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        fs::write(directory.join("file"), vec![9; UNIT]).unwrap();
+        let (mut first, mut second) = (receiver(directory), receiver(directory));
+        first.require_whole_unit_writes();
+        second.require_whole_unit_writes();
+        let new = put("file", &vec![0; UNIT - 1]);
+        let path = || b"logical/file".to_vec();
+        let copy_id = new.copy_id;
+        let prepare = |size, create_if_missing| Request::Prepare {
+            path: path(),
+            size,
+            inplace: false,
+            copy_id,
+            mode: 0o600,
+            flags: 0,
+            acl: false,
+            scanned: ScannedDestination::Unknown,
+            attempt: 0,
+            create_if_missing,
+            group: None,
+            update: None,
+        };
+        let mut run = |request| {
+            let response = second.handle(&request);
+            assert!(
+                !matches!(response, Response::Err(_) | Response::EndpointError(_)),
+                "{response:?}"
+            );
+        };
+        // Both find the stage empty.
+        run(prepare(0, true));
+        let target = first.destination_mutation_target(b"file").unwrap();
+        let stage = first.create_small_stage(&new, target).unwrap();
+        run(prepare(UNIT as u64, false));
+        run(Request::HashWindow {
+            final_basis: true,
+            path: path(),
+            copy_id,
+            off: 0,
+            len: UNIT as u32,
+            block: UNIT as u64,
+            attempt: 0,
+        });
+        run(Request::ReuseComparedRange {
+            path: path(),
+            copy_id,
+            attempt: 0,
+            off: 0,
+            len: UNIT as u32,
+        });
+        first.write_small_stage(&new, None, &stage, None).unwrap();
+        for entry in fs::read_dir(directory).unwrap() {
+            let held = fs::read(entry.unwrap().path()).unwrap();
+            assert!(held.iter().all(|byte| *byte == held[0]));
+        }
+        assert_eq!(entries(directory), 3);
     }
 
     #[test]

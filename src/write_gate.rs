@@ -109,7 +109,8 @@ pub(crate) struct Declared {
     pub(crate) size: u64,
     /// The end, inside a unit, that the sender last wrote, once it has.
     pub(crate) written_end: Option<u64>,
-    /// The receiver created the file, and only the sender's bytes went into it.
+    /// The receiver created the file exclusively, and only the sender's bytes
+    /// went into it.
     pub(crate) only_new: bool,
 }
 
@@ -130,7 +131,16 @@ impl Length {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Hold it alone. What does can put old contents into the file, so it is not
+    /// `only_new` any more.
     pub(crate) fn alone(&self) -> std::sync::RwLockWriteGuard<'_, Declared> {
+        let mut declared = self.alone_for_new();
+        declared.only_new = false;
+        declared
+    }
+
+    /// Hold it alone to write the sender's own bytes.
+    pub(crate) fn alone_for_new(&self) -> std::sync::RwLockWriteGuard<'_, Declared> {
         self.0
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -183,7 +193,7 @@ pub(crate) struct FileWrites {
 
 impl FileWrites {
     /// Hold a file with this `length`, declared `size` bytes long. `created`
-    /// says that the receiver has just created it, empty.
+    /// says that the receiver has just created it exclusively, empty.
     pub(crate) fn declare(&self, length: Arc<Length>, size: u64, created: bool) {
         {
             let mut declared = length.alone();

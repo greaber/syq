@@ -1066,8 +1066,10 @@ impl FsOps {
                 .resume(Some(staged));
             // Another worker's stream can still be open, even empty,
             // when its retry arrives. Never adopt that descriptor by
-            // name: the old worker can still write it or discard it.
-            if !changing.streaming() {
+            // name: the old worker can still write it or discard it. Nor one
+            // that another connection of a restricted copy may fill with bytes
+            // of the file it replaces, beside those written here.
+            if !changing.streaming() && !self.whole_unit_writes {
                 policy = policy.new_contents_only();
             }
             let stage = self.open_stage(&target, copy_id, policy)?;
@@ -3563,13 +3565,14 @@ impl FsOps {
                 && len.is_multiple_of(MIN_HASH_BLOCK_BYTES);
             let length = file.length().filter(|_| whole_units_only);
             if let Some(length) = length.filter(|length| old && length.shared().only_new) {
-                // Waits for the writes that still count on it.
-                length.alone().only_new = false;
+                // It is not any more once the writes that count on it are done.
+                drop(length.alone());
             }
             let (within, mut end) = if whole {
                 (length.map(|length| length.shared()), None)
             } else {
-                (None, length.map(|length| length.alone()))
+                // One that is not `only_new` stays so.
+                (None, length.map(|length| length.alone_for_new()))
             };
             if whole_units_only {
                 let stop = off.checked_add(len);
