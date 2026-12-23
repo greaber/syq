@@ -295,20 +295,26 @@ with one HEAD request for the bucket itself.
 - **Unchanged files:** Syq remembers the objects a copy uploaded, downloaded
   or checked. When you repeat the copy on the same machine, it finds
   unchanged files from the bucket listing, without a request for each. It
-  still checks a file that changed, an object the listing shows was replaced,
-  and any it doesn't remember. With `--copy-metadata`, the first repeat after
-  an upload checks every object once.
+  still checks an object that the listing shows was replaced, and any it
+  doesn't remember. With `--copy-metadata`, the first repeat after an upload
+  checks every object once.
 
-  A repeated copy therefore doesn't notice an object that someone else
+  To save time over long distances, a repeated copy of a directory with 500
+  objects or more asks for its directories' listings at the same time. It
+  sends up to one LIST request for each 250 objects, or two where the
+  directories' names have little in common, instead of one for each 1,000.
+
+  Since it goes by the listing, it doesn't notice an object that someone else
   replaces after syq has listed it, or that the listing doesn't show as
   replaced yet; the next copy does. If someone else stores the same contents
   with other metadata within seconds of syq's own upload, later copies can
-  miss that too. A repeated copy doesn't report an unchanged object that you
-  may no longer read. `--compare hash`, `--integrity-checking`, `--copy-if`,
-  `--only-existing`, any `--if-exists` other than `update`, `syq mv`,
-  `--auth-from` and copies between buckets don't use what syq remembers. To
-  make one copy check every object, delete `~/.cache/syq/s3-seen/`, which
-  holds 64 bytes per object.
+  miss that too. A repeated copy doesn't report an object that you may no
+  longer read, and replaces it if your file changed. `--compare hash`,
+  `--integrity-checking`, `--copy-if`, `--only-existing`, any `--if-exists`
+  other than `update`, `syq mv`, `--auth-from` and copies between buckets
+  don't use what syq remembers. To make one copy check every object, delete
+  `~/.cache/syq/s3-seen/`, which holds 96 bytes per object and the names of
+  some directories.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
@@ -507,12 +513,13 @@ change is not found again: remove its parts with provider tools or a
 lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags
-and storage class are copied only when selected with `--copy-metadata`. Syq
-also stores its own metadata with each object: the source's, or for an object
-without it, the source's Last-Modified time as its modification time. It
-checks the data against a hash the source stores, and with
-`--integrity-checking transfer=ALGORITHM` each request also sends a checksum
-of what it writes for the destination to check.
+and storage class are copied only when selected with `--copy-metadata`.
+Backblaze B2 doesn't store tags, so with `tags` selected, copying an object
+that has tags to B2 fails. Syq also stores its own metadata with each object:
+the source's, or for an object without it, the source's Last-Modified time as
+its modification time. It checks the data against a hash the source stores,
+and with `--integrity-checking transfer=ALGORITHM` each request also sends a
+checksum of what it writes for the destination to check.
 
 A rerun compares objects without reading them. Matching sizes and stored
 modification times count as unchanged, as do syq's stored hashes or the

@@ -14,9 +14,6 @@ pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
-/// Requests in flight when a batch of small objects other than files to
-/// upload starts on a far endpoint.
-const FAR_SMALL_REQUESTS: usize = 256;
 
 const LOCAL_PART: u64 = 64 << 20;
 const LOCAL_WORKERS: usize = 4;
@@ -526,7 +523,7 @@ impl Engine {
             // are added an eighth at a time: a short copy then ends before
             // it holds thousands it would barely use, and a long one still
             // reaches what its requests show pays.
-            return (FAR_SMALL_REQUESTS, true);
+            return tuning::small_object_requests(true);
         }
         if single_request && !tiny {
             // Objects of a megabyte or more fill a path with fewer requests.

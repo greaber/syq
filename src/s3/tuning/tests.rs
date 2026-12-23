@@ -408,6 +408,173 @@ async fn refused_early(budget: &Arc<Budget>, times: usize) -> Permit {
     request
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_is_judged_apart_once_it_was_refused_three_times() {
+    let backoff = Duration::from_secs(5);
+    for early in [true, false] {
+        let budget = new_budget(None, None);
+        budget.configure(8, 4096, false);
+        let mut apart = Vec::new();
+        for times in 1..5 {
+            let request = budget.acquire().await;
+            for _ in 0..times {
+                answer(&request, 503);
+                if early {
+                    accept_another(&budget).await;
+                }
+                let start = Instant::now();
+                request.back_off(backoff).await;
+                assert_eq!(start.elapsed() < backoff, early);
+            }
+            apart.push(request.turn.place.lock().unwrap().apart.is_some());
+            assert_eq!(budget.state.lock().unwrap().apart.is_idle(), times < 3);
+        }
+        assert_eq!(apart, [false, false, true, true]);
+    }
+}
+
+/// So many requests that were refused time and again.
+async fn often_refused(budget: &Arc<Budget>, count: usize) -> Vec<Permit> {
+    let mut requests = Vec::new();
+    for _ in 0..count {
+        let request = budget.acquire().await;
+        request.turn.place.lock().unwrap().refusals = apart::OFTEN;
+        requests.push(request);
+    }
+    requests
+}
+
+/// The service goes on to refuse so many of them, for as long as the result is
+/// kept. Each backs off for a second then. Counts how often they are sent.
+async fn refuse_always(
+    budget: &Arc<Budget>,
+    count: usize,
+) -> (tokio::task::JoinSet<()>, Arc<AtomicUsize>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let mut requests = tokio::task::JoinSet::new();
+    for request in often_refused(budget, count).await {
+        let sent = sent.clone();
+        requests.spawn(async move {
+            loop {
+                sent.fetch_add(1, Relaxed);
+                tokio::time::sleep(ROUND_TRIP).await;
+                answer(&request, 503);
+                request.back_off(Duration::from_secs(1)).await;
+            }
+        });
+    }
+    (requests, sent)
+}
+
+/// While the service accepts nothing, nothing shows how many requests it would
+/// take. These wait in line all the same, unless so many first tries are refused
+/// that it looks like chance.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_wait_in_line_during_an_outage() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let (_requests, sent) = refuse_always(&budget, 20).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    // They go together at first, and then about one each second.
+    let sent = sent.load(Relaxed);
+    assert!((40..100).contains(&sent), "{sent}");
+}
+
+/// What the service took of the last batch says nothing about the next one.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_go_together_in_a_new_batch() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let (_requests, sent) = refuse_always(&budget, 20).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let before = sent.load(Relaxed);
+    budget.configure(64, 4096, false);
+    tokio::time::sleep(ROUND_TRIP).await;
+    let went = sent.load(Relaxed) - before;
+    assert!(went >= 15, "{went}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn others_go_early_while_requests_refused_time_and_again_wait_in_line() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let _others = accept_others(&budget);
+    let (_requests, sent) = refuse_always(&budget, 20).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for _ in 0..10 {
+        let start = Instant::now();
+        let request = budget.acquire().await;
+        answer(&request, 503);
+        request.back_off(Duration::from_secs(5)).await;
+        assert!(start.elapsed().as_secs() < 1, "{:?}", start.elapsed());
+        answer(&request, 200);
+    }
+    let sent = sent.load(Relaxed);
+    assert!(sent < 60, "{sent}");
+}
+
+/// Those in flight for long count as accepted, and others can go beside them.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_do_not_wait_for_long_ones_to_end() {
+    let budget = new_budget(None, None);
+    budget.configure(64, 4096, false);
+    let requests = often_refused(&budget, 10).await;
+    accept_another(&budget).await;
+    let start = Instant::now();
+    let mut waits = tokio::task::JoinSet::new();
+    for request in requests {
+        waits.spawn(async move {
+            for _ in 0..2 {
+                tokio::time::sleep(ROUND_TRIP).await;
+                answer(&request, 503);
+                request.back_off(Duration::from_secs(1)).await;
+            }
+            // From now on the service takes them all, each for a minute.
+            let waited = start.elapsed();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            answer(&request, 200);
+            waited
+        });
+    }
+    let last = waits.join_all().await.into_iter().max().unwrap();
+    assert!(last < Duration::from_secs(20), "{last:?}");
+}
+
+/// But they are in flight only once they have a place within a shared ceiling.
+#[tokio::test(start_paused = true)]
+async fn requests_refused_time_and_again_wait_for_a_shared_ceiling_as_well() {
+    let shared = Arc::new(tokio::sync::Semaphore::new(8));
+    let (budget, other) = (new_budget(None, Some(8)), new_budget(None, Some(8)));
+    budget.share(shared.clone());
+    other.share(shared.clone());
+    let start = Instant::now();
+    let mut requests = tokio::task::JoinSet::new();
+    for request in often_refused(&budget, 6).await {
+        requests.spawn(async move {
+            // Refused together twice, they go one at a time.
+            for _ in 0..2 {
+                tokio::time::sleep(ROUND_TRIP).await;
+                answer(&request, 503);
+                request.back_off(Duration::from_secs(1)).await;
+            }
+            (start.elapsed().as_millis(), request)
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut others = Vec::new();
+    for _ in 0..8 {
+        others.push(other.acquire().await);
+    }
+    // The clock looks every second.
+    tokio::time::sleep_until(start + Duration::from_millis(4990)).await;
+    drop(others);
+    let (first, _request) = requests.join_next().await.unwrap().unwrap();
+    assert_eq!(first, 4990);
+    // Another follows once the first has been in flight for a second.
+    let (second, _request) = requests.join_next().await.unwrap().unwrap();
+    assert!((5990..7000).contains(&second), "{second}");
+}
+
 /// The limit can be back where it was long before a request has rested, and
 /// even before it backs off. Nothing else is in flight then.
 #[tokio::test(start_paused = true)]
@@ -444,7 +611,8 @@ async fn a_rest_ends_on_time_behind_a_request_without_a_slot() {
     budget.configure(2, 4096, false);
     let (first, second) = (budget.acquire().await, budget.acquire().await);
     for request in [&first, &second] {
-        request.turn.place.lock().unwrap().skipped = 2;
+        let mut place = request.turn.place.lock().unwrap();
+        (place.skipped, place.refusals) = (2, 2);
     }
     let start = Instant::now();
     answer(&first, 503);
@@ -641,14 +809,23 @@ enum Limit {
     Rate(f64, f64),
     /// All while there were more in the last second, refused ones included.
     Counted(f64),
+    /// At once, and then others from a time in seconds.
+    AtOnceUntil(usize, f64, usize),
     /// One in so many, whatever the client does.
     OneIn(usize),
+    /// One in so many, and so many at once.
+    OneInAndAtOnce(usize, usize),
     /// One in so many, and one file until a time in seconds.
     OneInAndFile(usize, f64),
     /// So many at once of one file in so many. The others are free.
     Part(usize, usize),
+    /// So many per second of one file in so many, after a burst.
+    PartRate(usize, f64, f64),
     /// One file in so many until a time in seconds.
     PartUntil(usize, f64),
+    /// One file in so many for good, and one in eight of those only after so
+    /// many seconds from the fourth attempt on.
+    PartNever(usize, u64),
     /// Everything until a time in seconds.
     DownUntil(f64),
     /// At once, but others wait this many seconds before they are refused.
@@ -664,13 +841,29 @@ struct Limiter {
     recent: VecDeque<Instant>,
 }
 impl Limiter {
+    fn new(limit: Limit) -> Arc<Mutex<Self>> {
+        let start = Instant::now();
+        Arc::new(Mutex::new(Self {
+            limit,
+            start,
+            busy: 0,
+            tokens: match limit {
+                Limit::Rate(_, burst) | Limit::PartRate(_, _, burst) => burst,
+                _ => 0.0,
+            },
+            last: start,
+            seen: 0,
+            recent: VecDeque::new(),
+        }))
+    }
     fn accepts(&mut self, file: usize) -> bool {
         let now = Instant::now();
         self.seen += 1;
         match self.limit {
             Limit::None => true,
             Limit::AtOnce(most) => self.busy < most,
-            Limit::Rate(rate, burst) => {
+            Limit::PartRate(count, ..) if !file.is_multiple_of(count) => true,
+            Limit::Rate(rate, burst) | Limit::PartRate(_, rate, burst) => {
                 let passed = (now - self.last).as_secs_f64();
                 self.last = now;
                 self.tokens = (self.tokens + passed * rate).min(burst);
@@ -689,12 +882,20 @@ impl Limiter {
                 }
                 self.recent.len() as f64 <= most
             }
+            Limit::AtOnceUntil(most, seconds, then) => {
+                let before = (now - self.start).as_secs_f64() < seconds;
+                self.busy < if before { most } else { then }
+            }
             Limit::OneIn(count) => !self.seen.is_multiple_of(count),
+            Limit::OneInAndAtOnce(count, most) => {
+                !self.seen.is_multiple_of(count) && self.busy < most
+            }
             Limit::OneInAndFile(count, seconds) => {
                 let down = file == 1000 && (now - self.start).as_secs_f64() < seconds;
                 !down && !self.seen.is_multiple_of(count)
             }
             Limit::Part(count, most) => !file.is_multiple_of(count) || self.busy < most,
+            Limit::PartNever(count, _) => !file.is_multiple_of(count),
             Limit::PartUntil(count, seconds) => {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
             }
@@ -725,22 +926,20 @@ async fn copy_varied(
     varied: f64,
     service: Limit,
 ) -> Copied {
+    copy_from(&Limiter::new(service), files, limit, took, varied).await
+}
+/// As `copy_varied`, from a service that others may use as well.
+async fn copy_from(
+    limiter: &Arc<Mutex<Limiter>>,
+    files: usize,
+    limit: usize,
+    took: Duration,
+    varied: f64,
+) -> Copied {
     let budget = new_budget(None, None);
     budget.configure(limit, 4096, true);
     let start = Instant::now();
-    let limiter = Arc::new(Mutex::new(Limiter {
-        limit: service,
-        start,
-        busy: 0,
-        tokens: if let Limit::Rate(_, burst) = service {
-            burst
-        } else {
-            0.0
-        },
-        last: start,
-        seen: 0,
-        recent: VecDeque::new(),
-    }));
+    let service = limiter.lock().unwrap().limit;
     let mut tasks = tokio::task::JoinSet::new();
     for file in 0..files {
         let (budget, limiter) = (budget.clone(), limiter.clone());
@@ -759,6 +958,11 @@ async fn copy_varied(
                 };
                 let refusal = match service {
                     Limit::Queue(_, seconds) => Duration::from_secs(seconds),
+                    Limit::PartNever(count, seconds)
+                        if attempt >= 3 && file.is_multiple_of(8 * count) =>
+                    {
+                        Duration::from_secs(seconds)
+                    }
                     _ => ROUND_TRIP,
                 };
                 // As random as it needs to be, and the same in each run.
@@ -869,6 +1073,121 @@ async fn scattered_refusals_do_not_slow_a_copy_down() {
     }
 }
 
+/// Large parts take long to be accepted, while refusals come at once. That made
+/// each refusal by chance look as if the service took no more than what was in
+/// flight.
+#[tokio::test(start_paused = true)]
+async fn long_requests_outlast_scattered_refusals() {
+    let took = Duration::from_secs(2);
+    // The best is 34 s.
+    for (count, most) in [(50, 40.0), (20, 42.0), (10, 48.0), (5, 55.0), (3, 70.0)] {
+        let copied = copy_varied(1000, 64, took, 0.2, Limit::OneIn(count)).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.seconds < most, "{copied:?}");
+    }
+    // The first requests show a limit before any of them is accepted.
+    for count in [50, 20, 10] {
+        let service = Limit::OneInAndAtOnce(count, 100);
+        let copied = copy_varied(1500, 256, took, 0.2, service).await;
+        assert_eq!(copied.failed, 0);
+        // The best is 33 s.
+        assert!(copied.seconds < 50.0, "{copied:?}");
+        assert!(copied.refused < 156 + 1500 / 4, "{copied:?}");
+    }
+}
+
+/// While old requests end, the service may refuse all new ones, but these are
+/// few beside those still in flight.
+#[tokio::test(start_paused = true)]
+async fn long_requests_keep_their_retries_when_the_service_takes_fewer() {
+    for (took, files, most, then) in [(60, 400, 100, 40), (30, 400, 100, 25), (10, 1000, 200, 60)] {
+        let service = Limit::AtOnceUntil(most, took as f64 + 10.0, then);
+        let copied = copy_varied(files, 256, Duration::from_secs(took), 0.2, service).await;
+        assert_eq!(copied.failed, 0);
+        assert!(copied.most_attempts <= 8, "{copied:?}");
+    }
+}
+
+/// Refusals of the first requests may arrive only after others went again.
+/// About half of them do not look like chance for long.
+#[tokio::test(start_paused = true)]
+async fn long_requests_keep_their_retries_when_the_first_refusals_are_late() {
+    let service = Limit::Queue(130, 1);
+    let copied = copy_varied(768, 256, Duration::from_secs(60), 0.2, service).await;
+    assert_eq!(copied.failed, 0);
+    assert!(copied.most_attempts <= 8, "{copied:?}");
+}
+
+/// A try of one more request is refused beside many others that are accepted.
+/// It has failed nevertheless.
+#[tokio::test(start_paused = true)]
+async fn long_requests_do_not_press_a_full_service() {
+    for (took, files, most, refused) in [
+        (5, 2000, 100, 60),
+        // A hundred others end each second.
+        (2, 8000, 200, 200),
+        (10, 1000, 40, 100),
+        (20, 60, 2, 100),
+        // The next in line is tried again and again while one takes 20 s.
+        (20, 60, 1, 450),
+    ] {
+        let service = Limit::AtOnce(most);
+        let copied = copy_varied(files, 64, Duration::from_secs(took), 0.2, service).await;
+        assert_eq!(copied.failed, 0);
+        // On average, a request takes a tenth longer than `took`.
+        let best = 1.1 * (files / most) as f64 * took as f64;
+        assert!(copied.seconds < 1.05 * best + 25.0, "{copied:?}, {best}");
+        assert!(copied.refused < refused, "{copied:?}");
+    }
+}
+
+/// Each refusal by chance costs a slot at first, of few there. It was accepted
+/// before, unlike those that the tries of more add.
+#[tokio::test(start_paused = true)]
+async fn few_long_requests_outlast_scattered_refusals() {
+    for count in [50, 20, 10] {
+        let service = Limit::OneInAndAtOnce(count, 8);
+        let copied = copy_varied(320, 64, Duration::from_secs(5), 0.2, service).await;
+        assert_eq!(copied.failed, 0);
+        // The best is 220 s.
+        assert!(copied.seconds < 250.0, "{copied:?}");
+    }
+}
+
+/// A copy that sends all its requests at once loses no time by waiting for a
+/// slot if a few are refused by chance.
+#[tokio::test(start_paused = true)]
+async fn short_copies_of_long_requests_end_after_the_backoffs_of_a_few() {
+    for (count, most) in [(20, 6.5), (5, 7.5)] {
+        let took = Duration::from_secs(5);
+        let copied = copy_varied(64, 64, took, 0.2, Limit::OneIn(count)).await;
+        assert_eq!(copied.failed, 0);
+        // The last one may have been refused several times.
+        assert!(copied.most < most, "{copied:?}");
+    }
+}
+
+/// One copy may fill a service that a later one uses as well. If it filled each
+/// slot again at once, the later one would never find any.
+#[tokio::test(start_paused = true)]
+async fn a_later_copy_finds_slots_beside_one_that_fills_the_service() {
+    for (files, took, most) in [
+        (1500, 0.3, 4),
+        (300, 2.0, 16),
+        (300, 5.0, 16),
+        (300, 10.0, 32),
+    ] {
+        let service = Limiter::new(Limit::AtOnce(most));
+        let copy = |files| copy_from(&service, files, 64, Duration::from_secs_f64(took), 0.2);
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            copy(files + 10).await
+        };
+        let (first, later) = tokio::join!(copy(files), later);
+        assert_eq!((first.failed, later.failed), (0, 0));
+    }
+}
+
 /// A service may limit some requests, such as those for some of the keys, while
 /// it accepts all others. Those others say nothing about the room for the ones
 /// it refused.
@@ -887,6 +1206,57 @@ async fn files_with_a_limit_of_their_own_are_copied_about_as_fast_as_it_allows()
         // The last file can be refused just as the limit is back where it was,
         // and wait a backoff out.
         assert!(late <= 1, "{late} of 10 copies ended late");
+    }
+}
+
+/// Such files wait for each other, for much longer than their backoffs last in
+/// a large copy.
+#[tokio::test(start_paused = true)]
+async fn files_with_a_limit_of_their_own_keep_their_retries() {
+    for (files, took, count, most) in [
+        (960, 2.0, 8, 1),
+        (1920, 2.0, 4, 8),
+        (24_000, 0.3, 8, 4),
+        (24_000, 0.1, 8, 1),
+    ] {
+        let took = Duration::from_secs_f64(took);
+        let copied = copy_varied(files, 64, took, 0.2, Limit::Part(count, most)).await;
+        assert_eq!(copied.failed, 0, "{copied:?}");
+        let best = (files / count / most) as f64 * 1.1 * took.as_secs_f64();
+        assert!(copied.seconds < 1.3 * best, "{copied:?}, best {best}");
+    }
+}
+
+/// A service may also take so many of them per second.
+#[tokio::test(start_paused = true)]
+async fn files_that_share_a_rate_keep_their_retries() {
+    for (files, took, count, rate, burst) in [
+        (8000, 0.05, 8, 4.0, 1.0),
+        (4000, 0.2, 8, 4.0, 4.0),
+        (4000, 0.05, 4, 10.0, 2.0),
+        (24_000, 0.025, 8, 30.0, 30.0),
+        (24_000, 0.2, 8, 30.0, 30.0),
+    ] {
+        let limit = Limit::PartRate(count, rate, burst);
+        let took = Duration::from_secs_f64(took);
+        let copied = copy_varied(files, 64, took, 0.2, limit).await;
+        assert_eq!(copied.failed, 0, "{copied:?}");
+        let best = (files / count) as f64 / rate;
+        // Where nothing is saved up, time between two of them is lost.
+        assert!(copied.seconds < 2.0 * best, "{copied:?}, best {best}");
+    }
+}
+
+/// A copy that cannot succeed has to end, however late some refusals are.
+#[tokio::test(start_paused = true)]
+async fn files_refused_for_good_do_not_hold_a_copy_up() {
+    for late in [0, 2, 5, 20, 70] {
+        let took = Duration::from_millis(500);
+        let copied = copy(3200, 64, took, Limit::PartNever(8, late)).await;
+        assert_eq!(copied.failed, 400);
+        // Eight late refusals each, two minutes, and the backoffs.
+        let most = 8.0 * late as f64 + 120.0 + 100.0;
+        assert!(copied.seconds < most, "{copied:?}, {late} s late");
     }
 }
 
@@ -935,6 +1305,19 @@ async fn copies_outlast_an_outage_and_give_up_on_a_lasting_one() {
     let copied = copy(64, 256, ROUND_TRIP, Limit::DownUntil(f64::MAX)).await;
     assert_eq!((copied.failed, copied.most_attempts), (64, 11));
     assert!((60.0..140.0).contains(&copied.seconds), "{copied:?}");
+}
+
+/// Requests that wait for a limit of their own do so only while the service
+/// accepts some of them.
+#[tokio::test(start_paused = true)]
+async fn slow_requests_give_up_on_a_lasting_outage_as_soon() {
+    // The outage begins while the first 64 are being accepted.
+    for (took, down, end) in [(5, 5.5, 145.5), (60, 66.0, 300.0)] {
+        let service = Limit::AtOnceUntil(usize::MAX, down, 0);
+        let copied = copy_varied(128, 64, Duration::from_secs(took), 0.2, service).await;
+        assert!((10..64).contains(&copied.failed), "{copied:?}");
+        assert!(copied.seconds < end, "{copied:?}");
+    }
 }
 
 /// Answers to requests that take long say nothing for a long time. After an
