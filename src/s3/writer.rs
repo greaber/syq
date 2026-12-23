@@ -96,7 +96,7 @@ impl Writer {
     // Clones share the queue once the first buffered write needs it.
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
-            let file = self.file.clone();
+            let (file, load) = (self.file.clone(), self.load);
             // Queue at most 1 MiB per destination, including when parallel
             // ranges send larger batches. Chunks can share SDK allocations.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
@@ -112,14 +112,12 @@ impl Writer {
                             match message {
                                 Message::Write(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
+                                    let length = bytes.len() as u64;
                                     if let Err(e) = file.write_all_at(&bytes, offset) {
                                         error = Some(e.to_string());
                                     }
-                                    super::diagnostics::elapsed(
-                                        started,
-                                        "buffered_write",
-                                        bytes.len() as u64,
-                                    );
+                                    super::diagnostics::elapsed(started, "buffered_write", length);
+                                    load.arrived(length);
                                 }
                                 Message::WriteBatch(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
@@ -128,6 +126,7 @@ impl Writer {
                                         error = Some(e.to_string());
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
+                                    load.arrived(length);
                                 }
                                 Message::Write(_, _) | Message::WriteBatch(_, _) => {}
                                 Message::Barrier(reply) => {
@@ -202,7 +201,8 @@ impl Writer {
     /// Write this part of a file that does not go there in blocks to the disk,
     /// if the disk has nothing better to do and the copy would have to wait for
     /// it later. By itself, Linux starts once a tenth of memory is unwritten,
-    /// and holds writers up from 15% on. The last tenth of a copy is left to it.
+    /// and holds writers up from 15% on. The last tenth of a copy is left to
+    /// it, and so is all of it if the disk is fast.
     pub async fn write_back_early(
         &self,
         part: std::ops::Range<u64>,
@@ -211,17 +211,19 @@ impl Writer {
         #[cfg(target_os = "linux")]
         if self.direct.is_none() {
             static TENTH: OnceLock<u64> = OnceLock::new();
-            let tenth = *TENTH.get_or_init(|| cache_room() / 5);
-            let turn = (left() > tenth).then(|| PIECES.try_acquire());
-            let Some(Ok(turn)) = turn else { return Ok(()) };
+            let (load, tenth) = (self.load, *TENTH.get_or_init(|| cache_room() / 5));
+            let wanted = move || load.cached() && left() > tenth;
+            let Some(Ok(turn)) = wanted().then(|| PIECES.try_acquire()) else {
+                return Ok(());
+            };
             let file = self.file.clone();
             let write = move || {
                 let _turn = turn;
                 let mut start = part.start;
-                while start < part.end && left() > tenth && crate::fsops::on_local_disk(&file) {
-                    let bytes = PIECE.min(part.end - start);
-                    crate::fsops::write_out(&file, start, bytes)?;
-                    start += bytes;
+                while start < part.end && wanted() && crate::fsops::on_local_disk(&file) {
+                    let piece = start..part.end.min(start + PIECE);
+                    start = piece.end;
+                    load.write_out(&file, piece)?;
                 }
                 Ok::<_, std::io::Error>(())
             };
@@ -290,7 +292,7 @@ impl Blocks<'_> {
             let now = Instant::now();
             if cached {
                 super::diagnostics::elapsed(started, "buffered_write", bytes);
-                load.count(now, |window| window.arrived += bytes);
+                load.arrived(bytes);
             } else {
                 super::diagnostics::elapsed(started, "direct_write", bytes);
                 load.count(now, |window| window.written(bytes, now - asked));
@@ -346,7 +348,7 @@ const AT_A_TIME: usize = 2;
 const PIECE: u64 = 4 << 20;
 
 /// Finds out whether data gets away faster through the page cache or directly
-/// to the disk. All large downloads of a process count together.
+/// to the disk. All downloads of a process count together, except small files.
 ///
 /// A copy begins with the page cache. While data goes there, the disk is asked
 /// for it at once, and the time that it takes tells how much it could take. If
@@ -409,6 +411,21 @@ impl DiskLoad {
     }
     fn cached(&self) -> bool {
         self.cached.load(Relaxed)
+    }
+    /// So many bytes arrived in the page cache.
+    fn arrived(&self, bytes: u64) {
+        self.count(Instant::now(), |window| window.arrived += bytes);
+    }
+    /// Have the disk take a piece of the page cache.
+    #[cfg(target_os = "linux")]
+    fn write_out(&self, file: &File, piece: std::ops::Range<u64>) -> std::io::Result<()> {
+        let bytes = piece.end - piece.start;
+        let took = disk_time(|| crate::fsops::write_out(file, piece.start, bytes))?;
+        // No disk is that fast. Linux had written it before.
+        if took.as_secs_f64() > bytes as f64 / 40e9 {
+            self.count(Instant::now(), |window| window.piece(bytes, took));
+        }
+        Ok(())
     }
     fn count(&self, now: Instant, count: impl FnOnce(&mut Window)) {
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,13 +543,7 @@ impl Writeback {
                 };
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
-                    let bytes = piece.end - piece.start;
-                    let took = disk_time(|| crate::fsops::write_out(&file, piece.start, bytes))?;
-                    // No disk is that fast. Linux had written it before.
-                    if took.as_secs_f64() > bytes as f64 / 40e9 {
-                        load.count(Instant::now(), |window| window.piece(bytes, took));
-                    }
-                    Ok(())
+                    load.write_out(&file, piece)
                 })
                 .await?
             }
