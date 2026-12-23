@@ -369,7 +369,7 @@ fn write_over(
     }
     let planned = crate::sparse::plan(file, data, off, true)?;
     if whole_units {
-        writer.write_plan_at_once(&planned)?;
+        writer.write_plan_by_units(&planned)?;
     } else {
         writer.write_plan(&planned)?;
     }

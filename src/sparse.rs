@@ -416,24 +416,70 @@ impl RangeWriter<'_> {
         plan.apply_with(self, |data, offset| file.write_all_at(data, offset))
     }
 
-    /// As `write_plan`, but all the data goes in one request, zeros included,
-    /// and the holes are punched in it afterwards. Between two requests the file
-    /// never holds old bytes beside new ones, or zeros in place of either, so a
-    /// write that is repeated changes nothing.
-    pub(crate) fn write_plan_at_once(&mut self, plan: &Planned<'_>) -> io::Result<u64> {
-        if plan.requests.len() < 2 {
-            return self.write_plan(plan);
+    /// As `write_plan`, for data that starts where a unit
+    /// (`proto::MIN_HASH_BLOCK_BYTES`) does, but each unit changes in one
+    /// request. One with data and holes is written whole, zeros included, and
+    /// the holes are punched in it before the next, so that little more space is
+    /// taken than in the end. Between two requests no unit holds old bytes beside
+    /// new ones, or zeros in place of either: repeating a write changes nothing.
+    pub(crate) fn write_plan_by_units(&mut self, plan: &Planned<'_>) -> io::Result<u64> {
+        const UNIT: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+        #[cfg(target_os = "macos")]
+        if self.old_len.is_none() {
+            self.old_len = Some(self.file.metadata()?.len());
         }
-        self.write_data(plan.data, plan.offset)?;
-        for request in &plan.requests {
-            if let Request::Punch(range) = request {
-                #[cfg(test)]
-                before_request();
-                let start = plan.offset + range.start as u64;
-                self.clear(start, start + range.len() as u64)?;
+        let holes: Vec<_> = plan
+            .requests
+            .iter()
+            .filter_map(|request| match request {
+                Request::Punch(range) => Some(range.clone()),
+                Request::Write(_) => None,
+            })
+            .collect();
+        let mut holes = &holes[..];
+        let len = plan.data.len();
+        let mut written = 0;
+        let mut at = 0;
+        while at < len {
+            while holes.first().is_some_and(|hole| hole.end <= at) {
+                holes = &holes[1..];
             }
+            let hole = holes.first().cloned().unwrap_or(len..len);
+            // Whole units of data up to the hole, or of the hole.
+            let data_end = if hole.start == len {
+                len
+            } else {
+                hole.start / UNIT * UNIT
+            };
+            let hole_end = hole.end / UNIT * UNIT;
+            if hole.start <= at && at < hole_end {
+                self.punch_hole(plan.offset, at..hole_end)?;
+                at = hole_end;
+                continue;
+            }
+            let end = if at < data_end {
+                data_end
+            } else {
+                len.min(at + UNIT)
+            };
+            self.write_data(&plan.data[at..end], plan.offset + at as u64)?;
+            written += (end - at) as u64;
+            for hole in holes.iter().take_while(|hole| hole.start < end) {
+                self.punch_hole(plan.offset, hole.start.max(at)..hole.end.min(end))?;
+            }
+            at = end;
         }
-        Ok(plan.data.len() as u64)
+        Ok(written)
+    }
+
+    fn punch_hole(&mut self, offset: u64, hole: std::ops::Range<usize>) -> io::Result<()> {
+        #[cfg(test)]
+        before_request();
+        let start = offset + hole.start as u64;
+        if start < punch_limit(self.file)? {
+            self.clear(start, start + hole.len() as u64)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn write_data(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
@@ -663,6 +709,39 @@ fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only units that also have data take space for their zeros, and only until
+    /// the next request.
+    #[test]
+    fn whole_holes_are_never_written() {
+        const UNIT: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+        let directory = crate::test_support::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let len = 64 * UNIT;
+        for (data, written) in [
+            (vec![], 0),
+            (vec![9 * UNIT + 4096..9 * UNIT + 8192], UNIT),
+            (vec![0..1, 5 * UNIT - 1..7 * UNIT + 1], 5 * UNIT),
+            (vec![0..3 * UNIT, len - 1..len], 4 * UNIT),
+        ] {
+            let mut expected = vec![0; len];
+            for range in &data {
+                expected[range.clone()].fill(1);
+            }
+            std::fs::write(&path, vec![9; UNIT + len]).unwrap();
+            let file = File::options().read(true).write(true).open(&path).unwrap();
+            let plan = plan(&file, &expected, UNIT as u64, true).unwrap();
+            let mut writer = HoleWrite::Punch.writer(&file);
+            assert_eq!(
+                writer.write_plan_by_units(&plan).unwrap(),
+                written as u64,
+                "{data:?}"
+            );
+            let held = std::fs::read(&path).unwrap();
+            assert!(held[..UNIT].iter().all(|byte| *byte == 9));
+            assert!(held[UNIT..] == expected, "{data:?}");
+        }
+    }
 
     fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<u64> {
         mode.writer(file).gap(offset, len)

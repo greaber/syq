@@ -78,17 +78,13 @@ fn reusable_len(old_len: u64, len: u64, whole_units: bool) -> u64 {
     }
 }
 
-/// Leave of a file with older contents what one of `len` bytes may take over,
-/// and shorten it to `len` if it is longer. With `whole_units` it is cut where
-/// a unit starts first, so that it never holds part of one of theirs.
+/// Leave of a file with older contents only what one of `len` bytes may take
+/// over. Whoever cuts it gives it its new length afterwards.
 fn keep_reusable(file: &File, len: u64, whole_units: bool) -> io::Result<()> {
     let old_len = file.metadata()?.len();
     let reusable = reusable_len(old_len, len, whole_units);
     if reusable < old_len {
         file.set_len(reusable)?;
-        if reusable < len && len < old_len {
-            file.set_len(len)?;
-        }
     }
     Ok(())
 }

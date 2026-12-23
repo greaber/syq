@@ -330,7 +330,7 @@ impl CachedFile {
             offset,
             data.len() as u64,
             |writer| match planned {
-                Some(planned) if whole_units => writer.write_plan_at_once(&planned).map(drop),
+                Some(planned) if whole_units => writer.write_plan_by_units(&planned).map(drop),
                 Some(planned) => writer.write_plan(&planned).map(drop),
                 None => writer.write_data(data, offset),
             },
@@ -411,9 +411,11 @@ impl CachedFile {
         };
         // This request replaces its entire range. On a stage an XFS
         // receiver can clear and allocate all the gaps at once before
-        // writing the data. In-place copies only clear the actual gaps.
+        // writing the data. In-place copies only clear the actual gaps, and so
+        // do whole units: a range cleared again could stay so.
         #[cfg(target_os = "linux")]
         if len != 0
+            && !whole_units
             && clear_staged_range(hole_mode, _inplace, || {
                 crate::fsops::fallocate_at(
                     &self.file,
@@ -440,7 +442,7 @@ impl CachedFile {
                     dirty += writer.gap(offset + cursor, start - cursor)?;
                 }
                 dirty += match &planned {
-                    Some(plans) if whole_units => writer.write_plan_at_once(&plans[index])?,
+                    Some(plans) if whole_units => writer.write_plan_by_units(&plans[index])?,
                     Some(plans) => writer.write_plan(&plans[index])?,
                     None => {
                         writer.write_data(&extent.data, offset + start)?;
@@ -594,8 +596,9 @@ mod tests {
             modes.chain([false, true].map(|xfs| (false, Some(HoleWrite::AllocateZeros { xfs }))));
         let mut mixed_otherwise = 0;
         // The range starts at the second unit, and ends with one or inside one.
-        for ((sparse, mode), len) in
-            modes.flat_map(|mode| [(mode, 4 * UNIT), (mode, 4 * UNIT - 5000)])
+        for ((sparse, mode), in_place, len) in modes
+            .flat_map(|mode| [(mode, false), (mode, true)])
+            .flat_map(|(mode, at)| [(mode, at, 4 * UNIT), (mode, at, 4 * UNIT - 5000)])
         {
             let mut holes = extent(0, len);
             holes.data[4096..UNIT + 8192].fill(0);
@@ -613,7 +616,8 @@ mod tests {
             ];
             for (shape, extents) in shapes.iter().enumerate() {
                 for (dense_request, whole_units) in [(false, false), (false, true), (true, true)] {
-                    let case = format!("{sparse} {len} {shape} {dense_request} {whole_units}");
+                    let case =
+                        format!("{sparse} {in_place} {len} {shape} {dense_request} {whole_units}");
                     // The first unit stays as it is.
                     let mut expected = vec![9u8; UNIT + len];
                     std::fs::write(&path, &expected).unwrap();
@@ -638,7 +642,7 @@ mod tests {
                                 len as u64,
                                 extents,
                                 sparse,
-                                true,
+                                in_place,
                                 whole_units,
                             )
                             .unwrap();
