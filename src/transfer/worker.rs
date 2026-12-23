@@ -123,7 +123,8 @@ pub(super) struct Worker {
     /// a reusable APFS clone staging directory until explicitly flushed.
     pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
-    /// The current batch goes in one request, however long that takes.
+    /// The current batch goes in one request if its size allows that, however
+    /// long it takes.
     pub(super) one_request: bool,
     /// When the current batch began, or its last request was answered.
     pub(super) answered: std::time::Instant,
@@ -768,9 +769,11 @@ impl Worker {
                 let progress = self.progress.clone();
                 let _copying = progress.copying_interval();
                 let way = self.way(idx);
-                // Comparing files leaves room for others in their directory.
-                let directory =
-                    (self.sched.in_directory(idx)).filter(|_| matches!(way, Way::Whole));
+                let mut directory = self.sched.in_directory(idx);
+                if !matches!(way, Way::Whole) {
+                    // Comparing files leaves room for others.
+                    directory = None;
+                }
                 match way {
                     Way::Snapshot => self.snapshot_batch(idx)?,
                     Way::Preview => self.preview_batch(idx)?,
@@ -1344,6 +1347,9 @@ impl Worker {
         if self.opts.same_host {
             self.settle_publications(true)?;
         }
+        if self.sched.spreads_over_directories() {
+            self.answered = std::time::Instant::now();
+        }
         let early = self.dst.track_small_batches(self.progress.clone())?;
         let window = if self.compact_windows {
             2
@@ -1780,9 +1786,6 @@ impl Worker {
         // drained after another group's error is still safe to requeue.
         let mut results = (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
         self.sharing = Some(shared.clone());
-        if self.sched.spreads_over_directories() {
-            self.answered = std::time::Instant::now();
-        }
         let result = self.transfer_small_batches(&jobs, groups, &mut results);
         self.sharing = None;
         let owned = self.sched.finish_fast_groups(&shared);

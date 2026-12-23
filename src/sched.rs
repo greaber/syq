@@ -1563,7 +1563,9 @@ impl Sched {
             batch: None,
         };
         spread.count();
-        self.inner.lock().unwrap().files.spread = Some(spread);
+        let mut inner = self.inner.lock().unwrap();
+        debug_assert!(inner.files.is_empty());
+        inner.files.spread = Some(spread);
         self.reads_fast.store(reads_fast, Relaxed);
         self.spreads.store(true, Relaxed);
     }
@@ -1578,7 +1580,7 @@ impl Sched {
         self.spreads.load(Relaxed)
     }
 
-    /// The size of a batch that begins with `first`, to go in one request,
+    /// The size of a batch that begins with `first`, for a single request,
     /// where one of several `active` workers keeps a directory busy. Few
     /// files, so that others soon get their turn. If there is room for only
     /// one, together with the directory's last few files, which would
@@ -1636,7 +1638,9 @@ impl Sched {
         let before = spread.most;
         change(spread);
         let more = spread.most.saturating_sub(before);
-        let sources = g.files.places.len() + g.fast_groups.len();
+        let batches = g.fast_groups.iter();
+        let unread: usize = batches.map(|b| b.lock().unwrap().groups.len()).sum();
+        let sources = g.files.places.len() + unread;
         self.notify_takers(g.waiting_workers, more.saturating_mul(sources));
     }
 
@@ -1935,8 +1939,9 @@ impl Sched {
     /// and `begin_fast_batch` divides the queue between those that come. A
     /// worker waits while runnable files are queued only if they were queued
     /// since it last looked, or if their directories have no room for it
-    /// (`Spread`), so the queue holds every file that still needs a wakeup. Wakeups that woken workers spent on files queued in a
-    /// burst, instead of the work they were woken for, are issued again.
+    /// (`Spread`), so the queue holds every file that still needs a wakeup.
+    /// Wakeups that woken workers spent on files queued in a burst, instead
+    /// of the work they were woken for, are issued again.
     fn wake_for_queued_files(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
         // New batches can run once the source-wide preflights have passed.
         // Until then the files wait for that release, which wakes everyone.
