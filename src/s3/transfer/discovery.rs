@@ -158,6 +158,8 @@ pub(super) struct Keys {
     ends: Vec<usize>,
     /// Told of the objects that listings show.
     seen: Option<Arc<Seen>>,
+    /// The first few keys of the destination, if the copy has asked for them.
+    first: Option<Page>,
 }
 impl Keys {
     pub fn new<'a>(keys: impl Iterator<Item = Cow<'a, str>>) -> Self {
@@ -171,10 +173,14 @@ impl Keys {
             text,
             ends,
             seen: None,
+            first: None,
         }
     }
     pub fn telling(self, seen: Option<Arc<Seen>>) -> Self {
         Self { seen, ..self }
+    }
+    pub fn after(self, first: Option<Page>) -> Self {
+        Self { first, ..self }
     }
     fn tell(&self, page: &Page) {
         if let Some(seen) = &self.seen {
@@ -785,9 +791,10 @@ impl Discovery {
         client: aws_sdk_s3::Client,
         bucket: &str,
         segments: Vec<Segment>,
-        keys: Keys,
+        mut keys: Keys,
         progress: Arc<Progress>,
     ) -> Result<Self> {
+        let sampled = keys.first.take();
         let decisions = Arc::new(Decisions::new(keys.len()));
         let listed = segments
             .iter()
@@ -806,12 +813,13 @@ impl Discovery {
         // A few keys arrive as soon as one does, and show whether the files
         // of the plan are there.
         let compares = walk.keys.seen.as_ref().is_some_and(|seen| seen.compares());
-        let (first, asked) = match compares {
-            true => {
+        let (first, asked) = match (sampled, compares) {
+            (Some(page), _) => (page, SAMPLE),
+            (None, true) => {
                 let page = store.request(&prefix, false, None, None, SAMPLE as i32);
                 (page.await?, SAMPLE)
             }
-            false => (store.first_key(&prefix).await?, 1),
+            (None, false) => (store.first_key(&prefix).await?, 1),
         };
         walk.keys.tell(&first);
         for entry in &first.entries {

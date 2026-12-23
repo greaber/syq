@@ -65,8 +65,6 @@ const TRIED: usize = 8;
 /// Keys to look for before deciding whether to go on: about what full pages
 /// sent at once show.
 const STAGE: usize = client::LISTING_REQUESTS * (PAGE - PAGE / ROOM);
-/// A destination with so many times the objects of the plan is not listed whole.
-const FAR_MORE: usize = 4;
 /// How often to look whether a listing beside another one is still of use.
 const LOOK: Duration = Duration::from_millis(10);
 /// Bytes in the target of a symlink, with a NUL, at the most on any system.
@@ -384,7 +382,7 @@ impl Engine {
             &self.options.bucket,
             names,
         );
-        copies.expect_copies(prefix, &sources);
+        copies.expect_copies(&self.copies_prefix()?, &sources);
         let _ = (self.sources.set(sources), self.seen.set(copies));
         Ok(())
     }
@@ -393,84 +391,109 @@ impl Engine {
     pub(super) fn lists_both(&self) -> bool {
         self.sources.get().is_some() && !self.args.delete && self.tuning.request_limit() > 3
     }
-    /// List the whole destination, for a copy that lists its source meanwhile.
-    /// Tells `sampled` once a few keys have shown whether there is anything.
-    async fn list_copies(&self, sampled: &AtomicBool) -> Result<()> {
-        let prefix = self.destination_prefixes()?.swap_remove(0);
+    /// Where all that a copy between buckets plans will be.
+    fn copies_prefix(&self) -> Result<String> {
+        let (target, sources) = self
+            .args
+            .native
+            .locations
+            .split_last()
+            .context("no source")?;
+        let mut path = local::key_path(&target.path)?;
+        if let [source] = sources {
+            path = local::upload_destination(&self.args, &path, source)?;
+        }
+        Ok(match path.is_empty() {
+            true => path,
+            false => format!("{path}/"),
+        })
+    }
+    /// List the whole destination, for a copy that lists its source meanwhile,
+    /// and tells `planned` when it has.
+    async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
+        let prefix = self.copies_prefix()?;
         let listed = |keys: HashMap<String, u64>| {
             let prefixes = vec![prefix.clone()];
             let _ = self
                 .upload_keys
                 .set(super::DestinationListing { prefixes, keys });
         };
-        let sources = self.sources.get().context("nothing to compare")?;
+        let (Some(sources), Some(seen)) = (self.sources.get(), self.seen.get()) else {
+            return Ok(());
+        };
         if !sources.knows_places() {
             // The source may name an object.
             self.listing.notified().await;
-            let keys = discovery::SAMPLE;
-            let store = self.destination_pages(keys);
-            let page = store.page(&prefix, false, None, None).await?;
-            sampled.store(true, Relaxed);
-            if page.complete && page.entries.len() <= keys {
+            // A few keys show whether there is anything.
+            let store = self.destination_pages(discovery::SAMPLE);
+            let page = listing::engine::read(&store, &prefix, false, None).await?;
+            if page.complete && page.entries.len() <= discovery::SAMPLE {
+                page.entries.iter().for_each(|entry| {
+                    seen.listed(entry);
+                });
                 let entries = page.entries.into_iter();
                 listed(entries.map(|entry| (entry.key, entry.size)).collect());
                 return Ok(());
             }
-            while sources.kept() < discovery::BACKGROUND_KEYS {
+            page.entries.iter().for_each(|entry| {
+                seen.listed(entry);
+            });
+            *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
+            // The plan of a few objects can tell whether these are copies.
+            while sources.shown() < discovery::BACKGROUND_KEYS && !planned.load(Relaxed) {
                 tokio::time::sleep(LOOK).await;
             }
         }
-        sampled.store(true, Relaxed);
         let requests = self
             .destination_listing_concurrency()
             .min(self.tuning.request_limit());
         let options = client::ListOptions {
-            seen: self.seen.get().map(Arc::as_ref),
+            seen: Some(seen),
             again: true,
             decided: true,
             ..Default::default()
         };
         let endpoint = self.options.endpoint.as_deref();
         let bucket = &self.options.bucket;
-        let found = client::list_limited(
-            &self.client,
-            endpoint,
-            bucket,
-            &prefix,
-            requests / 2,
-            options,
-        )
-        .await?;
+        let requests = (requests / 2).max(1);
+        let found =
+            client::list_limited(&self.client, endpoint, bucket, &prefix, requests, options)
+                .await?;
         listed(found.into_objects().into_iter().collect());
         Ok(())
     }
-    /// Run `plan`, and list the destination beside it. A destination that turns
-    /// out to hold far more than what is planned is left to the listing that
-    /// follows the plan.
+    /// Run `plan`, and list the destination beside it. Once there is a plan,
+    /// that goes on only for as long as at least half of what it shows are
+    /// copies of what is planned. Otherwise the listing that follows the plan
+    /// decides what is worth it.
     pub(super) async fn plan_beside_copies(
         &self,
         plan: impl Future<Output = Result<super::DownloadPlan>>,
     ) -> Result<super::DownloadPlan> {
-        if !self.lists_both() {
+        let Some(seen) = self.seen.get().filter(|_| self.lists_both()) else {
             return plan.await;
-        }
-        let sampled = AtomicBool::new(false);
-        let copies = pin!(self.list_copies(&sampled));
+        };
+        let planned = AtomicBool::new(false);
+        let copies = pin!(self.list_copies(&planned));
         let (plan, listed) = match select(pin!(plan), copies).await {
             Either::Right((listed, plan)) => (plan.await?, listed),
             Either::Left((plan, mut copies)) => {
                 let plan = plan?;
-                let planned = plan.jobs.len();
-                let kept = || self.seen.get().map_or(0, |seen| seen.kept());
-                let done = || {
-                    let few = planned < discovery::BACKGROUND_KEYS;
-                    // Objects named one by one are asked about.
-                    !self.listed_source.load(Relaxed)
-                        || sampled.load(Relaxed) && (few || kept() > FAR_MORE * planned)
-                };
+                planned.store(true, Relaxed);
+                let mut enough = 1;
                 let listed = loop {
-                    if done() {
+                    self.check_cancelled()?;
+                    // Objects named one by one are asked about.
+                    if !self.listed_source.load(Relaxed) {
                         break Ok(());
+                    }
+                    let shown = seen.shown();
+                    if shown >= enough {
+                        let jobs = plan.jobs.iter();
+                        if jobs.filter(|job| job.shown(self)).count() * 2 < shown {
+                            break Ok(());
+                        }
+                        enough = shown * 2;
                     }
                     match select(copies, pin!(tokio::time::sleep(LOOK))).await {
                         Either::Left((listed, _)) => break listed,

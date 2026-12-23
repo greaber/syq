@@ -222,6 +222,8 @@ pub(super) struct Engine {
     /// Told once a copy between buckets lists its source.
     listing: tokio::sync::Notify,
     listed_source: std::sync::atomic::AtomicBool,
+    /// The first few keys of the destination, under this prefix.
+    sampled: std::sync::Mutex<Option<(String, super::listing::engine::Page)>>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -618,6 +620,7 @@ impl Engine {
             sources: OnceLock::new(),
             listing: Default::default(),
             listed_source: Default::default(),
+            sampled: Default::default(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -1501,7 +1504,13 @@ impl Engine {
                 }
                 plan.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
                 let keys = discovery::Keys::new(plan.iter().map(&key));
-                let whole = discovery::Segment::whole(prefixes[0].clone(), &keys);
+                // A copy between buckets may have had a look at it already.
+                let (prefix, first) = match self.sampled.lock().unwrap().take() {
+                    Some((prefix, page)) => (prefix, Some(page)),
+                    None => (prefixes[0].clone(), None),
+                };
+                let whole = discovery::Segment::whole(prefix, &keys);
+                let keys = keys.after(first);
                 return self.start_discovery(vec![whole], keys).await;
             }
             // Under signatures, each signed prefix is listed for the planned
@@ -5860,6 +5869,7 @@ mod tests {
             sources: OnceLock::new(),
             listing: Default::default(),
             listed_source: Default::default(),
+            sampled: Default::default(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),

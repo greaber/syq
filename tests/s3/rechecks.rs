@@ -8,6 +8,8 @@ struct Stored {
     bytes: Vec<u8>,
     /// When it was written, in seconds, by the service's clock.
     modified: i64,
+    /// Whether it was uploaded in parts.
+    parts: bool,
     metadata: BTreeMap<String, String>,
 }
 impl Stored {
@@ -15,7 +17,8 @@ impl Stored {
         use md5::Digest as _;
         let digest = md5::Md5::digest(&self.bytes);
         let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("\"{hex}\"")
+        let parts = if self.parts { "-1" } else { "" };
+        format!("\"{hex}{parts}\"")
     }
 }
 
@@ -268,6 +271,7 @@ fn respond(
             let object = Stored {
                 bytes: body,
                 modified: now,
+                parts: false,
                 metadata: metadata(),
             };
             let etag = object.etag();
@@ -425,6 +429,12 @@ impl Store {
             "--as",
             "out",
         ])
+    }
+    /// Copy objects of the bucket to `copy` in it.
+    fn between(&self, sources: &[&str]) -> BTreeMap<String, usize> {
+        let from = ["--from", "s3://bucket"];
+        let into = ["--to", "s3://bucket", "--into", "copy"];
+        self.cp(&[&from[..], sources, &into].concat())
     }
     fn edit(&self, key: &str, change: impl FnOnce(&mut Stored)) {
         change(self.state.objects.lock().unwrap().get_mut(key).unwrap());
@@ -1328,6 +1338,10 @@ fn a_rerun_between_buckets_needs_only_the_listings() {
             "{case} {again:?}"
         );
         only_said(&store, count);
+        for option in [&["--compare", "size"][..], &["--prune"]] {
+            let again = copy(option);
+            assert_eq!(asked(&again, "HEAD"), 1, "{case} {option:?} {again:?}");
+        }
         // One that changed on either side, and one whose source was written
         // again with the same contents.
         store.wait(10);
@@ -1354,6 +1368,95 @@ fn a_rerun_between_buckets_needs_only_the_listings() {
         }
     }
 }
+
+/// The same without anything remembered, and for few objects.
+#[test]
+fn a_first_rerun_between_buckets_needs_only_the_listings() {
+    for (count, divides) in [(8, "0"), (20, "0"), (40, "0"), (63, "1"), (100, "0")] {
+        let mut store = uploaded(count);
+        store.divides = divides;
+        store.wait(10);
+        store.between(&["--srcs-in", "backup/tree"]);
+        for remembers in [true, false] {
+            if !remembers {
+                store.forget();
+            }
+            let again = store.between(&["--srcs-in", "backup/tree"]);
+            let case = format!("{count} {divides} {remembers} {again:?}");
+            assert_eq!(
+                (asked(&again, "HEAD"), asked(&again, "COPY")),
+                (1, 0),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Objects named one by one can be many more than those that a directory
+/// beside them lists.
+#[test]
+fn a_rerun_between_buckets_of_a_few_listed_objects_ends() {
+    let store = uploaded(75);
+    store.wait(10);
+    let mut objects = store.state.objects.lock().unwrap();
+    for i in 0..5 {
+        let object = objects[&format!("backup/tree/{i:05}")].clone();
+        objects.insert(format!("backup/few/{i}"), object);
+    }
+    drop(objects);
+    let names: Vec<_> = (5..75).map(|i| format!("backup/tree/{i:05}")).collect();
+    let sources = ["backup/few"]
+        .into_iter()
+        .chain(names.iter().map(String::as_str));
+    let sources: Vec<_> = sources.collect();
+    let first = store.between(&sources);
+    assert_eq!(asked(&first, "COPY"), 75);
+    for _ in 0..2 {
+        assert_eq!(asked(&store.between(&sources), "COPY"), 0);
+    }
+}
+
+/// What is in the way of new objects is not listed for them.
+#[test]
+fn new_objects_do_not_wait_for_a_listing_of_many_others() {
+    let store = uploaded(100);
+    store.wait(10);
+    let mut objects = store.state.objects.lock().unwrap();
+    let other = objects["backup/tree/00001"].clone();
+    for i in 0..9000 {
+        objects.insert(format!("copy/other{i:05}"), other.clone());
+    }
+    drop(objects);
+    let first = store.between(&["--srcs-in", "backup/tree"]);
+    assert_eq!(asked(&first, "COPY"), 100);
+    assert!(asked(&first, "LIST") <= 6, "{first:?}");
+}
+
+/// Small objects that a tool uploaded in parts are asked about, and do not end
+/// the comparison of the others.
+#[test]
+fn objects_uploaded_in_parts_are_the_only_ones_asked_about() {
+    let store = Store::new();
+    std::fs::create_dir(store.path("tree")).unwrap();
+    for i in 0..300 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.forget();
+    for i in 0..300 {
+        set_time(&store.path(&format!("tree/{i:05}")), 1_500_000_000);
+        store.edit(&format!("backup/tree/{i:05}"), |object| {
+            object.parts = i < 20
+        });
+    }
+    let again = store.upload(&[]);
+    assert_eq!(
+        (asked(&again, "HEAD"), asked(&again, "PUT")),
+        (20, 0),
+        "{again:?}"
+    );
+}
+
 fn only_said(store: &Store, matched: usize) {
     let said = store.said.lock().unwrap().replace(',', "");
     assert!(said.contains(&format!("{matched} matched")), "{said}");

@@ -381,6 +381,13 @@ pub(super) struct Seen {
     /// Files that did not have the contents of their objects, up to [`MISSES`],
     /// or [`MATCHED`] once one had.
     misses: AtomicUsize,
+    /// How many objects listings have shown since then.
+    shown: AtomicUsize,
+}
+
+fn can_be_md5(etag: &str) -> bool {
+    let etag = etag.trim_matches('"').as_bytes();
+    etag.len() == 32 && etag.iter().all(u8::is_ascii_hexdigit)
 }
 
 /// What a listing shows of an object, to compare with what is elsewhere.
@@ -474,6 +481,7 @@ impl Seen {
             unknown: Mutex::default(),
             compares: AtomicU64::new(0),
             misses: AtomicUsize::new(0),
+            shown: AtomicUsize::new(0),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -523,8 +531,8 @@ impl Seen {
     pub fn found(&self, prefix: &str, places: Option<Expected>) {
         // A copy between buckets also lists both sooner if it knows that there
         // is something.
-        let all = self.compares.load(Relaxed) == u64::MAX && self.kept() >= FEW;
-        let places = places.or_else(|| all.then(|| Expected::somewhere(prefix, self.kept())));
+        let all = self.compares.load(Relaxed) == u64::MAX && self.shown() >= FEW;
+        let places = places.or_else(|| all.then(|| Expected::somewhere(prefix, self.shown())));
         let mut found = self.found.lock().unwrap();
         found.retain(|(listed, _)| listed != prefix);
         found.push((prefix.to_owned(), places));
@@ -549,9 +557,12 @@ impl Seen {
             // What is remembered to be a symlink is no copy of a file.
             let kind = known.map(|index| Record::decode(self.at(index)).kind);
             let link = same && kind == Some(ObjectKind::Symlink);
-            let listed =
-                Shown::new(entry).filter(|_| entry.size < self.compares.load(Relaxed) && !link);
+            let limit = self.compares.load(Relaxed);
+            // Only an ETag that can be an MD5 says something about a file.
+            let tells = limit == u64::MAX || entry.etag.as_deref().is_some_and(can_be_md5);
+            let listed = Shown::new(entry).filter(|_| entry.size < limit && tells && !link);
             let listed = listed.unwrap_or(Shown::UNSURE);
+            self.shown.fetch_add(1, Relaxed);
             let mut unknown = self.unknown.lock().unwrap();
             // Here too, two pages that differ say nothing, whichever is first.
             if let Some(before) = unknown.get_mut(&id) {
@@ -568,9 +579,9 @@ impl Seen {
     pub fn compare_all(&self) {
         self.compares.store(u64::MAX, Relaxed);
     }
-    /// How many listed objects are kept.
-    pub fn kept(&self) -> usize {
-        self.unknown.lock().unwrap().len()
+    /// How many objects listings have shown, if they are to be compared.
+    pub fn shown(&self) -> usize {
+        self.shown.load(Relaxed)
     }
     /// Keep what listings show of small objects that are not remembered.
     pub fn compare(&self) {
