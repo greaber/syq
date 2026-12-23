@@ -38,6 +38,8 @@ const ONE_LOGIN: u64 = 4 << 20;
 /// How long the producer may take before the others log in meanwhile. It may
 /// be about to write much.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+/// If so much waits, the stream is long enough to wait for all logins.
+const LONG: u64 = 32 << 20;
 /// How many jobs can wait for a worker.
 const QUEUE: usize = 64;
 
@@ -225,7 +227,7 @@ struct Workers {
     runtime: tokio::runtime::Handle,
     logins: FirstAttempt,
     channels: FirstAttempt,
-    /// The reader had to wait for the workers, so the stream is long.
+    /// Much waits for the workers, or all that can.
     long: Arc<tokio::sync::watch::Sender<bool>>,
     /// The first worker that joins others, instead of starting with them.
     first: usize,
@@ -835,7 +837,11 @@ pub(crate) async fn execute(
                 let mut alone = alone;
                 loop {
                     let needed = controls.settings.request_size.div_ceil(GRANULE);
-                    if jobs_tx.capacity() == 0 || budget.available_permits() < needed {
+                    let waiting = off - controls.progress.bytes_done.load(Relaxed).min(off);
+                    if waiting > LONG
+                        || jobs_tx.capacity() == 0
+                        || budget.available_permits() < needed
+                    {
                         long.send_if_modified(|long| !std::mem::replace(long, true));
                     }
                     // Reserve one request, not request-size times depth. Only

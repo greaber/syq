@@ -70,8 +70,14 @@ fi
     ssh
 }
 
-/// A copy over SSH. With `SEVEN` set, descriptor 7 is its standard input.
+/// A copy over SSH. With `SEVEN` set, descriptor 7 is its standard input. A
+/// leading `-A` is an option for ssh.
 fn command(t: &Tmp, arguments: &[&str]) -> Command {
+    let ssh = ssh(t).display().to_string();
+    let (rsh, arguments) = match arguments {
+        ["-A", rest @ ..] => (format!("{ssh} -A"), rest),
+        arguments => (ssh, arguments),
+    };
     let _ = fs::remove_file(t.path("log"));
     fs::create_dir_all(t.runtime()).unwrap();
     let mut command = Command::new("/bin/sh");
@@ -81,8 +87,7 @@ fn command(t: &Tmp, arguments: &[&str]) -> Command {
         .args(["sh", env!("CARGO_BIN_EXE_syq")])
         .args(["cp", "--no-tcp", "--no-progress", "--syq-path"])
         .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
-        // Asks for something that must not outlast the copy.
-        .arg(format!("{} -A", ssh(t).display()))
+        .arg(rsh)
         .args(arguments)
         .env("HOME", t.path(""))
         .env("XDG_CONFIG_HOME", t.path("config"))
@@ -356,8 +361,6 @@ fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
         "ConnectTimeout=10",
         "ForwardAgent=no",
         "ClearAllForwardings=yes",
-        // After the one that asks for it.
-        "-A -a ",
     ] {
         assert!(login.contains(option), "{login}");
     }
@@ -406,19 +409,24 @@ fn a_copy_does_not_need_more_than_its_first_login_and_session() {
     assert_eq!(log, ["login", "login", "refused", "session"]);
 }
 
+/// With a set number of workers or requests, or if a login must not outlast the
+/// copy, since it forwards the agent.
 #[test]
-fn a_set_number_of_workers_or_requests_starts_all_at_once() {
+fn some_streams_start_all_workers_at_once() {
     let t = Tmp::new();
-    for (tuning, logins, sessions) in [("workers=3", 4, 0), ("pipeline-depth=1", 7, 2)] {
+    for (options, logins, sessions) in [
+        (&["--performance-tuning", "workers=3"][..], 4, 0),
+        (&["--performance-tuning", "pipeline-depth=1"], 7, 2),
+        (&["-A"], 7, 2),
+    ] {
         let go = go_at(&t, logins + sessions);
-        let tuning = ["--performance-tuning", tuning];
-        let mut log = upload(&t, &tuning, "target", move |mut pipe| {
+        let mut log = upload(&t, options, "target", move |mut pipe| {
             pipe.write_all(b"data").unwrap();
             go();
         });
         log.sort();
         let expected = [vec!["login"; logins], vec!["session"; sessions]].concat();
-        assert_eq!(log, expected, "{tuning:?}");
+        assert_eq!(log, expected, "{options:?}");
     }
 }
 

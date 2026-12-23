@@ -3073,10 +3073,6 @@ impl RemoteSpec {
             cmd.args(["-q", "-o", "ProxyCommand=false"]);
         }
         cmd.args(&self.rsh[1..]);
-        if connection == SshConnection::Separate {
-            // `-A` there takes precedence over what comes before it.
-            cmd.arg("-a");
-        }
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
             // A persistent master keeps verbose stderr open after detaching;
@@ -5642,7 +5638,7 @@ impl Endpoint {
 
     /// For logins of a stream's workers that the stream need not wait for
     /// (`SshConnection::Separate`). None if its workers do not log in with
-    /// plain ssh.
+    /// plain ssh, or with options that must not outlast the command.
     pub(crate) fn separate_logins(&self) -> Option<SeparateLogins> {
         let Endpoint::Remote(spec) = self else {
             return None;
@@ -5653,6 +5649,7 @@ impl Endpoint {
             || spec.restricted_grant.is_some()
             || mux.existing_only
             || mux.approved_workers.is_some()
+            || !shareable_ssh_options(&spec.rsh).is_some_and(|ssh| ssh.persist && ssh.keep)
         {
             return None;
         }
