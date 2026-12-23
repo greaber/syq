@@ -463,12 +463,10 @@ impl Budget {
             return false;
         };
         let (left, files) = (job.left)();
-        // Many small files may be waiting, whose bytes do not tell how many.
-        if left < LONG.saturating_mul(files) {
-            return false;
-        }
         let sizes: u64 = overdue.moving.iter().map(|moving| moving.size).sum();
         let unsent = left.saturating_sub(sizes).div_ceil(sizes / flight);
+        // Each file takes a request, however small it is.
+        let unsent = unsent.max(files.saturating_sub(active as u64));
         let Some(last) = unsent.checked_sub(1) else {
             return true;
         };

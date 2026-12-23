@@ -632,10 +632,10 @@ async fn the_limit_does_not_grow_if_the_last_requests_soon_have_a_slot() {
     assert!(too_late(0, (16, 16)) && too_late(5, (16, 16)));
     assert!(!too_late(6, (16, 16)) && !too_late(100, (16, 16)));
     assert!(too_late(6, (16, 17)));
-    // Other files share the last bytes. If there are many, so are their requests.
-    copy.files.store(17, Relaxed);
+    // Small files share the last bytes, and take a request each.
+    copy.files.store(16 + 5, Relaxed);
     assert!(too_late(1, (16, 16)));
-    copy.files.store(35, Relaxed);
+    copy.files.store(16 + 6, Relaxed);
     assert!(!too_late(1, (16, 16)));
 
     for (unsent, limit) in [(0, 16), (16, 32)] {
