@@ -5250,8 +5250,9 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
 }
 
 /// A dry run compares small files in groups for which each side hashes its
-/// own files and learns nothing of the other's. It previews on its own each
-/// file a side could not hash, and one too large to group.
+/// own files and learns nothing of the other's. A file a side could not hash
+/// fails with that error and is not tried again. Files too large to group,
+/// and those of a group a side refused whole, are previewed on their own.
 #[test]
 fn dry_run_compares_small_files_in_groups_that_only_hash() {
     use std::os::unix::fs::MetadataExt;
@@ -5388,7 +5389,7 @@ fn dry_run_compares_small_files_in_groups_that_only_hash() {
                 "touched-source",
             ]
         } else {
-            &["gone", "large"]
+            &["large"]
         };
         for side in [0, 1] {
             assert_eq!(per_file(side), expected, "{case}");

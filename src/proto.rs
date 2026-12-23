@@ -1539,8 +1539,8 @@ pub enum WireRequest<Data> {
         /// omits it; a confined source session rejects an omission.
         source: Option<RegisteredPath>,
     },
-    /// Several `FileHash` requests in one, each file held to the same checks
-    /// and read the same way.
+    /// Several `FileHash` requests in one. Each file is authorized, opened
+    /// and read as by a request of its own.
     FileHashBatch(Vec<HashedFile>),
     /// Absolute, normalized form of a path on this endpoint (symlinks in the
     /// existing prefix resolved).

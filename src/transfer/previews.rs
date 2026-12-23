@@ -4,8 +4,9 @@
 //! `Worker::preview_file` has it do for a single file: neither side learns
 //! the other's hashes, and nothing is written. A group costs one round trip
 //! instead of one for each file, and several groups are in flight at once. A
-//! file that either side could not hash is previewed on its own, which
-//! reports the error.
+//! file that either side could not hash fails with that side's error, as on
+//! its own. The files of a group that a side refused whole are previewed one
+//! by one.
 
 use super::*;
 use crate::transfer_tuning::COMPARE_WINDOW;
@@ -25,6 +26,7 @@ impl Worker {
         let jobs = self.sched.jobs.lock().unwrap();
         let job = &jobs[idx];
         !job.compare_per_file
+            && !self.opts.tuning.force_ranges()
             && job.entry.size <= GROUP_BYTES
             // A hard link's preview waits for no comparison when its size
             // and time match.
@@ -43,7 +45,8 @@ impl Worker {
             self.fast_batch_files,
             GROUP_BYTES,
             2 * COMPARE_WINDOW as u64 * GROUP_BYTES,
-            false,
+            // A few large files can hold most of the bytes to hash.
+            true,
         );
         let (peers, others): (Vec<usize>, Vec<usize>) =
             peers.into_iter().partition(|&i| self.previews_in_group(i));
@@ -62,8 +65,8 @@ impl Worker {
     }
 
     /// Preview `files` in pipelined groups, leaving in it those not settled:
-    /// files to preview on their own, which are marked so, and those whose
-    /// hashes did not arrive.
+    /// files of a refused group, marked to be previewed on their own, and
+    /// those whose hashes did not arrive.
     fn preview_groups(&mut self, files: &mut Vec<usize>) -> Result<()> {
         let jobs: Vec<WorkerJob> = files.iter().map(|&idx| self.job(idx)).collect();
         let mut unsent = groups(&jobs).into_iter();
@@ -109,15 +112,23 @@ impl Worker {
                 let destination = self.dst.recv();
                 let source = file_hashes(source?, group.len())?;
                 let destination = file_hashes(destination?, group.len())?;
-                for (i, hashes) in group.zip(source.into_iter().zip(destination)) {
-                    let (Some(source), Some(destination)) = hashes else {
-                        self.sched.jobs.lock().unwrap()[files[i]].compare_per_file = true;
-                        continue;
-                    };
+                let (Some(source), Some(destination)) = (source, destination) else {
+                    let mut jobs = self.sched.jobs.lock().unwrap();
+                    for i in group {
+                        jobs[files[i]].compare_per_file = true;
+                    }
+                    continue;
+                };
+                for (i, (source, destination)) in group.zip(source.into_iter().zip(destination)) {
                     settled[i] = true;
-                    if let Err(error) =
-                        self.report_preview(files[i], &jobs[i], source == destination, false)
-                    {
+                    let hashed = |hash: FileHashed, what: &str| {
+                        hash.map_err(|error| endpoint_error(error).context(what.to_owned()))
+                    };
+                    let compared = hashed(source, "hash source")
+                        .and_then(|source| Ok(source == hashed(destination, "hash destination")?));
+                    if let Err(error) = compared.and_then(|contents_match| {
+                        self.report_preview(files[i], &jobs[i], contents_match, false)
+                    }) {
                         self.record_file_failure(files[i], &error);
                     }
                 }
@@ -140,7 +151,7 @@ fn groups(jobs: &[WorkerJob]) -> Vec<std::ops::Range<usize>> {
     let mut replies = crate::proto::SmallFileReplies::default();
     let (mut start, mut bytes) = (0, 0);
     for (i, job) in jobs.iter().enumerate() {
-        let path = job.paths.dst_len().max(job.src().len());
+        let path = job.paths.dst_len().max(job.paths.src_len());
         if i > start
             && (i - start >= GROUP_FILES
                 || bytes + job.entry.size > GROUP_BYTES
@@ -159,14 +170,15 @@ fn groups(jobs: &[WorkerJob]) -> Vec<std::ops::Range<usize>> {
     groups
 }
 
-/// The size and hash of each file of a group, or none for one that could not
-/// be hashed, as every file of a group its endpoint refused.
-fn file_hashes(response: Response, files: usize) -> Result<Vec<Option<(u64, ContentDigest)>>> {
+/// The size and hash of a file, or why its side could not hash it.
+type FileHashed = std::result::Result<(u64, ContentDigest), WireError>;
+
+/// What a side answered for each file of a group, or none if it refused the
+/// group whole.
+fn file_hashes(response: Response, files: usize) -> Result<Option<Vec<FileHashed>>> {
     match response {
-        Response::FileHashBatch(hashes) if hashes.len() == files => {
-            Ok(hashes.into_iter().map(std::result::Result::ok).collect())
-        }
-        Response::Err(_) | Response::EndpointError(_) => Ok(vec![None; files]),
+        Response::FileHashBatch(hashes) if hashes.len() == files => Ok(Some(hashes)),
+        Response::Err(_) | Response::EndpointError(_) => Ok(None),
         other => bail!("unexpected response {other:?}"),
     }
 }

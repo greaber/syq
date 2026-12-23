@@ -330,12 +330,17 @@ impl SourceAuthority {
         }
         let state = self.state.lock().unwrap();
         self.check_open(&state)?;
-        if let Response::FileHash { size, .. } = response {
-            ensure!(
-                *size <= self.policy.limits.max_file_bytes,
-                "source per-file byte limit exceeded"
-            );
-        }
+        let largest = match response {
+            Response::FileHash { size, .. } => *size,
+            Response::FileHashBatch(files) => {
+                files.iter().flatten().map(|file| file.0).max().unwrap_or(0)
+            }
+            _ => 0,
+        };
+        ensure!(
+            largest <= self.policy.limits.max_file_bytes,
+            "source per-file byte limit exceeded"
+        );
         Ok(())
     }
 
@@ -864,15 +869,20 @@ impl SourceConnection {
                 let (size, hash) = self.hash_one(ops, path, source.as_ref())?;
                 Ok(Response::FileHash { size, hash })
             }
-            Request::FileHashBatch(files) => Ok(Response::FileHashBatch(
-                files
+            Request::FileHashBatch(files) => {
+                let hashes = files
                     .iter()
                     .map(|file| {
                         self.hash_one(ops, &file.path, file.source.as_ref())
                             .map_err(|error| crate::fsops::wire_error(&error))
                     })
-                    .collect(),
-            )),
+                    .collect();
+                // An approval that ended meanwhile refuses the batch, as it
+                // refuses a single request, and keeps the connection.
+                self.authority
+                    .check_open(&self.authority.state.lock().unwrap())?;
+                Ok(Response::FileHashBatch(hashes))
+            }
             _ => bail!("expected an approved source file hash"),
         }
     }
