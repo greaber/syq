@@ -5038,11 +5038,10 @@ fn run_transfer(
     let mut created_destination = None;
     let mut prepared_destination = None;
     let mut foreseen = None;
-    // One source directory that is copied entirely, from a filesystem that
-    // lists it at once. The paths are a guess where the destination's type
-    // decides them. The receiver is told no names for a copy that will not
-    // take place, or that leaves some of them out.
-    let foreseen_names = || {
+    // One source directory that is copied entirely. The paths are a guess
+    // where the destination's type decides them. The receiver is told no names
+    // for a copy that will not take place, or that leaves some of them out.
+    let foreseen_names = |src_ctl: &mut dyn Conn| {
         let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
             return None;
         };
@@ -5056,26 +5055,31 @@ fn run_transfer(
             || args.mapping.input.is_some()
             || args.native.placement == Placement::As
             || root.directory_mode.is_none()
-            || may_be_network(root.filesystem.as_ref())
         {
             return None;
         }
-        let Endpoint::Local { descriptor_session } = &src_ep else {
-            return None;
-        };
         let base = if source.copies_contents() {
             operator_dst_root.clone()
         } else {
             join(&operator_dst_root, &source.basename())
         };
-        let directory = descriptor_session.acquire(&root.ticket).ok()?;
-        let mut names = foreseen::list(directory, &base, (opts.links, opts.devices))?;
+        // The planner may choose otherwise once it knows the destination, but
+        // for an upload never the kind that scans in another order.
+        src_ctl.set_scan_batches(if automatic_scan {
+            crate::scan::Batching::Remote
+        } else {
+            crate::scan::Batching::Normal
+        });
+        let mut names = foreseen::scan_ahead(
+            src_ctl,
+            (source.path.clone(), Some(root.selection.clone())),
+            &opts.ignore,
+            &base,
+            (opts.links, opts.devices),
+            args.compress,
+        )?;
         names.strict_metadata = looks_up_strictly(&opts);
-        if opts.dry_run {
-            // As in `batch_lookup`.
-            names.directories.append(&mut names.others);
-            names.directories.sort_unstable();
-        }
+        names.preview = opts.dry_run;
         #[cfg(debug_assertions)]
         let _ = crate::fsops::record_test_event(
             "SYQ_TEST_FORESEEN_LOOKUPS",
@@ -5123,7 +5127,7 @@ fn run_transfer(
                 },
             };
             hold_after_target_precondition_for_test(&args)?;
-            let names = foreseen_names();
+            let names = foreseen_names(&mut *src_ctl);
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,

@@ -1397,12 +1397,19 @@ impl FsOps {
             let paths = paths.iter().map(|path| self.destination_relative(path));
             paths.collect::<Result<_>>().ok()
         };
-        let (directories, others) = (beneath(&names.directories)?, beneath(&names.others)?);
+        let (mut directories, mut others) = (beneath(&names.directories)?, beneath(&names.others)?);
+        let count = directories.len();
+        if names.preview {
+            directories.append(&mut others);
+        }
         match self.plan_batch(&directories, &others, names.strict_metadata) {
             Ok(Response::BatchPlan {
-                directories,
-                others,
+                mut directories,
+                mut others,
             }) => {
+                if names.preview {
+                    others = Some(directories.split_off(count));
+                }
                 let found = directories.iter().chain(others.iter().flatten());
                 let bytes: usize = found.flatten().map(Entry::size_hint).sum();
                 (bytes <= METADATA_REPLY_BYTES).then_some(FoundEntries {

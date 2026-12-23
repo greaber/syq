@@ -297,6 +297,12 @@ pub trait Conn: Send {
     ) -> Result<()> {
         Ok(())
     }
+    /// The root that `queue_scans` has started to scan and all that it holds,
+    /// if that is known by `until` and no more than `most` entries. The scan
+    /// gives it nonetheless. A connection that cannot tell says None.
+    fn peek_scan(&mut self, _most: usize, _until: std::time::Instant) -> Option<Vec<&Entry>> {
+        None
+    }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
     /// Returns the number of ignored entries/subtrees.

@@ -58,6 +58,7 @@ impl LocalConn {
             .named
             .take_if(|named| named.is_next(root, source, (ignore, report_ignored)));
         if let Some(mut named) = named {
+            named.set_batches(self.batches);
             // After a failure, others are scanned by themselves.
             let left_out = named.scan_next(&mut capture, upcoming, ignored, warn)?;
             self.named = Some(named);
@@ -309,6 +310,10 @@ impl Conn for LocalConn {
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
         self.named = Some(self.ops.named_roots(roots, left_out, self.batches)?);
         Ok(())
+    }
+
+    fn peek_scan(&mut self, most: usize, until: std::time::Instant) -> Option<Vec<&Entry>> {
+        self.named.as_mut()?.peek(most, until)
     }
 
     fn scan(

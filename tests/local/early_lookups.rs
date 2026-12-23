@@ -985,16 +985,39 @@ fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
     fs::remove_dir_all(t.path("src/c")).unwrap();
     fs::remove_dir_all(t.path("dst/c")).unwrap();
 
-    // More than one reply can hold: 4 KiB for each link.
+    // Names that do not compress would hold up the reply of a new destination.
+    let random = prng(20 << 10, 1430);
+    fs::create_dir(t.path("src/e")).unwrap();
+    for name in random.chunks(40) {
+        let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
+        fs::write(t.path(&format!("src/e/{name}")), b"data").unwrap();
+    }
+    run(&[], &[]);
+    assert!(!told(&t));
+    fs::remove_dir_all(t.path("src/e")).unwrap();
+
+    // More than the reply should hold: 4 KB for each link.
     fill(&t.path("src/d"), "i", 1500);
     let target = "t".repeat(4000);
     fs::create_dir(t.path("dst/d")).unwrap();
     for index in 0..1500 {
-        std::os::unix::fs::symlink(&target, t.path(&format!("dst/d/i{index:05}"))).unwrap();
+        let link = t.path(&format!("dst/d/i{index:05}"));
+        if let Err(error) = std::os::unix::fs::symlink(&target, link) {
+            // Some systems permit only short targets.
+            assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+            return;
+        }
     }
     let (foreseen, _, output) = run(&[], &[]);
+    assert!(told(&t));
     assert_eq!(foreseen, 0, "{output}");
     assert_eq!(read(&t.path("dst/d/i00007")), b"data");
+}
+
+/// Whether the last copy told the receiver the names in its source.
+fn told(t: &Tmp) -> bool {
+    let log = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
+    log.contains("told ")
 }
 
 /// A copy that will not take place, or that leaves files out by their size,
@@ -1005,81 +1028,45 @@ fn a_receiver_is_told_no_names_that_it_has_no_use_for() {
     let rsh = fake_rsh(&t);
     fill(&t.path("src"), "f", 20);
     fill(&t.path("dst"), "f", 5);
-    let source = t.s("src");
-    let (into, contents) = (format!("host:{}/", t.s("dst")), format!("{source}/"));
-    let dst = t.s("dst");
-    let cases: [(&[&str], bool); 7] = [
-        (&["cp", &source, "--to", "host", "--into", &dst], true),
+    // Each previews a copy of `src` to `dst`, which exists. The numbers are
+    // how the command ends.
+    for (command, tells, status) in [
+        ("cp src --to host --into DST", true, 0),
+        ("cp --srcs-in src --to host --into DST", true, 0),
+        ("cp --srcs-in src --to host --into-new DST", false, 1),
+        ("cp --src-non-dir src --to host --into DST", false, 1),
         (
-            &["cp", "--srcs-in", &source, "--to", "host", "--into", &dst],
-            true,
-        ),
-        (
-            &[
-                "cp",
-                "--srcs-in",
-                &source,
-                "--to",
-                "host",
-                "--into-new",
-                &dst,
-            ],
+            "cp --srcs-in src --to host --into DST --copy-if src.size>9B",
             false,
+            0,
         ),
-        (
-            &[
-                "cp",
-                "--src-non-dir",
-                &source,
-                "--to",
-                "host",
-                "--into",
-                &dst,
-            ],
-            false,
-        ),
-        (
-            &[
-                "cp",
-                "--copy-if",
-                "src.size > 100",
-                "--srcs-in",
-                &source,
-                "--to",
-                "host",
-                "--into",
-                &dst,
-            ],
-            false,
-        ),
-        (&["rsync", "-a", &contents, &into], true),
-        (&["rsync", "-a", "--max-size=1", &contents, &into], false),
-    ];
-    for (command, told) in cases {
-        let _ = fs::remove_file(t.path("names"));
+        ("rsync -a src/ host:DST/", true, 0),
+        ("rsync -a src/ host:DST/ --max-size=1", false, 0),
+    ] {
+        let _ = fs::remove_file(t.path("foreseen"));
+        let command = command.replace("DST", &t.s("dst"));
         let output = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(command)
+            .args(command.split(' '))
             .args(["-n", "--rsh"])
             .arg(&rsh)
-            .args(if command[0] == "cp" {
+            .args(if command.starts_with("cp") {
                 ["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq")]
             } else {
                 ["--syq-no-tcp", "--rsync-path", env!("CARGO_BIN_EXE_syq")]
             })
+            .current_dir(t.path(""))
             .env("FAKE_REMOTE_HOME", t.path("remote-home"))
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("XDG_CONFIG_HOME", t.path("config"))
             .env("XDG_CACHE_HOME", t.path("cache"))
-            .env("SYQ_TEST_FORESEEN_LOOKUPS", t.path("names"))
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_FORESEEN_LOOKUPS", t.path("foreseen"))
             .run()
             .unwrap();
-        let names = fs::read_to_string(t.path("names")).unwrap_or_default();
-        assert_eq!(names.contains("used"), told, "{command:?} {names}");
-        assert_eq!(
-            names.contains("told"),
-            told,
-            "{command:?} {names}: {output:?}"
-        );
+        assert_eq!(output.status.code(), Some(status), "{command}: {output:?}");
+        assert_eq!(told(&t), tells, "{command}: {output:?}");
+        let used = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
+        assert_eq!(used.contains("used "), tells, "{command}: {used}");
     }
 }

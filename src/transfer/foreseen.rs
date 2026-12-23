@@ -2,107 +2,99 @@
 //!
 //! The planner looks a scanned batch up at the destination
 //! (`Request::PlanBatch`), and can do so for the first one only once the
-//! destination is prepared: a round trip each. What a small source holds can
-//! be listed before that, so the request to prepare the destination names it,
-//! and the receiver looks it up if there is something at the destination.
+//! destination is prepared: a round trip each. So the scan of the source
+//! starts before that. If it is done at once, as that of a small source is,
+//! the request to prepare the destination names what it found, and the
+//! receiver looks that up if there is something at the destination.
 //!
-//! The listing only guesses what the scan will find. The planner takes an
+//! Where a source goes is only a guess at that time. The planner takes an
 //! answer by its path, and a batch that is not covered entirely asks in its
 //! turn, as it would have without this. As for the lookups of later batches
 //! (`early_lookups`), answers count only as long as nothing was sent to the
 //! destination that may have changed them.
 
 use super::*;
-use syq_rooted::rooted::{RelativePath, Root};
-use syq_rooted::sys::{MODE_DIRECTORY, MODE_REGULAR, MODE_SYMLINK};
 
 /// The most entries, within one batch of a scan, and bytes of destination
-/// paths that are looked up together. A new destination has no use for them,
-/// and paths that share their directories compress to a small part of this.
+/// paths that are looked up together.
 const ENTRIES: usize = 2048;
 const PATH_BYTES: usize = 64 << 10;
 
-/// The most directories that are listed, one after the other. Opening one
-/// takes several microseconds, and all of them together must not take longer
-/// than a short round trip.
-const DIRECTORIES: usize = 128;
+/// The most that these paths take on the way. Together with the requests
+/// before them, that fits in the ten packets that TCP sends before it waits
+/// for a first reply. So the reply of a destination that has no use for them,
+/// as it is new, takes no more round trips.
+const SENT_BYTES: usize = 12 << 10;
 
-/// Where the copy of `source` to `base` puts each entry, each list sorted as a
-/// scan reports it. None if there are too many, if not all can be listed at
-/// once, or if there are special files and the copy takes those: only the
-/// planner knows which of them the receiver can create.
-pub(super) fn list(
-    source: std::fs::File,
+/// How long the request that prepares the destination waits for the scan of
+/// the source, which goes on meanwhile and afterwards.
+const WAIT: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Start the scan of `source` for the planner to take later. If all that it
+/// holds is known at once, say where the copy to `base` puts it. None if there
+/// is too much, or if there are special files and the copy takes those: only
+/// the planner knows which of them the receiver can create.
+pub(super) fn scan_ahead(
+    src: &mut dyn Conn,
+    source: ScanRoot,
+    ignore: &[String],
     base: &[u8],
     (links, specials): (bool, bool),
+    compress: bool,
 ) -> Option<PlannedNames> {
-    let filesystem = source.metadata().ok()?.dev();
-    let root = Root::from_directory(source).ok()?;
+    // Should this fail, the scan that is not started here reports it.
+    src.queue_scans(vec![source], (ignore, false)).ok()?;
     let most = ENTRIES.min(crate::scan::batch_entries());
+    let entries = src.peek_scan(most, std::time::Instant::now() + WAIT)?;
     let mut names = PlannedNames::default();
-    let mut room = PATH_BYTES.checked_sub(base.len())?;
-    names.directories.push(base.to_vec());
-    let mut unread = vec![Vec::new()];
-    while let Some(path) = unread.pop() {
-        let directory = root.open_directory(&RelativePath::new(&path).ok()?).ok()?;
-        // Another one may be slow to answer.
-        if directory.metadata().ok()?.dev() != filesystem {
-            return None;
-        }
-        let left = most.checked_sub(names.directories.len() + names.others.len())?;
-        let listing = root.start_listing(&directory, left + 1).ok()?;
-        if !listing.is_finished() || listing.count() > left {
-            return None;
-        }
-        for entry in root.finish_listing(listing).ok()? {
-            let path = join(&path, &entry.name);
-            let target = join(base, &path);
-            room = room.checked_sub(target.len())?;
-            // Nothing is said about what the copy leaves out.
-            match entry.file_type? {
-                MODE_DIRECTORY if names.directories.len() < DIRECTORIES => {
-                    names.directories.push(target);
-                    unread.push(path);
-                }
-                MODE_DIRECTORY => return None,
-                MODE_REGULAR => names.others.push(target),
-                MODE_SYMLINK if links => names.others.push(target),
-                MODE_SYMLINK => {}
-                _ if specials => return None,
-                _ => {}
-            }
-        }
+    let mut room = PATH_BYTES;
+    for entry in entries {
+        // Nothing is said about what the copy leaves out.
+        let list = match entry.kind {
+            Kind::Dir => &mut names.directories,
+            Kind::File => &mut names.others,
+            Kind::Symlink if links => &mut names.others,
+            Kind::Symlink => continue,
+            _ if specials => return None,
+            _ => continue,
+        };
+        let target = join(base, &entry.path);
+        room = room.checked_sub(target.len())?;
+        list.push(target);
     }
-    names.directories.sort_unstable();
-    names.others.sort_unstable();
-    Some(names)
+    (sent_bytes(&names, compress) <= SENT_BYTES).then_some(names)
 }
 
-/// Sorted paths and what was found at them, each for one batch to take.
-struct Answers {
-    paths: Vec<PathBytes>,
-    found: Vec<Option<Option<Entry>>>,
-    /// Batches come in the same order, so this is usually the next one.
-    next: usize,
+/// About what the paths take on the way.
+fn sent_bytes(names: &PlannedNames, compress: bool) -> usize {
+    let paths = || names.directories.iter().chain(&names.others);
+    let bytes = paths().map(|path| path.len() + 1).sum();
+    if !compress || bytes <= SENT_BYTES {
+        return bytes;
+    }
+    let mut together = Vec::with_capacity(bytes);
+    for path in paths() {
+        together.extend_from_slice(path);
+        together.push(0);
+    }
+    // As the connection does it.
+    zstd::bulk::compress(&together, 1).map_or(bytes, |sent| sent.len())
 }
+
+/// Paths and what was found at them, in the order of the scan, which is that
+/// of the batches.
+struct Answers(std::iter::Zip<std::vec::IntoIter<PathBytes>, std::vec::IntoIter<Option<Entry>>>);
 
 impl Answers {
     fn new(paths: Vec<PathBytes>, found: Vec<Option<Entry>>) -> Option<Self> {
-        (paths.len() == found.len()).then(|| Self {
-            paths,
-            found: found.into_iter().map(Some).collect(),
-            next: 0,
-        })
+        (paths.len() == found.len()).then(|| Self(paths.into_iter().zip(found)))
     }
 
+    /// What was found at `paths`, if they are the next ones.
     fn take(&mut self, paths: &[PathBytes]) -> Option<Vec<Option<Entry>>> {
-        let take = |path| {
-            let at = match self.paths.get(self.next) {
-                Some(next) if next == path => self.next,
-                _ => self.paths.binary_search(path).ok()?,
-            };
-            self.next = at + 1;
-            self.found[at].take()
+        let take = |path: &PathBytes| {
+            let (next, found) = self.0.next()?;
+            (next == *path).then_some(found)
         };
         paths.iter().map(take).collect()
     }
@@ -114,7 +106,7 @@ pub(super) struct Foreseen {
     after: u64,
     directories: Answers,
     /// The receiver answers for what directories hold only if all of them
-    /// are there.
+    /// are there, except to a preview.
     others: Option<Answers>,
 }
 
@@ -160,12 +152,7 @@ impl Planner<'_> {
             .collect();
         let others: Vec<_> = mapped.others.iter().map(|plan| plan.dst.clone()).collect();
         let mut found = foreseen.directories.take(&directories)?;
-        let found_others = match &mut foreseen.others {
-            // A preview asks for all of them as directories.
-            _ if self.opts.dry_run => {
-                found.extend(foreseen.directories.take(&others)?);
-                None
-            }
+        let mut found_others = match &mut foreseen.others {
             Some(answers) => Some(answers.take(&others)?),
             // This batch has no answer either only if one of its own
             // directories is the reason.
@@ -176,6 +163,10 @@ impl Planner<'_> {
             }
             None => None,
         };
+        if self.opts.dry_run {
+            // As the reply to `batch_lookup` gives them.
+            found.extend(found_others.take()?);
+        }
         let response = Response::BatchPlan {
             directories: found,
             others: found_others,
@@ -187,77 +178,5 @@ impl Planner<'_> {
         );
         self.early_lookups.foreseen = Some(foreseen);
         Some((directories, others, response))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_source_is_listed_as_the_copy_places_it() {
-        let source = crate::test_support::tempdir().unwrap();
-        let at = |name: &str| source.path().join(name);
-        std::fs::create_dir_all(at("a/b")).unwrap();
-        for file in ["one", "a/two", "a/b/three"] {
-            std::fs::write(at(file), b"").unwrap();
-        }
-        std::os::unix::fs::symlink("one", at("link")).unwrap();
-        let listed = |base: &str, links, specials| {
-            let source = std::fs::File::open(source.path()).unwrap();
-            let names = list(source, base.as_bytes(), (links, specials))?;
-            let text = |paths: Vec<PathBytes>| {
-                let paths = paths
-                    .into_iter()
-                    .map(|path| String::from_utf8(path).unwrap());
-                paths.collect::<Vec<_>>().join(" ")
-            };
-            Some((text(names.directories), text(names.others)))
-        };
-        // A base can end with the separator, or be the directory itself.
-        for (base, before) in [("/to/dst", "/to/dst/"), ("/", "/"), ("", "")] {
-            let under = |names: &str| {
-                let names = names.split(' ').map(|name| format!("{before}{name}"));
-                names.collect::<Vec<_>>().join(" ")
-            };
-            let directories = format!("{base} {}", under("a a/b"));
-            assert_eq!(
-                listed(base, true, true),
-                Some((directories.clone(), under("a/b/three a/two link one")))
-            );
-            assert_eq!(
-                listed(base, false, true),
-                Some((directories, under("a/b/three a/two one")))
-            );
-        }
-        // Whether a special file is copied is for the planner to say.
-        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
-        assert!(listed("/to", true, true).is_none());
-        assert!(listed("/to", true, false).unwrap().1.ends_with("/to/one"));
-
-        // As many as may be asked about, and one more.
-        let fits = || listed("/to", true, false).is_some();
-        for index in 8..=ENTRIES {
-            std::fs::write(at(&format!("a/b/{index}")), b"").unwrap();
-        }
-        assert!(fits());
-        std::fs::write(at("last"), b"").unwrap();
-        assert!(!fits());
-        for index in 8..=ENTRIES {
-            std::fs::remove_file(at(&format!("a/b/{index}"))).unwrap();
-        }
-        // The same for directories.
-        for index in 3..DIRECTORIES {
-            std::fs::create_dir(at(&format!("a/{index}"))).unwrap();
-        }
-        assert!(fits());
-        std::fs::create_dir(at("a/last")).unwrap();
-        assert!(!fits());
-        std::fs::remove_dir(at("a/last")).unwrap();
-        // And fewer with long names.
-        for index in 0..PATH_BYTES / 200 {
-            std::fs::write(at(&format!("{index:0200}")), b"").unwrap();
-        }
-        assert!(!fits());
     }
 }

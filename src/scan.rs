@@ -153,6 +153,13 @@ enum ScanEvent {
 
 type ScanChunk = Vec<ScanEvent>;
 
+fn chunk_entries(chunk: &ScanChunk) -> impl Iterator<Item = &Entry> {
+    chunk.iter().filter_map(|event| match event {
+        ScanEvent::Entry(entry) => Some(entry),
+        _ => None,
+    })
+}
+
 /// `Reading::selects` for an entry of a directory that is open.
 type SelectsListed<'a> = dyn Fn(&RootDirectoryEntry, &Entry) -> Selected + Sync + 'a;
 
@@ -580,6 +587,8 @@ fn hold_chunk(
 /// The chunks of one scan. It is disconnected once that has ended.
 struct Incoming<'a> {
     rx: &'a Receiver<ScanChunk>,
+    /// Those that `Scans::peek` took already, which come first.
+    peeked: &'a mut VecDeque<ScanChunk>,
     /// How many entries the scan left out, once it has ended.
     ended: Option<u64>,
 }
@@ -597,7 +606,10 @@ impl Incoming<'_> {
         if self.ended.is_some() {
             return None;
         }
-        self.rx.recv().ok().map(|chunk| self.note(chunk))
+        let peeked = self.peeked.pop_front();
+        peeked
+            .or_else(|| self.rx.recv().ok())
+            .map(|chunk| self.note(chunk))
     }
 
     /// The next chunk if it has arrived, without waiting for it.
@@ -610,7 +622,10 @@ impl Incoming<'_> {
         if self.ended.is_some() {
             return Err(TryRecvError::Disconnected);
         }
-        self.rx.try_recv().map(|chunk| self.note(chunk))
+        let peeked = self.peeked.pop_front();
+        peeked
+            .map_or_else(|| self.rx.try_recv(), Ok)
+            .map(|chunk| self.note(chunk))
     }
 
     /// The next chunk for a first batch that already holds `FIRST_BATCH`
@@ -625,8 +640,9 @@ impl Incoming<'_> {
         if self.ended.is_some() {
             return Err(RecvTimeoutError::Disconnected);
         }
-        self.rx
-            .recv_timeout(remaining)
+        let peeked = self.peeked.pop_front();
+        peeked
+            .map_or_else(|| self.rx.recv_timeout(remaining), Ok)
             .map(|chunk| self.note(chunk))
     }
 }
@@ -641,7 +657,7 @@ impl Incoming<'_> {
 /// did not end.
 #[allow(clippy::too_many_arguments)]
 fn receive_scan(
-    rx: &Receiver<ScanChunk>,
+    (rx, peeked): (&Receiver<ScanChunk>, &mut VecDeque<ScanChunk>),
     limit: usize,
     scan_started: Instant,
     batch: &mut Vec<Entry>,
@@ -651,7 +667,11 @@ fn receive_scan(
     ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
     warn: &mut dyn FnMut(ScanWarning),
 ) -> Result<Option<u64>> {
-    let mut incoming = Incoming { rx, ended: None };
+    let mut incoming = Incoming {
+        rx,
+        peeked,
+        ended: None,
+    };
     let mut first_batch = true;
     let mut held = VecDeque::new();
     let mut held_batches = 0;
@@ -748,6 +768,8 @@ pub(crate) struct Scans {
     rx: Option<Receiver<ScanChunk>>,
     producer: Option<JoinHandle<()>>,
     batches: Batching,
+    /// Chunks taken by `peek` and not received yet.
+    peeked: VecDeque<ScanChunk>,
 }
 
 /// What a scan leaves out, and whether it is to give the paths.
@@ -792,7 +814,37 @@ impl Scans {
             producer: Some(scan.start(tx).context("start descriptor scan producer")?),
             rx: Some(rx),
             batches,
+            peeked: VecDeque::new(),
         })
+    }
+
+    /// Wait until the scan that is received next has ended, but not past
+    /// `until`, nor once it has found more than `most` entries. What it found
+    /// is received as if this had not been called.
+    fn peek(&mut self, most: usize, until: Instant) -> bool {
+        // Tests see what a scan finds however slow it is.
+        #[cfg(debug_assertions)]
+        let until = if std::env::var_os("SYQ_TEST_SCAN_AHEAD_WAIT").is_some() {
+            until + Duration::from_secs(60)
+        } else {
+            until
+        };
+        let mut entries = self.peeked_entries().count();
+        let ended = |chunk: &ScanChunk| matches!(chunk.last(), Some(ScanEvent::End(_)));
+        while !self.peeked.back().is_some_and(ended) {
+            let remaining = until.saturating_duration_since(Instant::now());
+            let rx = self.rx.as_ref().filter(|_| entries <= most);
+            let Some(Ok(chunk)) = rx.map(|rx| rx.recv_timeout(remaining)) else {
+                return false;
+            };
+            entries += chunk_entries(&chunk).count();
+            self.peeked.push_back(chunk);
+        }
+        entries <= most
+    }
+
+    fn peeked_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.peeked.iter().flat_map(chunk_entries)
     }
 
     /// Give what the next scan finds in order, after the entry of its `root`.
@@ -814,7 +866,10 @@ impl Scans {
         batch.extend(root);
         let mut ignored_batch = Vec::new();
         let left_out = receive_scan(
-            self.rx.as_ref().expect("the producer has not been stopped"),
+            (
+                self.rx.as_ref().expect("the producer has not been stopped"),
+                &mut self.peeked,
+            ),
             limit,
             Instant::now(),
             &mut batch,
@@ -883,7 +938,9 @@ impl NamedRoots {
         let scans = (!scans.is_empty()).then(|| {
             let rounds = (batches, Rounds::of(batches));
             let left_out = (ignore, report_ignored);
-            Scans::start(bases, scans, sources, left_out, rounds, false)
+            // A single one is received as `scan_descriptor_ahead` would be.
+            let ahead = scans.len() == 1;
+            Scans::start(bases, scans, sources, left_out, rounds, ahead)
         });
         Ok(Self {
             roots: entries,
@@ -905,6 +962,28 @@ impl NamedRoots {
             && self.roots.front().is_some_and(|((path, registered), _)| {
                 path == root && registered.as_ref() == source
             })
+    }
+
+    /// The next root and all that it holds, if that is known by `until` and
+    /// no more than `most` entries. `scan_next` gives it nonetheless.
+    pub fn peek(&mut self, most: usize, until: Instant) -> Option<Vec<&Entry>> {
+        let (_, Ok(root)) = self.roots.front()? else {
+            return None;
+        };
+        let scans = self.scans.as_mut()?;
+        let known = root.kind == crate::proto::Kind::Dir && scans.peek(most.checked_sub(1)?, until);
+        known.then(|| {
+            std::iter::once(root)
+                .chain(scans.peeked_entries())
+                .collect()
+        })
+    }
+
+    /// Receive batches of this kind from now on.
+    pub fn set_batches(&mut self, batches: Batching) {
+        if let Some(scans) = &mut self.scans {
+            scans.batches = batches;
+        }
     }
 
     /// Give what the next root holds.
@@ -1470,6 +1549,54 @@ mod tests {
         }
     }
 
+    /// What a scan has found can be looked at before it is received, which
+    /// changes nothing about that.
+    #[test]
+    fn a_scan_that_was_looked_into_is_received_as_a_whole() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let at = |name: &str| tree.path().join(name);
+        std::fs::create_dir_all(at("a/b")).unwrap();
+        for file in ["one", "left-out", "a/two", "a/b/three"] {
+            std::fs::write(at(file), b"").unwrap();
+        }
+        let ignore = ["left-out".to_owned()];
+        let far = Duration::from_secs(60);
+        for (most, wait, known) in [(6, far, true), (5, far, false), (5, Duration::ZERO, false)] {
+            let root = std::fs::File::open(tree.path()).unwrap();
+            let root = SourceScanRoot {
+                root: Arc::new(Root::from_directory(root).unwrap()),
+                relative: Vec::new(),
+                expected_leaf: None,
+            };
+            let named = vec![((b"tree".to_vec(), None), root)];
+            let mut scans = NamedRoots::look_up(named, (&ignore, false), Batching::Normal).unwrap();
+            let paths = |entries: &mut dyn Iterator<Item = &Entry>| {
+                let paths = entries.map(|entry| String::from_utf8(entry.path.clone()).unwrap());
+                paths.collect::<Vec<_>>()
+            };
+            // Each further look adds to what is known.
+            let peeked = (0..2).map(|_| {
+                let entries = scans.peek(most, Instant::now() + wait)?;
+                Some(paths(&mut entries.into_iter()))
+            });
+            let peeked: Vec<_> = peeked.collect();
+            let mut received = Vec::new();
+            let mut sink = |batch: Vec<Entry>| {
+                received.extend(paths(&mut batch.iter()));
+                Ok(())
+            };
+            let left_out = scans
+                .scan_next(&mut sink, None, &mut |_| Ok(()), &mut |warning| {
+                    panic!("{warning}")
+                })
+                .unwrap();
+            assert_eq!(left_out, 1);
+            assert_eq!(received, ["", "a", "one", "a/b", "a/two", "a/b/three"]);
+            let expected = known.then(|| received.clone());
+            assert_eq!(peeked, [expected.clone(), expected]);
+        }
+    }
+
     #[test]
     fn ignored_entries_preserve_sorted_order_with_and_without_type_hints() {
         let temp = crate::test_support::tempdir().unwrap();
@@ -1976,7 +2103,7 @@ mod tests {
         let mut ignored_batch = Vec::new();
         let mut sizes = Vec::new();
         receive_scan(
-            &rx,
+            (&rx, &mut VecDeque::new()),
             BATCH,
             Instant::now(),
             &mut batch,
@@ -2018,7 +2145,7 @@ mod tests {
         let mut ignored_batch = Vec::new();
         let mut sizes = Vec::new();
         receive_scan(
-            &rx,
+            (&rx, &mut VecDeque::new()),
             BATCH,
             Instant::now(),
             &mut batch,
@@ -2072,7 +2199,7 @@ mod tests {
         let mut batch = Vec::new();
         let mut ignored_batch = Vec::new();
         receive_scan(
-            &rx,
+            (&rx, &mut VecDeque::new()),
             BATCH,
             Instant::now(),
             &mut batch,
@@ -2145,7 +2272,7 @@ mod tests {
         let mut batch = Vec::new();
         let mut ignored_batch = Vec::new();
         receive_scan(
-            &rx,
+            (&rx, &mut VecDeque::new()),
             BATCH,
             Instant::now(),
             &mut batch,
@@ -2196,7 +2323,7 @@ mod tests {
         let mut batch = Vec::new();
         let mut ignored_batch = Vec::new();
         receive_scan(
-            &rx,
+            (&rx, &mut VecDeque::new()),
             BATCH,
             Instant::now(),
             &mut batch,

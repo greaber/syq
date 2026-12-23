@@ -2600,6 +2600,8 @@ pub(crate) struct PlannedNames {
     #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
     pub others: Vec<PathBytes>,
     pub strict_metadata: bool,
+    /// Look the others up even if a directory is missing.
+    pub preview: bool,
 }
 
 /// What `BatchPlan` says of them.

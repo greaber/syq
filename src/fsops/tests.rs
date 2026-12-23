@@ -12014,7 +12014,7 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
     fs::create_dir_all(path("full/sub")).unwrap();
     fs::write(path("full/file"), b"file").unwrap();
     fs::create_dir(path("empty")).unwrap();
-    let prepare = |root: &str, directories: &[&str], others: &[&str]| {
+    let prepare_for = |preview: bool, root: &str, directories: &[&str], others: &[&str]| {
         let named = |names: &[&str]| names.iter().map(|name| bytes(&path(name))).collect();
         let mut ops = FsOps::new();
         let response = ops.handle(&Request::PrepareDestination {
@@ -12027,6 +12027,7 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
                 directories: named(directories),
                 others: named(others),
                 strict_metadata: false,
+                preview,
             }),
         });
         let Response::DestinationPrepared(prepared) = response else {
@@ -12039,6 +12040,9 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
         };
         Some((kinds(found.directories), found.others.map(kinds)))
     };
+    let prepare = |root: &str, directories: &[&str], others: &[&str]| {
+        prepare_for(false, root, directories, others)
+    };
     let (directory, file) = (Some(Kind::Dir), Some(Kind::File));
     assert_eq!(
         prepare("full", &["full", "full/sub"], &["full/file", "full/none"]),
@@ -12048,6 +12052,11 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
     assert_eq!(
         prepare("full", &["full", "full/none"], &["full/file"]),
         Some((vec![directory, None], None))
+    );
+    // A preview creates none, so it asks for everything at once.
+    assert_eq!(
+        prepare_for(true, "full", &["full", "full/none"], &["full/file"]),
+        Some((vec![directory, None], Some(vec![file])))
     );
     // There is nothing in an empty one, and nothing to say about one that is
     // missing or about paths outside.
