@@ -30,33 +30,34 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 /// many bytes it found shared or shared itself. The kernel alone decides what
 /// is equal. After a difference, the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
+    // OCFS2 shares whole clusters, even if the range that the kernel compared
+    // ends inside one. The rest of that cluster would be replaced unseen. An
+    // overlay does not show whether its files are on OCFS2. So let each range
+    // end at a multiple of the largest cluster, or where a file ends.
     const FIRST: u64 = 1 << 20;
     const MAX_RANGE: u64 = 16 << 20;
-    let length = length.min(source.metadata()?.len());
+    let donor_length = source.metadata()?.len();
+    let length = length.min(donor_length);
     if length == 0 {
         return Ok(0);
     }
-    // OCFS2 shares whole clusters, even if the range that the kernel compared
-    // ends inside one. The rest of that cluster would be replaced unseen. An
-    // overlay does not show whether its files are on OCFS2.
     let filesystem = file_system_of(destination)?.magic();
-    if [
-        libc::OCFS2_SUPER_MAGIC as u32,
-        libc::OVERLAYFS_SUPER_MAGIC as u32,
-    ]
-    .contains(&filesystem)
-    {
+    if filesystem == libc::OCFS2_SUPER_MAGIC as u32 {
         return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
     }
     // See whether the kernel refuses these two files, for example because
     // they are on different filesystems, before anything is read for them.
     // No filesystem shares a single byte, so that is invalid at best. Btrfs
     // would first write out the start of a new file by itself. An empty range
-    // does not get that far.
-    let trial = u64::from(filesystem != BTRFS_SUPER_MAGIC);
-    match share_range(source, destination, trial, trial) {
-        Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => return Err(error),
-        _ => {}
+    // does not get that far. An overlay also says invalid if the filesystem
+    // below cannot share. There, read nothing ahead for the first comparison.
+    let overlay = filesystem == libc::OVERLAYFS_SUPER_MAGIC as u32;
+    if !overlay {
+        let trial = u64::from(filesystem != BTRFS_SUPER_MAGIC);
+        match share_range(source, destination, trial, trial) {
+            Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => return Err(error),
+            _ => {}
+        }
     }
     // Others may not say which device a place is on.
     let exact_places = [XFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC].contains(&filesystem);
@@ -81,8 +82,15 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
         // What is read past a difference is wasted, so start small. But each
         // call also waits until its part of a new file is on disk.
         let n = next.min(end - off);
-        read_ahead(source, off, n);
-        read_ahead(destination, off, n);
+        if off > 0 || !overlay {
+            read_ahead(source, off, n);
+            read_ahead(destination, off, n);
+        }
+        // If the donor's length changed, the last range may no longer end
+        // where a file does.
+        if off > 0 && off + n == length && source.metadata()?.len() != donor_length {
+            break;
+        }
         if let Some(bytes) = share_range(source, destination, off, n)? {
             off += bytes;
             shared += bytes;
