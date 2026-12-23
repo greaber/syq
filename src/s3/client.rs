@@ -227,7 +227,12 @@ impl Intercept for ObserveOutage {
             Some(429 | 503) => response.and_then(super::retry::server_delay),
             _ => None,
         };
-        super::tuning::attempted(status, wait.unwrap_or_default());
+        let wait = wait.unwrap_or_default();
+        super::tuning::attempted(status, wait);
+        // An answer that begins with 200 can end with an error.
+        let accepted = context.output_or_error().is_some_and(|r| r.is_ok());
+        let refused = matches!(status, Some(429 | 503)).then_some(wait);
+        super::tuning::Peers::attempted(accepted, refused);
         Ok(())
     }
     fn read_after_execution(

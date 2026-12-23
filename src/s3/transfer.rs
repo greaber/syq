@@ -2799,7 +2799,7 @@ impl Engine {
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
                 let completing = self.tuning.service_clock();
-                let answer = self
+                let complete = self
                     .client
                     .complete_multipart_upload()
                     .bucket(&self.options.bucket)
@@ -2813,7 +2813,11 @@ impl Engine {
                     .set_if_none_match(must_be_new.then(|| "*".into()))
                     .customize()
                     .config_override(super::client::long_response_timeouts())
-                    .send()
+                    .send();
+                let answer = self
+                    .tuning
+                    .completions
+                    .run(complete)
                     .await
                     .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;
