@@ -1,12 +1,63 @@
 //! Build identities shared by the wire handshake and managed helpers.
 
 use anyhow::{bail, Result};
+use std::sync::OnceLock;
+
+/// Build-time identity and helper-selection flags injected by `src/main.rs`.
+///
+/// Keeping these `env!()` lookups in the binary wrapper lets `libsyq.rlib`
+/// stay cacheable in `sccache` across commits whose Rust sources are unchanged
+/// while every built executable still carries its own exact build identity.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct BuildInfo {
+    pub build_identity: &'static str,
+    pub release_helpers: bool,
+    pub is_release_build: bool,
+}
+
+static BUILD_INFO: OnceLock<BuildInfo> = OnceLock::new();
+
+fn validate_build_info(info: BuildInfo) {
+    assert!(
+        !info.build_identity.is_empty(),
+        "syq build identity must not be empty"
+    );
+    assert!(
+        !info.is_release_build || info.release_helpers,
+        "official release builds must enable release helpers"
+    );
+}
+
+pub(crate) fn init(info: BuildInfo) {
+    validate_build_info(info);
+    BUILD_INFO
+        .set(info)
+        .expect("syq build info must be initialized only once");
+}
+
+fn info() -> BuildInfo {
+    #[cfg(test)]
+    {
+        *BUILD_INFO.get_or_init(|| BuildInfo {
+            build_identity: env!("SYQ_BUILD_IDENTITY"),
+            release_helpers: env!("SYQ_RELEASE_HELPERS") == "1",
+            is_release_build: env!("SYQ_IS_RELEASE_BUILD") == "1",
+        })
+    }
+    #[cfg(not(test))]
+    {
+        *BUILD_INFO
+            .get()
+            .expect("syq build info must be initialized before use")
+    }
+}
 
 /// Peer compatibility identity. Official builds and source builds explicitly
 /// choosing release helpers use the release tag. Other source builds include
 /// their revision. This is a compatibility claim, not proof of artifact origin.
-pub const fn build() -> &'static str {
-    env!("SYQ_BUILD_IDENTITY")
+pub fn build() -> &'static str {
+    info().build_identity
 }
 
 /// The version `--version` and the results stream report: a release's
@@ -52,9 +103,14 @@ pub fn require_release_helpers() -> Result<()> {
     )
 }
 
+/// Whether this binary was compiled with release-helper selection enabled.
+pub(crate) fn compiled_release_helpers() -> bool {
+    info().release_helpers
+}
+
 /// Helper origin is independent of whether this executable is a published build.
 pub(crate) fn uses_release_helpers() -> bool {
-    if env!("SYQ_RELEASE_HELPERS") == "1" || is_release_build() {
+    if compiled_release_helpers() || is_release_build() {
         return true;
     }
     #[cfg(any(test, debug_assertions))]
@@ -65,7 +121,7 @@ pub(crate) fn uses_release_helpers() -> bool {
 }
 
 pub(crate) fn is_release_build() -> bool {
-    if env!("SYQ_IS_RELEASE_BUILD") == "1" {
+    if info().is_release_build {
         return true;
     }
     #[cfg(any(test, debug_assertions))]
@@ -91,5 +147,25 @@ mod tests {
         } else {
             assert_eq!(version(), env!("CARGO_PKG_VERSION"));
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "syq build identity must not be empty")]
+    fn empty_build_identity_is_rejected() {
+        validate_build_info(BuildInfo {
+            build_identity: "",
+            release_helpers: false,
+            is_release_build: false,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "official release builds must enable release helpers")]
+    fn release_build_without_release_helpers_is_rejected() {
+        validate_build_info(BuildInfo {
+            build_identity: "v0.12.0",
+            release_helpers: false,
+            is_release_build: true,
+        });
     }
 }
