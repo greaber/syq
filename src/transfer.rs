@@ -316,6 +316,11 @@ struct LentControl {
     /// Whether it reaches the source instead of the destination.
     source: bool,
     conn: Mutex<Option<Box<dyn Conn>>>,
+    /// The request for the final metadata of the directories, which the worker
+    /// may send right behind its last files.
+    closing: Mutex<Option<Request>>,
+    /// The reply to it, and how many requests had been sent by then.
+    closed: Mutex<Option<(u64, Response)>>,
 }
 
 /// An automatic SSH plan can anticipate data in directories that the
@@ -436,11 +441,19 @@ impl SshChannels {
         self.worker_control(CONTROL_WORKER).is_some()
     }
 
-    fn lend_control(&self, worker: usize, source: bool, control: Box<dyn Conn>) {
+    fn lend_control(
+        &self,
+        worker: usize,
+        source: bool,
+        control: Box<dyn Conn>,
+        closing: Option<Request>,
+    ) {
         let lent = LentControl {
             worker,
             source,
             conn: Mutex::new(Some(control)),
+            closing: Mutex::new(closing),
+            closed: Default::default(),
         };
         assert!(self.lent_control.set(lent).is_ok(), "one plan lends it");
     }
@@ -4569,6 +4582,7 @@ fn run_transfer(
                         leaving_shared_login: false,
                         allowance_share: None,
                         lent: control.map(|lent| lent.source),
+                        closing: false,
                     };
                     worker.pair_connections();
                     #[cfg(debug_assertions)]

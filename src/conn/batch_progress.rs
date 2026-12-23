@@ -25,7 +25,7 @@ struct Active {
 
 /// The caller enters with no outstanding destination requests, other than
 /// ones whose reply is a plain `Ok`, and issues only PutSmallBatch until this
-/// scope ends. Dropping it retracts receipts the
+/// scope ends, or one `Apply` after the last of these. Dropping it retracts receipts the
 /// worker never consumed; consumed receipts keep the usual file retry rules.
 /// After a failed drain the connection must be discarded, as for other RPCs.
 pub(crate) struct BatchProgress(Arc<BatchReceipts>);
@@ -49,6 +49,10 @@ impl BatchReceipts {
         }
         let mut active = self.active.lock().unwrap();
         if let Some(active) = active.as_mut() {
+            // Its reply comes when none is pending.
+            if matches!(request, Request::Apply { .. }) {
+                return Ok(());
+            }
             let Request::PutSmallBatch(puts) = request else {
                 anyhow::bail!("only batch writes are valid while batch progress is active");
             };

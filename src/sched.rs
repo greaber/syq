@@ -2562,6 +2562,21 @@ impl Sched {
         self.inner.lock().unwrap().failed.contains(&idx)
     }
 
+    /// Whether no work is left but what the workers have now. Files of it can
+    /// still come back, as those whose source changed.
+    pub fn all_handed_out(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.scan_done
+            && !g.abort
+            && g.finishing == 0
+            && g.patching == 0
+            && g.inflight.is_empty()
+            && g.files.is_empty()
+            && g.ranges.is_empty()
+            && g.finishes.is_empty()
+            && g.patches.is_empty()
+    }
+
     /// All work handed out and finished (what makes `next` return Exit).
     pub fn finished(&self) -> bool {
         self.inner.lock().unwrap().finished()

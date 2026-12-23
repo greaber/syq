@@ -965,6 +965,17 @@ impl Worker {
                 // that has arrived, as an in-process source's has, so that
                 // the data it holds moves on at once; otherwise wait for the
                 // reply whose request went out first.
+                if unissued.is_empty()
+                    && waiting.is_empty()
+                    && source.is_empty()
+                    && known.is_empty()
+                    && !destination.is_empty()
+                    && destination
+                        .iter()
+                        .all(|(_, stage, _)| matches!(stage, Stage::Patch))
+                {
+                    self.close_behind_files()?;
+                }
                 let arrived = if destination.is_empty() {
                     None
                 } else {
@@ -1047,7 +1058,8 @@ impl Worker {
             Ok(())
         };
         let source_end = drain(&mut self.src, source, &mut groups, &mut outcomes);
-        let destination_end = drain(&mut self.dst, destination, &mut groups, &mut outcomes);
+        let destination_end = drain(&mut self.dst, destination, &mut groups, &mut outcomes)
+            .and_then(|()| self.take_closing_reply());
         // The files the drained replies kept or published are complete too.
         let settled = self.complete_settled(batch, 0..batch.len(), &mut outcomes);
         let result = result.and(source_end).and(destination_end).and(settled);
