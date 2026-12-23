@@ -2602,11 +2602,21 @@ pub(crate) struct PlannedNames {
     /// miss the others if a directory is missing.
     pub preview: bool,
     /// The size and modification time of the source of each of the others
-    /// that is a file, for a copy that compares the blocks of those that
-    /// differ in either. Otherwise empty.
+    /// that is a file, if `hashing` those that differ. Otherwise empty.
     pub files: Vec<Option<(u64, i64, u32)>>,
+    pub hashing: Option<HashingAhead>,
+}
+
+/// How a receiver hashes files before the sender asks for it, for a copy that
+/// compares their blocks before it replaces them.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashingAhead {
     /// The size of these blocks (`HashExistingBatch`).
-    pub hash_block: u64,
+    pub block: u64,
+    /// The copy keeps files that are newer than their source.
+    pub keeps_newer: bool,
+    /// The most time to spend on it: its reply waits for this.
+    pub most: std::time::Duration,
 }
 
 /// What `BatchPlan` says of them, and what `HashExistingBatch` would say of

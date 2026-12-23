@@ -12084,7 +12084,8 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
     let block = MIN_HASH_BLOCK_BYTES;
     let large = leases::LEASE_MIN_BYTES;
     // The size of each file, and what its source is like: longer, later, both
-    // or neither. The last one has no file here.
+    // or neither. One that is copied whole for its size is not read. The last
+    // one has no file here.
     let files = [
         ("same", 100, 0, 0),
         ("later", 3 * block, 0, 1),
@@ -12094,9 +12095,14 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
         ("grows large", 100, large, 1),
         ("missing", 100, 0, 1),
     ];
+    let hashing = HashingAhead {
+        block,
+        keeps_newer: false,
+        most: std::time::Duration::from_secs(60),
+    };
     let mut names = PlannedNames {
         directories: vec![bytes(tree.path())],
-        hash_block: block,
+        hashing: Some(hashing),
         ..Default::default()
     };
     for (index, (name, size, longer, later)) in files.into_iter().enumerate() {
@@ -12130,7 +12136,7 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
     };
     let (found, mut ops) = prepare(&names);
     let hashed: Vec<_> = found.hashes.iter().map(|(index, _)| *index).collect();
-    assert_eq!(hashed, [1, 2, 3]);
+    assert_eq!(hashed, [1, 2]);
     let asked = ops.handle(&Request::HashExistingBatch {
         block,
         files: hashed
@@ -12152,21 +12158,37 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
     assert_eq!(format!("{ahead:?}"), format!("{asked:?}"));
     assert_eq!(ahead[0].hashes.len(), 3);
 
-    // Without knowing what the sources are like, none is.
     names.files.clear();
-    assert!(prepare(&names).0.hashes.is_empty());
     names.others.clear();
-    for index in 0..HASHED_AHEAD_FILES + 5 {
+    for index in 0..=HASHED_AHEAD_FILES {
         let file = path(&format!("many-{index}"));
         fs::write(&file, b"old").unwrap();
         names.others.push(bytes(&file));
-        names.files.push(Some((4, 0, 0)));
+        names.files.push(Some((3, 0, 0)));
     }
-    assert_eq!(prepare(&names).0.hashes.len(), HASHED_AHEAD_FILES);
+    let hashed = |names: &PlannedNames| prepare(names).0.hashes.len();
+    // None of too many, as a worker would still have to ask.
+    assert_eq!(hashed(&names), 0);
+    names.files[0] = None;
+    assert_eq!(hashed(&names), HASHED_AHEAD_FILES);
     // The bytes to read are limited too.
-    let size = HASHED_AHEAD_BYTES / 6 + 1;
-    names.files.fill(Some((size, 0, 0)));
-    assert_eq!(prepare(&names).0.hashes.len(), 5);
+    let size = HASHED_AHEAD_BYTES / 6;
+    names.files.fill(None);
+    names.files[..6].fill(Some((size, 0, 0)));
+    assert_eq!(hashed(&names), 6);
+    names.files[6] = Some((size, 0, 0));
+    assert_eq!(hashed(&names), 0);
+    // So is the time.
+    names.files[6] = None;
+    names.hashing.as_mut().unwrap().most = std::time::Duration::ZERO;
+    assert!(hashed(&names) < 6);
+    // These files are newer than their sources.
+    names.hashing = Some(HashingAhead {
+        keeps_newer: true,
+        ..hashing
+    });
+    names.files[0] = Some((size, i64::MAX, 0));
+    assert_eq!(hashed(&names), 1);
 }
 
 #[test]

@@ -864,7 +864,7 @@ impl Worker {
         type Pending = std::collections::VecDeque<(usize, Stage, std::time::Instant)>;
         let mut source = Pending::new();
         let mut destination = Pending::new();
-        // Groups whose hashes came along with the preparation of the
+        // Files whose hashes came along with the preparation of the
         // destination (`HashedAhead`): replies that wait for nothing.
         let mut known = std::collections::VecDeque::new();
         let result = (|| -> Result<()> {
@@ -904,16 +904,20 @@ impl Worker {
                     source.push_back((group, Stage::Read, std::time::Instant::now()));
                 }
                 while in_flight < window && !self.retires() && !self.sched.is_aborted() {
-                    let Some(files) = unissued.pop_front() else {
+                    let Some(mut files) = unissued.pop_front() else {
                         break;
                     };
-                    if let Some(hashes) = self.opts.hashed_ahead.take(&jobs, &files) {
-                        known.push_back((groups.len(), Response::ExistingHashes(hashes)));
+                    let ahead = self.opts.hashed_ahead.take(&jobs, &mut files);
+                    if let Some((hashed, replies)) = ahead {
+                        known.push_back((groups.len(), Response::ExistingHashes(replies)));
                         groups.push(Group {
-                            files,
+                            files: hashed,
                             ..Default::default()
                         });
                         in_flight += 1;
+                        if !files.is_empty() {
+                            unissued.push_front(files);
+                        }
                         continue;
                     }
                     let existing = files
@@ -960,17 +964,16 @@ impl Worker {
                 // in-process source's has, so that the data it holds moves
                 // on at once; otherwise wait for the reply whose request went
                 // out first.
-                let known = known.pop_front();
-                let arrived = if destination.is_empty() || known.is_some() {
+                let arrived = if destination.is_empty() {
                     None
                 } else {
                     self.arrived_reply()?
                 };
-                let (group, stage, response) = if let Some((group, response)) = known {
-                    (group, Stage::Hash, response)
-                } else if let Some(response) = arrived {
+                let (group, stage, response) = if let Some(response) = arrived {
                     let (group, stage, _) = destination.pop_front().expect("pending reply");
                     (group, stage, response)
+                } else if let Some((group, response)) = known.pop_front() {
+                    (group, Stage::Hash, response)
                 } else {
                     let from_source = match (source.front(), destination.front()) {
                         (Some(_), Some(_)) if self.src.reply_ready() => true,

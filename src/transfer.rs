@@ -5136,7 +5136,9 @@ fn run_transfer(
         let hashes_differing = !opts.dry_run
             && opts.reuses_blocks()
             && !opts.inplace
-            && !opts.checksum
+            && opts.trusts_size_and_time()
+            && !opts.ignore_existing
+            && !opts.tuning.force_ranges()
             && opts.flags & flags::TIMES != 0
             && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
             && matches!(
@@ -5154,6 +5156,7 @@ fn run_transfer(
                 specials: opts.devices,
                 compress: args.compress,
                 hash_block: hashes_differing.then(|| small_compare::patch_block(&opts)),
+                keeps_newer: opts.update,
             },
         )?;
         names.strict_metadata = looks_up_strictly(&opts);

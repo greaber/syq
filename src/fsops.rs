@@ -182,7 +182,8 @@ impl Drop for StageScope {
 }
 
 /// The most files, and bytes of their sources, that are hashed before the
-/// sender asks for it (`FsOps::hash_differing`).
+/// sender asks for it (`FsOps::hash_differing`). With more, the workers would
+/// still have to wait for the others.
 const HASHED_AHEAD_FILES: usize = 64;
 const HASHED_AHEAD_BYTES: u64 = 4 << 20;
 
@@ -1454,37 +1455,57 @@ impl FsOps {
         if std::env::var_os("SYQ_TEST_SMALL_HASHED_READY_FILE").is_some() {
             return Vec::new();
         }
-        let mut hashes = Vec::new();
-        let mut room = HASHED_AHEAD_BYTES;
-        let mut buffer = Vec::new();
+        let Some(hashing) = names.hashing else {
+            return Vec::new();
+        };
         let files = paths.iter().zip(&names.files).zip(found).enumerate();
-        for (index, ((path, source), found)) in files {
-            let (Some((size, mtime, nsec)), Some(found)) = (*source, found) else {
-                continue;
-            };
-            let same = found.size == size
-                && found.mtime == mtime
-                && destination_fraction_matches(nsec, found.mtime_nsec);
-            // Comparing a larger one may take a lease, which belongs to the
-            // connection and the batch of a request.
-            let large = size.max(found.size) >= leases::LEASE_MIN_BYTES;
-            if found.kind != Kind::File || same || large {
-                continue;
-            }
-            if hashes.len() == HASHED_AHEAD_FILES || size > room {
-                break;
-            }
-            room -= size;
-            let read = ExistingRead {
-                path: path.clone(),
-                len: size,
-                condition: TargetCondition::Matches {
+        let reads: Vec<_> = files
+            .filter_map(|(index, ((path, source), found))| {
+                let (Some((size, mtime, nsec)), Some(found)) = (*source, found) else {
+                    return None;
+                };
+                let same = found.size == size
+                    && found.mtime == mtime
+                    && destination_fraction_matches(nsec, found.mtime_nsec);
+                let kept =
+                    same || hashing.keeps_newer && (found.mtime, found.mtime_nsec) > (mtime, nsec);
+                // It holds none of the source's only block (`compares_first`).
+                let whole = found.size != size && size <= hashing.block;
+                // Comparing a larger one may take a lease, which belongs to
+                // the connection and the batch of a request.
+                let large = size.max(found.size) >= leases::LEASE_MIN_BYTES;
+                if found.kind != Kind::File || kept || whole || large {
+                    return None;
+                }
+                let condition = TargetCondition::Matches {
                     dev: found.dev,
                     ino: found.ino,
-                },
-            };
-            if let Ok(hashed) = self.hash_existing(names.hash_block, &read, &mut buffer, false) {
-                hashes.push((index as u32, hashed));
+                };
+                let read = ExistingRead {
+                    path: path.clone(),
+                    len: size,
+                    condition,
+                };
+                Some((index as u32, read))
+            })
+            .collect();
+        let bytes: u64 = reads.iter().map(|(_, read)| read.len).sum();
+        if reads.len() > HASHED_AHEAD_FILES || bytes > HASHED_AHEAD_BYTES {
+            return Vec::new();
+        }
+        let began = std::time::Instant::now();
+        let mut buffer = Vec::new();
+        let mut hashes = Vec::new();
+        for (done, (index, read)) in reads.iter().enumerate() {
+            // Several workers read slow storage faster than this. Give up
+            // soon if it will take too long at this pace.
+            let spent = began.elapsed();
+            let slow = spent * reads.len() as u32 > hashing.most * done as u32;
+            if spent > hashing.most || spent > hashing.most / 4 && slow {
+                break;
+            }
+            if let Ok(hashed) = self.hash_existing(hashing.block, read, &mut buffer, false) {
+                hashes.push((*index, hashed));
             }
         }
         hashes

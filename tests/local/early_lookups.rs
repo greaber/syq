@@ -1181,7 +1181,8 @@ fn differing_files_are_hashed_as_the_destination_is_prepared() {
     assert_eq!(run(&[], &[]), (0, 0));
 
     // One block of a file that keeps its size, another size, the same
-    // contents with another time, and a new file.
+    // contents with another time, and a new file. The second one is copied
+    // whole, so nothing reads it.
     let change = |seed: u64| {
         let mut medium = medium.clone();
         medium[300 << 10..][..100].copy_from_slice(&prng(100, seed));
@@ -1197,10 +1198,14 @@ fn differing_files_are_hashed_as_the_destination_is_prepared() {
     let kept = fs::metadata(t.path("dst/f00004")).unwrap().ino();
     let (groups, hashed) = run(&[], &[]);
     assert!(groups > 0);
-    assert_eq!(hashed, 3);
+    assert_eq!(hashed, 2);
     // It holds the same, so it stays, with its own time: it is compared again.
     assert_eq!(fs::metadata(t.path("dst/f00004")).unwrap().ino(), kept);
     assert_eq!(run(&[], &[]), (1, 1));
+    // Next to it one that is large here, which waits for the request of a
+    // worker: still, each is hashed once.
+    fs::write(t.path("dst/sub/moved"), &large[..1 << 20]).unwrap();
+    assert_eq!(run(&[], &[]), (1, 2));
 
     // A large one is compared as before, and so are copies that compare in
     // another way.
@@ -1212,7 +1217,12 @@ fn differing_files_are_hashed_as_the_destination_is_prepared() {
     fs::copy(t.path("src/f00004"), t.path("dst/f00004")).unwrap();
     set_mtime(&t.path("dst/f00004"), 1_500_000_001);
     assert_eq!(run(&[], &[]).0, 0);
-    for options in [["--compare=hash"], ["--in-place=update"]] {
+    for options in [
+        ["--compare=hash"],
+        ["--in-place=update"],
+        ["--transfer-strategy=whole-file"],
+        ["--performance-tuning=copy-path=ranges"],
+    ] {
         change(options[0].len() as u64);
         assert_eq!(run(&options, &[]).0, 0, "{options:?}");
     }
