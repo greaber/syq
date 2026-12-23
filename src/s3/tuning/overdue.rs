@@ -93,7 +93,9 @@ pub(super) struct Overdue {
     rate: f64,
     share: f64,
     best: f64,
+    /// The most that have been in flight, in all and since the `trail` begins.
     busiest: usize,
+    peak: usize,
     /// Seconds until the rest of the copy is done at that rate.
     end: f64,
 }
@@ -292,32 +294,39 @@ fn median(of: &VecDeque<f64>) -> Option<f64> {
 impl Overdue {
     /// Forget the last batch, except for the requests it left in flight.
     pub fn restart(&mut self) {
-        let moving = std::mem::take(&mut self.moving);
         *self = Self {
-            busiest: moving.len(),
-            moving,
+            moving: std::mem::take(&mut self.moving),
             watched: self.watched,
             ..Self::default()
         };
+        self.begin();
+        self.busiest = self.peak;
     }
-    /// The attempt `moving` starts. If it is the first one, or the first after a while,
-    /// what moves counts from now on. On a busy machine, most may be done before anything
-    /// looks at them.
+    /// What moves counts from now on. On a busy machine, most requests may be done before
+    /// anything looks at them.
+    fn begin(&mut self) {
+        let at = Instant::now();
+        let began = *self.began.get_or_insert(at);
+        let now = at.saturating_duration_since(began).as_secs_f64();
+        let moving = self.moving.iter().map(|moving| moving.progress().bytes);
+        let total = self.moved + moving.sum::<u64>();
+        self.trail.0 = VecDeque::from([Mark {
+            took: now,
+            bytes: total,
+            now,
+            total,
+        }]);
+        self.peak = self.moving.len();
+    }
+    /// The attempt `moving` starts.
     fn starts(&mut self, moving: Arc<Moving>) {
         if !self.watched {
-            let at = Instant::now();
-            let began = *self.began.get_or_insert(at);
-            let now = at.saturating_duration_since(began).as_secs_f64();
-            let total = self.moved;
-            self.trail.0 = VecDeque::from([Mark {
-                took: now,
-                bytes: total,
-                now,
-                total,
-            }]);
+            // It is the first one, or the first after a while.
+            self.begin();
         }
         self.moving.push(moving);
-        self.busiest = self.busiest.max(self.moving.len());
+        self.peak = self.peak.max(self.moving.len());
+        self.busiest = self.busiest.max(self.peak);
     }
     /// The attempt `moving` has ended, and moved all at `speed` if it succeeded.
     fn ended(&mut self, moving: &Arc<Moving>, speed: Option<f64>) {
@@ -372,7 +381,7 @@ impl Overdue {
             if rate > self.best / 4.0 {
                 self.rate = rate;
                 // Unless enough of them were in flight, it is that of earlier ones too.
-                self.share = rate / if busy { flight } else { self.busiest } as f64;
+                self.share = rate / if busy { flight } else { self.peak } as f64;
             }
         }
         if self.rate == 0.0 {

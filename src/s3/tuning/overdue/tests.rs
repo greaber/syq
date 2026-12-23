@@ -150,6 +150,26 @@ async fn what_moves_before_the_first_look_counts() {
     }
 }
 
+/// How many were in flight before a pause says nothing about how fast one is after it.
+#[tokio::test(start_paused = true)]
+async fn one_that_is_stuck_after_a_pause_goes_again() {
+    let mut copy = Fixture::new(16, 17 * 8 * MIB);
+    for i in 0..16 {
+        copy.send(true, 8 * MIB, 0).await;
+        copy.requests[i].attempt.moved(8 << 20);
+    }
+    tokio::time::sleep(Duration::from_millis(125)).await;
+    for Request { attempt, .. } in copy.requests.drain(..) {
+        attempt.succeeded();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    copy.send(true, 8 * MIB, 0).await;
+    copy.requests[0].attempt.moved(1 << 20);
+    copy.left.store(8 * MIB, Relaxed);
+    copy.run(2.0).await;
+    assert_eq!(copy.overdue(), [0]);
+}
+
 /// What the others moved is no measure for one alone.
 #[tokio::test(start_paused = true)]
 async fn the_last_request_stays_if_it_is_as_fast_as_each_of_the_others() {
@@ -165,26 +185,47 @@ async fn the_last_request_stays_if_it_is_as_fast_as_each_of_the_others() {
     assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
 }
 
-/// Requests of the last batch count for the most that were in flight.
+/// A new batch may start while requests of the last one are still in flight, or before
+/// anything has noticed that they are done. The others may be done at once then.
 #[tokio::test(start_paused = true)]
-async fn one_that_is_stuck_since_the_last_batch_goes_again() {
-    for upload in [false, true] {
+async fn what_moves_since_a_new_batch_counts() {
+    for (upload, left) in [(false, 12), (true, 12), (false, 0), (true, 0)] {
         let mut copy = Fixture::new(16, 1 << 40);
         for i in 0..12 {
             let speed = if i == 0 { 0 } else { 64 * MIB };
             copy.send(upload, 64 * MIB, speed).await;
         }
         copy.run(0.1).await;
+        copy.requests.truncate(left);
         copy.budget.configure(16, 256, false);
         copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
-        // It only begins to move, and the others are done soon.
-        copy.requests[0].speed = MIB;
-        copy.run(0.1).await;
+        for _ in left..12 {
+            copy.send(upload, 64 * MIB, 0).await;
+        }
+        for request in &copy.requests[1..] {
+            request.attempt.moved(32 << 20);
+        }
         copy.requests.truncate(1);
+        copy.requests[0].speed = MIB;
         copy.left.store(64 * MIB, Relaxed);
         copy.run(2.0).await;
-        assert_eq!(copy.overdue(), [0], "{upload}");
+        assert_eq!(copy.overdue(), [0], "{upload} {left}");
     }
+}
+
+/// What requests moved before a new batch does not count as if they had since.
+#[tokio::test(start_paused = true)]
+async fn what_moved_before_a_new_batch_does_not_count() {
+    let mut copy = Fixture::new(16, 1 << 40);
+    for _ in 0..12 {
+        copy.send(false, 256 * MIB, 64 * MIB).await;
+    }
+    copy.run(2.0).await;
+    copy.budget.configure(16, 256, false);
+    copy.left.store(12 * 128 * MIB, Relaxed);
+    copy.requests[0].speed = 0;
+    copy.run(1.2).await;
+    assert_eq!(copy.overdue(), [0]);
 }
 
 /// Neither a request that the service has not answered yet, nor one that has
