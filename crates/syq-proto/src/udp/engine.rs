@@ -535,54 +535,111 @@ mod tests {
         assert_eq!(server.receive(2, 2, &mut packet), Received::Ignored);
     }
 
-    /// Pass packets between a client and a server until `until`, each taking
-    /// ten milliseconds. What the server sends is lost while `lost` says so.
-    fn pass(engines: &mut [Engine; 2], clock: &mut Time, until: Time, lost: impl Fn(Time) -> bool) {
-        let mut under_way = std::collections::VecDeque::new();
-        let mut out = Vec::new();
-        while *clock < until {
-            for end in 0..2 {
-                while engines[end].transmit(*clock, &mut out).is_some() {
-                    for datagram in out.chunks(engines[end].sent_segment()) {
-                        if end == 0 || !lost(*clock) {
-                            let at = *clock + 10 * MILLISECOND;
-                            under_way.push_back((at, 1 - end, datagram.to_vec()));
+    const SECOND: Time = 1000 * MILLISECOND;
+
+    /// A client and a server, and the packets under way between them.
+    struct Ends {
+        engines: [Engine; 2],
+        now: Time,
+        under_way: std::collections::BinaryHeap<(std::cmp::Reverse<Time>, usize, Vec<u8>)>,
+    }
+
+    impl Ends {
+        fn new(round_trip: Time) -> Self {
+            let engine = |side| Engine::new(side, &[3; 32], 0, Some(round_trip), SMALL_SEGMENT);
+            Self {
+                engines: [Side::Client, Side::Server].map(engine),
+                now: 0,
+                under_way: Default::default(),
+            }
+        }
+
+        fn write(&mut self, end: usize, slot: usize, bytes: usize) {
+            self.engines[end].connection(slot).write(vec![1; bytes]);
+        }
+
+        /// Pass packets for `time`. Those of a connection take `delay` of its
+        /// id. What the server sends is lost while `lost` says so.
+        fn run(&mut self, time: Time, delay: fn(u32) -> Time, lost: impl Fn(Time) -> bool) {
+            let until = self.now + time;
+            let mut out = Vec::new();
+            while self.now < until {
+                for end in 0..2 {
+                    while self.engines[end].transmit(self.now, &mut out).is_some() {
+                        for datagram in out.chunks(self.engines[end].sent_segment()) {
+                            let id = packet::header(datagram).unwrap().0;
+                            if end == 0 || !lost(self.now) {
+                                let at = std::cmp::Reverse(self.now + delay(id));
+                                self.under_way.push((at, 1 - end, datagram.to_vec()));
+                            }
                         }
                     }
                 }
-            }
-            *clock += MILLISECOND;
-            while under_way.front().is_some_and(|next| next.0 <= *clock) {
-                let (_, end, mut datagram) = under_way.pop_front().unwrap();
-                engines[end].receive(*clock, *clock, &mut datagram);
+                self.now += MILLISECOND;
+                while self
+                    .under_way
+                    .peek()
+                    .is_some_and(|next| next.0 .0 <= self.now)
+                {
+                    let (_, end, mut datagram) = self.under_way.pop().unwrap();
+                    self.engines[end].receive(self.now, self.now, &mut datagram);
+                }
+                // Readers keep up.
+                for slot in 0..self.engines[1].connections.len() {
+                    let connection = self.engines[1].connection(slot);
+                    while connection.take().is_some() {}
+                    connection.read_to(self.now, connection.taken());
+                }
             }
         }
     }
 
     #[test]
     fn an_idle_time_does_not_count_as_waiting_for_an_answer() {
-        const SECOND: Time = 1000 * MILLISECOND;
-        let trip = Some(20 * MILLISECOND);
-        let mut engines = [Side::Client, Side::Server]
-            .map(|side| Engine::new(side, &[3; 32], 0, trip, SMALL_SEGMENT));
-        let mut clock = 0;
-        engines[0].open(0, 7);
-        engines[0].connection(0).write(b"question".to_vec());
-        pass(&mut engines, &mut clock, SECOND / 10, |_| false);
+        let mut ends = Ends::new(20 * MILLISECOND);
+        let delay = |_| 10 * MILLISECOND;
+        ends.engines[0].open(0, 7);
+        ends.write(0, 0, 8);
+        ends.run(SECOND / 10, delay, |_| false);
         // The answer is lost, and one repeat of it arrives.
-        engines[1].connection(0).write(b"answer".to_vec());
-        let lost = clock + 5 * MILLISECOND;
-        pass(&mut engines, &mut clock, SECOND, |now| now < lost);
+        ends.write(1, 0, 6);
+        let lost = ends.now + 5 * MILLISECOND;
+        ends.run(SECOND, delay, |now| now < lost);
         // A long time later, the next one is lost for a second.
-        pass(&mut engines, &mut clock, 45 * SECOND, |_| false);
-        engines[1].connection(0).write(b"answer".to_vec());
-        pass(&mut engines, &mut clock, 46 * SECOND, |_| true);
-        assert!(engines[1].take_failed().is_empty());
-        pass(&mut engines, &mut clock, 48 * SECOND, |_| false);
-        assert!(engines[1].connection(0).all_acknowledged());
+        ends.run(45 * SECOND, delay, |_| false);
+        ends.write(1, 0, 6);
+        ends.run(SECOND, delay, |_| true);
+        assert!(ends.engines[1].take_failed().is_empty());
+        ends.run(2 * SECOND, delay, |_| false);
+        assert!(ends.engines[1].connection(0).all_acknowledged());
         // But one that stays unanswered fails, as the client is still heard.
-        engines[1].connection(0).write(b"answer".to_vec());
-        pass(&mut engines, &mut clock, 85 * SECOND, |_| true);
-        assert!(!engines[1].take_failed().is_empty());
+        ends.write(1, 0, 6);
+        ends.run(40 * SECOND, delay, |_| true);
+        assert!(!ends.engines[1].take_failed().is_empty());
+    }
+
+    #[test]
+    fn answers_that_always_come_a_little_late_count() {
+        // Both connections share an idea of the round trip, which fits the
+        // busy one.
+        let mut ends = Ends::new(550 * MILLISECOND);
+        let delay = |id| if id == 7 { 275 } else { 290 } * MILLISECOND;
+        for (slot, id) in [(0, 7), (1, 8)] {
+            ends.engines[0].open(0, id);
+            ends.write(0, slot, 8);
+        }
+        let busy = |ends: &mut Ends, seconds: Time, lost: bool| {
+            for _ in 0..100 * seconds {
+                ends.write(0, 0, 20_000);
+                ends.run(10 * MILLISECOND, delay, |_| lost);
+            }
+        };
+        busy(&mut ends, 5, false);
+        // Nothing comes back for a while. The other connection only asks
+        // whether the server is there.
+        busy(&mut ends, 9, true);
+        ends.write(0, 1, 5000);
+        busy(&mut ends, 10, false);
+        assert!(ends.engines[0].connection(1).all_acknowledged());
     }
 }

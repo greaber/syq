@@ -531,6 +531,10 @@ impl Connection {
             });
             let mut mistaken = 0;
             self.lost.remove(start, end, |from, to| {
+                // Late, but an answer. Over a path that takes longer than it
+                // did, every one may come after `hold_back` has given up on
+                // the question.
+                answered = true;
                 for number in from..to {
                     let packet = settle(number);
                     path.arrived_after_all(&packet.stamp, packet.size);
