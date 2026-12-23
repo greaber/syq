@@ -40,11 +40,18 @@ pub(super) fn spelling(name: &[u8]) -> Option<PathBytes> {
     if !decomposed.chars().all(clear) {
         return None;
     }
+    // For HFS+ the old Georgian capitals are those of the letters in use
+    // today. Unicode has other small letters for them, and other capitals.
+    let georgian = |letter: char| match letter {
+        '\u{2d00}'..='\u{2d2d}' => char::from_u32(letter as u32 - 0x2d00 + 0x10d0),
+        _ => Some(letter),
+    };
     let folded = decomposed
         .chars()
         .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase);
+        .flat_map(char::to_lowercase)
+        .filter_map(georgian);
     // These two are letters, but left out by those that ignore characters.
     let filler = |letter: char| matches!(letter, '\u{115f}' | '\u{1160}');
     let kept =
@@ -79,6 +86,8 @@ mod tests {
             &["\u{1fb3}", "\u{1fbc}", "\u{3b1}\u{3b9}", "\u{391}\u{345}"],
             &["\u{13a0}", "\u{ab70}"],
             &["\u{10400}", "\u{10428}"],
+            &["\u{10a0}", "\u{2d00}", "\u{10d0}", "\u{1c90}"],
+            &["\u{10cd}", "\u{2d2d}", "\u{10fd}", "\u{1cbd}"],
             // Signs that are a letter, and other forms of one.
             &["\u{212b}", "\u{c5}", "a\u{30a}"],
             &["\u{212a}\u{2126}", "k\u{3c9}"],
