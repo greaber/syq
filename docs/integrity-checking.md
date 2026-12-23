@@ -49,13 +49,13 @@ syq compares the local file with the stored hash, if the object has one,
 instead of copying it. For an object without one, it uses a full-object
 checksum that S3 reports, and copies the file again if there is none. With
 `--compare hash`, it compares every file whose size matches, downloading any
-object without a stored BLAKE3 hash. That takes as many requests and about as
-much memory as copying the object, up to a few hundred megabytes, and counts
-toward a [bandwidth limit](resource-limits.md#bandwidth). Naming another
-digest uses the stored hash only when its algorithm matches. In these copies,
-digest comparisons and `--if-exists=error-if-different` never rely on
-checksums S3 reports, because an S3-compatible service need not have checked
-them against the data.
+object without a stored BLAKE3 hash. For large objects, that can take hundreds
+of requests and a few hundred megabytes of memory. It counts toward a
+[bandwidth limit](resource-limits.md#bandwidth). Naming another digest uses
+the stored hash only when its algorithm matches. In these copies, digest
+comparisons and `--if-exists=error-if-different` never rely on checksums S3
+reports, because an S3-compatible service need not have checked them against
+the data.
 
 ## Payload checks
 

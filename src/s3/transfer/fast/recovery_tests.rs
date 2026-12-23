@@ -1423,7 +1423,7 @@ async fn a_comparison_hashes_the_ranges_of_a_large_object() {
         engine.tuning.observe_control(Duration::from_millis(20));
         engine.tuning.configure(12, 64, false);
         // Requests of the copy would go again at once if they were slow.
-        engine.tuning.follow_requests(|| 0);
+        engine.tuning.follow_requests(|| (0, 0));
         let progress = engine.progress.clone();
         progress.bytes_total.store(bytes.len() as u64, Relaxed);
         let object = Object {
