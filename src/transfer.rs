@@ -34,6 +34,7 @@ use std::sync::Mutex;
 
 mod comparing;
 mod diagnostics;
+mod digests;
 mod directory_stream;
 mod dry_run;
 #[cfg(test)]

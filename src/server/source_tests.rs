@@ -452,6 +452,7 @@ fn tree_reads_require_an_ordinary_control() {
             where_expression: None,
             expression_now: 0,
             digest: Some(crate::hashing::HashAlgorithm::Sha256),
+            on_request: None,
         })
     };
     let policy = source_policy(dir.path());
@@ -463,11 +464,18 @@ fn tree_reads_require_an_ordinary_control() {
     assert!(
         matches!(approved.control.request(request(&source)), Response::Err(error) if error.contains("not valid on an approved source"))
     );
+    let wants = || Request::TreeWants(vec![true]);
+    assert!(wants().control_only() && !wants().allowed_on_source_worker());
+    assert!(matches!(
+        approved.control.request(wants()),
+        Response::Err(_)
+    ));
     let (mut worker, _) = approved.worker(ConnectionRole::SourceWorker {
         roots,
         send_budget: None,
     });
     assert!(matches!(worker.request(request(&source)), Response::Err(_)));
+    assert!(matches!(worker.request(wants()), Response::Err(_)));
     worker.shutdown();
     approved.control.shutdown();
 
@@ -501,6 +509,9 @@ fn tree_reads_require_an_ordinary_control() {
     assert!(
         matches!(control.request(request(&source)), Response::Err(error) if error.contains("not valid on a restricted destination"))
     );
+    assert!(
+        matches!(control.request(wants()), Response::Err(error) if error.contains("not valid on a restricted destination"))
+    );
     control.shutdown();
 
     let (client, server) = UnixStream::pair().unwrap();
@@ -529,7 +540,63 @@ fn tree_reads_require_an_ordinary_control() {
         control.reader.read_msg::<Response>().unwrap(),
         Response::ScanDone
     ));
-    control.shutdown();
+
+    // On request, the entries come first, and only while they are read may
+    // digests be asked for.
+    assert!(!matches!(
+        control.request(wants()),
+        Response::TreeDigests(_)
+    ));
+    let on_request = |unasked| {
+        let mut request = request(&roots[0].selection);
+        let Request::ReadTree(tree) = &mut request else {
+            unreachable!()
+        };
+        tree.on_request = Some(crate::diff::OnRequest {
+            window: crate::diff::LOCAL_WINDOW,
+            unasked,
+        });
+        request
+    };
+    let read = |control: &mut Channel, wanted: Vec<bool>| {
+        let Response::TreeRows(rows) = control.request(on_request(0)) else {
+            panic!("tree read failed");
+        };
+        assert!(rows.len() == 2 && rows.iter().all(|(_, digest)| digest.is_none()));
+        let end = control.reader.read_msg::<Response>().unwrap();
+        assert!(matches!(end, Response::TreeRows(rows) if rows.is_empty()));
+        control.request(Request::TreeWants(wanted))
+    };
+    assert!(
+        matches!(read(&mut control, vec![false, true]), Response::TreeDigests(digests) if digests == [hash])
+    );
+    assert!(matches!(
+        control.request(Request::TreeWants(vec![])),
+        Response::ScanDone
+    ));
+    // Digests that come along are complete before the client has said anything.
+    // It does so all the same, and can then go on with other requests.
+    let Response::TreeRows(rows) = control.request(on_request(crate::diff::UNASKED)) else {
+        panic!("tree read failed");
+    };
+    let digests: Vec<_> = rows.iter().map(|(_, digest)| *digest).collect();
+    assert_eq!(digests, [None, Some(hash)]);
+    let end = control.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(end, Response::TreeRows(rows) if rows.is_empty()));
+    let done = control.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(done, Response::ScanDone));
+    for wanted in [vec![false, true], vec![]] {
+        control
+            .writer
+            .write_msg(&Request::TreeWants(wanted))
+            .unwrap();
+    }
+    // After a failure, requests that are still on their way find no one.
+    assert!(
+        matches!(read(&mut control, vec![true; 5]), Response::Err(error) if error.contains("too early"))
+    );
+    assert!(control.reader.read_msg::<Response>().is_err());
+    control.thread.take().unwrap().join().unwrap().unwrap();
 }
 
 #[test]

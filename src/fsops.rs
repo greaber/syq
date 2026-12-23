@@ -106,6 +106,7 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
+pub(crate) use small_batch::reproduces_basis;
 mod source_selection;
 mod stages;
 pub(crate) mod vouch;
@@ -2952,6 +2953,11 @@ impl FsOps {
                     map(&mut put.path)?;
                 }
             }
+            Request::ValidateDigestBatch(files) => {
+                for (path, _) in files {
+                    map(path)?;
+                }
+            }
             Request::ConfigureHashing(_)
             | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }
@@ -2961,6 +2967,7 @@ impl FsOps {
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::ReadTree(_)
+            | Request::TreeWants(_)
             | Request::NativeRemove { .. }
             | Request::NativeRemoveListing(_)
             | Request::NativeRemoveListed { .. }
