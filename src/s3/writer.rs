@@ -315,13 +315,13 @@ const PIECE: u64 = 4 << 20;
 /// Finds out whether data gets away faster through the page cache or directly
 /// to the disk. All large downloads of a process count together.
 ///
-/// A copy begins with the page cache. While data goes there, the disk is asked
-/// for it at once, and the time that it takes tells how much it could take. If
-/// that is clearly more than arrives, the page cache only costs processor
-/// time. While data is written directly, the page cache may be faster if the
-/// ranges spend their time waiting for the disk. Trying it shows whether it is.
-/// It would take longer to begin the other way: before the first write to the
-/// page cache of a file, all direct writes under way have to end.
+/// A copy that fits begins with the page cache. While data goes there, the
+/// disk is asked for it at once, and the time that it takes tells how much it
+/// could take. If that is clearly more than arrives, the page cache only costs
+/// processor time. While data is written directly, the page cache may be faster
+/// if the ranges spend their time waiting for the disk. Trying it shows whether
+/// it is. To begin the other way would take longer: before the first write to
+/// the page cache of a file, all direct writes under way have to end.
 pub(super) struct DiskLoad {
     cached: AtomicBool,
     /// Ranges under way.
@@ -397,6 +397,7 @@ impl DiskLoad {
             return;
         }
         let was = self.cached();
+        // With twice as many as may write at a time, enough tell.
         let ranges = self.ranges.load(Relaxed).clamp(1, 32);
         let cached = window.decide(now, passed.as_secs_f64(), was, ranges);
         if cached != was {
