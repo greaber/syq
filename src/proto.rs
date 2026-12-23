@@ -1346,14 +1346,16 @@ pub enum WireRequest<Data> {
     /// copy writes into, also select it, inspect its filesystem and register
     /// it, in one round trip instead of one after another
     /// (`CheckOperatorDirectory`, `DestinationFilesystemInfo` and
-    /// `AnchorDestination`). None of it changes a file.
+    /// `AnchorDestination`). None of it changes a file, except that a missing
+    /// directory is created if the sender has nothing left to decide first.
     PrepareDestination {
         root: PathBytes,
-        /// The directory to retain, which is also the prefix of later
-        /// requests: `root` itself, or its parent for an exact placement.
-        directory: PathBytes,
+        /// Which directory the copy writes into. It is also the prefix of
+        /// later requests.
+        within: DestinationDirectory,
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
+        create: Option<NewDestinationDirectory>,
     },
     Apply {
         ops: Vec<Op>,
@@ -1972,8 +1974,11 @@ pub struct SmallCopyRequest {
     /// Update expression and coordinator's fixed invocation time.
     pub copy_if: Option<(String, i128)>,
     /// The operator directory: the `--into` directory, or the parent of an
-    /// `--as` leaf. It must already exist.
+    /// `--as` leaf.
     pub directory: PathBytes,
+    /// Create the directory with this mode if it is missing. Otherwise the
+    /// offer fails then.
+    pub create_directory: Option<u32>,
     pub symlink_policy: OperatorSymlinkPolicy,
     /// What `AnchorDestination` would register as the request prefix.
     pub request_prefix: PathBytes,
@@ -2033,6 +2038,8 @@ pub struct SmallCopyFileResult {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SmallCopyResponse {
     pub anchor: DirectoryAnchor,
+    /// Whether the directory was missing and is now created.
+    pub created: bool,
     pub outcome: SmallCopyOutcome,
 }
 
@@ -2285,7 +2292,13 @@ pub enum WireResponse<Data> {
     /// Selected entries of a `ReadTree`, in path order.
     TreeRows(Vec<crate::diff::Row>),
     /// One bit per offered file; true requests its payload (including empty files).
-    SmallFilesPrepared(Vec<bool>),
+    SmallFilesPrepared {
+        needed: Vec<bool>,
+        /// The directory that now takes the files.
+        anchor: DirectoryAnchor,
+        /// Whether the directory was missing and is now created.
+        created: bool,
+    },
     BasisStaged {
         compare_final: bool,
     },
@@ -2391,6 +2404,28 @@ pub struct DestinationFilesystemInfo {
     pub inode_numbers_trusted: bool,
 }
 
+/// The directory a copy to a destination root writes into.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum DestinationDirectory {
+    /// The root itself, which can be nothing else.
+    Root,
+    /// This parent of the root, which the copy creates or replaces.
+    Parent(PathBytes),
+    /// rsync's rule: a root that is a directory, or a missing one if
+    /// `create_root`. Otherwise the root is a file in `parent`.
+    ByType {
+        parent: PathBytes,
+        create_root: bool,
+    },
+}
+
+/// How to create a missing destination directory (`CreateOperatorDirectory`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewDestinationDirectory {
+    pub mode: u32,
+    pub require_absent: bool,
+}
+
 /// Reply to `PrepareDestination`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PreparedDestination {
@@ -2404,6 +2439,8 @@ pub struct PreparedDestination {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SelectedDestination {
+    /// Whether it is the root itself, rather than its parent.
+    pub is_root: bool,
     /// As `CheckOperatorDirectory` returns it: None for a missing directory.
     pub selection: Option<DirectoryAnchor>,
     /// For a root that is missing or is itself the directory: what
@@ -2412,6 +2449,20 @@ pub struct SelectedDestination {
     /// The registered directory, unless it is missing or the root is another
     /// directory within it.
     pub ticket: Option<crate::descriptor_broker::DescriptorTicket>,
+    /// The missing directory, if it was to be created.
+    pub created: Option<Result<CreatedDestination, WireError>>,
+}
+
+/// A destination directory that was missing, now registered.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CreatedDestination {
+    pub anchor: DirectoryAnchor,
+    /// Whether this request created it, rather than finding one that
+    /// appeared since the lookup.
+    pub created: bool,
+    pub ticket: crate::descriptor_broker::DescriptorTicket,
+    /// As `PruneLookup` reports it.
+    pub entry: Entry,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
