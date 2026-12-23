@@ -1444,6 +1444,10 @@ mod tests {
         );
         assert_eq!(sizes[8..].iter().max(), Some(&45), "{sizes:?}");
         assert!(refused < 24 + 40, "{refused}");
+        // A single one that is refused will do.
+        let (sizes, _) = returned(15);
+        assert!(sizes.starts_with(&[1, 2, 4, 8, 16, 15]), "{sizes:?}");
+        assert_eq!(sizes[6..].iter().max(), Some(&16), "{sizes:?}");
     }
 
     /// A service refuses everything as well once a quota is used up. It takes no
@@ -1456,6 +1460,14 @@ mod tests {
             client.round(0);
             assert_eq!(returned(&mut client), back, "{accepted}");
         }
+        // Later it takes fewer, one and two and then none.
+        let mut client = Client::new(512, 512);
+        client.round(200);
+        client.round(0);
+        client.now += LONGEST_PAUSE;
+        client.rounds(usize::MAX, 2);
+        client.round(0);
+        assert_eq!(returned(&mut client), 8);
     }
 
     /// In trouble, a service may refuse nearly everything. The few that it
@@ -1519,7 +1531,7 @@ mod tests {
             silence(&mut client, 3);
             // Each of the three leaves a slot for one that is refused.
             for left in (0..3).rev() {
-                client.took = 2 * QUIET;
+                client.took = QUIET + 2 * ROUND_TRIP;
                 client.answer(false, left);
                 client.took = ROUND_TRIP;
                 client.answer(true, left);

@@ -470,6 +470,25 @@ mod tests {
         }
     }
 
+    /// The service may refuse all of these for a while, and no others. As it is
+    /// not out, they do not come back as fast as all requests of a copy.
+    #[test]
+    fn their_limit_does_not_double_for_long_after_they_were_all_refused() {
+        let mut now = Instant::now();
+        let mut apart = waiting(10_000, now);
+        for _ in 0..5 {
+            assert!(round(&mut apart, 0, &mut now) > 0);
+            now += Duration::from_secs(1);
+        }
+        let sizes = [(); 12].map(|()| {
+            round(&mut apart, usize::MAX, &mut now);
+            apart.limit.limit()
+        });
+        // It doubles once they need no pause, up to half of those that went
+        // together at first.
+        assert_eq!(sizes, [1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 36]);
+    }
+
     #[test]
     fn those_whose_backoff_has_ended_go_first() {
         let now = Instant::now();
