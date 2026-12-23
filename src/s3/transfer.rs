@@ -4217,8 +4217,8 @@ impl Engine {
                     )));
                 }
                 // Any other failure gives that progress up, rather than
-                // meeting it again on every retry: the earlier partial is
-                // removed, and the object downloaded afresh.
+                // meeting it again on every retry: the object is downloaded
+                // afresh, and its record replaces that of the earlier partial.
                 Err(error) => {
                     self.progress.warning(&format!(
                         "{}: cannot reuse what an earlier download left ({error:#}); downloading it again",
@@ -4281,7 +4281,15 @@ impl Engine {
                 .and_then(|allocated| allocated);
         if let Err(error) = allocated {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(match &earlier {
+                Some(old) if out_of_space(&error) => error.context(format!(
+                    "while the S3 recovery cache cannot be written, resuming needs room for {} beside {} \
+                     in the destination; free that much space, or remove that file to start over",
+                    crate::progress::human(object.size),
+                    old.partial,
+                )),
+                _ => error,
+            });
         }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
@@ -4500,10 +4508,15 @@ impl Engine {
             return Err(error);
         }
         cleanup.disarm();
-        if let Some(old) = &earlier {
-            remove_partial(root, old)?;
+        // The object is there, even if the earlier partial cannot be removed.
+        // That then keeps its record.
+        match earlier.map_or(Ok(()), |old| remove_partial(root, &old)) {
+            Ok(()) => state.clear()?,
+            Err(error) => self.progress.warning(&format!(
+                "{}: cannot remove the partial an earlier download left ({error:#})",
+                job.path
+            )),
         }
-        state.clear()?;
         Ok(downloaded(object.size))
     }
     fn download_writer(
