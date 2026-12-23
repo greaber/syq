@@ -21,21 +21,28 @@ pub(crate) use batch_progress::BatchProgress;
 #[cfg(test)]
 pub(crate) use batch_progress::BatchReceipts;
 mod bootstrap;
+mod data_socket;
 mod local;
 mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
+mod blocked_port;
+mod kept_login;
+pub(crate) use kept_login::end as end_open_login;
 mod ssh_multiplexer;
 mod tcp_socket;
+mod udp;
 pub(crate) use replies::Replies;
 pub(crate) use reverse_tcp::ReverseTcp;
 
 #[cfg(test)]
 use bootstrap::*;
+pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
+pub(crate) use udp::UdpRoute;
 
 /// The pacing that `Conn::pace_outgoing` gave a control connection: setting
 /// it lets the paced writer send unpaced (`PacedWriter::unpaced`).
@@ -259,23 +266,28 @@ pub trait Conn: Send {
     fn limit_small_read(&mut self, _limit: Option<std::time::Duration>) {}
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
-    /// Start a short run of unfiltered scans. The caller must scan these
-    /// same registered roots next, in order, or abandon the connection.
-    fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
-        Ok(())
-    }
-    /// Start the scans of these registered sources of this machine. The
-    /// caller scans all of them, in order, with the same patterns, and may scan
-    /// others in between.
-    fn queue_named_scans(
+    /// Start the unfiltered scan of the one source that a request before
+    /// registers, unless it is a directory and the caller `refuses_directory`.
+    /// Once it is registered the caller says which source it is
+    /// (`registered_scan_is_of`) and scans it next, or abandons the
+    /// connection. A connection that cannot does nothing.
+    fn scan_registered(
         &mut self,
-        _sources: Vec<RegisteredPath>,
-        _ignore: &[String],
+        _root: &[u8],
+        _follow_root: bool,
+        _refuses_directory: bool,
     ) -> Result<()> {
         Ok(())
     }
-    /// As `queue_scans`, for exact regular files in one request.
-    fn queue_file_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+    fn registered_scan_is_of(&mut self, _source: &RegisteredPath) {}
+    /// Start the scans of these roots, or of the first of them. The caller
+    /// scans all of them, in order and in this way, and asks the connection
+    /// for nothing else before, unless one fails.
+    fn queue_scans(
+        &mut self,
+        _roots: Vec<ScanRoot>,
+        _left_out: crate::scan::LeftOut<'_>,
+    ) -> Result<()> {
         Ok(())
     }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
@@ -543,11 +555,36 @@ enum Deferred {
     },
 }
 
+/// A scan requested before the caller asks for it.
+struct QueuedScan {
+    root: PathBytes,
+    /// None for a directory of the destination.
+    source: Option<RegisteredPath>,
+    follow_root: bool,
+    /// The registration of its source, which it was sent along with, has not
+    /// succeeded yet.
+    registering: bool,
+}
+
+impl From<ScanRoot> for QueuedScan {
+    fn from((root, source): ScanRoot) -> Self {
+        Self {
+            root,
+            source,
+            follow_root: false,
+            registering: false,
+        }
+    }
+}
+
 /// Requests sent without waiting for their replies.
 #[derive(Default)]
 struct DeferredReplies {
-    /// Streams consumed by scan_ahead, one ScanDone per registered root.
-    scans: VecDeque<(PathBytes, RegisteredPath)>,
+    /// Streams consumed by scan_ahead, one ScanDone per root.
+    scans: VecDeque<QueuedScan>,
+    /// The patterns of these scans, and whether they report what those left
+    /// out.
+    scans_ignore: (Vec<String>, bool),
     capacity: crate::resources::Capacity,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
@@ -931,9 +968,14 @@ pub struct RemoteConn {
     label: String,
     dead: bool,
     peer: Option<PeerInfo>,
-    tcp_socket: Option<std::sync::Arc<TcpStream>>,
+    data_socket: Option<DataSocket>,
+    /// The path to give up on when a connection over UDP fails.
+    udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
+    /// The child is an ssh whose connection no other command can share
+    /// without syq knowing.
+    own_ssh: bool,
     /// A session taken from the session pool: no child of ours to wait for,
     /// and a reader that ends when the remote closes the pipe.
     detached: bool,
@@ -1189,9 +1231,11 @@ impl RemoteConn {
             rpc_observation: None,
             write_stream: None,
             peer: None,
-            tcp_socket: None,
+            data_socket: None,
+            udp: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             detached: true,
         })
     }
@@ -1200,7 +1244,7 @@ impl RemoteConn {
         &mut self,
         timeout: std::time::Duration,
     ) -> Option<TcpPairStats> {
-        let local = self.tcp_socket.as_deref().and_then(tcp_socket_stats);
+        let local = self.data_socket.as_ref().and_then(DataSocket::stats);
         *self.observation.final_tcp.lock().unwrap() = local.clone();
         // Changing SO_RCVTIMEO cannot wake a reader already blocked on another
         // clone. Bound the actual response wait instead. This connection is
@@ -1222,14 +1266,57 @@ impl RemoteConn {
         })
     }
 
-    fn io_err(&mut self, e: anyhow::Error) -> anyhow::Error {
+    /// Note that `error` ended this connection.
+    fn lost(&mut self, error: &anyhow::Error) {
         self.dead = true;
+        // Stopping the copy cuts its connections short as well.
+        let stop = self.transport_stop.as_ref();
+        let stopped = stop.is_some_and(|stop| stop.upgrade().is_none_or(|s| s.is_aborted()));
+        if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
+            let unanswered = self.data_socket.as_ref().is_some_and(|socket| {
+                matches!(socket, DataSocket::Udp(stream)
+                    if stream.report().counters.packets_received == 0)
+            });
+            if unanswered {
+                // This error would blame a server that speaks another protocol.
+                udp.connection_failed(&anyhow!("a new connection got no answer"));
+            } else {
+                udp.connection_failed(error);
+            }
+        }
+    }
+
+    /// What `error`, if any, means for streaming writes.
+    fn streaming_outcome(&mut self, error: Option<crate::streaming::Failure>) -> Result<()> {
+        let lost = matches!(error, Some(crate::streaming::Failure::Transport(_)));
+        let outcome = streaming_result(error);
+        if let (true, Err(error)) = (lost, &outcome) {
+            self.lost(error);
+        }
+        outcome
+    }
+
+    fn io_err(&mut self, e: anyhow::Error) -> anyhow::Error {
+        self.lost(&e);
         // The watchers may signal this child. Stop them before try_wait can
         // reap the process and allow the kernel to reuse its PID.
         self.approved_login.take();
         self.worker_setup.take();
         let detail = format!("{e:#}");
         let preamble = ConnectFailure::of(&e) == Some(ConnectFailure::Preamble);
+        // Only `kept_login::Answer` has a time limit. This ssh would wait on.
+        let late = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+        if let Some(child) = self.child.as_mut().filter(|_| late) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return SshConnectError {
+                message: format!("{}: {detail}", self.label),
+                failure: None,
+            }
+            .into();
+        }
         // If the child has exited (or does so shortly), that's usually the
         // more useful error. A multiplexed SSH refusal in particular must win
         // over the missing-preamble EOF so the caller can retry independently.
@@ -1431,8 +1518,8 @@ impl RemoteConn {
             let rx = self.rx.as_ref().context("response reader missing")?;
             loop {
                 if stop.upgrade().is_none_or(|s| s.is_aborted()) {
-                    if let Some(socket) = &self.tcp_socket {
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                    if let Some(socket) = &self.data_socket {
+                        socket.shutdown();
                     }
                     if let Some(child) = &mut self.child {
                         let _ = child.kill();
@@ -1476,7 +1563,7 @@ impl Conn for RemoteConn {
         scheduler: std::sync::Weak<crate::sched::Sched>,
     ) -> Result<OutgoingPacing> {
         anyhow::ensure!(
-            self.transport_stop.is_none() && self.tcp_socket.is_none(),
+            self.transport_stop.is_none() && self.data_socket.is_none(),
             "sender budget already configured or not an SSH control connection"
         );
         let old = std::mem::replace(
@@ -1501,7 +1588,8 @@ impl Conn for RemoteConn {
         self.transport_stop = None;
     }
     fn tcp_socket(&self) -> Option<std::sync::Weak<std::net::TcpStream>> {
-        self.tcp_socket.as_ref().map(std::sync::Arc::downgrade)
+        let stream = self.data_socket.as_ref()?.tcp()?;
+        Some(std::sync::Arc::downgrade(stream))
     }
     fn observe(
         &mut self,
@@ -1519,7 +1607,7 @@ impl Conn for RemoteConn {
                     self.label
                 ),
                 self.observation.clone(),
-                self.tcp_socket.as_ref().map(std::sync::Arc::downgrade),
+                self.data_socket.as_ref().map(DataSocket::watch),
             );
         }
         self.rpc_observation = Some(RpcObservation {
@@ -1765,10 +1853,7 @@ impl Conn for RemoteConn {
             .as_ref()
             .context("no streaming writes are active")?
             .status();
-        if matches!(state.error, Some(crate::streaming::Failure::Transport(_))) {
-            self.dead = true;
-        }
-        streaming_result(state.error)
+        self.streaming_outcome(state.error)
     }
     fn fence_streaming_writes(&mut self) -> Result<()> {
         // The non-writing marker fences every reply, even when a signed grant
@@ -1800,63 +1885,85 @@ impl Conn for RemoteConn {
             || state.count != sent
         {
             self.dead = true;
-            streaming_result(state.error)?;
+            self.streaming_outcome(state.error)?;
             bail!("streaming write completion fence/count mismatch");
         }
         streaming_result(state.error)
     }
     fn tcp_rtt_us(&self) -> Option<u64> {
-        self.tcp_socket
-            .as_deref()
-            .and_then(tcp_socket_stats)
+        self.data_socket
+            .as_ref()
+            .and_then(DataSocket::stats)
             .and_then(|stats| stats.rtt_us)
     }
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
-    fn queue_file_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
-        anyhow::ensure!(
-            self.deferred.scans.is_empty() && roots.len() <= MAX_FILE_SCANS,
-            "invalid file scan window"
-        );
-        if roots.len() < 2 || !self.deferred.pending.is_empty() || self.deferred.failed.is_some() {
-            return Ok(());
-        }
-        self.send(Request::ScanFiles(
-            roots.iter().map(|(_, source)| source.clone()).collect(),
-        ))?;
+    fn scan_registered(
+        &mut self,
+        root: &[u8],
+        follow_root: bool,
+        refuses_directory: bool,
+    ) -> Result<()> {
+        self.send(Request::ScanRegistered {
+            root: root.to_vec(),
+            follow_root,
+            refuses_directory,
+        })?;
+        self.deferred.scans.push_back(QueuedScan {
+            root: root.to_vec(),
+            source: None,
+            follow_root,
+            registering: true,
+        });
+        self.deferred.scans_ignore = Default::default();
         #[cfg(debug_assertions)]
-        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into();
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("registered"))?;
         Ok(())
     }
-    fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
+    fn registered_scan_is_of(&mut self, source: &RegisteredPath) {
+        let queued = self.deferred.scans.front_mut();
+        if let Some(scan) = queued.filter(|scan| scan.registering) {
+            scan.source = Some(source.clone());
+            scan.registering = false;
+        }
+    }
+    /// Ask for them in one request. `scan_ahead` takes each in turn.
+    fn queue_scans(
+        &mut self,
+        mut roots: Vec<ScanRoot>,
+        (ignore, report_ignored): crate::scan::LeftOut<'_>,
+    ) -> Result<()> {
         anyhow::ensure!(
-            self.deferred.scans.is_empty() && roots.len() <= crate::server::REQUEST_QUEUE,
-            "invalid source scan window"
+            self.deferred.scans.is_empty()
+                && roots.len() <= crate::descriptor_broker::MAX_SOURCE_ROOTS,
+            "invalid scan window"
         );
-        // Avoid adding a wait for setup replies, or queuing large paths
-        // while the first scan can be blocked writing its reply.
-        if roots.len() < 2
-            || !self.deferred.pending.is_empty()
-            || roots
-                .iter()
-                .any(|(path, source)| path.len() + source.relative().len() > 64 * 1024)
-        {
+        // Many patterns fill a request by themselves.
+        let mut bytes = ignore
+            .iter()
+            .map(|pattern| pattern.len() + 8)
+            .sum::<usize>();
+        let fits = |(root, source): &&ScanRoot| {
+            let source = source.as_ref().map_or(0, |source| source.relative().len());
+            bytes += root.len() + source + 64;
+            bytes <= 2 << 20
+        };
+        roots.truncate(roots.iter().take_while(fits).count());
+        // Avoid adding a wait for setup replies.
+        let settled = self.deferred.pending.is_empty() && self.deferred.failed.is_none();
+        if roots.len() < 2 || !settled {
             return Ok(());
         }
-        for (root, source) in &roots {
-            self.send(Request::Scan {
-                root: root.clone(),
-                source: Some(source.clone()),
-                follow_root: false,
-                ignore: Vec::new(),
-                report_ignored: false,
-            })?;
-        }
+        self.send(Request::Scans {
+            roots: roots.clone(),
+            ignore: ignore.to_vec(),
+            report_ignored,
+        })?;
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into();
+        self.deferred.scans = roots.into_iter().map(QueuedScan::from).collect();
+        self.deferred.scans_ignore = (ignore.to_vec(), report_ignored);
         Ok(())
     }
     fn scan(
@@ -1895,14 +2002,16 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
-        if let Some((path, selection)) = self.deferred.scans.front() {
+        if let Some(scan) = self.deferred.scans.front() {
+            let (patterns, reported) = &self.deferred.scans_ignore;
             anyhow::ensure!(
-                path == root
-                    && Some(selection) == source
-                    && !follow_root
-                    && ignore.is_empty()
-                    && !report_ignored,
-                "source scan does not match the queued selection"
+                scan.root == root
+                    && !scan.registering
+                    && scan.source.as_ref() == source
+                    && scan.follow_root == follow_root
+                    && ignore == patterns
+                    && report_ignored == *reported,
+                "scan does not match the queued selection"
             );
             self.deferred.scans.pop_front();
         } else {
@@ -1983,7 +2092,11 @@ impl Conn for RemoteConn {
                 Response::ScanWarnAt(w) => warn(w),
                 Response::ScanDone if saw_root => return Ok(ignored_count),
                 Response::ScanDone => bail!("{}: remote scan returned no root entry", self.label),
-                Response::Err(e) => bail!("{}: scan: {e}", self.label),
+                Response::Err(e) => {
+                    // It ends the others that were queued as well.
+                    self.deferred.scans.clear();
+                    bail!("{}: scan: {e}", self.label)
+                }
                 other => bail!("{}: unexpected response during scan: {other:?}", self.label),
             }
         }
@@ -2102,7 +2215,17 @@ impl Drop for RemoteConn {
         // Shutdown, such as an incompatible helper still reading a frame,
         // exits on EOF; while ssh's stdin stays open, waiting for it hangs.
         self.w = FrameWriter::new(Box::new(std::io::sink()), false);
-        if self.detached {
+        // A scan that nobody reads can be waiting for a slow filesystem. Until
+        // it ends, ssh would keep this command's standard error open too.
+        let abandoned = !self.deferred.scans.is_empty();
+        let ends_ssh = abandoned && self.own_ssh;
+        if let Some(child) = self.child.as_mut().filter(|_| ends_ssh) {
+            // Once it has been reaped, its PID can be another process's.
+            if matches!(child.try_wait(), Ok(None)) {
+                end_login(child.id() as libc::pid_t, false);
+            }
+        }
+        if self.detached || abandoned {
             // Its watcher may signal the child until the child is reaped.
             self.approved_login.take();
             // Closing the pipes is the whole teardown: the remote exits on
@@ -2132,8 +2255,8 @@ impl Drop for RemoteConn {
         // request reader if either side is wedged or the diagnostic reply
         // timed out. Drop the receiver before joining so a reader blocked on a
         // full response channel can exit as well.
-        if let Some(socket) = &self.tcp_socket {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
         }
         if let Some(socket) = &self.named_socket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
@@ -2450,6 +2573,13 @@ pub(crate) struct TransportPacing {
     pub(crate) scheduler: std::sync::Weak<crate::sched::Sched>,
 }
 
+impl TransportPacing {
+    /// Whether the copy has been stopped.
+    fn is_over(&self) -> bool {
+        self.scheduler.upgrade().is_none_or(|s| s.is_aborted())
+    }
+}
+
 impl std::fmt::Debug for TransportPacing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TransportPacing")
@@ -2471,6 +2601,7 @@ pub(crate) struct RequestedTcpListener {
     /// When the request was sent. Its reply's arrival measures a round trip
     /// over SSH, which bounds how long route probes wait for an answer.
     sent: std::time::Instant,
+    udp: Option<udp::RequestedUdp>,
 }
 
 enum TcpListenReply {
@@ -2494,6 +2625,10 @@ pub(crate) struct PendingTcpSetup {
     congestion_control: Option<String>,
     remote_congestion_control: Option<String>,
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
+    /// Told what the probes found.
+    blocked: blocked_port::BlockedPort,
+    /// How long they would wait if it knew nothing.
+    usual_wait: std::time::Duration,
     /// Dropped with a setup that is not finished.
     _lookup: Option<RouteLookup>,
 }
@@ -2527,6 +2662,7 @@ pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
     /// How long they waited, when some address gave no answer in that time.
     pub(crate) unanswered_after: Option<std::time::Duration>,
+    pub(crate) udp: Option<UdpRoute>,
 }
 
 /// The longest route probes wait for an address to accept a connection.
@@ -2590,6 +2726,7 @@ pub enum DataTransport {
     Ssh,
     EncryptedTcp,
     UnencryptedTcp,
+    Udp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2602,6 +2739,9 @@ enum SshConnection {
     /// back to a new login itself when the server refuses a channel.
     OptionalChannel,
     Control,
+    /// The first session on a login that the command before left. If it does
+    /// not work, ssh ends, and syq makes a login of its own.
+    TakenControl,
     Worker,
 }
 
@@ -2629,6 +2769,9 @@ pub struct RemoteSpec {
     /// of multiplexing, but workers use it only after the completed plan shows
     /// that every payload is a fresh small file.
     pub(crate) ssh_multiplexer: Option<std::sync::Arc<SshMultiplexer>>,
+    pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
+    /// The option that would keep data off UDP. Without one, it is.
+    pub(crate) no_udp_option: Option<&'static str>,
     /// `-q`: suppress the "falling back to ssh" notice.
     pub quiet: bool,
     /// Shared across clones so workers see the TCP setup done on the control connection.
@@ -2691,6 +2834,8 @@ impl RemoteSpec {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
+            no_udp_option: None,
             quiet: false,
             pacing: Default::default(),
             tcp: Default::default(),
@@ -2720,8 +2865,15 @@ impl RemoteSpec {
         self.diagnostics.lock().unwrap().clone()
     }
 
+    /// What became of trying UDP, if it was.
+    pub(crate) fn udp_description(&self) -> Option<String> {
+        let tcp = self.tcp.lock().unwrap();
+        Some(tcp.as_ref()?.udp.as_ref()?.describe())
+    }
+
     pub fn data_transport(&self) -> DataTransport {
         match self.tcp.lock().unwrap().as_ref() {
+            Some(info) if !info.failed && info.uses_udp() => DataTransport::Udp,
             Some(info) if !info.failed && (info.key.is_some() || info.reverse.is_some()) => {
                 DataTransport::EncryptedTcp
             }
@@ -2768,6 +2920,9 @@ impl RemoteSpec {
         ) {
             cmd.args(["-o", "BatchMode=yes"]);
         }
+        if connection == SshConnection::TakenControl {
+            cmd.args(["-q", "-o", "ProxyCommand=false"]);
+        }
         cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
@@ -2784,14 +2939,19 @@ impl RemoteSpec {
                 cmd.arg("-v");
             }
             let multiplex = match (connection, &self.ssh_multiplexer) {
-                (SshConnection::Control, Some(multiplexer)) => Some((multiplexer, true)),
+                (SshConnection::Control | SshConnection::TakenControl, Some(multiplexer)) => {
+                    Some((multiplexer, true))
+                }
                 (SshConnection::Worker | SshConnection::OptionalChannel, Some(multiplexer)) => {
                     Some((multiplexer, false))
                 }
                 _ => None,
             };
             if let Some((multiplexer, master)) = multiplex {
-                if multiplexer.existing_only {
+                if multiplexer.existing_only
+                    || connection == SshConnection::TakenControl
+                    || (master && multiplexer.login_is_open())
+                {
                     cmd.args(["-o", "ControlMaster=no", "-S"])
                         .arg(crate::persistence::openssh_control_path(&multiplexer.path));
                 } else if master && multiplexer.persistent {
@@ -2850,33 +3010,87 @@ impl RemoteSpec {
         cmd
     }
 
-    /// Offer to connect for `login`, a complete command for a login
-    /// (`ssh_connect`), and return the command to start instead. None if ssh
-    /// is to connect, or needs no connection.
+    /// Take over the login that the command before left, if this copy has none
+    /// yet and it is as good as `login`, a complete command for the copy's own.
+    fn take_login(&self, login: &Command, setups: Option<&std::sync::Arc<WorkerSetups>>) -> bool {
+        let Some(mux) = self.ssh_multiplexer.as_ref() else {
+            return false;
+        };
+        let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) else {
+            return false;
+        };
+        kept.take(self.login_key(login, setups), &mux.path)
+    }
+
+    /// What another login has in common with `login` if it is as good. None if
+    /// `login` cannot outlast what it is for.
+    fn login_key(
+        &self,
+        login: &Command,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+    ) -> Option<String> {
+        let directory = self.ssh_multiplexer.as_ref()?.directory.as_ref()?;
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        let config = self
+            .connections
+            .configuration(login, directory.path(), &cancelled)?;
+        kept_login::key(&self.rsh, &self.host, &config)
+    }
+
+    /// Offer to connect for `login`, a complete command for a login to this
+    /// host, and return the command to start instead, as
+    /// `ssh_connect::Connections::offer` does. None also if ssh needs no
+    /// connection.
     fn offer_connection(
         &self,
         connection: SshConnection,
         login: &Command,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
-    ) -> Option<(Command, crate::ssh_connect::Offer)> {
-        let mux = self.ssh_multiplexer.as_ref()?;
-        let applies = self.rsh[0].ends_with("ssh")
-            && self.receiver_host.is_none()
-            && !mux.existing_only
-            && match connection {
-                SshConnection::Independent | SshConnection::OptionalUpload => true,
-                // It joins a persistent master that is there.
-                SshConnection::Control => !mux.persistent,
-                SshConnection::Worker | SshConnection::OptionalChannel => false,
-            };
+    ) -> Option<(Command, Option<crate::ssh_connect::Offer>)> {
+        let mux = self.ssh_multiplexer.as_deref();
+        if !self.rsh[0].ends_with("ssh") || mux.is_some_and(|mux| mux.existing_only) {
+            return None;
+        }
+        // A session joins a persistent master, or this copy's own login, that
+        // is there.
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-        applies
-            .then(|| {
-                let directory = mux.directory.as_ref().map(|directory| directory.path());
-                mux.connections
-                    .offer(login, &self.host, directory, &cancelled)
-            })
-            .flatten()
+        match connection {
+            SshConnection::Independent | SshConnection::OptionalUpload => {}
+            SshConnection::Control => match mux {
+                Some(mux) if mux.persistent => {
+                    let connections = &self.connections;
+                    return connections.offer_to_master(login, &mux.path, None, &cancelled);
+                }
+                Some(mux) if mux.login_is_open() => return None,
+                _ => {}
+            },
+            SshConnection::TakenControl
+            | SshConnection::Worker
+            | SshConnection::OptionalChannel => return None,
+        }
+        let directory = mux.and_then(|mux| mux.directory.as_ref());
+        let kept = mux
+            .filter(|_| connection == SshConnection::Control)
+            .and_then(|mux| mux.kept.as_ref());
+        let options = kept.map(|kept| kept.options()).unwrap_or_default();
+        let offered = self.connections.offer(
+            login,
+            &options,
+            directory.map(|directory| directory.path()),
+            &cancelled,
+        );
+        let Some((mut command, offer)) = offered else {
+            // `login` is without these options.
+            if let Some(kept) = kept {
+                kept.end_with_command();
+            }
+            return None;
+        };
+        if !options.is_empty() {
+            // The login must not keep the current directory in use.
+            command.current_dir("/");
+        }
+        Some((command, offer))
     }
 
     fn ssh_connection(&self, limited: bool, first_worker: bool) -> SshConnection {
@@ -3020,12 +3234,47 @@ impl RemoteSpec {
         command
     }
 
-    /// Launch a coordinator on this local connection's selected master. Its
+    /// Start `login`, a complete command for a login to this host over
+    /// `connection`, once `redirect` has set where its input and output go.
+    fn start_login(
+        &self,
+        connection: SshConnection,
+        mut login: Command,
+        redirect: impl Fn(&mut Command),
+    ) -> Result<std::process::Child> {
+        let offered = self.offer_connection(connection, &login, None);
+        let ending = crate::process::termination::is_terminating;
+        self.connections
+            .start(offered, &mut login, &ending, |command| {
+                redirect(command);
+                command
+                    .spawn_guarded()
+                    .with_context(|| format!("spawn {:?}", self.rsh[0]))
+            })
+    }
+
+    /// Start a coordinator on this local connection's selected master. Its
     /// rebuilt remote command does not inherit the local persistence domain.
-    pub(crate) fn coordinator_command(&self, remote_command: &str) -> Command {
-        let mut command = self.ssh_command(SshConnection::Control, false);
-        command.arg(remote_command);
-        command
+    /// Without a master, it has a login of its own, `separate`.
+    pub(crate) fn start_coordinator(
+        &self,
+        remote_command: &str,
+        separate: impl FnOnce() -> Command,
+        redirect: impl Fn(&mut Command),
+    ) -> Result<std::process::Child> {
+        let (connection, login) = if let Some(mux) = &self.ssh_multiplexer {
+            let mut login = self.ssh_command(SshConnection::Control, false);
+            login.arg(remote_command);
+            // It ends with the coordinator. If that has to be installed first,
+            // the next login does all the rest.
+            if let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) {
+                kept.note(self.login_key(&login, None));
+            }
+            (SshConnection::Control, login)
+        } else {
+            (SshConnection::Independent, separate())
+        };
+        self.start_login(connection, login, redirect)
     }
 
     /// A shell command that runs syq with `args` on this host.  Automatic mode
@@ -3370,10 +3619,11 @@ impl RemoteSpec {
                 .map(|authorization| authorization.begin())
                 .transpose()?
         };
+        // On the login of the command before: when it has to have answered.
+        let mut answer_by = None;
         let mut cmd = if let Some(login) = &login {
             let mut command = login.command()?;
             command.arg(self.session_command(&server_args));
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             command
         } else if self.local_process {
             let mut command = crate::process::self_command()?;
@@ -3404,7 +3654,12 @@ impl RemoteSpec {
             } else {
                 self.session_command(&server_args)
             };
-            command.arg(remote_command);
+            command.arg(&remote_command);
+            if ssh_connection == SshConnection::Control && self.take_login(&command, setups) {
+                answer_by = Some(std::time::Instant::now() + kept_login::ANSWER);
+                command = self.ssh_command(SshConnection::TakenControl, false);
+                command.arg(&remote_command);
+            }
             command
         };
         let independent_approved = login.is_some();
@@ -3413,12 +3668,22 @@ impl RemoteSpec {
             .receiver_host
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        let offered = if independent_approved {
+            self.connections.offer_separately(&cmd, &cancelled)
+        } else if self.local_process || answer_by.is_some() {
+            None
+        } else {
+            self.offer_connection(ssh_connection, &cmd, setups)
+        };
         let mut offer = None;
-        if !self.local_process && login.is_none() {
-            if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
-                cmd = command;
-                offer = Some(offered);
-            }
+        if let Some((command, offered)) = offered {
+            cmd = command;
+            offer = offered;
+        }
+        if independent_approved {
+            // Its watcher ends the whole group.
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
             if matches!(
@@ -3446,7 +3711,7 @@ impl RemoteSpec {
                     format!("spawn {:?}", self.rsh[0])
                 }
             })?;
-        let approved_login = match login.map(|login| login.watch(child.id())).transpose() {
+        let mut approved_login = match login.map(|login| login.watch(child.id())).transpose() {
             Ok(guard) => guard,
             Err(error) => {
                 // No watcher owns the newly created worker's process group.
@@ -3484,24 +3749,17 @@ impl RemoteSpec {
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
         if let Some(offer) = offer {
-            let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-            let mut interrupted = false;
+            let mut over = false;
             let served = offer.serve(&output, &cancelled, || {
                 let _ = child.kill();
-                // The copy may signal the child until the child is reaped.
-                drop(worker_setup.take());
-                interrupted = child.wait().is_ok_and(|status| {
-                    use std::os::unix::process::ExitStatusExt as _;
-                    status
-                        .signal()
-                        .is_some_and(|signal| signal != libc::SIGKILL)
-                });
+                // These may signal the child until the child is reaped.
+                drop((worker_setup.take(), approved_login.take()));
+                over = child.wait().is_ok_and(crate::ssh_connect::is_over);
             });
-            // The signal that ended ssh may be ending syq as well.
-            if !served && !interrupted {
-                if let Some(mux) = &self.ssh_multiplexer {
-                    mux.connections.leave_to_ssh();
-                }
+            if !served && !over {
+                // A signal may be ending syq that ended what ssh had started.
+                crate::process::termination::wait_if_terminating();
+                self.connections.leave_to_ssh();
                 return self.connect_once(
                     compress,
                     ssh_connection,
@@ -3519,9 +3777,19 @@ impl RemoteSpec {
                 ssh_connection,
                 SshConnection::Worker | SshConnection::OptionalChannel
             ),
+            own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
-            ..Transport::new(output, input, self.label(), pacing)
+            ..Transport::new(
+                kept_login::Answer {
+                    output,
+                    by: answer_by,
+                },
+                input,
+                self.label(),
+                pacing,
+            )
         };
+        let new_login = answer_by.map(|by| (by, role.clone()));
         let conn = self.open(transport, compress, role, |conn| {
             let mut conn = conn.map_err(|mut error| {
                 // Drain diagnostics before reporting any error, including helper
@@ -3575,7 +3843,30 @@ impl RemoteSpec {
                 login.authenticated()?;
             }
             Ok(conn)
-        })?;
+        });
+        let conn = match (conn, new_login) {
+            // The other command's login is gone, allows no further session, or
+            // does not answer.
+            (Err(error), Some((by, role))) if error.is::<SshConnectError>() => {
+                // Or a signal has ended its ssh, and is about to end syq.
+                crate::process::termination::wait_if_terminating();
+                if let Some(mux) = &self.ssh_multiplexer {
+                    let now = std::time::Instant::now();
+                    if now >= by {
+                        end_open_login(&mux.path, now + kept_login::ANSWER);
+                    }
+                    mux.forget_login();
+                }
+                return self.connect_once(
+                    compress,
+                    ssh_connection,
+                    role,
+                    classify_ssh_failure,
+                    setups,
+                );
+            }
+            (conn, _) => conn?,
+        };
         if ssh_connection == SshConnection::Control
             && !self.local_process
             && self.restricted_grant.is_none()
@@ -3695,6 +3986,7 @@ impl RemoteSpec {
                     pacing,
                 )?),
                 sent: std::time::Instant::now(),
+                udp: None,
             });
         }
         let key = if plain {
@@ -3706,17 +3998,20 @@ impl RemoteSpec {
         };
         let token = crate::tcp_records::random_bytes(16);
         let sent = std::time::Instant::now();
+        let send_rate = pacing
+            .as_ref()
+            .filter(|p| p.remote_sender)
+            .map(|p| p.budget.rate());
         let reply = ctl.send_pending(Request::TcpListen {
             key: key.clone(),
             token: token.clone(),
             port_lo: ports.0,
             port_hi: ports.1,
             congestion_control: congestion_control.map(str::to_owned),
-            send_rate: pacing
-                .as_ref()
-                .filter(|p| p.remote_sender)
-                .map(|p| p.budget.rate()),
+            send_rate,
         })?;
+        let udp =
+            self.request_udp_listener(ctl, plain, ports, congestion_control, &token, send_rate)?;
         Ok(RequestedTcpListener {
             pacing,
             ports,
@@ -3725,6 +4020,7 @@ impl RemoteSpec {
             congestion_control: congestion_control.map(str::to_owned),
             reply: TcpListenReply::Pending(reply),
             sent,
+            udp,
         })
     }
 
@@ -3741,13 +4037,19 @@ impl RemoteSpec {
             congestion_control,
             reply,
             sent,
+            udp,
         } = requested;
         let reply = match reply {
             TcpListenReply::Reverse(pending) => return Ok(pending),
             TcpListenReply::Pending(reply) => reply,
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
-        let wait = self.route_probe_wait(Some(arrived.saturating_duration_since(sent)));
+        let round_trip = arrived.saturating_duration_since(sent);
+        // Its reply follows at once, whatever this one says.
+        let udp = match udp {
+            Some(udp) => self.udp_listener(ctl, udp, round_trip)?,
+            None => None,
+        };
         let (port, advertised, remote_congestion_control) = match reply {
             Response::TcpCongestionRejected(error) => return Err(TcpCongestionError(error).into()),
             response => match ok(response, "tcp listen")? {
@@ -3760,6 +4062,14 @@ impl RemoteSpec {
             },
         };
         validate_advertised_tcp_port(port, ports)?;
+        let blocked = if self.local_process {
+            Default::default()
+        } else {
+            let addresses = advertised.iter().map(|(address, _)| address.as_str());
+            blocked_port::BlockedPort::look_up(&self.host, self.port, ports, addresses)
+        };
+        let usual_wait = self.route_probe_wait(Some(round_trip));
+        let wait = blocked.wait(Some(round_trip), usual_wait);
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -3784,7 +4094,7 @@ impl RemoteSpec {
                     "route probe",
                 )?;
                 let result =
-                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait));
+                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait, udp));
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 result
@@ -3800,6 +4110,8 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
+            usual_wait,
             _lookup: Some(lookup),
         })
     }
@@ -3818,7 +4130,7 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?, port, wait)
+        probe_candidates(self.route_candidates(advertised)?, port, wait, None)
     }
 
     /// The addresses to probe, best first.
@@ -3883,11 +4195,14 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
+            usual_wait,
             _lookup,
         } = pending;
         let ProbedRoutes {
             candidates,
             unanswered_after,
+            udp,
         } = probe
             .join()
             .map_err(|_| anyhow!("TCP route probe thread panicked"))??;
@@ -3895,7 +4210,7 @@ impl RemoteSpec {
         self.diagnostics.lock().unwrap().tcp_probe = Some(TcpProbe {
             port,
             encrypted: key.is_some() || reverse.is_some(),
-            congestion_control: remote_congestion_control,
+            congestion_control: remote_congestion_control.clone(),
             candidates: candidates.clone(),
         });
         let addrs: Vec<String> = candidates
@@ -3904,8 +4219,17 @@ impl RemoteSpec {
             .map(|candidate| candidate.address.clone())
             .collect();
         if addrs.is_empty() {
+            // A refusal comes back at once and costs a copy no time.
+            match unanswered_after {
+                Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
+                Some(waited) if waited < usual_wait => {
+                    await_late_answer(blocked, candidates, port, usual_wait);
+                }
+                _ => {}
+            }
             return Err(NoTcpRoute { unanswered_after }.into());
         }
+        blocked.answered();
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -3914,7 +4238,12 @@ impl RemoteSpec {
                 candidates
             );
         }
+        let udp = udp.map(|mut udp| {
+            udp.remote_congestion_control = remote_congestion_control;
+            std::sync::Arc::new(udp)
+        });
         *self.tcp.lock().unwrap() = Some(TcpInfo {
+            udp,
             pacing,
             reverse,
             addrs,
@@ -4003,6 +4332,9 @@ impl RemoteSpec {
         if let Some(reverse) = &info.reverse {
             return self.connect_reverse_tcp(reverse, info.pacing.as_ref(), compress, role);
         }
+        if let Some(conn) = self.try_udp(info, false, compress, &role)? {
+            return Ok(conn);
+        }
         let stream = info.connect_socket().map_err(|error| {
             if is_tcp_congestion_error(&error) {
                 error.context(format!(
@@ -4013,6 +4345,12 @@ impl RemoteSpec {
                 error
             }
         })?;
+        if let Some(udp) = &info.udp {
+            if let Some(conn) = self.try_udp(info, true, compress, &role)? {
+                return Ok(conn);
+            }
+            udp.explain(&self.label(), &stream, &role);
+        }
         let addr_s = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -4032,7 +4370,7 @@ impl RemoteSpec {
         };
         let transport = Transport {
             records: Some(ciphers),
-            tcp_socket: Some(std::sync::Arc::new(stream.try_clone()?)),
+            data_socket: Some(stream.try_clone()?.into()),
             token: info.token.clone(),
             ..Transport::new(
                 stream.try_clone()?,
@@ -4059,9 +4397,12 @@ struct Transport<R, W> {
     child: Option<Child>,
     approved_login: Option<crate::destination::ssh::workers::Guard>,
     worker_setup: Option<SetupWatch>,
-    tcp_socket: Option<std::sync::Arc<TcpStream>>,
+    data_socket: Option<DataSocket>,
+    /// The path to give up on when a connection over UDP fails.
+    udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
+    own_ssh: bool,
     /// What an enrolled receiver reads before the preamble.
     admission: Vec<u8>,
     /// The data listener's token, which the Hello carries.
@@ -4079,9 +4420,11 @@ impl<R, W> Transport<R, W> {
             child: None,
             approved_login: None,
             worker_setup: None,
-            tcp_socket: None,
+            data_socket: None,
+            udp: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             admission: Vec::new(),
             token: Vec::new(),
         }
@@ -4101,7 +4444,7 @@ impl RemoteSpec {
     ) -> Result<RemoteConn>
     where
         R: Read + Send + 'static,
-        W: Write + Send + std::os::fd::AsFd + 'static,
+        W: Write + Send + 'static,
     {
         // Keep network compression, but not on the local receiver's hop:
         // recompressing forwarded blocks there adds CPU work to downloads.
@@ -4111,10 +4454,24 @@ impl RemoteSpec {
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
         let replies = reply_queue(self.read_ahead, &role);
         let started = (|| {
-            // A child's output is its stdin pipe, not a socket.
+            // A child's output is its stdin pipe, which is not watched.
+            let closed: Option<ClosedCheck> =
+                match (&transport.data_socket, &transport.named_socket) {
+                    (Some(socket), _) => {
+                        let socket = socket.clone();
+                        Some(Box::new(move || socket.is_closed()))
+                    }
+                    (None, Some(socket)) => {
+                        let socket = socket.try_clone().context("watch a paced connection")?;
+                        Some(Box::new(move || {
+                            crate::bwlimit::transport::socket_closed(&socket)
+                        }))
+                    }
+                    (None, None) => None,
+                };
             let output = paced_output(
                 transport.writer,
-                transport.child.is_none(),
+                closed,
                 transport.pacing.as_ref(),
                 &handshake,
             )?;
@@ -4168,9 +4525,11 @@ impl RemoteSpec {
             rpc_observation: None,
             write_stream: None,
             peer: None,
-            tcp_socket: transport.tcp_socket,
+            data_socket: transport.data_socket,
+            udp: transport.udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
+            own_ssh: transport.own_ssh,
             detached: false,
         };
         let conn = finish(hello(conn, compress, transport.token, role))?;
@@ -4181,28 +4540,27 @@ impl RemoteSpec {
     }
 }
 
-/// `socket` as a connection's output, paced by `pacing` when this machine
+/// Whether a connection's peer has closed it.
+type ClosedCheck = Box<dyn Fn() -> bool + Send>;
+
+/// `output` as a connection's output, paced by `pacing` when this machine
 /// sends on it. Bytes before `handshake` clears count for tuning activity
 /// but wait for no budget, so a connection authenticates in time even at a
-/// tiny cap. A paced socket also stops waiting once its peer has closed it;
-/// a child's pipe (`socket: false`) is not watched.
+/// tiny cap. It also stops waiting once `closed` finds that its peer has
+/// closed it.
 fn paced_output<S>(
     output: S,
-    socket: bool,
+    closed: Option<ClosedCheck>,
     pacing: Option<&TransportPacing>,
     handshake: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Box<dyn Write + Send>>
 where
-    S: Write + Send + std::os::fd::AsFd + 'static,
+    S: Write + Send + 'static,
 {
     let Some(pacing) = pacing.filter(|p| !p.remote_sender) else {
         return Ok(Box::new(output));
     };
     let scheduler = pacing.scheduler.clone();
-    let closed = socket
-        .then(|| output.as_fd().try_clone_to_owned())
-        .transpose()
-        .context("watch a paced connection")?;
     Ok(Box::new(crate::bwlimit::transport::PacedWriter {
         unpaced: Some(handshake.clone()),
         inner: crate::bwlimit::activity::ActivityIo {
@@ -4213,9 +4571,7 @@ where
         budget: pacing.budget.clone(),
         stopped: move || {
             scheduler.upgrade().is_none_or(|s| s.is_aborted())
-                || closed
-                    .as_ref()
-                    .is_some_and(crate::bwlimit::transport::socket_closed)
+                || closed.as_ref().is_some_and(|closed| closed())
         },
     }))
 }
@@ -4251,17 +4607,62 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
 
-/// Whether each of these addresses answers on `port` within `wait`.
+/// Whether each of these addresses answers on `port` within `wait`, and which
+/// ones answer over UDP as well if there is a listener.
 fn probe_candidates(
     mut candidates: Vec<TcpCandidate>,
     port: u16,
     wait: std::time::Duration,
+    udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
-    let unanswered = probe_reachable(&mut candidates, port, wait)?;
+    let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
+    let udp = udp.and_then(|listener| {
+        let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
+        Some((listener, probes))
+    });
+    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait)?;
+    let udp = udp.and_then(|(listener, probes)| {
+        // UDP takes a path that TCP connections would take, so that these can
+        // stand in for it.
+        let chosen = select_tcp_candidates(candidates.clone());
+        let chosen = chosen.iter().zip(resolved);
+        let addresses: Vec<SocketAddr> = chosen
+            .filter(|(candidate, _)| candidate.selected)
+            .flat_map(|(_, addresses)| addresses)
+            .filter(|address| accepted.contains(address))
+            .collect();
+        (!addresses.is_empty()).then(|| UdpRoute::new(listener, probes, addresses))
+    });
     Ok(ProbedRoutes {
         candidates,
         unanswered_after: unanswered.then_some(wait),
+        udp,
     })
+}
+
+/// This copy sends its data over SSH, after a short wait. Find out meanwhile
+/// whether an address only answers later than that, as one behind a relay may,
+/// so that the next copy waits for it. More than that copy's `usual` wait would
+/// be of no use.
+fn await_late_answer(
+    blocked: blocked_port::BlockedPort,
+    candidates: Vec<TcpCandidate>,
+    port: u16,
+    usual: std::time::Duration,
+) {
+    // Each on its own, since the copy may end before the last one. That leaves
+    // nothing behind.
+    for candidate in candidates {
+        let blocked = blocked.clone();
+        let _ = std::thread::Builder::new()
+            .name("syq-late-answer".into())
+            .spawn(move || {
+                let answers = probe_candidates(vec![candidate], port, usual, None);
+                if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
+                    blocked.answered();
+                }
+            });
+    }
 }
 
 /// Whether this machine dials an address the remote host advertised for its
@@ -4343,29 +4744,42 @@ enum ProbeAnswer {
     NoAnswer,
 }
 
-/// Concurrently probe which (addr, speed) entries accept a TCP connection on
-/// `port` within `wait`, preserving the server's priority order. Used once per
-/// endpoint. Returns whether some address gave no answer at all.
+fn look_up(name: &str, port: u16) -> Vec<SocketAddr> {
+    (name, port)
+        .to_socket_addrs()
+        .map(|addresses| addresses.take(MAX_RESOLVED_TCP_ADDRESSES + 1).collect())
+        .unwrap_or_default()
+}
+
+/// Look up and probe `candidates` in one go.
+#[cfg(test)]
 fn probe_reachable(
     candidates: &mut [TcpCandidate],
     port: u16,
     wait: std::time::Duration,
 ) -> Result<bool> {
-    probe_reachable_with(candidates, port, wait, |name, port| {
-        (name, port)
-            .to_socket_addrs()
-            .map(|addresses| addresses.take(MAX_RESOLVED_TCP_ADDRESSES + 1).collect())
-            .unwrap_or_default()
-    })
+    probe_reachable_with(candidates, port, wait, look_up)
 }
 
 /// [`probe_reachable`], looking names up with `resolve`.
+#[cfg(test)]
 fn probe_reachable_with(
     candidates: &mut [TcpCandidate],
     port: u16,
     wait: std::time::Duration,
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
+    let resolved = resolve_candidates(candidates, port, wait, resolve)?;
+    Ok(probe_resolved(candidates, &resolved, wait)?.0)
+}
+
+/// The socket addresses of each candidate, looking names up with `resolve`.
+fn resolve_candidates(
+    candidates: &mut [TcpCandidate],
+    port: u16,
+    wait: std::time::Duration,
+    resolve: fn(&str, u16) -> Vec<SocketAddr>,
+) -> Result<Vec<Vec<SocketAddr>>> {
     // One extra candidate is the coordinator's SSH target.
     if candidates.len() > MAX_ADVERTISED_TCP_ADDRESSES + 1 {
         bail!("too many TCP probe candidates");
@@ -4408,7 +4822,18 @@ fn probe_reachable_with(
     }
 
     mark_ssh_target_addresses(candidates, &resolved);
+    Ok(resolved)
+}
 
+/// Concurrently probe which candidates accept a TCP connection at one of
+/// their `resolved` addresses within `wait`, preserving the server's priority
+/// order. Used once per endpoint. Returns whether some address gave no answer
+/// at all, and which ones accepted a connection by the time that settled it.
+fn probe_resolved(
+    candidates: &mut [TcpCandidate],
+    resolved: &[Vec<SocketAddr>],
+    wait: std::time::Duration,
+) -> Result<(bool, Vec<SocketAddr>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
     // for every candidate that led there.
@@ -4430,14 +4855,19 @@ fn probe_reachable_with(
         }
     }
 
+    let accepted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (tx, rx) = std::sync::mpsc::channel();
     for (t, (addr, _)) in targets.iter().enumerate() {
         let tx = tx.clone();
         let addr = *addr;
+        let accepted = accepted.clone();
         std::thread::Builder::new()
             .spawn(move || {
                 let answer = match TcpStream::connect_timeout(&addr, wait) {
-                    Ok(_) => ProbeAnswer::Accepted,
+                    Ok(_) => {
+                        accepted.lock().unwrap().push(addr);
+                        ProbeAnswer::Accepted
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                         ProbeAnswer::NoAnswer
                     }
@@ -4450,13 +4880,15 @@ fn probe_reachable_with(
     }
     drop(tx);
 
-    Ok(collect_probe_results(
+    let unanswered = collect_probe_results(
         candidates,
         &targets,
         remaining,
         rx,
         std::time::Instant::now() + wait + TCP_PROBE_COLLECTION,
-    ))
+    );
+    let accepted = accepted.lock().unwrap().clone();
+    Ok((unanswered, accepted))
 }
 
 /// Note which advertised addresses the SSH target name resolved to, and
@@ -4558,9 +4990,14 @@ fn collect_probe_results(
     unanswered
 }
 
-fn validate_advertised_tcp_port(port: u16, requested: (u16, u16)) -> Result<()> {
+/// Whether a listener that may use the `requested` ports can have this one.
+fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
     // (0, 0) asks the operating system to allocate an ephemeral port.
-    if port == 0 || (requested != (0, 0) && !(requested.0..=requested.1).contains(&port)) {
+    port != 0 && (requested == (0, 0) || (requested.0..=requested.1).contains(&port))
+}
+
+fn validate_advertised_tcp_port(port: u16, requested: (u16, u16)) -> Result<()> {
+    if !is_requested_port(port, requested) {
         bail!(
             "TCP listener advertised port {port} outside requested range {}-{}",
             requested.0,
@@ -4598,9 +5035,16 @@ pub struct TcpInfo {
     pub failure: Option<String>,
     /// Round-robin cursor so successive data connections use different addresses.
     pub next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The UDP path that data takes instead while it works.
+    pub(crate) udp: Option<std::sync::Arc<UdpRoute>>,
 }
 
 impl TcpInfo {
+    /// Whether data takes a UDP path instead.
+    fn uses_udp(&self) -> bool {
+        self.udp.as_ref().is_some_and(|udp| udp.works())
+    }
+
     pub(crate) fn connect_socket(&self) -> Result<TcpStream> {
         let n = self.addrs.len();
         let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;

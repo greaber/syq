@@ -45,7 +45,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// An invalid command line, reported with status 2 as other commands do.
@@ -103,9 +103,12 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
             .iter()
             .all(|location| !location.is_remote());
     // A base directory that cannot be resolved is the copy's to report.
-    if let Some(local) = local.then(|| Local::new(copy)).flatten() {
-        let nested = local.check_overlap()?;
-        if let Some(plan) = local.plan_renames(nested, request.asks_for_metadata()) {
+    let local = if local { Local::new(copy)? } else { None };
+    if let Some(local) = local {
+        let landing = local.landing()?;
+        let sources = local.find_sources()?;
+        let checked = local.check_overlap(landing, &sources)?;
+        if let Some(plan) = local.plan_renames(sources, checked, request.asks_for_metadata()) {
             if plan.copied.is_empty() {
                 if let Some(code) = rename(plan, copy)? {
                     return Ok(code);
@@ -272,12 +275,47 @@ fn id(metadata: RootMetadata) -> Id {
     (metadata.dev, metadata.ino)
 }
 
+/// None for a path that does not resolve, which the copy reports, but an
+/// error where this process may open no more files: the checks must not pass
+/// over what they could not look at.
+fn unless_exhausted<T>(found: Result<T>) -> Result<Option<T>> {
+    let exhausted = |error: &anyhow::Error| {
+        error.chain().any(|cause| {
+            let cause = cause.downcast_ref::<io::Error>();
+            matches!(
+                cause.and_then(io::Error::raw_os_error),
+                Some(libc::EMFILE | libc::ENFILE)
+            )
+        })
+    };
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if exhausted(&error) => {
+            Err(error).context("nothing was moved, because its paths cannot be checked")
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Look up each of `items`, overlapping where that is slow. Lookups that
+/// found no descriptor left while others ran are repeated one at a time.
+fn look_up<T: Sync, R: Send>(
+    items: &[T],
+    find: impl Fn(&T) -> Result<Option<R>> + Sync,
+) -> Result<Vec<Option<R>>> {
+    crate::fsops::look_up_scoped(items, &find)
+        .into_iter()
+        .zip(items)
+        .map(|(found, item)| found.or_else(|_| find(item)))
+        .collect()
+}
+
 /// The directories from `directory` up to `/`, by identity; the first is
 /// `directory` itself. Climbing stops early where a parent cannot be opened.
-fn ancestry(directory: &File) -> Vec<Id> {
+fn ancestry(directory: &File) -> Result<Vec<Id>> {
     let mut ids = Vec::new();
-    let Ok(mut current) = directory.try_clone() else {
-        return ids;
+    let Some(mut current) = unless_exhausted(directory.try_clone().map_err(Into::into))? else {
+        return Ok(ids);
     };
     loop {
         let Ok(metadata) = crate::rooted::metadata_at(current.as_raw_fd(), c".") else {
@@ -288,12 +326,57 @@ fn ancestry(directory: &File) -> Vec<Id> {
             break;
         }
         ids.push(id(metadata));
-        match crate::rooted::open_operator_directory_at(&current, b"..") {
-            Ok(parent) => current = parent,
-            Err(_) => break,
+        let parent = crate::rooted::open_operator_directory_at(&current, b"..");
+        match unless_exhausted(parent)? {
+            Some(parent) => current = parent,
+            None => break,
         }
     }
-    ids
+    Ok(ids)
+}
+
+/// A directory that holds sources, opened once for all of them.
+struct Parent {
+    directory: File,
+    mount: Option<u64>,
+}
+
+impl Parent {
+    fn new(directory: File) -> Arc<Self> {
+        let mount = mount(&directory);
+        Arc::new(Self { directory, mount })
+    }
+}
+
+/// A source's final component, not followed, as `syq rm` selects it.
+struct Source {
+    metadata: RootMetadata,
+    /// Its name in the directory that holds it, empty when the path ended at
+    /// its base, such as `.`.
+    name: CString,
+    /// The directories above it, nearest first.
+    above: Arc<Vec<Id>>,
+    /// The directory holding it, unless its contents are selected.
+    parent: Option<Arc<Parent>>,
+    /// With `--srcs-in`, what it holds, or None where it cannot be read.
+    contents: Option<Contents>,
+}
+
+/// What a `--srcs-in` directory holds.
+struct Contents {
+    /// The directory itself. An empty one need not stay open.
+    directory: Option<Arc<Parent>>,
+    names: Vec<Vec<u8>>,
+}
+
+/// What the checks before a move found out, for planning it.
+#[derive(Default)]
+struct Checked {
+    /// Whether one source holds another.
+    nested: bool,
+    /// The existing destination directory, and the entries there that have
+    /// the sources' names.
+    destination: Option<(Id, HashMap<Vec<u8>, RootMetadata>)>,
 }
 
 /// The mount a directory was opened through, where the kernel tells: a
@@ -369,7 +452,7 @@ enum Landing {
 }
 
 impl<'a> Local<'a> {
-    fn new(copy: &'a Args) -> Option<Self> {
+    fn new(copy: &'a Args) -> Result<Option<Self>> {
         let source_policy = policy(copy.follows_native_source_paths());
         let destination_policy = policy(copy.follows_native_destination_paths());
         // Absolute sources ignore -C, as the copy and the removal do, so an
@@ -378,18 +461,23 @@ impl<'a> Local<'a> {
             .iter()
             .any(|source| !expand(&source.path).starts_with(b"/"));
         let base = match (&copy.native.source_root, &copy.native.source_cwd) {
-            (Some(root), _) => Some((resolve_directory(&expand(root), source_policy)?, true)),
-            (None, Some(cwd)) if relative => {
-                Some((resolve_directory(&expand(cwd), source_policy)?, false))
-            }
+            (Some(root), _) => Some((root, true)),
+            (None, Some(cwd)) if relative => Some((cwd, false)),
             _ => None,
         };
-        Some(Self {
+        let base = match base {
+            Some((path, confined)) => match resolve_directory(&expand(path), source_policy)? {
+                Some(directory) => Some((directory, confined)),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        Ok(Some(Self {
             copy,
             source_policy,
             destination_policy,
             base,
-        })
+        }))
     }
 
     fn sources(&self) -> &'a [Location] {
@@ -404,30 +492,119 @@ impl<'a> Local<'a> {
         label(&self.copy.native.locations.last().expect("copy target").path)
     }
 
-    /// A source's final component, not followed, as `syq rm` selects it.
-    /// None where the copy decides what the path means or reports it.
-    fn source(&self, path: &[u8]) -> Option<PinnedPath> {
-        let path = expand(path);
-        let entry = OperatorFinalComponent::UnpinnedEntry {
-            follow_symlink: false,
-        };
-        match &self.base {
+    /// Resolve a source path as the copy and the removal do. None where the
+    /// copy decides what the path means or reports it.
+    fn resolve(&self, path: &[u8], last: OperatorFinalComponent) -> Result<Option<PinnedPath>> {
+        let hops = &mut Vec::new();
+        unless_exhausted(match &self.base {
             Some((directory, confined)) if !path.starts_with(b"/") => {
                 OperatorResolver::beneath(directory, *confined, self.source_policy)
-                    .ok()?
-                    .resolve(&path, entry, false, &mut Vec::new())
-                    .ok()
+                    .and_then(|resolver| resolver.resolve(path, last, false, hops))
             }
-            Some((_, true)) => None,
-            _ => OperatorResolver::resolve_process(
-                &path,
-                self.source_policy,
-                entry,
-                false,
-                &mut Vec::new(),
-            )
-            .ok(),
-        }
+            Some((_, true)) => return Ok(None),
+            _ => OperatorResolver::resolve_process(path, self.source_policy, last, false, hops),
+        })
+    }
+
+    /// Find every source, in order. Named sources in one directory share its
+    /// resolution, which costs several calls for every component of a path,
+    /// and its descriptor. None where the copy decides what the path means
+    /// or reports it.
+    fn find_sources(&self) -> Result<Vec<Option<Source>>> {
+        let paths: Vec<_> = self
+            .sources()
+            .iter()
+            .map(|source| (expand(&source.path), source.copies_contents()))
+            .collect();
+        // The directory part of a named source's path, and its last name.
+        let split = |path: &[u8]| {
+            let name = crate::cli::native_basename(path)?.len();
+            let (parent, name) = path.split_at(path.len() - name);
+            let parent = if parent.is_empty() { b"." } else { parent };
+            Some((parent.to_vec(), CString::new(name).ok()?))
+        };
+        let mut known = HashSet::new();
+        let parents: Vec<_> = paths
+            .iter()
+            .filter(|(_, contents)| !contents)
+            .filter_map(|(path, _)| split(path))
+            .filter(|(parent, _)| known.insert(parent.clone()))
+            .map(|(parent, _)| parent)
+            .collect();
+        // Each is climbed by itself: a directory that is mounted in two
+        // places has one identity and different directories above it.
+        let resolved = look_up(&parents, |path| {
+            let last = OperatorFinalComponent::Directory;
+            let Some(PinnedPath::Directory(found)) = self.resolve(path, last)? else {
+                return Ok(None);
+            };
+            let (directory, _) = found.into_parts();
+            let above = Arc::new(ancestry(&directory)?);
+            Ok(Some((Parent::new(directory), above)))
+        })?;
+        let parents: HashMap<_, _> = parents.into_iter().zip(resolved).collect();
+        look_up(&paths, |(path, contents)| {
+            let named = if *contents { None } else { split(path) };
+            let Some((parent, name)) = named else {
+                return self.find_whole(path, *contents);
+            };
+            let Some(Some((parent, above))) = parents.get(&parent).cloned() else {
+                return Ok(None);
+            };
+            let metadata = crate::rooted::metadata_at(parent.directory.as_raw_fd(), &name);
+            Ok(metadata.ok().map(|metadata| Source {
+                metadata,
+                name,
+                above,
+                parent: Some(parent),
+                contents: None,
+            }))
+        })
+    }
+
+    /// Find a source whose contents are selected, or whose path does not end
+    /// in a name.
+    fn find_whole(&self, path: &[u8], contents: bool) -> Result<Option<Source>> {
+        let last = OperatorFinalComponent::UnpinnedEntry {
+            follow_symlink: false,
+        };
+        let (metadata, entry, directory) = match self.resolve(path, last)? {
+            Some(PinnedPath::Leaf(leaf)) => (leaf.metadata(), Some(leaf), None),
+            Some(PinnedPath::Directory(found)) => {
+                let metadata = found.metadata();
+                let (directory, entry) = found.into_parts();
+                (metadata, entry, Some(directory))
+            }
+            _ => return Ok(None),
+        };
+        let (above, name, parent) = match (entry, &directory) {
+            (Some(entry), _) => {
+                let (parent, name, _, _) = entry.into_parts();
+                let above = ancestry(&parent)?;
+                // Only what the directory holds is renamed.
+                (above, name, (!contents).then(|| Parent::new(parent)))
+            }
+            (None, Some(directory)) => {
+                let above = ancestry(directory)?.into_iter().skip(1).collect();
+                (above, CString::default(), None)
+            }
+            (None, None) => return Ok(None),
+        };
+        let contents = match directory.filter(|_| contents) {
+            Some(directory) => unless_exhausted(list_directory(&directory).map_err(Into::into))?
+                .map(|names| Contents {
+                    directory: (!names.is_empty()).then(|| Parent::new(directory)),
+                    names,
+                }),
+            None => None,
+        };
+        Ok(Some(Source {
+            metadata,
+            name,
+            above: Arc::new(above),
+            parent,
+            contents,
+        }))
     }
 
     fn landing(&self) -> Result<Option<Landing>> {
@@ -436,34 +613,35 @@ impl<'a> Local<'a> {
             let entry = OperatorFinalComponent::UnpinnedEntry {
                 follow_symlink: false,
             };
-            let Ok(resolved) = OperatorResolver::resolve_process(
+            let Some(resolved) = unless_exhausted(OperatorResolver::resolve_process(
                 &target,
                 self.destination_policy,
                 entry,
                 true,
                 &mut Vec::new(),
-            ) else {
+            ))?
+            else {
                 return Ok(None);
             };
             let held_entry = |parent: File, metadata, name: &CString| {
-                let above = ancestry(&parent);
+                let above = ancestry(&parent)?;
                 let entry = (
                     id(metadata),
                     above.first().copied(),
                     name.to_bytes().to_vec(),
                 );
-                (above, Some(entry), Some(parent))
+                anyhow::Ok((above, Some(entry), Some(parent)))
             };
             let (above, entry, directory) = match resolved {
                 PinnedPath::Missing(missing) => {
                     let (parent, components) = missing.into_parts();
                     check_missing(&self.target_label(), &components)?;
-                    (ancestry(&parent), None, None)
+                    (ancestry(&parent)?, None, None)
                 }
                 PinnedPath::Leaf(leaf) => {
                     let metadata = leaf.metadata();
                     let (parent, name, _, _) = leaf.into_parts();
-                    held_entry(parent, metadata, &name)
+                    held_entry(parent, metadata, &name)?
                 }
                 PinnedPath::Directory(directory) => {
                     let metadata = directory.metadata();
@@ -471,10 +649,10 @@ impl<'a> Local<'a> {
                     match entry {
                         Some(entry) => {
                             let (parent, name, _, _) = entry.into_parts();
-                            held_entry(parent, metadata, &name)
+                            held_entry(parent, metadata, &name)?
                         }
                         None => {
-                            let above = ancestry(&directory).into_iter().skip(1).collect();
+                            let above = ancestry(&directory)?.into_iter().skip(1).collect();
                             (above, Some((id(metadata), None, Vec::new())), None)
                         }
                     }
@@ -487,20 +665,21 @@ impl<'a> Local<'a> {
                 above,
             }));
         }
-        let Ok(resolved) = OperatorResolver::resolve_process(
+        let Some(resolved) = unless_exhausted(OperatorResolver::resolve_process(
             &target,
             self.destination_policy,
             OperatorFinalComponent::Directory,
             true,
             &mut Vec::new(),
-        ) else {
+        ))?
+        else {
             return Ok(None);
         };
         Ok(match resolved {
             PinnedPath::Directory(directory) => {
                 let (directory, _) = directory.into_parts();
                 Some(Landing::Inside {
-                    above: ancestry(&directory),
+                    above: ancestry(&directory)?,
                     directory: Some(directory),
                 })
             }
@@ -508,7 +687,7 @@ impl<'a> Local<'a> {
                 let (parent, components) = missing.into_parts();
                 check_missing(&self.target_label(), &components)?;
                 Some(Landing::Inside {
-                    above: ancestry(&parent),
+                    above: ancestry(&parent)?,
                     directory: None,
                 })
             }
@@ -518,98 +697,50 @@ impl<'a> Local<'a> {
 
     /// Refuse a move whose copy could land where its removal then deletes,
     /// before anything changes. Paths that do not resolve are left to the
-    /// copy, which reports them and so removes nothing. Returns whether one
-    /// source holds another.
-    fn check_overlap(&self) -> Result<bool> {
-        let landing = self.landing()?;
+    /// copy, which reports them and so removes nothing.
+    fn check_overlap(
+        &self,
+        landing: Option<Landing>,
+        sources: &[Option<Source>],
+    ) -> Result<Checked> {
         let follow = self.copy.follows_native_source_paths();
         let mut roots = Vec::new();
         let mut names = Vec::new();
         // The directories above the sources, each with the first source
         // beneath it, to find a destination that contains one.
         let mut containing: HashMap<Id, usize> = HashMap::new();
-        let mut climbed = HashSet::new();
-        let mut climb = |above: &[Id], index: usize| {
-            for ancestor in above {
-                containing.entry(*ancestor).or_insert(index);
-            }
-        };
-        for source in self.sources() {
+        for (source, found) in self.sources().iter().zip(sources) {
+            let Some(found) = found else {
+                continue;
+            };
             let path = label(&source.path);
             let index = roots.len();
-            // The removal's target, its parent's identity, and its name.
-            let (metadata, parent, name) = match self.source(&source.path) {
-                Some(PinnedPath::Leaf(leaf)) => {
-                    let metadata = leaf.metadata();
-                    let directory_selector = matches!(
-                        source.selection,
-                        SourceSelection::Directory | SourceSelection::Contents
-                    );
-                    if follow && directory_selector && metadata.is_symlink() {
-                        bail!(
-                            "{} is a symlink: syq mv would copy the directory it names and then could not remove the link; name the directory itself, or move the link with --src-non-dir",
-                            path.display()
-                        );
-                    }
-                    let (parent, name, _, _) = leaf.into_parts();
-                    (metadata, Some(parent), name.to_bytes().to_vec())
-                }
-                Some(PinnedPath::Directory(directory)) => {
-                    let metadata = directory.metadata();
-                    let (opened, entry) = directory.into_parts();
-                    if source.copies_contents() {
-                        let readable = crate::sys::open_at(
-                            opened.as_raw_fd(),
-                            c".",
-                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                            0,
-                        );
-                        if let Ok(inside) = readable.and_then(crate::sys::directory_names) {
-                            names.extend(inside);
-                        }
-                    }
-                    match entry {
-                        Some(entry) => {
-                            let (parent, name, _, _) = entry.into_parts();
-                            (metadata, Some(parent), name.to_bytes().to_vec())
-                        }
-                        // The path ended at its base, such as `.`.
-                        None => {
-                            let above = ancestry(&opened);
-                            climb(above.get(1..).unwrap_or_default(), index);
-                            roots.push(Root {
-                                id: id(metadata),
-                                label: path,
-                                parent: above.get(1).copied(),
-                                name: Vec::new(),
-                                contents: source.copies_contents(),
-                            });
-                            continue;
-                        }
-                    }
-                }
-                _ => continue,
-            };
+            let directory_selector = matches!(
+                source.selection,
+                SourceSelection::Directory | SourceSelection::Contents
+            );
+            if follow && directory_selector && found.metadata.is_symlink() {
+                bail!(
+                    "{} is a symlink: syq mv would copy the directory it names and then could not remove the link; name the directory itself, or move the link with --src-non-dir",
+                    path.display()
+                );
+            }
+            if let Some(inside) = &found.contents {
+                names.extend(inside.names.iter().cloned());
+            }
             if !source.copies_contents() {
                 if let Some(name) = crate::cli::native_basename(&source.path) {
                     names.push(name.to_vec());
                 }
             }
-            let parent = parent.and_then(|parent| {
-                let parent_id = crate::rooted::metadata_at(parent.as_raw_fd(), c".")
-                    .ok()
-                    .map(id)?;
-                // Sources in one directory share what is above it.
-                if climbed.insert(parent_id) {
-                    climb(&ancestry(&parent), index);
-                }
-                Some(parent_id)
-            });
+            for ancestor in found.above.iter() {
+                containing.entry(*ancestor).or_insert(index);
+            }
             roots.push(Root {
-                id: id(metadata),
+                id: id(found.metadata),
                 label: path,
-                parent,
-                name,
+                parent: found.above.first().copied(),
+                name: found.name.to_bytes().to_vec(),
                 contents: source.copies_contents(),
             });
         }
@@ -622,8 +753,12 @@ impl<'a> Local<'a> {
         let nested = roots.iter().any(|root| {
             containing.contains_key(&root.id) || (!root.contents && emptied.contains(&root.id))
         });
+        let mut checked = Checked {
+            nested,
+            destination: None,
+        };
         let Some(landing) = landing.filter(|_| !roots.is_empty()) else {
-            return Ok(nested);
+            return Ok(checked);
         };
         let target = label(&self.copy.native.locations.last().expect("copy target").path);
         let by_id: HashMap<Id, usize> = roots
@@ -648,21 +783,26 @@ impl<'a> Local<'a> {
                 let mut entries = Vec::new();
                 if let Some(directory) = &directory {
                     let parent = above.first().copied();
-                    for name in &names {
-                        let Ok(name) = CString::new(name.clone()) else {
-                            continue;
-                        };
-                        if let Ok(metadata) =
-                            crate::rooted::metadata_at(directory.as_raw_fd(), &name)
-                        {
-                            entries.push((
-                                id(metadata),
-                                parent,
-                                name.to_bytes().to_vec(),
-                                target.join(OsStr::from_bytes(name.to_bytes())),
-                            ));
-                        }
+                    let there = crate::fsops::look_up_scoped(&names, |name| {
+                        let name = CString::new(name.as_slice()).ok()?;
+                        crate::rooted::metadata_at(directory.as_raw_fd(), &name).ok()
+                    });
+                    let there = || {
+                        let found = names.iter().zip(&there);
+                        found.filter_map(|(name, there)| Some((name, (*there)?)))
+                    };
+                    for (name, metadata) in there() {
+                        entries.push((
+                            id(metadata),
+                            parent,
+                            name.clone(),
+                            target.join(OsStr::from_bytes(name)),
+                        ));
                     }
+                    checked.destination = parent.map(|directory| {
+                        let entries = there().map(|(name, metadata)| (name.clone(), metadata));
+                        (directory, entries.collect())
+                    });
                     refuse_one_entry(directory, &entries)?;
                 }
                 (above, entries, directory)
@@ -737,7 +877,7 @@ impl<'a> Local<'a> {
                 );
             }
         }
-        Ok(nested)
+        Ok(checked)
     }
 
     /// Whether the paths given still lead to the other sources after these
@@ -757,11 +897,14 @@ impl<'a> Local<'a> {
         if paths.any(|path| leaves(&expand(path))) {
             return false;
         }
-        let Some(working) = resolve_directory(b".", self.source_policy) else {
+        let Ok(Some(working)) = resolve_directory(b".", self.source_policy) else {
             return false;
         };
         let starts = std::iter::once(&working).chain(self.base.iter().map(|(base, _)| base));
-        let above: HashSet<Id> = starts.flat_map(ancestry).collect();
+        let Ok(above) = starts.map(ancestry).collect::<Result<Vec<_>>>() else {
+            return false;
+        };
+        let above: HashSet<Id> = above.into_iter().flatten().collect();
         !renames
             .iter()
             .any(|rename| above.contains(&id(rename.source)))
@@ -770,66 +913,72 @@ impl<'a> Local<'a> {
     /// Plan which sources to rename and which to copy, or None where the
     /// copy must take them all: nothing can be renamed, two sources have one
     /// name, a source is not what its selector requires, or any lookup
-    /// fails. Nothing is changed here. `nested` says that one source holds
-    /// another, which moving the first would take along, and `metadata` that
-    /// the options ask for metadata, which a copy then sets.
-    fn plan_renames(&self, nested: bool, metadata: bool) -> Option<Plan> {
-        if nested {
+    /// fails. Nothing is changed here, and what the checks looked up is not
+    /// looked up again: each rename looks at what it depends on. `metadata`
+    /// says that the options ask for metadata, which a copy then sets.
+    fn plan_renames(
+        &self,
+        sources: Vec<Option<Source>>,
+        checked: Checked,
+        metadata: bool,
+    ) -> Option<Plan> {
+        // Moving one source would take along another that it holds.
+        if checked.nested {
             return None;
         }
         let copy = self.copy;
         let follow = copy.follows_native_source_paths();
         let target = self.target();
-        // Each source's parent, name, label, and name at the destination,
-        // with the argument that selects it.
+        // Each source's directory, name, metadata, and label, its name at the
+        // destination, and the argument that selects it.
         let mut found = Vec::new();
-        for source in self.sources() {
-            let path = &source.path;
-            let resolved = self.source(path)?;
+        for (argument, source) in self.sources().iter().zip(sources) {
+            let path = &argument.path;
+            let Source {
+                metadata,
+                name,
+                parent,
+                contents,
+                ..
+            } = source?;
             let label = label(path);
-            match (resolved, source.selection) {
-                (PinnedPath::Directory(directory), SourceSelection::Contents) => {
-                    let (directory, _) = directory.into_parts();
-                    let names = list_directory(&directory).ok()?;
-                    // One descriptor serves every entry of the directory.
-                    let directory = Rc::new(directory);
-                    for name in names {
-                        let name = CString::new(name).ok()?;
-                        let child = label.join(OsStr::from_bytes(name.as_bytes()));
-                        found.push((directory.clone(), name.clone(), child, name, source));
-                    }
+            if argument.copies_contents() {
+                let Contents { directory, names } = contents?;
+                for name in names {
+                    let name = CString::new(name).ok()?;
+                    let child = label.join(OsStr::from_bytes(name.as_bytes()));
+                    let target = name.clone();
+                    found.push((directory.clone()?, name, None, child, target, argument));
                 }
-                (
-                    PinnedPath::Directory(directory),
-                    SourceSelection::Named
-                    | SourceSelection::NamedNoFollow
-                    | SourceSelection::Directory,
-                ) => {
-                    let (_, entry) = directory.into_parts();
-                    let (parent, name, _, _) = entry?.into_parts();
-                    let target_name = CString::new(crate::cli::native_basename(path)?).ok()?;
-                    found.push((Rc::new(parent), name, label, target_name, source));
-                }
-                (PinnedPath::Leaf(leaf), selection) => {
-                    let symlink = leaf.metadata().is_symlink();
-                    // A named symlink needs --src-non-dir to move the link
-                    // itself; the copy explains that. With a follow option
-                    // the copy takes what the link names instead, or refuses
-                    // a directory that --src-non-dir names through a link.
-                    let allowed = match selection {
-                        SourceSelection::File => !(symlink && follow),
-                        SourceSelection::Named | SourceSelection::NamedNoFollow => !symlink,
-                        _ => false,
-                    };
-                    if !allowed {
-                        return None;
-                    }
-                    let (parent, name, _, _) = leaf.into_parts();
-                    let target_name = CString::new(crate::cli::native_basename(path)?).ok()?;
-                    found.push((Rc::new(parent), name, label, target_name, source));
-                }
-                _ => return None,
+                continue;
             }
+            // A named symlink needs --src-non-dir to move the link itself;
+            // the copy explains that. With a follow option the copy takes
+            // what the link names instead, or refuses a directory that
+            // --src-non-dir names through a link.
+            let symlink = metadata.is_symlink();
+            let allowed = match argument.selection {
+                SourceSelection::File => !(metadata.is_dir() || symlink && follow),
+                SourceSelection::Named | SourceSelection::NamedNoFollow => !symlink,
+                SourceSelection::Directory => metadata.is_dir(),
+                _ => false,
+            };
+            if !allowed {
+                return None;
+            }
+            let target = CString::new(crate::cli::native_basename(path)?).ok()?;
+            found.push((parent?, name, Some(metadata), label, target, argument));
+        }
+        // What `--srcs-in` directories hold, looked up together.
+        let unknown: Vec<usize> = (0..found.len())
+            .filter(|index| found[*index].2.is_none())
+            .collect();
+        let looked = crate::fsops::look_up_scoped(&unknown, |index| {
+            let (parent, name, ..) = &found[*index];
+            crate::rooted::metadata_at(parent.directory.as_raw_fd(), name).ok()
+        });
+        for (index, metadata) in unknown.into_iter().zip(looked) {
+            found[index].2 = Some(metadata?);
         }
 
         // The directory that receives the renamed entries.
@@ -873,27 +1022,39 @@ impl<'a> Local<'a> {
             || (exact && existence == Existence::New);
         // --in-place=update writes into the existing file instead.
         let may_replace = !strict && !copy.copy_policy.in_place_update;
-        let device = crate::rooted::metadata_at(nearest.as_raw_fd(), c".")
-            .ok()?
-            .dev;
+        let here = crate::rooted::metadata_at(nearest.as_raw_fd(), c".").ok()?;
         let destination_mount = mount(&nearest);
         let mut names = HashSet::new();
         let mut renames: Vec<Rename> = Vec::new();
         let mut copied = Vec::new();
         let mut copied_bytes = 0;
-        for (parent, source_name, label, target_name, argument) in found {
+        // Not a directory that took the destination's name since.
+        let there = match &checked.destination {
+            Some((directory, there)) if exists && !exact => {
+                if id(here) != *directory {
+                    return None;
+                }
+                Some(there)
+            }
+            _ => None,
+        };
+        for (parent, source_name, source, label, target_name, argument) in found {
+            let source = source?;
             let target_name = name.clone().unwrap_or(target_name);
             // Two sources with one name: the copy refuses them.
             if !names.insert(target_name.clone()) {
                 return None;
             }
-            let source = crate::rooted::metadata_at(parent.as_raw_fd(), &source_name).ok()?;
-            let existing = exists
-                .then(|| crate::rooted::metadata_at(nearest.as_raw_fd(), &target_name).ok())
-                .flatten();
+            let existing = match there {
+                Some(there) => there.get(target_name.as_bytes()).copied(),
+                None if exists => {
+                    crate::rooted::metadata_at(nearest.as_raw_fd(), &target_name).ok()
+                }
+                None => None,
+            };
             // Whether to rename it, and which entry that replaces, if any.
             let replaces = match existing {
-                _ if source.dev != device || mount(&parent) != destination_mount => None,
+                _ if source.dev != here.dev || parent.mount != destination_mount => None,
                 None if exact && existence == Existence::Existing => None,
                 None => Some(None),
                 Some(there)
@@ -1078,7 +1239,7 @@ fn refuse_one_entry(directory: &File, entries: &[Existing]) -> Result<()> {
 
 /// One source and the name it gets.
 struct Rename {
-    parent: Rc<File>,
+    parent: Arc<Parent>,
     name: CString,
     label: PathBuf,
     target_name: CString,
@@ -1112,19 +1273,13 @@ struct Plan {
     fresh: bool,
 }
 
-fn resolve_directory(path: &[u8], policy: OperatorSymlinkPolicy) -> Option<File> {
-    match OperatorResolver::resolve_process(
-        path,
-        policy,
-        OperatorFinalComponent::Directory,
-        false,
-        &mut Vec::new(),
-    )
-    .ok()?
-    {
-        PinnedPath::Directory(directory) => Some(directory.into_parts().0),
+fn resolve_directory(path: &[u8], policy: OperatorSymlinkPolicy) -> Result<Option<File>> {
+    let last = OperatorFinalComponent::Directory;
+    let found = OperatorResolver::resolve_process(path, policy, last, false, &mut Vec::new());
+    Ok(match unless_exhausted(found)? {
+        Some(PinnedPath::Directory(directory)) => Some(directory.into_parts().0),
         _ => None,
-    }
+    })
 }
 
 fn denied(error: &io::Error) -> bool {
@@ -1181,7 +1336,10 @@ impl Renamer {
     /// mkdir(2), which fails if it exists, and renames a directory over
     /// that; for a file it passes the refusal on.
     fn rename(&mut self, rename: &Rename, index: usize) -> io::Result<bool> {
-        let (from, to) = (rename.parent.as_raw_fd(), self.directory.as_raw_fd());
+        let (from, to) = (
+            rename.parent.directory.as_raw_fd(),
+            self.directory.as_raw_fd(),
+        );
         self.check_unchanged(rename)?;
         let mut looked = None;
         if rename.replaces.is_some() || !self.trusted {
@@ -1220,7 +1378,7 @@ impl Renamer {
             if claimed {
                 unsafe { libc::unlinkat(to, rename.target_name.as_ptr(), libc::AT_REMOVEDIR) };
                 // An SFTP server without `posix-rename` replaces nothing.
-                if denied(&error) && writable(&rename.parent) {
+                if denied(&error) && writable(&rename.parent.directory) {
                     return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
                 }
             }
@@ -1242,16 +1400,19 @@ impl Renamer {
         Ok(replaced)
     }
 
-    /// Refuse a source that is not what it was before others were copied.
+    /// Refuse a source that is not what the move was planned with, where
+    /// that matters: after others were copied, which can take long, and where
+    /// it replaces an entry that something else must not replace.
     fn check_unchanged(&self, rename: &Rename) -> io::Result<()> {
-        if self.deferred {
-            let now = crate::rooted::metadata_at(rename.parent.as_raw_fd(), &rename.name)?;
-            // A long copy can outlast the numbers that SSHFS gives to names.
-            let same = !self.numbered && shows(now) == shows(rename.source);
-            if id(now) != id(rename.source) && !same {
-                return Err(io::Error::other(
-                    "it changed while other sources were copied",
-                ));
+        if self.deferred || rename.replaces.is_some() {
+            let now =
+                crate::rooted::metadata_at(rename.parent.directory.as_raw_fd(), &rename.name)?;
+            // A long copy can outlast the numbers that SSHFS gives to names,
+            // and a new entry can get the number of one just removed.
+            let same = id(now) == id(rename.source)
+                || (!self.numbered && shows(now) == shows(rename.source));
+            if !same || now.file_type() != rename.source.file_type() {
+                return Err(io::Error::other("it changed after the move was planned"));
             }
         }
         Ok(())
@@ -1264,7 +1425,7 @@ impl Renamer {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         crate::rooted::rename_noreplace(
-            rename.parent.as_raw_fd(),
+            rename.parent.directory.as_raw_fd(),
             &rename.name,
             self.directory.as_raw_fd(),
             &rename.target_name,
@@ -1421,7 +1582,9 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
         // The copy resolved the path again, perhaps through a symlink that
         // has changed.
         let here = |directory: &File| crate::rooted::metadata_at(directory.as_raw_fd(), c".");
-        let now = resolve_directory(&plan.container, plan.policy);
+        let now = resolve_directory(&plan.container, plan.policy)
+            .ok()
+            .flatten();
         if !now.is_some_and(|now| {
             matches!((here(&now), here(&directory)), (Ok(now), Ok(then)) if id(now) == id(then))
         }) {
@@ -1463,7 +1626,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
         // before failing. Otherwise a copy may do better: it can find that an
         // existing file already matches, and widen permissions.
         let hopeless = denied(&error)
-            && (!writable(&rename.parent)
+            && (!writable(&rename.parent.directory)
                 || (rename.replaces.is_none() && copy.widen_dirs == WidenDirs::None));
         // A reason of our own, not the system's, is no reason to copy: where
         // both names lead to one file, removing the source would remove it.

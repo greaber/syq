@@ -330,12 +330,17 @@ impl SourceAuthority {
         }
         let state = self.state.lock().unwrap();
         self.check_open(&state)?;
-        if let Response::FileHash { size, .. } = response {
-            ensure!(
-                *size <= self.policy.limits.max_file_bytes,
-                "source per-file byte limit exceeded"
-            );
-        }
+        let largest = match response {
+            Response::FileHash { size, .. } => *size,
+            Response::FileHashBatch(files) => {
+                files.iter().flatten().map(|file| file.0).max().unwrap_or(0)
+            }
+            _ => 0,
+        };
+        ensure!(
+            largest <= self.policy.limits.max_file_bytes,
+            "source per-file byte limit exceeded"
+        );
         Ok(())
     }
 
@@ -856,14 +861,48 @@ impl SourceConnection {
     }
 
     /// Whole-file hashing has no length in its wire request. Bound it while
-    /// reading, rather than learning that it exceeded approval after EOF.
+    /// reading, rather than learning that it exceeded approval after EOF. A
+    /// batch is authorized and bounded file by file, as that many requests.
     pub(crate) fn file_hash(&self, ops: &mut FsOps, request: &Request) -> Result<Response> {
-        self.authorize(request)?;
-        let Request::FileHash { path, source } = request else {
-            bail!("expected an approved source file hash")
-        };
+        match request {
+            Request::FileHash { path, source } => {
+                let (size, hash) = self.hash_one(ops, path, source.as_ref())?;
+                Ok(Response::FileHash { size, hash })
+            }
+            Request::FileHashBatch(files) => {
+                ensure!(
+                    files.len() <= crate::proto::MAX_HASHED_FILES,
+                    "a batch names too many files to hash"
+                );
+                let hashes = files
+                    .iter()
+                    .map(|file| {
+                        self.hash_one(ops, &file.path, file.source.as_ref())
+                            .map_err(|error| crate::fsops::wire_error(&error))
+                    })
+                    .collect();
+                // An approval that ended meanwhile refuses the batch, as it
+                // refuses a single request, and keeps the connection.
+                self.authority
+                    .check_open(&self.authority.state.lock().unwrap())?;
+                Ok(Response::FileHashBatch(hashes))
+            }
+            _ => bail!("expected an approved source file hash"),
+        }
+    }
+
+    fn hash_one(
+        &self,
+        ops: &mut FsOps,
+        path: &[u8],
+        source: Option<&RegisteredPath>,
+    ) -> Result<(u64, crate::proto::ContentDigest)> {
+        self.authorize(&Request::FileHash {
+            path: path.to_vec(),
+            source: source.cloned(),
+        })?;
         let mut first = true;
-        ops.file_hash_checked(path, source.as_ref(), &mut |file, size| {
+        ops.whole_file_hash(path, source, &mut |file, size| {
             let state = self.authority.state.lock().unwrap();
             self.authority.check_open(&state)?;
             drop(state);

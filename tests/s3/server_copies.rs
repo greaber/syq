@@ -369,6 +369,38 @@ fn a_separately_authorized_upload_leaves_room_for_delete_connections() {
     );
 }
 
+/// Deletions keep to a share of the open files, but not where the user fixed
+/// the number of requests.
+#[test]
+fn a_separately_authorized_upload_leaves_room_for_a_fixed_number_of_deletions() {
+    for (tuning, refused) in [
+        (
+            "s3-objects=32,s3-requests=224",
+            Some("capacity before pruning"),
+        ),
+        // The workers alone would fit many times.
+        (
+            "s3-objects=4,s3-requests=224",
+            Some("beside 188 connections for deletions"),
+        ),
+        ("s3-objects=32,s3-requests=4", None),
+    ] {
+        let lab = Lab::start("prune-many");
+        let mut command = lab.command(Path::new(env!("CARGO_BIN_EXE_syq")));
+        command
+            .args(UPLOAD)
+            .args(["--prune-before", "--performance-tuning", tuning]);
+        nofile::set_child_nofile_limit(&mut command, 256);
+        let output = command.capture_output().unwrap();
+        let (text, requests) = (output_text(&output), lab.requests());
+        let fits = refused.is_none();
+        assert_eq!(output.status.success(), fits, "{text}\n{requests}");
+        assert_eq!(requests.contains("DELETE "), fits, "{requests}");
+        assert_eq!(requests.contains("PUT "), fits, "{requests}");
+        assert!(refused.is_none_or(|why| text.contains(why)), "{text}");
+    }
+}
+
 #[test]
 fn a_separately_authorized_upload_needs_no_delete_connections_after_a_conflict() {
     let lab = Lab::start("prune-conflict");

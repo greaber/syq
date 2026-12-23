@@ -767,7 +767,8 @@ async fn connect_with(
     fixed_region: bool,
 ) -> Result<Connection> {
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = super::cancel::client(http_client(control.ahead.clone()), uploads);
+    let transport = http_client(control.ahead.clone(), options.short_of_memory);
+    let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,

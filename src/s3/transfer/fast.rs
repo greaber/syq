@@ -28,6 +28,7 @@ pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
 }
 
 const LOCAL_PART: u64 = 64 << 20;
+const TIGRIS_PART: u64 = 16 << 20;
 const LOCAL_WORKERS: usize = 4;
 // Stay within the same bound as the parallel writer (8 MiB in active
 // batches, or 16 MiB in direct buffers, plus the queue and SDK buffers).
@@ -125,8 +126,8 @@ pub(super) enum DownloadSink<'a> {
 }
 
 impl DownloadSink<'_> {
-    fn direct(&self, left: u64) -> bool {
-        matches!(self, Self::Writer(writer) if writer.direct(left))
+    fn direct(&self) -> bool {
+        matches!(self, Self::Writer(writer) if writer.direct())
     }
     async fn write(&mut self, bytes: bytes::Bytes, offset: u64) -> Result<()> {
         match self {
@@ -213,6 +214,11 @@ impl RangeHasher {
     }
 }
 
+/// With smaller parts, an object of this size would have more than S3 allows.
+fn least_part(size: u64) -> u64 {
+    size.div_ceil(10_000).next_multiple_of(1 << 20)
+}
+
 impl Engine {
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
@@ -226,10 +232,18 @@ impl Engine {
         self.plan_batch(sizes, listed, 0)
     }
 
-    /// If either small batch needs the whole-batch allowance, plan its
-    /// workers before deleting and reserve room for the DELETE connections.
-    /// Check against the descriptors open now, including the ones held by
-    /// preparation. A count that already fails must not trigger deletions.
+    /// Plan the workers of a small batch with a fixed count before deleting. A
+    /// count that fails must not trigger deletions, nor may one fail afterwards
+    /// because their connections are still open. Check against the descriptors
+    /// open now, including the ones held by preparation.
+    ///
+    /// If either small batch needs the whole-batch allowance, also reserve room
+    /// for the DELETE connections. Otherwise there is room for them beside the
+    /// workers' three other descriptors each, as long as they take no more than
+    /// a quarter of the free ones. Deletions keep to that, or to the ten they may
+    /// always have, unless the user fixed the number of requests. Then reserve
+    /// room for those connections that are more than the workers can take over.
+    ///
     /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(
         &self,
@@ -253,12 +267,19 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if largest <= SMALL_UPLOAD && workers > tuning::small_object_capacity(largest)? {
-            return self
-                .plan_batch(prepared, |_| Some(Listed::Unknown), deletes)
-                .map(Some);
+        if largest > SMALL_UPLOAD {
+            return Ok(None);
         }
-        Ok(None)
+        let limit = crate::deletion::Concurrency::s3(&self.args);
+        let reserve = if workers > tuning::small_object_capacity(largest)? {
+            deletes
+        } else if limit.automatic {
+            0
+        } else {
+            deletes.min(limit.maximum).saturating_sub(workers)
+        };
+        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
+            .map(Some)
     }
 
     fn plan_batch(
@@ -570,12 +591,12 @@ impl Engine {
                 // A few large ranges fill a nearby endpoint's path, and each
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
-                Route::Download if self.tuning.tigris() => 16 * 1024 * 1024,
+                Route::Download if self.tuning.tigris() => TIGRIS_PART,
                 Route::Download if size > tuning::DOWNLOAD_PART => self.tuning.download_part(),
                 Route::Download => tuning::DOWNLOAD_PART,
             }
         };
-        seed.max(size.div_ceil(10_000).next_multiple_of(1024 * 1024))
+        seed.max(least_part(size))
     }
 
     /// Only a lone object needs to fill the path by itself. Keep existing
@@ -611,18 +632,17 @@ impl Engine {
             })
     }
 
-    /// The HEAD needed for recovery can change the latency estimate. Keep
-    /// the original plan outside the window where balancing changes it. The
-    /// rest of a batch, which may have changed, only divides parts further.
+    /// Whether a download that is `planned` with parts of this size can go on
+    /// with parts of the `saved` size. Of the sizes that syq chooses, any will
+    /// do: the rest of a batch changes how far parts are divided, and a nearby
+    /// endpoint, which gets larger parts, can seem farther away in another run.
     pub(super) fn reusable_part(&self, size: u64, planned: u64, saved: u64) -> bool {
+        let least = least_part(size).max(tuning::MIN_DOWNLOAD_PART);
+        let balanced = self.balanced_part(size).unwrap_or(least);
+        let others = [LOCAL_PART, TIGRIS_PART, least, balanced];
+        let chosen = |part| tuning::automatic_download_part(part) || others.contains(&part);
         saved == planned
-            || (self.options.automatic_part_size
-                && [planned, saved].map(tuning::automatic_download_part) == [true; 2])
-            || self.balanced_part(size).is_some_and(|balanced| {
-                (saved == balanced || planned == balanced)
-                    && (tuning::automatic_download_part(saved)
-                        || [16 << 20, LOCAL_PART, balanced].contains(&saved))
-            })
+            || (self.options.automatic_part_size && [planned, saved].map(chosen) == [true; 2])
     }
 
     // On a distant path, halve the round trips for large downloads, leaving
@@ -743,9 +763,6 @@ impl Engine {
             _ => writer::BUFFERED_CHUNK,
         };
         let mut fragments = bytes::BytesMut::new();
-        // Settled for all attempts. Direct writes need an alignment that an
-        // interrupted buffered attempt can leave.
-        let direct = output.direct(self.progress.bytes_left());
         loop {
             self.check_cancelled()?;
             let unsent = attempt == 0 && initial.is_none();
@@ -773,6 +790,8 @@ impl Engine {
             let mut retry_delay = None;
             // Whether the GET failed in a way no resend can fix.
             let mut unanswerable = false;
+            // Whether a write to the file failed, which no resend can fix either.
+            let mut unwritten = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
                     if following.is_overdue() {
@@ -862,7 +881,7 @@ impl Engine {
                         }
                     }
                 };
-                if !direct {
+                if !output.direct() {
                     let mut body = body;
                     loop {
                         let next = following.read(body.next());
@@ -938,7 +957,7 @@ impl Engine {
                     DownloadSink::Writer(writer) => *writer,
                     _ => unreachable!("only a file is written directly"),
                 };
-                let _range = writer.range();
+                let mut blocks = writer.blocks();
                 let mut body = body.into_async_read();
                 let mut buffer = writer::Aligned::pooled()?;
                 while done < length {
@@ -970,8 +989,9 @@ impl Engine {
                     buffer.bytes_mut()[want..padded].fill(0);
                     self.pace(want as u64).await?;
                     let left = self.progress.bytes_left();
-                    let write = writer.write_block(buffer, offset + done, padded, left);
-                    buffer = following.aside(write).await?;
+                    let write = blocks.write(buffer, offset + done, padded, left);
+                    let written = following.aside(write).await;
+                    buffer = written.inspect_err(|_| unwritten = true)?;
                     done += want as u64;
                     observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);
@@ -1008,7 +1028,10 @@ impl Engine {
                     sample = None;
                     slot.go_again().await;
                 }
-                Err(e) if attempt < self.options.retries && !unanswerable && !permanent(&e) => {
+                Err(e)
+                    if attempt < self.options.retries
+                        && !(unanswerable || unwritten || permanent(&e)) =>
+                {
                     drop(following);
                     output.flush().await?;
                     self.check_cancelled()?;

@@ -134,6 +134,8 @@ mod integration_tests {
             restricted_grant: None,
             helper_install: Default::default(),
             ssh_multiplexer: None,
+            connections: Default::default(),
+            no_udp_option: None,
             quiet: true,
             pacing: Default::default(),
             tcp: Arc::new(Mutex::new(tcp.then(|| crate::conn::TcpInfo {
@@ -147,6 +149,7 @@ mod integration_tests {
                 failed: false,
                 failure: None,
                 next: Default::default(),
+                udp: None,
             }))),
             diagnostics: Default::default(),
             primed_control: Default::default(),

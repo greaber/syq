@@ -160,12 +160,5 @@ pub(super) fn causes(
     })
 }
 
-pub(super) async fn after_error<E: ProvideErrorMetadata>(
-    attempt: u32,
-    error: &SdkError<E, HttpResponse>,
-) {
-    tokio::time::sleep(error_delay(attempt, error)).await;
-}
-
 #[cfg(test)]
 mod tests;

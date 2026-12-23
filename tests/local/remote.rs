@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(debug_assertions)]
-fn confinement_remote_command(t: &Tmp, tcp: bool) -> Command {
+pub(super) fn confinement_remote_command(t: &Tmp, tcp: bool) -> Command {
     let rsh = fake_rsh(t);
     t.expose_remote_syq();
 
@@ -245,6 +245,291 @@ fn a_named_file_pull_refuses_its_only_source_once_replaced() {
     }
 }
 
+/// The one source of a pull is listed in the round trip that registers it,
+/// unless something else has to come first or can make that needless.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_scans_its_only_source_as_it_registers_it() {
+    let tree = &["file", "nested/file"][..];
+    for (sources, options, at_once, copied) in [
+        (
+            &["--srcs-in", "src"][..],
+            &["--into", "dst"][..],
+            true,
+            tree,
+        ),
+        (
+            &["src/nested"],
+            &["--into", "dst"],
+            true,
+            &["nested/file"][..],
+        ),
+        (&["src/file"], &["--into", "dst"], true, &["file"]),
+        (&["src/file"], &["--as", "dst/renamed"], true, &["renamed"]),
+        (
+            &["src/file"],
+            &["--as-new", "dst/renamed"],
+            true,
+            &["renamed"],
+        ),
+        (
+            &["src/link", "--follow-src"],
+            &["--as", "dst"],
+            true,
+            &["file"],
+        ),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--dry-run"],
+            true,
+            &[],
+        ),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--prune"],
+            true,
+            tree,
+        ),
+        (&["src/file", "src/nested"], &["--into", "dst"], false, tree),
+        (&["src/file"], &["--into-new", "dst"], false, &["file"]),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--resource-limits", "bandwidth=1G"],
+            false,
+            tree,
+        ),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--where", "src.size < 1MiB"],
+            false,
+            tree,
+        ),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        write(&t.path("src/nested/file"), b"nested/file");
+        if sources.contains(&"src/link") {
+            write(&t.path("linked/file"), b"file");
+            std::os::unix::fs::symlink("../linked", t.path("src/link")).unwrap();
+        }
+        let mut command = named_file_pull(&t);
+        for word in sources.iter().chain(options) {
+            if word.starts_with("src/") || matches!(*word, "src" | "dst" | "dst/renamed") {
+                command.arg(t.path(word));
+            } else {
+                command.arg(word);
+            }
+        }
+        let case = format!("{sources:?} {options:?}");
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert!(out.status.success(), "{case}: {out:?}");
+        let windows = fs::read_to_string(t.path("windows")).unwrap_or_default();
+        assert_eq!(windows == "registered\n", at_once, "{case}: {windows}");
+        for name in ["file", "nested/file", "renamed"] {
+            let contents = name.replace("renamed", "file").into_bytes();
+            let expected = copied.contains(&name).then_some(contents);
+            assert_eq!(fs::read(t.path("dst").join(name)).ok(), expected, "{case}");
+        }
+    }
+}
+
+/// So is that of rsync, whose trailing slash follows a link to the source.
+#[cfg(debug_assertions)]
+#[test]
+fn an_rsync_pull_scans_its_only_source_as_it_registers_it() {
+    for (source, copied) in [
+        ("tree/", "dst/file"),
+        ("tree", "dst/tree/file"),
+        ("link/", "dst/file"),
+        ("tree/file", "dst/file"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        std::os::unix::fs::symlink("tree", t.path("link")).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        let out = confinement_remote_command(&t, false)
+            .arg("-a")
+            .arg(format!("fake:{}", t.s(source)))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, "registered\n", "{source}");
+        assert_eq!(read(&t.path(copied)), b"file", "{source}");
+    }
+}
+
+/// The request that goes along with the registration has no patterns, so a pull
+/// that leaves something out asks once the source is registered.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_that_leaves_something_out_scans_its_only_source_afterwards() {
+    for option in ["--exclude=*.tmp", "--syq-ignore=*.tmp", "--max-size=4"] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        write(&t.path("tree/other.tmp"), b"other");
+        let out = confinement_remote_command(&t, false)
+            .args(["-rt", option])
+            .arg(format!("fake:{}", t.s("tree")))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(!t.path("windows").exists(), "{option}");
+        assert_eq!(read(&t.path("dst/tree/file")), b"file", "{option}");
+        assert!(!t.path("dst/tree/other.tmp").exists(), "{option}");
+    }
+}
+
+/// The data port is requested right behind the registration of the source,
+/// which counts the files that the server has open. A setting that the server
+/// refuses there still stops the copy.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_pull_asks_for_its_data_port_along_with_its_source() {
+    for refused in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--from", "fake", "--srcs-in", &t.s("src")])
+            .args(["--into", &t.s("dst"), "--no-progress"])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .arg("--rsh")
+            .arg(fake_rsh(&t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+        if refused {
+            command.args(["--tcp-congestion", "syq_missing_cc"]);
+        }
+        let out = command
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("SYQ_TEST_SOURCE_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.success(), !refused, "{out:?}");
+        // It is the source that refuses, not the receiver on this side.
+        assert_eq!(
+            stderr_of(&out).contains("fake could not apply --tcp-congestion"),
+            refused,
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(t.path("requests")).unwrap(),
+            "register\nlisten\nscan\n"
+        );
+        assert_eq!(t.path("dst/file").exists(), !refused);
+    }
+}
+
+/// Nothing in a directory that the selector refuses is read.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_of_a_non_directory_reads_nothing_in_a_directory() {
+    for (selector, reads) in [("--src-non-dir", false), ("--src-dir", true)] {
+        let t = Tmp::new();
+        write(&t.path("src/nested/file"), b"nested");
+        let out = named_file_pull(&t)
+            .args([selector, &t.s("src"), "--into", &t.s("dst")])
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("read"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.success(), reads, "{out:?}");
+        assert_eq!(t.path("read").exists(), reads, "{selector}");
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "registered\n"
+        );
+    }
+}
+
+/// A copy that stops before it reads that listing does not wait for it. It
+/// ends the ssh that would keep its standard error open, except one whose
+/// connection the user's options may share with other commands.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_that_stops_early_leaves_a_slow_source_scan_behind() {
+    for (options, ends) in [("", true), (" -o ControlMaster=auto", false)] {
+        let t = Tmp::new();
+        write(&t.path("src/nested/file"), b"nested");
+        write(&t.path("dst"), b"in the way");
+        // As ssh, this ends when it is told to, whatever the remote syq does,
+        // and only it has this command's standard error.
+        let ssh = t.path("like-ssh");
+        executable(
+            &ssh,
+            br#"#!/bin/sh
+trap 'echo ended > "$SSH_ENDED"; exit 143' TERM
+for last; do :; done
+exec 3<&0
+"$FAKE_RSH" fake "$last" <&3 2>/dev/null 3<&- &
+exec 3<&- 0<&-
+wait $!
+echo finished > "$SSH_ENDED"
+"#,
+        );
+        let started = std::time::Instant::now();
+        let status = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--from", "fake", "--no-tcp", "--no-progress"])
+            .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
+            .args(["--rsh", &format!("{}{options}", ssh.display())])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("FAKE_RSH", fake_rsh(&t))
+            .env("SSH_ENDED", t.path("ended"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("ready"))
+            .env(
+                "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                t.path("continue"),
+            )
+            .stderr(fs::File::create(t.path("errors")).unwrap())
+            .status()
+            .unwrap();
+        // The scan would have been held for a minute.
+        let elapsed = started.elapsed();
+        if !ends {
+            release_confinement_barrier(&t.path("continue"));
+        }
+        // It writes how it ended, by the signal or with the remote syq.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let ended = loop {
+            let ended = fs::read_to_string(t.path("ended")).unwrap_or_default();
+            if !ended.is_empty() || std::time::Instant::now() > deadline {
+                break ended;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        if ends {
+            release_confinement_barrier(&t.path("continue"));
+        }
+        let errors = fs::read_to_string(t.path("errors")).unwrap();
+        assert!(!status.success());
+        assert!(errors.contains("exists but is not a directory"), "{errors}");
+        assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
+        let expected = if ends { "ended\n" } else { "finished\n" };
+        assert_eq!(ended, expected, "{options}");
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "registered\n"
+        );
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_queue_only_independent_selected_roots() {
@@ -287,17 +572,15 @@ fn pull_scans_queue_only_independent_selected_roots() {
             }
         }
         assert!(!t.path("dst/outside").exists());
-        if filtered {
-            assert!(!t.path("windows").exists());
-        } else {
-            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n4\n2\n");
-        }
+        // Nothing is asked about the one that is left out.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, if filtered { "9\n" } else { "10\n" });
     }
 }
 
 #[cfg(debug_assertions)]
 #[test]
-fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots() {
+fn pull_scans_go_together_with_filters_and_for_independent_list_roots() {
     for filter in ["--min-size=100", "--max-size=1", "--files-from"] {
         let t = Tmp::new();
         for path in ["one/file", "two/file", "parent/child/file"] {
@@ -322,12 +605,9 @@ fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots(
             .run()
             .unwrap();
         assert_output_ok(&out);
-        if filter == "--files-from" {
-            // Only one and two are independent of every other listed root.
-            assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
-        } else {
-            assert!(!t.path("windows").exists(), "{filter}");
-        }
+        // In the list, only these two are independent of every other root.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, "2\n", "{filter}");
     }
     let t = Tmp::new();
     for path in ["one/file", "two/file"] {
@@ -356,7 +636,8 @@ fn pull_scans_keep_metadata_filters_sequential_and_batch_independent_list_roots(
         .run()
         .unwrap();
     assert_output_ok(&out);
-    assert!(!t.path("windows").exists());
+    let windows = fs::read_to_string(t.path("windows")).unwrap();
+    assert_eq!(windows, "2\n");
 }
 
 #[cfg(debug_assertions)]
@@ -438,10 +719,7 @@ fn overlapping_pull_list_stops_and_restarts_windows_at_every_related_root() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(
-            fs::read_to_string(t.path("windows")).unwrap(),
-            "3\n2\n4\n2\n"
-        );
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "3\n2\n6\n");
         for path in list.lines() {
             assert_eq!(read(&t.path(&format!("dst/{path}/file"))), path.as_bytes());
         }
@@ -580,7 +858,7 @@ fn check_partial_pull_list(list: &[u8]) {
 
 #[cfg(debug_assertions)]
 #[test]
-fn named_file_pulls_scan_in_bounded_groups_across_parents() {
+fn named_file_pulls_scan_together_across_parents() {
     for native in [true, false] {
         let t = Tmp::new();
         let paths: Vec<_> = (0..131)
@@ -607,10 +885,7 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(
-            fs::read_to_string(t.path("windows")).unwrap(),
-            "64\n64\n3\n"
-        );
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "131\n");
         for i in 0..paths.len() {
             assert_eq!(
                 read(&t.path(&format!("dst/file{i}"))),
@@ -622,7 +897,7 @@ fn named_file_pulls_scan_in_bounded_groups_across_parents() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
+fn pull_scans_of_files_directories_and_symlinks_go_together() {
     for native in [true, false] {
         let t = Tmp::new();
         let mut paths = Vec::new();
@@ -663,8 +938,7 @@ fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        // The 65th file has an ordinary scan before the tree.
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n3\n2\n");
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "72\n");
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         assert_eq!(
             fs::read_link(t.path("dst/link")).unwrap(),
@@ -681,7 +955,7 @@ fn mixed_pull_scans_stop_at_each_directory_and_symlink() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
+fn mixed_pull_scans_stop_at_a_replaced_file() {
     let t = Tmp::new();
     let names = ["left/a", "right/b", "tree", "left/c", "right/d", "left/e"];
     for path in [
@@ -718,7 +992,7 @@ fn mixed_pull_scans_stop_before_the_next_run_on_replacement() {
         stderr_of(&out).contains("registered source leaf changed identity"),
         "{out:?}"
     );
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "2\n");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
 }
 
@@ -754,7 +1028,7 @@ fn mixed_pull_scans_batch_long_sibling_runs_on_both_sides_of_a_directory() {
             .run()
             .unwrap();
         assert_output_ok(&out);
-        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "64\n4\n7\n");
+        assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "75\n");
         assert_eq!(read(&t.path("dst/tree/child")), b"nested");
         for i in 0..74 {
             assert_eq!(
@@ -784,7 +1058,7 @@ fn mixed_pull_scans_keep_sibling_windows_around_isolated_files() {
         .run()
         .unwrap();
     assert_output_ok(&out);
-    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "4\n2\n");
+    assert_eq!(fs::read_to_string(t.path("windows")).unwrap(), "6\n");
     assert_eq!(read(&t.path("dst/c")), b"file");
     assert_eq!(read(&t.path("dst/third/child")), b"nested");
 }
@@ -2958,6 +3232,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
             .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
             .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
             .run()
             .unwrap();
@@ -2973,6 +3248,54 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
             "{size}: {out:?}"
         );
     }
+}
+
+/// A firewall that drops packets makes the first copy wait to be sure.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src/file"), &prng(100 << 10, 5));
+    let copy = |name: &str| {
+        let out = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["-a", "--stats", "--no-progress"])
+            .arg(format!("{}/", t.s("src")))
+            .arg(format!("setup.invalid:{}/", t.s(name)))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let stderr = stderr_of(&out);
+        let waited = stderr
+            .split_once("no answer over TCP within ")
+            .map(|(_, rest)| rest.split_once("s;").unwrap().0.parse::<f64>().unwrap());
+        waited
+    };
+    let remembered = || fs::read_dir(t.path("cache/syq/no-tcp")).map_or(0, Iterator::count);
+    // Where the test runs, this address may be refused, which takes no time.
+    let Some(first) = copy("first") else {
+        assert_eq!(remembered(), 0);
+        return;
+    };
+    assert!(first >= 0.2, "{first}");
+    assert_eq!(remembered(), 1);
+    // On a busy machine a round trip can take longer than usual.
+    let shortest = (0..5)
+        .filter_map(|number| copy(&format!("next{number}")))
+        .fold(first, f64::min);
+    assert!(shortest < 0.2, "{shortest}");
+    assert_eq!(remembered(), 1);
 }
 
 /// `ssh -G` runs `Match exec` commands, which can take a while. A copy that
@@ -4076,6 +4399,47 @@ fn tcp_congestion_override_is_applied_on_both_socket_ends_and_reported() {
     );
 }
 
+/// A new directory would make the same command fail again. A few small files
+/// go to the engine then, which tries the setting.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_setting_creates_no_destination_directory() {
+    for (source, placement) in [
+        (&["--srcs-in", "src"][..], "--into-new"),
+        (&["--srcs-in", "src"], "--into"),
+        (&["src/file"], "--into"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        let source = source.iter().map(|word| match word.strip_prefix("src") {
+            Some(_) => t.s(word),
+            None => word.to_string(),
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .arg("cp")
+            .args(source)
+            .args(["--to", "fake", placement, &t.s("dst"), "--no-progress"])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["--tcp-congestion", "syq_missing_cc"])
+            .arg("--rsh")
+            .arg(fake_rsh(&t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("could not apply --tcp-congestion"),
+            "{stderr}"
+        );
+        assert!(!t.path("dst").exists());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rejected_tcp_congestion_override_is_fatal_instead_of_falling_back() {
@@ -4192,6 +4556,7 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
         .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
         .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
         .expect("run syq with no reachable TCP data address");
     assert_output_ok(&out);
@@ -4225,6 +4590,7 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
         .env("FAKE_SSH_CONNECTION", "192.0.2.2 40000 192.0.2.1 22")
         .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
         .run()
         .expect("run quiet syq with no reachable TCP data address");
     assert_output_ok(&quiet);
@@ -4863,6 +5229,7 @@ fn streaming_remote_scan_starts_after_transport_setup() {
                 },
             )
             .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
             // A small plan needs no data route.
             .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_SETUP_EVENTS", &events)
@@ -7105,34 +7472,160 @@ fn named_uploads_into_a_new_directory_take_no_request_each() {
     }
 }
 
-/// A directory the copy created stays its destination when another takes its
-/// name.
+/// A small copy that its source stops goes on in the ordinary engine, which
+/// must not follow the directory's name to another one, whether the offer
+/// created the directory or found it.
 #[cfg(debug_assertions)]
 #[test]
-fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
-    let t = Tmp::new();
-    let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
-    for name in &names {
-        write(&t.path(&format!("src/{name}")), name.as_bytes());
+fn a_copy_that_leaves_the_shortcut_stays_in_its_directory() {
+    for placement in ["--into", "--as"] {
+        for (missing, replaced) in [
+            (true, "moved"),
+            (false, "moved"),
+            (true, "deleted"),
+            (false, "deleted"),
+            (true, ""),
+            (false, ""),
+        ] {
+            let t = Tmp::new();
+            // Too much to go with the offer, so the source is read after it.
+            write(&t.path("src/file"), &prng(40 << 10, 1));
+            if !missing {
+                fs::create_dir(t.path("dst")).unwrap();
+            }
+            let target = if placement == "--as" {
+                t.path("dst/file")
+            } else {
+                t.path("dst")
+            };
+            let (ready, continuation) = (t.path("ready"), t.path("continue"));
+            let mut child = named_file_push_with(&t, &["file".into()], &[placement], &target)
+                .env("SYQ_TEST_SMALL_OFFER_READY_FILE", &ready)
+                .env("SYQ_TEST_SMALL_OFFER_CONTINUE_FILE", &continuation)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &ready, "the offer");
+            let changed = prng(50 << 10, 2);
+            write(&t.path("src/file"), &changed);
+            match replaced {
+                "moved" => fs::rename(t.path("dst"), t.path("moved")).unwrap(),
+                "deleted" => fs::remove_dir(t.path("dst")).unwrap(),
+                _ => {}
+            }
+            if !replaced.is_empty() {
+                fs::create_dir(t.path("dst")).unwrap();
+            }
+            release_confinement_barrier(&continuation);
+            let out = child.wait_with_output().unwrap();
+            let case = format!("{placement} {missing} {replaced}: {out:?}");
+            if replaced.is_empty() {
+                assert!(out.status.success(), "{case}");
+                assert_eq!(read(&t.path("dst/file")), changed);
+            } else {
+                assert!(!out.status.success(), "{case}");
+                assert!(
+                    stderr_of(&out).contains("changed while resolving it"),
+                    "{case}"
+                );
+                assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+            }
+        }
     }
-    fs::create_dir(t.path("outside")).unwrap();
+}
+
+/// The directory `--into-new` names is not adopted if another program creates
+/// it after the receiver found it missing.
+#[cfg(debug_assertions)]
+#[test]
+fn an_upload_refuses_a_new_directory_that_appears_before_it_is_created() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
     let (ready, continuation) = (t.path("ready"), t.path("continue"));
-    let mut child = named_file_push(&t, &names)
-        .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
-        .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &continuation)
+    let mut child = named_file_push_with(&t, &["file".into()], &["--into-new"], &t.path("dst"))
+        .env("SYQ_TEST_OPERATOR_DIRECTORY_READY_FILE", &ready)
+        .env("SYQ_TEST_OPERATOR_DIRECTORY_CONTINUE_FILE", &continuation)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .start()
         .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "the new destination");
-    fs::rename(t.path("dst"), t.path("moved")).unwrap();
-    std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the missing destination");
+    write(&t.path("dst/theirs"), b"theirs");
     release_confinement_barrier(&continuation);
-    assert_output_ok(&child.wait_with_output().unwrap());
-    for name in &names {
-        assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("already exists, but the selected placement requires a new path"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 1);
+}
+
+/// Files that would take too long at a bandwidth cap go to the engine on the
+/// same connection when their directory is missing, since all of them are
+/// needed. Otherwise the receiver first says which are.
+#[cfg(debug_assertions)]
+#[test]
+fn a_capped_offer_leaves_a_missing_directory_to_the_engine() {
+    for missing in [true, false] {
+        let t = Tmp::new();
+        let data = prng(80 << 10, 1);
+        write(&t.path("src/file"), &data);
+        if !missing {
+            fs::create_dir(t.path("dst")).unwrap();
+        }
+        let out = named_file_push(&t, &["file".into()])
+            .args(["--resource-limits", "bandwidth=64K"])
+            .env("SYQ_DEBUG", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let debug = stderr_of(&out);
+        assert_eq!(debug.contains("small copy declined"), missing, "{debug}");
+        assert_eq!(debug.contains("at the bandwidth cap"), !missing, "{debug}");
+        assert_eq!(read(&t.path("dst/file")), data);
     }
-    assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
+}
+
+/// A directory the copy created stays its destination when another takes its
+/// name, whether a small copy's offer created it or the ordinary engine did.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
+    for (engine, barrier) in [
+        (true, "SYQ_TEST_DESTINATION_ANCHOR"),
+        (false, "SYQ_TEST_SMALL_OFFER"),
+    ] {
+        let t = Tmp::new();
+        let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
+        for name in &names {
+            write(&t.path(&format!("src/{name}")), name.as_bytes());
+        }
+        fs::create_dir(t.path("outside")).unwrap();
+        let (ready, continuation) = (t.path("ready"), t.path("continue"));
+        let mut command = named_file_push(&t, &names);
+        if engine {
+            command.env("SYQ_TEST_DISABLE_SMALL_COPY", "1");
+        }
+        let ready_name = if engine { "ED_FILE" } else { "_READY_FILE" };
+        let mut child = command
+            .env(format!("{barrier}{ready_name}"), &ready)
+            .env(format!("{barrier}_CONTINUE_FILE"), &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the new destination");
+        fs::rename(t.path("dst"), t.path("moved")).unwrap();
+        std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
+        release_confinement_barrier(&continuation);
+        assert_output_ok(&child.wait_with_output().unwrap());
+        for name in &names {
+            assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
+        }
+        assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -7343,6 +7836,108 @@ fn named_uploads_look_a_later_batch_up_after_the_first() {
     assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
     assert_eq!(fs::read_dir(t.path("dst/d3")).unwrap().count(), 820);
     assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "4\n");
+}
+
+/// What is to be deleted is looked for in many named directories at once, each
+/// with the patterns that apply to it, and also in one that is in another.
+#[cfg(debug_assertions)]
+#[test]
+fn named_directories_are_searched_together_for_what_to_delete() {
+    for remote in [false, true] {
+        let t = Tmp::new();
+        let mut names: Vec<_> = (0..200).map(|i| format!("d{i:03}")).collect();
+        let full = |name: &str| name.ends_with("77");
+        for name in &names {
+            write(&t.path(&format!("src/{name}/file")), b"");
+            write(&t.path(&format!("dst/{name}/extra")), b"");
+            if full(name) {
+                write(&t.path(&format!("dst/{name}/file")), b"old");
+                write(&t.path(&format!("dst/{name}/sub/extra")), b"");
+                write(&t.path(&format!("dst/{name}/keep.log")), b"");
+            }
+        }
+        // This source fills the destination, with a directory of its own.
+        names.push("contents/".into());
+        write(&t.path("src/contents/inner/file"), b"");
+        write(&t.path("dst/inner/extra"), b"");
+        write(&t.path("dst/other"), b"");
+        let mut command = if remote {
+            let mut command = confinement_remote_command(&t, false);
+            command.args(["-rt", "--delete", "--exclude=*.log"]);
+            command.args(names.iter().map(|name| t.path(&format!("src/{name}"))));
+            command.arg(format!("fake:{}/", t.s("dst")));
+            command
+        } else {
+            let mut command = compat_command();
+            command.args(["-rt", "--delete", "--exclude=*.log"]);
+            command.args(names.iter().map(|name| t.s(&format!("src/{name}"))));
+            command.arg(t.s("dst"));
+            command
+        };
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // A local copy starts the scans of all of its sources as well.
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert!(windows.ends_with("201\n"), "{windows}");
+        let left = |path: &str| {
+            let entries = fs::read_dir(t.path(path)).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for name in &names[..200] {
+            let kept: &[_] = if full(name) {
+                &["file", "keep.log"]
+            } else {
+                &["file"]
+            };
+            assert_eq!(left(&format!("dst/{name}")), kept);
+            assert_eq!(read(&t.path(&format!("dst/{name}/file"))), b"");
+        }
+        assert_eq!(left("dst/inner"), ["file"]);
+        assert!(!t.path("dst/other").exists());
+    }
+}
+
+/// If one of them cannot be read, nothing is deleted in any, and the copy ends
+/// as it would otherwise.
+#[cfg(debug_assertions)]
+#[test]
+fn nothing_is_deleted_in_named_directories_if_one_cannot_be_read() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can read all of them
+    }
+    let t = Tmp::new();
+    let names: Vec<_> = (0..20).map(|i| format!("d{i:02}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), b"");
+        write(&t.path(&format!("dst/{name}/extra/file")), b"");
+    }
+    let closed = t.path("dst/d07/extra");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = confinement_remote_command(&t, false)
+        .args(["-rtp", "--delete"])
+        .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+        .arg(format!("fake:{}/", t.s("dst")))
+        .run()
+        .unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let errors = stderr_of(&out);
+    assert_eq!(errors.matches("Permission denied").count(), 1, "{errors}");
+    for name in &names {
+        assert!(t.path(&format!("dst/{name}/file")).exists());
+        assert!(t.path(&format!("dst/{name}/extra/file")).exists());
+        // The last step of the copy still reached them.
+        let [from, to] = ["src", "dst"].map(|side| t.path(&format!("{side}/{name}")));
+        let [from, to] = [from, to].map(|path| fs::metadata(path).unwrap().mtime());
+        assert_eq!(from, to);
+    }
 }
 
 /// Names that can be one directory, for a receiver that ignores case or how a
@@ -7596,8 +8191,8 @@ fn named_directories_share_requests_in_every_form() {
         if matches!(args[0], "--into-new" | "--if-exists=error") {
             continue;
         }
-        // Deletion looks at each of them.
-        let deletes = args.contains(&"--delete");
+        // Deletion looks at all of them once more, and through them.
+        let deletes = usize::from(args.contains(&"--delete"));
         let lookups = || {
             let lookups = fs::read_to_string(t.path("lookups")).unwrap();
             fs::remove_file(t.path("lookups")).unwrap();
@@ -7606,7 +8201,7 @@ fn named_directories_share_requests_in_every_form() {
         lookups();
         assert_output_ok(&copy());
         // The destination, then that again with everything in one round trip.
-        assert!(deletes || lookups() == 3, "{args:?}");
+        assert_eq!(lookups(), 3 + deletes, "{args:?}");
         // However little changed, it does not part them either.
         write(&t.path(&format!("src/{}/new/file", names[0])), b"new");
         std::os::unix::fs::symlink("one", t.path(&format!("src/{}/other", names[20]))).unwrap();
@@ -7615,7 +8210,7 @@ fn named_directories_share_requests_in_every_form() {
         fs::set_permissions(narrow, fs::Permissions::from_mode(0o700)).unwrap();
         assert_output_ok(&copy());
         // Then the files again, after a directory was created.
-        assert!(deletes || lookups() == 4, "{args:?}");
+        assert_eq!(lookups(), 4 + deletes, "{args:?}");
         assert_eq!(fs::read_to_string(&requests).unwrap(), "140\n1\n");
         let copied = |name: &String, path: &str| dst.join(name).join(path);
         assert_eq!(read(&copied(&names[0], "new/file")), b"new");
@@ -7703,6 +8298,79 @@ fn directories_with_unusual_names_share_requests_once_they_exist() {
     // the files after the creation.
     let lookups = fs::read_to_string(lookups).unwrap();
     assert_eq!(destination_lookup_count(&lookups), 4, "{lookups}");
+}
+
+/// A preview looks named directories up together, and still lists one after the
+/// other. What it cannot look up it reports, without the rest of that directory.
+#[cfg(debug_assertions)]
+#[test]
+fn a_preview_looks_named_directories_up_together() {
+    for denied in [false, true] {
+        if denied && unsafe { libc::geteuid() } == 0 {
+            continue; // root can look everything up
+        }
+        let t = Tmp::new();
+        let names: Vec<_> = (0..40).map(|i| format!("d{i:02}")).collect();
+        for name in &names {
+            for side in ["src", "dst"] {
+                let file = t.path(&format!("{side}/{name}/sub/deep/file"));
+                write(&file, b"same");
+                set_mtime(&file, 1_600_000_000);
+            }
+        }
+        fs::remove_file(t.path("dst/d05/sub/deep/file")).unwrap();
+        fs::remove_dir_all(t.path("dst/d11/sub")).unwrap();
+        fs::remove_dir_all(t.path("dst/d30")).unwrap();
+        for name in &names {
+            for path in [
+                format!("{name}/sub/deep"),
+                format!("{name}/sub"),
+                name.clone(),
+            ] {
+                for side in ["src", "dst"].map(|side| t.path(&format!("{side}/{path}"))) {
+                    if side.exists() {
+                        set_mtime(&side, 1_600_000_000);
+                    }
+                }
+            }
+        }
+        let closed = t.path("dst/d20/sub");
+        if denied {
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let out = confinement_remote_command(&t, false)
+            .args(["-rtni"])
+            .args(names.iter().map(|name| t.path(&format!("src/{name}"))))
+            .arg(format!("fake:{}/", t.s("dst")))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .run()
+            .unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(out.status.success(), !denied, "{out:?}");
+        assert_eq!(stderr_of(&out).contains("d20/sub: not inspected"), denied);
+        let listed: Vec<_> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.split_once(' ').map(|(_, path)| path.to_owned()))
+            .filter(|path| path.starts_with('d') && path.contains('/'))
+            .collect();
+        let new = [
+            "d05/sub/deep/file",
+            "d11/sub/",
+            "d11/sub/deep/",
+            "d11/sub/deep/file",
+            "d30/",
+            "d30/sub/",
+            "d30/sub/deep/",
+            "d30/sub/deep/file",
+        ];
+        assert_eq!(listed, new);
+        let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+        let most = if denied { 40 } else { 2 };
+        assert!(destination_lookup_count(&lookups) <= most, "{lookups}");
+        for name in ["d05/sub/deep/file", "d11/sub", "d30"] {
+            assert!(!t.path(&format!("dst/{name}")).exists());
+        }
+    }
 }
 
 /// The answer for all of these directories at once is too large. Fewer are looked
@@ -8181,12 +8849,12 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
             !populated,
             "{destination} {policy:?}: widest lookup {widest}\n{lookups}"
         );
-        // Preflight stats the root once. A missing root is then created and
-        // read once, and held open from then on; an empty one is re-read once
-        // for its metadata; a populated one takes the batch lookup plus leaf
+        // Preflight looks the root up once. It also creates a missing one,
+        // which is held open from then on; an empty one is re-read once for
+        // its metadata; a populated one takes the batch lookup plus leaf
         // stats.
         let expected = match destination {
-            "missing" => 2,
+            "missing" => 1,
             "empty" => 2,
             _ => 3,
         };

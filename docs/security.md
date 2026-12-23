@@ -136,7 +136,9 @@ producers in directories untrusted users cannot modify.
 ## Network security
 
 Remote copies encrypt and authenticate file data, over SSH and over syq's
-direct TCP connections. `--no-tcp-encryption` turns this off for TCP, so
+direct TCP and UDP connections. Both ends get new keys over SSH for each copy.
+Over UDP, syq answers no packet that wasn't encrypted with those keys.
+`--no-tcp-encryption` turns encryption off for TCP, and keeps data off UDP, so
 anyone on the network can read or alter the traffic, including its
 authentication token. Use it only on a network you trust. A restricted
 receiver accepts unencrypted TCP only when the signed command passes
@@ -144,9 +146,9 @@ receiver accepts unencrypted TCP only when the signed command passes
 writes, within what the command allows. Copies to and from your laptop through
 a receiving connection always encrypt their data. When the command you signed
 or approved passes `--no-tcp`, neither a restricted receiver nor your laptop
-sets up TCP for the copy.
+sets up TCP for the copy. Neither of them ever uses UDP.
 
-For TCP, a server lists addresses to connect to, and syq also tries the
+For TCP and UDP, a server lists addresses to connect to, and syq also tries the
 server's SSH address. Syq doesn't look up names a server lists, and doesn't
 connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine.
@@ -393,7 +395,26 @@ open, not just while your command runs. The connections that persistence keeps
 for later commands therefore forward neither your agent nor the port forwards
 in your SSH configuration, and receiving's connection doesn't forward your
 agent. An `--rsh` command that asks for forwarding, as with `-A`, gets its own
-connection that closes when the command ends.
+connection, which persistence doesn't keep.
+
+<a id="after-a-command"></a>
+
+Without persistence, and for such an `--rsh` command, a command's SSH
+connection stays open for five seconds after the command ends, so that commands
+in a loop don't each log in. The next command uses it only if it would log in
+to the same account with the same SSH settings and the same agent, and only
+within a minute of the login. Until then, changes to your account on the
+server, such as a new group, don't apply to it. An interrupted command closes
+its connection at once. While the connection is open, your processes can use it
+as described above. If your SSH settings forward your agent, the server can use
+it until the connection closes. A server that keeps using the agent can hold
+the connection open longer, with or without these five seconds.
+
+A connection through a jump host or another proxy closes with its command. So
+does one made with SSH debug output or a log file, or with SSH settings that
+forward ports or name a file by a relative path. To close another connection
+with its command, add `--rsh 'ssh -o ControlPersist=no'` if the command takes
+`--rsh`. Each of its data connections over SSH then logs in separately.
 
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your
