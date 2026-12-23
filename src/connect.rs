@@ -42,7 +42,7 @@ struct Race {
     one: Arc<DefaultConnector>,
     /// By host and port. Another host can have some of the same addresses, and
     /// need not be served by all of them.
-    seen: Mutex<HashMap<String, Seen>>,
+    seen: Mutex<HashMap<(String, u16), Seen>>,
 }
 
 #[derive(Debug, Default)]
@@ -90,8 +90,8 @@ impl Connector for Race {
             return self.one.connect(details, chained);
         }
         let seen = || self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let host = details.uri.authority().map(ToString::to_string);
-        let host = host.unwrap_or_default();
+        let host = details.uri.host().unwrap_or_default().to_owned();
+        let host = (host, details.addrs[0].port());
         let (order, patience) = {
             let mut seen = seen();
             let seen = seen.entry(host.clone()).or_default();

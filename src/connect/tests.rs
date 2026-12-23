@@ -190,13 +190,58 @@ fn hosts_that_need_no_proxy_race_too() {
 fn what_is_known_of_one_host_says_nothing_about_another() {
     let race = Race::default();
     let (a, b) = (address(1, true), address(2, false));
+    let [one, two] = ["one.test", "two.test"].map(|host| (host.to_owned(), 443));
     let mut seen = race.seen.lock().unwrap();
-    seen.entry("one.test".into()).or_default().won(b, vec![a]);
-    assert_eq!(seen["one.test"].order(&[a, b]), [b, a]);
-    assert_eq!(
-        seen.entry("two.test".into()).or_default().order(&[a, b]),
-        [a, b]
-    );
+    seen.entry(one.clone()).or_default().won(b, vec![a]);
+    assert_eq!(seen[&one].order(&[a, b]), [b, a]);
+    assert_eq!(seen.entry(two).or_default().order(&[a, b]), [a, b]);
+}
+
+/// Two addresses accept a connection, but no TLS handshake follows. The third
+/// one is tried when more than half of the time is over, and needs the rest.
+#[test]
+fn a_late_attempt_has_time_for_tls() {
+    let name = "several.test".to_owned();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed([name]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let listeners = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let addresses = listeners
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    let [first, second, good] = listeners;
+    std::thread::spawn(move || {
+        let (stream, _) = good.accept().unwrap();
+        let connection = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        let mut stream = rustls::StreamOwned::new(connection, stream);
+        let _ = stream.read(&mut [0; 4096]);
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+        stream.write_all(answer).unwrap();
+        stream.flush().unwrap();
+    });
+    let root = ureq::tls::Certificate::from_der(cert.der()).to_owned();
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::Specific(Arc::new(vec![root])))
+        .unversioned_rustls_crypto_provider(provider)
+        .build();
+    let config = Config::builder()
+        .proxy(None)
+        .tls_config(tls)
+        .timeout_connect(Some(NEXT * 4))
+        .build();
+    let began = Instant::now();
+    let agent = agent_with(config, Fixed(addresses.to_vec()));
+    let mut response = agent.get("https://several.test/").call().unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "hi");
+    assert!(began.elapsed() > NEXT * 2);
+    drop((first, second));
 }
 
 #[derive(Debug)]
