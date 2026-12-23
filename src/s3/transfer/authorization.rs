@@ -228,9 +228,10 @@ impl Engine {
                     Ok::<LookedUp, anyhow::Error>((job, found))
                 })
             });
-            // With a limit on objects, no more connections than there used to be.
-            let most = self.object_limit();
-            let most = most.map_or(usize::MAX, |most| most.max(self.options.concurrency));
+            // A number of requests that the user fixed can be more than the open
+            // files leave room for. The usual number fits in any case.
+            let most = self.object_limit().unwrap_or(usize::MAX);
+            let most = most.min(lookup_room()).max(self.options.concurrency);
             let results = crate::s3::admission::in_order(lookups, requests.clone(), most);
             let mut results = std::pin::pin!(results);
             while let Some(result) = results.next().await {

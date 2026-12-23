@@ -316,6 +316,36 @@ async fn a_limit_of_the_user_covers_lookups_which_come_first() {
     }
 }
 
+/// The user can fix more requests than files can be open.
+#[tokio::test(start_paused = true)]
+async fn lookups_leave_room_for_other_files() {
+    use crate::process::CommandExt as _;
+    const CHILD_ENV: &str = "SYQ_TEST_SIGNED_LOOKUPS_LOW_FD_CHILD";
+    const TEST: &str = "s3::transfer::authorization::tests::lookups_leave_room_for_other_files";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut limit = crate::fsops::nofile_limits().unwrap();
+    (limit.rlim_cur, limit.rlim_max) = (256, 256);
+    crate::fsops::set_nofile_limits(&limit).unwrap();
+    let temp = crate::test_support::tempdir().unwrap();
+    let into = temp.path().join("into");
+    let argv = ["cp", "--from", "s3://fixture", "--srcs-in", "tree"];
+    let tuning = ["--performance-tuning", "s3-requests=250"];
+    let argv = [&argv[..], &tuning, &["--into", into.to_str().unwrap()]].concat();
+    let bucket = Arc::new(Bucket::holding(400));
+    let (_, _, result) = copy(&bucket, &argv, Signs).await;
+    result.unwrap();
+    assert_eq!(copied(&into), 400);
+    assert_eq!(bucket.most.load(Relaxed), 64);
+}
+
 /// The same as for a copy with its own credentials.
 #[tokio::test(start_paused = true)]
 async fn an_object_that_vanished_fails_alone_and_is_not_signed_for() {

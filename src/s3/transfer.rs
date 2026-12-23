@@ -1164,13 +1164,18 @@ impl Engine {
                 .collect::<Result<_>>()?
         };
         if !aborted {
-            let (open, private) = directories.by_marker();
+            let (open, mut private) = directories.by_marker();
+            // One may have failed to be created.
+            private.retain(|path| {
+                RelativePath::new(path)
+                    .is_ok_and(|path| destination.root.metadata(&path).is_ok_and(|m| m.is_dir()))
+            });
             for path in open {
                 entries.entry(path).or_insert(None);
             }
             if let Some(first) = private.first() {
                 self.progress.warning(&format!(
-                    "{} stays private (mode 0700), because its directory marker could not be read{}",
+                    "{} stays private (mode 0700), because its directory marker was not applied{}",
                     crate::output::display_name(first),
                     match private.len() - 1 {
                         0 => String::new(),
