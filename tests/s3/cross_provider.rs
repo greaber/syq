@@ -30,6 +30,8 @@ struct State {
     next_upload: u64,
     /// Each request: method, key and query names, and notable headers.
     log: Vec<Request>,
+    /// The number of each UploadPart whose body has begun to arrive.
+    arriving: Vec<u32>,
     aborted: Vec<String>,
     /// The bodies of CompleteMultipartUpload requests.
     completions: Vec<String>,
@@ -68,8 +70,19 @@ struct Faults {
     require_content_md5: bool,
     /// After the first GET of this key, the object changes.
     change_after_get: Option<String>,
-    /// A ranged GET from this offset is throttled, asking for a long wait.
+    /// Ranged GETs from this offset on are throttled, asking for a long wait.
     throttle_range_from: Option<usize>,
+    /// The body of a ranged GET from this offset stops halfway until this is
+    /// set.
+    halt_range: Option<(usize, Arc<AtomicBool>)>,
+    /// The body of the next ranged GET from this offset breaks off halfway.
+    break_range_once: Option<usize>,
+    /// The next ranged GET from this offset is refused.
+    refuse_range_once: Option<usize>,
+    /// UploadPart of this part number is accepted as its body begins to arrive.
+    accept_part_early: Option<u32>,
+    /// The connection of the next UploadPart of this part number closes then.
+    drop_part_once: Option<u32>,
     /// CompleteMultipartUpload is throttled, asking for a long wait.
     throttle_completion: bool,
     /// PutObject or CopyObject of this key fails with an error retries
@@ -357,7 +370,30 @@ fn serve_store(
         .get("content-length")
         .map_or(0, |value| value.parse().unwrap());
     let mut body = vec![0; length];
-    socket.read_exact(&mut body).unwrap();
+    let number = target.split_once("partNumber=").map(|(_, rest)| {
+        let number = rest.split('&').next().unwrap();
+        number.parse::<u32>().unwrap()
+    });
+    let mut read = 0;
+    if number.is_some() && length > 0 {
+        socket.read_exact(&mut body[..1]).unwrap();
+        read = 1;
+        state.lock().unwrap().arriving.extend(number);
+        let mut faults = faults.lock().unwrap();
+        if faults.drop_part_once == number {
+            faults.drop_part_once = None;
+            return;
+        }
+        if faults.accept_part_early == number {
+            drop(faults);
+            let etag = [("ETag".into(), "\"early\"".into())];
+            reply(&mut socket, 200, &etag, b"", false);
+            // Closing it now would reset the connection.
+            let _ = std::io::copy(&mut socket, &mut std::io::sink());
+            return;
+        }
+    }
+    socket.read_exact(&mut body[read..]).unwrap();
     // The path as sent: a URL parser would resolve a key's `.` segment.
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let path = percent_encoding::percent_decode_str(path)
@@ -704,7 +740,8 @@ fn serve_store(
             }
             let throttled = faults.lock().unwrap().throttle_range_from;
             if let (Some(from), Some(range)) = (throttled, headers.get("range")) {
-                if range.starts_with(&format!("bytes={from}-")) {
+                let start = range.strip_prefix("bytes=").unwrap().split('-').next();
+                if start.unwrap().parse::<usize>().unwrap() >= from {
                     reply(
                         &mut socket,
                         503,
@@ -715,6 +752,25 @@ fn serve_store(
                     return;
                 }
             }
+            let from = |offset: usize| {
+                let range = headers.get("range");
+                range.is_some_and(|range| range.starts_with(&format!("bytes={offset}-")))
+            };
+            let (halt, breaks) = {
+                let mut faults = faults.lock().unwrap();
+                if faults.refuse_range_once.is_some_and(from) {
+                    faults.refuse_range_once = None;
+                    drop(faults);
+                    let error = b"<Error><Code>SlowDown</Code></Error>";
+                    return reply(&mut socket, 503, &[], error, false);
+                }
+                let breaks = faults.break_range_once.is_some_and(from);
+                if breaks {
+                    faults.break_range_once = None;
+                }
+                let halt = faults.halt_range.clone();
+                (halt.filter(|(offset, _)| from(*offset)), breaks)
+            };
             let mut fields = object_fields(&stored);
             let size = stored.body.len();
             let (status, bytes) = match headers.get("range") {
@@ -744,6 +800,16 @@ fn serve_store(
                 }
                 None => (200, stored.body.clone()),
             };
+            if breaks || halt.is_some() {
+                fields.push(("Content-Length".into(), bytes.len().to_string()));
+                let (first, second) = bytes.split_at(bytes.len() / 2);
+                reply(&mut socket, status, &fields, first, false);
+                if let Some((_, released)) = halt {
+                    wait_for_release(Some(released));
+                    let _ = socket.write_all(second);
+                }
+                return;
+            }
             reply(&mut socket, status, &fields, &bytes, false);
             let change = faults.lock().unwrap().change_after_get.clone();
             if change.as_deref() == Some(key.as_str()) {
@@ -2531,6 +2597,9 @@ mod resume;
 #[cfg(debug_assertions)]
 #[path = "cross_provider/large_uploads.rs"]
 mod large_uploads;
+#[cfg(debug_assertions)]
+#[path = "cross_provider/parts.rs"]
+mod parts;
 
 // These copies plan as they list only where the store documents byte order,
 // which debug builds let a loopback server stand in for.

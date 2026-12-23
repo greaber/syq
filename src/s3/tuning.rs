@@ -1299,6 +1299,10 @@ impl Budget {
     pub fn share(&self, ceiling: Arc<tokio::sync::Semaphore>) {
         let _ = self.shared.set(ceiling);
     }
+    /// Whether other budgets' requests count towards the same ceiling.
+    pub fn shares_ceiling(&self) -> bool {
+        self.shared.get().is_some()
+    }
     /// A place within the shared ceiling, if there is one, and whether it had
     /// to be waited for. It is taken after this budget's own slot, so that a
     /// request waiting for its own budget never holds one another budget needs.

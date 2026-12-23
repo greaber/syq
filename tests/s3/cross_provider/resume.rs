@@ -4,10 +4,10 @@
 //! writes.
 use super::*;
 
-const PART: usize = 5 * 1024 * 1024;
+pub(super) const PART: usize = 5 * 1024 * 1024;
 
 /// A copy of the source's large object, in three parts.
-fn big_copy(temp: &Path, source: &Store, destination: &Store) -> Command {
+pub(super) fn big_copy(temp: &Path, source: &Store, destination: &Store) -> Command {
     let mut command = syq(temp);
     configure(&mut command, source, destination);
     command
@@ -63,7 +63,7 @@ fn interrupt_after_first_part(
 }
 
 /// The parts written, in order of their numbers.
-fn parts_written(log: &[Request]) -> Vec<u32> {
+pub(super) fn parts_written(log: &[Request]) -> Vec<u32> {
     let mut parts: Vec<u32> = log
         .iter()
         .filter(|r| r.method == "PUT")
@@ -75,7 +75,7 @@ fn parts_written(log: &[Request]) -> Vec<u32> {
 }
 
 /// Where each read of the source object started, in order.
-fn offsets_read(log: &[Request]) -> Vec<usize> {
+pub(super) fn offsets_read(log: &[Request]) -> Vec<usize> {
     let mut offsets: Vec<usize> = log
         .iter()
         .filter(|r| r.method == "GET")

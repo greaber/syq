@@ -640,8 +640,9 @@ impl Engine {
             match self.options.route {
                 // Every part still acquires a permit from the shared budget.
                 Route::ServerCopy { .. } => self.tuning.request_capacity(),
-                // The relay's buffer budget bounds the parts in memory.
-                Route::Relay { .. } => 32,
+                // The relay's buffer budget bounds the parts in memory. Each is
+                // read and written at once.
+                Route::Relay { .. } => tuning::OBJECT_PARTS,
                 Route::Download if self.tuning.local() => LOCAL_WORKERS,
                 // Counts measured there; they do not grow for a lone object.
                 Route::Upload if self.tuning.tigris() => 32,
