@@ -4056,7 +4056,7 @@ fn both_ends_of_a_data_connection_ask_for_signs_of_life() {
 
     // The next timer of each end, and in how many hundredths of a second.
     let timers = || {
-        let connections = ["/proc/net/tcp", "/proc/net/tcp6"].map(|file| fs::read_to_string(file));
+        let connections = ["/proc/net/tcp", "/proc/net/tcp6"].map(fs::read_to_string);
         let connections = connections.map(|text| text.unwrap_or_default()).concat();
         let timer = |line: &str| {
             let fields: Vec<_> = line.split_whitespace().collect();
