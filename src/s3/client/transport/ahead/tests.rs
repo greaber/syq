@@ -310,11 +310,13 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
         // That many handshakes fit into two round trips if each connection comes so soon
         // after the one before.
         let fits = 2 * round / (all * HANDSHAKE);
-        for (each, varies, fast) in [
-            (fits - fits / 10, 0, true),
-            (fits + fits / 10, 0, false),
-            (Duration::ZERO, 100, true),
-            (20 * fits, 100, false),
+        for (each, varies, late, fast) in [
+            (fits - fits / 10, 0, 0, true),
+            (fits - fits / 10, 0, 2, true),
+            (fits + fits / 10, 0, 0, false),
+            (fits + fits / 10, 0, 2, false),
+            (Duration::ZERO, 100, 2, true),
+            (20 * fits, 100, 2, false),
         ] {
             let kept = 10 * round;
             let usual = Ahead::default();
@@ -330,9 +332,13 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
                     tokio::time::sleep(Duration::from_millis((place * 71 % all).into())).await;
                     turn.starts();
                     let order = started.fetch_add(1, Relaxed) as u32;
-                    // Some take longer than others, and the first two even longer.
+                    // Some take longer than others, and the first ones may take even longer.
                     let varies = order * 7 % 10 * varies * fits;
-                    let last = if place < 2 { 2 * round } else { Duration::ZERO };
+                    let last = if place < late {
+                        2 * round
+                    } else {
+                        Duration::ZERO
+                    };
                     tokio::time::sleep(round + order * each + varies + last).await;
                     turn.comes().await;
                     went.lock().unwrap().push(place);
