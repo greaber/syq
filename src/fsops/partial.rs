@@ -3813,6 +3813,18 @@ impl FsOps {
         source: Option<&RegisteredPath>,
         check: &mut impl FnMut(&File, u64) -> Result<()>,
     ) -> Result<Response> {
+        self.whole_file_hash(path, source, check)
+            .map(|(size, hash)| Response::FileHash { size, hash })
+    }
+
+    /// The size and comparison hash of one file, for `Request::FileHash` and
+    /// for each file of a `Request::FileHashBatch`.
+    pub(crate) fn whole_file_hash(
+        &mut self,
+        path: &[u8],
+        source: Option<&RegisteredPath>,
+        check: &mut impl FnMut(&File, u64) -> Result<()>,
+    ) -> Result<(u64, ContentDigest)> {
         let f = if source.is_some()
             || (self.destination_root.is_none() && !self.source_roots.is_empty())
         {
@@ -3831,10 +3843,7 @@ impl FsOps {
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
         let mut h = self.hash_policy.algorithm.hasher();
         let size = crate::hashing::sequential_file_hash(&f, &mut h, 1 << 20, check)?;
-        Ok(Response::FileHash {
-            size,
-            hash: h.finalize(),
-        })
+        Ok((size, h.finalize()))
     }
 
     /// Hash a registered file a scan found with `size` bytes. It must have
@@ -4680,6 +4689,18 @@ impl FsOps {
                     }
                 }),
             Request::FileHash { path, source } => self.file_hash(path, source.as_ref()),
+            Request::FileHashBatch(files) if files.len() > MAX_HASHED_FILES => {
+                Err(anyhow!("a batch names too many files to hash"))
+            }
+            Request::FileHashBatch(files) => Ok(Response::FileHashBatch(
+                files
+                    .iter()
+                    .map(|file| {
+                        self.whole_file_hash(&file.path, file.source.as_ref(), &mut |_, _| Ok(()))
+                            .map_err(|error| wire_error(&error))
+                    })
+                    .collect(),
+            )),
             Request::Canonicalize { path } => {
                 if self.destination_root.is_some() {
                     Err(anyhow!(
