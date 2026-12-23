@@ -3868,8 +3868,8 @@ fn workers_join_others_once_no_more_directories_come() {
         let more: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
         let order: Vec<_> = more.iter().map(|(directory, _)| &directory[..]).collect();
         assert_eq!(order[..4], ["a", "b", "a", "b"]);
-        // Any number at first, as requests may take their time elsewhere.
-        assert_eq!(order.len(), if known { 4 } else { 48 });
+        // Eight at first, as requests may take their time elsewhere.
+        assert_eq!(order.len(), if known { 4 } else { 14 });
     }
 }
 
@@ -4001,6 +4001,34 @@ fn a_batch_leaves_most_files_of_a_large_directory_to_others() {
 }
 
 #[test]
+fn workers_that_share_a_large_directory_take_more_files_at_a_time() {
+    // By how many files it has, and how many workers are there already.
+    for (files, sizes) in [
+        (2000, &[8, 16, 32, 64, 64][..]),
+        (300, &[8, 16, 32, 30, 26]),
+        (60, &[8, 8, 8, 8, 8]),
+    ] {
+        let sched = spread_over(&[("a", files)], true);
+        sched.scan_done();
+        for (others, &size) in sizes.iter().enumerate() {
+            let Some(Item::File(first)) = sched.try_next() else {
+                panic!("expected a file")
+            };
+            let batch = sched.directory_batch(first, 32).unwrap();
+            assert_eq!(batch, size, "{files} files, {others} others");
+            sched.take_small_near(first, 4096, batch - 1, 1 << 20);
+        }
+    }
+    // A slow source is what they wait for, not the directory.
+    let sched = spread_over(&[("a", 2000)], false);
+    sched.scan_done();
+    let Some(Item::File(first)) = sched.try_next() else {
+        panic!("expected a file")
+    };
+    assert_eq!(sched.directory_batch(first, 32), None);
+}
+
+#[test]
 fn batches_grow_where_changes_take_little_time() {
     let sched = spread_over(&[("a", 500)], true);
     let Some(Item::File(first)) = sched.try_next() else {
@@ -4105,8 +4133,9 @@ fn a_file_taken_again_early_leaves_no_worker_behind() {
 fn the_tuner_sees_no_work_for_workers_that_would_only_wait() {
     let sched = spread_over(&[("a", 200), ("b", 200)], true);
     sched.scan_done();
-    // Nothing is known yet, so any number may help.
-    assert!(sched.work_left_for(64, 0, 1) && sched.needs_worker_capacity());
+    // Nothing is known yet, so eight workers for each may help.
+    assert!(sched.work_left_for(16, 0, 1) && !sched.work_left_for(17, 0, 1));
+    assert!(sched.needs_worker_capacity());
     let held = Duration::from_secs(1);
     sched.note_directory_turns(8, held, held);
     assert!(sched.work_left_for(6, 0, 1) && !sched.work_left_for(7, 0, 1));
