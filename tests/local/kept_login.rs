@@ -231,6 +231,11 @@ fn a_command_with_other_settings_logs_in_itself() {
     assert_eq!(agent("agent1"), [KEPT]);
     assert_eq!(agent("agent2"), [KEPT]);
     assert_eq!(agent("agent1"), ["joins"]);
+    // One that ssh forwards but does not log in with.
+    server.configure("identityagent none\nforwardagent yes");
+    assert_eq!(agent("agent1"), [KEPT]);
+    assert_eq!(agent("agent2"), [KEPT]);
+    assert_eq!(agent("agent1"), ["joins"]);
     // OpenSSH forwards the display that the login was made with.
     let display = server.copy(|syq| {
         syq.env("DISPLAY", ":7");

@@ -3175,6 +3175,7 @@ fn only_the_files_of_i_and_f_are_named_from_the_root() {
         "-o IdentityFile=key -oIdentityFile=key",
         "-o IdentityAgent=SSH_AUTH_SOCK -o SecurityKeyProvider=internal",
         "-I opensc-pkcs11.so -E log -A",
+        "-i '' -F ''",
         "-i",
     ] {
         assert_eq!(words(&absolute(unchanged, "/d")), words(unchanged));

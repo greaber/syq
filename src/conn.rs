@@ -3661,8 +3661,9 @@ impl RemoteSpec {
                 // Or a signal has ended its ssh, and is about to end syq.
                 crate::process::termination::wait_if_terminating();
                 if let Some(mux) = &self.ssh_multiplexer {
-                    if std::time::Instant::now() >= by {
-                        end_open_login(&mux.path);
+                    let now = std::time::Instant::now();
+                    if now >= by {
+                        end_open_login(&mux.path, now + kept_login::ANSWER);
                     }
                     mux.forget_login();
                 }

@@ -141,16 +141,16 @@ impl KeptLogin {
     /// be the result.
     pub(super) fn leave(&self, socket: &Path) {
         if crate::process::termination::is_terminating() {
-            return end(socket);
+            return end(socket, std::time::Instant::now() + END);
         }
         let mut state = self.state();
-        let made = state.made;
-        let Some(key) = state.key.take().filter(|_| is_ready(socket)) else {
+        let (made, now) = (state.made, now());
+        let of_use = |_: &String| made.abs_diff(now) < OLDEST && is_ready(socket);
+        let Some(key) = state.key.take().filter(of_use) else {
             return;
         };
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&self.waiting);
         static LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let now = now();
         let name = format!(
             "{key}-{}-{}-{}-{}",
             now.as_millis(),
@@ -230,14 +230,35 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
     for line in config.lines().filter(|line| !line.starts_with("control")) {
         add(line.as_bytes());
     }
-    let agent = crate::agent_broker::configured_agent_socket(config.as_bytes()).ok()?;
-    if let Some(agent) = agent {
-        add(agent.as_os_str().as_bytes());
-        // A link can lead to another agent than before.
-        if let Ok(agent) = std::fs::metadata(&agent) {
-            add(&agent.dev().to_be_bytes());
-            add(&agent.ino().to_be_bytes());
-        }
+    // Whatever ssh takes from its environment: the agent, who the user is for
+    // Kerberos, the display that a login forwards, libraries and helpers.
+    let mut variables: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.as_bytes();
+            name.starts_with(b"SSH_")
+                || name.starts_with(b"KRB5")
+                || matches!(name, b"DISPLAY" | b"XAUTHORITY")
+        })
+        .collect();
+    variables.sort();
+    for (name, value) in variables {
+        add(name.as_bytes());
+        add(value.as_bytes());
+    }
+    // A link can lead to another agent than before. ssh can log in with one
+    // agent and forward another one.
+    let agents = [
+        std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
+        crate::agent_broker::configured_agent_socket(config.as_bytes()).ok()?,
+        crate::ssh_config::value(config, "forwardagent").map(PathBuf::from),
+    ];
+    for agent in agents {
+        let found = agent
+            .filter(|agent| agent.is_absolute())
+            .and_then(|agent| std::fs::metadata(agent).ok());
+        let (device, inode) = found.map_or((0, 0), |agent| (agent.dev(), agent.ino()));
+        add(&device.to_be_bytes());
+        add(&inode.to_be_bytes());
     }
     // The same address can lead to another machine in another container, and the
     // same path to another key.
@@ -247,11 +268,6 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
             add(&namespace.dev().to_be_bytes());
             add(&namespace.ino().to_be_bytes());
         }
-    }
-    // Who the user is for Kerberos, the display that a login forwards, and what
-    // some builds of ssh print only the name of.
-    for name in ["KRB5CCNAME", "DISPLAY", SECURITY_KEYS] {
-        add(std::env::var_os(name).unwrap_or_default().as_bytes());
     }
     Some(
         hasher.finalize()[..16]
@@ -337,7 +353,8 @@ fn can_outlast_command(
             "tunnel" => matches!(value, "no" | "false"),
             "knownhostscommand" => value == "none",
             // The output would end when the login goes to the background.
-            "loglevel" => !value.starts_with("DEBUG"),
+            "loglevel" => !value.starts_with("DEBUG") && value != "VERBOSE",
+            "logverbose" => value == "none",
             name if FILE.contains(&name) => absolute(value),
             name if FILES.contains(&name) => value.split(' ').all(absolute),
             _ => true,
@@ -366,8 +383,9 @@ impl Read for Answer {
 
 /// Tell the ssh that has the login at `socket` to end it, as `ssh -O exit`
 /// does. By itself it would wait for its sessions to end, and so for a server
-/// that hangs or can no longer be reached.
-pub(crate) fn end(socket: &Path) {
+/// that hangs or can no longer be reached. Returns `by` then, or [`END`] from
+/// now, at the latest.
+pub(crate) fn end(socket: &Path, by: std::time::Instant) {
     // OpenSSH's PROTOCOL.mux: a hello with the version, and a request to end.
     const REQUEST: [[u32; 3]; 2] = [[8, 1, 4], [8, 0x1000_0005, 0]];
     if let Ok(mut ssh) = crate::persistence::connect_without_waiting(socket) {
@@ -378,12 +396,17 @@ pub(crate) fn end(socket: &Path) {
             .collect();
         // It ignores the request of a client that is gone. Its own end closes
         // the connection.
-        let by = std::time::Instant::now() + END;
+        let by = by.min(std::time::Instant::now() + END);
         let mut answer = [0; 64];
         let _ = ssh.write_all(&request);
-        while crate::agent_socket::wait(&ssh, libc::POLLIN, by).is_ok()
-            && ssh.read(&mut answer).is_ok_and(|read| read > 0)
-        {}
+        while crate::agent_socket::wait(&ssh, libc::POLLIN, by).is_ok() {
+            match ssh.read(&mut answer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -631,6 +654,8 @@ sendenv LANG
             "knownhostscommand /bin/keys %H",
             "forwardagent agent.sock",
             "loglevel DEBUG",
+            "loglevel VERBOSE",
+            "logverbose kex.c:*:1000",
             "localforward 8080 [localhost]:80",
             "remoteforward 8080 [localhost]:80",
             "dynamicforward 1080",

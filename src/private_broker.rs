@@ -41,7 +41,7 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
         let cleanup_paths = Arc::clone(&paths);
         // Removing a socket directory is quick; it runs before slower
         // cleanup, such as removing a copy's temporary files.
-        let cleanup = crate::process::termination::add_first(move |_| {
+        let cleanup = crate::process::termination::add_first(move |deadline| {
             let paths: Vec<_> = cleanup_paths
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -50,7 +50,7 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
                 .collect();
             for path in paths {
                 // An SSH login in the background does not get the signal.
-                crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET));
+                crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET), deadline);
                 let _ = std::fs::remove_dir_all(path);
             }
         })?;

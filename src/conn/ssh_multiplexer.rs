@@ -178,7 +178,8 @@ pub(crate) fn absolute_ssh_files(options: &[String], directory: &std::path::Path
     let absolute = |path: &str| {
         let absolute = directory.join(path).to_str()?.to_owned();
         // ssh expands these, also in the directory's name.
-        let as_written = path.starts_with(['/', '~', '%', '$'])
+        let as_written = path.is_empty()
+            || path.starts_with(['/', '~', '%', '$'])
             || path.eq_ignore_ascii_case("none")
             || absolute.contains(['%', '$']);
         (!as_written).then_some(absolute)
