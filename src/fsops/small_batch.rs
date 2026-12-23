@@ -689,6 +689,7 @@ fn written_stage(put: &SmallPut, policy: StagePolicy) -> StagePolicy {
 /// does vacuously.
 pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
     patch.basis.is_some_and(|basis| basis.len == patch.len)
+        && block_count(patch.len, patch.block).is_ok_and(|blocks| patch.reuse.len() == blocks)
         && patch.data.is_empty()
         && patch.reuse.iter().all(Option::is_some)
 }
