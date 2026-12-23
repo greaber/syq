@@ -1619,13 +1619,15 @@ fn new_objects_do_not_wait_for_a_listing_of_many_others() {
     store.wait(10);
     let mut objects = store.state.objects.lock().unwrap();
     let other = objects["backup/tree/00001"].clone();
-    for i in 0..9000 {
+    for i in 0..30_000 {
         objects.insert(format!("copy/other{i:05}"), other.clone());
     }
     drop(objects);
     let first = store.between(&["--srcs-in", "backup/tree"]);
     assert_eq!(asked(&first, "COPY"), 100);
-    assert!(asked(&first, "LIST") <= 6, "{first:?}");
+    // All of them would take 30. How many it takes to notice depends on how
+    // busy the machine is.
+    assert!(asked(&first, "LIST") <= 15, "{first:?}");
 }
 
 /// Small objects that a tool uploaded in parts are asked about, and do not end
