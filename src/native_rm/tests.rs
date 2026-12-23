@@ -134,9 +134,10 @@ fn selector_grammar_distinguishes_unconfined_and_rooted_bases() {
 }
 
 fn names_in(job: &DirectoryJob) -> Vec<Vec<u8>> {
-    let (names, entries) = read_directory(job).unwrap();
-    let name = |entry| found_name(&names, entry).to_bytes().to_vec();
-    entries.iter().map(name).collect()
+    let listing = read_directory(job, false).unwrap();
+    let name = |entry| found_name(&listing.names, entry).to_bytes().to_vec();
+    let entries = listing.found.iter().chain(&listing.unknown);
+    entries.map(name).collect()
 }
 
 #[test]
@@ -602,7 +603,7 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         partials_only: false,
-        listed: None,
+        shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         dev,
         lists_inodes: false,
@@ -621,7 +622,7 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
             }
         })
         .collect();
-    let contents = Contents::new(&parent, &Arc::new(names), entries, false);
+    let contents = Contents::new(&parent, &Arc::new(names), entries, None);
     let (sender, receiver) = mpsc::sync_channel(1);
     let (events, _outcomes) = mpsc::channel();
     let pool = Arc::new(Pool {
@@ -668,7 +669,7 @@ fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
         retries: AtomicUsize::new(0),
         descendant_failed: AtomicBool::new(false),
         partials_only: false,
-        listed: None,
+        shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         dev,
         lists_inodes: false,
@@ -732,8 +733,7 @@ fn retirement_pauses_inline_scanning_before_the_directory_finishes() {
     let thread =
         std::thread::spawn(move || worker_loop(worker_pool, Arc::new(Mutex::new(receiver))));
     entering.recv_timeout(Duration::from_secs(5)).unwrap();
-    // The only worker is inside a Scan: its first batch filled the queue,
-    // so the observed unlink is the next batch's inline fallback.
+    // The only worker is inside a Scan, at its first unlink.
     pool.set_limit(1);
     assert!(!pool.backlogged());
     resume.send(()).unwrap();
@@ -1039,104 +1039,116 @@ fn a_listed_removal_keeps_entries_replaced_since_the_listing() {
     assert!(base.join("named-dir").is_dir());
 }
 
-/// Every entry of a directory is known by what it was before the first of
-/// them is removed, whether the listing says what that is or each entry is
-/// looked up. One that another has taken the place of since is not the one
-/// found, and stays.
-#[test]
-fn entries_replaced_once_a_directory_is_being_emptied_are_kept() {
-    for lists_inodes in [false, true] {
-        let temp = crate::test_support::tempdir().unwrap();
-        let base = temp.path().join("tree");
-        fs::create_dir(&base).unwrap();
-        for i in 0..200 {
-            fs::write(base.join(format!("f{i}")), b"found").unwrap();
-        }
-        // On these types the listing is trusted, and must be right.
-        let directory = File::open(&base).unwrap();
-        if lists_inodes && !super::lists_inodes(&directory) {
-            continue;
-        }
-        let mut job = Arc::into_inner(scan_job(&base)).unwrap();
-        job.lists_inodes = lists_inodes;
-        let replaced = Arc::new(Mutex::new(Vec::new()));
-        let (seen, tree) = (replaced.clone(), base.clone());
-        let _hook = hook_unlinks_in(&base, move |first| {
-            let mut replaced = seen.lock().unwrap();
-            if !replaced.is_empty() {
-                return;
-            }
-            for i in (0..200).filter(|i| i % 10 == 0) {
-                let name = format!("f{i}");
+/// Replace every tenth file in `tree`, all at once, when the first of them is
+/// about to be removed. Returns their names, except that of the first.
+fn replace_during_removal(
+    tree: &std::path::Path,
+    replace: impl Fn(&std::path::Path) + Send + Sync + 'static,
+) -> (UnlinkHookGuard, Arc<Mutex<Vec<String>>>) {
+    let replaced = Arc::new(Mutex::new(Vec::new()));
+    let (names, inside) = (replaced.clone(), tree.to_path_buf());
+    let hook = hook_unlinks_in(tree, move |first| {
+        let mut names = names.lock().unwrap();
+        if names.is_empty() {
+            for name in (0..200).step_by(10).map(|i| format!("f{i}")) {
                 if name.as_bytes() != first.to_bytes() {
-                    // A file made while the old one still exists cannot
-                    // have its inode number.
-                    fs::write(tree.join("new"), b"replacement").unwrap();
-                    fs::rename(tree.join("new"), tree.join(&name)).unwrap();
-                    replaced.push(name);
+                    replace(&inside.join(&name));
+                    names.push(name);
                 }
             }
-        });
-        let mut outcomes = Vec::new();
-        crate::deletion::workers::Executor::new(crate::deletion::Concurrency::filesystem(4), false)
-            .run([Task::Scan(Arc::new(job))], false, &mut |batches| {
-                outcomes.extend(batches.into_iter().flatten());
-                Ok(())
-            })
-            .unwrap();
-        let mut left: Vec<_> = fs::read_dir(&base)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        let mut replaced = replaced.lock().unwrap().clone();
-        left.sort();
-        replaced.sort();
-        assert!(replaced.len() >= 19);
-        assert_eq!(left, replaced, "lists_inodes={lists_inodes}");
-        for name in &replaced {
-            assert_eq!(fs::read(base.join(name)).unwrap(), b"replacement");
+            names.sort();
         }
-        let mut refused: Vec<_> = outcomes
+    });
+    (hook, replaced)
+}
+
+fn tree_of_200_files(temp: &std::path::Path) -> std::path::PathBuf {
+    let tree = temp.join("tree");
+    fs::create_dir(&tree).unwrap();
+    for i in 0..200 {
+        fs::write(tree.join(format!("f{i}")), b"found").unwrap();
+    }
+    tree
+}
+
+fn names_left(directory: &std::path::Path) -> Vec<String> {
+    let entries = fs::read_dir(directory).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A program that saves a file by renaming a new one over it does not keep
+/// the directory from being removed: what has the name by then goes. A
+/// directory in place of a file was not looked into, and is refused.
+#[test]
+fn a_file_replaced_during_a_removal_goes_but_a_directory_in_its_place_stays() {
+    for by_directory in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let tree = tree_of_200_files(temp.path());
+        let new = temp.path().join("new");
+        let (_hook, replaced) = replace_during_removal(&tree, move |file| {
+            if by_directory {
+                fs::remove_file(file).unwrap();
+                fs::create_dir(file).unwrap();
+                fs::write(file.join("inside"), b"keep").unwrap();
+            } else {
+                fs::write(&new, b"replacement").unwrap();
+                fs::rename(&new, file).unwrap();
+            }
+        });
+        let outcomes = remove_selectors(
+            temp.path(),
+            &[selector(b"tree", NativeRemoveKind::Directory)],
+        );
+        let failed: Vec<_> = outcomes
             .iter()
             .filter(|outcome| outcome.disposition == NativeRemoveDisposition::Failed)
-            .map(|outcome| {
-                let failure = outcome.failure.as_ref().unwrap();
-                assert_eq!(failure.class, NativeRemoveErrorClass::Conflict);
-                String::from_utf8(outcome.path.clone()).unwrap()
-            })
             .collect();
-        refused.sort();
-        assert_eq!(refused, replaced);
-        assert_eq!(outcomes.len(), 200);
+        if by_directory {
+            let replaced = replaced.lock().unwrap();
+            assert!(replaced.len() >= 19);
+            assert_eq!(names_left(&tree), *replaced);
+            assert!(replaced
+                .iter()
+                .all(|name| tree.join(name).join("inside").exists()));
+            // Each of them, and the directory they are in.
+            assert_eq!(failed.len(), replaced.len() + 1);
+        } else {
+            assert!(failed.is_empty() && !tree.exists(), "{failed:?}");
+        }
     }
 }
 
-/// What a listing names at a mount point lies under the mount, and what
-/// `stat` finds there is on another device. That is not a replacement.
-/// Where a listing is not trusted, each entry was looked up instead.
+/// A move removes only what it copied. What replaced it during the removal is
+/// kept, as what replaced it before is.
 #[test]
-fn only_a_trusted_listing_is_corrected_at_a_mount_point() {
+fn a_listed_removal_keeps_entries_replaced_while_it_removes_others() {
     let temp = crate::test_support::tempdir().unwrap();
-    let mut job = Arc::into_inner(scan_job(temp.path())).unwrap();
-    let identity = |dev, ino| Identity {
-        dev,
-        ino,
-        file_type: MODE_DIRECTORY,
-    };
-    let (here, mounted) = (job.dev, job.dev + 1);
-    let found = identity(here, 5);
-    for (lists_inodes, current, same) in [
-        (true, identity(here, 5), true),
-        (true, identity(here, 6), false),
-        (true, identity(mounted, 5), true),
-        (true, identity(mounted, 1), true),
-        (false, identity(here, 5), true),
-        (false, identity(here, 6), false),
-        (false, identity(mounted, 1), false),
-    ] {
-        job.lists_inodes = lists_inodes;
-        assert_eq!(job.now(found, current) == current, same, "{current:?}");
+    let tree = tree_of_200_files(temp.path());
+    let new = temp.path().join("new");
+    let mut during = None;
+    let outcomes = list_then_remove(
+        temp.path(),
+        &[selector(b"tree", NativeRemoveKind::Directory)],
+        || {
+            during = Some(replace_during_removal(&tree, move |file| {
+                fs::write(&new, b"not copied").unwrap();
+                fs::rename(&new, file).unwrap();
+            }));
+        },
+    );
+    let (_hook, replaced) = during.unwrap();
+    let replaced = replaced.lock().unwrap();
+    assert!(replaced.len() >= 19);
+    assert_eq!(names_left(&tree), *replaced);
+    for name in replaced.iter() {
+        assert_eq!(fs::read(tree.join(name)).unwrap(), b"not copied");
     }
+    let paths: Vec<_> = replaced.iter().map(|name| format!("tree/{name}")).collect();
+    assert_eq!(kept(&outcomes), paths);
 }
 
 /// Whoever does the last part of a directory's removal reports the directory.
@@ -1323,7 +1335,22 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
     let outcomes = sent.try_recv().unwrap().unwrap().unwrap();
     assert_eq!(outcomes[0].path, b"a/file");
 
+    // Those left are open. Where too many are, a worker removes its own.
+    let waiting = &parent.shared.waiting;
+    assert_eq!(waiting.swap(WAITING_DIRECTORIES, Ordering::SeqCst), 2);
+    fs::create_dir(temp.path().join("d")).unwrap();
+    let too_many = found(b"d");
+    parent.emptied.lock().unwrap().waiting.clear();
+    parent.remaining.store(2, Ordering::SeqCst);
+    part_done(&mut report, too_many);
+    assert!(!exists("d"));
+    assert_eq!(parent.remaining.load(Ordering::SeqCst), 1);
+
     // One of the others is through with its own, and the next takes them all.
+    waiting.store(0, Ordering::SeqCst);
+    parent.remaining.store(4, Ordering::SeqCst);
+    part_done(&mut report, found(b"a"));
+    part_done(&mut report, found(b"b"));
     parent.emptied.lock().unwrap().workers = DIRECTORY_REMOVERS - 1;
     part_done(&mut report, found(b"c"));
     assert!(!exists("a") && !exists("b") && !exists("c"));
@@ -1331,4 +1358,114 @@ fn emptied_directories_are_left_to_the_workers_removing_others() {
     let emptied = parent.emptied.lock().unwrap();
     assert!(emptied.waiting.is_empty());
     assert_eq!(emptied.workers, DIRECTORY_REMOVERS - 1);
+}
+
+/// A directory that fills again can be emptied by another worker, which then
+/// reports it. Here the queue is always full, so that the same worker does it
+/// at once, before it is through with the first time.
+#[test]
+fn a_directory_that_fills_again_is_reported_after_what_was_in_it_before() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let sub = temp.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    for i in 0..5 {
+        fs::write(sub.join(format!("f{i}")), b"x").unwrap();
+    }
+    let (sender, _receiver) = mpsc::sync_channel(0);
+    let (events, sent) = mpsc::channel();
+    let pool = Arc::new(Pool {
+        sender: Mutex::new(Some(sender)),
+        pending: Mutex::new(0),
+        events,
+        dry_run: false,
+        cancelled: AtomicBool::new(false),
+        limit: AtomicUsize::new(1),
+        threads: AtomicUsize::new(1),
+        active: AtomicUsize::new(1),
+        parked: Mutex::new(()),
+        waiting: AtomicUsize::new(0),
+        wake: Condvar::new(),
+    });
+    let once = AtomicBool::new(false);
+    let _hook = hook_unlinks_in(temp.path(), move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            fs::write(sub.join("late"), b"x").unwrap();
+        }
+    });
+    process_task(&pool, Task::Scan(scan_job(temp.path())));
+    let mut paths: Vec<_> = sent
+        .try_iter()
+        .filter_map(Result::unwrap)
+        .flatten()
+        .map(|outcome| String::from_utf8(outcome.path).unwrap())
+        .collect();
+    paths[..5].sort();
+    assert_eq!(
+        paths,
+        ["sub/f0", "sub/f1", "sub/f2", "sub/f3", "sub/f4", "sub/late", "sub"]
+    );
+}
+
+/// How many workers join in depends on what there is to do at once. Small
+/// files leave a directory one at a time, so a few are enough. Large ones are
+/// freed outside its lock: all idle workers join, and before the first is.
+#[test]
+fn a_few_workers_join_for_small_files_and_all_for_large_ones() {
+    for (size, at, joined) in [(1, 2, DIRECTORY_WORKERS - 1), (LARGE_FILE, 1, 16)] {
+        let temp = crate::test_support::tempdir().unwrap();
+        for i in 0..100 {
+            let file = File::create(temp.path().join(format!("f{i}"))).unwrap();
+            file.set_len(size).unwrap();
+        }
+        let (sender, receiver) = mpsc::sync_channel(100);
+        let (events, _sent) = mpsc::channel();
+        let pool = Arc::new(Pool {
+            sender: Mutex::new(Some(sender)),
+            pending: Mutex::new(0),
+            events,
+            dry_run: false,
+            cancelled: AtomicBool::new(false),
+            limit: AtomicUsize::new(8),
+            threads: AtomicUsize::new(8),
+            active: AtomicUsize::new(1),
+            parked: Mutex::new(()),
+            waiting: AtomicUsize::new(0),
+            wake: Condvar::new(),
+        });
+        let job = scan_job(temp.path());
+        let listing = read_directory(&job, false).unwrap();
+        let entries: Vec<_> = listing
+            .unknown
+            .iter()
+            .chain(&listing.found)
+            .map(|entry| {
+                let name = found_name(&listing.names, entry);
+                let stat = stat_at_cstring(job.directory.as_raw_fd(), name).unwrap();
+                Found {
+                    name: entry.name,
+                    identity: identity_from_stat(&stat),
+                }
+            })
+            .collect();
+        let contents = Contents::new(&job, &Arc::new(listing.names), entries, None);
+        let (watched, cancel) = (Arc::downgrade(&contents), pool.clone());
+        let seen = Arc::new(Mutex::new(None));
+        let (queued, noted, unlinks) = (Mutex::new(receiver), seen.clone(), AtomicUsize::new(0));
+        let _hook = hook_unlinks_in(temp.path(), move |_| {
+            if unlinks.fetch_add(1, Ordering::SeqCst) + 1 == at {
+                let left = watched.upgrade().unwrap().left.lock().unwrap().clone();
+                let left: usize = left.iter().map(|entries| entries.len()).sum();
+                let tasks = queued.lock().unwrap().try_iter().count();
+                *noted.lock().unwrap() = Some((tasks, left));
+                cancel.cancel();
+            }
+            // Longer than a turn.
+            std::thread::sleep(2 * TURN);
+        });
+        work_through(&mut Report::new(&pool), contents);
+        let (tasks, left) = seen.lock().unwrap().unwrap();
+        assert_eq!(tasks, joined, "files of {size} bytes");
+        // Nobody holds on to files that others could remove meanwhile.
+        assert!(left >= 100 - at - TURN_ENTRIES && (size == 1 || left == 99));
+    }
 }

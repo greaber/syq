@@ -270,10 +270,11 @@ pub(crate) fn visit_directory_names(
 /// Visit each entry but `.` and `..` with what the listing itself says of it:
 /// its name, its file type (`MODE_*` bits, if known) and its inode number.
 /// That number is the one `stat` reports only where the filesystem's type
-/// says so, and at a mount point it is that of the entry beneath the mount.
-/// Reads on from `directory`'s offset, which it moves.
+/// says so (`TypeFacts::listed_inodes`), and at a mount point it is that of
+/// what is under the mount.
+/// Takes over `directory`'s open file description and read offset.
 pub fn visit_directory_entries(
-    directory: &File,
+    directory: File,
     mut visit: impl FnMut(&[u8], Option<u32>, u64),
 ) -> io::Result<()> {
     let each = |name: &[u8], file_type, ino| {
@@ -281,9 +282,9 @@ pub fn visit_directory_entries(
         true
     };
     #[cfg(target_os = "linux")]
-    return read_directory_in_steps(directory, DIRECTORY_READ_BUFFER, each);
+    return read_directory_in_steps(&directory, DIRECTORY_READ_BUFFER, each);
     #[cfg(not(target_os = "linux"))]
-    read_directory_entries_until(directory.try_clone()?, each)
+    read_directory_entries_until(directory, each)
 }
 
 /// Entry names and optional `d_type` file types of a directory, without `.`

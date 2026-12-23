@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 pub(crate) trait Work: Send + Sized + 'static {
     type Outcome: Send;
     const THREAD_NAME: Option<&'static str> = None;
+    /// How many outcomes the coordinator hands on at a time.
+    const BATCH: usize = 200;
     fn run(self, pool: &Arc<Pool<Self>>);
     fn completed(outcome: &Self::Outcome) -> u64;
 }
@@ -149,15 +151,16 @@ impl<T: Work> Pool<T> {
         self.active.load(Ordering::Relaxed) > self.limit.load(Ordering::Relaxed)
     }
 
-    /// Whether a worker has nothing to do.
-    pub(crate) fn has_idle_worker(&self) -> bool {
-        *self.pending.lock().unwrap() < self.limit.load(Ordering::Relaxed)
+    /// How many more tasks it takes to keep every worker busy and to tell
+    /// whether more of them would be faster.
+    pub(crate) fn wanted_tasks(&self) -> usize {
+        let limit = self.limit.load(Ordering::Relaxed);
+        (limit + limit.min(16)).saturating_sub(*self.pending.lock().unwrap())
     }
 
     pub(crate) fn backlogged(&self) -> bool {
-        let limit = self.limit.load(Ordering::Relaxed);
-        *self.pending.lock().unwrap() >= limit + limit.min(16)
-            && self.active.load(Ordering::Relaxed) <= limit
+        self.wanted_tasks() == 0
+            && self.active.load(Ordering::Relaxed) <= self.limit.load(Ordering::Relaxed)
     }
 
     pub(crate) fn cancel(&self) {
@@ -224,7 +227,7 @@ pub(crate) fn emit<T: Work>(
     batch: &mut Vec<T::Outcome>,
     sink: &mut dyn FnMut(Vec<T::Outcome>) -> Result<()>,
 ) -> Result<()> {
-    let ready = std::mem::replace(batch, Vec::with_capacity(200));
+    let ready = std::mem::replace(batch, Vec::with_capacity(T::BATCH));
     if let Err(error) = sink(ready) {
         pool.cancel();
         return Err(error);
@@ -316,7 +319,7 @@ impl<T: Work> Executor<T> {
         }
         self.pool.set_limit(self.control.limit());
         let mut next = tasks.next();
-        let mut batch = Vec::with_capacity(200);
+        let mut batch = Vec::with_capacity(T::BATCH);
         let mut error = None;
         let mut last_emit = Instant::now();
         let mut sampled = Instant::now();
@@ -382,7 +385,7 @@ impl<T: Work> Executor<T> {
                 completed = 0;
             }
             if error.is_none()
-                && (batch.len() >= 200
+                && (batch.len() >= T::BATCH
                     || (!batch.is_empty() && last_emit.elapsed() >= Duration::from_millis(100))
                     || last_emit.elapsed() >= Duration::from_secs(1))
             {
@@ -410,7 +413,7 @@ impl<T: Work> Executor<T> {
             if error.is_none() {
                 batch.push(event);
             }
-            if error.is_none() && batch.len() >= 200 {
+            if error.is_none() && batch.len() >= T::BATCH {
                 if let Err(failure) = emit(&self.pool, &mut batch, sink) {
                     self.pool.cancel();
                     error = Some(failure);

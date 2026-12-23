@@ -269,10 +269,11 @@ pub struct TypeFacts {
     /// never through a shared base: overlayfs shares one with them.
     pub quiet_close: bool,
     /// Listing a directory gives each entry the inode number that `stat`
-    /// reports for it, except at a mount point, where it is that of what the
-    /// mount covers and `stat` reports another device. FUSE servers can make
-    /// numbers up, SMB can stop using the server's, and overlayfs can list
-    /// others when its layers are on different filesystems.
+    /// reports for it, except at a mount point and for a Btrfs subvolume,
+    /// where it is another one. FUSE servers can make numbers up, SMB can stop
+    /// using the server's, NFS passes on what the server's own filesystem
+    /// lists, and overlayfs can list others when its layers are on different
+    /// filesystems.
     pub listed_inodes: bool,
 }
 
@@ -501,7 +502,6 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         magic: NFS_SUPER_MAGIC,
         kind: "nfs",
         links: Links::TrustedWithout(b"nocto"),
-        listed_inodes: true,
         ..NETWORK_WITHOUT_RENAME_FLAGS
     },
     of_type(CIFS_SUPER_MAGIC, SMB_TYPE),
@@ -1654,10 +1654,7 @@ mod tests {
             .map(|facts| facts.kind)
             .collect();
         trusted.sort();
-        assert_eq!(
-            trusted,
-            ["btrfs", "ext", "f2fs", "nfs", "tmpfs", "xfs", "zfs"]
-        );
+        assert_eq!(trusted, ["btrfs", "ext", "f2fs", "tmpfs", "xfs", "zfs"]);
         assert!(!type_facts(0x1234_5678).listed_inodes);
     }
 

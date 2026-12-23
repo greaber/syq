@@ -939,3 +939,20 @@ fn a_remote_removal_reports_selectors_whose_traces_together_exceed_a_message() {
         (&serde_json::json!("success"), &serde_json::json!(16))
     );
 }
+
+/// Workers can empty small directories faster than their parent lets go of
+/// them. Those that wait for that are open, so only so many may.
+#[test]
+fn removing_many_small_directories_needs_few_descriptors() {
+    let t = Tmp::new();
+    for i in 0..3000 {
+        write(&t.path(&format!("tree/d{i}/file")), b"x");
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["rm", "--src-dir", "tree"])
+        .current_dir(t.path(""));
+    set_child_nofile_limit(&mut command, 512);
+    assert_output_ok(&command.run().unwrap());
+    assert!(!t.path("tree").exists());
+}

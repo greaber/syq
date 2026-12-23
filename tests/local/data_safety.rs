@@ -2813,3 +2813,58 @@ fn exact_placement_onto_a_read_only_directory_is_named_in_previews() {
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert_eq!(stderr_of(&out).matches(&note).count(), 1, "{out:?}");
 }
+
+/// What is mounted inside a tree is removed with it, as `rm -r` does, except
+/// for the places it is mounted at, which the kernel does not let go. A move
+/// has copied what is below them, so it removes the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn removal_and_moves_reach_below_mounts_inside_a_tree() {
+    for command in [
+        &["rm", "--src-dir", "tree"][..],
+        &["mv", "tree", "--into", "dst"],
+    ] {
+        let t = Tmp::new();
+        for file in [
+            "tree/dir/under",
+            "tree/file",
+            "tree/plain/a",
+            "over/b",
+            "over/in/c",
+            "single",
+        ] {
+            write(&t.path(file), file.as_bytes());
+        }
+        // A move to a name that exists copies and removes.
+        fs::create_dir_all(t.path("dst/tree")).unwrap();
+        let mounts = [("over", "tree/dir"), ("single", "tree/file")];
+        let Some(output) = syq_with_mounts(&t, &mounts, command) else {
+            return;
+        };
+        assert_eq!(output.status.code(), Some(23), "{command:?}: {output:?}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        for place in ["tree/dir", "tree/file"] {
+            let refused =
+                format!("remove \"{place}\": remove pinned object: Device or resource busy");
+            assert!(errors.contains(&refused), "{command:?}: {errors}");
+        }
+        assert!(
+            !errors.contains("kept") && !errors.contains("changed identity"),
+            "{errors}"
+        );
+        // Below the mount everything is gone, and under it nothing is.
+        assert_eq!(
+            fs::read_dir(t.path("over")).unwrap().count(),
+            0,
+            "{command:?}"
+        );
+        assert!(t.path("tree/dir/under").exists() && t.path("tree/file").exists());
+        assert!(t.path("single").exists() && !t.path("tree/plain").exists());
+        if command[0] == "mv" {
+            for (copy, contents) in [("b", "over/b"), ("in/c", "over/in/c")] {
+                let copy = t.path(&format!("dst/tree/dir/{copy}"));
+                assert_eq!(read(&copy), contents.as_bytes());
+            }
+        }
+    }
+}
