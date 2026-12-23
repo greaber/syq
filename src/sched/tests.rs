@@ -3856,13 +3856,21 @@ fn workers_go_where_nobody_is_yet_and_most_files_are_left() {
 
 #[test]
 fn workers_join_others_once_no_more_directories_come() {
-    let sched = spread_over(&[("a", 30), ("b", 20)], true);
-    let _first = [enter(&sched).unwrap(), enter(&sched).unwrap()];
-    assert!(enter(&sched).is_none());
-    sched.scan_done();
-    let more: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
-    let order: Vec<_> = more.iter().map(|(directory, _)| &directory[..]).collect();
-    assert_eq!(order, ["a", "b", "a", "b"]);
+    for known in [true, false] {
+        let sched = spread_over(&[("a", 30), ("b", 20)], true);
+        let _first = [enter(&sched).unwrap(), enter(&sched).unwrap()];
+        assert!(enter(&sched).is_none());
+        if known {
+            let held = Duration::from_secs(1);
+            sched.note_directory_turns(8, held, held);
+        }
+        sched.scan_done();
+        let more: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
+        let order: Vec<_> = more.iter().map(|(directory, _)| &directory[..]).collect();
+        assert_eq!(order[..4], ["a", "b", "a", "b"]);
+        // Any number at first, as requests may take their time elsewhere.
+        assert_eq!(order.len(), if known { 4 } else { 48 });
+    }
 }
 
 #[test]
@@ -3961,8 +3969,10 @@ fn a_batch_leaves_most_files_of_a_large_directory_to_others() {
     assert_eq!(batch(&[("a", 13)], 32, false), Some(8));
     // Unless another worker can take them meanwhile.
     assert_eq!(batch(&[("a", 12)], 32, true), Some(8));
-    // With so few workers there is room for all.
-    assert_eq!(batch(&[("a", 100)], 3, true), None);
+    // Other directories are for other workers.
+    assert_eq!(batch(&[("a", 3), ("b", 3)], 32, true), Some(3));
+    // A single worker keeps nobody waiting.
+    assert_eq!(batch(&[("a", 100)], 1, true), None);
 }
 
 #[test]
@@ -4017,24 +4027,24 @@ fn unread_files_stay_in_a_directory_that_has_enough_workers() {
 }
 
 #[test]
-fn a_worker_that_comes_back_leaves_files_for_the_busy_ones() {
-    for (spreads, target) in [(true, 3), (false, 41)] {
+fn a_worker_leaves_files_for_those_that_took_only_a_few() {
+    for (few, target) in [(true, 3), (false, 41)] {
         let sched = Arc::new(Sched::new(4096, 8192));
-        if spreads {
-            sched.spread_over_directories(64 << 10, false);
-        }
+        sched.spread_over_directories(64 << 10, true);
         for file in 0..60 {
             sched.push_file(test_job(format!("{file}/file").as_bytes(), 4096));
         }
         sched.scan_done();
         for _ in 0..19 {
-            let Some(Item::File(_)) = sched.try_next() else {
+            let Some(Item::File(first)) = sched.try_next() else {
                 panic!("expected a file")
             };
             sched.begin_fast_batch(20, 1);
+            if few {
+                assert_eq!(sched.directory_batch(first, 20), Some(1));
+            }
         }
         assert!(matches!(sched.try_next(), Some(Item::File(_))));
-        // Those with a file each will want more, too.
         assert_eq!(sched.begin_fast_batch(20, 2048), target);
     }
 }

@@ -1648,6 +1648,12 @@ impl Worker {
         if self.sched.read_portion().is_some() {
             limit.files = limit.files.min(self.batch_budget.portion);
         }
+        if self.sched.fills_requests() {
+            // Fewer files would take as long.
+            let least = crate::fsops::PARALLEL_WRITES;
+            limit.files = limit.files.max(least);
+            limit.bytes = limit.bytes.max(least as u64 * LOCAL_FAST_FILE_BYTES);
+        }
         limit
     }
 

@@ -948,6 +948,8 @@ struct Spread {
     /// that each took, and how many are in each.
     inside: HashMap<usize, usize>,
     workers: HashMap<usize, usize>,
+    /// Those of them that took only a small batch, by the same file.
+    small: HashSet<usize>,
     /// Time that requests took, without that in line for their directories,
     /// the part of it for which they held one, and their files. Older ones
     /// count less. Nothing is known while nothing was held.
@@ -981,8 +983,9 @@ impl Spread {
 
     /// While a worker reads, writes and closes files, others can hold its
     /// directory. While directories still come, leave the workers that
-    /// overlap only a little for those. Afterwards, let in more than would
-    /// do if all took turns perfectly: they have nothing better to do.
+    /// overlap only a little for those. Afterwards they have nothing better to
+    /// do: let in any number at first, and more than would do if all took
+    /// turns perfectly once that number is known.
     fn count(&mut self) {
         let (busy, held) = (self.busy.as_secs_f64(), self.held.as_secs_f64());
         let needed = busy / held;
@@ -990,11 +993,13 @@ impl Spread {
             usize::MAX
         } else if self.planning {
             needed.max(1.0) as usize
+        } else if self.files == 0.0 {
+            usize::MAX
         } else {
             (3.0 * needed).ceil() as usize
         };
         let batch = Self::BATCH.as_secs_f64() * self.files / held;
-        self.batch = (needed < 2.0).then_some((batch as usize).clamp(8, 64));
+        self.batch = (needed < 1.5).then_some((batch as usize).clamp(8, 64));
     }
 }
 
@@ -1098,6 +1103,7 @@ impl FileQueue {
         self.change(group, |queue| {
             let spread = queue.spread.as_mut().expect("checked above");
             spread.inside.remove(&idx);
+            spread.small.remove(&idx);
             if spread.workers_in(group) == 1 {
                 spread.workers.remove(&group);
             } else {
@@ -1344,6 +1350,8 @@ pub struct Sched {
     read_in_portions: AtomicBool,
     /// Whether `Inner::files` spreads workers over directories.
     spreads: AtomicBool,
+    /// And whether the source of those files is read in no time.
+    reads_fast: AtomicBool,
     /// Files larger than this size count as large work in mixed copies.
     /// Configured before scanning begins so probes and queues classify files
     /// consistently; the scheduler mutex and `scan_done` order readers.
@@ -1494,6 +1502,7 @@ impl Sched {
             batched,
             inside: HashMap::new(),
             workers: HashMap::new(),
+            small: HashSet::new(),
             busy: assumed,
             held: assumed,
             files: 0.0,
@@ -1503,7 +1512,14 @@ impl Sched {
         };
         spread.count();
         self.inner.lock().unwrap().files.spread = Some(spread);
+        self.reads_fast.store(reads_fast, Relaxed);
         self.spreads.store(true, Relaxed);
+    }
+
+    /// Whether requests wait for a slow destination alone, which writes and
+    /// closes several files at once.
+    pub fn fills_requests(&self) -> bool {
+        self.reads_fast.load(Relaxed)
     }
 
     pub fn spreads_over_directories(&self) -> bool {
@@ -1511,22 +1527,23 @@ impl Sched {
     }
 
     /// The size of a batch that begins with `first`, to go in one request,
-    /// where its directory has room for fewer than the `active` workers and
-    /// each keeps it busy. Few files, so that others soon get their turn. If
-    /// there are none, together with the directory's last few files, which
-    /// would otherwise need a batch of their own.
+    /// where one of several `active` workers keeps a directory busy. Few
+    /// files, so that others soon get their turn. If there is room for only
+    /// one, together with the directory's last few files, which would
+    /// otherwise need a batch of their own.
     pub fn directory_batch(&self, first: usize, active: usize) -> Option<usize> {
         if !self.spreads_over_directories() {
             return None;
         }
-        let g = self.inner.lock().unwrap();
-        let spread = g.files.spread.as_ref()?;
-        let batch = spread.batch.filter(|_| spread.most < active)?;
+        let mut g = self.inner.lock().unwrap();
         let left = 1 + g.files.groups[g.files.group_of[first]].len();
+        let spread = g.files.spread.as_mut()?;
+        let batch = spread.batch.filter(|_| active > 1)?;
+        spread.small.insert(first);
         Some(if spread.most == 1 && left <= batch + batch / 2 {
             left
         } else {
-            batch
+            left.min(batch)
         })
     }
 
@@ -1717,6 +1734,7 @@ impl Sched {
             slow_batch_reads: OnceLock::new(),
             read_in_portions: AtomicBool::new(false),
             spreads: AtomicBool::new(false),
+            reads_fast: AtomicBool::new(false),
             small_file_limit: AtomicU64::new(u64::MAX),
             mixed_small_limit: AtomicU64::new(u64::MAX),
             slow_reads: SlowReadWindow::default(),
@@ -2565,7 +2583,10 @@ impl Sched {
     ) -> (usize, u64) {
         debug_assert!(g.probing > g.fast_probing);
         let available_files = g.files.len() + 1;
-        let peers = active.saturating_sub(g.fast_batches).max(1);
+        // Workers with only a few files soon come back for their share.
+        let soon_back = (g.files.spread.as_ref()).map_or(0, |spread| spread.small.len());
+        let served = g.fast_batches.saturating_sub(soon_back);
+        let peers = active.saturating_sub(served).max(1);
         let bytes = match first_bytes {
             // Give earlier workers the extra file when sizes are alike. Round
             // by half a file when the leader is large compared to the rest.
@@ -2592,9 +2613,6 @@ impl Sched {
             // a few files would be split one per worker, each costing a
             // request of its own.
             Some(least) => available_files.div_ceil(active.max(1)).max(least),
-            // Workers with few files soon come back for more, while others
-            // are busy with theirs.
-            None if g.files.spread.is_some() => available_files.div_ceil(active.max(1)),
             None => available_files.div_ceil(peers),
         }
         .clamp(1, max_n);

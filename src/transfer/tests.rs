@@ -3103,12 +3103,20 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
 }
 
 #[test]
-fn a_batch_for_a_busy_directory_goes_in_one_request() {
-    for (reads_fast, expected) in [(true, vec![8]), (false, vec![1, 4, 3])] {
+fn requests_to_a_slow_destination_hold_what_it_does_at_once() {
+    use std::time::Duration;
+    for (reads_fast, busy, expected) in [
+        (true, true, vec![8]),
+        // They can grow from there.
+        (true, false, vec![8, 8, 16, 8]),
+        (false, false, vec![1, 4, 16, 19]),
+    ] {
         let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
         sched.spread_over_directories(64 << 10, reads_fast);
+        let second = Duration::from_secs(1);
+        sched.note_directory_turns(8, second * if busy { 1 } else { 9 }, second);
         sched.release_preflighted_work();
-        for i in 0..if reads_fast { 40 } else { 8 } {
+        for i in 0..40 {
             sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
         }
         let endpoint = || {
@@ -3123,10 +3131,10 @@ fn a_batch_for_a_busy_directory_goes_in_one_request() {
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         (opts.same_host, opts.block) = (true, 4 << 20);
         worker.fast_batch_files = 2048;
-        if reads_fast {
+        if busy {
             worker.gate = Gate::new(2);
         }
-        // Elsewhere a slow request makes the next ones smaller.
+        // As after a request that took long.
         worker.batch_budget.start_with_one_file();
         worker.process_item(sched.next()).unwrap();
         let sizes: Vec<usize> = (dst.lock().unwrap().requests.iter())
@@ -3135,7 +3143,7 @@ fn a_batch_for_a_busy_directory_goes_in_one_request() {
                 _ => None,
             })
             .collect();
-        assert_eq!(sizes, expected, "reads_fast={reads_fast}");
+        assert_eq!(sizes, expected, "reads_fast={reads_fast} busy={busy}");
     }
 }
 

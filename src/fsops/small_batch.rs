@@ -115,7 +115,7 @@ fn retry_stage_open(error: &anyhow::Error, network: impl FnOnce() -> bool) -> bo
 /// Threads a run writes and closes its files on, on a network filesystem.
 /// Creating and renaming stay one at a time per directory, so a few threads
 /// keep the rest shorter than the creates.
-const PARALLEL_WRITES: usize = 8;
+pub(crate) const PARALLEL_WRITES: usize = 8;
 
 /// A small file's private sidecar between its creation and publication.
 pub(super) struct SmallStage {

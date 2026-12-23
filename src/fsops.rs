@@ -106,7 +106,7 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
-pub(crate) use small_batch::reproduces_basis;
+pub(crate) use small_batch::{reproduces_basis, PARALLEL_WRITES};
 mod source_selection;
 mod stages;
 pub(crate) mod vouch;
