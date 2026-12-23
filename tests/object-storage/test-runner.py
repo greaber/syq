@@ -134,24 +134,26 @@ class FailureTests(unittest.TestCase):
 
 
 class KeepAliveTests(unittest.TestCase):
-    def load_checks(self, endpoint, extra_env=None):
-        env = {
+    def load_checks(self, endpoint, *, isolate_proxies=True):
+        # Clear inherited proxy settings for the full test method so proxy env
+        # vars (and macOS system proxies when isolate_proxies=True) cannot
+        # divert direct keep-alive tests through urllib.request.urlopen.
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ('http_proxy', 'https_proxy', 'no_proxy', 'all_proxy')}
+        clean_env.update({
             'AWS_ENDPOINT_URL_S3': endpoint,
             'SYQ_TEST_BUCKET': 'bucket',
             'AWS_ACCESS_KEY_ID': 'ak',
             'AWS_SECRET_ACCESS_KEY': 'sk',
             'AWS_REGION': 'us-east-1',
-        }
-        if extra_env:
-            env.update(extra_env)
-        # Clear inherited proxy settings unless explicitly supplied by the test.
-        clean_env = {k: v for k, v in os.environ.items()
-                     if k.lower() not in ('http_proxy', 'https_proxy', 'no_proxy', 'all_proxy')}
-        clean_env.update(env)
-        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(sys, 'argv', ['check.py', 'syq']):
+        })
+        self.enterContext(mock.patch.dict(os.environ, clean_env, clear=True))
+        with mock.patch.object(sys, 'argv', ['check.py', 'syq']):
             spec = importlib.util.spec_from_file_location('check_under_test', Path(__file__).with_name('check.py'))
             checks = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(checks)
+        if isolate_proxies:
+            self.enterContext(mock.patch.object(checks.urllib.request, 'getproxies', return_value={}))
         self.addCleanup(self.close_slot, checks)
         return checks
 
@@ -217,36 +219,35 @@ class KeepAliveTests(unittest.TestCase):
 
         endpoint = self.start_server(Handler, closed_event=closed)
         checks = self.load_checks(endpoint)
-        with mock.patch.dict(os.environ, {'AWS_ACCESS_KEY_ID': 'ak', 'AWS_SECRET_ACCESS_KEY': 'sk'}):
-            headers, body = checks.request('PUT', 'k', b'abc')
-            self.assertEqual(body, b'abc')
-            self.assertEqual(headers['X-Probe'], 'ok')
-            _, body = checks.request('GET', 'k')
-            self.assertEqual(body, b'hello')
-            with self.assertRaises(urllib.error.HTTPError) as caught:
-                checks.request('HEAD', 'missing')
-            self.assertEqual(caught.exception.code, 404)
-            caught.exception.close()
-            # All three requests reused a single TCP connection.
-            self.assertEqual(connections, 1)
-            # Server closes the idle keep-alive socket without telling the client.
-            _, body = checks.request('GET', 'close-silently')
-            self.assertEqual(body, b'hello')
-            self.assertEqual(connections, 1)
-            self.assertTrue(closed.wait(5), 'server did not close idle socket')
-            # Next safe read detects the stale socket and reconnects.
-            _, body = checks.request('GET', 'k')
-            self.assertEqual(body, b'hello')
-            self.assertEqual(connections, 2)
-            # A tight-loop write reuses the warm socket, while an idle write
-            # past _WRITE_IDLE_LIMIT proactively opens a fresh socket.
-            _, body = checks.request('PUT', 'k', b'warm')
-            self.assertEqual(body, b'warm')
-            self.assertEqual(connections, 2)
-            checks._LOCAL.slot.last_used -= checks._WRITE_IDLE_LIMIT + 1
-            _, body = checks.request('PUT', 'k', b'fresh')
-            self.assertEqual(body, b'fresh')
-            self.assertEqual(connections, 3)
+        headers, body = checks.request('PUT', 'k', b'abc')
+        self.assertEqual(body, b'abc')
+        self.assertEqual(headers['X-Probe'], 'ok')
+        _, body = checks.request('GET', 'k')
+        self.assertEqual(body, b'hello')
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            checks.request('HEAD', 'missing')
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+        # All three requests reused a single TCP connection.
+        self.assertEqual(connections, 1)
+        # Server closes the idle keep-alive socket without telling the client.
+        _, body = checks.request('GET', 'close-silently')
+        self.assertEqual(body, b'hello')
+        self.assertEqual(connections, 1)
+        self.assertTrue(closed.wait(5), 'server did not close idle socket')
+        # Next safe read detects the stale socket and reconnects.
+        _, body = checks.request('GET', 'k')
+        self.assertEqual(body, b'hello')
+        self.assertEqual(connections, 2)
+        # A tight-loop write reuses the warm socket, while an idle write
+        # past _WRITE_IDLE_LIMIT proactively opens a fresh socket.
+        _, body = checks.request('PUT', 'k', b'warm')
+        self.assertEqual(body, b'warm')
+        self.assertEqual(connections, 2)
+        checks._LOCAL.slot.last_used -= checks._WRITE_IDLE_LIMIT + 1
+        _, body = checks.request('PUT', 'k', b'fresh')
+        self.assertEqual(body, b'fresh')
+        self.assertEqual(connections, 3)
 
     def test_put_is_never_replayed_on_stale_or_mid_body_failure(self):
         put_attempts = 0
@@ -289,29 +290,27 @@ class KeepAliveTests(unittest.TestCase):
 
         endpoint = self.start_server(Handler, closed_event=closed)
         checks = self.load_checks(endpoint)
-        with mock.patch.dict(os.environ, {'AWS_ACCESS_KEY_ID': 'ak', 'AWS_SECRET_ACCESS_KEY': 'sk'}):
-            # Prime a pooled socket and close it silently on the server side.
-            checks.request('GET', 'close-silently')
-            self.assertTrue(closed.wait(5))
-            with self.assertRaises(checks._STALE_CONNECTION_ERRORS):
-                checks.request('PUT', 'stale-put', b'data')
-            self.assertEqual(put_attempts, 0, 'PUT must not replay after a stale-socket failure')
+        # Prime a pooled socket and close it silently on the server side.
+        checks.request('GET', 'close-silently')
+        self.assertTrue(closed.wait(5))
+        with self.assertRaises(checks._STALE_CONNECTION_ERRORS):
+            checks.request('PUT', 'stale-put', b'data')
+        self.assertEqual(put_attempts, 0, 'PUT must not replay after a stale-socket failure')
 
-            # Warm a live socket, then have the server drop before headers on PUT.
-            checks.request('GET', 'warm')
-            with self.assertRaises(http.client.RemoteDisconnected):
-                checks.request('PUT', 'drop-headers', b'data')
-            self.assertEqual(put_attempts, 1, 'PUT must not replay after RemoteDisconnected')
+        # Warm a live socket, then have the server drop before headers on PUT.
+        checks.request('GET', 'warm')
+        with self.assertRaises(http.client.RemoteDisconnected):
+            checks.request('PUT', 'drop-headers', b'data')
+        self.assertEqual(put_attempts, 1, 'PUT must not replay after RemoteDisconnected')
 
-            # Warm a live socket, then truncate response body mid-read on PUT.
-            checks.request('GET', 'warm')
-            with self.assertRaises(http.client.IncompleteRead):
-                checks.request('PUT', 'drop-body', b'data')
-            self.assertEqual(put_attempts, 2, 'PUT must not replay after mid-body reset')
+        # Warm a live socket, then truncate response body mid-read on PUT.
+        checks.request('GET', 'warm')
+        with self.assertRaises(http.client.IncompleteRead):
+            checks.request('PUT', 'drop-body', b'data')
+        self.assertEqual(put_attempts, 2, 'PUT must not replay after mid-body reset')
 
     def test_get_replays_on_ssl_eof_and_never_replays_mid_body(self):
         checks = self.load_checks('https://storage.example')
-        env = {'AWS_ACCESS_KEY_ID': 'ak', 'AWS_SECRET_ACCESS_KEY': 'sk'}
 
         class FakeResponse:
             def __init__(self, status=200, body=b'ok', *, read_error=None):
@@ -334,8 +333,7 @@ class KeepAliveTests(unittest.TestCase):
         fresh_conn.sock = None
         fresh_conn.getresponse.return_value = FakeResponse(body=b'recovered')
 
-        with (mock.patch.dict(os.environ, env),
-              mock.patch.object(checks.http.client, 'HTTPSConnection', side_effect=[fresh_conn]) as ctor):
+        with mock.patch.object(checks.http.client, 'HTTPSConnection', side_effect=[fresh_conn]) as ctor:
             # Seed a previously-used pooled slot for https://storage.example.
             checks._LOCAL.slot = checks._ConnectionSlot(('https', 'storage.example', None), stale_conn)
             checks._LOCAL.slot.last_used = time.monotonic()
@@ -348,8 +346,7 @@ class KeepAliveTests(unittest.TestCase):
         mid_body_conn = mock.Mock()
         mid_body_conn.sock = None
         mid_body_conn.getresponse.return_value = FakeResponse(read_error=ConnectionResetError('reset mid-body'))
-        with (mock.patch.dict(os.environ, env),
-              mock.patch.object(checks.http.client, 'HTTPSConnection') as ctor):
+        with mock.patch.object(checks.http.client, 'HTTPSConnection') as ctor:
             checks._LOCAL.slot = checks._ConnectionSlot(('https', 'storage.example', None), mid_body_conn)
             checks._LOCAL.slot.last_used = time.monotonic()
             with self.assertRaises(ConnectionResetError):
@@ -358,13 +355,12 @@ class KeepAliveTests(unittest.TestCase):
             self.assertIsNone(checks._LOCAL.slot)
 
     def test_proxy_endpoint_falls_back_to_urlopen(self):
-        checks = self.load_checks('http://storage.example:9000')
+        checks = self.load_checks('http://storage.example:9000', isolate_proxies=False)
         fake_response = mock.MagicMock()
         fake_response.__enter__.return_value.headers.items.return_value = [('X-Via', 'proxy')]
         fake_response.__enter__.return_value.read.return_value = b'proxied'
-        env = {'AWS_ACCESS_KEY_ID': 'ak', 'AWS_SECRET_ACCESS_KEY': 'sk',
-               'HTTP_PROXY': 'http://proxy.internal:8080'}
-        with (mock.patch.dict(os.environ, env, clear=True),
+        with (mock.patch.dict(os.environ, {'HTTP_PROXY': 'http://proxy.internal:8080'}),
+              mock.patch.object(checks.urllib.request, 'proxy_bypass', return_value=False),
               mock.patch.object(checks.urllib.request, 'urlopen', return_value=fake_response) as urlopen,
               mock.patch.object(checks.http.client, 'HTTPConnection') as direct_conn):
             headers, body = checks.request('GET', 'key')
@@ -376,25 +372,26 @@ class KeepAliveTests(unittest.TestCase):
     def test_clean_rejects_unexpected_delete_objects_error_key(self):
         checks = self.load_checks('http://127.0.0.1:9000')
         owned = checks.PREFIX + '/owned'
-        outside = 'other-prefix/victim'
-        calls = []
+        for bad_key in ('other-prefix/victim', checks.PREFIX + '/not-submitted'):
+            with self.subTest(bad_key=bad_key):
+                calls = []
 
-        def fake_request(method, key='', data=b'', query=None, headers=None, *, timeout=60):
-            calls.append((method, key, query))
-            if method == 'GET' and query and 'uploads' in query:
-                return {}, b'<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'
-            if method == 'GET':
-                return {}, (f'<ListBucketResult><IsTruncated>false</IsTruncated>'
-                            f'<Contents><Key>{owned}</Key></Contents></ListBucketResult>').encode()
-            if method == 'POST' and query and 'delete' in query:
-                return {}, (f'<DeleteResult><Error><Key>{outside}</Key>'
-                            f'<Code>AccessDenied</Code></Error></DeleteResult>').encode()
-            raise AssertionError(f'unexpected call: {method} {key!r}')
+                def fake_request(method, key='', data=b'', query=None, headers=None, *, timeout=60):
+                    calls.append((method, key, query))
+                    if method == 'GET' and query and 'uploads' in query:
+                        return {}, b'<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'
+                    if method == 'GET':
+                        return {}, (f'<ListBucketResult><IsTruncated>false</IsTruncated>'
+                                    f'<Contents><Key>{owned}</Key></Contents></ListBucketResult>').encode()
+                    if method == 'POST' and query and 'delete' in query:
+                        return {}, (f'<DeleteResult><Error><Key>{bad_key}</Key>'
+                                    f'<Code>AccessDenied</Code></Error></DeleteResult>').encode()
+                    raise AssertionError(f'unexpected call: {method} {key!r}')
 
-        with mock.patch.object(checks, 'request', side_effect=fake_request):
-            with self.assertRaisesRegex(AssertionError, 'unexpected error key'):
-                checks.clean()
-        self.assertFalse(any(method == 'DELETE' for method, _, _ in calls), calls)
+                with mock.patch.object(checks, 'request', side_effect=fake_request):
+                    with self.assertRaisesRegex(AssertionError, 'unexpected error key'):
+                        checks.clean()
+                self.assertFalse(any(method == 'DELETE' for method, _, _ in calls), calls)
 
     def test_clean_falls_back_to_single_deletes_on_http_501(self):
         checks = self.load_checks('http://127.0.0.1:9000')
