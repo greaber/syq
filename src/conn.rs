@@ -3507,46 +3507,80 @@ impl RemoteSpec {
         run(true)
     }
 
-    /// A login besides the copy's first one. A failed one must not spend the
-    /// ordinary retry budget or prevent a copy that can proceed on the first
-    /// one.
-    fn optional_login(
+    /// Whether a login besides the copy's first one cannot ask the user
+    /// anything. A jump host may prompt independently of BatchMode, and its
+    /// upstream connection is not the one the receiver measured. Check only on
+    /// a worker for that login, while the first is already sending.
+    pub(crate) fn optional_login_asks_nothing(
+        &self,
+        patience: std::time::Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        let mut login = self.ssh_command(SshConnection::OptionalUpload, crate::output::debug());
+        login.arg(self.session_command(&["--server".into()]));
+        crate::ssh_config::SshConfig::for_command(
+            &login,
+            &self.host,
+            crate::ssh_config::Group::Own,
+            std::time::Instant::now() + patience,
+            cancelled,
+        )
+        .ok()
+        .and_then(|config| parse_ssh_destination(config.text()))
+        .is_some_and(|dest| dest.direct)
+    }
+
+    /// Make such a login. A failed one must not spend the ordinary retry
+    /// budget or prevent a copy that can proceed on the control connection.
+    pub(crate) fn optional_login(
         &self,
         compress: bool,
         role: ConnectionRole,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
-    ) -> Result<OptionalLogin> {
-        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
-        // A jump host may prompt independently of BatchMode, and its
-        // upstream connection is not the one the receiver measured.
-        // Check only on this worker, while the first is already sending. A
-        // stream's others are of use for longer than a copy's second one.
-        let patience = if setups.is_some() { 250 } else { 2000 };
-        let mut login = self.ssh_command(SshConnection::OptionalUpload, crate::output::debug());
-        login.arg(self.session_command(&["--server".into()]));
-        let direct = crate::ssh_config::SshConfig::for_command(
-            &login,
-            &self.host,
-            crate::ssh_config::Group::Own,
-            std::time::Instant::now() + std::time::Duration::from_millis(patience),
-            &cancelled,
-        )
-        .ok()
-        .and_then(|config| parse_ssh_destination(config.text()))
-        .is_some_and(|dest| dest.direct);
-        if !direct {
-            return Ok(OptionalLogin::MayAsk);
-        }
+    ) -> Result<Option<Box<dyn Conn>>> {
         let _slot = connect_slot(setups)?;
         match self.connect_once(compress, SshConnection::OptionalUpload, role, false, setups) {
-            Ok(conn) => Ok(OptionalLogin::Made(Box::new(conn))),
-            Err(error) if retry_upload_on_control(&error) && !cancelled() => {
+            Ok(conn) => Ok(Some(Box::new(conn))),
+            Err(error)
+                if retry_upload_on_control(&error)
+                    && !setups.is_some_and(|setups| setups.cancelled()) =>
+            {
                 if !self.quiet || crate::output::debug() {
                     crate::output::diagnostic!(
                         "syq: extra SSH login failed, reusing the existing connection ({error:#})"
                     );
                 }
-                Ok(OptionalLogin::Failed)
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Open another session on the copy's own login. None if it is refused.
+    pub(crate) fn optional_channel(
+        &self,
+        compress: bool,
+        role: ConnectionRole,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+    ) -> Result<Option<Box<dyn Conn>>> {
+        let _slot = connect_slot(setups)?;
+        match self.connect_once(
+            compress,
+            SshConnection::OptionalChannel,
+            role,
+            false,
+            setups,
+        ) {
+            Ok(conn) => Ok(Some(Box::new(conn))),
+            Err(error) if is_multiplexed_ssh_session_error(&error) => {
+                if (!self.quiet || crate::output::debug())
+                    && !setups.is_some_and(|setups| setups.cancelled())
+                {
+                    crate::output::diagnostic!(
+                        "syq: extra SSH channel unavailable, continuing on the existing connection"
+                    );
+                }
+                Ok(None)
             }
             Err(error) => Err(error),
         }
@@ -3837,12 +3871,7 @@ impl RemoteSpec {
             {
                 // A failed attempt can still complete on the original login.
                 Stdio::null()
-            } else if (classify
-                || approving.is_some()
-                // It may outlast this command, whose own must close.
-                || ssh_connection == SshConnection::OptionalUpload)
-                && !self.local_process
-            {
+            } else if (classify || approving.is_some()) && !self.local_process {
                 Stdio::piped()
             } else {
                 Stdio::inherit()
@@ -5345,14 +5374,6 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
     Ok(conn)
 }
 
-/// What became of a login that a copy can do without.
-pub(crate) enum OptionalLogin {
-    Made(Box<RemoteConn>),
-    Failed,
-    /// It was not tried, since it might have asked the user something.
-    MayAsk,
-}
-
 #[derive(Clone)]
 pub(crate) enum Endpoint {
     Local {
@@ -5424,29 +5445,11 @@ impl Endpoint {
         let Some(spec) = self.private_ssh_login() else {
             return Ok(None);
         };
-        let _slot = connect_slot(Some(setups))?;
         let role = ConnectionRole::DestinationWorker {
             destination,
             copy_sources,
         };
-        match spec.connect_once(
-            compress,
-            SshConnection::OptionalChannel,
-            role,
-            false,
-            Some(setups),
-        ) {
-            Ok(conn) => Ok(Some(Box::new(conn))),
-            Err(error) if is_multiplexed_ssh_session_error(&error) => {
-                if (!spec.quiet || crate::output::debug()) && !setups.cancelled() {
-                    crate::output::diagnostic!(
-                        "syq: extra SSH channel unavailable, continuing on the existing connection"
-                    );
-                }
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+        spec.optional_channel(compress, role, Some(setups))
     }
 
     /// Only for the second automatic worker on a narrow-window upload.
@@ -5461,39 +5464,36 @@ impl Endpoint {
             destination,
             copy_sources,
         };
-        if let Some(spec) = self.private_ssh_login() {
-            let login = spec.optional_login(compress, role.clone(), Some(setups))?;
-            if let OptionalLogin::Made(conn) = login {
+        let patience = std::time::Duration::from_millis(250);
+        if let Some(spec) = self
+            .private_ssh_login()
+            .filter(|spec| spec.optional_login_asks_nothing(patience, &|| setups.cancelled()))
+        {
+            if let Some(conn) = spec.optional_login(compress, role.clone(), Some(setups))? {
                 return Ok(conn);
             }
         }
         self.connect_with_role(compress, role, true, Some(setups))
     }
 
-    /// Makes a login of its own for a stream's worker. It asks the user nothing
-    /// and holds nothing of this copy's, so the copy need not wait for it: once
-    /// syq has ended, ssh finishes logging in and ends by itself. (OpenSSH
-    /// counts a login that ends before that against this address.) None if the
-    /// copy's first login is not a plain one of its own.
-    pub(crate) fn separate_login(
-        &self,
-        compress: bool,
-        ticket: crate::descriptor_broker::DescriptorTicket,
-        settings: crate::descriptor_copy::Settings,
-    ) -> Option<impl FnOnce() -> Result<OptionalLogin> + Send + 'static> {
+    /// Makes optional logins that a copy need not wait for: they hold nothing
+    /// of it, and say nothing. Once syq has ended, ssh finishes logging in and
+    /// ends by itself. (OpenSSH counts a login that ends before that against
+    /// this address.) A server that does not answer gets ten seconds, and one
+    /// that does ends a login that takes too long. None if the copy's first
+    /// login is not a plain one of its own.
+    pub(crate) fn separate_logins(&self) -> Option<RemoteSpec> {
+        let mut spec = self.private_ssh_login()?.clone();
+        // The first ssh option of a kind counts.
+        let limit = ["-o".to_owned(), "ConnectTimeout=10".to_owned()];
+        spec.rsh.splice(1..1, limit);
+        spec.quiet = true;
         // The copy's own of these two have files to remove at its end, which
-        // must not wait for this login. And ssh has to connect without syq.
-        let connections = crate::ssh_connect::Connections::default();
-        connections.leave_to_ssh();
-        let spec = RemoteSpec {
-            ssh_multiplexer: None,
-            connections: std::sync::Arc::new(connections),
-            ..self.private_ssh_login()?.clone()
-        };
-        Some(move || {
-            let role = ConnectionRole::StreamWorker { ticket, settings };
-            spec.optional_login(compress, role, None)
-        })
+        // must not wait for such a login. And ssh has to connect without syq.
+        spec.ssh_multiplexer = None;
+        spec.connections = Default::default();
+        spec.connections.leave_to_ssh();
+        Some(spec)
     }
 
     pub fn has_data_server(&self) -> bool {

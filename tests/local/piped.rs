@@ -21,6 +21,7 @@ later() {
 for argument; do
     [ "$argument" = -G ] && printf 'hostname server\nbindaddress 10.0.0.1\n' && exit
 done
+arguments=$*
 master=no
 while [ "$1" != -- ]; do
     case "$1" in
@@ -42,6 +43,10 @@ elif [ -e $root/fails-once ]; then
     echo failed >> $root/log
     exit 255
 elif [ -e "$socket" ]; then
+    if [ -e $root/refuses-sessions ] && ls $root/session-* >/dev/null 2>&1; then
+        echo refused >> $root/log
+        exit 255
+    fi
     echo session >> $root/log
     : > $root/session-$$
     while [ ! -e $root/go ] && later; do :; done
@@ -49,7 +54,12 @@ elif [ -e "$socket" ]; then
     rm $root/session-$$
 else
     echo login >> $root/log
-    [ -e $root/refuses ] && exit 255
+    echo "$arguments" >> $root/arguments
+    if [ -e $root/refuses ]; then
+        # The first worker is always long there.
+        while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
+        exit 255
+    fi
     while [ -e $root/hangs ] && later; do :; done
     /bin/sh -c "$3"
     echo finished >> $root/finished
@@ -289,6 +299,13 @@ fn a_copy_does_not_wait_for_logins_it_does_not_need() {
     assert_eq!(log.len(), 9, "{log:?}");
     assert!(!t.path("finished").exists());
     assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+    // They must neither ask anything nor wait for long.
+    let logins = fs::read_to_string(t.path("arguments")).unwrap();
+    assert_eq!(logins.lines().count(), 7);
+    for login in logins.lines() {
+        assert!(login.contains("BatchMode=yes"), "{login}");
+        assert!(login.contains("ConnectTimeout=10"), "{login}");
+    }
     fs::remove_file(t.path("hangs")).unwrap();
     wait_until("the end of the logins", || {
         fs::read_to_string(t.path("finished")).is_ok_and(|log| log.lines().count() == 7)
@@ -308,6 +325,28 @@ fn workers_share_the_first_login_if_the_server_refuses_more() {
     assert_eq!(read(&t.path("target")), data);
     log.sort();
     assert_eq!(log, [&["login"; 8][..], &["session"; 8]].concat());
+}
+
+#[test]
+fn a_copy_does_not_need_more_than_its_first_login_and_session() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    write(&t.path("refuses-sessions"), b"");
+    let data = prng(5 << 20, 10);
+    let (input, go) = (data.clone(), go_at(&t, 16));
+    let (ends, ended) = std::sync::mpsc::channel();
+    let mut log = upload(&t, &[], "target", move |mut pipe| {
+        pipe.write_all(&input).unwrap();
+        go();
+        ends.send(Instant::now()).unwrap();
+    });
+    // Without trying again and again.
+    let after = ended.recv().unwrap().elapsed();
+    assert!(after < Duration::from_secs(5), "{after:?}");
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    let expected = [&["login"; 8][..], &["refused"; 7], &["session"]].concat();
+    assert_eq!(log, expected);
 }
 
 #[test]
