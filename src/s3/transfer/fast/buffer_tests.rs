@@ -162,9 +162,12 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&upload, &files).1, 64);
     assert_eq!(upload.part_size(500 * MIB), 8 * MIB);
 
-    // The usual part of a download is 8 MiB.
+    // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
+    let mut files = [4 * MIB; 32];
+    files[7] = 100 * MIB;
+    assert_eq!(plan(&download, &files).1, 32 + 1 + 25);
 
     // Nearby, objects hardly wait for an answer.
     for engine in [upload, download] {
@@ -188,7 +191,10 @@ async fn whole_files_are_read_in_turn() {
     let (fixed, _temp) = route_engine("upload", &["--performance-tuning", "s3-objects=40"]);
     assert!(fixed.turn_to_read_first().await.unwrap().is_none());
     turns.pop();
-    assert!(next.await.unwrap().is_some());
+    turns.extend(next.await.unwrap());
+
+    engine.cancelled.store(true, Relaxed);
+    assert!(engine.turn_to_read_first().await.is_err());
 }
 
 /// Where memory or open files are scarce, and between two services, objects of

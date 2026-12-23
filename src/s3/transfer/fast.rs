@@ -423,7 +423,11 @@ impl Engine {
             // Objects of one request fill a path with fewer. There can be one
             // more for each part that the others can be divided into, the
             // short last ones included.
-            let parts = divided.0 + (divided.1 / tuning::MIN_UPLOAD_PART) as usize;
+            let least = match route {
+                Route::Download => tuning::MIN_DOWNLOAD_PART,
+                _ => tuning::MIN_UPLOAD_PART,
+            };
+            let parts = divided.0 + (divided.1 / least) as usize;
             initial.min(tuning::INITIAL_REQUESTS + parts)
         } else {
             initial
@@ -468,7 +472,7 @@ impl Engine {
         if options.is_some_and(|options| options.s3_object_workers.is_some()) {
             return Ok(None);
         }
-        Ok(Some(TURNS.acquire().await?))
+        Ok(Some(self.unless_cancelled(TURNS.acquire()).await??))
     }
 
     /// Requests in flight when a batch starts, and whether they grow from
