@@ -758,3 +758,76 @@ async fn single_deletions_soon_run_side_by_side_but_not_more_than_the_service_ac
         }
     }
 }
+
+/// Takes a batch but none of its keys, and no batch after that. It goes on
+/// refusing to delete `busy`.
+#[derive(Clone, Debug, Default)]
+struct Throttled {
+    batches: Arc<AtomicUsize>,
+    deletions: Arc<AtomicUsize>,
+}
+impl HttpConnector for Throttled {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let (status, body) = if request.method() == "POST" {
+            match self.batches.fetch_add(1, Relaxed) {
+                0 => (
+                    200,
+                    "<DeleteResult><Error><Key>busy</Key><Code>SlowDown</Code></Error>\
+                     <Error><Key>slow</Key><Code>SlowDown</Code></Error></DeleteResult>",
+                ),
+                _ => (501, ""),
+            }
+        } else {
+            self.deletions.fetch_add(1, Relaxed);
+            let busy = request.uri().contains("busy");
+            (if busy { 503 } else { 204 }, "")
+        };
+        HttpConnectorFuture::new(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let status = u16::try_into(status).unwrap();
+            Ok(HttpResponse::new(status, SdkBody::from(body)))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_the_service_keeps_refusing_does_not_hold_up_the_others_of_its_batch() {
+    let service = Throttled::default();
+    let client = crate::s3::client::throttling_tests::client(service.clone());
+    let items = ["busy", "slow"].map(|key| Target {
+        key: key.into(),
+        version: None,
+    });
+    let deleter = Deleter {
+        client: &client,
+        bucket: "bucket",
+        individual: false,
+        retries: 10,
+        concurrency: crate::deletion::Concurrency {
+            initial: 1,
+            maximum: 4,
+            automatic: true,
+        },
+    };
+    let shared = deleter.share();
+    let slot = shared.requests.acquire().await;
+    let (outcomes, cancelled) = deleter.batch(&items, &|| Ok(()), &shared, &slot).await;
+    assert!(cancelled.is_none());
+    let [busy, slow] = &outcomes[..] else {
+        panic!("{outcomes:?}");
+    };
+    // Its first answer came with the batch, then all its attempts were refused.
+    let busy = busy.as_ref().unwrap().as_ref().unwrap_err();
+    assert_eq!((busy.attempts, busy.retryable), (2, "yes"));
+    assert_eq!(*slow.as_ref().unwrap().as_ref().unwrap(), 2);
+    assert_eq!(service.batches.load(Relaxed), 2);
+    assert_eq!(service.deletions.load(Relaxed), 11 + 1);
+    // The refusals lowered the limit, and the slot is free again.
+    assert_eq!(shared.requests.limit(), 1);
+    drop(slot);
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        shared.requests.acquire(),
+    );
+    assert!(next.await.is_ok());
+}
