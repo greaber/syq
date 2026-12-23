@@ -47,7 +47,8 @@ fn command_hints_only_supply_exact_operands() {
             "-backup's dir"
         ]
     );
-    assert!(earlier_partials_notice(2, false, &remote, true, b"tree").ends_with("with syq clean-partials"));
+    assert!(earlier_partials_notice(2, false, &remote, true, b"tree")
+        .ends_with("with syq clean-partials"));
 }
 
 #[test]

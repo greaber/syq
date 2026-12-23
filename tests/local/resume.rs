@@ -226,39 +226,81 @@ fn rerun_removes_the_partial_a_killed_copy_left() {
     }
 }
 
-/// A source can be named as a partial of the name it is copied to in its own
-/// directory. It stays, and is not reported, although an earlier copy's
-/// partial beside it goes.
+/// A source can be beside a file the copy writes, and named as a partial of
+/// it. Where that is possible, partials are reported and all stay.
 #[test]
-fn a_copy_beside_its_partial_named_source_keeps_the_source() {
-    for limited in [false, true] {
-        for linked in [false, true] {
+fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
+    const SAVED: &str = ".y.syq-tmp.aaaaaaaaaaaaaaaa";
+    let limit = "--resource-limits=bandwidth=1G";
+    // The command, where the source named as a partial is, and what it is
+    // copied to, if it is.
+    type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>);
+    let cases: [Case; 5] = [
+        (&[SAVED, "--as", "y"], SAVED, Some("y")),
+        (&["--follow-src", "link", "--as", "y"], SAVED, Some("y")),
+        (
+            &["--mapping-fd=0", "-C", "t", "--into", "."],
+            "t/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some("t/recovered"),
+        ),
+        // Writes sub/y beside sub/.y.syq-tmp…, which it copies too.
+        (
+            &["--srcs-in", "sub", "--into", "."],
+            "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some(SAVED),
+        ),
+        // One source is a link to a file beside the copy of the other.
+        (
+            &[
+                "--if-exists=keep",
+                "--follow-src",
+                "a/y",
+                "a/b",
+                "--into",
+                "dst",
+            ],
+            "dst/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            None,
+        ),
+    ];
+    for (command, source, copied) in cases {
+        for options in [&["--performance-tuning=workers=1"][..], &[], &[limit]] {
             let t = Tmp::new();
             let data = prng(6 * 1024 * 1024 + 7, 23);
-            let source = t.path(".big.bin.syq-tmp.aaaaaaaaaaaaaaaa");
-            write(&source, &data);
-            let left = t.path(".big.bin.syq-tmp.bbbbbbbbbbbbbbbb");
+            let other = prng(6 * 1024 * 1024, 29);
+            write(&t.path(source), &data);
+            std::os::unix::fs::symlink(SAVED, t.path("link")).unwrap();
+            for name in ["t/x", "sub/sub/y", "a/y"] {
+                write(&t.path(name), &other);
+            }
+            std::os::unix::fs::symlink(format!("../dst/{SAVED}"), t.path("a/b")).unwrap();
+            write(&t.path("dst/b"), b"kept");
+            let left = t.path(source).with_file_name(".y.syq-tmp.bbbbbbbbbbbbbbbb");
             write(&left, &data[..1 << 20]);
-            let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
-            copy.args(["cp", "--no-progress"]);
-            if linked {
-                std::os::unix::fs::symlink(&source, t.path("link")).unwrap();
-                copy.args(["--follow-src", &t.s("link")]);
-            } else {
-                copy.arg(&source);
+            let mapping = [("x", "t/y"), (SAVED, "t/recovered")].map(|(src, dst)| {
+                let path = |value| serde_json::json!({"encoding": "utf-8", "value": value});
+                let line = serde_json::json!({"src": path(src), "dst": path(dst), "kind": "file"});
+                format!("{line}\n")
+            });
+            write(&t.path("mapping"), mapping.concat().as_bytes());
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .current_dir(&t.0)
+                .args(["cp", "--no-progress"])
+                .args(command)
+                .args(options)
+                .stdin(File::open(t.path("mapping")).unwrap())
+                .run()
+                .unwrap();
+            let context = format!("{command:?} {options:?}: {out:?}");
+            assert!(out.status.success(), "{context}");
+            assert!(read(&t.path(source)) == data, "{context}");
+            if let Some(copied) = copied {
+                assert!(read(&t.path(copied)) == data, "{context}");
             }
-            if limited {
-                copy.args(["--resource-limits", "bandwidth=1G"]);
-            }
-            let out = copy.args(["--as", &t.s("big.bin")]).run().unwrap();
-            assert_output_ok(&out);
-            assert!(read(&t.path("big.bin")) == data);
-            assert!(read(&source) == data, "limited {limited}, linked {linked}");
-            assert_earlier_partial_removed_where_possible(&left);
-            assert_eq!(
-                stderr_of(&out).contains("had a partial file from an earlier copy"),
-                left.exists(),
-                "{out:?}"
+            assert!(left.exists(), "{context}");
+            assert!(
+                stderr_of(&out).contains("left in place in case this copy read it"),
+                "{context}"
             );
         }
     }
@@ -563,6 +605,7 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
     let t = Tmp::new();
     let contents = prng(9 * 1024 * 1024 + 123, 993);
     write(&t.path("src/source"), &contents);
+    fs::create_dir(t.path("dst")).unwrap();
     let partial = interrupted_partial(
         &[
             "-a",
@@ -571,9 +614,9 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
             "--resource-limits",
             "bandwidth=1G",
             &t.s("src/source"),
-            &t.s("destination"),
+            &t.s("dst/destination"),
         ],
-        &t.0,
+        &t.path("dst"),
     );
     let reused = 4 * 1024 * 1024;
     {
@@ -595,7 +638,7 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
         "-C",
         &t.s("src"),
         "--into",
-        &t.s(""),
+        &t.s("dst"),
         "--compare",
         "xxh3-128",
         "--resource-limits",
@@ -603,7 +646,7 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
         "--results",
         &t.s("results.ndjson"),
     ]);
-    assert_eq!(read(&t.path("destination")), contents);
+    assert_eq!(read(&t.path("dst/destination")), contents);
     assert_earlier_partial_removed_where_possible(&partial);
     let records = fs::read_to_string(t.path("results.ndjson")).unwrap();
     let summary: serde_json::Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();

@@ -5880,10 +5880,11 @@ fn run_transfer(
     // partials are not removed: one of them can be the source. For sources in
     // directories, the check below says whether these and the destination
     // overlap. A named source's own name says it, unless it is a symlink that
-    // is followed, or comes from a mapping, which can name any file.
-    if srcs.iter().any(|source| is_partial_name(OsStr::from_bytes(&source.basename())))
-        || same_machine
-            && (args.follows_native_source_paths() || args.mapping.input.is_some())
+    // is followed.
+    if same_machine && args.follows_native_source_paths()
+        || srcs
+            .iter()
+            .any(|source| is_partial_name(OsStr::from_bytes(&source.basename())))
     {
         progress.partials_may_be_sources.store(true, Relaxed);
     }
