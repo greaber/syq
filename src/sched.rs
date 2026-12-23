@@ -940,15 +940,117 @@ impl FileOrder {
     }
 }
 
+/// The place of a directory in the queue: workers take files from the one
+/// with the greatest rank, and among equals from the one with the largest
+/// file.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Place {
+    rank: u64,
+    head: (u64, Reverse<FileOrder>),
+}
+
+impl Place {
+    /// Files too large for a batch go before all others.
+    const LARGE: u64 = u64::MAX;
+
+    /// Small files go by how few workers their directory has, and then by how
+    /// many files it has left, as the one with the most takes longest.
+    fn small(workers: usize, left: usize) -> u64 {
+        let fewest = (1 << 31) - workers as u64;
+        fewest << 32 | (left as u64).min(u64::from(u32::MAX))
+    }
+}
+
+/// How workers share the directories of a destination where every change
+/// waits a round trip (`Sched::spread_over_directories`). Changes to one
+/// directory are made one after another, so workers beyond those that keep
+/// it busy only stand in line, while other directories have none.
+struct Spread {
+    /// The largest file that is copied in a batch.
+    batched: u64,
+    /// The workers that copy batches, by the file that each took first.
+    inside: HashMap<usize, Inside>,
+    /// How many have entered a directory so far.
+    entries: u64,
+    /// Time that requests took, without that in line for their directories,
+    /// the part of it for which they held one, and their files. Older ones
+    /// count less. Nothing is known while nothing was held.
+    busy: Duration,
+    held: Duration,
+    files: f64,
+    /// Directories can still come for the workers that wait.
+    planning: bool,
+    /// The workers for one directory, from all this.
+    most: usize,
+    /// The files that a worker takes at a time, where it can by itself keep
+    /// a directory busy for most of the time.
+    batch: Option<usize>,
+}
+
+/// A worker that copies a batch of files of a directory.
+struct Inside {
+    directory: usize,
+    /// Which entry this is. A worker can hand its file back and still be
+    /// inside when the next one takes it, which is then the one that counts.
+    entry: u64,
+    /// It took only a few files, and soon comes back for more.
+    small: bool,
+}
+
+impl Spread {
+    /// A batch of small files holds its directory for about this long, so
+    /// that other workers soon get their turn there.
+    const BATCH: Duration = Duration::from_millis(16);
+
+    fn workers_in(&self, directory: usize) -> usize {
+        let inside = self.inside.values();
+        inside
+            .filter(|inside| inside.directory == directory)
+            .count()
+    }
+
+    fn note(&mut self, files: usize, busy: Duration, held: Duration) {
+        self.busy = self.busy * 7 / 8 + busy;
+        self.held = self.held * 7 / 8 + held;
+        self.files = self.files * 0.875 + files as f64;
+        self.count();
+    }
+
+    /// While a worker reads, writes and closes files, others can hold its
+    /// directory. While directories still come, leave the workers that
+    /// overlap only a little for those. Afterwards they have nothing better to
+    /// do: let in any number at first, and more than would do if all took
+    /// turns perfectly once that number is known.
+    fn count(&mut self) {
+        let (busy, held) = (self.busy.as_secs_f64(), self.held.as_secs_f64());
+        // Holding a directory is part of the time, but clocks can say less.
+        let needed = if self.held.is_zero() {
+            f64::INFINITY
+        } else {
+            (busy / held).max(1.0)
+        };
+        self.most = if self.planning {
+            needed as usize
+        } else if self.files == 0.0 {
+            usize::MAX
+        } else {
+            (3.0 * needed).ceil() as usize
+        };
+        let batch = Self::BATCH.as_secs_f64() * self.files / held;
+        self.batch = (needed < 1.5).then_some((batch as usize).clamp(8, 64));
+    }
+}
+
 /// Keep largest-first selection between directories, while allowing a small
 /// file batch to consume siblings from its first file's directory. Each file
 /// appears in one heap; only directory heads are in the global ordered set.
 #[derive(Default)]
 struct FileQueue {
-    heads: BTreeSet<((u64, Reverse<FileOrder>), usize)>,
+    places: BTreeSet<(Place, usize)>,
     directories: HashMap<PathBytes, usize>,
     groups: Vec<BinaryHeap<(u64, Reverse<FileOrder>)>>,
     group_of: Vec<usize>,
+    spread: Option<Spread>,
     count: usize,
     bytes: u64,
 }
@@ -970,42 +1072,109 @@ impl FileQueue {
         self.group_of[idx] = group;
     }
 
+    fn place(&self, group: usize) -> Option<Place> {
+        let files = &self.groups[group];
+        let head = *files.peek()?;
+        // Without a `Spread` all are equal.
+        let rank = self.spread.as_ref().map_or(0, |spread| {
+            if head.0 > spread.batched {
+                Place::LARGE
+            } else {
+                Place::small(spread.workers_in(group), files.len())
+            }
+        });
+        Some(Place { rank, head })
+    }
+
+    /// Change what decides the place of one directory in the queue.
+    fn change<T>(&mut self, group: usize, change: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.place(group);
+        let changed = change(self);
+        let after = self.place(group);
+        // Most siblings do not change their directory's global priority.
+        if before != after {
+            if let Some(before) = before {
+                self.places.remove(&(before, group));
+            }
+            if let Some(after) = after {
+                self.places.insert((after, group));
+            }
+        }
+        changed
+    }
+
     fn push(&mut self, item: (u64, Reverse<FileOrder>)) {
         let group = self.group_of[item.1 .0.index()];
-        let heap = &mut self.groups[group];
-        let previous = heap.peek().copied();
-        heap.push(item);
-        let head = *heap.peek().unwrap();
-        // Most siblings do not change their directory's global priority.
-        if previous != Some(head) {
-            if let Some(previous) = previous {
-                self.heads.remove(&(previous, group));
-            }
-            self.heads.insert((head, group));
-        }
+        self.change(group, |queue| queue.groups[group].push(item));
         self.bytes += item.0;
         self.count += 1;
     }
 
     fn pop_group(&mut self, group: usize) -> Option<(u64, Reverse<FileOrder>)> {
-        let heap = &mut self.groups[group];
-        let item = heap.pop()?;
-        self.heads.remove(&(item, group));
-        if let Some(&head) = heap.peek() {
-            self.heads.insert((head, group));
-        }
+        let item = self.change(group, |queue| queue.groups[group].pop())?;
         self.bytes -= item.0;
         self.count -= 1;
         Some(item)
     }
 
+    /// Count a worker that took `idx` in its directory, if the file can be
+    /// copied in a batch.
+    fn enter(&mut self, idx: usize, size: u64) {
+        let directory = self.group_of[idx];
+        let counts = |spread: &Spread| size <= spread.batched;
+        if self.spread.as_ref().is_some_and(counts) {
+            self.change(directory, |queue| {
+                let spread = queue.spread.as_mut().expect("checked above");
+                spread.entries += 1;
+                let inside = Inside {
+                    directory,
+                    entry: spread.entries,
+                    small: false,
+                };
+                spread.inside.insert(idx, inside);
+            });
+        }
+    }
+
+    /// The worker that took `idx` left its directory, unless another has
+    /// taken the file since `entry`.
+    fn leave(&mut self, idx: usize, entry: Option<u64>) {
+        let inside = self.spread.as_ref().and_then(|s| s.inside.get(&idx));
+        let Some(directory) = inside
+            .filter(|inside| entry.is_none_or(|entry| entry == inside.entry))
+            .map(|inside| inside.directory)
+        else {
+            return;
+        };
+        self.change(directory, |queue| {
+            let spread = queue.spread.as_mut().expect("checked above");
+            spread.inside.remove(&idx);
+        });
+    }
+
+    /// Whether the directory `group` has all the workers it can use.
+    fn is_full(&self, group: usize) -> bool {
+        let full = |spread: &Spread| spread.workers_in(group) >= spread.most;
+        self.spread.as_ref().is_some_and(full)
+    }
+
+    /// The directory to take files from next, unless every one that has any
+    /// is full.
+    fn next_group(&self) -> Option<usize> {
+        let &(_, group) = self.places.last()?;
+        (self.next_is_large() || !self.is_full(group)).then_some(group)
+    }
+
+    fn next_is_large(&self) -> bool {
+        (self.places.last()).is_some_and(|(place, _)| place.rank == Place::LARGE)
+    }
+
     fn pop(&mut self) -> Option<(u64, Reverse<FileOrder>)> {
-        let &(_, group) = self.heads.last()?;
-        self.pop_group(group)
+        self.pop_group(self.next_group()?)
     }
 
     fn peek(&self) -> Option<&(u64, Reverse<FileOrder>)> {
-        self.heads.last().map(|(item, _)| item)
+        self.places.last().map(|(place, _)| &place.head)
     }
 
     fn len(&self) -> usize {
@@ -1150,6 +1319,21 @@ struct Inner {
 }
 
 impl Inner {
+    /// How many of `n` workers could take queued files at once, if those are
+    /// small and their directories limit it.
+    fn room(&self, n: usize) -> Option<usize> {
+        let queue = &self.files;
+        let spread = (queue.spread.as_ref()).filter(|_| !queue.next_is_large())?;
+        let mut room = 0;
+        for &(_, directory) in queue.places.iter().rev() {
+            if room >= n {
+                break;
+            }
+            room += spread.most.min(queue.groups[directory].len());
+        }
+        Some(room)
+    }
+
     fn claim_range(
         &mut self,
         idx: usize,
@@ -1222,6 +1406,10 @@ pub struct Sched {
     slow_batch_reads: OnceLock<Instant>,
     /// Slow reads of small files stop early and hand back the rest.
     read_in_portions: AtomicBool,
+    /// Whether `Inner::files` spreads workers over directories.
+    spreads: AtomicBool,
+    /// And whether the source of those files is read in no time.
+    reads_fast: AtomicBool,
     /// Files larger than this size count as large work in mixed copies.
     /// Configured before scanning begins so probes and queues classify files
     /// consistently; the scheduler mutex and `scan_done` order readers.
@@ -1307,6 +1495,25 @@ impl Drop for Upload {
     }
 }
 
+/// A worker on a batch of files of one directory (`Sched::in_directory`).
+pub(crate) struct InDirectory {
+    sched: Arc<Sched>,
+    file: usize,
+    entry: u64,
+}
+
+impl Drop for InDirectory {
+    fn drop(&mut self) {
+        let inner = self.sched.inner.lock();
+        let mut g = inner.unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.files.leave(self.file, Some(self.entry));
+        // A waiting worker may find room now.
+        if g.waiting_workers > 0 {
+            self.sched.cv.notify_one();
+        }
+    }
+}
+
 /// Planned files being queued back to back (`Sched::file_burst`).
 pub struct FileBurst<'a> {
     sched: &'a Sched,
@@ -1347,6 +1554,106 @@ impl Drop for JobAccess {
 }
 
 impl Sched {
+    /// Changes to the destination's directories wait a round trip each, one
+    /// after another in the same directory. Send workers to as many
+    /// directories as there are, and no more to each for its queued files than
+    /// keep it busy. Unread files that another worker has claimed go to
+    /// anyone. Files of up to `batched` bytes go in batches. If the source is
+    /// read in no time, one worker is assumed to be enough until requests have
+    /// shown better (`note_directory_turns`).
+    pub fn spread_over_directories(&self, batched: u64, reads_fast: bool) {
+        let assumed = Duration::from_micros(u64::from(reads_fast));
+        let mut spread = Spread {
+            batched,
+            inside: HashMap::new(),
+            entries: 0,
+            busy: assumed,
+            held: assumed,
+            files: 0.0,
+            planning: true,
+            most: 0,
+            batch: None,
+        };
+        spread.count();
+        let mut inner = self.inner.lock().unwrap();
+        debug_assert!(inner.files.is_empty());
+        inner.files.spread = Some(spread);
+        self.reads_fast.store(reads_fast, Relaxed);
+        self.spreads.store(true, Relaxed);
+    }
+
+    /// Whether requests wait for a slow destination alone, which writes and
+    /// closes several files at once.
+    pub fn fills_requests(&self) -> bool {
+        self.reads_fast.load(Relaxed)
+    }
+
+    pub fn spreads_over_directories(&self) -> bool {
+        self.spreads.load(Relaxed)
+    }
+
+    /// The size of a batch that begins with `first`, for a single request,
+    /// where one of several `active` workers keeps a directory busy. Few
+    /// files, so that others soon get their turn. If there is room for only
+    /// one, together with the directory's last few files, which would
+    /// otherwise need a batch of their own.
+    pub fn directory_batch(&self, first: usize, active: usize) -> Option<usize> {
+        if !self.spreads_over_directories() {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let left = 1 + g.files.groups[g.files.group_of[first]].len();
+        let spread = g.files.spread.as_mut()?;
+        let batch = spread.batch.filter(|_| active > 1)?;
+        if let Some(inside) = spread.inside.get_mut(&first) {
+            inside.small = true;
+        }
+        Some(if spread.most == 1 && left <= batch + batch / 2 {
+            left
+        } else {
+            left.min(batch)
+        })
+    }
+
+    /// The worker that took `idx` counts in its directory until this is
+    /// dropped. None if it does not.
+    pub(crate) fn in_directory(self: &Arc<Self>, idx: usize) -> Option<InDirectory> {
+        if !self.spreads_over_directories() {
+            return None;
+        }
+        let g = self.inner.lock().unwrap();
+        let entry = g.files.spread.as_ref()?.inside.get(&idx)?.entry;
+        Some(InDirectory {
+            sched: self.clone(),
+            file: idx,
+            entry,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn workers_in_directories(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        (inner.files.spread.as_ref()).map_or(0, |spread| spread.inside.len())
+    }
+
+    /// A request for so many files took so long, without the time it stood in
+    /// line, and held their directory for part of that.
+    pub fn note_directory_turns(&self, files: usize, busy: Duration, held: Duration) {
+        self.change_spread(|spread| spread.note(files, busy, held));
+    }
+
+    fn change_spread(&self, change: impl FnOnce(&mut Spread)) {
+        let mut g = self.inner.lock().unwrap();
+        let Some(spread) = &mut g.files.spread else {
+            return;
+        };
+        let before = spread.most;
+        change(spread);
+        let more = spread.most.saturating_sub(before);
+        let room = more.saturating_mul(g.files.places.len());
+        self.notify_takers(g.waiting_workers, room);
+    }
+
     pub fn limit_jobs(&self, n: usize) {
         // Exercise successive planning windows even on large CI hosts.
         #[cfg(debug_assertions)]
@@ -1427,6 +1734,8 @@ impl Sched {
             return None;
         }
         debug_assert!(g.fast_groups.is_empty() && g.outstanding.is_empty());
+        // Copies to a network filesystem keep their jobs (`limit_jobs`).
+        debug_assert!(g.files.spread.is_none());
         g.files = FileQueue::default();
         g.failed.clear();
         g.unannounced_files = 0;
@@ -1508,6 +1817,8 @@ impl Sched {
             batch_readers: AtomicUsize::new(0),
             slow_batch_reads: OnceLock::new(),
             read_in_portions: AtomicBool::new(false),
+            spreads: AtomicBool::new(false),
+            reads_fast: AtomicBool::new(false),
             small_file_limit: AtomicU64::new(u64::MAX),
             mixed_small_limit: AtomicU64::new(u64::MAX),
             slow_reads: SlowReadWindow::default(),
@@ -1637,9 +1948,10 @@ impl Sched {
     /// there are no more workers than files: each takes at least one file,
     /// and `begin_fast_batch` divides the queue between those that come. A
     /// worker waits while runnable files are queued only if they were queued
-    /// since it last looked, so the queue holds every file that still needs
-    /// a wakeup. Wakeups that woken workers spent on files queued in a
-    /// burst, instead of the work they were woken for, are issued again.
+    /// since it last looked, or if their directories have no room for it
+    /// (`Spread`), so the queue holds every file that still needs a wakeup.
+    /// Wakeups that woken workers spent on files queued in a burst, instead
+    /// of the work they were woken for, are issued again.
     fn wake_for_queued_files(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
         // New batches can run once the source-wide preflights have passed.
         // Until then the files wait for that release, which wakes everyone.
@@ -1859,10 +2171,7 @@ impl Sched {
             || !g.patches.is_empty()
             || g.finishing > 0
             || g.patching > 0
-            || g.files
-                .heads
-                .last()
-                .is_some_and(|&((size, _), _)| size > limit)
+            || g.files.peek().is_some_and(|&(size, _)| size > limit)
     }
 
     /// How long a read of small files goes on to the next file.
@@ -2165,6 +2474,10 @@ impl Sched {
         {
             let mut g = self.inner.lock().unwrap();
             g.scan_done = true;
+            if let Some(spread) = &mut g.files.spread {
+                spread.planning = false;
+                spread.count();
+            }
             self.note_if_small_only(&mut g);
         }
         self.cv.notify_all();
@@ -2267,7 +2580,7 @@ impl Sched {
         if g.defer_spare_until_ranges {
             return false;
         }
-        !g.files.is_empty()
+        g.files.next_group().is_some()
             || !g.ranges.is_empty()
             || !g.finishes.is_empty()
             || !g.patches.is_empty()
@@ -2355,7 +2668,12 @@ impl Sched {
     ) -> (usize, u64) {
         debug_assert!(g.probing > g.fast_probing);
         let available_files = g.files.len() + 1;
-        let peers = active.saturating_sub(g.fast_batches).max(1);
+        // Workers with only a few files soon come back for their share.
+        let soon_back = (g.files.spread.as_ref()).map_or(0, |spread| {
+            spread.inside.values().filter(|inside| inside.small).count()
+        });
+        let served = g.fast_batches.saturating_sub(soon_back);
+        let peers = active.saturating_sub(served).max(1);
         let bytes = match first_bytes {
             // Give earlier workers the extra file when sizes are alike. Round
             // by half a file when the leader is large compared to the rest.
@@ -2450,7 +2768,7 @@ impl Sched {
             // ordinary queue and remove every stolen file from fast ownership.
             g.fast_probing -= files.len();
             g.probing -= files.len() - 1;
-            let (_, first) = files[0];
+            let (first_size, first) = files[0];
             for &(size, idx) in &files[1..] {
                 g.files.push((size, Reverse(FileOrder::new(idx))));
             }
@@ -2459,6 +2777,7 @@ impl Sched {
             let left = files.len() - 1;
             drop(batch);
             self.notify_takers(g.waiting_workers, left);
+            g.files.enter(first, first_size);
             return Some(first);
         }
         None
@@ -2549,7 +2868,17 @@ impl Sched {
         evidence.queued_files = g.files.len();
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
-        evidence.work_units = available_files + g.patches.len() + g.ranges.len() + g.inflight.len();
+        // Small files are not split, and for queued ones more workers than
+        // their directories have room for would only wait. Files that are
+        // compared first need no room, but count the same here.
+        let (files, unsplit) = match g.room(n) {
+            Some(room) => (
+                room + evidence.unread_batch_files,
+                g.files.bytes + evidence.unread_batch_bytes,
+            ),
+            None => (available_files, 0),
+        };
+        evidence.work_units = files + g.patches.len() + g.ranges.len() + g.inflight.len();
         let mut extra_shares = 0usize;
         let mut measured_minimum = self.min_split;
         for handle in &g.inflight {
@@ -2584,8 +2913,8 @@ impl Sched {
             evidence.work_units = evidence.work_units.min(senders + queued);
         }
         evidence.work_units = evidence.work_units.saturating_add(extra_shares);
-        evidence.parallel =
-            evidence.work_units >= n || bytes >= (n as u64).saturating_mul(self.min_split);
+        evidence.parallel = evidence.work_units >= n
+            || bytes - unsplit >= (n as u64).saturating_mul(self.min_split);
         evidence.sufficient = evidence.parallel && evidence.activity >= minimum_activity;
         evidence
     }
@@ -2629,6 +2958,7 @@ impl Sched {
                 let mut g = self.inner.lock().unwrap();
                 g.probing -= 1;
                 g.large_probing.remove(&idx);
+                g.files.leave(idx, None);
                 let small_limit = self.small_file_limit.load(Relaxed);
                 if size > small_limit {
                     self.mark_large_work(&mut g, small_limit);
@@ -2734,6 +3064,7 @@ impl Sched {
                     if size > self.small_file_limit.load(Relaxed) {
                         g.large_probing.insert(idx);
                     }
+                    g.files.enter(idx, size);
                     return Some(Item::File(idx));
                 }
                 // A streamed patch is queued work, taken before work is
@@ -2869,7 +3200,11 @@ impl Sched {
         active: usize,
         small_limit: u64,
     ) -> Vec<usize> {
-        let files = &mut g.files;
+        let Inner {
+            files,
+            large_probing,
+            ..
+        } = g;
         // For probe look-ahead, leave each active worker an equal share.
         // Count the file already claimed and choose under the queue lock.
         let max_n = if active > 1 {
@@ -2884,14 +3219,12 @@ impl Sched {
             // Exhaust nearby siblings before moving on, but do not turn a
             // tree of singleton directories into one-file network requests.
             if group.is_some_and(|group| files.groups[group].is_empty()) {
-                group = files.heads.last().map(|(_, group)| *group);
+                group = files.next_group();
             }
-            let Some(selected) = group.or_else(|| files.heads.last().map(|(_, group)| *group))
-            else {
+            let Some(selected) = group.or_else(|| files.next_group()) else {
                 break;
             };
-            let heap = &mut files.groups[selected];
-            let Some(&head) = heap.peek() else {
+            let Some(&head) = files.groups[selected].peek() else {
                 break;
             };
             if head.0 > max_size || head.0 > max_bytes - bytes {
@@ -2899,29 +3232,28 @@ impl Sched {
             }
             // This lock excludes other queue users for the entire batch.
             // Update the global directory head once, after draining siblings.
-            files.heads.remove(&(head, selected));
-            while out.len() < max_n {
-                let Some(&(size, _)) = heap.peek() else {
-                    break;
-                };
-                if size > max_size || size > max_bytes - bytes {
-                    break;
+            files.change(selected, |files| {
+                let heap = &mut files.groups[selected];
+                while out.len() < max_n {
+                    let Some(&(size, _)) = heap.peek() else {
+                        break;
+                    };
+                    if size > max_size || size > max_bytes - bytes {
+                        break;
+                    }
+                    let (_, Reverse(order)) = heap.pop().unwrap();
+                    let idx = order.index();
+                    bytes += size;
+                    out.push(idx);
+                    if size > small_limit {
+                        large_probing.insert(idx);
+                    }
+                    if first.is_none() {
+                        // The test-only global order must reconsider every head.
+                        break;
+                    }
                 }
-                let (_, Reverse(order)) = heap.pop().unwrap();
-                let idx = order.index();
-                bytes += size;
-                out.push(idx);
-                if size > small_limit {
-                    g.large_probing.insert(idx);
-                }
-                if first.is_none() {
-                    // The test-only global order must reconsider every head.
-                    break;
-                }
-            }
-            if let Some(&head) = heap.peek() {
-                files.heads.insert((head, selected));
-            }
+            });
         }
         files.bytes -= bytes;
         files.count -= out.len();

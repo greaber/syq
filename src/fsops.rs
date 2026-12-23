@@ -106,7 +106,7 @@ mod paths;
 mod receiver_mode;
 mod sidecars;
 mod small_batch;
-pub(crate) use small_batch::reproduces_basis;
+pub(crate) use small_batch::{reproduces_basis, PARALLEL_WRITES};
 mod source_selection;
 mod stages;
 mod stop;
@@ -181,6 +181,13 @@ impl Drop for StageScope {
     fn drop(&mut self) {
         release_stages(self.0);
     }
+}
+
+/// What `FsOps::look_in_operator_directory` finds.
+pub(crate) enum FoundThere {
+    NoDirectory,
+    Nothing,
+    Something,
 }
 
 /// Compare at the decimal precision suggested by the destination timestamp.
@@ -661,6 +668,9 @@ pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     prepared_small_copy: Option<PreparedSmallCopy>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
+    /// How the current batch's turns in directories went, if they are on a
+    /// network filesystem.
+    directory_turns: Option<crate::proto::DirectoryTurns>,
     /// The patch whose new data is arriving in pieces, between `PatchBegin`
     /// and `PatchEnd`.
     patch_stream: Option<Box<small_batch::PatchStream>>,
@@ -1155,6 +1165,7 @@ impl FsOps {
             inherited_acls: Default::default(),
             prepared_small_copy: None,
             small_writers: OnceLock::new(),
+            directory_turns: None,
             patch_stream: None,
             compared_files: Default::default(),
             operator_selection: None,
@@ -1397,6 +1408,99 @@ impl FsOps {
         })
     }
 
+    /// Look up `names` in the destination just selected, unless nothing can
+    /// be there. None leaves the sender to ask, which reports any error, and
+    /// which can take what is found, such as very long links, in parts.
+    fn look_up_in_root(
+        &mut self,
+        names: &PlannedNames,
+        selected: &SelectedDestination,
+    ) -> Option<FoundEntries> {
+        let filesystem = selected.filesystem.as_ref().and_then(Option::as_ref);
+        if !selected.is_root
+            || selected.ticket.is_none()
+            || filesystem.is_some_and(|filesystem| filesystem.empty == Some(true))
+        {
+            return None;
+        }
+        // As `handle` does for the paths of a request of its own.
+        let beneath = |paths: &[PathBytes]| -> Option<Vec<_>> {
+            let paths = paths.iter().map(|path| self.destination_relative(path));
+            paths.collect::<Result<_>>().ok()
+        };
+        let (mut directories, mut others) = (beneath(&names.directories)?, beneath(&names.others)?);
+        if names.preview {
+            directories.append(&mut others);
+        }
+        match self.plan_batch(&directories, &others, names.strict_metadata) {
+            Ok(Response::BatchPlan {
+                directories,
+                others,
+            }) => {
+                let found = directories.iter().chain(others.iter().flatten());
+                let bytes: usize = found.flatten().map(Entry::size_hint).sum();
+                (bytes <= METADATA_REPLY_BYTES).then_some(FoundEntries {
+                    directories,
+                    others,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `PlanBatch`.
+    fn plan_batch(
+        &mut self,
+        directories: &[PathBytes],
+        others: &[PathBytes],
+        strict_metadata: bool,
+    ) -> Result<Response> {
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_DESTINATION_LOOKUPS",
+            format_args!(
+                "batch {} {} {strict_metadata}",
+                directories.len(),
+                others.len()
+            ),
+        )?;
+        let mut dir_entries = if strict_metadata {
+            self.prune_lookup(directories)?
+        } else {
+            self.stat_many(directories, false)
+        };
+        let mut bytes = 0;
+        if self.preserving_inode_metadata()
+            && !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes)
+        {
+            return Ok(Response::BatchPlanDeferred);
+        }
+        let safe_to_stat_others = dir_entries.iter().all(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
+        });
+        let others = if safe_to_stat_others {
+            let mut entries = if strict_metadata {
+                self.prune_lookup(others)?
+            } else {
+                self.stat_many(others, false)
+            };
+            if self.preserving_inode_metadata()
+                && !self.capture_plan_entries(others, &mut entries, &mut bytes)
+            {
+                return Ok(Response::BatchPlanDeferred);
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        Ok(Response::BatchPlan {
+            directories: dir_entries,
+            others,
+        })
+    }
+
     /// The directory a copy to a root found as `entry` writes into, or None
     /// if that is for the sender to decide.
     fn select_destination(
@@ -1435,6 +1539,7 @@ impl FsOps {
             filesystem,
             ticket,
             created: None,
+            found: None,
         }))
     }
 
@@ -2533,6 +2638,7 @@ impl FsOps {
         roots: Vec<crate::proto::ScanRoot>,
         left_out: crate::scan::LeftOut<'_>,
         batches: crate::scan::Batching,
+        in_advance: bool,
     ) -> Result<crate::scan::NamedRoots> {
         let resolve = |(path, source): crate::proto::ScanRoot| {
             let scan = match &source {
@@ -2550,7 +2656,7 @@ impl FsOps {
             Ok(((path, source), scan))
         };
         let roots = roots.into_iter().map(resolve).collect::<Result<_>>()?;
-        crate::scan::NamedRoots::look_up(roots, left_out, batches)
+        crate::scan::NamedRoots::look_up(roots, left_out, batches, in_advance)
     }
 
     /// A destination mutation needs an authority before it may touch the
@@ -2783,6 +2889,36 @@ impl FsOps {
             link_counts_trusted: profile.link_counts_trusted,
             // FAT has no hard links.
             inode_numbers_trusted: profile.link_counts_trusted && profile.hard_links,
+        })
+    }
+
+    /// Look at what the operator's directory at `path` holds, or whether it
+    /// holds `name`. An error if anything else is there, or if links on the
+    /// way are refused. `name` itself is not followed.
+    pub(crate) fn look_in_operator_directory(
+        path: &[u8],
+        name: Option<&[u8]>,
+        symlink_policy: OperatorSymlinkPolicy,
+    ) -> Result<FoundThere> {
+        let (selection, _) = select_operator_directory(path, true, symlink_policy)?;
+        if !selection.missing.is_empty() {
+            return Ok(FoundThere::NoDirectory);
+        }
+        let directory = selection.directory;
+        let empty = match name {
+            Some(name) => {
+                let name = RelativePath::new(name)?;
+                anyhow::ensure!(!name.is_empty(), "no name");
+                let found = Root::from_directory(directory)?.metadata_optional(&name)?;
+                found.is_none()
+            }
+            None => {
+                Self::selected_directory_empty(&directory).context("read the selected directory")?
+            }
+        };
+        Ok(match empty {
+            true => FoundThere::Nothing,
+            false => FoundThere::Something,
         })
     }
 
