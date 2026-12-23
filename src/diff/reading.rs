@@ -216,6 +216,7 @@ mod tests {
             for reply in replies {
                 send.send(reply).unwrap();
             }
+            drop(send);
             let mut digests = Digests::new(receive, HashAlgorithm::Blake3);
             assert_eq!(digests.next().unwrap(), "01".repeat(32));
             digests.finish().map_err(|error| error.to_string())
