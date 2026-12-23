@@ -86,8 +86,10 @@ struct Seen {
     /// The places of those that have been started, in that order, and when each was there.
     started: Vec<usize>,
     there: Vec<Option<Instant>>,
-    /// Whether the path is so fast that all may go on, once that is known.
+    /// Whether the path is so fast that all may go on, once that is known, and how much
+    /// later each was there than the one before.
     fast: Option<bool>,
+    each: Duration,
     /// The places of those that have gone on to TLS, in that order, and when each was
     /// ready to be used.
     went_on: Vec<usize>,
@@ -101,6 +103,7 @@ impl Together {
             started: Vec::with_capacity(connections),
             there: vec![None; connections],
             fast: None,
+            each: Duration::ZERO,
             went_on: Vec::with_capacity(connections),
             ready: vec![None; connections],
         };
@@ -126,7 +129,7 @@ impl Together {
         if fast {
             self.go.iter().for_each(Notify::notify_one);
         }
-        seen.fast = Some(fast);
+        (seen.fast, seen.each) = (Some(fast), each);
         diagnostics::connections_ahead(times.len(), each, self.round, fast);
     }
 }
@@ -195,39 +198,43 @@ impl Ahead {
     pub fn expected(&self) -> usize {
         self.state.lock().unwrap().wanted
     }
-    /// As if as many `connections` had been opened together that each cost so much.
+    /// As if as many `connections` had been opened together, a `round` trip away, that
+    /// each cost so much.
     #[cfg(test)]
-    pub fn opened(&self, connections: u32, cost: Duration) {
+    pub fn opened(&self, connections: u32, round: Duration, cost: Duration) {
         let ready = (0..connections).map(|i| Some(Instant::now() + i * cost));
-        self.ready(ready.collect(), true);
+        self.ready(ready.collect(), round, cost / HANDSHAKE, false);
     }
     #[cfg(test)]
-    fn ready(&self, ready: Vec<Option<Instant>>, fast: bool) {
-        let together = Together::new(ready.len(), Duration::ZERO);
+    fn ready(&self, ready: Vec<Option<Instant>>, round: Duration, each: Duration, fast: bool) {
+        let together = Together::new(ready.len(), round);
         let seen = &mut *together.seen.lock().unwrap();
-        (seen.fast, seen.went_on) = (Some(fast), (0..ready.len()).collect());
-        seen.ready = ready;
+        (seen.each, seen.fast) = (each, Some(fast));
+        (seen.went_on, seen.ready) = ((0..ready.len()).collect(), ready);
         self.state.lock().unwrap().together = Some(together.clone());
     }
-    /// Whether enough connections have been opened together for `cost`.
-    pub fn tells(&self) -> bool {
+    /// The round trip to the service, if enough connections have been opened together for
+    /// `cost`.
+    pub fn tells(&self) -> Option<Duration> {
         let state = self.state.lock().unwrap();
         let together = state.together.as_ref();
-        together.is_some_and(|together| together.go.len() >= FEW)
+        let enough = together.filter(|together| together.go.len() >= FEW)?;
+        Some(enough.round)
     }
-    /// How many seconds each connection costs if many are opened together, once most of
-    /// those that went on to TLS at once are ready.
-    pub fn cost(&self) -> Option<f64> {
+    /// How many seconds of the path each of those takes, going by when they were there. And
+    /// how many each costs in all, going by when those were ready that went on to TLS at
+    /// once. Both are known once most of them were.
+    pub fn cost(&self) -> Option<(f64, Option<f64>)> {
         let together = self.state.lock().unwrap().together.clone()?;
         let seen = together.seen.lock().unwrap();
-        // The others wait for requests.
-        let at_once = match seen.fast {
-            Some(true) => seen.ready.len(),
-            _ => FEW,
-        };
+        let fast = seen.fast?;
+        // On a slow path, the others wait for requests.
+        let at_once = if fast { seen.ready.len() } else { FEW };
         let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
-        spread(&ready.collect::<Vec<_>>()).map(|each| each.as_secs_f64())
+        let cost = spread(&ready.collect::<Vec<_>>());
+        let path = (HANDSHAKE * seen.each).as_secs_f64();
+        Some((path, cost.map(|cost| cost.as_secs_f64())))
     }
     /// A request goes to `to`.
     pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) {

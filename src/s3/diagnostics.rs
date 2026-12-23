@@ -249,17 +249,23 @@ pub(super) fn request_window(
     }
 }
 
-/// The S3 request limit for an upload of tiny files, `files` of which are left, and
-/// the seconds that each request seems to cost.
-pub(super) fn request_opening(before: usize, after: usize, files: usize, request: Option<f64>) {
+/// The S3 request limit for an upload of tiny files after so many `checks` and `uploads`,
+/// and the seconds that each connection seems to cost.
+pub(super) fn request_opening(
+    before: usize,
+    after: usize,
+    (checks, uploads): (usize, usize),
+    cost: Option<f64>,
+) {
     if let Some(trace) = trace() {
         record(json!({
             "phase": "request_opening",
             "at_s": trace.start.elapsed().as_secs_f64(),
             "before": before,
             "after": after,
-            "files": files,
-            "request_s": request,
+            "checks": checks,
+            "uploads": uploads,
+            "cost_s": cost,
         }));
     }
 }

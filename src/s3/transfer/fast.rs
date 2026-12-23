@@ -461,7 +461,8 @@ impl Engine {
         };
         // Tiny files mostly wait for the service, and their connections cost about as
         // much as they do themselves.
-        let opens = small_upload && average <= FIRST_TRIP && self.tuning.far();
+        let tiny_uploads = small_upload && average <= FIRST_TRIP;
+        let opens = tiny_uploads && fixed_workers.is_none() && self.tuning.far();
         if !opens || !self.tuning.open(count as usize, average, capacity) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);

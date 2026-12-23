@@ -1023,11 +1023,12 @@ async fn pending_read_exact_keeps_consumed_bytes_across_observations() {
 async fn tiny_uploads_start_by_what_their_connections_cost() {
     // So that uploads' descriptor budget allows this many objects.
     crate::raise_nofile();
-    let limits = |size, connections, ms| {
-        let (engine, _temp) = route_engine("upload", &[]);
-        engine.tuning.observe_control(Duration::from_millis(ms));
+    let limits = |size, connections, ms, extra: &[&str]| {
+        let (engine, _temp) = route_engine("upload", extra);
+        let round = Duration::from_millis(ms);
+        engine.tuning.observe_control(round);
         let ahead = engine.tuning.ahead();
-        ahead.opened(connections, Duration::from_micros(100));
+        ahead.opened(connections, round, Duration::from_micros(400));
         let files = std::iter::repeat_n(size, 10_000);
         engine.object_workers(files).unwrap();
         async move {
@@ -1036,14 +1037,19 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
             (first, engine.tuning.request_limit())
         }
     };
-    // 1,000 connections take a round trip, and a third as many requests.
-    let (first, then) = limits(6000, 256, 100).await;
-    assert_eq!((first, then / 10), (32, 33));
+    // 250 connections take a round trip, and a third as many requests. Twice as many may
+    // start at once.
+    let (first, then) = limits(6000, 256, 100, &[]).await;
+    assert_eq!((first, then / 10), (32, 16));
     for (size, connections, ms) in [(6000, 31, 100), (15_000, 256, 100), (6000, 256, 10)] {
-        let (first, then) = limits(size, connections, ms).await;
+        let (first, then) = limits(size, connections, ms, &[]).await;
         let start = if ms < 20 { 64 } else { 4096 };
         assert_eq!((first, then), (start, start), "{size} {connections} {ms}");
     }
+    // The user knows how many objects are to be in progress.
+    let fixed = ["--performance-tuning", "s3-objects=500"];
+    let (first, _) = limits(6000, 256, 100, &fixed).await;
+    assert_eq!(first, 4096);
 }
 
 #[test]

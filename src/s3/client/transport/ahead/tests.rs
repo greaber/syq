@@ -361,6 +361,10 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
                 Vec::from_iter(0..go_on),
                 "{all} {each:?} {varies}"
             );
+            // That tells what a handshake takes of the path.
+            let (path, takes) = (ahead.cost().unwrap().0, HANDSHAKE * each);
+            let about = (path / takes.as_secs_f64() - 1.0).abs() < 0.1;
+            assert!(about || varies > 0, "{all} {each:?} {path}");
             // Each of the others goes on when a request takes it.
             let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri).unwrap()).collect();
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -375,12 +379,21 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
 #[tokio::test(start_paused = true)]
 async fn connections_opened_ahead_tell_what_one_costs() {
     let ahead = Ahead::default();
-    let few = FEW as u32;
-    ahead.opened(few - 1, Duration::from_millis(1));
-    assert!(!ahead.tells());
-    ahead.opened(few, Duration::from_millis(1));
-    assert!(ahead.tells());
-    assert!((ahead.cost().unwrap() - 0.001).abs() < 1e-9);
+    let (few, millis) = (FEW as u32, Duration::from_millis);
+    ahead.opened(few - 1, millis(30), millis(6));
+    assert_eq!(ahead.tells(), None);
+    ahead.opened(few, millis(30), millis(6));
+    assert_eq!(ahead.tells(), Some(millis(30)));
+    let cost = || {
+        let (path, cost) = ahead.cost()?;
+        let millis = |seconds: f64| (seconds * 1e9).round() / 1e6;
+        Some((millis(path), cost.map(millis)))
+    };
+    assert_eq!(cost(), Some((6.0, Some(6.0))));
+    // It is not known yet whether the others go on to TLS at once.
+    let undecided = ahead.state.lock().unwrap().together.clone().unwrap();
+    undecided.seen.lock().unwrap().fast = None;
+    assert_eq!(cost(), None);
     let micros = |some: std::ops::Range<u32>, each| {
         let start = Instant::now();
         let ready = some.map(|i| {
@@ -391,21 +404,21 @@ async fn connections_opened_ahead_tell_what_one_costs() {
         ready.collect::<Vec<_>>()
     };
     for each in [0, 20, 100, 1000] {
-        ahead.ready(micros(0..200, each), true);
-        let cost = ahead.cost().unwrap() * 1e6;
+        ahead.ready(micros(0..200, each), millis(30), millis(1), true);
+        let cost = cost().unwrap().1.unwrap() * 1e3;
         assert!((cost - each as f64).abs() < 15.0, "{each} {cost}");
     }
     // Less than half of the later ones are ready.
     let mut some = micros(0..200, 100);
     some[149..].fill(None);
-    ahead.ready(some, true);
-    assert_eq!(ahead.cost(), None);
+    ahead.ready(some, millis(30), millis(1), true);
+    assert_eq!(cost(), Some((60.0, None)));
     // On a slow path, only the first few go on to TLS at once.
     let start = Instant::now();
-    let few = (0..few).map(|i| Some(start + i * Duration::from_millis(2)));
+    let few = (0..few).map(|i| Some(start + i * millis(2)));
     let waiting = few.chain(std::iter::repeat_n(None, 200));
-    ahead.ready(waiting.collect(), false);
-    assert!((ahead.cost().unwrap() - 0.002).abs() < 1e-9);
+    ahead.ready(waiting.collect(), millis(30), millis(1), false);
+    assert_eq!(cost(), Some((60.0, Some(2.0))));
     // They need not go on in the order in which they were made.
     let together = ahead.state.lock().unwrap().together.clone().unwrap();
     let order = (0..FEW / 2).flat_map(|place| [place, place + FEW / 2]);
@@ -413,12 +426,12 @@ async fn connections_opened_ahead_tell_what_one_costs() {
     {
         let seen = &mut *together.seen.lock().unwrap();
         for (nth, place) in order.iter().enumerate() {
-            seen.ready[*place] = Some(start + nth as u32 * Duration::from_millis(3));
+            seen.ready[*place] = Some(start + nth as u32 * millis(3));
         }
         seen.went_on = order;
     }
-    assert!((ahead.cost().unwrap() - 0.003).abs() < 1e-9);
+    assert_eq!(cost(), Some((60.0, Some(3.0))));
     // Too few have gone on yet.
     together.seen.lock().unwrap().went_on.truncate(3 * FEW / 4);
-    assert_eq!(ahead.cost(), None);
+    assert_eq!(cost(), Some((60.0, None)));
 }

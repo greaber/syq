@@ -91,7 +91,7 @@ So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
 fast, some of them wait for a second. Files of up to about 14 KB on average
 start with fewer connections where that is enough, such as over a slow link. If
-an upload of larger ones is slow, try a lower limit, such as
+an upload is slow, try a lower limit, such as
 `--resource-limits s3-requests=512`.
 
 With two services, `--performance-tuning s3-requests=N` sets a count for

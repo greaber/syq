@@ -27,9 +27,9 @@
 //! - The limit no longer grows once the last long requests will soon have a slot
 //!   anyway. They end sooner on connections that are up to speed than on new
 //!   ones.
-//! - Uploads of tiny files to a distant service have as many requests in flight as
-//!   can be sent while a usual one waits for its answer (`opening`), instead of all
-//!   this.
+//! - Uploads and checks of tiny files at a distant service have as many requests in
+//!   flight as can be sent while a usual one waits for its answer (`opening`), instead
+//!   of all this.
 //!
 //! A refused request gives its slot up and waits in line for another, rather
 //! than sleep through a backoff of its own in it. The backoffs of requests
@@ -365,8 +365,8 @@ impl Tuning {
     /// and descriptors allow `ceiling` requests in flight at once. Returns whether
     /// the connections that were opened ahead tell how many of these pay.
     pub fn open(&self, files: usize, size: u64, ceiling: usize) -> bool {
-        let (ahead, round) = (self.control.ahead.clone(), self.control.round_trip());
-        let Some(round) = round.filter(|_| ahead.tells()) else {
+        let ahead = self.control.ahead.clone();
+        let Some(round) = ahead.tells() else {
             return false;
         };
         let opening = Opening::new(files, size, round);
@@ -741,7 +741,7 @@ struct Control {
     ceiling: Option<usize>,
     policy: Policy,
     window: Window,
-    /// Sets the limit for tiny uploads to a distant service.
+    /// Sets the limit for a batch of tiny files, until a request is refused.
     opening: Option<Opening>,
 }
 impl Control {
@@ -1482,6 +1482,7 @@ impl Budget {
         };
         control.policy.refused();
         control.window.start = None;
+        control.opening = None;
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
         let in_flight = state.active;
