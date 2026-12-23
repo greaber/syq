@@ -5120,7 +5120,6 @@ fn startup_stats_pipeline_in_argument_order_with_individual_errors_and_follow_fl
         expected_leaf: None,
         directory_mode: None,
         followed_link: None,
-        numbered_device: None,
     });
     for strict in [true, false] {
         let state = Arc::new(Mutex::new(PipelineState {

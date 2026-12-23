@@ -97,11 +97,11 @@ finishes, syq says how many of them it came across and names the first 20. The
 copy may or may not have taken them. A file changed in place during the copy, a
 same-kind filesystem replacement that reuses the same inode, one that takes a
 file's place in the instant before it is removed, or an S3 object overwritten at
-the same key is still removed. So is a symlink, or what a directory holds, if
-another one stands in for it just while syq reads it. On filesystems such as
-SSHFS, which don't tell files apart by inode, the same goes for a file that
-another one of its size and time stands in for. Don't change files while a move
-runs.
+the same key is still removed. So is a file, a symlink, or what a directory
+holds, if something else takes its place just for the moment in which syq reads
+it. On filesystems such as SSHFS, which don't tell files apart by inode, the
+same goes for a file that another one of its size and time stands in for. Don't
+change files while a move runs.
 
 Moving objects out of a versioned S3 bucket leaves their earlier versions in
 the bucket, where they are still stored and billed until you delete them.

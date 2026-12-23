@@ -121,7 +121,9 @@ pub(crate) use entry::*;
 pub(crate) use fs_caps::override_profiles_for_test;
 #[cfg(all(target_os = "linux", not(test)))]
 pub(crate) use fs_caps::profile;
-pub(crate) use fs_caps::{kind_has_two_second_mtimes, kind_sets_symlink_times, Profile};
+pub(crate) use fs_caps::{
+    kind_has_two_second_mtimes, kind_numbers_files, kind_sets_symlink_times, Profile,
+};
 pub(crate) use limits::*;
 pub(crate) use operator::*;
 pub(crate) use partial::*;
@@ -2225,10 +2227,7 @@ impl FsOps {
             } else {
                 None
             };
-            let selected = source.object.as_ref().unwrap_or(&source.directory);
-            let filesystem = filesystem_hint(selected);
-            let numbered = fs_caps::profile(selected).inode_numbers_trusted();
-            let device = numbered.then(|| lookups::cached_device(selected));
+            let filesystem = filesystem_hint(source.object.as_ref().unwrap_or(&source.directory));
             Ok((
                 (source.directory, source.object),
                 (
@@ -2236,7 +2235,7 @@ impl FsOps {
                     source.expected_leaf,
                     filesystem,
                     directory_mode,
-                    (source.followed_link, device.flatten()),
+                    source.followed_link,
                 ),
             ))
         });
@@ -2250,9 +2249,8 @@ impl FsOps {
             .into_iter()
             .zip(registrations)
             .map(|((ticket, leaf_ticket), registration)| {
-                let (relative, expected_leaf, filesystem, directory_mode, identities) =
+                let (relative, expected_leaf, filesystem, directory_mode, followed_link) =
                     registration;
-                let (followed_link, numbered_device) = identities;
                 let selection = RegisteredPath::new(ticket.root_id(), relative)?;
                 Ok(RegisteredSourceRoot {
                     filesystem,
@@ -2262,7 +2260,6 @@ impl FsOps {
                     expected_leaf,
                     directory_mode,
                     followed_link,
-                    numbered_device,
                 })
             })
             .collect::<Result<_>>()?;
@@ -2766,7 +2763,8 @@ impl FsOps {
             empty,
             network: on_network_file_system(&directory, metadata.dev()),
             link_counts_trusted: profile.link_counts_trusted,
-            inode_numbers_trusted: profile.inode_numbers_trusted(),
+            // FAT has no hard links.
+            inode_numbers_trusted: profile.link_counts_trusted && profile.hard_links,
         })
     }
 

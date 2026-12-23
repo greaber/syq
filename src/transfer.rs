@@ -812,7 +812,7 @@ pub struct Opts {
     /// This copy belongs to a `syq mv`, which then removes what it copied.
     pub moving: bool,
     /// The devices of a move's sources on which another inode number is another
-    /// file (`RegisteredSourceRoot::numbered_device`).
+    /// file (`fsops::kind_numbers_files`).
     pub numbered_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
 }
 
@@ -4833,11 +4833,14 @@ fn run_transfer(
                 .all(|root| root.filesystem.as_ref() == Some(first))
         });
     if opts.moving {
-        let devices = registered_sources
+        let filesystems = registered_sources
             .iter()
-            .filter_map(|root| root.numbered_device);
+            .filter_map(|root| root.filesystem.as_ref());
+        let numbered = filesystems
+            .filter(|filesystem| crate::fsops::kind_numbers_files(&filesystem.kind))
+            .map(|filesystem| filesystem.device);
         opts.numbered_devices
-            .set(devices.collect())
+            .set(numbered.collect())
             .expect("source devices set once");
     }
     source_roots

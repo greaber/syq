@@ -190,8 +190,7 @@ pub(super) fn moved_file(
 ) {
     if let Some(results) = progress.results_writer() {
         let identity = (dev, ino, crate::sys::MODE_REGULAR);
-        let key = || crate::native_rm::source_key(path, b"", identity);
-        results.emit_sources(std::iter::once_with(key));
+        results.emit_source(|| crate::native_rm::source_key(path, b"", identity));
     }
 }
 
