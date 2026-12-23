@@ -649,9 +649,10 @@ class ParallelRunnerTests(unittest.TestCase):
                 "                             script_path=__file__, batch_size=1))\n"
             )
             (root / "test-other.py").write_text("import time; time.sleep(30)\n")
+            proc_env = dict(os.environ, TMPDIR=str(root), TEMP=str(root), TMP=str(root))
             proc = subprocess.Popen(
                 [sys.executable, "-c", self._runner_driver(root, jobs=2)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=proc_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             alive_pids = set()
             try:
