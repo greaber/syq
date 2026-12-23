@@ -550,13 +550,17 @@ fn compare(limit: usize, together: u64) -> usize {
 #[test]
 fn nothing_is_compared_before_the_others_are_answered() {
     let (mut plan, start) = plan(64 * MIB, 16);
+    plan.setup = Duration::from_millis(100);
     assert!(plan.go_on(&(0..1), start));
     let at = |millis| start + Duration::from_millis(millis);
     plan.arrived(FIRST, 0..MIB, true, at(500));
     plan.fresh = 1;
     plan.joined(at(500));
-    plan.done = 2 * MIB;
-    assert!(plan.compare(at(1500)).is_some() && plan.compare(at(2500)).is_some());
+    // The first one goes on, half as fast as it was alone.
+    for second in 1..3 {
+        plan.done = second * MIB;
+        assert!(plan.compare(at(500 + second * 1000)).is_some());
+    }
     assert_eq!((plan.limit, plan.trial.is_some()), (16, true));
     // One could take forever.
     let end = at(500) + PATIENT;
