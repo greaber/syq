@@ -63,20 +63,26 @@ impl Trace {
         }
     }
 
-    /// A score from the first files of a count, as one observation. One that is
-    /// far too low says that storage changed, but not how fast the count is.
-    pub(super) fn first_files(
-        &mut self,
-        active: usize,
-        score: &first_files::Delivered,
-        usable: bool,
-    ) {
+    /// The score of the active count from its first files, and whether the
+    /// count stays. One that is far too low says that storage changed, but not
+    /// how fast the count is.
+    pub(super) fn first_files(&mut self, policy: &Policy, score: &first_files::Delivered) {
+        let (usable, stayed) = (!policy.doubts(score), policy.keeps(score.rate));
+        self.score(policy.active(), score, usable, stayed);
+    }
+
+    /// The same for the count before a larger start.
+    pub(super) fn first_files_before(&mut self, active: usize, score: &first_files::Delivered) {
+        self.score(active, score, true, true);
+    }
+
+    fn score(&mut self, active: usize, score: &first_files::Delivered, usable: bool, stayed: bool) {
         self.observation += 1;
         self.event(
             "observation",
             json!({"observation":self.observation,"active":active,"seconds":score.seconds,
             "bytes":score.bytes,"files":score.files,"rate":score.rate,
-            "usable":usable,"complete":true,"disposition":"first_files"}),
+            "usable":usable,"stayed":stayed,"disposition":"first_files"}),
         );
     }
 

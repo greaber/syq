@@ -84,6 +84,9 @@ def suite(name, samples, first_seed):
             "first-crowded": [first | {"read_slots": 8, "contention_pct": 60}],
             "first-few": [first | {"files": 300, "read_slots": 2, "contention_pct": 60}],
             "first-then-update": [first, first | {"new": False}],
+            # The first copy ends just after it found that 16 workers beat 5.
+            "first-small-then-update": [first | {"files": 565, "read_us": 8_000},
+                                        first | {"files": 8_192, "read_us": 8_000, "new": False}],
             # Storage pauses while the first copy tries more workers.
             "first-paused-then-update": [first | {"files": 30_000, "stalls": [[250_000, 750_000]]},
                                          first | {"new": False}],

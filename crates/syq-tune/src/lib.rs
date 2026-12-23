@@ -858,14 +858,19 @@ impl Policy {
         found.is_some_and(|found| found.is_outdated(self.active, speed))
     }
 
+    /// First files are only good enough for large steps.
+    fn score_first_files(&mut self) {
+        self.first_files = true;
+        self.startup_doubling = true;
+        self.local_discovery = true;
+    }
+
     /// Start over from the active count, judged by its next files, by
     /// doubling or halving it, or from the usual one if this one no longer
     /// delivers what it did.
     fn search_again(&mut self, became_slow: bool) {
-        self.first_files = true;
+        self.score_first_files();
         self.state = State::Initial;
-        self.startup_doubling = true;
-        self.local_discovery = true;
         self.remembered = self.found.clone();
         if became_slow {
             // If the count stays all the same, this is its speed from now on.
@@ -1406,6 +1411,24 @@ impl Policy {
             .fold(0.0, f64::max)
     }
 
+    /// Whether the active count stays with such a score.
+    fn keeps(&self, score: f64) -> bool {
+        let State::Explore {
+            base, direction, ..
+        } = self.state
+        else {
+            return true;
+        };
+        match direction {
+            // Judge a gain against this probe's recent baseline. Older
+            // high-water scores can describe conditions that no longer
+            // apply, even when revisiting them refreshes their age.
+            Direction::Up if self.first_files => score >= base * first_files::GAIN,
+            Direction::Up => base < score * (1.0 - NEAR_BEST_TOLERANCE),
+            Direction::Down => score * (1.0 - NEAR_BEST_TOLERANCE) > base,
+        }
+    }
+
     /// One stable measurement of the current count. Returns the worker count
     /// to prepare or apply next (`self.n` when nothing changes).
     pub fn observe(&mut self, score: f64) -> usize {
@@ -1459,22 +1482,21 @@ impl Policy {
                 if base <= 0.0 && score <= 0.0 {
                     return self.n;
                 }
-                let keep = match direction {
-                    // Judge a gain against this probe's recent baseline. Older
-                    // high-water scores can describe conditions that no longer
-                    // apply, even when revisiting them refreshes their age.
-                    Direction::Up if self.first_files => score >= base * first_files::GAIN,
-                    Direction::Up => base < score * (1.0 - NEAR_BEST_TOLERANCE),
-                    Direction::Down => score * (1.0 - NEAR_BEST_TOLERANCE) > base,
-                };
+                let keep = self.keeps(score);
                 // On a contended filesystem the best count can be many steps
                 // below the start. Only a clear loss on a full doubling warrants
                 // a wide probe; return to fine steps as soon as the gains taper.
                 let wide_reduction = self.local_discovery && direction == Direction::Down;
-                self.local_discovery &= match direction {
-                    Direction::Up => self.n / STARTUP_STEP == from && score < base * 0.8,
-                    Direction::Down => score >= base * 1.2,
-                };
+                // A larger start skips the counts between. If it fails, a doubling
+                // comes next.
+                let skipped =
+                    self.first_files && direction == Direction::Up && self.n > STARTUP_STEP * from;
+                if !skipped {
+                    self.local_discovery &= match direction {
+                        Direction::Up => self.n / STARTUP_STEP == from && score < base * 0.8,
+                        Direction::Down => score >= base * 1.2,
+                    };
+                }
                 self.comparisons += 1;
                 let idx = direction.index();
                 let inverse = direction.opposite().index();
@@ -1526,6 +1548,9 @@ impl Policy {
                     // Success is direct evidence that there may be more gain
                     // in the same direction, so continue immediately.
                     self.begin(direction, score, congestion);
+                } else if skipped {
+                    self.fails[idx] += 1;
+                    self.set_candidate(STARTUP_STEP * from);
                 } else {
                     self.startup_doubling = false;
                     self.fails[idx] += 1;
@@ -2244,7 +2269,7 @@ pub fn run_with_interval<S: WorkSource>(
                 first_files = Some(FirstFiles::new(gate.now(), delivered()));
             }
             if first_files.is_some() {
-                policy.first_files = true;
+                policy.score_first_files();
                 next_search = None;
             }
         }
@@ -2287,9 +2312,11 @@ pub fn run_with_interval<S: WorkSource>(
                 ..Policy::new(requested, policy.min, policy.max)
             };
             if let Some(first) = &mut first_files {
-                if let Some(score) = before_start.filter(|_| restore_batch) {
+                // Fewer than twice as many could not show a gain.
+                let trial = restore_batch && requested >= 2 * active;
+                if let Some(score) = before_start.filter(|_| trial) {
                     first.rated(active, &score);
-                    trace.first_files(active, &score, true);
+                    trace.first_files_before(active, &score);
                     policy.compare_with(active, score.rate);
                 }
                 first.restart(gate.now(), delivered());
@@ -2455,7 +2482,7 @@ pub fn run_with_interval<S: WorkSource>(
                     })
                     .flatten();
                 if let Some(score) = score {
-                    trace.first_files(active, &score, !policy.doubts(&score));
+                    trace.first_files(&policy, &score);
                     if let Some(rate) =
                         trace.check_remembered(&mut policy, score.rate, score.speed())
                     {

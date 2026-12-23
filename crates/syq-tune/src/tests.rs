@@ -2326,12 +2326,31 @@ fn a_count_that_became_far_slower_in_a_copy_is_searched_again_and_dropped() {
 
 #[test]
 fn a_restored_start_is_a_trial_against_the_count_before() {
-    for (score, workers) in [(400.0, 32), (110.0, 4)] {
+    // If it fails, twice as many as before come next.
+    for (scores, counts) in [
+        (&[400.0][..], &[32][..]),
+        (&[110.0, 190.0], &[8, 16]),
+        (&[110.0, 110.0], &[8, 4]),
+        (&[110.0, 70.0, 90.0], &[8, 2, 4]),
+    ] {
         let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
         policy.first_files = true;
         policy.compare_with(4, 100.0);
+        for (&score, &workers) in scores.iter().zip(counts) {
+            measure(&mut policy, score);
+            assert_eq!(policy.active(), workers, "{scores:?}");
+        }
+    }
+}
+
+#[test]
+fn first_files_judge_large_steps_only() {
+    // The history was not sure, so ordinary steps would be small.
+    let mut policy = Policy::refine(24, 1, 256);
+    policy.score_first_files();
+    for (score, workers) in [(100.0, 48), (110.0, 24)] {
         measure(&mut policy, score);
-        assert_eq!(policy.active(), workers, "{score}");
+        assert_eq!(policy.active(), workers);
     }
 }
 

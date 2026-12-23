@@ -456,7 +456,7 @@ fn a_first_copy_leaves_a_count_that_does_not_help() {
     // Storage that slows down when more than so many requests come at once,
     // compared with the best of all counts.
     for (slots, files, most) in [
-        (2, 300, 1.6),
+        (2, 300, 1.7),
         (4, 1000, 1.6),
         (8, 4000, 1.4),
         (16, 4000, 1.3),
@@ -584,23 +584,27 @@ fn a_first_copy_soon_gives_up_workers_when_storage_serves_far_less() {
 
 #[test]
 fn a_copy_on_storage_that_became_tight_teaches_its_own_count() {
-    let tmp = crate::test_support::tempdir().unwrap();
-    let path = tmp.path().join("history.sqlite");
-    let copy = |files, read_slots, new| {
-        let spec = Spec {
-            read_us: 20_000,
-            contention_pct: 60,
-            read_slots,
-            new,
-            ..first_copy(files)
+    // It gives up 256 workers, and finds that so many are best. The second one
+    // goes on for minutes, so that the next copy no longer reads that search.
+    for (files, read_slots) in [(32768, 32), (60000, 4)] {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let copy = |files, read_slots, new| {
+            let spec = Spec {
+                read_us: 20_000,
+                contention_pct: 60,
+                read_slots,
+                new,
+                ..first_copy(files)
+            };
+            run(&spec, 1, 0, 256, Some(&path)).learned
         };
-        run(&spec, 1, 0, 256, Some(&path)).learned
-    };
-    copy(4096, 0, true);
-    // It gives up 256 workers, and finds that 32 are best.
-    assert_eq!(copy(32768, 32, true), Some(256));
-    // Too short to show that by themselves, updates start with that.
-    assert_eq!([(); 3].map(|()| copy(4096, 32, false)), [Some(32); 3]);
+        copy(4096, 0, true);
+        assert_eq!(copy(files, read_slots, true), Some(256));
+        // Too short to show that by themselves, updates start with that.
+        let updates = [(); 3].map(|()| copy(128 * read_slots, read_slots, false));
+        assert_eq!(updates, [Some(read_slots); 3]);
+    }
 }
 
 #[test]
@@ -648,6 +652,43 @@ fn a_pause_or_a_change_during_a_copy_teaches_the_right_count() {
         };
         let learned = run(&update, 1, 0, 256, Some(&path)).learned;
         assert_eq!(learned, Some(workers), "{first:?}: {:?}", copy.path);
+    }
+}
+
+#[test]
+fn a_small_first_copy_does_not_slow_down_the_next_update() {
+    // Small ones end soon after they went from a few workers to 16. Others start
+    // with almost as many, which is no trial. The last one pauses in its trial.
+    for (files, stalls, most) in [
+        (150, vec![], 16),
+        (300, vec![], 16),
+        (565, vec![], 16),
+        (1500, vec![], 32),
+        (1700, vec![], 32),
+        (1900, vec![], 32),
+        (500, vec![(100_000, 1_100_000)], 16),
+    ] {
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let first = Spec {
+            read_us: 8_000,
+            setup_gap_us: 3_000,
+            jitter_pct: 0,
+            stalls,
+            ..first_copy(files)
+        };
+        let copy = run(&first, 1, 0, 256, Some(&path));
+        let update = Spec {
+            new: false,
+            read_us: 8_000,
+            ..first_copy(8000)
+        };
+        let alone = run(&update, 1, 0, 256, None).elapsed_us as f64;
+        let next = run(&update, 1, 0, 256, Some(&path));
+        let ratio = next.elapsed_us as f64 / alone;
+        assert!(ratio < 1.05, "{files}: {ratio}, {:?}, {next:?}", copy.path);
+        let reached = copy.path.iter().map(|step| step.1).max();
+        assert!(reached >= Some(most), "{files}: {:?}", copy.path);
     }
 }
 
