@@ -10,24 +10,15 @@ skill holds the commands and their details.
 
 ## Dispatching suites
 
-Push useful checkpoints and run fast checks early. An ordinary PR push
-refreshes the `dispatched-checks` status. It does not launch the slow suites.
-Each merge to `master` runs the Rust suite and the macOS lint. Nightly and
-release certification run everything.
-
-1. Select coverage from the whole change using `AGENTS.md`. Dispatch each
-   needed suite once, when the first review starts, so that its result
-   arrives while reviewers work.
-2. Do not dispatch it again after review fixes, a merge from `master` or a
-   redesign. Dispatch it again only to confirm the fix for a failure it found.
-   To answer one question about another platform, use a focused check (below).
-3. Before merging, recheck the required GitHub gate at the reviewed head.
-   Once all required checks, reviews and approvals are satisfied, report any
-   pending suites and merge. Do not wait for them or set a watcher for them.
-   Honor explicit requests to wait and separate release certification rules.
+An ordinary PR push refreshes the `dispatched-checks` status. It does not
+launch the slow suites. Dispatch one that applies when the first review
+starts, so that its result arrives while reviewers work. Before merging,
+recheck the gate at the reviewed head and report any pending suites. Do not
+wait for them or set a watcher for them. This does not apply to retries of a
+known failure, explicit requests to wait, or release certification.
 
 ```bash
-gh workflow run ci.yml --ref <task-branch> -f suites='real-ssh s3'
+gh workflow run ci.yml --ref <task-branch> -f suites=rust
 ```
 
 `suites` takes the names listed in `SUITES` in `scripts/ci-scope.py`. Runs

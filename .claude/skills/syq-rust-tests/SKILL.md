@@ -32,6 +32,10 @@ and a five-second termination grace period, then continues the remaining
 tests; keep a long test within that. CI uses nextest on Linux and macOS,
 including selected ignored tests.
 
+After adding or changing a fixture, also run
+`cargo nextest run --locked --test temp_paths`, which takes a moment and finds
+fixtures that break these rules.
+
 Prefer exact or narrow filters in the `local` target (`tests/local.rs` holds
 the shared helpers and `tests/local/<topic>.rs` the tests, named
 `<topic>::<test>`); those tests invoke the built binary against temporary
