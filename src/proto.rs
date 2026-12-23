@@ -734,6 +734,9 @@ pub struct TcpSocketStats {
     pub receive_window_limited_us: Option<u64>,
     pub send_buffer_limited_us: Option<u64>,
     pub ecn_ce_delivered: Option<u64>,
+    /// Bytes that arrived, in both directions together. Only for this process.
+    #[serde(skip)]
+    pub bytes_delivered: Option<u64>,
 }
 
 impl TcpSocketStats {
@@ -2363,6 +2366,9 @@ pub enum WireResponse<Data> {
     /// untrusted text and must never select a recovery path.
     CopyLocalUnsupported,
     SmallFilesCopied(SmallCopyResponse),
+    /// The offer's directory was created and then lost. The copy ends, rather
+    /// than going on in another way with what has taken its name.
+    SmallCopyRefused(WireError),
     /// Parallel entries and endpoint-formatted, terminal-safe metadata columns.
     DetailedDirectoryEntries {
         entries: Vec<CompletionEntry>,

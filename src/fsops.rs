@@ -1537,7 +1537,12 @@ impl FsOps {
                     self.operator_selection = Some(selection);
                     let result = self.create_operator_directory(mode, false);
                     let selection = self.operator_selection.take();
-                    let (anchor, new) = result?;
+                    let (anchor, new) = match result {
+                        Err(error) if error.is::<operator::NewDirectoryLost>() => {
+                            return Ok(Response::SmallCopyRefused(wire_error(&error)))
+                        }
+                        result => result?,
+                    };
                     created = new;
                     (
                         selection.context("no directory was created")?.directory,

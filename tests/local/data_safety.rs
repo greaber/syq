@@ -281,6 +281,112 @@ fn with_mounts(
     Some(run(mounts, command).unwrap())
 }
 
+/// Creating a directory does not open it. A directory of another account that
+/// takes its place in between gets nothing, whether the copy needs a new one
+/// or not.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_new_destination_swapped_for_another_accounts_directory_gets_nothing() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // system directories are root's own
+    }
+    // The mount stands in for a rename, which takes a second account.
+    let script = r#"
+"$@" 2> errors &
+copy=$!
+for try in $(seq 2000); do [ ! -e ready ] || break; sleep 0.01; done
+[ -e ready ]
+mount --bind /usr dst
+touch continue
+wait $copy"#;
+    // A tree here, and one file to a server, which goes in the first request.
+    for (upload, placement) in [
+        (false, "--into"),
+        (false, "--into-new"),
+        (true, "--into"),
+        (true, "--into-new"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"private");
+        let hook = "SYQ_TEST_CREATED_DIRECTORY";
+        let mut command: Vec<String> = ["sh", "-euc", script, "sh", "env"]
+            .map(String::from)
+            .to_vec();
+        command.extend([
+            format!("{hook}_SUFFIX=dst"),
+            format!("{hook}_READY_FILE={}", t.s("ready")),
+            format!("{hook}_CONTINUE_FILE={}", t.s("continue")),
+            format!("SYQ_TEST_OFFERED_CONTENTS={}", t.s("offered")),
+            format!("FAKE_REMOTE_HOME={}", t.s("remote-home")),
+            format!("FAKE_REMOTE_BIN={}", t.s("remote-bin")),
+            format!("FAKE_RSH_LOG={}", t.s("rsh.log")),
+            format!("XDG_CONFIG_HOME={}", t.s("config")),
+        ]);
+        let syq = env!("CARGO_BIN_EXE_syq");
+        let destination = t.s("dst");
+        let rsh = fake_rsh(&t).display().to_string();
+        let arguments = if upload {
+            let remote = ["--to", "fake", "--no-tcp", "--rsh", &rsh];
+            [&[syq, "cp", "src/file"], &remote[..], &["--syq-path", syq]].concat()
+        } else {
+            vec![syq, "cp", "--srcs-in", "src"]
+        };
+        command.extend(arguments.into_iter().map(String::from));
+        command.extend([placement.to_owned(), destination]);
+        let command: Vec<_> = command.iter().map(String::as_str).collect();
+        let Some(out) = with_mounts(&t, &["--map-root-user"], &[], &command) else {
+            return;
+        };
+        let errors = fs::read_to_string(t.path("errors")).unwrap();
+        let case = format!("{upload} {placement}: {out:?} {errors}");
+        assert_eq!(out.status.code(), Some(1), "{case}");
+        assert!(
+            errors.contains("another directory took the place of the new one"),
+            "{case}"
+        );
+        assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+        let offered = upload && placement == "--into";
+        assert_eq!(t.path("offered").exists(), offered, "{case}");
+    }
+}
+
+/// Some filesystems show another owner than the account that creates a file.
+/// A new directory there is still the copy's own.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_destination_may_show_another_owner_as_all_new_files_do() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
+    fs::create_dir(t.path("pipe")).unwrap();
+    mkfifo(&t.path("pipe/file"));
+    let other = (unsafe { libc::geteuid() } + 1).to_string();
+    let syq = env!("CARGO_BIN_EXE_syq");
+    for command in [
+        "syq cp --srcs-in src --into-new a/b",
+        "cat src/file > pipe/file & syq cp pipe/file --into-new c/d",
+        "syq mv src/file --into-new e/f",
+    ] {
+        let _ = fs::remove_file(t.path("probes"));
+        let out = Command::new("sh")
+            .args(["-c", &format!("syq() {{ '{syq}' \"$@\"; }}; {command}")])
+            .current_dir(t.path(""))
+            .env("SYQ_TEST_OWN_UID", &other)
+            .env("SYQ_TEST_PROBE_LOG", t.path("probes"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // What owner new files show was asked in each parent.
+        let probes = fs::read_to_string(t.path("probes")).unwrap_or_default();
+        assert!(probes.lines().count() >= 2, "{command}: {probes}");
+    }
+    for copy in ["a/b/file", "c/d/file", "e/f/file"] {
+        assert_eq!(read(&t.path(copy)), b"file", "{copy}");
+    }
+    let hidden = fs::read_dir(t.path("")).unwrap().filter_map(Result::ok);
+    let hidden = hidden.filter(|entry| entry.file_name().to_string_lossy().starts_with(".syq"));
+    assert_eq!(hidden.count(), 0);
+}
+
 /// A second mount gives a source directory a path in the destination that its
 /// own path and parents do not show. Pruning there would delete the source.
 #[cfg(target_os = "linux")]
@@ -2969,4 +3075,60 @@ fn exact_placement_onto_a_read_only_directory_is_named_in_previews() {
     assert_eq!(stderr_of(&preview).matches(&note).count(), 1, "{preview:?}");
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert_eq!(stderr_of(&out).matches(&note).count(), 1, "{out:?}");
+}
+
+/// Sources whose names are one for the destination find what those before
+/// them left there, also if it was empty, and in no other order. The names
+/// differ in case, or in the order of marks of which one becomes a letter.
+#[cfg(target_os = "linux")]
+#[test]
+fn sources_with_one_name_find_each_other_where_case_is_ignored() {
+    let t = Tmp::new();
+    let script = r#"
+        mkdir folded && mount -t tmpfs -o casefold tmpfs folded && chattr +F folded &&
+            cd folded && : >x && [ -e X ] || { echo unsupported; exit 0; }
+        fresh() {
+            rm -rf ../s out; mkdir -p ../s/1 ../s/2 ../s/contents out
+            [ $1 = empty ] || : >out/other
+        }
+        copy() { "$syq" cp -q --no-progress --copy-if "$@" --into out || echo failed; }
+        for state in empty filled; do
+            for other in PHOTO "$5"; do
+                fresh $state; ln -s first "../s/contents/$other"
+                echo 1 >../s/1/Photo; echo 2 >../s/2/photo
+                [ "$other" = PHOTO ] || { rm ../s/?/*; echo 1 >"../s/1/$3"; echo 2 >"../s/2/$4"; }
+                copy 'not dst.exists' --srcs-in ../s/contents ../s/1/* ../s/2/*
+                readlink "out/$other"
+            done
+            fresh $state; echo 1 >../s/1/Photo; mkdir ../s/2/photo
+            copy dst.exists ../s/1/Photo ../s/2/photo; [ -d out/Photo ] && echo directory
+            fresh $state; mkdir "../s/1/$3" "../s/2/$4"
+            ln -s first "../s/1/$3/link"; ln -s second "../s/2/$4/link"
+            copy 'not dst.exists' "../s/1/$3" "../s/2/$4"; readlink "out/$4/link"
+        done
+    "#;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(format!("syq=$2; {script}"))
+        .args(["sh", "", env!("CARGO_BIN_EXE_syq")])
+        .args([
+            "\u{1fb3}\u{363}",
+            "\u{3b1}\u{3b9}\u{363}",
+            "\u{1fbc}\u{363}",
+        ])
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if stdout.is_empty() || stdout == "unsupported\n" {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    let expected = "first\nfirst\ndirectory\nfirst\n".repeat(2);
+    assert_eq!(stdout, expected, "{output:?}");
 }
