@@ -2367,6 +2367,9 @@ pub enum WireResponse<Data> {
     /// untrusted text and must never select a recovery path.
     CopyLocalUnsupported,
     SmallFilesCopied(SmallCopyResponse),
+    /// The offer's directory was created and then lost. The copy ends, rather
+    /// than going on in another way with what has taken its name.
+    SmallCopyRefused(WireError),
     /// Parallel entries and endpoint-formatted, terminal-safe metadata columns.
     DetailedDirectoryEntries {
         entries: Vec<CompletionEntry>,

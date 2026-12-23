@@ -307,6 +307,7 @@ impl OperatorDirectorySelection {
                 continue;
             }
             let final_component = self.missing.len() == 1;
+            let mut new = false;
             match operator_lstat_at(&self.directory, &component) {
                 Ok(metadata)
                     if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR
@@ -329,12 +330,13 @@ impl OperatorDirectorySelection {
                         component_mode,
                     ) {
                         Ok(()) if final_component => {
+                            new = true;
                             created = true;
                             apply::hold_after_directory_creation_for_test(Path::new(
                                 OsStr::from_bytes(&self.path),
                             ))?;
                         }
-                        Ok(()) => {}
+                        Ok(()) => new = true,
                         Err(error)
                             if error.kind() == io::ErrorKind::AlreadyExists
                                 && final_component
@@ -358,7 +360,16 @@ impl OperatorDirectorySelection {
                 }
                 Err(error) => return Err(error.into()),
             }
-            self.directory = open_operator_directory_at(&self.directory, &component)?;
+            let mut directory = open_operator_directory_at(&self.directory, &component);
+            if new {
+                directory = directory
+                    .and_then(|directory| {
+                        crate::rooted::check_created_directory(&self.directory, &directory)?;
+                        Ok(directory)
+                    })
+                    .context(NewDirectoryLost);
+            }
+            self.directory = directory?;
             self.missing.pop_front();
         }
         Ok((self.anchor()?, created))
@@ -980,6 +991,17 @@ pub(super) fn operator_lstat_at(parent: &File, component: &[u8]) -> io::Result<l
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
+    }
+}
+
+/// A directory was created, but could not be opened as the same one. What its
+/// name leads to now is not for the copy to use.
+#[derive(Debug)]
+pub(super) struct NewDirectoryLost;
+
+impl std::fmt::Display for NewDirectoryLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("open the directory just created")
     }
 }
 

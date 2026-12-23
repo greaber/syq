@@ -179,9 +179,7 @@ fn resolve_destination(
             let (parent, components) = missing.into_parts();
             let root = Root::from_directory(parent)?;
             let path = RelativePath::new(&components.into_iter().collect::<Vec<_>>().join(&b'/'))?;
-            root.create_missing_parents(&path, 0o777)?;
-            root.create_directory(&path, 0o777)?;
-            root.open_directory(&path)?
+            root.create_open_directory(&path, 0o777)?
         }
         _ => bail!("--into destination must be a directory"),
     };

@@ -2404,6 +2404,9 @@ fn attempt_small_copy(
             }
             return Ok(SmallCopy::Declined);
         }
+        Response::SmallCopyRefused(error) => {
+            return Err(endpoint_error(error).context("create destination directory"));
+        }
         Response::EndpointError(error) => {
             if debug() {
                 crate::output::diagnostic!("syq: small copy declined: {}", error.message);
