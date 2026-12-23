@@ -111,7 +111,14 @@ impl Opts {
         destination: Option<&impl ScannedFile>,
     ) {
         if self.moving {
-            moved_file(progress, &job.src(), job.entry.identity());
+            // A file can be its own destination although the planner did not leave
+            // it out as that: something may have changed it in between, and the copy
+            // itself changes its time by replacing a link of it. The same inode
+            // number is reason enough to keep it.
+            let source = job.entry.identity();
+            if destination.is_none_or(|found| found.identity().1 != source.1) {
+                moved_file(progress, &job.src(), source);
+            }
         }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
@@ -288,7 +295,7 @@ fn remove_from(
 /// `localhost:`, an NFS or Lustre mount, or a second mount of one share on this
 /// machine, the device differs, but the inode, size and change time (or, where
 /// a scan reports no change time, modification time) match only for the same
-/// file.
+/// file. SMB shows times in steps of 100 nanoseconds.
 fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl ScannedFile) -> bool {
     if destination.kind() != source.kind() {
         return false;
@@ -301,10 +308,11 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
     }
     let source_ctime = (ctime, ctime_nsec);
     let destination_ctime = (destination_ctime, destination_ctime_nsec);
+    let step = |(seconds, nanoseconds): (i64, u32)| (seconds, nanoseconds / 100);
     let times_match = if source_ctime == (0, 0) || destination_ctime == (0, 0) {
-        destination.mtime() == source.mtime()
+        step(destination.mtime()) == step(source.mtime())
     } else {
-        destination_ctime == source_ctime
+        step(destination_ctime) == step(source_ctime)
     };
     (destination_ino, destination.size()) == (ino, source.size()) && times_match
 }
@@ -418,7 +426,7 @@ mod tests {
         assert!(!same_file(
             true,
             &source,
-            &file(2, 42, 10, (100, 6), (90, 1))
+            &file(2, 42, 10, (100, 105), (90, 1))
         ));
         // Another machine's view: its device differs.
         assert!(same_file(
@@ -439,7 +447,13 @@ mod tests {
         assert!(!same_file(
             false,
             &source,
-            &file(7, 42, 10, (100, 6), (90, 1))
+            &file(7, 42, 10, (100, 105), (90, 1))
+        ));
+        // SMB shows the same time in coarser steps.
+        assert!(same_file(
+            false,
+            &source,
+            &file(7, 42, 10, (100, 0), (90, 0))
         ));
         // Without change times, the modification time stands in.
         let untimed = file(1, 42, 10, (0, 0), (90, 1));
@@ -468,7 +482,7 @@ mod tests {
             file(1, 42, 99, (0, 0), (0, 0)),
             file(1, 43, 10, (100, 5), (90, 1)),
             file(2, 42, 10, (100, 5), (90, 1)),
-            file(2, 42, 10, (100, 6), (90, 1)),
+            file(2, 42, 10, (100, 105), (90, 1)),
             file(7, 42, 10, (0, 0), (90, 1)),
             file(7, 42, 10, (0, 0), (91, 1)),
             file(7, 42, 11, (100, 5), (90, 1)),

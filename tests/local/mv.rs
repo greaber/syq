@@ -2152,7 +2152,7 @@ fn mv_keeps_what_a_server_shows_as_its_own_destination() {
             let said = format!("{args:?}: {}", stderr_of(&output));
             assert_eq!(output.status.code(), Some(1), "{said}");
             assert!(
-                said.contains("source and destination are the same"),
+                said.contains("source and destination look like the same"),
                 "{said}"
             );
             assert!(said.contains("so no source was removed"), "{said}");
@@ -2187,6 +2187,44 @@ fn mv_keeps_what_a_server_shows_as_its_own_destination() {
         assert_eq!(fs::read_dir(&tree).unwrap().count(), 3, "{said}");
     }
     assert_eq!(read(&t.path("tree/file")), b"file");
+}
+
+/// What the move does itself can change a source that is its own destination, so
+/// that it no longer looks like that.
+#[test]
+fn mv_keeps_its_own_destination_on_a_server_after_changing_it() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    let t = Tmp::new();
+    write(&t.path("tree/file"), b"file");
+    // The first source replaces a link of the second one.
+    fs::hard_link(t.path("tree/file"), t.path("tree/other")).unwrap();
+    fs::create_dir(t.path("first")).unwrap();
+    symlink("nowhere", t.path("first/other")).unwrap();
+    let tree = t.s("tree");
+    let args = ["mv", "--srcs-in", "first", "tree/file", "--to", "fake"];
+    let output = remote_verb(&t, &[&args[..], &["--into", &tree]].concat())
+        .run()
+        .unwrap();
+    let said = stderr_of(&output);
+    assert_eq!(read(&t.path("tree/file")), b"file", "{said}");
+    assert!(said.contains("tree/file"), "{said}");
+    assert!(t.path("tree/other").is_symlink(), "{said}");
+
+    // This gives an empty directory other permissions for a while.
+    let empty = t.path("empty");
+    fs::create_dir(&empty).unwrap();
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o555)).unwrap();
+    let here = t.s("");
+    let args = ["mv", "--widen-dirs=rsync", "--src-dir", "empty"];
+    let output = remote_verb(
+        &t,
+        &[&args[..], &["--to", "fake", "--into", &here]].concat(),
+    )
+    .run()
+    .unwrap();
+    let said = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(empty.is_dir(), "{said}");
 }
 
 /// A source whose path goes through a symlink that is itself renamed is not

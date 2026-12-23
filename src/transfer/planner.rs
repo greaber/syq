@@ -3075,6 +3075,14 @@ impl Planner<'_> {
             } else {
                 self.stat_directories_with_dry_run_overlay(&dirs, dir_stats, dst_root)?
             };
+            if opts.moving {
+                // Before the copy changes anything about them, such as their mode.
+                for ((path, _, source), found) in dirs.iter().zip(&stats) {
+                    if let Some(found) = found.as_ref().filter(|it| opts.is_itself(source, it)) {
+                        self.skip_itself(&opts.display_target(path), source, found);
+                    }
+                }
+            }
             let fill = self.fill_access();
             if opts.widens_inside_copy()
                 && stats
@@ -3335,12 +3343,20 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Leave out a source that was found at its own destination. A move that
-    /// leaves anything out removes nothing.
-    fn skip_itself(&self, rel: &str, what: &str) {
+    /// Leave out a source that is what was `found` at its destination
+    /// (`Opts::is_itself`). A move that leaves anything out removes nothing.
+    fn skip_itself(&self, rel: &str, source: &Entry, found: &Entry) {
         if !self.opts.quiet {
+            let certain = self.opts.same_host && (found.dev, found.ino) == (source.dev, source.ino);
+            let are = if certain { "are" } else { "look like" };
+            let what = match source.kind {
+                Kind::File => "file",
+                Kind::Dir => "directory",
+                Kind::Symlink => "symlink",
+                _ => "special file",
+            };
             self.progress.eprintln(&format!(
-                "skipping {rel}: source and destination are the same {what}"
+                "skipping {rel}: source and destination {are} the same {what}"
             ));
         }
         self.progress.files_excluded.fetch_add(1, Relaxed);
@@ -3372,13 +3388,13 @@ impl Planner<'_> {
         // This is also what settles a contested claim: two sources
         // may map onto one destination file only if one of them
         // *is* that file (so nothing is actually written twice).
-        let same_file = dst_entry.as_ref().is_some_and(|d| opts.is_itself(&e, d));
-        if same_file && opts.if_exists == Some(crate::cli::IfExists::Error) {
+        let same_file = dst_entry.as_ref().filter(|d| opts.is_itself(&e, d));
+        if same_file.is_some() && opts.if_exists == Some(crate::cli::IfExists::Error) {
             self.existing_conflict(&dst_path, &dst_rel, "destination already exists");
             return;
         }
-        if same_file {
-            self.skip_itself(&rel, "file");
+        if let Some(found) = same_file {
+            self.skip_itself(&rel, &e, found);
             // --remove-source-files keeps the file and reports it, as it
             // does a file reached through another machine.
             opts.settled_source_file(&src_path, &source, &e, dst_entry.as_ref());
@@ -3839,9 +3855,9 @@ impl Planner<'_> {
         } else {
             ("create_special", "special")
         };
-        let itself = |there: &Entry| opts.moving && opts.is_itself(&e, there);
-        if dst_entry.as_ref().is_some_and(itself) {
-            self.skip_itself(&rel, if symlink { "symlink" } else { "special file" });
+        let itself = |found: &&Entry| opts.moving && opts.is_itself(&e, found);
+        if let Some(found) = dst_entry.as_ref().filter(itself) {
+            self.skip_itself(&rel, &e, found);
             return;
         }
         if self.skip_existing(&dst_entry) {
@@ -4049,10 +4065,6 @@ impl Planner<'_> {
                 self.fail_directory_type_change(&p, &dst_rel, Kind::Dir);
                 self.blocked_directory_paths.insert(p);
                 continue;
-            }
-            let itself = |there: &Entry| opts.moving && opts.is_itself(&e, there);
-            if st.as_ref().is_some_and(itself) {
-                self.skip_itself(&opts.display_target(&p), "directory");
             }
             // Removing a child changes its parent's mtime. Use the pre-prune
             // time for both --copy-if and metadata repair on that same directory.
