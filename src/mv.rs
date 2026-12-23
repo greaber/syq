@@ -1407,9 +1407,11 @@ impl Renamer {
         if self.deferred || rename.replaces.is_some() {
             let now =
                 crate::rooted::metadata_at(rename.parent.directory.as_raw_fd(), &rename.name)?;
-            // A long copy can outlast the numbers that SSHFS gives to names.
-            let same = !self.numbered && shows(now) == shows(rename.source);
-            if id(now) != id(rename.source) && !same {
+            // A long copy can outlast the numbers that SSHFS gives to names,
+            // and a new entry can get the number of one just removed.
+            let same = id(now) == id(rename.source)
+                || (!self.numbered && shows(now) == shows(rename.source));
+            if !same || now.file_type() != rename.source.file_type() {
                 return Err(io::Error::other("it changed after the move was planned"));
             }
         }

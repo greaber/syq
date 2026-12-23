@@ -1943,7 +1943,7 @@ fn mv_empties_more_directories_than_it_may_open_files() {
 #[cfg(debug_assertions)]
 #[test]
 fn mv_keeps_a_file_when_the_source_that_replaces_it_changed() {
-    for change in ["pipe", "symlink", "link", "file"] {
+    for change in ["pipe", "reused", "symlink", "link", "file"] {
         let t = Tmp::new();
         for name in ["first", "second"] {
             write(&t.path(name), name.as_bytes());
@@ -1960,10 +1960,14 @@ fn mv_keeps_a_file_when_the_source_that_replaces_it_changed() {
             .unwrap();
         wait_for_confinement_marker(&mut child, &ready, "rename");
         let second = t.path("second");
-        // Kept elsewhere, so that its inode number is not given out again.
-        fs::rename(&second, t.path("elsewhere")).unwrap();
+        if change == "reused" {
+            // Some filesystems give the next entry the same inode number.
+            fs::remove_file(&second).unwrap();
+        } else {
+            fs::rename(&second, t.path("elsewhere")).unwrap();
+        }
         match change {
-            "pipe" => {
+            "pipe" | "reused" => {
                 let path = std::ffi::CString::new(second.clone().into_os_string().into_vec());
                 assert_eq!(unsafe { libc::mkfifo(path.unwrap().as_ptr(), 0o600) }, 0);
             }
