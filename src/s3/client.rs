@@ -1707,13 +1707,13 @@ pub(super) async fn list_limited(
         slots: Option<&'a tokio::sync::Semaphore>,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
         beside_copies: Option<&'a std::sync::Arc<super::tuning::Budget>>,
-        /// Whether copies begin once a page shows that more follow.
-        copies_begin: bool,
         decided: bool,
         /// Whether a page has shown that more follow, and whether one was out of
         /// order.
         goes_on: AtomicBool,
         disordered: AtomicBool,
+        /// Whether `each` got an object, so that copies can have begun.
+        began: AtomicBool,
     }
     impl Checked<'_> {
         fn note(&self, page: &Page) {
@@ -1723,15 +1723,6 @@ pub(super) async fn list_limited(
             if !page.entries.is_sorted_by(|a, b| a.key < b.key) {
                 self.disordered.store(true, Relaxed);
             }
-        }
-        fn goes_on_in_order(&self) -> bool {
-            self.goes_on.load(Relaxed) && !self.disordered.load(Relaxed)
-        }
-        /// The request limit that a page counts against, if any.
-        fn limit(&self) -> Option<&std::sync::Arc<super::tuning::Budget>> {
-            let beside_copies = self.beside_copies;
-            self.requests
-                .or_else(|| beside_copies.filter(|_| self.goes_on.load(Relaxed)))
         }
     }
     impl Store for Checked<'_> {
@@ -1764,13 +1755,14 @@ pub(super) async fn list_limited(
                 None => None,
             };
             let page = self.inner.page(prefix, delimiter, token, start_after);
+            let began = self.began.load(Relaxed);
             let page = async {
-                match self.copies_begin && self.goes_on.load(Relaxed) {
+                match began {
                     true => transport::apart(page).await,
                     false => page.await,
                 }
             };
-            let page = match self.limit() {
+            let page = match self.requests.or(self.beside_copies.filter(|_| began)) {
                 Some(requests) => requests.acquire().await.run(page).await,
                 None => page.await,
             };
@@ -1807,14 +1799,16 @@ pub(super) async fn list_limited(
         slots,
         requests,
         beside_copies,
-        copies_begin: each.is_some(),
         decided,
         goes_on: AtomicBool::new(false),
         disordered: AtomicBool::new(false),
+        began: AtomicBool::new(false),
     };
-    // The keys that `each` got, for as long as they matter, and how many it got
-    // that are not in a directory below the prefix.
-    let (mut taken, mut any, mut direct): (Vec<String>, _, _) = (Vec::new(), false, 0);
+    // The keys that `each` got, those before the listing started over by
+    // themselves, and how many are not in a directory below the prefix.
+    let (mut taken, mut repeated) = (Vec::new(), Vec::new());
+    let mut direct = 0;
+    let mut forgotten = false;
     let subtree = |key: &str, directory: bool| match exclusion(
         matcher,
         prefix,
@@ -1902,9 +1896,9 @@ pub(super) async fn list_limited(
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
-        // A listing that starts over shows again what was taken.
-        taken.sort_unstable();
-        let before = taken.len();
+        // A listing that starts over shows these again.
+        repeated.append(&mut taken);
+        repeated.sort_unstable();
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
@@ -1925,20 +1919,24 @@ pub(super) async fn list_limited(
                         if let Some(seen) = seen {
                             seen.listed(&entry);
                         }
-                        if taken[..before].binary_search(&entry.key).is_ok() {
+                        if repeated.binary_search(&entry.key).is_ok() {
                             return Ok(());
                         }
-                        match each.as_mut().filter(|_| store.goes_on_in_order()) {
-                            Some(each) => {
-                                each(&entry)?;
-                                any = true;
-                                direct += usize::from(!entry.key[prefix.len()..].contains('/'));
-                                match direct > engine::split::PAGE {
-                                    true => taken.clear(),
-                                    false => taken.push(entry.key),
-                                }
-                            }
-                            None => objects.push(entry.key, entry.size, entry.last_modified),
+                        let offer = store.goes_on.load(Relaxed) && !store.disordered.load(Relaxed);
+                        let Some(each) = each.as_mut().filter(|_| offer) else {
+                            objects.push(entry.key, entry.size, entry.last_modified);
+                            return Ok(());
+                        };
+                        each(&entry)?;
+                        store.began.store(true, Relaxed);
+                        // A prefix with more objects directly in it than a page
+                        // shows is not listed by directory, now or later. So it
+                        // will not start over, and where these are is of no use.
+                        direct += usize::from(!entry.key[prefix.len()..].contains('/'));
+                        forgotten |= direct > engine::split::PAGE;
+                        match forgotten {
+                            true => taken = Vec::new(),
+                            false => taken.push(entry.key),
                         }
                     }
                 }
@@ -1946,10 +1944,6 @@ pub(super) async fn list_limited(
             },
         )
         .await;
-        // A prefix with more objects than a page shows beside its directories is
-        // not listed by directory, now or later. So where these were matters to
-        // nobody, and there is no other way to list it.
-        let forgotten = any && taken.is_empty();
         match outcome {
             Ok(pruned) => {
                 for child in pruned {
@@ -1960,14 +1954,15 @@ pub(super) async fn list_limited(
                 // Keep planning and claim order independent of the order in
                 // which concurrent subtrees complete.
                 objects.sort();
-                if let Some(seen) = places {
+                if let Some(seen) = places.filter(|_| !forgotten) {
+                    taken.append(&mut repeated);
                     let places = objects.places(&taken, &store, prefix);
                     // Where a policy refuses such requests, they are no use.
                     let refused = store.discovery_denied.load(Relaxed);
                     seen.found(prefix, places.filter(|_| !refused));
                 }
                 return Ok(Listing {
-                    found: !objects.is_empty() || any || excluded > 0,
+                    found: !objects.is_empty() || store.began.load(Relaxed) || excluded > 0,
                     objects,
                     excluded,
                 });

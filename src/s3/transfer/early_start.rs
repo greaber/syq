@@ -28,7 +28,7 @@ const OFTEN: u64 = 1000;
 /// Sends the objects of a plan to be copied before all of it is made.
 pub(super) struct EarlyStart {
     jobs: mpsc::Sender<Planned>,
-    /// Told once the source is known to be a prefix.
+    /// Told once the source is known to be a prefix. The copy can begin then.
     confirmed: Option<oneshot::Sender<()>>,
     /// The paths that these objects take, and how many others are left out.
     pub claims: BTreeMap<String, bool>,
@@ -41,8 +41,7 @@ pub(super) struct EarlyStart {
 /// Where [`EarlyStart`] sends them.
 pub(super) struct Arriving {
     pub jobs: mpsc::Receiver<Planned>,
-    confirmation: Option<oneshot::Receiver<()>>,
-    confirmed: bool,
+    confirmed: oneshot::Receiver<()>,
 }
 
 /// A prefix that is copied, and where to.
@@ -95,10 +94,10 @@ impl EarlyStart {
     fn new() -> (Self, Arriving) {
         // The plan never waits for the copy.
         let (jobs, planned) = mpsc::channel(Semaphore::MAX_PERMITS);
-        let (confirmed, confirmation) = oneshot::channel();
+        let (confirm, confirmed) = oneshot::channel();
         let early = Self {
             jobs,
-            confirmed: Some(confirmed),
+            confirmed: Some(confirm),
             claims: BTreeMap::new(),
             excluded: 0,
             mix: Mix::default(),
@@ -106,13 +105,11 @@ impl EarlyStart {
         };
         let arriving = Arriving {
             jobs: planned,
-            confirmation: Some(confirmation),
-            confirmed: false,
+            confirmed,
         };
         (early, arriving)
     }
-    /// What to call once the source is known to be a prefix. The copy waits for
-    /// that.
+    /// What to call once the source is known to be a prefix.
     pub fn confirmation(&mut self) -> impl FnOnce() + use<> {
         let confirmed = self.confirmed.take();
         move || {
@@ -195,23 +192,12 @@ impl Arriving {
     /// The first object planned, once the source is known to be a prefix. Waits
     /// forever if that is not so, or if there is none.
     async fn first(&mut self) -> Planned {
-        if let Some(confirmation) = &mut self.confirmation {
-            self.confirmed = confirmation.await.is_ok();
-            self.confirmation = None;
-        }
-        if self.confirmed {
+        if (&mut self.confirmed).await.is_ok() {
             if let Some(first) = self.jobs.recv().await {
                 return first;
             }
         }
         std::future::pending().await
-    }
-    /// The other objects planned so far, if the source is known to be a prefix.
-    fn more(&mut self) -> impl Iterator<Item = Planned> + '_ {
-        if let Some(mut confirmation) = self.confirmation.take() {
-            self.confirmed = confirmation.try_recv().is_ok();
-        }
-        std::iter::from_fn(|| self.jobs.try_recv().ok().filter(|_| self.confirmed))
     }
 }
 
@@ -244,8 +230,14 @@ impl Engine {
             plan = &mut planning => (true, plan?, None),
             first = arriving.first() => (false, DownloadPlan::default(), Some(first)),
         };
+        // A plan that turned out to be for an object has nothing to do with what
+        // was listed beneath that. Its start is gone.
+        if whole && plan.start.is_none() {
+            return Ok((whole, plan));
+        }
         let times = self.args.selection.expressions.uses_source_s3_time();
-        for (job, service_time) in first.into_iter().chain(arriving.more()) {
+        let more = std::iter::from_fn(|| arriving.jobs.try_recv().ok());
+        for (job, service_time) in first.into_iter().chain(more) {
             plan.jobs.push(job);
             if times {
                 plan.service_times.push(service_time);

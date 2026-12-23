@@ -139,7 +139,7 @@ impl Directories {
                 || job.metadata().is_some_and(|m| m.mtime.is_some()))
         {
             let mut times = self.original_times.write().unwrap();
-            times.insert(job.path.as_bytes().to_vec(), OnceLock::new());
+            times.entry(job.path.as_bytes().to_vec()).or_default();
         }
         if !job.path.is_empty() {
             let key = directory_key(&RelativePath::new(job.path.as_bytes())?);
@@ -3359,6 +3359,7 @@ impl Engine {
         } else {
             DIRECTORIES_AHEAD.min(lookup_room())
         };
+        let alone = start.is_some();
         let mut early = start;
         let mut start = None;
         let target: Arc<str> = destination_prefix.into();
@@ -3422,15 +3423,17 @@ impl Engine {
                             false => None,
                         }
                     };
+                    let head = async {
+                        let source = head.await?;
+                        if let Some(confirmed) = confirmed.filter(|_| source.is_none()) {
+                            confirmed();
+                        }
+                        anyhow::Ok(source)
+                    };
                     let (mut source, listed) = match select(pin!(head), pin!(listing)).await {
                         // An object, or a failure, decides by itself.
                         Either::Left((source, listing)) => match source? {
-                            None => {
-                                if let Some(confirmed) = confirmed {
-                                    confirmed();
-                                }
-                                (None, listing.await)
-                            }
+                            None => (None, listing.await),
                             found => (found, None),
                         },
                         Either::Right((listed, head)) => (head.await?, listed),
@@ -3463,9 +3466,14 @@ impl Engine {
                 Ok::<_, anyhow::Error>((selector, exact, copy_source, early, start))
             }
         });
-        let requests = self.source_requests().clone();
-        let lookups = stream::iter(lookups.map(Either::Right));
-        let selectors = super::admission::in_order(lookups, requests, most);
+        let selectors = if alone {
+            // What is listed is copied from this task, which then has whole pages.
+            stream::iter(lookups).then(|lookup| lookup).left_stream()
+        } else {
+            let requests = self.source_requests().clone();
+            let lookups = stream::iter(lookups.map(Either::Right));
+            super::admission::in_order(lookups, requests, most).right_stream()
+        };
         tokio::pin!(selectors);
         while let Some(selector) = selectors.next().await {
             self.check_cancelled()?;

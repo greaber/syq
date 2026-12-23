@@ -30,7 +30,10 @@ impl Store {
     /// Let each page after the first come only once `ready` says so. It is told how
     /// many keys come before the page.
     fn hold(&self, ready: impl Fn(&State, usize) -> bool + Send + Sync + 'static) {
-        *self.state.later.lock().unwrap() = Some(Arc::new(ready));
+        self.hold_all(move |state, _, from| from.is_none_or(|from| ready(state, from)));
+    }
+    fn hold_all(&self, held: impl Fn(&State, &str, Option<usize>) -> bool + Send + Sync + 'static) {
+        *self.state.held.lock().unwrap() = Some(Arc::new(held));
     }
     /// The requests of the last copy.
     fn log(&self) -> Vec<String> {
@@ -113,17 +116,50 @@ fn a_download_that_goes_on_copies_what_is_missing_from_the_first_page() {
     store.holds("out", &KEYS);
 }
 
+/// Where a copy lists beside asking whether its source is an object, the answer to
+/// that can come last. Everything that was listed by then is copied.
+#[test]
+fn a_download_copies_everything_if_its_source_is_confirmed_last() {
+    let store = listed(&KEYS, 3);
+    let copy = || store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+    copy();
+    for key in &KEYS[1..] {
+        std::fs::remove_file(store.path("out").join(&key[2..])).unwrap();
+    }
+    store.hold_all(|state, request, _| {
+        let log = state.log.lock().unwrap();
+        let pages = log.iter().filter(|entry| *entry == "LIST d/*").count();
+        request != "HEAD d" || pages == 3
+    });
+    assert_eq!(asked(&copy(), "GET"), KEYS.len() - 1);
+    let log = store.log();
+    let asked = log.iter().position(|entry| entry == "HEAD d");
+    let listed = log.iter().rposition(|entry| entry == "LIST d/*");
+    assert!(listed < asked, "{log:?}");
+    store.holds("out", &KEYS);
+}
+
 /// A name turns out to be an object's while what lies beneath it is listed, as
-/// where an earlier copy found a directory. None of that is copied.
+/// where the destination is a directory. None of that is copied.
 #[test]
 fn what_lies_beneath_an_object_that_is_copied_is_not() {
     let store = listed(&KEYS, 3);
-    let copy = |out| store.cp(&["--from", "s3://bucket", "d", "--as", out]);
-    copy("one");
     store.put("d", b"an object", &[]);
-    copy("two");
-    assert_eq!(std::fs::read(store.path("two")).unwrap(), b"an object");
-    assert!(!store.log().iter().any(|entry| entry.starts_with("GET d/")));
+    std::fs::create_dir_all(store.path("out/d")).unwrap();
+    std::fs::write(store.path("out/d/old"), "").unwrap();
+    // The answer comes once two pages are there.
+    store.hold_all(|state, request, _| {
+        let log = state.log.lock().unwrap();
+        let pages = log.iter().filter(|entry| *entry == "LIST d/*").count();
+        request != "HEAD d" || pages >= 2
+    });
+    let output = store.run(&["--from", "s3://bucket", "d", "--into", "out"]);
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("refusing to replace a directory"), "{text}");
+    assert!(!store.log().iter().any(|entry| entry.starts_with("GET")));
+    let left = std::fs::read_dir(store.path("out/d")).unwrap();
+    assert_eq!(left.count(), 1);
 }
 
 /// A key that no copy can place ends a download that has begun. What has been

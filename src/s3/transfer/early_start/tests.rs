@@ -60,11 +60,14 @@ fn limits_follow_what_is_listed() {
 
             let follows = download(options);
             let (mut start, mut arriving) = EarlyStart::new();
-            start.confirmation()();
             for size in &pages[0] {
                 start.send(&follows, job(*size)).unwrap();
             }
-            let first: Vec<_> = arriving.more().map(|(job, _)| job.size).collect();
+            let mut arrived = || -> Vec<u64> {
+                let next = || arriving.jobs.try_recv().ok();
+                std::iter::from_fn(next).map(|(job, _)| job.size).collect()
+            };
+            let first = arrived();
             assert_eq!(first, pages[0]);
             let workers = follows.object_workers(first.into_iter()).unwrap();
             let requests = workers.requests.clone().unwrap();
@@ -81,30 +84,49 @@ fn limits_follow_what_is_listed() {
             assert_eq!(workers.limit(), planned.objects.min(2 * 77), "{case}");
             let parts = |engine: &Engine| engine.tuning.object_parts();
             assert_eq!(parts(&follows), parts(&known), "{case}");
-            assert_eq!(arriving.more().count(), all.len() - pages[0].len());
+            assert_eq!(arrived().len(), all.len() - pages[0].len());
         }
     }
 }
 
-/// Nothing arrives of a plan until its source is known to be a prefix, nor if it
-/// is not.
+/// A copy begins once its source is known to be a prefix. Whatever ends first,
+/// nothing that was planned early is lost, unless the source is an object.
 #[test]
-fn a_plan_is_copied_once_its_source_is_confirmed() {
+fn a_copy_begins_with_what_is_planned_once_its_source_is_confirmed() {
     use futures_util::FutureExt as _;
     let engine = download(&[]);
+    let sizes = |plan: &DownloadPlan| plan.jobs.iter().map(|job| job.size).collect::<Vec<_>>();
     for confirmed in [true, false] {
-        let (mut start, mut arriving) = EarlyStart::new();
-        let confirm = start.confirmation();
-        start.send(&engine, job(1)).unwrap();
-        start.send(&engine, job(2)).unwrap();
-        assert!(arriving.first().now_or_never().is_none());
-        if confirmed {
-            confirm();
-            assert_eq!(arriving.first().now_or_never().unwrap().0.size, 1);
-        } else {
-            drop(confirm);
-            assert!(arriving.first().now_or_never().is_none());
+        // The plan goes on, or is whole, or is for an object.
+        for (ends, prefix) in [(false, true), (true, true), (true, false)] {
+            let case = format!("{confirmed} {ends} {prefix}");
+            let (mut start, arriving) = EarlyStart::new();
+            let mut arriving = Some(arriving);
+            let confirm = start.confirmation();
+            start.send(&engine, job(1)).unwrap();
+            start.send(&engine, job(2)).unwrap();
+            let confirm = confirmed.then(confirm);
+            let planning = async {
+                if !ends {
+                    std::future::pending::<()>().await;
+                }
+                Ok(DownloadPlan {
+                    jobs: vec![job(3).0],
+                    start: prefix.then_some(start),
+                    ..DownloadPlan::default()
+                })
+            };
+            let begun = engine.begin(pin!(planning), &mut arriving).now_or_never();
+            let begun = begun.map(|begun| {
+                let (whole, plan) = begun.unwrap();
+                (whole, sizes(&plan))
+            });
+            let expected = match (ends, prefix) {
+                (false, _) => confirm.map(|()| (false, vec![1, 2])),
+                (true, true) => Some((true, vec![3, 1, 2])),
+                (true, false) => Some((true, vec![3])),
+            };
+            assert_eq!(begun, expected, "{case}");
         }
-        assert_eq!(arriving.more().count(), usize::from(confirmed));
     }
 }
