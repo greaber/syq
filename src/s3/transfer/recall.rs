@@ -111,16 +111,19 @@ impl Engine {
         keys.sort_unstable();
         let requests = self
             .destination_listing_concurrency()
+            .min(self.tuning.request_limit())
             .clamp(1, client::LISTING_REQUESTS);
-        let most = keys.len().div_ceil(requests).clamp(SMALL_PAGE, PAGE);
-        let store = Pages {
-            most,
-            store: listing::S3 {
-                client: self.client.clone(),
-                bucket: self.options.bucket.as_str().into(),
-                divides: false,
-            },
+        let store = listing::S3 {
+            client: self.client.clone(),
+            bucket: self.options.bucket.as_str().into(),
+            divides: false,
         };
+        let most = match store.slash_only() {
+            // Read one page after another.
+            true => PAGE,
+            false => page_size(keys.len(), requests),
+        };
+        let store = Pages { store, most };
         let stop = &self.cancelled;
         let Err(error) = read(&store, prefix, &keys, seen, (most, requests, stop)).await else {
             return Ok(true);
@@ -168,12 +171,16 @@ impl Engine {
         plan.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         unchanged
     }
-    pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
+    /// The most objects at once, where the user set one.
+    pub(super) fn object_limit(&self) -> Option<usize> {
         let transfer = &self.args.transfer;
         let fixed = transfer.tuning_options.and_then(|t| t.s3_object_workers);
         let limits = transfer.resource_limits.as_ref();
         let most = limits.and_then(|limits| limits.s3_object_workers);
-        let objects = [fixed, most].into_iter().flatten().fold(CHECKS, usize::min);
+        fixed.into_iter().chain(most).min()
+    }
+    pub(super) async fn settle_unchanged(self: &Arc<Self>, sources: Vec<Source>) -> Result<()> {
+        let objects = self.object_limit().map_or(CHECKS, |most| most.min(CHECKS));
         let workers = Concurrency {
             objects,
             ready: usize::MAX,
@@ -280,6 +287,13 @@ impl Store for Pages {
             .request(prefix, delimiter, token, start_after, self.most as i32)
             .await
     }
+}
+
+/// How many keys to ask for on each page so that `requests` pages with room for
+/// others hold `keys` expected ones, where that makes a sensible page.
+fn page_size(keys: usize, requests: usize) -> usize {
+    let expected = keys.div_ceil(requests);
+    (expected * ROOM).div_ceil(ROOM - 1).clamp(SMALL_PAGE, PAGE)
 }
 
 /// Read the pages under `prefix` that would show `keys`, which are sorted,

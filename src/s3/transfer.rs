@@ -861,10 +861,16 @@ impl Engine {
                         Ok(())
                     }
                 });
-                // Changed files need not wait for the others to be opened.
-                let (settled, copied) = tokio::join!(self.settle_unchanged(unchanged), copied);
-                settled?;
-                copied?;
+                let settled = self.settle_unchanged(unchanged);
+                if self.object_limit().is_some() {
+                    settled.await?;
+                    copied.await?;
+                } else {
+                    // Changed files need not wait for the others to be opened.
+                    let (settled, copied) = tokio::join!(settled, copied);
+                    settled?;
+                    copied?;
+                }
             }
             self.progress.finish_transfer();
             if !self.args.copy_policy.prune_before {

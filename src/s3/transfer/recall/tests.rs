@@ -146,3 +146,20 @@ async fn a_directory_bucket_is_listed_once_from_its_start() {
     service.keys.reverse();
     assert_eq!(found(&mut service, few).await, (0, 1));
 }
+
+#[test]
+fn pages_are_small_while_they_all_run_at_once() {
+    for (keys, requests, most, pages) in [
+        (100, 32, 250, 1),
+        (2000, 32, 250, 9),
+        (8000, 32, 264, 32),
+        (20_000, 32, 658, 32),
+        (100_000, 32, 1000, 106),
+        (2000, 1, 1000, 3),
+    ] {
+        let size = page_size(keys, requests);
+        let room = size / ROOM;
+        let read = (keys - room).div_ceil(size - room);
+        assert_eq!((size, read), (most, pages), "{keys} {requests}");
+    }
+}

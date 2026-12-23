@@ -24,6 +24,9 @@ struct State {
     /// The service's clock, which only the test moves.
     clock: AtomicI64,
     log: Mutex<Vec<String>>,
+    /// Requests being answered now, and the most there were at once.
+    active: AtomicUsize,
+    most: AtomicUsize,
     /// List keys in the opposite of byte order.
     reversed: bool,
     /// Refuse a listing that starts after a key.
@@ -98,6 +101,33 @@ fn answer(mut socket: TcpStream, state: &State) {
     if method == "PUT" {
         socket.read_exact(&mut body).unwrap();
     }
+    let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+    state.most.fetch_max(active, Ordering::Relaxed);
+    // Long enough for others to arrive.
+    if query.contains_key("list-type") {
+        thread::sleep(Duration::from_millis(5));
+    }
+    respond(
+        &mut socket,
+        state,
+        (method, target),
+        &headers,
+        &query,
+        key,
+        body,
+    );
+    state.active.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn respond(
+    socket: &mut TcpStream,
+    state: &State,
+    (method, target): (&str, &str),
+    headers: &BTreeMap<String, String>,
+    query: &BTreeMap<String, String>,
+    key: String,
+    body: Vec<u8>,
+) {
     let now = state.clock.load(Ordering::Relaxed);
     // Without a clock, objects are from its start and responses have no date.
     let (now, date) = match now {
@@ -129,7 +159,7 @@ fn answer(mut socket: TcpStream, state: &State) {
             let mut after = text("start-after");
             if !after.is_empty() && state.from_start_only.load(Ordering::Relaxed) {
                 let text = b"<Error><Code>InvalidArgument</Code></Error>";
-                return reply(&mut socket, 400, &[date], text, false);
+                return reply(socket, 400, &[date], text, false);
             }
             if state.reversed {
                 keys.reverse();
@@ -173,7 +203,7 @@ fn answer(mut socket: TcpStream, state: &State) {
             let text = format!(
                 "<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{out}</ListBucketResult>"
             );
-            reply(&mut socket, 200, &[date], text.as_bytes(), false);
+            reply(socket, 200, &[date], text.as_bytes(), false);
         }
         "COPY" => {
             let object = objects.get_mut(&key).unwrap();
@@ -183,7 +213,7 @@ fn answer(mut socket: TcpStream, state: &State) {
                 "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
                 object.etag()
             );
-            reply(&mut socket, 200, &[date], text.as_bytes(), false);
+            reply(socket, 200, &[date], text.as_bytes(), false);
         }
         "PUT" => {
             let object = Stored {
@@ -193,11 +223,11 @@ fn answer(mut socket: TcpStream, state: &State) {
             };
             let etag = object.etag();
             objects.insert(key, object);
-            reply(&mut socket, 200, &[date, ("ETag".into(), etag)], b"", false);
+            reply(socket, 200, &[date, ("ETag".into(), etag)], b"", false);
         }
         "HEAD" | "GET" => {
             let Some(object) = objects.get(&key).cloned() else {
-                return reply(&mut socket, 404, &[date], b"", method == "HEAD");
+                return reply(socket, 404, &[date], b"", method == "HEAD");
             };
             let size = object.bytes.len();
             let range = headers.get("range").map(|range| {
@@ -218,7 +248,7 @@ fn answer(mut socket: TcpStream, state: &State) {
             }
             let status = if range.is_some() { 206 } else { 200 };
             let body = &object.bytes[range.unwrap_or(0..size)];
-            reply(&mut socket, status, &fields, body, method == "HEAD");
+            reply(socket, status, &fields, body, method == "HEAD");
         }
         _ => panic!("unexpected {method} {target}"),
     }
@@ -235,6 +265,8 @@ impl Store {
             objects: Mutex::default(),
             clock: START.into(),
             log: Mutex::default(),
+            active: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
             reversed,
             from_start_only: AtomicBool::new(false),
         });
@@ -587,6 +619,16 @@ fn an_impossible_worker_count_is_refused_before_pruning() {
         .unwrap()
         .iter()
         .any(|asked| asked.starts_with("POST")));
+}
+
+#[test]
+fn a_request_limit_holds_for_the_first_listing_too() {
+    let store = uploaded(1000);
+    for option in ["--resource-limits", "--performance-tuning"] {
+        store.state.most.store(0, Ordering::Relaxed);
+        only_lists(&store.upload(&[option, "s3-requests=1"]));
+        assert_eq!(store.state.most.load(Ordering::Relaxed), 1, "{option}");
+    }
 }
 
 /// Without a `Date`, nothing tells how old an object is.
