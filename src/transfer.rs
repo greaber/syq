@@ -2405,8 +2405,7 @@ fn attempt_small_copy(
             return Ok(SmallCopy::Declined);
         }
         Response::SmallCopyRefused(error) => {
-            let error = endpoint_error(error).context("create destination directory");
-            return Err(with_failure_hint(opts, error));
+            return Err(endpoint_error(error).context("create destination directory"));
         }
         Response::EndpointError(error) => {
             if debug() {

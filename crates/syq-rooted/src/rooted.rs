@@ -1621,7 +1621,7 @@ impl Root {
     /// `create_directory` and its missing parents, and open that very
     /// directory.
     pub fn create_open_directory(&self, path: &RelativePath, mode: u32) -> Result<File> {
-        let parent = self.resolve_parent_creating(path, mode)?;
+        let parent = self.resolve_parent_creating_with(path, &mut |_| mode, true)?;
         let create = || -> Result<File> {
             parent.create_directory(mode)?;
             let directory = open_directory_at(parent.directory(), parent.leaf.as_bytes())?;
@@ -1646,7 +1646,8 @@ impl Root {
         path: &RelativePath,
         mode_for: &mut dyn FnMut(&[u8]) -> u32,
     ) -> Result<()> {
-        self.resolve_parent_creating_with(path, mode_for).map(drop)
+        self.resolve_parent_creating_with(path, mode_for, false)
+            .map(drop)
     }
 
     /// Keep the parent opened while creating missing ancestors so the caller
@@ -1656,13 +1657,15 @@ impl Root {
         path: &RelativePath,
         mode: u32,
     ) -> Result<ResolvedParent<'_>> {
-        self.resolve_parent_creating_with(path, &mut |_| mode)
+        self.resolve_parent_creating_with(path, &mut |_| mode, false)
     }
 
+    /// With `check`, each directory created here must be the one opened.
     fn resolve_parent_creating_with(
         &self,
         path: &RelativePath,
         mode_for: &mut dyn FnMut(&[u8]) -> u32,
+        check: bool,
     ) -> Result<ResolvedParent<'_>> {
         let (parents, leaf) = path.leaf()?;
         if parents.is_empty() {
@@ -1718,7 +1721,7 @@ impl Root {
             }
             let child = open_directory_at(&directory, component.as_bytes())
                 .with_context(|| format!("open created confined parent for {}", path.label()))?;
-            if created {
+            if created && check {
                 check_created_directory(&directory, &child)
                     .with_context(|| format!("create confined parent for {}", path.label()))?;
             }
@@ -4450,12 +4453,13 @@ pub fn with_new_file<T>(directory: &File, read: impl FnOnce(&File) -> T) -> io::
     )?;
     let created = file.metadata()?;
     let value = read(&file);
-    // Closed first, so that a network filesystem need not keep it under
-    // another name; then only the file created is removed.
+    // Only the file created is removed. Some network filesystems number a
+    // file anew once nobody has it open, and others keep an open one under
+    // another name.
+    let same = metadata_at(directory.as_raw_fd(), &name)
+        .is_ok_and(|named| (named.dev, named.ino) == (created.dev(), created.ino()));
     drop(file);
-    if metadata_at(directory.as_raw_fd(), &name)
-        .is_ok_and(|named| (named.dev, named.ino) == (created.dev(), created.ino()))
-    {
+    if same {
         let _ = retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) });
     }
     Ok(value)

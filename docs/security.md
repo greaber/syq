@@ -39,10 +39,10 @@ In particular:
   through the directory it already opened or refuses to traverse the link. It
   does not write into the link's target.
 - **A new destination is swapped.** When a local copy, or one over your own SSH
-  login, creates the directory that `--into` names, it checks that the one it
-  then opens shows the same owner as what it creates. If another account's
-  directory took its place in between, the copy stops. This needs a filesystem
-  that shows who owns what.
+  login, creates the directory that `--into` names, it checks who owns the one
+  it then opens. If that is another account, the copy stops. On a network drive
+  syq knows only the owner that the drive shows, and goes on if that does not
+  settle it.
 - **An entry changes during removal.** If a file selected for removal becomes
   a symlink, removing it leaves the link's target alone. If it becomes a
   directory, syq does not delete that directory's contents.
@@ -127,7 +127,7 @@ entries in a directory can swap in a new entry between syq's check and its
 removal, so syq removes the new entry instead, and publishing a copied file
 can replace another writer's new file. Syq never follows a swapped-in symlink,
 but a concurrent writer's changes can be lost. A directory inside the
-destination that is swapped for another one receives what is copied there
+destination that is swapped for another one can receive what is copied there
 afterwards. If this matters, copy into a destination other processes cannot
 modify.
 
