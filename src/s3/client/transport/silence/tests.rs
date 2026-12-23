@@ -49,9 +49,9 @@ const SYSTEMS: [Asks; 4] = [
 struct Fake(Arc<Mutex<State>>);
 struct State {
     tells: bool,
-    /// Whether everything heard brings something to read.
+    /// How many answers there were, and whether the last one brings something to read.
+    answers: u32,
     brings: bool,
-    unread: bool,
     heard: Instant,
     asked: u32,
     /// After how many looks without a sign of life the system ends it.
@@ -83,7 +83,7 @@ impl Read for Fake {
         _: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
         let mut state = self.state();
-        if std::mem::take(&mut state.unread) {
+        if std::mem::take(&mut state.brings) {
             return Poll::Ready(Ok(()));
         }
         if state.heard.elapsed() < state.patience * LOOK {
@@ -102,8 +102,10 @@ enum Network {
     Silent,
     /// The same, and every try to connect fails at once.
     Down,
-    /// Old connections hear nothing, and for some new ones, a packet gets lost.
-    Crowded,
+    /// Of the addresses of the service, one is gone, with the connections to it.
+    Partly,
+    /// The same with all but one of four.
+    Mostly,
 }
 /// A service, how many connections there were, and how often one was tried only to see if
 /// that works.
@@ -127,13 +129,14 @@ impl Service {
         self.network.lock().unwrap()
     }
     fn connect(&self, system: Asks) -> Listening<Fake> {
-        self.connect_to(system, false)
+        self.connect_to(system, u32::MAX)
     }
-    fn connect_to(&self, system: Asks, brings: bool) -> Listening<Fake> {
+    /// One of so `many` answers brings something to read.
+    fn connect_to(&self, system: Asks, many: u32) -> Listening<Fake> {
         let connection = Fake(Arc::new(Mutex::new(State {
             tells: system.tells,
-            brings,
-            unread: false,
+            answers: 0,
+            brings: false,
             heard: Instant::now(),
             asked: 0,
             patience: PATIENCE,
@@ -155,7 +158,8 @@ impl Service {
                     if *service.network() == Network::Works {
                         let mut state = connection.state();
                         (state.heard, state.asked) = (Instant::now(), 0);
-                        state.unread = state.brings;
+                        state.answers += 1;
+                        state.brings = state.answers % many == 0;
                         pause = system.first;
                     }
                 }
@@ -170,12 +174,9 @@ impl Service {
                     Network::Works | Network::Changed => true,
                     Network::Silent => std::future::pending().await,
                     Network::Down => false,
-                    Network::Crowded => {
-                        if tried % u64::from(MADE) == 0 {
-                            sleep(AT_ONCE.mul_f64(1.1)).await;
-                        }
-                        true
-                    }
+                    Network::Partly if tried % 2 == 0 => true,
+                    Network::Mostly if tried % 4 == 0 => true,
+                    Network::Partly | Network::Mostly => std::future::pending().await,
                 }
             }) as Pin<Box<_>>
         };
@@ -201,22 +202,32 @@ async fn ends(mut connection: Listening<Fake>) {
 #[tokio::test(start_paused = true)]
 async fn a_dead_connection_ends() {
     for system in SYSTEMS {
-        let service = Service::new();
-        let mut waiting = tokio::spawn(ends(service.connect(system)));
-        assert!(timeout(LONG, &mut waiting).await.is_err(), "{system:?}");
-        // An answer that is on its way at a look is no reason to try new ones.
-        assert!(!system.tells || service.tried.load(Relaxed) == 0);
+        // It says something about once a minute, or never.
+        for many in [
+            MINUTE.as_millis() / (system.first.as_millis() + 3000),
+            1 << 20,
+        ] {
+            let case = format!("{system:?} {many}");
+            let service = Service::new();
+            let connection = service.connect_to(system, many as u32);
+            // Nobody looks at it while it is busy.
+            sleep(LONG / 2).await;
+            let mut waiting = tokio::spawn(ends(connection));
+            assert!(timeout(LONG, &mut waiting).await.is_err(), "{case}");
+            // An answer that is on its way at a look is no reason to try new ones.
+            assert!(!system.tells || service.tried.load(Relaxed) == 0);
 
-        *service.network() = Network::Changed;
-        let dead = Instant::now();
-        waiting.await.unwrap();
-        // Such a system may end it a look later.
-        let longest = MINUTE + if system.tells { LOOK } else { 2 * LOOK };
-        let took = dead.elapsed();
-        assert!(
-            (MINUTE - LOOK..=longest).contains(&took),
-            "{system:?}: {took:?}"
-        );
+            *service.network() = Network::Changed;
+            let dead = Instant::now();
+            waiting.await.unwrap();
+            // Such a system may end it a look later.
+            let longest = MINUTE + if system.tells { LOOK } else { 2 * LOOK };
+            let took = dead.elapsed();
+            assert!(
+                (MINUTE - LOOK..=longest).contains(&took),
+                "{case}: {took:?}"
+            );
+        }
     }
 }
 
@@ -226,7 +237,7 @@ async fn a_dead_connection_ends() {
 async fn no_new_connections_are_tried_while_old_ones_move() {
     for system in SYSTEMS {
         let service = Service::new();
-        let moving = service.connect_to(system, true);
+        let moving = service.connect_to(system, 1);
         assert!(timeout(LONG, ends(moving)).await.is_err());
         assert_eq!(service.tried.load(Relaxed), 0, "{system:?}");
     }
@@ -275,7 +286,7 @@ async fn connections_wait_for_the_network() {
                 // The system asks after at most as long as it had asked in vain.
                 let asks = system.longest.min(away) + 2 * LOOK;
                 let late = if system.tells { LOOK } else { 2 * LOOK };
-                assert!(took <= asks.max(MADE * LOOK) + late, "{case}: {took:?}");
+                assert!(took <= asks.max(4 * LOOK) + late, "{case}: {took:?}");
             }
         }
     }
@@ -298,7 +309,7 @@ async fn a_connection_has_its_minute() {
     let waiting = tokio::spawn(ends(service.connect(SYSTEMS[0])));
     // By now, the dead one has been asked twice in vain.
     sleep(420 * SECOND).await;
-    assert!(service.tried.load(Relaxed) > u64::from(MADE));
+    assert!(service.tried.load(Relaxed) > 4);
     *service.network() = Network::Changed;
     let silent = Instant::now();
     waiting.await.unwrap();
@@ -325,17 +336,44 @@ async fn one_missing_answer_means_nothing() {
     }
 }
 
-/// Where even new connections are not always made at once, silence can also mean that the
-/// path is crowded.
+/// It is enough if some new connections work, but not if most do not.
 #[tokio::test(start_paused = true)]
-async fn connections_wait_on_a_crowded_path() {
+async fn one_of_several_servers_can_be_gone() {
     for system in SYSTEMS {
-        let service = Service::new();
-        let waiting = service.connect(system);
-        *service.network() = Network::Crowded;
-        assert!(timeout(LONG, ends(waiting)).await.is_err(), "{system:?}");
-        assert!(service.tried.load(Relaxed) > 50);
+        for (network, works) in [(Network::Partly, true), (Network::Mostly, false)] {
+            let service = Service::new();
+            let mut waiting = tokio::spawn(ends(service.connect(system)));
+            *service.network() = network;
+            let ended = timeout(2 * MINUTE, &mut waiting).await.is_ok();
+            assert_eq!(ended, works, "{system:?} {network:?}");
+        }
     }
+}
+
+/// Where some connections hear nothing for a while and then go on, others may do so for
+/// longer.
+#[tokio::test(start_paused = true)]
+async fn connections_wait_longer_on_a_crowded_path() {
+    let [system, ..] = SYSTEMS;
+    let service = Service::new();
+    let mut waiting = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        waiting.spawn(ends(service.connect(system)));
+        sleep(1300 * SECOND / 1000).await;
+    }
+    for silent in [30, 80, 200] {
+        *service.network() = Network::Changed;
+        let ended = timeout(silent * SECOND, waiting.join_next()).await;
+        assert!(ended.is_err(), "{silent}");
+        *service.network() = Network::Works;
+        // Until all have been asked again.
+        assert!(timeout(4 * MINUTE, waiting.join_next()).await.is_err());
+    }
+    *service.network() = Network::Changed;
+    let dead = Instant::now();
+    waiting.join_next().await.unwrap().unwrap();
+    let longer = 200 * SECOND * LONGER..=(200 + 120 + 20) * SECOND * LONGER;
+    assert!(longer.contains(&dead.elapsed()), "{:?}", dead.elapsed());
 }
 
 async fn connected() -> (TokioIo<TcpStream>, std::net::TcpStream) {
@@ -349,6 +387,16 @@ async fn connected() -> (TokioIo<TcpStream>, std::net::TcpStream) {
     let stream = tower_service::Service::call(&mut tcp, uri.parse().unwrap());
     (stream.await.unwrap(), listener.accept().unwrap().0)
 }
+/// Wait until this many questions are without an answer.
+#[cfg(target_os = "linux")]
+async fn until(stream: &TokioIo<TcpStream>, asked: std::ops::RangeInclusive<u32>) {
+    let wait = async {
+        while !asked.contains(&stream.asked(Duration::ZERO).unwrap()) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(20 * SECOND, wait).await.unwrap();
+}
 /// As long as the other end is there, it need not say anything.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -359,31 +407,22 @@ async fn linux_tells_how_often_it_asked_in_vain() {
     }
     for part in [false, true] {
         let (stream, mut other_end) = connected().await;
-        let asked = |lately| stream.asked(lately).unwrap();
-        let until = |what: fn(u32) -> bool| async move {
-            let wait = async {
-                while !what(asked(Duration::ZERO)) {
-                    sleep(Duration::from_millis(5)).await;
-                }
-            };
-            timeout(20 * SECOND, wait).await.unwrap();
-        };
         // An answer may take a moment.
         for _ in 0..3 {
             sleep(SECOND).await;
-            until(|asked| asked == 0).await;
+            until(&stream, 0..=0).await;
         }
         crate::test_support::drop_all(&other_end);
         if part {
             stream.inner().try_write(b"part").unwrap();
         }
-        until(|asked| asked >= 3).await;
-        assert!(asked(SECOND) >= 3);
-        assert_eq!(asked(MINUTE), 0);
+        until(&stream, 3..=5).await;
+        assert!(stream.asked(SECOND).unwrap() >= 3);
+        assert_eq!(stream.asked(MINUTE), Some(0));
         // What the other end says is heard, even if it does not hear anything itself.
         std::io::Write::write_all(&mut other_end, b"answer").unwrap();
         stream.inner().readable().await.unwrap();
-        assert_eq!(asked(SECOND), 0);
+        assert_eq!(stream.asked(SECOND), Some(0));
         assert!(stream.ends(true) && !stream.ends(false));
     }
 }

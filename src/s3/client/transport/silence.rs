@@ -9,8 +9,8 @@
 //! however long the service takes. So a connection ends if nothing was heard on it for a
 //! minute although it was asked, while new ones can be made.
 //!
-//! On a very crowded path, answers can be missing for that long, too. But then new
-//! connections often take several tries. So a few in a row must be made at once.
+//! On a very crowded path, answers can be missing for that long, too. But there, shorter
+//! silences come and go before. So it must also last much longer than any of them.
 //!
 //! After an outage, it can take two more minutes until the system asks again. So it must
 //! also have done that in vain since new ones can be made.
@@ -37,10 +37,8 @@ use tokio::{
 const LOOK: Duration = Duration::from_secs(10);
 /// A connection can end once nothing was heard on it for this many looks, a minute.
 const SILENCE: u32 = 6;
-/// So many new ones must have been made in a row by then, one between two looks.
-const MADE: u32 = 4;
-/// Each within this time. A system sends the first packet again after a second.
-const AT_ONCE: Duration = Duration::from_secs(1);
+/// And for so many times as long as others heard nothing before they went on.
+const LONGER: u32 = 3;
 /// The system itself ends a connection after this many questions for a sign of life in
 /// vain, a quarter of an hour. Linux goes on for as long with what it has to send.
 const PATIENCE: u32 = 90;
@@ -60,10 +58,11 @@ pub(super) struct Reach {
 }
 #[derive(Debug, Default)]
 struct Known {
-    /// How many could be made at once since one could not.
-    made: u32,
-    /// When one was last begun, only to see that.
+    /// When one was last made, and when one was last begun, only to see if that works.
+    made: Option<Instant>,
     tried: Option<Instant>,
+    /// The longest time for which nothing was heard on one that then went on.
+    longest: Duration,
 }
 impl Default for Reach {
     fn default() -> Self {
@@ -184,37 +183,40 @@ impl<S: System> Listening<S> {
         let moved = std::mem::take(&mut self.moved);
         // If the system does not tell, it may have asked in vain since the last look.
         let perhaps = if moved { 0 } else { self.asked + 1 };
-        let asked = self.stream.asked(lately).unwrap_or(perhaps);
+        let told = self.stream.asked(lately);
+        let asked = told.unwrap_or(perhaps);
         let asked_then = std::mem::replace(&mut self.asked, asked);
+        let silent = now - self.heard;
+        let mut known = self.reach.known();
         if asked == 0 {
             self.heard = now;
+            // If there was no look for long, or the system does not tell, it may have
+            // heard something all the time.
+            if told.is_some() && lately < 2 * look {
+                known.longest = known.longest.max(silent);
+            }
         }
         if asked < 2 {
             // The answer may just take a moment.
             self.asked_before = None;
             return false;
         }
-        let mut known = self.reach.known();
-        let works = known.made > 0;
+        // One of several addresses can be gone. So one failed try means nothing.
+        let works = known.made.is_some_and(|made| now - made < 5 * look / 2);
         self.asked_before = works.then(|| self.asked_before.unwrap_or(asked));
-        let made = known.made;
         // One is tried at a time, for all connections together.
         if known.tried.is_none_or(|tried| now - tried >= look) {
             known.tried = Some(now);
             let (reach, another) = (self.reach.clone(), (self.another)());
             tokio::spawn(async move {
-                let made = tokio::time::timeout(AT_ONCE, another).await;
-                let mut known = reach.known();
-                known.made = if made.unwrap_or(false) {
-                    known.made + 1
-                } else {
-                    0
-                };
+                if let Ok(true) = tokio::time::timeout(look, another).await {
+                    reach.known().made = Some(Instant::now());
+                }
             });
         }
         // The last question may just have been asked.
         let in_vain = self.asked_before.is_some_and(|before| asked_then > before);
-        in_vain && made >= MADE && now - self.heard >= SILENCE * look
+        in_vain && silent >= (SILENCE * look).max(LONGER * known.longest)
     }
     /// Wait if `done` is not.
     fn or_wait<T>(
