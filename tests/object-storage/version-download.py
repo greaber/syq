@@ -32,10 +32,24 @@ class Source(Handler):
             return self.reply(302, headers={'Location': '/loop'})
         if name == '/get-only' and self.command == 'HEAD':
             return self.reply(403)
+        if name == '/get-only-unsized':
+            return self.reply(403, b'forbidden') if self.command == 'HEAD' else self.unsized(PAYLOAD)
+        if name == '/unsized-down':
+            return self.reply(503) if self.command == 'HEAD' else self.unsized(PAYLOAD[:4])
+        if name == '/unsized-stuck':
+            if self.command == 'HEAD':
+                self.server.release.wait(30)
+                return self.reply(503)
+            return self.unsized(PAYLOAD)
+        if name in ('/unsized-longer', '/unsized-empty', '/unsized-changed'):
+            # HEAD disagrees with what GET sends until it closes.
+            tag, length = {'/unsized-longer': ('one', 4), '/unsized-empty': ('one', 0),
+                           '/unsized-changed': ('two', len(PAYLOAD))}[name]
+            if self.command == 'HEAD':
+                return self.reply(200, headers={**headers, 'ETag': f'"{tag}"'}, length=length)
+            return self.unsized(PAYLOAD, {**headers, 'ETag': '"one"', 'Accept-Ranges': 'bytes'})
         if name == '/unsized' and self.command == 'HEAD':
             return self.unsized(b'')
-        if name == '/changed' and self.command == 'GET':
-            return self.reply(412)
         if name == '/start':
             return self.reply(307, headers={'Location': '/plain'})
         if name == '/fragments':
@@ -51,6 +65,8 @@ class Source(Handler):
             return self.unsized(PAYLOAD[:-2])
         if name == '/split' and self.command == 'HEAD':
             return self.reply(302, headers={'Location': '/head-only'})
+        if name == '/split':
+            return self.unsized(PAYLOAD)
         if name == '/head-only':
             return self.reply(200, headers={'ETag': '"other"'}, length=999)
         if name == '/slow' and self.command == 'GET':
@@ -118,9 +134,11 @@ class Source(Handler):
                 'x-amz-restore': 'ongoing-request="false", expiry-date="Sun, 13 Sep 2020 00:00:00 GMT"'})
         return self.reply(404)
 
-    def unsized(self, data):
+    def unsized(self, data, headers=None):
         """Send `data` delimited only by closing the connection."""
         self.send_response(200)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -173,12 +191,15 @@ def check(binary, directory, server, case):
         refused = cp(url.replace('://', '://user:do-not-print@') + '/plain?private=123',
                      '--as', target, error='embedded credentials')
         assert 'do-not-print' not in refused.stderr and 'private=123' not in refused.stderr
+        count = len(server.requests)
         cp(url + '/start', '--as', target)
         assert target.read_bytes() == PAYLOAD and int(target.stat().st_mtime) == 1_600_000_000
-        assert server.requests[-1][2]['If-Match'] == '"archive"'
+        assert [method for method, _, _ in server.requests[count:]] == ['GET', 'GET']
         cp(url + '/get-only', '--into', 'downloads')
         assert (directory / 'downloads' / 'get-only').read_bytes() == PAYLOAD
-        cp(url + '/changed', '--as', target, error='source changed')
+        # The length of an error page is not that of the file.
+        cp(url + '/get-only-unsized', '--into', 'downloads')
+        assert (directory / 'downloads' / 'get-only-unsized').read_bytes() == PAYLOAD
         target.write_bytes(b'keep this file')
         cp(url + '/truncated', '--as', target, error='HTTP download')
         assert target.read_bytes() == b'keep this file'
@@ -192,23 +213,27 @@ def check(binary, directory, server, case):
         target.write_bytes(b'keep this file')
         cp(url + '/no-validator', '--as', target, error='length differs')
         assert target.read_bytes() == b'keep this file'
-        # Different redirect fragments name the same resource for validators and length.
+        for name, error in (('down', 'returned 503'), ('longer', 'length differs'), ('empty', 'length differs'), ('changed', 'source changed')):
+            cp(f'{url}/unsized-{name}', '--as', target, error=error)
+            assert target.read_bytes() == b'keep this file'
+            # One that serves a single request at a time is done with GET first.
+            assert [method for method, _, _ in server.requests[-2:]] == ['GET', 'HEAD']
+        # Different redirect fragments name the same resource for the length.
         cp(url + '/fragments', '--as', target, error='length differs')
-        assert server.requests[-1][2]['If-Match'] == '"archive"'
         assert target.read_bytes() == b'keep this file'
-        # GET starts at the named URL; HEAD's other resource does not apply.
+        # HEAD leads to another resource, so its length does not apply.
         count = len(server.requests)
         cp(url + '/split', '--as', target)
         assert target.read_bytes() == PAYLOAD
-        gets = [(path.path, headers) for method, path, headers in server.requests[count:] if method == 'GET']
-        assert [path for path, _ in gets] == ['/split'] and 'If-Match' not in gets[0][1], gets
+        assert [(method, path.path) for method, path, _ in server.requests[count:]] == [
+            ('GET', '/split'), ('HEAD', '/split'), ('HEAD', '/head-only')]
         # Replacing a set-ID file never publishes a set-ID download.
         target.chmod(0o6755)
         assert target.stat().st_mode & 0o4000
         cp(url + '/plain', '--as', target)
         assert target.read_bytes() == PAYLOAD and target.stat().st_mode & 0o7777 == 0o755
         assert not list(directory.glob('.*syq-tmp*'))
-        interrupt(binary, env, directory, url)
+        interrupt(binary, env, directory, url, server)
     else:
         source = ['--from', 's3://bucket', '--s3-version-id', VERSION]
         cp(*source, KEY, '--as', target)
@@ -275,20 +300,23 @@ def check(binary, directory, server, case):
         assert (directory / 'thawed').read_bytes() == PAYLOAD
 
 
-def interrupt(binary, env, directory, url):
-    """A signal during the body removes the private stage."""
+def interrupt(binary, env, directory, url, server):
+    """A signal during the body, or the check after it, removes the private stage."""
     signals = [signal.SIGTERM]
     # An inherited ignored SIGINT stays ignored in syq too.
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
         signals.append(signal.SIGINT)
-    for number in signals:
+    for number, name in [*((number, '/slow') for number in signals), (signal.SIGTERM, '/unsized-stuck')]:
         target = directory / f'interrupted-{number}'
-        process = subprocess.Popen([binary, 'cp', url + '/slow', '--as', target], env=env, cwd=directory,
+        process = subprocess.Popen([binary, 'cp', url + name, '--as', target], env=env, cwd=directory,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         try:
             deadline = time.monotonic() + 10
             while not list(directory.glob(f'.{target.name}*syq-tmp*')):
                 assert process.poll() is None and time.monotonic() < deadline, 'no download stage appeared'
+                time.sleep(0.02)
+            while name == '/unsized-stuck' and server.requests[-1][0] != 'HEAD':
+                assert process.poll() is None and time.monotonic() < deadline, 'no check of the length'
                 time.sleep(0.02)
             process.send_signal(number)
             _, stderr = process.communicate(timeout=10)

@@ -254,6 +254,10 @@ pub trait Conn: Send {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         None
     }
+    /// Have the next `ReadSmallBatch` stop at the first file that ends this
+    /// long after it began. Its reply then holds the files read by then. Only
+    /// a local connection, which reads while the request is sent, does this.
+    fn limit_small_read(&mut self, _limit: Option<std::time::Duration>) {}
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
     /// Start a short run of unfiltered scans. The caller must scan these

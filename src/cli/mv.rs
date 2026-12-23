@@ -293,6 +293,15 @@ pub(crate) fn removal_arguments(request: &Request) -> Vec<OsString> {
         &ids,
     ));
     if let Some(service) = removal_service(request) {
+        // The removal looks its sources up side by side, so it needs the
+        // copy's limit as well.
+        let transfer = &request.copy.transfer;
+        let fixed = transfer.tuning_options.and_then(|t| t.s3_requests);
+        let ceiling = transfer.resource_limits.as_ref();
+        let ceiling = ceiling.and_then(|limits| limits.s3_requests);
+        if let Some(requests) = fixed.or(ceiling) {
+            forwarded.push(OsString::from(format!("--move-requests={requests}")));
+        }
         let (piped, _) = removal_headers(&service);
         forwarded.extend(
             piped
@@ -442,6 +451,46 @@ mod tests {
         assert!(
             to_bucket_default.contains(&"--auth-from=ssh".to_owned()),
             "{to_bucket_default:?}"
+        );
+    }
+
+    /// The removal sends no more S3 requests at once than the copy may.
+    #[test]
+    fn the_removal_keeps_to_the_copys_request_limit() {
+        let from_bucket = [
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "logs",
+            "--into",
+            "moved",
+        ];
+        let limit = |options: &[&str]| {
+            let arguments = removal(&[&from_bucket, options].concat());
+            let mut limits = arguments.into_iter().filter(|a| a.contains("requests"));
+            let limit = limits.next();
+            assert_eq!(limits.next(), None);
+            limit
+        };
+        assert_eq!(limit(&[]), None);
+        for option in ["--performance-tuning", "--resource-limits"] {
+            assert_eq!(
+                limit(&[option, "s3-requests=3"]).as_deref(),
+                Some("--move-requests=3"),
+                "{option}"
+            );
+            let mut arguments = vec!["rm".into(), "--on=s3://bucket".into(), "key".into()];
+            arguments.extend(limit(&[option, "s3-requests=3"]).map(OsString::from));
+            let removal = Args::parse_args(&arguments).unwrap();
+            let limit = crate::deletion::Concurrency::s3(&removal);
+            assert_eq!((limit.maximum, limit.automatic), (3, true), "{option}");
+        }
+        let arguments = ["tree", "--to", "s3://bucket", "--into", "moved"];
+        let limits = ["--resource-limits", "s3-requests=3"];
+        let to_bucket = removal(&[&arguments[..], &limits].concat());
+        assert!(
+            !to_bucket.iter().any(|a| a.contains("requests")),
+            "{to_bucket:?}"
         );
     }
 

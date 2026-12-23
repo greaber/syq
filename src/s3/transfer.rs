@@ -3104,6 +3104,7 @@ impl Engine {
                     matcher: matcher.as_ref(),
                     retain_times: self.args.selection.expressions.uses_source_s3_time(),
                     slots: None,
+                    requests: None,
                     first,
                     seen: self.seen.get().map(Arc::as_ref),
                 },
