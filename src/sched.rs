@@ -1781,7 +1781,7 @@ impl Sched {
     }
 
     fn is_large_job(&self, idx: usize) -> bool {
-        let limit = self.small_file_limit.load(Relaxed);
+        let limit = self.mixed_small_limit.load(Acquire);
         if limit == u64::MAX {
             return false;
         }
@@ -1791,6 +1791,7 @@ impl Sched {
 
     fn mark_large_work(&self, g: &mut Inner, limit: u64) {
         self.mixed_small_limit.fetch_min(limit, Release);
+        self.clear_batch_start();
         g.small_only_since = None;
         g.mixed_slow_reads = None;
         self.has_mixed_slow_reads.store(false, Release);

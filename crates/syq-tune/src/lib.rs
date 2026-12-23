@@ -2294,6 +2294,24 @@ pub fn run_with_interval<S: WorkSource>(
             }
         }
 
+        if first_files.is_some() && sched.slow_reads().is_none() {
+            first_files = None;
+            policy.first_files = false;
+            if policy.n != active {
+                policy.cancel_unapplied();
+            } else if let State::Explore { from, .. } = policy.state {
+                policy.set_candidate(from);
+                policy.state = State::Hold;
+            }
+            if matches!(policy.state, State::Initial) {
+                next_search = Some(Duration::ZERO);
+            } else {
+                policy.local_discovery = false;
+                next_search = Some(first_files::next_search(gate.since(policy_start)));
+            }
+            observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
+        }
+
         // A same-machine single-file copy starts with one cheap kernel copy
         // probe. If the receiver reports a partial or unsupported kernel
         // offload, skip the measurement ramp and restore the ordinary local
@@ -2496,8 +2514,7 @@ pub fn run_with_interval<S: WorkSource>(
             // The last trial failed, or was cancelled.
             let settled =
                 |policy: &Policy| matches!(policy.state, State::Hold) && policy.n == active;
-            let interrupted = sched.slow_reads().is_none();
-            let mut over = settled(&policy) || interrupted;
+            let mut over = settled(&policy);
             if over {
             } else if !gate.measurement_ready(active) {
                 // Parked workers finish their reads and still slow down others.
@@ -2536,25 +2553,10 @@ pub fn run_with_interval<S: WorkSource>(
                 over |= settled(&policy);
             }
             if over {
-                if !settled(&policy) {
-                    if policy.n != active {
-                        policy.cancel_unapplied();
-                    } else if let State::Explore { from, .. } = policy.state {
-                        if interrupted {
-                            policy.set_candidate(from);
-                        }
-                        policy.state = State::Hold;
-                    }
-                    apply_now = policy.n != active;
-                }
                 first_files = None;
                 policy.first_files = false;
-                if interrupted && matches!(policy.state, State::Initial) {
-                    next_search = Some(Duration::ZERO);
-                } else {
-                    policy.local_discovery = false;
-                    next_search = Some(first_files::next_search(gate.since(policy_start)));
-                }
+                policy.local_discovery = false;
+                next_search = Some(first_files::next_search(gate.since(policy_start)));
                 observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
             }
             continue;

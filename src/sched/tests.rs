@@ -1556,6 +1556,7 @@ fn mixed_slow_reads_handle_requeue_growth_and_small_per_file_work() {
     let sched = Arc::new(Sched::new(64, 128));
     sched.set_small_file_limit(4 << 20);
     sched.read_in_portions(true);
+    sched.set_batch_start(32);
     let grew = sched.push_file(test_job(b"grew", 4096));
     let small = sched.push_file(test_job(b"small", 4096));
     sched.scan_done();
@@ -1570,6 +1571,9 @@ fn mixed_slow_reads_handle_requeue_growth_and_small_per_file_work() {
     sched.jobs.lock().unwrap()[grew].entry.size = 8 << 20;
     sched.requeue_probed(grew);
     assert_eq!(sched.slow_reads(), None);
+    // Source growth also clears any pending all-small startup restoration.
+    assert_eq!(sched.batch_start.load(Relaxed), 0);
+    assert_eq!(sched.take_batch_start(4), 0);
 
     // Finish the first large-work interval and record a mixed slow read.
     let Item::File(large_again) = sched.next() else {
