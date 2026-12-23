@@ -317,8 +317,8 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
     for (each, varies, go_on) in [
         (fits - fits / 10, 0, ALL as usize),
         (fits + fits / 10, 0, FEW),
-        (Duration::ZERO, 20, ALL as usize),
-        (2 * fits, 20, FEW),
+        (Duration::ZERO, 100, ALL as usize),
+        (2 * fits, 100, FEW),
     ] {
         let kept = 10 * round;
         let usual = Ahead::default();
