@@ -111,6 +111,8 @@ mod stages;
 pub(crate) mod vouch;
 #[cfg(target_os = "linux")]
 mod writeback;
+#[cfg(target_os = "linux")]
+pub(crate) use writeback::{check_written, on_local_disk, page_size, write_out};
 
 pub(crate) use apply::*;
 pub(crate) use entry::*;
