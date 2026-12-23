@@ -5974,7 +5974,8 @@ impl Planner<'_> {
                 &mut source_paths,
                 times,
             )?;
-            if !enter && walk.walk.entries.is_empty() {
+            let complete = !enter || walk.warnings.is_empty();
+            if complete && walk.walk.entries.is_empty() {
                 // Only candidates need them, and no more will come.
                 walk.walk.unmatched = Default::default();
             }

@@ -267,6 +267,69 @@ fn read(source: Option<RegisteredPath>, length: u32) -> Request {
     }
 }
 
+/// So it is for a restricted receiver: each scan is held to the grant.
+#[test]
+fn a_restricted_receiver_checks_each_of_several_scans() {
+    let dir = crate::test_support::tempdir().unwrap();
+    for path in ["target/one", "target/two", "outside"] {
+        fs::create_dir_all(dir.path().join(path)).unwrap();
+        fs::write(dir.path().join(path).join("file"), b"data").unwrap();
+    }
+    let authority = crate::restricted::tests::time_preserving_test_authority(dir.path());
+    let checker = Checker::Destination(Arc::new(authority));
+    let (client, server) = UnixStream::pair().unwrap();
+    let thread = std::thread::spawn(move || {
+        let session = checker.connection_session();
+        let result = serve(
+            server.try_clone().unwrap(),
+            server,
+            ServeSession {
+                over_ssh: true,
+                checker: Some(checker.clone()),
+                ..ServeSession::new(session.clone())
+            },
+        );
+        checker.end_connection(&session, true);
+        result
+    });
+    let mut control = Channel::new(client, thread);
+    let hello = control.request(Request::Hello {
+        compress: true,
+        debug: false,
+        token: Vec::new(),
+        role: ConnectionRole::Control,
+    });
+    assert!(matches!(hello, Response::HelloOk { .. }));
+    let path = |name: &str| dir.path().join(name).as_os_str().as_bytes().to_vec();
+    // How many entries are given and scans completed, and whether one is refused.
+    let mut answers = |names: &[&str]| {
+        let request = Request::Scans {
+            roots: names.iter().map(|name| (path(name), None)).collect(),
+            ignore: Vec::new(),
+            report_ignored: true,
+        };
+        control.writer.write_msg(&request).unwrap();
+        let (mut entries, mut done, mut refused) = (0, 0, false);
+        while done < names.len() && !refused {
+            match control.reader.read_msg().unwrap() {
+                Response::ScanBatch(batch) => entries += batch.len(),
+                Response::ScanDone => done += 1,
+                Response::Err(_) => refused = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        // Nothing of those after a refusal follows.
+        let paths = vec![path("target/one")];
+        let next = control.request(Request::PruneLookup { paths });
+        assert!(matches!(next, Response::Stats(found) if found[0].is_some()));
+        (entries, done, refused)
+    };
+    assert_eq!(answers(&["target/one", "target/two"]), (4, 2, false));
+    let some = ["target/one", "outside", "target/two"];
+    assert_eq!(answers(&some), (2, 1, true));
+    control.shutdown();
+}
+
 /// Several scans in one request are each held to what one alone is, and the
 /// first that fails ends them.
 #[test]
@@ -295,13 +358,17 @@ fn several_scans_are_answered_in_turn_until_one_fails() {
     let mut approved = SourceServer::new(policy.clone());
     let registered = approved.register(registration(&policy));
     let exact = registered[0].selection.clone();
-    let request = scans(vec![exact.clone(), exact.join(b"extra").unwrap()], &[]);
+    let beneath = exact.join(b"extra").unwrap();
+    let request = scans(vec![exact.clone(), beneath, exact.clone()], &[]);
     assert!(request.control_only());
     assert!(!request.allowed_on_source_worker());
     assert_eq!(sizes(approved.control.request(request)), [(vec![], 4)]);
     let next = |control: &mut Channel| control.reader.read_msg::<Response>().unwrap();
     assert!(matches!(next(&mut approved.control), Response::ScanDone));
     assert!(matches!(next(&mut approved.control), Response::Err(_)));
+    let request = scans(vec![exact], &[]);
+    assert_eq!(sizes(approved.control.request(request)), [(vec![], 4)]);
+    assert!(matches!(next(&mut approved.control), Response::ScanDone));
     approved.control.shutdown();
 
     let (client, server) = UnixStream::pair().unwrap();

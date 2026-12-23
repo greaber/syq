@@ -22,7 +22,6 @@ use std::fs::File;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -88,9 +87,9 @@ const SAMPLE: usize = 4;
 /// What a walk wants to know of each directory.
 #[derive(Clone)]
 pub(crate) struct Reading {
-    /// Where each start is found: beneath a directory in a root. There is one
-    /// for every start, or one for all.
-    pub bases: Vec<(Arc<Root>, PathBytes)>,
+    /// Where each start is found: beneath a directory in a root, on this
+    /// device. There is one for every start, or one for all.
+    pub bases: Vec<(Arc<Root>, PathBytes, u64)>,
     pub ignore: Option<Arc<Gitignore>>,
     /// Give the paths of ignored entries, not only their number.
     pub report_ignored: bool,
@@ -293,7 +292,7 @@ impl Reading {
         self.order.path(&directory.place)
     }
 
-    fn base(&self, directory: &Directory) -> &(Arc<Root>, PathBytes) {
+    fn base(&self, directory: &Directory) -> &(Arc<Root>, PathBytes, u64) {
         let mut number = [0; START];
         number.copy_from_slice(&directory.place[..START]);
         let number = u32::from_be_bytes(number) as usize;
@@ -307,7 +306,7 @@ impl Reading {
     /// Open a directory, which must be the one that was seen.
     pub fn open(&self, directory: &Directory) -> Result<Arc<File>> {
         let path = self.path(directory);
-        let (root, base) = self.base(directory);
+        let (root, base, _) = self.base(directory);
         if let Some(parent) = directory.parent.upgrade() {
             let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(&path);
             let seen = directory.seen;
@@ -326,15 +325,15 @@ impl Reading {
     /// about once.
     fn starts_on_network(&self) -> bool {
         let mut devices = HashSet::new();
-        self.bases.iter().any(|(root, base)| {
-            if base.is_empty() {
-                return devices.insert(root.identity().dev) && root.on_network_file_system();
+        self.bases.iter().any(|(root, base, device)| {
+            if !devices.insert(device) {
+                return false;
+            }
+            if *device == root.identity().dev {
+                return root.on_network_file_system();
             }
             let start = RelativePath::new(base).and_then(|path| root.open_directory(&path));
-            start.is_ok_and(|start| {
-                let device = start.metadata().map_or(0, |metadata| metadata.dev());
-                devices.insert(device) && crate::fsops::on_network_file_system(&start, device)
-            })
+            start.is_ok_and(|start| crate::fsops::on_network_file_system(&start, *device))
         })
     }
 
@@ -1424,9 +1423,15 @@ mod tests {
         reader
     }
 
+    fn base(root: &Path, path: &[u8]) -> (Arc<Root>, PathBytes, u64) {
+        let root = Arc::new(Root::open(root).unwrap());
+        let start = root.metadata(&RelativePath::new(path).unwrap()).unwrap();
+        (root, path.to_vec(), start.dev)
+    }
+
     fn reading(root: &Path) -> Reading {
         Reading {
-            bases: vec![(Arc::new(Root::open(root).unwrap()), Vec::new())],
+            bases: vec![base(root, b"")],
             ignore: None,
             report_ignored: false,
             link_targets: true,
@@ -1618,14 +1623,14 @@ mod tests {
         for path in ["x/one/in/file", "y/two/in/other"] {
             fs::create_dir_all(directory.path().join(path)).unwrap();
         }
-        let root = |path: &str| Arc::new(Root::open(&directory.path().join(path)).unwrap());
+        let base = |root: &str, path: &[u8]| base(&directory.path().join(root), path);
         let reading = Reading {
-            bases: vec![(root("x"), b"one".to_vec()), (root("y/two"), Vec::new())],
+            bases: vec![base("x", b"one"), base("y/two", b"")],
             ..reading(directory.path())
         };
         for threads in [0, 2] {
             let mut reader = reader(reading.clone(), threads, Duration::ZERO);
-            let starts = reading.bases.iter().map(|(root, base)| {
+            let starts = reading.bases.iter().map(|(root, base, _)| {
                 let base = RelativePath::new(base).unwrap();
                 reader.start(b"", root.metadata(&base).unwrap())
             });
@@ -2134,20 +2139,23 @@ mod tests {
         let Ok(other) = tempfile::Builder::new().tempdir_in("/dev/shm") else {
             return;
         };
-        let device = |path: &Path| fs::metadata(path).unwrap().dev();
-        if device(here.path()) == device(other.path()) {
+        let (here, other) = (here.path(), other.path());
+        if base(here, b"").2 == base(other, b"").2 {
             return;
         }
-        let base = |path: &Path| (Arc::new(Root::open(path).unwrap()), Vec::new());
-        for network in [None, Some(here.path()), Some(other.path())] {
-            let bases = [here.path(), here.path(), other.path(), other.path()].map(base);
-            let on_it = |root: &Root| Some(root.identity().dev) == network.map(device);
-            for (root, _) in bases.iter().filter(|(root, _)| on_it(root)) {
+        fs::create_dir(other.join("in")).unwrap();
+        for network in [None, Some(here), Some(other)] {
+            let last = base(other, b"");
+            // This is on the device of its root, which is asked instead.
+            let beneath = (last.0.clone(), b"in".to_vec(), last.2);
+            let bases = [base(here, b""), base(here, b""), beneath, last];
+            let network = network.map(|root| base(root, b"").2);
+            for (root, ..) in bases.iter().filter(|(.., on)| Some(*on) == network) {
                 root.assume_network_file_system_for_test();
             }
             let reading = Reading {
                 bases: bases.into(),
-                ..reading(here.path())
+                ..reading(here)
             };
             assert_eq!(reading.starts_on_network(), network.is_some());
         }

@@ -1822,7 +1822,8 @@ impl Conn for RemoteConn {
         };
         roots.truncate(roots.iter().take_while(fits).count());
         // Avoid adding a wait for setup replies.
-        if roots.len() < 2 || !self.deferred.pending.is_empty() {
+        let settled = self.deferred.pending.is_empty() && self.deferred.failed.is_none();
+        if roots.len() < 2 || !settled {
             return Ok(());
         }
         self.send(Request::Scans {

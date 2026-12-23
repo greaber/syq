@@ -624,7 +624,11 @@ impl<W: Sink> Walk<'_, W> {
             );
         }
         let reading = Reading {
-            bases: vec![(selection.root.clone(), selection.relative.clone())],
+            bases: vec![(
+                selection.root.clone(),
+                selection.relative.clone(),
+                metadata.dev,
+            )],
             ignore: self.ignore.clone(),
             report_ignored: false,
             link_targets: self.read_link_targets,

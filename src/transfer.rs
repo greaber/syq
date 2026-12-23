@@ -6564,7 +6564,9 @@ fn run_transfer(
         }
     }
     let roots = source_roots.get().expect("source roots registered");
-    let named = srcs.len() > 1
+    let scans_sources = args.files_from.is_none() && args.mapping.input.is_none();
+    let named = scans_sources
+        && srcs.len() > 1
         && srcs.iter().all(|src| {
             !src.is_remote()
                 || read_ahead
@@ -6588,8 +6590,7 @@ fn run_transfer(
         let queued = src_ctl.queue_scans(sources.collect(), (&opts.ignore, false));
         scan_err = queued.err();
     }
-    let scans_sources =
-        scan_err.is_none() && args.files_from.is_none() && args.mapping.input.is_none();
+    let scans_sources = scans_sources && scan_err.is_none();
     for (source_index, src) in srcs.iter().filter(|_| scans_sources).enumerate() {
         st.active_source = Some(roots[source_index].selection.clone());
         let src_root = src.path.clone();

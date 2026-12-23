@@ -1222,9 +1222,18 @@ fn connections_share_opened_sources_while_the_session_is_open() {
     assert!(connect(&roots[1..]).is_err());
     // Those that have them keep them.
     let named = (Vec::new(), Some(roots[1].selection.clone()));
-    assert!(worker
-        .named_roots(vec![named], (&[], false), Default::default())
-        .is_ok());
+    let named = worker.named_roots(vec![named], (&[], false), Default::default());
+    let mut found = Vec::new();
+    let mut sink = |batch| {
+        found.extend(batch);
+        Ok(())
+    };
+    let mut warn = |warning: crate::proto::ScanWarning| panic!("{warning}");
+    let scan = named
+        .unwrap()
+        .scan_next(&mut sink, None, &mut |_| Ok(()), &mut warn);
+    scan.unwrap();
+    assert_eq!(found.len(), 1);
 }
 
 #[cfg(target_os = "macos")]

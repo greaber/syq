@@ -737,8 +737,14 @@ impl Scans {
         (batches, rounds): (Batching, Rounds),
         ahead: bool,
     ) -> Result<Self> {
+        // A scan starts on one device.
+        let device = |index: usize| Some(scans.get(index)?.first()?.1.dev);
+        let bases = bases.into_iter().enumerate().map(|(index, (root, base))| {
+            let device = device(index).unwrap_or(root.identity().dev);
+            (root, base, device)
+        });
         let reading = Reading {
-            bases,
+            bases: bases.collect(),
             ignore: build_ignore(ignore)?.map(Arc::new),
             report_ignored,
             link_targets: true,
@@ -1456,7 +1462,7 @@ mod tests {
         .unwrap();
         let reader = Reader::for_scan(
             Reading {
-                bases: vec![(Arc::new(Root::open(temp.path()).unwrap()), Vec::new())],
+                bases: vec![(Arc::new(Root::open(temp.path()).unwrap()), Vec::new(), 0)],
                 ignore: matcher.map(Arc::new),
                 report_ignored: true,
                 link_targets: true,

@@ -1080,6 +1080,20 @@ pub(crate) fn return_tcp_addresses(listeners: &[TcpListener]) -> Vec<(String, u3
     })
 }
 
+/// The batches of a scan. That of a `source` in an ordinary session is compact
+/// if this end was found to have little memory.
+fn scan_batches(
+    source: bool,
+    capacity: Option<crate::resources::Capacity>,
+) -> crate::scan::Batching {
+    let little = capacity.is_some_and(crate::resources::Capacity::compact_scan);
+    if cfg!(target_os = "linux") && source && little {
+        crate::scan::Batching::Compact
+    } else {
+        crate::scan::Batching::Normal
+    }
+}
+
 /// What is left of a `Scans` request. It comes before the next request.
 struct PendingScans {
     roots: std::collections::VecDeque<crate::proto::ScanRoot>,
@@ -1423,16 +1437,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
     let mut scans: Option<PendingScans> = None;
-    // The batches of a source's scan.
-    let scan_batches = if cfg!(target_os = "linux")
-        && checker.is_none()
-        && source_permit.is_none()
-        && capacity.is_some_and(|c| c.compact_scan())
-    {
-        crate::scan::Batching::Compact
-    } else {
-        crate::scan::Batching::Normal
-    };
+    // A restricted session looks at nothing before it is authorized.
+    let ordinary = checker.is_none() && source_permit.is_none();
     loop {
         if std::mem::take(&mut w.refused) {
             scans = None;
@@ -1490,13 +1496,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&Response::Err("invalid scan batch".into()))?;
                 continue;
             }
-            let batches = match roots[0] {
-                (_, Some(_)) => scan_batches,
-                (_, None) => crate::scan::Batching::Normal,
-            };
+            let batches = scan_batches(ordinary && roots[0].1.is_some(), capacity);
             let left_out = (&*ignore, report_ignored);
-            // A restricted session looks at nothing before it is authorized.
-            let ordinary = checker.is_none() && source_permit.is_none();
             let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
             // What fails here fails again for the root it concerns.
             let named = named.and_then(Result::ok);
@@ -1922,10 +1923,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // writer borrow suffices.
                 let warns = std::cell::RefCell::new(Vec::new());
                 let wref = std::cell::RefCell::new((&mut w, Vec::new()));
-                let batches = match source_scan {
-                    Some(_) => scan_batches,
-                    None => crate::scan::Batching::Normal,
-                };
+                let batches = scan_batches(ordinary && source_scan.is_some(), capacity);
                 let mut sink = |mut batch: Vec<crate::proto::Entry>| {
                     if let Some(permit) = &source_permit {
                         permit.record_scan(

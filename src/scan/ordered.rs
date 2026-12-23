@@ -70,7 +70,7 @@ pub(crate) fn walk(
         return Ok(0);
     }
     let mut reader = Reader::new(Reading {
-        bases: vec![(source.root, source.relative)],
+        bases: vec![(source.root, source.relative, meta.dev)],
         ignore: build_ignore(patterns)?.map(Arc::new),
         report_ignored: false,
         link_targets: true,
