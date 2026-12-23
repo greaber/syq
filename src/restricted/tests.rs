@@ -16512,6 +16512,62 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         assert_eq!(fs::read(&path).unwrap(), left, "{case}");
     }
 
+    // Nor does the stage of a streamed patch hold a unit of both before the
+    // patch ends. It has a name that other connections can ask about.
+    {
+        let long: Vec<u8> = (0..32 * UNIT).map(|at| (at % 251 + 1) as u8).collect();
+        let (authority, mut ops, path) = fresh(false);
+        fs::write(&path, &long).unwrap();
+        let len = 18 * UNIT - 1;
+        let read = Request::HashExistingBatch {
+            block: UNIT as u64,
+            files: vec![existing_read(&path, len as u64)],
+            batch: 1,
+            check_only: false,
+        };
+        let proto::Response::ExistingHashes(existing) = call(&authority, &mut ops, read).unwrap()
+        else {
+            panic!("no hashes of existing files");
+        };
+        let existing = existing[0].as_ref().unwrap();
+        let mut reuse: Vec<_> = existing.hashes.iter().copied().map(Some).collect();
+        assert_eq!(reuse.len(), 17);
+        reuse.push(None);
+        let mut patch = small_patch(&path, len as u64, UNIT as u64, reuse, &[]);
+        patch.basis = existing.fingerprint;
+        let begin = Request::PatchBegin {
+            patch: Box::new(patch),
+            data_len: UNIT as u64 - 1,
+            compared_in: 1,
+        };
+        assert!(matches!(
+            call(&authority, &mut ops, begin).unwrap(),
+            proto::Response::Ok
+        ));
+        let data = vec![0; UNIT - 1];
+        let piece = Request::PatchData {
+            hash: crate::fsops::content_digest(&data),
+            data: data.clone().into(),
+        };
+        assert!(matches!(ops.handle(&piece), proto::Response::Ok));
+        let partial = format!(".{}.syq-tmp.", path.file_name().unwrap().to_str().unwrap());
+        let stage = fs::read_dir(&target)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&partial)
+            })
+            .expect("the patch has a stage");
+        // Pieces can wait in the receiver, so the unit may still be missing.
+        let held = fs::read(&stage).unwrap();
+        assert!(held[..17 * UNIT] == long[..17 * UNIT]);
+        assert!(held[17 * UNIT..].iter().all(|byte| *byte == 0));
+    }
+
     // Connections of one copy can disagree about a staged file's length. One
     // that knows a shorter one writes no end inside a unit that another has
     // since filled with old contents.

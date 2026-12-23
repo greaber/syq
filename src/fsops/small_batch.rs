@@ -1646,6 +1646,10 @@ impl FsOps {
     /// reused from its stage.
     fn seed_patch_stage(&self, source: &PatchSource<'_>, stage: &SmallStage) -> Result<bool> {
         let patch = source.patch;
+        if stage.cloned {
+            // It is the whole old file, before any new block is written.
+            shorten(&stage.file, patch.len)?;
+        }
         let unchanged =
             || -> Result<bool> { Ok(fingerprint(&source.old.metadata()?) == source.basis) };
         let lease = source.guard.as_ref().and_then(Guard::intact_lease);
@@ -1685,7 +1689,8 @@ impl FsOps {
     /// cloned where the filesystem can, or else copied with
     /// copy_file_range, keeping the file's holes. A stage taking a copy of
     /// a dense file is allocated first, as a partial seeded from one is.
-    /// Try a clone up to the new length, rounded to 64 KiB for alignment.
+    /// Try a clone up to the new length, or as much of it as is whole units
+    /// (`reusable_len`), which also aligns it.
     /// On a paced device, copy only reused blocks after a refused clone.
     /// Leave other whole-file copies intact, including NFS server offload.
     /// With `check`, read back each chunk while it is still in cache.
@@ -1698,11 +1703,7 @@ impl FsOps {
         #[cfg(target_os = "linux")]
         {
             let patch = source.patch;
-            let reusable = patch
-                .len
-                .div_ceil(MIN_HASH_BLOCK_BYTES)
-                .saturating_mul(MIN_HASH_BLOCK_BYTES);
-            let len = source.basis.len.min(reusable);
+            let len = reusable_len(source.basis.len, patch.len);
             let target = self.writeback_target(stage);
             // Preserve a whole-file offload on NFS. The copy still accounts
             // for writes if it needs the client's buffered path instead.

@@ -1204,6 +1204,17 @@ pub struct Preparation {
 pub use syq_proto::payload::SparseExtent;
 
 /// Validate sparse extents against their declared logical length `len`.
+/// Whether the gaps between and around `extents`, in a range of `len` bytes,
+/// start and end where pages do, as those of filesystems do.
+pub(crate) fn gaps_are_pages(len: u64, extents: &[SparseExtent]) -> bool {
+    const PAGE: u64 = 4096;
+    extents.iter().all(|extent| {
+        let start = u64::from(extent.off);
+        let end = start + extent.data.len() as u64;
+        start.is_multiple_of(PAGE) && (end == len || end.is_multiple_of(PAGE))
+    })
+}
+
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {
     if u64::from(len) > MAX_READ_BYTES {
         return Err(io::Error::new(

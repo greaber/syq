@@ -3380,6 +3380,16 @@ impl FsOps {
             "sparse write offset overflow"
         );
         self.check_sparse_payload(len, extents, hash)?;
+        if self.whole_unit_writes && !crate::proto::gaps_are_pages(len, extents) {
+            // The gaps are cleared one by one. A sender that chose tiny ones
+            // would leave a few old bytes between its own meanwhile.
+            let mut data = vec![0; len as usize];
+            for extent in extents {
+                let start = extent.off as usize;
+                data[start..start + extent.data.len()].copy_from_slice(&extent.data);
+            }
+            return self.write_range_bytes(target, inplace, attempt, off, &data, false);
+        }
         let sparse = self.sparse;
         self.write_held_range(target, inplace, attempt, off, len, |file| {
             file.write_sparse_range_at(off, len, extents, sparse, inplace)

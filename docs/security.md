@@ -169,7 +169,8 @@ A hash does not contain the file's contents, but it lets the server check
 guesses. It can tell whether you have a file it knows, and it can find a short
 secret, such as a password in a small settings file, by trying many. The server
 also chooses the names of the files inside a directory it sends, so it can ask
-about any name in the directory you copy into. In a copy the server runs
+about any name in the directory you copy into, and it notices which files you
+don't fetch because you have them. In a copy the server runs
 itself, such as a signed copy between servers or one it sends to your laptop, it
 can also list the names, sizes, times, and other metadata there. That holds for
 dry runs and `--if-exists=keep` too.
@@ -180,9 +181,9 @@ To show the server nothing about your files, copy to a place that has none:
   An empty directory is as good, but look for hidden files too: an interrupted
   copy can leave a partial file named like `.FILENAME.syq-tmp.RANDOM`, which a
   later copy of the same file compares and resumes from.
-- **Or to an exact path where nothing exists,** with `--as-new PATH`, and with
-  no such partial file beside it. The server then learns nothing about the other
-  files in that directory.
+- **Or to an exact path where nothing exists,** with `--as-new PATH`, in a
+  directory without such partial files. The server then learns nothing about the
+  other files there.
 
 A server that runs the copy itself can still see how much space is free on that
 disk.
