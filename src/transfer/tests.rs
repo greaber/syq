@@ -5191,6 +5191,41 @@ fn tcp_stats_distinguish_unavailable_fields_from_zero() {
 }
 
 #[test]
+fn connection_stats_tell_udp_from_tcp() {
+    let udp = TcpPairStats {
+        label: "host".into(),
+        local: Some(TcpSocketStats {
+            congestion_control: Some(TcpSocketStats::UDP.into()),
+            bytes_sent: Some(1_000_000),
+            bytes_retransmitted: Some(10_000),
+            segments_sent: Some(1_000),
+            retransmissions: Some(10),
+            rtt_us: Some(41_000),
+            min_rtt_us: Some(40_000),
+            ..TcpSocketStats::default()
+        }),
+        peer: None,
+    };
+    let output = format_connection_stats(std::slice::from_ref(&udp), false);
+    assert_eq!(
+        output,
+        "\n  udp connection lifetimes sampled: 1 (1 ends)\
+         \n  udp packets sent again: 10 (1.000% of sent), 10,000 (1.000% of sent) bytes\
+         \n  udp RTT: current average 41.00 ms, minimum 40.00 ms"
+    );
+    // A copy that went on over TCP reports both.
+    let tcp = TcpPairStats {
+        label: "host".into(),
+        local: Some(TcpSocketStats::default()),
+        peer: None,
+    };
+    let output = format_connection_stats(&[udp, tcp.clone()], false);
+    assert!(output.contains("udp connection lifetimes sampled: 1 "));
+    assert!(output.contains("tcp connection lifetimes sampled: 1 "));
+    assert!(!format_connection_stats(&[tcp], false).contains("udp"));
+}
+
+#[test]
 fn large_small_file_batches_bound_long_path_frames_and_preserve_every_file() {
     struct CheckedConn {
         entries: Arc<std::collections::HashMap<PathBytes, Entry>>,

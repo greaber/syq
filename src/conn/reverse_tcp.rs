@@ -52,6 +52,7 @@ impl RemoteSpec {
                 result.map(|candidates| ProbedRoutes {
                     candidates,
                     unanswered_after: None,
+                    udp: None,
                 })
             })
             .map_err(crate::resources::allocation_error)
@@ -86,14 +87,13 @@ impl RemoteSpec {
         let label = format!("{} (reverse tcp {})", self.label(), stream.peer_addr()?);
         let transport = Transport {
             records: Some((Some(Cipher::new(&key, 0, 1)), Some(Cipher::new(&key, 0, 2)))),
-            tcp_socket: Some(Arc::new(stream.try_clone()?)),
+            data_socket: Some(stream.try_clone()?.into()),
             named_socket: Some(channel),
             ..Transport::new(stream.try_clone()?, stream, label, pacing.cloned())
         };
         self.open(transport, compress, role, |conn| {
             let conn = conn?;
-            conn.tcp_socket.as_ref().unwrap().set_read_timeout(None)?;
-            conn.tcp_socket.as_ref().unwrap().set_write_timeout(None)?;
+            conn.data_socket.as_ref().unwrap().end_handshake()?;
             Ok(conn)
         })
     }
