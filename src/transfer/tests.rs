@@ -11461,10 +11461,10 @@ fn learned_local_updates_start_at_most_one_worker_per_group() {
 }
 
 #[test]
-fn small_local_updates_start_no_more_learned_workers_than_they_have_work_for() {
+fn small_local_plans_start_no_more_learned_workers_than_they_have_work_for() {
     let usual = tune::start_local();
     let start = |workers, files, bytes| {
-        start_rule(workers, false).learned_small_update(files, bytes, 8 << 20)
+        start_rule(workers, false).learned_for_small_plan(files, bytes, 8 << 20)
     };
     assert_eq!(start(256, 4, 4 * 4096), usual);
     assert_eq!(start(256, 100, 100 * 4096), 100);

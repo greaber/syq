@@ -209,11 +209,13 @@ impl StartRule {
         )
     }
 
-    /// Workers for a same-machine update that is planned completely before any
-    /// start. An earlier copy can have taught far more than so few files can
-    /// use, and even a worker without a file or a range has to connect.
-    fn learned_small_update(&self, files: usize, bytes: u64, min_split: u64) -> usize {
-        let pieces = files.saturating_add((bytes / min_split) as usize);
+    /// The most workers for a same-machine copy that is planned completely
+    /// before any start. An earlier copy can have taught far more than so few
+    /// files can use, and even a worker without a file or a range has to
+    /// connect.
+    fn learned_for_small_plan(&self, files: usize, bytes: u64, min_split: u64) -> usize {
+        let ranges = usize::try_from(bytes / min_split).unwrap_or(usize::MAX);
+        let pieces = files.saturating_add(ranges);
         self.workers.min(pieces.max(tune::start_local()))
     }
 }
@@ -6952,12 +6954,15 @@ fn run_transfer(
                             jobs.len() == 1
                         };
                     let rule = start_rule(connections.get());
-                    let mut initial = if multiplex_small_files {
-                        rule.batched(file_jobs, file_bytes)
-                    } else if learned_start.get() && opts.same_host {
-                        rule.learned_small_update(file_jobs, file_bytes, sched.min_split)
+                    let most = if learned_start.get() && opts.same_host {
+                        rule.learned_for_small_plan(file_jobs, file_bytes, sched.min_split)
                     } else {
                         connections.get()
+                    };
+                    let mut initial = if multiplex_small_files {
+                        rule.batched(file_jobs, file_bytes)
+                    } else {
+                        most
                     };
                     if autotune
                         && fresh_destination
@@ -7100,7 +7105,7 @@ fn run_transfer(
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {
-                        sched.arm_direct_fallback(connections.get());
+                        sched.arm_direct_fallback(most);
                         initial = 1;
                     }
                     spawn_workers(

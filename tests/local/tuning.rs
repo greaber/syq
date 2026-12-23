@@ -2295,6 +2295,7 @@ fn tuning_history_infers_start_from_measurements_and_honors_explicit_controls() 
     assert!(event["data"]["hint"].is_null(), "{event}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_small_update_starts_only_the_learned_workers_that_it_has_files_for() {
     let t = Tmp::new();
@@ -2306,6 +2307,8 @@ fn a_small_update_starts_only_the_learned_workers_that_it_has_files_for() {
     let copy = || {
         let mut command = history_command(&t);
         command.args(["cp", "--srcs-in", &t.s("source"), "--into", &t.s("copy")]);
+        // However little memory this machine has.
+        command.env("SYQ_TEST_FULL_SSH_CAPACITY", "1");
         assert_output_ok(&command.arg("--no-progress").run().unwrap());
     };
     write_all(0);
@@ -2335,8 +2338,7 @@ fn a_small_update_starts_only_the_learned_workers_that_it_has_files_for() {
         );
         db.query_row(&query, [], |row| row.get(0)).unwrap()
     };
-    let learned = workers("starting_count");
-    assert!(learned > 100, "{learned}");
+    assert_eq!(workers("starting_count"), 256);
     assert_eq!(workers("workers_start"), 100);
 }
 

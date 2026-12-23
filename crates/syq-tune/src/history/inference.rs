@@ -628,15 +628,20 @@ struct Search {
 }
 
 impl Search {
-    /// Whether it says anything about the next start. Small copies begin with
-    /// fewer workers than usual. If more did not pay then, a pause can be the
-    /// reason, or files so large that a few workers fill the bandwidth. So two
-    /// larger counts have to fail, and one has to be clearly slower.
+    /// Whether it says anything about the next start.
     fn counts(&self, usual: usize) -> bool {
-        let slower = |&rate: &f64| rate < crate::first_files::LOSS * self.rate;
-        self.workers >= usual
-            || self.down
-            || self.rejected.len() > 1 && self.rejected.values().any(slower)
+        self.workers >= usual || self.down || self.crowded()
+    }
+
+    /// Whether storage serves only so few requests at once. Small copies begin
+    /// with fewer workers than usual. If more did not pay then, a pause can be
+    /// the reason, or files so large that a few workers fill the bandwidth. On
+    /// crowded storage every larger count is slower, and the largest clearly.
+    fn crowded(&self) -> bool {
+        let mut shares = self.rejected.values().map(|rate| rate / self.rate);
+        let (fewest, most) = (shares.next(), shares.next_back());
+        fewest.is_some_and(|share| share < 1.0 - crate::NEAR_BEST_TOLERANCE)
+            && most.is_some_and(|share| share < crate::first_files::LOSS)
     }
 }
 
@@ -1756,13 +1761,15 @@ mod tests {
         }
         // Storage that serves only a few at once is slower with more.
         for (tried, expected) in [
-            (&[(4, 100.), (-16, 60.), (-8, 95.)][..], Some(4)),
+            (&[(4, 100.), (-16, 60.), (-8, 85.)][..], Some(4)),
             (&[(2, 100.), (-16, 60.), (4, 130.), (-8, 100.)], Some(4)),
             (&[(4, 100.), (-16, 80.), (-8, 85.)], None),
-            // Once can be a pause.
+            // Once can be a pause, while more were as fast.
             (&[(4, 100.), (-16, 10.)], None),
+            (&[(4, 100.), (-16, 10.), (-8, 100.)], None),
             (&[(4, 100.), (-16, 10.), (8, 190.)], None),
             (&[(4, 100.), (-16, 10.), (8, 190.), (-16, 100.)], None),
+            (&[(5, 100.), (-16, 10.), (10, 190.), (-20, 190.)], None),
             (&[(16, 100.), (-32, 10.), (-8, 50.)], None),
         ] {
             assert_eq!(taught(&[scored(tried)]), expected, "{tried:?}");

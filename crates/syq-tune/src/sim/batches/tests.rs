@@ -713,18 +713,32 @@ fn a_small_first_copy_teaches_that_storage_serves_few_requests() {
 
 #[test]
 fn a_first_copy_of_larger_files_does_not_slow_down_updates_of_small_ones() {
-    // A few workers fill the bandwidth, but only with these files.
-    for (megabytes, size) in [(5, 16), (8, 32), (10, 32), (11, 64), (30, 64)] {
+    // A few workers fill the bandwidth, but only with these files. Storage can
+    // also pause while the copy tries 16 workers.
+    let pause = vec![(100_000, 400_000)];
+    for (megabytes, size, files, stalls) in [
+        (5, 16, 300, vec![]),
+        (8, 32, 300, vec![]),
+        (10, 32, 300, vec![]),
+        (11, 64, 300, vec![]),
+        (30, 64, 300, vec![]),
+        (10, 32, 350, pause.clone()),
+        (10, 32, 600, pause.clone()),
+        (10, 32, 850, pause.clone()),
+        (10, 64, 300, pause),
+    ] {
         let larger = Spec {
             sizes: vec![size << 10],
-            read_us: 5_000,
+            read_us: if stalls.is_empty() { 5_000 } else { 20_000 },
             read_bps: megabytes << 20,
-            ..first_copy(300)
+            stalls,
+            ..first_copy(files)
         };
         let small = Spec {
             sizes: vec![1 << 10],
             new: false,
             files: 4096,
+            stalls: vec![],
             ..larger.clone()
         };
         let tmp = crate::test_support::tempdir().unwrap();
@@ -734,7 +748,7 @@ fn a_first_copy_of_larger_files_does_not_slow_down_updates_of_small_ones() {
         let next = run(&small, 1, 0, 256, Some(&path));
         assert!(
             next.elapsed_us <= alone.elapsed_us,
-            "{megabytes} MB/s, {size} KB: {:?}, {next:?}",
+            "{files} of {size} KB at {megabytes} MB/s: {:?}, {next:?}",
             first.path
         );
     }
