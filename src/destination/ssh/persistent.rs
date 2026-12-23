@@ -1209,10 +1209,6 @@ fn keeper(startup: Startup) -> Result<()> {
     for option in MASTER_SESSION_OPTIONS {
         master.args(["-o", *option]);
     }
-    master
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
     master.args(["--", &local.requested.host]);
     let record = Record {
         version: provider_state_version(&request.provider),
@@ -1221,19 +1217,37 @@ fn keeper(startup: Startup) -> Result<()> {
         endpoint: endpoint.clone(),
         control,
     };
-    // Default account masters keep their existing foreground PTY ownership.
-    // Scoped masters use OpenSSH's native active-channel-aware idle timer;
-    // ControlPersist forks after authentication, so cleanup uses its socket.
-    let _lifetime = if domain.is_default() {
-        Some(super::master_lifetime::attach(&mut master)?)
-    } else {
-        None
-    };
     let mut daemon = (!domain.is_default()).then(|| DaemonMaster {
         record: &record,
         active: true,
     });
-    let mut master = foreground::ForegroundChild::spawn(&mut master, &signals)?;
+    let connections = crate::ssh_connect::Connections::default();
+    let interrupted = || signals.received.load(Ordering::Acquire) != 0;
+    let ended = || {
+        interrupted() || session.cancelled() || !startup_open(&domain, &startup).unwrap_or(false)
+    };
+    let directory = foreground::offer_directory().ok();
+    let offered = directory.as_ref().and_then(|directory| {
+        connections.offer(&master, &[], Some(directory.path()), &interrupted)
+    });
+    if ended() {
+        bail!("persistent SSH authorization ended during connection setup");
+    }
+    let mut _lifetime = None;
+    let mut master = connections.start(offered, &mut master, &ended, |master| {
+        master
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Default account masters keep their existing foreground PTY ownership.
+        // Scoped masters use OpenSSH's native active-channel-aware idle timer;
+        // ControlPersist forks after authentication, so cleanup uses its socket.
+        if domain.is_default() {
+            _lifetime = Some(super::master_lifetime::attach(master)?);
+        }
+        foreground::ForegroundChild::spawn(master, &signals)
+    })?;
+    drop(directory);
     // Declared after the child so early returns stop prepared helpers before
     // dropping the foreground master (or the daemon guard below it).
     let mut pool = KeeperPool::new(&record.control);

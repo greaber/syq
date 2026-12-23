@@ -1,8 +1,12 @@
 # Keep connections open
 
 Persistence keeps SSH connections open between syq commands, so the next
-command to the same server starts without logging in again. It is off by
-default. To turn it on and connect to a server without copying files:
+command to the same server starts without logging in again. You don't need it
+for commands that follow each other closely, as in a loop: a command's
+connection [stays open for five seconds](security.md#after-a-command) anyway.
+
+Persistence is off by default. To turn it on and connect to a server without
+copying files:
 
 ```sh
 syq persist connect server

@@ -1,6 +1,7 @@
 //! `syq --server`: serve requests over stdin/stdout, and optionally over
 //! TCP data connections (see `crypto.rs`) when the client asks for them.
 
+use crate::conn::DataSocket;
 use crate::descriptor_broker::DescriptorSessionSlot;
 use crate::fsops::FsOps;
 use crate::proto::*;
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 mod interfaces;
+mod udp;
 use interfaces::{local_addrs, BoundFamilies};
 
 // A client can queue this many small scans without waiting for any
@@ -27,7 +29,7 @@ pub(crate) const REQUEST_QUEUE: usize = 4;
 struct RequestReader {
     rx: Option<std::sync::mpsc::Receiver<io::Result<crate::wire_budget::Budgeted<Request>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    tcp_socket: Option<TcpStream>,
+    data_socket: Option<DataSocket>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     /// Ends the reader's wait for decompression memory once the server is
     /// closing the connection.
@@ -37,7 +39,7 @@ struct RequestReader {
 impl RequestReader {
     fn spawn<R: Read + Send + 'static>(
         reader: FrameReader<R>,
-        tcp_socket: Option<TcpStream>,
+        data_socket: Option<DataSocket>,
         named_socket: Option<std::os::unix::net::UnixStream>,
         disconnected: Arc<std::sync::atomic::AtomicBool>,
         source_control: Option<Arc<crate::restricted::source::SourceAuthority>>,
@@ -45,7 +47,7 @@ impl RequestReader {
     ) -> std::io::Result<Self> {
         Self::spawn_charged(
             reader,
-            tcp_socket,
+            data_socket,
             named_socket,
             disconnected,
             source_control,
@@ -56,7 +58,7 @@ impl RequestReader {
 
     fn spawn_charged<R: Read + Send + 'static>(
         mut reader: FrameReader<R>,
-        tcp_socket: Option<TcpStream>,
+        data_socket: Option<DataSocket>,
         named_socket: Option<std::os::unix::net::UnixStream>,
         disconnected: Arc<std::sync::atomic::AtomicBool>,
         source_control: Option<Arc<crate::restricted::source::SourceAuthority>>,
@@ -69,17 +71,19 @@ impl RequestReader {
         // room stops waiting when the server closes the connection, or when
         // the peer of a TCP or socket connection hangs up.
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let peer: Option<std::os::fd::OwnedFd> = match (&tcp_socket, &named_socket) {
-            (Some(socket), _) => Some(socket.try_clone()?.into()),
-            (None, Some(socket)) => Some(socket.try_clone()?.into()),
-            (None, None) => None,
-        };
+        let peer = data_socket.clone();
+        let named_peer = named_socket
+            .as_ref()
+            .filter(|_| peer.is_none())
+            .map(|socket| socket.try_clone())
+            .transpose()?;
         let closing = closed.clone();
         reader.charge_expansion(crate::wire_budget::ExpansionCharge {
             budget,
             closed: Box::new(move || {
                 closing.load(std::sync::atomic::Ordering::Acquire)
-                    || peer
+                    || peer.as_ref().is_some_and(DataSocket::is_closed)
+                    || named_peer
                         .as_ref()
                         .is_some_and(crate::bwlimit::transport::socket_closed)
             }),
@@ -114,7 +118,7 @@ impl RequestReader {
         Ok(Self {
             rx: Some(rx),
             thread: Some(thread),
-            tcp_socket,
+            data_socket,
             named_socket,
             closed,
         })
@@ -130,9 +134,7 @@ impl RequestReader {
     }
 
     fn tcp_stats(&self) -> Option<TcpSocketStats> {
-        self.tcp_socket
-            .as_ref()
-            .and_then(crate::conn::tcp_socket_stats)
+        self.data_socket.as_ref().and_then(DataSocket::stats)
     }
 
     /// Process one-way limit updates before the next read. Return to the
@@ -170,12 +172,12 @@ impl Drop for RequestReader {
     fn drop(&mut self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
-        let joinable = self.tcp_socket.is_some() || self.named_socket.is_some();
+        let joinable = self.data_socket.is_some() || self.named_socket.is_some();
         if let Some(socket) = &self.named_socket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
-        if let Some(socket) = &self.tcp_socket {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
         }
         self.rx.take();
         // An ssh server process exits immediately after `serve`; joining its
@@ -277,7 +279,7 @@ struct ServeSession<'a> {
     expect_token: Option<Vec<u8>>,
     /// A TCP connection's id in its listener's replay set.
     connection_id: Option<&'a TcpConnectionId<'a>>,
-    tcp_socket: Option<TcpStream>,
+    data_socket: Option<DataSocket>,
     /// Defense-in-depth sandbox outcome to report once when the peer enables
     /// debug diagnostics in `Hello` without `SYQ_DEBUG` set on the receiver.
     sandbox_status: Option<crate::sandbox::SandboxStatus>,
@@ -300,7 +302,7 @@ impl ServeSession<'_> {
             over_ssh: false,
             expect_token: None,
             connection_id: None,
-            tcp_socket: None,
+            data_socket: None,
             sandbox_status: None,
             capacity: None,
         }
@@ -1058,7 +1060,7 @@ pub(crate) fn run_named_tcp(
         RecordWriter::new(stream.try_clone()?, Some(Cipher::new(key, 0, 2))),
         ServeSession {
             expect_token: Some(Vec::new()),
-            tcp_socket: Some(stream),
+            data_socket: Some(stream.into()),
             handshake_pending: Some(pending),
             named_socket: Some(channel),
             checker: Some(checker.clone()),
@@ -1080,6 +1082,44 @@ pub(crate) fn return_tcp_addresses(listeners: &[TcpListener]) -> Vec<(String, u3
     })
 }
 
+/// The batches of a scan. That of a `source` in an ordinary session is compact
+/// if this end was found to have little memory.
+fn scan_batches(
+    source: bool,
+    capacity: Option<crate::resources::Capacity>,
+) -> crate::scan::Batching {
+    let little = capacity.is_some_and(crate::resources::Capacity::compact_scan);
+    if cfg!(target_os = "linux") && source && little {
+        crate::scan::Batching::Compact
+    } else {
+        crate::scan::Batching::Normal
+    }
+}
+
+/// What is left of a `Scans` request. It comes before the next request.
+struct PendingScans {
+    roots: std::collections::VecDeque<crate::proto::ScanRoot>,
+    ignore: Vec<String>,
+    report_ignored: bool,
+    /// All of them, if threads may be reading ahead.
+    named: Option<crate::scan::NamedRoots>,
+    /// What the request takes of the connection's memory.
+    _hold: Option<crate::wire_budget::Hold>,
+}
+
+impl PendingScans {
+    fn next(&mut self) -> Option<Request> {
+        let (root, source) = self.roots.pop_front()?;
+        Some(Request::Scan {
+            root,
+            source,
+            follow_root: false,
+            ignore: self.ignore.clone(),
+            report_ignored: self.report_ignored,
+        })
+    }
+}
+
 /// Serve one connection. `over_ssh` connections may set up a TCP listener;
 /// TCP connections must present `expect_token` in their Hello.
 fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) -> Result<()> {
@@ -1095,7 +1135,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         over_ssh,
         expect_token,
         connection_id,
-        tcp_socket,
+        data_socket,
         sandbox_status,
         mut capacity,
     } = session;
@@ -1106,7 +1146,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         .cloned();
     // Worker connections handed over from SSH sessions are served as data
     // connections too, but do not arrive over TCP.
-    let over_tcp = tcp_socket.is_some();
+    let direct = match &data_socket {
+        Some(DataSocket::Tcp(_)) => " (tcp)",
+        Some(DataSocket::Udp(_)) => " (udp)",
+        None => "",
+    };
     let mut r = FrameReader::new(r);
     r.set_limit(MAX_HANDSHAKE_FRAME);
     let sending_budget = Arc::new(std::sync::OnceLock::new());
@@ -1233,7 +1277,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         .as_ref()
         // A worker the coordinator's TCP listener paces itself; one a
         // receiving machine dialed (`named_socket`) has no such listener.
-        .filter(|_| is_source_worker && (tcp_socket.is_none() || named_socket.is_some()))
+        .filter(|_| is_source_worker && (data_socket.is_none() || named_socket.is_some()))
     {
         Some(source) => source
             .sending_budget(&descriptor_session)?
@@ -1329,9 +1373,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     }
     // Configure the data phase before acknowledging Hello. The peer may
     // send its final requests and close as soon as it sees HelloOk.
-    if let Some(socket) = &tcp_socket {
-        socket.set_read_timeout(None)?;
-        socket.set_write_timeout(None)?;
+    if let Some(socket) = &data_socket {
+        socket.end_handshake()?;
     }
     if let Some(socket) = &named_socket {
         socket.set_read_timeout(None)?;
@@ -1363,14 +1406,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // while a block is being hashed and written. TCP readers are shut down and
     // joined by the guard on every exit path.
     r.set_limit(MAX_FRAME);
-    let telemetry_socket = tcp_socket.as_ref().and_then(|s| s.try_clone().ok());
+    let telemetry_socket = data_socket.clone();
     let source_control = source_authority
         .as_ref()
         .filter(|_| matches!(role, ConnectionRole::Control))
         .cloned();
     let reader = RequestReader::spawn(
         r,
-        tcp_socket,
+        data_socket,
         named_socket,
         disconnected,
         source_control,
@@ -1387,6 +1430,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         socket: telemetry_socket,
         source_authority: source_authority.clone(),
         destination_results: authority.clone(),
+        refused: false,
     };
 
     // A restricted receiver holds each streamed patch to its grant across
@@ -1399,16 +1443,29 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // What `NativeRemoveListing` requests have named for the next
     // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
+    let mut scans: Option<PendingScans> = None;
+    // A restricted session looks at nothing before it is authorized.
+    let ordinary = checker.is_none() && source_permit.is_none();
     loop {
-        let waiting = server_actor.span(crate::transfer_observations::Stage::RequestWait);
-        let queued = match reader.recv() {
-            Ok(Ok(req)) => req,
-            Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => break,
+        if std::mem::take(&mut w.refused) {
+            scans = None;
+        }
+        let (mut req, mut request_hold) = match scans.as_mut().and_then(PendingScans::next) {
+            Some(scan) => (scan, None),
+            None => {
+                scans = None;
+                let waiting = server_actor.span(crate::transfer_observations::Stage::RequestWait);
+                let queued = match reader.recv() {
+                    Ok(Ok(req)) => req,
+                    Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => break,
+                };
+                drop(waiting);
+                let (req, hold) = queued.into_parts();
+                (req, Some(hold))
+            }
         };
-        drop(waiting);
-        let (mut req, mut request_hold) = queued.into_parts();
         // A connection with a streamed patch open carries nothing else
         // until the patch ends; closing the connection abandons it.
         if (ops.patch_stream_open()
@@ -1429,10 +1486,66 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             ))?;
             continue;
         }
+        // From here on it is an ordinary scan, with every check of one.
+        if let Request::ScanRegistered {
+            root,
+            follow_root,
+            refuses_directory,
+        } = req
+        {
+            let Some(source) = ops.only_source() else {
+                w.write_msg(&Response::Err("no single source is registered".into()))?;
+                continue;
+            };
+            // A directory is registered by itself, anything else by its name.
+            if refuses_directory && source.relative().is_empty() {
+                w.write_msg(&Response::ScanDone)?;
+                continue;
+            }
+            req = Request::Scan {
+                root,
+                source: Some(source),
+                follow_root,
+                ignore: Vec::new(),
+                report_ignored: false,
+            };
+        }
         if is_source_worker && !req.allowed_on_source_worker() {
             w.write_msg(&Response::Err(
                 "request is not valid on a source worker".into(),
             ))?;
+            continue;
+        }
+        if let Request::Scans {
+            roots,
+            ignore,
+            report_ignored,
+        } = req
+        {
+            // Each is then authorized and answered like any other scan.
+            if !(1..=crate::descriptor_broker::MAX_SOURCE_ROOTS).contains(&roots.len()) {
+                w.write_msg(&Response::Err("invalid scan batch".into()))?;
+                continue;
+            }
+            // The patterns are kept twice, and copied for each scan.
+            let patterns = 3 * ignore.iter().map(String::len).sum::<usize>();
+            let grown = request_hold.as_mut().map(|hold| hold.grow(patterns));
+            if let Some(Err(error)) = grown {
+                w.write_msg(&Response::Err(format!("{error:#}")))?;
+                continue;
+            }
+            let batches = scan_batches(ordinary && roots[0].1.is_some(), capacity);
+            let left_out = (&*ignore, report_ignored);
+            let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
+            // What fails here fails again for the root it concerns.
+            let named = named.and_then(Result::ok);
+            scans = Some(PendingScans {
+                roots: roots.into(),
+                ignore,
+                report_ignored,
+                named,
+                _hold: request_hold,
+            });
             continue;
         }
         if let Some(source) = &source_permit {
@@ -1446,7 +1559,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             }
             // Whole-file hashing authorizes and checks each chunk in its
             // dedicated executor below, including standalone callers.
-            if !matches!(req, Request::FileHash { .. }) {
+            if !matches!(req, Request::FileHash { .. } | Request::FileHashBatch(_)) {
                 if let Err(error) = source.authorize(&req) {
                     w.write_msg(&Response::Err(format!("{error:#}")))?;
                     continue;
@@ -1543,7 +1656,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // The stream lasts until the client's Stop, which arrives on
                 // this connection: holding this request's decompression room
                 // until then could leave that Stop waiting for it.
-                request_hold.release_expansion();
+                if let Some(hold) = &mut request_hold {
+                    hold.release_expansion();
+                }
                 // An ordinary control connection serves a small copy's one
                 // worker, whose file may have grown since it was planned.
                 let ordinary_control =
@@ -1682,6 +1797,37 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Err(e) => w.write_msg(&Response::Err(format!("{e:#}")))?,
                 }
             }
+            Request::UdpListen {
+                secret,
+                token,
+                port_lo,
+                port_hi,
+                send_rate,
+            } => {
+                let refused = if !allow_tcp || !is_control || checker.is_some() {
+                    Some("UDP data connections are not available on this connection")
+                } else if send_rate == Some(0) {
+                    Some("invalid transport bandwidth configuration")
+                } else {
+                    None
+                };
+                let listening = match refused {
+                    Some(reason) => Err(anyhow::anyhow!(reason)),
+                    None => udp::listen(
+                        &secret,
+                        token,
+                        (port_lo, port_hi),
+                        loopback_only,
+                        debug,
+                        send_rate,
+                        descriptor_session.clone(),
+                    ),
+                };
+                match listening {
+                    Ok(port) => w.write_msg(&Response::UdpListening { port })?,
+                    Err(e) => w.write_msg(&Response::Err(format!("{e:#}")))?,
+                }
+            }
             Request::NativeMap(options) => {
                 struct Output<'a, W: std::io::Write>(&'a mut ObservedWriter<W>);
                 impl<W: std::io::Write> std::io::Write for Output<'_, W> {
@@ -1807,31 +1953,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Some(std::sync::Arc::new(listing)),
                 )?
             }
-            Request::ScanFiles(sources) => {
-                if authority.is_some()
-                    || source_permit.is_some()
-                    || ops.preserving_inode_metadata()
-                    || !(1..=MAX_FILE_SCANS).contains(&sources.len())
-                {
-                    w.write_msg(&Response::Err("invalid file scan batch".into()))?;
-                    continue;
-                }
-                // Keep the normal per-root streams. An error in a later
-                // lookup must not discard an earlier result, and a slow
-                // lookup must not hold up an earlier error.
-                for source in sources {
-                    match ops.scan_registered_file(&source) {
-                        Ok(entry) => {
-                            w.write_owned(Response::ScanBatch(vec![entry]))?;
-                            w.write_msg(&Response::ScanDone)?;
-                        }
-                        Err(error) => {
-                            w.write_msg(&Response::Err(format!("{error:#}")))?;
-                            break;
-                        }
-                    }
-                }
-            }
             Request::Scan {
                 root,
                 source,
@@ -1872,16 +1993,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // writer borrow suffices.
                 let warns = std::cell::RefCell::new(Vec::new());
                 let wref = std::cell::RefCell::new((&mut w, Vec::new()));
-                let batches = if cfg!(target_os = "linux")
-                    && source_scan.is_some()
-                    && checker.is_none()
-                    && source_permit.is_none()
-                    && capacity.is_some_and(|c| c.compact_scan())
-                {
-                    crate::scan::Batching::Compact
-                } else {
-                    crate::scan::Batching::Normal
-                };
+                let batches = scan_batches(ordinary && source_scan.is_some(), capacity);
                 let mut sink = |mut batch: Vec<crate::proto::Entry>| {
                     if let Some(permit) = &source_permit {
                         permit.record_scan(
@@ -1919,7 +2031,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     w.write_ignored_paths(paths)?;
                     Ok(())
                 };
-                let res = if let Some(source) = source_scan {
+                let named = scans.as_mut().and_then(|scans| scans.named.as_mut());
+                let named = named.filter(|named| {
+                    named.is_next(&root, source.as_ref(), (&ignore, report_ignored))
+                });
+                let res = if let Some(named) = named {
+                    let mut warn = |warning| warns.borrow_mut().push(warning);
+                    named.scan_next(&mut sink, None, &mut ignored, &mut warn)
+                } else if let Some(source) = source_scan {
                     crate::scan::scan_descriptor_ahead(
                         source.root,
                         &source.relative,
@@ -2020,10 +2139,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&response)?;
             }
             mut other => {
-                let resp = if let Some(source) = source_permit
-                    .as_ref()
-                    .filter(|_| matches!(other, Request::FileHash { .. }))
-                {
+                let resp = if let Some(source) = source_permit.as_ref().filter(|_| {
+                    matches!(other, Request::FileHash { .. } | Request::FileHashBatch(_))
+                }) {
                     match source.file_hash(&mut ops, &other) {
                         Ok(response) => response,
                         Err(error) => Response::Err(format!("{error:#}")),
@@ -2087,11 +2205,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         }
     }
     if debug {
-        crate::output::diagnostic!(
-            "syq server{}: {blocks} blocks, {} MiB",
-            if over_tcp { " (tcp)" } else { "" },
-            bytes >> 20,
-        );
+        crate::output::diagnostic!("syq server{}: {blocks} blocks, {} MiB", direct, bytes >> 20,);
     }
     Ok(())
 }
@@ -2439,7 +2553,7 @@ fn serve_tcp(
         ServeSession {
             expect_token: Some(token),
             connection_id: Some(&connection_id),
-            tcp_socket: Some(stream.try_clone()?),
+            data_socket: Some(stream.try_clone()?.into()),
             handshake_pending: Some(handshake_pending),
             allow_tcp: true,
             checker,
@@ -2531,10 +2645,12 @@ struct ObservedWriter<W: Write> {
     actor: Arc<crate::transfer_observations::Actor>,
     last: std::time::Instant,
     enabled: bool,
-    socket: Option<std::net::TcpStream>,
+    socket: Option<DataSocket>,
     source_authority: Option<Arc<crate::restricted::source::SourceAuthority>>,
     /// A restricted receiver's results go out ahead of any response.
     destination_results: Option<Arc<crate::restricted::RestrictedAuthority>>,
+    /// The request being answered got an error.
+    refused: bool,
 }
 impl<W: Write> ObservedWriter<W> {
     /// Run a native removal, limited to `listed` when given, and send its
@@ -2685,6 +2801,7 @@ impl<W: Write> ObservedWriter<W> {
     /// Check a response the source authority must allow, and send the
     /// periodic transport statistics before it.
     fn prepare_write(&mut self, response: &Response) -> std::io::Result<()> {
+        self.refused |= matches!(response, Response::Err(_));
         if let Some(authority) = &self.source_authority {
             if let Err(error) = authority.check_response(response) {
                 self.inner.write_msg(&Response::Err(format!("{error:#}")))?;
@@ -2707,7 +2824,7 @@ impl<W: Write> ObservedWriter<W> {
             self.last = std::time::Instant::now();
             self.inner
                 .write_msg(&Response::TransportStats(Box::new(TransportStatsReply {
-                    tcp: self.socket.as_ref().and_then(crate::conn::tcp_socket_stats),
+                    tcp: self.socket.as_ref().and_then(DataSocket::stats),
                     observation: Some(self.registry.snapshot()),
                     solicited: false,
                 })))?;

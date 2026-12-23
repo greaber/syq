@@ -90,8 +90,9 @@ syq rsync [OPTIONS] SRC... [USER@]HOST:DEST
 | `--rsync-path <PATH>` | Run the remote syq at PATH instead of syq's automatically installed copy |
 | `--syq-no-bootstrap` | Syq extension: run the syq found in the remote $PATH instead of syq's automatically installed copy |
 | `--syq-no-tcp-encryption` | Syq extension: send TCP data without encryption or authentication; use only on trusted networks |
-| `--syq-no-tcp` | Syq extension: send all data over ssh instead of separate TCP data connections |
-| `--syq-tcp-ports <LO-HI>` | Syq extension: port range the remote listens on for TCP data connections<br><br>[default: 47600-47699] |
+| `--syq-no-tcp` | Syq extension: send all data over ssh instead of separate TCP or UDP data connections |
+| `--syq-no-udp` | Syq extension: send data over TCP even on long routes where UDP gets through |
+| `--syq-tcp-ports <LO-HI>` | Syq extension: port range the remote listens on for TCP and UDP data connections<br><br>[default: 47600-47699] |
 | `--syq-tcp-congestion <ALGO>` | Syq extension: use this congestion-control algorithm for TCP data sockets (Linux only) |
 | `--syq-pscope <PATH>` | Syq extension: use the scope that `syq persist on --ephemeral` created at PATH, with its own connections and settings; requires the default ssh or an -e ssh command |
 

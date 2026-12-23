@@ -19,7 +19,6 @@ pub(crate) struct Concurrency {
     pub initial: usize,
     pub maximum: usize,
     pub automatic: bool,
-    pub startup_doubling: bool,
 }
 
 impl Concurrency {
@@ -29,7 +28,6 @@ impl Concurrency {
                 initial: workers,
                 maximum: workers,
                 automatic: false,
-                startup_doubling: false,
             };
         }
         // Recursive removal pins directory handles in its bounded queue. Leave
@@ -44,12 +42,10 @@ impl Concurrency {
             initial: FILESYSTEM_START.min(maximum),
             maximum,
             automatic: true,
-            // The existing filesystem pool already starts with useful parallelism.
-            // Refine it gradually; doubling briefly hurts contended directories.
-            startup_doubling: false,
         }
     }
 
+    /// For S3 removal, `initial` is the number of batches it starts with.
     pub fn s3(args: &crate::cli::Args) -> Self {
         let fixed = args.transfer.tuning_options.and_then(|t| t.s3_requests);
         let maximum = fixed.unwrap_or(256).min(
@@ -63,11 +59,12 @@ impl Concurrency {
             initial: fixed.unwrap_or(10).min(maximum),
             maximum,
             automatic: fixed.is_none(),
-            startup_doubling: true,
         }
     }
 }
 
+/// Adapts the number of filesystem workers. S3 removal uses the limit of other
+/// S3 requests (`s3::tuning`).
 pub(crate) struct Control {
     policy: Policy,
     automatic: bool,
@@ -81,12 +78,9 @@ impl Control {
         let mut sampler = Sampler::default();
         sampler.reset();
         Self {
-            policy: (if concurrency.startup_doubling {
-                Policy::new(concurrency.initial, 1, concurrency.maximum)
-            } else {
-                Policy::refine(concurrency.initial, 1, concurrency.maximum)
-            })
-            .require_gain(),
+            // The pool already starts with useful parallelism. Refine it
+            // gradually; doubling briefly hurts contended directories.
+            policy: Policy::refine(concurrency.initial, 1, concurrency.maximum).require_gain(),
             automatic: concurrency.automatic,
             sampler,
             completed: 0,
@@ -557,12 +551,11 @@ mod tests {
 
     #[test]
     fn deletion_control_finds_parallelism_and_rejects_contention() {
-        for (initial, startup_doubling) in [(1, false), (4, false), (4, true)] {
+        for initial in [1, 4] {
             let mut control = Control::new(Concurrency {
                 initial,
                 maximum: 64,
                 automatic: true,
-                startup_doubling,
             });
             let mut highest = 0;
             for _ in 0..120 {
@@ -587,7 +580,6 @@ mod tests {
                 initial: 8,
                 maximum: 64,
                 automatic,
-                startup_doubling: true,
             });
             for _ in 0..100 {
                 assert_eq!(control.observe(1000, Duration::from_secs(1), !automatic), 8);
@@ -624,7 +616,6 @@ mod tests {
                         initial: 32,
                         maximum: 256,
                         automatic: true,
-                        startup_doubling: false,
                     });
                     let mut tail = 0.0;
                     for tick in 0..960 {

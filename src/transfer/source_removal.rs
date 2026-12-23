@@ -11,17 +11,25 @@
 //! reports an error, as rsync does for a file that changed. So does a file
 //! whose destination is the source file itself, reached by another name or
 //! through another view of the same storage (`same_file`).
+//!
+//! Where that takes a while, several threads do it, and what became of each
+//! file is still reported in the order of their paths.
 
 use super::Opts;
+use crate::deletion::DirectoryBatch;
 use crate::descriptor_broker::RegisteredRootId;
 use crate::proto::{Kind, PathBytes, RegisteredPath, RegisteredSourceRoot};
 use crate::rooted::{RelativePath, Root};
 use crate::sched::ScannedFile;
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// How many files are removed before what became of them is reported.
+const ROUND: usize = 4096;
 
 /// The source files a copy settled, and the source directories to remove
 /// them from.
@@ -35,7 +43,7 @@ pub(crate) struct SourceRemovals {
 /// parent.
 struct PinnedRoot {
     id: RegisteredRootId,
-    root: Root,
+    root: Arc<Root>,
 }
 
 /// A source file the copy settled, as it was when the copy read it.
@@ -69,7 +77,8 @@ impl SourceRemovals {
             roots.push(PinnedRoot {
                 id: registered.selection.root(),
                 root: Root::from_directory(directory)
-                    .context("pin a source directory for removal")?,
+                    .context("pin a source directory for removal")?
+                    .into(),
             });
         }
         if self.roots.set(roots).is_err() {
@@ -141,35 +150,105 @@ impl Opts {
         settled.sort_by(|a, b| a.path.cmp(&b.path));
         settled.dedup_by(|later, earlier| later.path == earlier.path);
         let roots = removals.roots.get().map(Vec::as_slice).unwrap_or_default();
-        for file in settled {
-            let shown = crate::output::display_name(&file.path);
-            let result = if file.same_file {
-                Err(Refusal::SameFile)
-            } else {
-                match roots.iter().find(|root| root.id == file.source.root()) {
-                    Some(pinned) => remove(&pinned.root, &file),
-                    None => Err(Refusal::Io(io::Error::other(
-                        "its source directory was not pinned",
-                    ))),
-                }
-            };
-            match result {
-                Ok(()) => {
-                    if self.verbose > 1 {
-                        progress.println(&format!("removed source {shown}"));
+        for files in settled.chunks(ROUND) {
+            for (file, result) in files.iter().zip(remove_all(roots, files)) {
+                let shown = crate::output::display_name(&file.path);
+                match result {
+                    Ok(()) => {
+                        if self.verbose > 1 {
+                            progress.println(&format!("removed source {shown}"));
+                        }
                     }
-                }
-                Err(Refusal::Changed) => progress.error(&format!(
-                    "syq: not removing source {shown}: it changed after it was copied"
-                )),
-                Err(Refusal::SameFile) => progress.error(&format!(
-                    "syq: not removing source {shown}: the destination is the same file"
-                )),
-                Err(Refusal::Io(error)) => {
-                    progress.error(&format!("syq: remove source {shown}: {error}"))
+                    Err(Refusal::Changed) => progress.error(&format!(
+                        "syq: not removing source {shown}: it changed after it was copied"
+                    )),
+                    Err(Refusal::SameFile) => progress.error(&format!(
+                        "syq: not removing source {shown}: the destination is the same file"
+                    )),
+                    Err(Refusal::Io(error)) => {
+                        progress.error(&format!("syq: remove source {shown}: {error}"))
+                    }
                 }
             }
         }
+    }
+}
+
+/// Remove `files` from the directories they were read from, and say what
+/// became of each, in order.
+fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal>> {
+    remove_each(roots, files, |turns, file| remove_from(roots, turns, file))
+}
+
+/// `remove` each of `files`, in runs of which several are removed at a time
+/// where that takes a while.
+fn remove_each(
+    roots: &[PinnedRoot],
+    files: &[Settled],
+    remove: impl Fn(&mut DirectoryBatch, &Settled) -> Result<(), Refusal> + Sync,
+) -> Vec<Result<(), Refusal>> {
+    let mut results = Vec::with_capacity(files.len());
+    let mut left = files;
+    while !left.is_empty() {
+        let (run, later) = left.split_at(distinct(roots, left));
+        let turns = DirectoryBatch::default;
+        let mut removed = crate::fsops::look_up_each_with(run, turns, &remove);
+        // Each thread opens a directory, so together they can need more
+        // descriptors than there are.
+        let short = |result: &Result<(), Refusal>| match result {
+            Err(Refusal::Io(error)) => crate::resources::is_shortage(error),
+            _ => false,
+        };
+        if removed.iter().any(short) {
+            crate::fsops::wait_for_metadata_pool();
+            for (file, result) in run.iter().zip(&mut removed) {
+                if short(result) {
+                    *result = remove(&mut DirectoryBatch::default(), file);
+                }
+            }
+        }
+        results.extend(removed);
+        left = later;
+    }
+    results
+}
+
+/// How many of `files`, from the first, are certain to be different entries.
+///
+/// One entry can be there twice, by paths spelled differently or through two
+/// mounts. If both were checked before one is removed, the other could then
+/// remove a file that was created in its place. Only on one device, and where
+/// inode numbers can be relied on (`Profile::link_counts_trusted`), do different
+/// numbers tell that this cannot happen. Any other file goes by itself.
+fn distinct(roots: &[PinnedRoot], files: &[Settled]) -> usize {
+    let Some(first) = files.first() else {
+        return 0;
+    };
+    let root = roots.iter().find(|root| root.id == first.source.root());
+    let relied_on = root.is_some_and(|PinnedRoot { root, .. }| {
+        root.identity().dev == first.dev && root.link_counts_trusted()
+    });
+    if !relied_on {
+        return 1;
+    }
+    let mut inodes = HashSet::new();
+    let distinct = |file: &&Settled| file.dev == first.dev && inodes.insert(file.ino);
+    files.iter().take_while(distinct).count()
+}
+
+fn remove_from(
+    roots: &[PinnedRoot],
+    turns: &mut DirectoryBatch,
+    file: &Settled,
+) -> Result<(), Refusal> {
+    if file.same_file {
+        return Err(Refusal::SameFile);
+    }
+    match roots.iter().find(|root| root.id == file.source.root()) {
+        Some(pinned) => remove(turns, &pinned.root, file),
+        None => Err(Refusal::Io(io::Error::other(
+            "its source directory was not pinned",
+        ))),
     }
 }
 
@@ -199,6 +278,7 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
     (destination_ino, destination.size()) == (ino, source.size()) && times_match
 }
 
+#[derive(Debug)]
 enum Refusal {
     Changed,
     SameFile,
@@ -211,11 +291,17 @@ impl From<io::Error> for Refusal {
     }
 }
 
-fn remove(root: &Root, file: &Settled) -> Result<(), Refusal> {
+/// Remove `file`. `turns` limits how many threads remove small files in one
+/// directory at a time.
+fn remove(turns: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Result<(), Refusal> {
     let invalid = |_| io::Error::from(io::ErrorKind::InvalidInput);
     let relative = RelativePath::new(file.source.relative()).map_err(invalid)?;
     let (_, name) = relative.leaf().map_err(invalid)?;
     let name = CString::new(name).map_err(io::Error::from)?;
+    // This can wait for other threads, so it comes before every check.
+    turns
+        .before_unlink(root, &relative, file.size)
+        .map_err(invalid)?;
     // The directory the file is in, beneath the pinned source directory and
     // without following a symlink: a directory replaced by a symlink since
     // the copy read it is a change.
@@ -369,5 +455,191 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Files are each removed only as the copy read them, and what became of
+    /// them is told in their order.
+    #[test]
+    fn files_removed_together_are_each_checked_and_told_in_order() {
+        check_removals(remove_all);
+    }
+
+    /// The same where every file goes to another thread than the one before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_removed_by_many_threads_are_each_checked() {
+        check_removals(|roots, files| {
+            crate::fsops::on_metadata_pool_for_test(files, |file| {
+                remove_from(roots, &mut DirectoryBatch::default(), file)
+            })
+        });
+    }
+
+    /// A source given twice, by paths spelled differently or through two mounts,
+    /// is removed once. A file that is created in the place of one that was just
+    /// removed stays.
+    #[test]
+    fn a_file_that_takes_the_place_of_a_removed_one_stays() {
+        use crate::fsops::Profile;
+        use std::os::unix::fs::MetadataExt;
+        let id = |number: u64| serde_json::from_value::<RegisteredRootId>(number.into()).unwrap();
+        // How far the device and inode numbers of the other path are from these.
+        // They differ on one device only where they cannot be relied on.
+        let (known, unknown) = (Profile::LOCAL, Profile::CONSERVATIVE);
+        for (other, profile, together) in [
+            ((0, 0), known, 100),
+            ((1, 0), known, 100),
+            ((1, 1 << 40), known, 100),
+            ((0, 1 << 40), unknown, 1),
+        ] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let base = temp.path();
+            let roots = [1, 2].map(|number| PinnedRoot {
+                id: id(number),
+                root: Arc::new(Root::open(base).unwrap()),
+            });
+            let mut files = Vec::new();
+            for (number, (dev, ino)) in [(1, (0, 0)), (2, other)] {
+                for index in 0..100 {
+                    let name = format!("f{index:03}");
+                    let path = base.join(&name);
+                    if number == 1 {
+                        std::fs::write(&path, b"copied").unwrap();
+                    }
+                    let seen = std::fs::metadata(&path).unwrap();
+                    files.push(Settled {
+                        path: format!("{number}/{name}").into_bytes(),
+                        source: RegisteredPath::new(id(number), name.into_bytes()).unwrap(),
+                        dev: seen.dev() + dev,
+                        ino: seen.ino() + ino,
+                        size: seen.len(),
+                        mtime: (seen.mtime(), seen.mtime_nsec() as u32),
+                        same_file: false,
+                    });
+                }
+            }
+            for root in &roots {
+                root.root.assume_profile_for_test(profile);
+            }
+            assert_eq!(distinct(&roots, &files), together);
+            // What is on another device than its root goes by itself.
+            let after = if other.0 == 0 { together } else { 1 };
+            assert_eq!(distinct(&roots, &files[100..]), after);
+            let busy = Mutex::new(HashSet::new());
+            let results = remove_each(&roots, &files, |turns, file| {
+                let name = String::from_utf8(file.source.relative().to_vec()).unwrap();
+                assert!(busy.lock().unwrap().insert(name.clone()), "both at once");
+                // Long enough for other threads to join.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                // The other path shows its own numbers here too.
+                let (dev, ino) = if file.source.root() == id(2) {
+                    other
+                } else {
+                    (0, 0)
+                };
+                let seen = Settled {
+                    path: file.path.clone(),
+                    source: file.source.clone(),
+                    dev: file.dev - dev,
+                    ino: file.ino - ino,
+                    ..*file
+                };
+                let result = remove_from(&roots, turns, &seen);
+                if result.is_ok() {
+                    let created = std::fs::File::create_new(base.join(&name)).unwrap();
+                    created.set_len(1).unwrap();
+                }
+                assert!(busy.lock().unwrap().remove(&name));
+                result
+            });
+            assert!(results[..100].iter().all(Result::is_ok));
+            for result in &results[100..] {
+                assert!(
+                    matches!(result, Err(Refusal::Changed)),
+                    "{other:?}: {result:?}"
+                );
+            }
+            assert_eq!(std::fs::read_dir(base).unwrap().count(), 100);
+        }
+    }
+
+    fn check_removals(remove_all: impl Fn(&[PinnedRoot], &[Settled]) -> Vec<Result<(), Refusal>>) {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let temp = crate::test_support::tempdir().unwrap();
+        let base = temp.path();
+        let id = |number: u64| serde_json::from_value::<RegisteredRootId>(number.into()).unwrap();
+        let root = || Arc::new(Root::open(base).unwrap());
+        let roots = [
+            PinnedRoot {
+                id: id(1),
+                root: root(),
+            },
+            PinnedRoot {
+                id: id(2),
+                root: root(),
+            },
+        ];
+        let mut files = Vec::new();
+        for index in 0..200 {
+            let relative = format!("d{}/f{index:03}", index / 40);
+            let path = base.join(&relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            // Some are too large to wait for others in their directory.
+            let size = if index % 10 == 0 { 200_000 } else { index };
+            std::fs::write(&path, vec![1; size]).unwrap();
+            let seen = std::fs::metadata(&path).unwrap();
+            files.push(Settled {
+                path: relative.clone().into_bytes(),
+                source: RegisteredPath::new(id(1 + index as u64 % 2), relative.into_bytes())
+                    .unwrap(),
+                dev: seen.dev(),
+                ino: seen.ino(),
+                size: seen.len(),
+                mtime: (seen.mtime(), seen.mtime_nsec() as u32),
+                same_file: index == 7,
+            });
+        }
+        let path = |index: usize| base.join(format!("d{}/f{index:03}", index / 40));
+        // One edited, one replaced by a file like it, one by a symlink to such
+        // a file, one gone, and a directory replaced by a symlink to itself.
+        std::fs::write(path(11), b"edited since the copy").unwrap();
+        let replace = |index: usize| {
+            let seen = std::fs::metadata(path(index)).unwrap();
+            std::fs::rename(path(index), base.join(format!("old{index}"))).unwrap();
+            let new = std::fs::File::create(path(index)).unwrap();
+            new.set_len(seen.len()).unwrap();
+            new.set_modified(seen.modified().unwrap()).unwrap();
+        };
+        replace(12);
+        std::fs::rename(path(13), base.join("old13")).unwrap();
+        symlink("../old13", path(13)).unwrap();
+        std::fs::remove_file(path(14)).unwrap();
+        std::fs::rename(base.join("d3"), base.join("moved")).unwrap();
+        symlink("moved", base.join("d3")).unwrap();
+        for again in [false, true] {
+            let results = remove_all(&roots, &files);
+            assert_eq!(results.len(), files.len());
+            for (index, result) in results.iter().enumerate() {
+                let as_expected = match (index, result) {
+                    (7, Err(Refusal::SameFile)) => true,
+                    (11..=13 | 120..160, Err(Refusal::Changed)) => true,
+                    (7 | 11..=13 | 120..160, _) => false,
+                    // These were removed the first time, or had gone before.
+                    (_, Err(Refusal::Io(error))) => {
+                        (again || index == 14) && error.kind() == io::ErrorKind::NotFound
+                    }
+                    (_, Ok(())) => !again && index != 14,
+                    _ => false,
+                };
+                assert!(as_expected, "{again} {index}: {result:?}");
+            }
+        }
+        let left = |path: &str| std::fs::read_dir(base.join(path)).unwrap().count();
+        assert_eq!(
+            ["d0", "d1", "d2", "moved", "d4"].map(left),
+            [4, 0, 0, 40, 0]
+        );
+        assert_eq!(std::fs::read(path(11)).unwrap(), b"edited since the copy");
+        assert!(base.join("old12").exists() && base.join("old13").exists());
     }
 }

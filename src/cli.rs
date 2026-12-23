@@ -391,10 +391,13 @@ pub struct Args {
     /// Syq extension: send TCP data without encryption or authentication; use only on trusted networks
     #[arg(long = "syq-no-tcp-encryption")]
     pub no_tcp_encryption: bool,
-    /// Syq extension: send all data over ssh instead of separate TCP data connections
+    /// Syq extension: send all data over ssh instead of separate TCP or UDP data connections
     #[arg(long = "syq-no-tcp")]
     pub no_tcp: bool,
-    /// Syq extension: port range the remote listens on for TCP data connections
+    /// Syq extension: send data over TCP even on long routes where UDP gets through
+    #[arg(long = "syq-no-udp")]
+    pub no_udp: bool,
+    /// Syq extension: port range the remote listens on for TCP and UDP data connections
     #[arg(
         long = "syq-tcp-ports",
         default_value = "47600-47699",
@@ -1862,10 +1865,13 @@ struct NativeRemoteArgs {
     /// Send TCP data without encryption or authentication; use only on trusted networks
     #[arg(long)]
     no_tcp_encryption: bool,
-    /// Send file data through SSH rather than separate TCP data connections
+    /// Send file data through SSH rather than separate TCP or UDP data connections
     #[arg(long)]
     no_tcp: bool,
-    /// Port range that remote machines listen on for TCP data connections
+    /// Send file data over TCP even on long routes where UDP gets through
+    #[arg(long)]
+    no_udp: bool,
+    /// Port range that remote machines listen on for TCP and UDP data connections
     #[arg(long, default_value = "47600-47699", value_name = "LO-HI")]
     tcp_ports: String,
     /// Use this congestion-control algorithm for TCP data sockets (Linux only)
@@ -2541,6 +2547,7 @@ fn parse_descriptor_copy(
                 | "syq_path"
                 | "no_bootstrap"
                 | "no_tcp"
+                | "no_udp"
                 | "no_tcp_encryption"
                 | "tcp_ports"
                 | "tcp_congestion"
@@ -2681,17 +2688,12 @@ fn parse_descriptor_copy(
         bail!("descriptor copies require a local path, SSH host, or S3 bucket; receiving machines (@NAME) are not supported");
     }
     let s3_endpoint = endpoint.filter(|s| crate::s3::prefix::is_storage(s));
-    let mut s3 = crate::s3::Options::parse(
+    let s3 = crate::s3::Options::parse(
         parsed.s3,
         if as_fd.is_some() { s3_endpoint } else { None },
         if upload { s3_endpoint } else { None },
         matches,
     )?;
-    if let Some(options) = &mut s3 {
-        if options.automatic_concurrency {
-            options.concurrency = 4;
-        }
-    }
     let path = path.map(OsStringExt::into_vec);
     if path
         .as_ref()
@@ -4205,6 +4207,7 @@ fn apply_native_remote(args: &mut Args, remote: NativeRemoteArgs) -> Result<()> 
     args.no_tcp_encryption = remote.no_tcp_encryption;
     args.check_unencrypted_tcp();
     args.no_tcp = remote.no_tcp;
+    args.no_udp = remote.no_udp;
     crate::conn::parse_ports(&remote.tcp_ports)?;
     args.tcp_ports = remote.tcp_ports;
     args.tcp_congestion = remote.tcp_congestion;

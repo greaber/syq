@@ -40,6 +40,8 @@ struct State {
     /// status.
     unlisted: AtomicBool,
     undivided: AtomicUsize,
+    /// Leave out that a page is the last.
+    undecided: AtomicBool,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
 }
@@ -241,9 +243,11 @@ fn respond(
             } else {
                 String::new()
             };
-            let text = format!(
-                "<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{out}</ListBucketResult>"
-            );
+            let truncated = match !more && state.undecided.load(Ordering::Relaxed) {
+                true => String::new(),
+                false => format!("<IsTruncated>{more}</IsTruncated>"),
+            };
+            let text = format!("<ListBucketResult>{truncated}{next}{out}</ListBucketResult>");
             reply(socket, 200, &[date], text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
                 then(&about, &mut objects);
@@ -316,6 +320,7 @@ impl Store {
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
+            undecided: AtomicBool::new(false),
             then: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -857,6 +862,35 @@ fn a_comparison_is_remembered_for_the_file_it_was_about() {
         "{down:?}"
     );
     assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+}
+
+/// What such a page shows still counts, but not what it leaves out.
+#[test]
+fn an_upload_goes_on_without_knowing_which_page_is_the_last() {
+    for (count, remembers) in [(20, false), (20, true), (60, false), (60, true)] {
+        let store = uploaded(count);
+        store.wait(60);
+        store.state.undecided.store(true, Ordering::Relaxed);
+        for i in count..count + 10 {
+            std::fs::write(store.path(&format!("tree/{i:05}")), format!("new {i}")).unwrap();
+        }
+        for (changed, copies) in [(0, 10), (1, 1), (0, 0)] {
+            if !remembers {
+                store.forget();
+            }
+            for i in 0..changed {
+                let path = store.path(&format!("tree/{i:05}"));
+                std::fs::write(path, "CONTENTS 0").unwrap();
+            }
+            let again = store.upload(&[]);
+            assert_eq!(
+                asked(&again, "PUT"),
+                copies,
+                "{count} {remembers} {again:?}"
+            );
+        }
+        assert_eq!(store.state.objects.lock().unwrap().len(), count + 10);
+    }
 }
 
 /// Builds and checkouts often write the same files again. What a request says
