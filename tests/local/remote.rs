@@ -2794,7 +2794,8 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
         .arg("--rsync-path")
         .arg(env!("CARGO_BIN_EXE_syq"))
         .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
-        .args(["--dry-run", "-a"])
+        // A busy machine can seem to be far from itself.
+        .args(["--syq-no-udp", "--dry-run", "-a"])
         .arg(t.s("src"))
         .arg(&remote)
         .arg("--no-progress")
