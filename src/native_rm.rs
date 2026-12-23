@@ -258,16 +258,19 @@ impl Resolver {
         crate::fsops::look_up_each(others, |(index, found)| {
             *found = Some(resolve(index, &parents).0);
         });
+        drop(parents);
         let mut found = found.into_iter();
+        let mut together = true;
         (0..selections.len()).map(move |index| match found.next().flatten() {
             Some((resolved, traces)) if !is_shortage(&resolved) => (resolved, traces),
             _ => {
                 // Those looked up together hold more descriptors than there
                 // are. Let go of what is held ahead, and go on one by one.
-                found = Vec::new().into_iter();
-                parents.clear();
-                crate::fsops::wait_for_metadata_pool();
-                resolve(index, &parents).0
+                if std::mem::take(&mut together) {
+                    found = Vec::new().into_iter();
+                    crate::fsops::wait_for_metadata_pool();
+                }
+                resolve(index, &HashMap::new()).0
             }
         })
     }

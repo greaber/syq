@@ -181,12 +181,18 @@ fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal
         crate::fsops::look_up_each_with(files, DirectoryBatch::default, |turns, file| {
             remove_from(roots, turns, file)
         });
-    for (file, result) in files.iter().zip(&mut results) {
-        // Each thread holds a directory, so together they can need more
-        // descriptors than there are.
-        if matches!(result, Err(Refusal::Io(error)) if crate::resources::is_shortage(error)) {
-            crate::fsops::wait_for_metadata_pool();
-            *result = remove_from(roots, &mut DirectoryBatch::default(), file);
+    // Each thread opens a directory, so together they can need more descriptors
+    // than there are.
+    let short = |result: &Result<(), Refusal>| match result {
+        Err(Refusal::Io(error)) => crate::resources::is_shortage(error),
+        _ => false,
+    };
+    if results.iter().any(short) {
+        crate::fsops::wait_for_metadata_pool();
+        for (file, result) in files.iter().zip(&mut results) {
+            if short(result) {
+                *result = remove_from(roots, &mut DirectoryBatch::default(), file);
+            }
         }
     }
     results
