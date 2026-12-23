@@ -38,7 +38,7 @@ Choose the comparison with `--compare`.
 To compare digests, syq reads the files that both sides have in the same size.
 The contents of other files can't change the result. If a server or bucket is
 involved, syq starts to read local and server files before it knows which ones
-those are, and may read up to 64 MiB of others on each side. It never does that
+those are, and may read up to 256 MiB of others on each side. It never does that
 in a bucket.
 
 A file whose contents can't be read is an error only if the other side has one of

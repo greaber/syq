@@ -78,17 +78,19 @@ pub(crate) enum Wanted {
 pub(crate) type Wants<'a> = dyn FnMut(Duration) -> Result<Wanted> + Send + 'a;
 
 /// The window of a helper, about 70,000 rows with usual paths. No more files than
-/// that are compared per round trip.
+/// that are compared per round trip, so a tree with more of them can take up to one
+/// longer than with a larger window, which would take more memory.
 pub(crate) const REMOTE_WINDOW: usize = 16 << 20;
 /// That of a tree in this process, where there is no round trip to make up for,
 /// but maybe another tree that is still connecting.
 pub(crate) const LOCAL_WINDOW: usize = 3 << 20;
 
-/// What may be hashed unasked if either tree is not in this process. An equal tree
-/// with more contents than this takes up to one round trip longer than it would
-/// without a limit, and one that has nothing in common reads this much in vain.
-/// Each file that grows while it is hashed can add up to one MiB.
-pub(crate) const UNASKED: u64 = 64 << 20;
+/// What may be hashed unasked if either tree is not in this process, about what a
+/// machine hashes in 100 ms. An equal tree with more contents than this takes up to
+/// one round trip longer than it would without a limit, if it hashes them in less
+/// than that. One that has nothing in common reads this much in vain. Each file that
+/// grows while it is hashed can add up to one MiB.
+pub(crate) const UNASKED: u64 = 256 << 20;
 /// What a file takes of that at least, since to open it takes time as well.
 const UNASKED_FILE: u64 = 1 << 10;
 

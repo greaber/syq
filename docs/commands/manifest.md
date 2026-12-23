@@ -114,7 +114,7 @@ to read the current bytes. See [Use S3 storage](../object-storage.md) for
 named endpoints and their credentials.
 
 Syq reads the files that the manifest has with the same size. On a server, it
-may also read up to 64 MiB of others. A file whose contents can't be read is an
+may also read up to 256 MiB of others. A file whose contents can't be read is an
 error only if the manifest has it with the same size. An S3 object counts as a
 file here, even if it holds a symlink. The size of a symlink is the byte length
 of its target.
