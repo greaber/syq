@@ -52,6 +52,33 @@ fn sources_for_a_new_directory_itself_see_what_those_before_made_of_it() {
     assert_eq!((made.mode() & 0o777, made.mtime()), (0o700, 0o700));
 }
 
+/// So does the first of them, if a directory was put into the new one before.
+#[test]
+fn a_source_for_a_new_directory_itself_sees_what_was_put_into_it() {
+    let t = Tmp::new();
+    for name in ["child", "contents"] {
+        write(&t.path(&format!("{name}/{name}")), b"file");
+        fs::set_permissions(t.path(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    if fs::metadata(&t.0).unwrap().nlink() < 4 {
+        eprintln!("skipped: directories do not count their subdirectories here");
+        return;
+    }
+    run_native_ok(&[
+        "cp",
+        "--copy-metadata=permissions",
+        "--copy-if",
+        "not dst.exists or dst.nlink > 2",
+        &t.s("child"),
+        "--srcs-in",
+        &t.s("contents"),
+        "--into",
+        &t.s("new"),
+    ]);
+    let mode = fs::metadata(t.path("new")).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 #[test]
 fn filtered_pruning_removes_only_destination_only_children() {
     for predicate in ["false", "src.name = 'selected'"] {

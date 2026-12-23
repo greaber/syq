@@ -141,8 +141,8 @@ pub(super) struct Planner<'a> {
     /// The receiver holds the new destination directory open and resolves
     /// every path beneath it: no other can take its place.
     pub(super) root_is_held: bool,
-    /// That directory as it was created, until a batch for the directory
-    /// itself has asked for it. Such a batch can change its metadata.
+    /// That directory as it was created, for the first batch. Each batch can
+    /// change it, if only its link count.
     pub(super) new_root: Option<Entry>,
     /// A missing retained operator directory: (request prefix, creation
     /// condition, whether it is the destination root). Create it only after
@@ -900,9 +900,6 @@ impl Planner<'_> {
     /// The same, with the root's entry as the batches before have left it, if
     /// this copy created it.
     fn inspect_mutation_root(&mut self) -> Result<Option<Entry>> {
-        if let Some(entry) = self.new_root.take() {
-            return Ok(Some(entry));
-        }
         let (dev, ino) = match self.mutation_root_condition {
             TargetCondition::Matches { dev, ino }
             | TargetCondition::MatchesFingerprint { dev, ino, .. } => (dev, ino),
@@ -2925,11 +2922,14 @@ impl Planner<'_> {
             return Ok(());
         }
         // Only a batch for the root itself needs its entry.
-        let root_entry = if mapped.destinations().any(|path| *path == self.dst_root) {
-            self.inspect_mutation_root()?
-        } else {
+        let created_root = self.new_root.take();
+        let root_entry = if !mapped.destinations().any(|path| *path == self.dst_root) {
             self.assert_mutation_root()?;
             None
+        } else if created_root.is_some() {
+            created_root
+        } else {
+            self.inspect_mutation_root()?
         };
         if !mapped.dirs.is_empty() || !mapped.others.is_empty() {
             self.prepare_container_access()?;
