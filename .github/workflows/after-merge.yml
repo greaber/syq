@@ -1,0 +1,46 @@
+name: After merge
+
+# The real-SSH and S3 suites find problems soon after a merge instead of the
+# night after. Nobody waits for them. Their benchmark part runs only nightly.
+# This is not part of ci.yml, so that it neither holds back nor cancels the
+# checks there, and release certification does not depend on it.
+on:
+  push:
+    branches: [master]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "schemas/**"
+      - "sdk/python/native-api.json"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "tests/real-ssh/**"
+      - "tests/object-storage/**"
+      - "scripts/test-real-ssh.py"
+      - "scripts/test-s3.py"
+      - "scripts/tooling.py"
+      - ".github/workflows/after-merge.yml"
+      - ".github/workflows/real-ssh-and-s3.yml"
+
+permissions:
+  contents: read
+
+# One run at a time. While one runs, only the newest merge waits: it replaces
+# an earlier one that has not started, whose changes it includes.
+concurrency:
+  group: after-merge
+  cancel-in-progress: false
+
+jobs:
+  suites:
+    uses: ./.github/workflows/real-ssh-and-s3.yml
+    with:
+      s3: true
+      # The core jobs of REAL_SSH in scripts/ci-scope.py.
+      real_ssh_matrix: >-
+        [{"suite": "core", "profile": "default"},
+        {"suite": "core", "profile": "max-sessions-1", "skip": "tests/real-ssh/max-sessions-1.skip"}]
+      image_retention_days: 1
