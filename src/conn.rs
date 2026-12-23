@@ -2895,14 +2895,15 @@ impl RemoteSpec {
     }
 
     /// Offer to connect for `login`, a complete command for a login to this
-    /// host (`ssh_connect`), and return the command to start instead. None if
-    /// ssh is to connect, or needs no connection.
+    /// host, and return the command to start instead, as
+    /// `ssh_connect::Connections::offer` does. None also if ssh needs no
+    /// connection.
     fn offer_connection(
         &self,
         connection: SshConnection,
         login: &Command,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
-    ) -> Option<(Command, crate::ssh_connect::Offer)> {
+    ) -> Option<(Command, Option<crate::ssh_connect::Offer>)> {
         let mux = self.ssh_multiplexer.as_deref();
         if !self.rsh[0].ends_with("ssh") || mux.is_some_and(|mux| mux.existing_only) {
             return None;
@@ -3524,7 +3525,7 @@ impl RemoteSpec {
         if !self.local_process && login.is_none() && answer_by.is_none() {
             if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
                 cmd = command;
-                offer = Some(offered);
+                offer = offered;
             }
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(

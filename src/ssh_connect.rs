@@ -58,8 +58,6 @@ pub(crate) struct Connections(Mutex<Known>);
 struct Known {
     /// ssh had to connect for one login, so it does for the ones after it.
     left_to_ssh: bool,
-    /// It did only because it had to ask about the host's key.
-    unknown_key: bool,
     recent: Vec<Direct>,
     /// Holds the socket of each offer, unless the multiplexer has a private
     /// directory for that.
@@ -104,9 +102,10 @@ impl Connections {
     /// The command to start instead of `login`, a complete ssh command for
     /// `host`, and the offer to `serve` it with. The command also gets
     /// `options`, which take precedence. The offer's socket goes in
-    /// `directory`, if there is a private one. None if ssh would do more
-    /// than connect to one of the host's addresses, if anything here is
-    /// unclear, or once `cancelled`. Then `login` does it all.
+    /// `directory`, if there is a private one. There is no offer if ssh has to
+    /// ask about the host's key, and so to connect itself. None if ssh would
+    /// do more than connect to one of the host's addresses, if anything here
+    /// is unclear, or once `cancelled`. Then `login` does it all.
     pub(crate) fn offer(
         &self,
         login: &Command,
@@ -114,11 +113,14 @@ impl Connections {
         host: &str,
         directory: Option<&Path>,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<(Command, Offer)> {
+    ) -> Option<(Command, Option<Offer>)> {
         let offered = program().and_then(|program| {
-            let (route, socket) = self
+            let prepared = self
                 .known()
                 .prepare(login, host, directory, &program, cancelled)?;
+            let Some((route, socket)) = prepared else {
+                return Some((with_options(login, options), None));
+            };
             let command = with_connection_from(&socket, &program, options, login)?;
             let listener =
                 crate::process::with_inheritance_guard(|| UnixListener::bind(&socket)).ok()?;
@@ -127,12 +129,10 @@ impl Connections {
                 socket,
                 route,
             };
-            Some((command, offer))
+            Some((command, Some(offer)))
         });
         if offered.is_none() {
-            let mut known = self.known();
-            // The answer may save the key for the next login.
-            known.left_to_ssh |= !std::mem::take(&mut known.unknown_key);
+            self.leave_to_ssh();
         }
         offered
     }
@@ -267,20 +267,23 @@ impl Ssh for std::process::Child {
 }
 
 impl Connections {
-    /// Start `login`, or the command `offered` for it (`offer`), which this
+    /// Start `login`, or the command that `offer` returned for it, which this
     /// then serves. `start` starts a command after it has set what is no
     /// argument, such as where its output goes. It does so again for `login`
     /// if the first ssh got no connection, unless a signal or this process
     /// ended that.
     pub(crate) fn start<S: Ssh, E>(
         &self,
-        offered: Option<(Command, Offer)>,
+        offered: Option<(Command, Option<Offer>)>,
         login: &mut Command,
         cancelled: &dyn Fn() -> bool,
         mut start: impl FnMut(&mut Command) -> Result<S, E>,
     ) -> Result<S, E> {
         if let Some((mut command, offer)) = offered {
             let mut ssh = start(&mut command)?;
+            let Some(offer) = offer else {
+                return Ok(ssh);
+            };
             let asking = offer.request(ssh.output(), &mut || cancelled() || ssh.has_ended());
             let mut interrupted = false;
             let served = offer.answer(asking, cancelled, || interrupted = ssh.end());
@@ -294,7 +297,9 @@ impl Connections {
 }
 
 impl Known {
-    /// The route for `login`, and a path for the socket to fetch it from.
+    /// The route for `login`, and a path for the socket to fetch it from. Only
+    /// None inside if ssh has to ask about the host's key. The answer may save
+    /// that for the next login.
     fn prepare(
         &mut self,
         login: &Command,
@@ -302,7 +307,7 @@ impl Known {
         directory: Option<&Path>,
         program: &str,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<(Route, PathBuf)> {
+    ) -> Option<Option<(Route, PathBuf)>> {
         if self.left_to_ssh {
             return None;
         }
@@ -314,12 +319,11 @@ impl Known {
             .to_owned();
         let direct = self.direct(login, host, &directory, program, cancelled)?;
         if direct.route.addresses.is_empty() && direct.route.look_up(cancelled).is_none() {
-            self.unknown_key = direct.route.key_name.is_some();
-            return None;
+            return direct.route.key_name.is_some().then_some(None);
         }
         let route = direct.route.clone();
         self.offered += 1;
-        Some((route, directory.join(self.offered.to_string())))
+        Some(Some((route, directory.join(self.offered.to_string()))))
     }
 
     fn direct(

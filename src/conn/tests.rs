@@ -2705,8 +2705,8 @@ fn syq_connects_only_for_new_ssh_logins() {
     let offered = |spec: &RemoteSpec, connection| {
         let mut login = spec.ssh_command(connection, false);
         login.arg("syq --server");
-        let offered = spec.offer_connection(connection, &login, None);
-        offered.map(|(command, _)| command)
+        let (command, offer) = spec.offer_connection(connection, &login, None)?;
+        offer.map(|_| command)
     };
     let logins = [
         SshConnection::Control,
@@ -2818,9 +2818,16 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
     let left_to_ssh = || {
         let mut login = Command::new(&ssh);
         login.args(["--", "example", "syq --server"]);
-        connections
-            .offer(&login, &[], "example", None, &|| false)
-            .is_none()
+        let options = ["-o".into(), "ControlPersist=5".into()];
+        let (command, offer) = connections
+            .offer(&login, &options, "example", None, &|| false)
+            .unwrap();
+        let arguments: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        let (options, login) = arguments.split_at(arguments.len() - 3);
+        assert!(options.ends_with(&["-o", "ControlPersist=5"]));
+        assert_eq!(login, ["--", "example", "syq --server"]);
+        assert_eq!(options.len() == 2, offer.is_none());
+        offer.is_none()
     };
     assert!(left_to_ssh());
     assert!(left_to_ssh());
@@ -2851,6 +2858,7 @@ fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: boo
     let (command, offer) = connections
         .offer(&login, &[], "example", None, &|| false)
         .unwrap();
+    let offer = offer.unwrap();
     let fetch = command.get_args().nth(3).unwrap().to_str().unwrap();
     let socket = fetch.rsplit(' ').next().unwrap().to_owned();
     let (output, ssh_output) = std::os::unix::net::UnixStream::pair().unwrap();

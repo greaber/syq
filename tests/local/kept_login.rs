@@ -140,11 +140,11 @@ canonicalizehostname false
 checkhostip no
 nohostauthenticationforlocalhost no
 permitlocalcommand no
-stricthostkeychecking accept-new
 tcpkeepalive true
 connectionattempts 1
 connecttimeout none
-{line}",
+{line}
+stricthostkeychecking accept-new",
             self.listener.local_addr().unwrap().port()
         );
         write(&self.t.path("config"), config.as_bytes());
@@ -341,6 +341,19 @@ fn installing_the_helper_takes_no_login_of_its_own() {
     let log = server.copy_with_managed_helper(|_| ());
     assert_eq!(log, [KEPT, "joins", "joins", "joins"]);
     assert_eq!(server.copy_with_managed_helper(|_| ()), ["joins"]);
+}
+
+/// ssh then connects itself, to ask about the key.
+#[test]
+fn a_login_to_a_host_not_known_yet_is_shared_as_well() {
+    let server = Server::new();
+    server.configure(&format!(
+        "stricthostkeychecking ask\nuserknownhostsfile {}",
+        server.t.s("no-such-file")
+    ));
+    let log = server.copy_with_managed_helper(|_| ());
+    assert_eq!(log, [KEPT, "joins", "joins", "joins"]);
+    assert_eq!(server.copy(|_| ()), ["joins"]);
 }
 
 /// By itself it would wait for the server to end the session.
