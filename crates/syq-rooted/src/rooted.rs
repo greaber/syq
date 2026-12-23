@@ -540,11 +540,15 @@ impl Root {
     /// `nearest`, for what must exist. Another program's directory in the
     /// place of one that must be new is not looked into.
     fn nearest_to_existing<'p>(&self, path: &'p [u8]) -> Result<(&File, &'p [u8])> {
+        // Looked at first: it can be created meanwhile, and `nearest` would
+        // still lead to its name.
+        let pending = self.awaited_must_be_new
+            && self.awaited.last().is_some_and(|new| {
+                new.directory.get().is_none() && beneath_or_at(path, &new.path).is_some()
+            });
         let nearest = self.nearest(path)?;
-        if let Some(new) = self.awaited.last().filter(|_| self.awaited_must_be_new) {
-            if new.directory.get().is_none() && beneath_or_at(path, &new.path).is_some() {
-                return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
-            }
+        if pending {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
         }
         Ok(nearest)
     }
