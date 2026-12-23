@@ -433,6 +433,9 @@ struct DownloadState {
     version: Option<String>,
     size: u64,
     part_size: u64,
+    /// The path below the root, in a record only the name: the partial file is
+    /// beside the file, and the next run can have another root.
+    #[serde(serialize_with = "file_name")]
     partial: String,
     dev: u64,
     ino: u64,
@@ -440,6 +443,10 @@ struct DownloadState {
     hash_algorithm: HashAlgorithm,
     // Comes last: `State::add` adds parts at the end of the record.
     parts: BTreeMap<u64, String>,
+}
+
+fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(path.rsplit('/').next().unwrap_or(path))
 }
 
 /// What listing an upload's destination found, and under which prefixes it
@@ -4093,9 +4100,17 @@ impl Engine {
         }
         let (state, mut saved) = match recovery {
             Some(recovery) => recovery,
-            None => self
-                .open_download_state(root, &object.key, &path)?
-                .context("the directory of the S3 download is gone")?,
+            None => {
+                let recovery = self
+                    .open_download_state(root, &object.key, &path)?
+                    .context("the directory of the S3 download is gone")?;
+                // The directory was missing before, and another copy has left a
+                // record since. Then the first request may have a wrong length.
+                if recovery.1.is_some() {
+                    (initial, initial_slot) = (None, None);
+                }
+                recovery
+            }
         };
         if let Some(old) = &saved {
             if old.schema != 1 && old.schema != 2 {
@@ -4761,15 +4776,29 @@ impl Engine {
         path: &RelativePath,
     ) -> Result<Option<(State, Option<DownloadState>)>> {
         let (parent, name) = path.leaf()?;
-        let Some(directory) = pruning::metadata_optional(root, &RelativePath::new(parent)?)? else {
-            return Ok(None);
-        };
         let (parent, name) = (std::str::from_utf8(parent)?, std::str::from_utf8(name)?);
-        let extra = format!("download:{}:{}:{name}", directory.dev, directory.ino);
-        let state = State::open_or_put_off(&self.identity(key, &extra))?;
+        let identity = |dev: u64, ino: u64, path: &str| {
+            let extra = format!("download:{dev}:{ino}:{path}");
+            self.identity(key, &extra)
+        };
+        // 0.12 named a record by the root and the path below it, which is the
+        // same without a directory in between. Go on with one that is left.
+        let mut record = identity(
+            root.identity().dev,
+            root.identity().ino,
+            &local::join(parent, name),
+        );
+        if !parent.is_empty() && State::peek::<DownloadState>(&record).is_none() {
+            let directory = RelativePath::new(parent.as_bytes())?;
+            let directory = pruning::metadata_optional(root, &directory)?.filter(|m| m.is_dir());
+            let Some(directory) = directory else {
+                return Ok(None);
+            };
+            record = identity(directory.dev, directory.ino, name);
+        }
+        let state = State::open_or_put_off(&record)?;
         let mut saved: Option<DownloadState> = state.load()?;
         if let Some(DownloadState { partial, .. }) = &mut saved {
-            // It is beside the file, and its path began at the earlier root.
             *partial = local::join(parent, partial.rsplit('/').next().unwrap_or_default());
         }
         Ok(Some((state, saved)))

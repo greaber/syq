@@ -2410,6 +2410,8 @@ fn serve(
                 probes.fetch_add(1, Ordering::Relaxed);
             }
             // Hold HEAD until LIST arrives: sequential discovery cannot pass.
+            let in_turn = fault == "prefix-recovery-all-in-turn";
+            gate.1.fetch_or(in_turn, Ordering::AcqRel);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut report = std::time::Instant::now() + Duration::from_secs(1);
             while !gate.1.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
@@ -2524,7 +2526,8 @@ fn serve(
     let start: usize = start.parse().unwrap();
     let end: usize = end.parse().unwrap();
     if recovery_run > 1
-        && (fault == "prefix-recovery-all" || (fault == "prefix-recovery-first" && start == 0))
+        && (fault.starts_with("prefix-recovery-all")
+            || (fault == "prefix-recovery-first" && start == 0))
     {
         // Retrying must not request a range already recorded and present locally.
         reply(&mut socket, 403, &[], b"", false);
@@ -3450,44 +3453,82 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     }
 }
 
+/// All parts of `file` arrive in the first run, but it fails at the end. So the
+/// second run, before which `change` is called, gets no part again and leaves
+/// nothing but the file.
+fn a_second_run_only_finishes(
+    server: &Server,
+    temp: &Path,
+    args: &[&str],
+    file: &Path,
+    change: impl FnOnce(&Path, serde_json::Value),
+) {
+    let first = server.cp(temp, args);
+    assert!(!first.status.success(), "{}", output_text(&first));
+    let (record, saved) = recovery_record(temp);
+    let partial = file.with_file_name(saved["partial"].as_str().unwrap());
+    assert!(partial.exists(), "{saved}");
+    change(&record, saved);
+    server.requests.store(0, Ordering::Relaxed);
+    let second = server.cp(temp, args);
+    assert!(second.status.success(), "{}", output_text(&second));
+    assert_eq!(server.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(std::fs::read(file).unwrap(), vec![b'x'; SIZE]);
+    let beside = std::fs::read_dir(file.parent().unwrap()).unwrap();
+    assert_eq!(beside.count(), 1);
+    let cache = std::fs::read_dir(record.parent().unwrap()).unwrap();
+    let mut left = cache.map(|entry| entry.unwrap().path());
+    assert!(!left.any(|path| path.extension().is_some_and(|name| name == "json")));
+}
+
 /// The first run creates the directories of the file, and the second finds
-/// them.
+/// them. So they begin at different ones.
 #[test]
 fn s3_multipart_download_into_a_new_directory_goes_on_after_an_interruption() {
-    for target in ["new", "new/below"] {
-        let server = Server::start("prefix-recovery-all");
+    for (target, source, file) in [
+        ("new", &["--srcs-in", "data"][..], "new/file"),
+        ("new/below", &["--srcs-in", "data"], "new/below/file"),
+        ("new", &["data"], "new/data/file"),
+    ] {
+        let server = Server::start("prefix-recovery-all-in-turn");
         let temp = crate::test_support::tempdir().unwrap();
-        let args = [
-            "--from",
-            "s3://bucket",
-            "--srcs-in",
-            "data",
-            // The first run gets all of the object, but fails at the end.
-            "--integrity-checking=transfer=blake3",
-            "--into",
-            target,
-        ];
-        let first = server.cp(temp.path(), &args);
-        assert!(!first.status.success(), "{}", output_text(&first));
-        let directory = temp.path().join(target);
-        let names = || {
-            let names = std::fs::read_dir(&directory).unwrap();
-            let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
-            names.collect::<Vec<_>>()
-        };
-        let [partial] = &names()[..] else {
-            panic!("{:?}", names());
-        };
-        assert!(partial.ends_with(".partial"), "{partial}");
-        server.requests.store(0, Ordering::Relaxed);
-        let retry = server.cp(temp.path(), &args);
-        assert!(retry.status.success(), "{}", output_text(&retry));
-        assert_eq!(names(), ["file"], "nothing is left of the first run");
-        assert_eq!(
-            std::fs::read(directory.join("file")).unwrap(),
-            vec![b'x'; SIZE]
-        );
+        let options = ["--integrity-checking=transfer=blake3", "--into", target];
+        let args = [&["--from", "s3://bucket"], source, &options].concat();
+        let file = temp.path().join(file);
+        a_second_run_only_finishes(&server, temp.path(), &args, &file, |_, _| {});
     }
+}
+
+/// By the directory where the copy begins, instead of that of the file.
+#[test]
+fn s3_multipart_download_goes_on_with_a_record_as_0_12_named_it() {
+    use std::os::unix::fs::MetadataExt;
+    let server = Server::start("prefix-recovery-all-in-turn");
+    let temp = crate::test_support::tempdir().unwrap();
+    let target = temp.path().join("download");
+    std::fs::create_dir(&target).unwrap();
+    let options = ["--integrity-checking=transfer=blake3", "--into", "download"];
+    let args = [&["--from", "s3://bucket", "data"][..], &options].concat();
+    let name = |directory: &Path, path: &str| {
+        let directory = directory.metadata().unwrap();
+        let identity = format!(
+            "syq.s3.v1\n{}\nus-east-1\nbucket\ndata/file\n{}\ndownload:{}:{}:{path}",
+            server.address,
+            blake3::hash(b"x-tigris-consistent\0true\0"),
+            directory.dev(),
+            directory.ino(),
+        );
+        format!("{}.json", blake3::hash(identity.as_bytes()))
+    };
+    let rename = |record: &Path, mut saved: serde_json::Value| {
+        assert!(record.ends_with(name(&target.join("data"), "file")));
+        let partial = format!("data/{}", saved["partial"].as_str().unwrap());
+        saved["partial"] = partial.into();
+        std::fs::write(record, saved.to_string()).unwrap();
+        std::fs::rename(record, record.with_file_name(name(&target, "data/file"))).unwrap();
+    };
+    let file = target.join("data/file");
+    a_second_run_only_finishes(&server, temp.path(), &args, &file, rename);
 }
 
 #[test]
