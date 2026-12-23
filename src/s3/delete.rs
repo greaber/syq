@@ -170,16 +170,23 @@ impl Deleter<'_> {
         check: &impl Fn() -> Result<()>,
         unsupported: &AtomicBool,
     ) -> (Vec<Option<Outcome>>, Option<anyhow::Error>) {
+        // A single deletion may have waited since it was admitted.
+        if !self.individual && unsupported.load(Relaxed) {
+            if let Err(error) = check() {
+                return (vec![None; targets.len()], Some(error));
+            }
+        }
         let mut outcomes = self.batch_once(targets, unsupported).await;
         // The SDK retries request-level failures. Errors carried inside an HTTP
         // success need their own bounded retries; never resend successful keys.
         for attempt in 2..=u64::from(self.retries) + 1 {
-            let failed = |outcome: &Option<Outcome>| outcome.as_ref()?.as_ref().err().cloned();
             let retry: Vec<_> = outcomes
                 .iter()
                 .enumerate()
-                .filter_map(|(i, outcome)| Some((i, failed(outcome)?)))
-                .filter(|(_, error)| error.bulk_retry)
+                .filter_map(|(i, outcome)| {
+                    let error = outcome.as_ref()?.as_ref().err()?;
+                    error.bulk_retry.then_some((i, error.throttled))
+                })
                 .collect();
             if retry.is_empty() {
                 break;
@@ -187,20 +194,29 @@ impl Deleter<'_> {
             if let Err(error) = check() {
                 return (outcomes, Some(error));
             }
-            let throttled = retry.iter().any(|(_, error)| error.throttled);
+            let throttled = retry.iter().any(|&(_, throttled)| throttled);
             tokio::time::sleep(super::retry::delay((attempt - 2) as u32, throttled)).await;
             if let Err(error) = check() {
                 return (outcomes, Some(error));
             }
-            let selected: Vec<_> = retry.iter().map(|(i, _)| targets[*i].clone()).collect();
+            let selected: Vec<_> = retry.iter().map(|&(i, _)| targets[i].clone()).collect();
             let retried = self.batch_once(&selected, unsupported).await;
             for ((index, _), result) in retry.into_iter().zip(retried) {
-                outcomes[index] = result.map(|result| {
-                    result.map(|_| attempt).map_err(|mut error| {
-                        error.attempts = attempt;
-                        error
-                    })
-                });
+                let result = match result {
+                    Some(result) => result,
+                    // Refused after all. The few keys of a retry keep their
+                    // failure until they are deleted here.
+                    None => {
+                        if let Err(error) = check() {
+                            return (outcomes, Some(error));
+                        }
+                        self.delete_one(&targets[index]).await
+                    }
+                };
+                outcomes[index] = Some(result.map(|_| attempt).map_err(|mut error| {
+                    error.attempts = attempt;
+                    error
+                }));
             }
         }
         (outcomes, None)

@@ -549,7 +549,12 @@ impl HttpConnector for OnlySingle {
 #[tokio::test(start_paused = true)]
 async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_allows() {
     let items: Vec<_> = (0..3500).collect();
-    for (automatic, cancel_after) in [(true, None), (false, None), (false, Some(200))] {
+    for (automatic, cancel_after) in [
+        (true, None),
+        (false, None),
+        (false, Some(200)),
+        (false, Some(201)),
+    ] {
         let (counts, batches) = (Arc::new(Counts::default()), Arc::new(AtomicUsize::new(0)));
         let client = bulk_client(OnlySingle(Delayed(counts.clone(), None), batches.clone()));
         let deleter = Deleter {
@@ -566,6 +571,7 @@ async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_a
         };
         let mut finished = vec![0; items.len()];
         let done = std::cell::Cell::new(0);
+        let mut sent_before = 0;
         let started = tokio::time::Instant::now();
         let result = deleter
             .run(
@@ -579,6 +585,9 @@ async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_a
                     assert!(result.is_ok(), "{result:?}");
                     finished[*n] += 1;
                     done.set(done.get() + 1);
+                    if Some(done.get()) == cancel_after {
+                        sent_before = counts.calls.load(Relaxed);
+                    }
                 },
             )
             .await;
@@ -586,10 +595,10 @@ async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_a
         assert_eq!(batches.load(Relaxed), 2);
         let peak = counts.peak.load(Relaxed);
         assert_eq!(counts.calls.load(Relaxed), done.get());
-        if let Some(n) = cancel_after {
+        if cancel_after.is_some() {
             assert!(result.unwrap_err().to_string().contains("cancelled"));
             // Only what was already sent still finishes.
-            assert!((n..n + 2).contains(&done.get()), "{}", done.get());
+            assert_eq!(done.get(), sent_before);
             assert!(finished.iter().all(|times| *times <= 1));
             continue;
         }
@@ -603,5 +612,72 @@ async fn refused_batches_are_deleted_one_by_one_as_many_at_a_time_as_the_limit_a
             assert_eq!(peak, 2);
             assert_eq!(rounds, 1750 + 1);
         }
+    }
+}
+
+/// Takes a batch, but fails its key `busy`, and refuses the next.
+#[derive(Clone, Debug)]
+struct OnceTaken(Arc<AtomicUsize>);
+impl HttpConnector for OnceTaken {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let first = self.0.fetch_add(1, Relaxed) == 0;
+        let (status, body) = match (request.method(), first) {
+            ("POST", true) => (
+                200,
+                "<DeleteResult><Deleted><Key>good</Key></Deleted>\
+                 <Error><Key>busy</Key><Code>SlowDown</Code></Error>\
+                 <Error><Key>slow</Key><Code>SlowDown</Code></Error></DeleteResult>",
+            ),
+            ("POST", false) => (501, ""),
+            _ => (204, ""),
+        };
+        HttpConnectorFuture::new(async move {
+            Ok(HttpResponse::new(
+                status.try_into().unwrap(),
+                SdkBody::from(body),
+            ))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_retry_keeps_what_is_known_of_each_key() {
+    let items = ["good", "busy", "slow"].map(|key| Target {
+        key: key.into(),
+        version: None,
+    });
+    for cancelled in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = bulk_client(OnceTaken(calls.clone()));
+        let mut outcomes = Vec::new();
+        let result = Deleter {
+            client: &client,
+            bucket: "bucket",
+            individual: false,
+            retries: 2,
+            concurrency: crate::deletion::Concurrency::filesystem(1),
+        }
+        .run(
+            &items,
+            Clone::clone,
+            || {
+                anyhow::ensure!(!cancelled || calls.load(Relaxed) < 2, "cancelled");
+                Ok(())
+            },
+            |target, outcome| {
+                let attempts = outcome.as_ref().map_or_else(|error| error.attempts, |n| *n);
+                outcomes.push((target.key.clone(), outcome.is_ok(), attempts));
+            },
+        )
+        .await;
+        assert_eq!(result.is_err(), cancelled);
+        let retried = if cancelled { (false, 1) } else { (true, 2) };
+        let expected = [
+            ("good".to_owned(), true, 1),
+            ("busy".to_owned(), retried.0, retried.1),
+            ("slow".to_owned(), retried.0, retried.1),
+        ];
+        assert_eq!(outcomes, expected);
+        assert_eq!(calls.load(Relaxed), if cancelled { 2 } else { 4 });
     }
 }
