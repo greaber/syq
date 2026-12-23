@@ -71,8 +71,9 @@ const SHORT_QUIET: Duration = Duration::from_millis(200);
 /// takes as long again and a quarter more until what else is in flight counts
 /// as accepted. An outage that ends before that is `short`.
 const DOWN: Duration = Duration::from_secs(10);
-/// It also is if it ends within this time from the start. This copy has not used
-/// up a quota then, but another one may have.
+/// It also is if it ends within this time from the first refusal and none was
+/// accepted since, as at the start of a copy. Even then, an earlier copy may have
+/// used up a quota.
 const DOWN_AT_START: Duration = Duration::from_secs(30);
 
 /// Slots stay open for others if one is freed no more often than this, and no
@@ -1587,7 +1588,7 @@ mod tests {
         // another had been accepted. So a quarter of all is expected, and half of
         // that is back.
         assert_eq!([5, 15].map(back), [64, 8]);
-        // If none was accepted so far, this copy has not used up a quota. But some
+        // If none was accepted since the first refusal, it is longer. But some
         // requests must not go back soon. Half of those that were refused at once
         // do then.
         for (soon, seconds, back) in [(true, 25, 256), (true, 35, 20), (false, 5, 20)] {
@@ -1604,7 +1605,7 @@ mod tests {
     /// Requests that must not go back soon keep to the rules for any other limit.
     #[test]
     fn without_retries_to_spare_the_limit_does_not_go_back_soon() {
-        for (soon, sizes, fast) in [(true, [4, 8, 16], 256), (false, [4, 6, 10], 0)] {
+        for (soon, sizes, fast) in [(true, [3, 6, 12], 256), (false, [3, 4, 5], 0)] {
             let start = || {
                 let mut client = Client::new(512, 512);
                 client.pressure = Pressure::new(512, 512, soon, client.now);
@@ -1617,11 +1618,7 @@ mod tests {
                 client.answer(true, left);
             }
             silence(&mut client, 3);
-            let limits = sizes.map(|_| {
-                quiet_round(&mut client);
-                client.pressure.limit()
-            });
-            assert_eq!(limits, sizes, "{soon}");
+            assert_eq!(client.rounds(usize::MAX, 3), sizes, "{soon}");
             // Everything is refused at once. Then one goes on for long, and
             // another one that is tried is refused.
             let mut client = start();

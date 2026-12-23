@@ -473,7 +473,7 @@ mod tests {
     /// The service may refuse all of these for a while, and no others. As it is
     /// not out, they do not come back as fast as all requests of a copy.
     #[test]
-    fn their_limit_does_not_double_for_long_after_they_were_all_refused() {
+    fn their_limit_doubles_only_to_half_of_what_was_refused_at_once() {
         let mut now = Instant::now();
         let mut apart = waiting(10_000, now);
         for _ in 0..5 {

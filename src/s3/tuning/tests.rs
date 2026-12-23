@@ -953,7 +953,18 @@ async fn copy_from(
     took: Duration,
     varied: f64,
 ) -> Copied {
-    let budget = new_budget(None, None);
+    copy_retrying(10, limiter, files, limit, took, varied).await
+}
+/// As `copy_from`, with each request sent again so often at most.
+async fn copy_retrying(
+    retries: u32,
+    limiter: &Arc<Mutex<Limiter>>,
+    files: usize,
+    limit: usize,
+    took: Duration,
+    varied: f64,
+) -> Copied {
+    let budget = Arc::new(Budget::new(None, None).retries(retries));
     budget.configure(limit, 4096, true);
     let start = Instant::now();
     let service = limiter.lock().unwrap().limit;
@@ -962,7 +973,7 @@ async fn copy_from(
         let (budget, limiter) = (budget.clone(), limiter.clone());
         tasks.spawn(async move {
             let mut permit = budget.acquire().await;
-            for attempt in 0..=10u32 {
+            for attempt in 0..=retries {
                 let counts = match service {
                     Limit::Part(count, _) => file.is_multiple_of(count),
                     _ => true,
@@ -993,7 +1004,7 @@ async fn copy_from(
                     return (attempt, true, start.elapsed().as_secs_f64());
                 }
                 answer(&permit, 503);
-                if attempt < 10 {
+                if attempt < retries {
                     // As the SDK waits, or as `retry::delay` says.
                     let (first, least) = match service {
                         Limit::Quota(..) => (2, 0.5),
@@ -1004,7 +1015,7 @@ async fn copy_from(
                     permit.back_off(Duration::from_secs_f64(delay)).await;
                 }
             }
-            (10, false, start.elapsed().as_secs_f64())
+            (retries, false, start.elapsed().as_secs_f64())
         });
     }
     let (mut refused, mut failed, mut most_attempts) = (0, 0, 0);
@@ -1375,6 +1386,19 @@ async fn a_short_outage_costs_little_more_than_its_own_time() {
         assert_eq!(copied.failed, 0, "{copied:?}");
         // On average, a request takes half as long again as `took`.
         assert!(copied.most < end, "{copied:?}, {end}");
+    }
+}
+
+/// If it was a quota that was used up, many requests are refused again when the
+/// limit goes back soon. With few retries, a copy cannot afford that.
+#[tokio::test(start_paused = true)]
+async fn with_few_retries_the_limit_does_not_go_back_soon() {
+    for (retries, soon) in [(3, false), (4, true)] {
+        let service = Limiter::new(Limit::DownUntil(0.7));
+        let took = Duration::from_millis(340);
+        let copied = copy_retrying(retries, &service, 4096, 4096, took, 1.0).await;
+        assert_eq!(copied.failed, 0, "{copied:?}");
+        assert_eq!(copied.most < 5.0, soon, "{retries} {copied:?}");
     }
 }
 
