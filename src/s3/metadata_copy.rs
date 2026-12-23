@@ -508,6 +508,12 @@ mod tests {
             super::copy_source("my-bucket", "key", Some("4_z+1.v-2")),
             "my-bucket/key?versionId=4_z%2B1.v-2"
         );
+        let head = aws_sdk_s3::operation::head_object::HeadObjectOutput::builder()
+            .e_tag("\"tag\"")
+            .build();
+        let update =
+            super::client::metadata_update_request("my-bucket", "a/b", &head, &head, &[]).unwrap();
+        assert_eq!(update.headers["x-amz-copy-source"], "my-bucket/a%2Fb");
     }
 
     #[test]
