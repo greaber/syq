@@ -198,9 +198,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
         plan.compare(time);
         if plan.ranged || plan.limit == 1 {
             tuner.lower(plan.limit, plan.reached, time);
-            if plan.at_work(time) > plan.limit {
-                tuner.postpone(time);
-            } else {
+            if plan.running <= plan.limit || !tuner.wait(time) {
                 plan.limit = tuner.observe(plan.done, plan.most, time);
             }
         }

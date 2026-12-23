@@ -558,16 +558,15 @@ fn connections_to_begin_with_have_to_pay() {
     assert_eq!(compare(16, 8 * MIB), 16);
 }
 
+/// Two connections were closed for one, but one of them takes very long.
 #[test]
-fn a_silent_connection_does_not_count_as_at_work() {
-    let (mut plan, now) = plan(64 * MIB, 8);
-    assert!(plan.go_on(&(0..1), now));
-    let (_, range) = plan.take(new(), now).unwrap();
-    plan.take(new(), now).unwrap();
-    assert_eq!(plan.at_work(now), 3);
-    let later = now + SILENT;
-    plan.arrived(FIRST, 0..MIB, true, later);
-    assert_eq!((plan.at_work(later), range.end), (1, 64 * MIB));
+fn a_surplus_connection_is_not_waited_for_for_long() {
+    let start = Instant::now();
+    let mut tuner = Tuner::new(1 << 40, Duration::from_millis(20), start);
+    tuner.lower(1, 5e6, start);
+    assert!(tuner.wait(start + tuner::LEAVING / 2));
+    assert_eq!(tuner.observe(1, MOST, start + tuner::LEAVING / 2), 1);
+    assert!(!tuner.wait(start + tuner::LEAVING));
 }
 
 #[test]
@@ -841,7 +840,7 @@ fn few_connections_are_kept_while_they_are_fast() {
     tuner.lower(1, 50e6, start);
     let (mut done, mut limits) = (0.0, vec![]);
     for step in 0..900 {
-        let speed = if step < 500 { 40e6 } else { 30e6 };
+        let speed = if step < 500 { 45e6 } else { 40e6 };
         done += speed * 0.01;
         let now = start + Duration::from_millis(10 * step);
         limits.push(tuner.observe(done as u64, MOST, now));

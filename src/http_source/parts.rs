@@ -841,13 +841,6 @@ impl Plan {
         self.limit + usize::from(help)
     }
 
-    /// The connections that bring something, or have only just been asked to.
-    fn at_work(&self, now: Instant) -> usize {
-        let parts = self.parts.values();
-        let heard = parts.filter(|part| now - part.heard < SILENT);
-        heard.map(|part| part.readers).sum()
-    }
-
     /// Whether a further connection would find something to do.
     fn wanted(&self, now: Instant) -> bool {
         let resumed = self.resume.is_none_or(|resume| now >= resume);
@@ -936,9 +929,7 @@ pub(super) fn download(
         // Do not ask for even more while the server has yet to send a range.
         if plan.running > 0 && (plan.ranged || plan.limit == 1) {
             tuner.lower(plan.limit, plan.reached, now);
-            if plan.at_work(now) > plan.limit {
-                tuner.postpone(now);
-            } else {
+            if plan.running <= plan.limit || !tuner.wait(now) {
                 plan.limit = tuner.observe(plan.done, plan.most, now);
                 pause = pause.min(tuner.pause(now));
             }

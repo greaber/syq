@@ -18,7 +18,9 @@ const FAR: Duration = Duration::from_millis(100);
 const WINDOW: Duration = Duration::from_millis(100);
 const MANY: usize = 8;
 /// A speed below this share of an earlier one shows that things have changed.
-const FALLEN: f64 = 0.7;
+const FALLEN: f64 = 0.85;
+/// How long to wait at most for surplus connections to end.
+pub(super) const LEAVING: Duration = Duration::from_secs(5);
 /// The share of their fair speed that further connections have to add. When
 /// something else holds the download back, they add nothing.
 const PAYING: f64 = 0.25;
@@ -33,7 +35,8 @@ pub(super) struct Tuner {
     worth: usize,
     /// How long a new connection takes to be answered.
     setup: Duration,
-    /// When the current number has taken effect.
+    /// When the current number was chosen, and when it has taken effect.
+    chosen: Instant,
     settled: Instant,
     /// When the measurement began, and what was done by then.
     began: Option<(Instant, u64)>,
@@ -55,6 +58,7 @@ impl Tuner {
             start: start.min(worth),
             worth,
             setup,
+            chosen: now,
             settled: now + setup,
             began: None,
             before: None,
@@ -78,10 +82,14 @@ impl Tuner {
         }
     }
 
-    /// More connections than that are still at work, so there is nothing to
-    /// measure yet.
-    pub fn postpone(&mut self, now: Instant) {
-        self.settle(now);
+    /// More connections than that are still at work. Returns whether to wait
+    /// until they are done before anything is measured. One can take forever.
+    pub fn wait(&mut self, now: Instant) -> bool {
+        let waits = now - self.chosen < LEAVING;
+        if waits {
+            (self.began, self.settled) = (None, now + self.setup * 3 / 2);
+        }
+        waits
     }
 
     fn window(&self) -> Duration {
@@ -161,6 +169,7 @@ impl Tuner {
     fn settle(&mut self, now: Instant) {
         self.doubted = false;
         self.began = None;
+        self.chosen = now;
         self.settled = now + self.setup * 3 / 2;
     }
 }
