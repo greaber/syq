@@ -7980,7 +7980,8 @@ fn server_copy_prune_protects_keys_under_skip_options() {
             ],
         );
         assert!(output.status.success(), "{fault}: {}", output_text(&output));
-        assert_eq!(server.requests.load(Ordering::Relaxed), 7);
+        // The name of the source, and a listing of each side.
+        assert_eq!(server.requests.load(Ordering::Relaxed), 3);
     }
 }
 
