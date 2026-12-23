@@ -1556,10 +1556,11 @@ impl Drop for JobAccess {
 impl Sched {
     /// Changes to the destination's directories wait a round trip each, one
     /// after another in the same directory. Send workers to as many
-    /// directories as there are, and no more to each than keep it busy. Files
-    /// of up to `batched` bytes go in batches. If the source is read in no
-    /// time, one worker is assumed to be enough until requests have shown
-    /// better (`note_directory_turns`).
+    /// directories as there are, and no more to each for its queued files than
+    /// keep it busy. Unread files that another worker has claimed go to
+    /// anyone. Files of up to `batched` bytes go in batches. If the source is
+    /// read in no time, one worker is assumed to be enough until requests have
+    /// shown better (`note_directory_turns`).
     pub fn spread_over_directories(&self, batched: u64, reads_fast: bool) {
         let assumed = Duration::from_micros(u64::from(reads_fast));
         let mut spread = Spread {
@@ -2867,9 +2868,9 @@ impl Sched {
         evidence.queued_files = g.files.len();
         evidence.activity =
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
-        // Small files are not split, and more workers than their directories
-        // have room for would only wait. Files that are compared first need no
-        // room, but count the same here.
+        // Small files are not split, and for queued ones more workers than
+        // their directories have room for would only wait. Files that are
+        // compared first need no room, but count the same here.
         let (files, unsplit) = match g.room(n) {
             Some(room) => (
                 room + evidence.unread_batch_files,

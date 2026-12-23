@@ -4001,7 +4001,7 @@ fn batches_grow_where_changes_take_little_time() {
 
 #[test]
 fn unread_files_of_a_batch_go_to_any_worker() {
-    let sched = spread_over(&[("a", 8)], true);
+    let sched = spread_over(&[("a", 4), ("b", 4)], true);
     let Some(Item::File(first)) = sched.try_next() else {
         panic!("expected a file")
     };
@@ -4010,12 +4010,16 @@ fn unread_files_of_a_batch_go_to_any_worker() {
     sched.begin_fast_batch(1, 8);
     sched.mark_fast(7);
     let files = batch.into_iter().map(|idx| (4096, idx)).collect();
-    let _shared = sched.share_fast_groups(files, [0..4, 4..8].into());
-    // Those of the directory that are still queued do not.
+    // The unread ones begin with those of `a`, which has its worker.
+    let _shared = sched.share_fast_groups(files, [0..2, 2..8].into());
     sched.push_file(test_job(b"a/another", 4096));
     assert!(sched.needs_worker_capacity());
-    let _second = enter(&sched).unwrap();
+    let (first, _place) = enter(&sched).unwrap();
     sched.begin_fast_batch(1, 1);
+    let (second, _place) = enter(&sched).unwrap();
+    sched.begin_fast_batch(1, 1);
+    assert_eq!([first, second], ["a", "b"]);
+    // Queued files still wait for room.
     assert!(!sched.needs_worker_capacity() && enter(&sched).is_none());
 }
 
