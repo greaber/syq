@@ -894,13 +894,14 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     store.upload(&[]);
     store.wait(10);
     store.download();
-    store.state.slow.store(50, Ordering::Relaxed);
+    store.state.slow.store(400, Ordering::Relaxed);
     store.state.most.store(0, Ordering::Relaxed);
     let again = store.download();
     assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
     // The directory's own page and one for each below it, beside the HEAD.
     assert_eq!(asked(&again, "LIST"), 4, "{again:?}");
     assert_eq!(store.state.most.load(Ordering::Relaxed), 5);
+    store.state.slow.store(0, Ordering::Relaxed);
     let mut objects = store.state.objects.lock().unwrap();
     let object = objects["backup/tree/a/00001"].clone();
     objects.insert("backup/tree/new/one".into(), object.clone());
