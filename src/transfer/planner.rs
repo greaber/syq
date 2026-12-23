@@ -158,6 +158,8 @@ pub(super) struct Planner<'a> {
     pub(super) keep_dirs: bool,
     /// Destination directories where --delete removes extras.
     pub(super) delete_roots: Vec<PathBytes>,
+    /// What this copy reads, when it prunes on the machine it reads from.
+    pub(super) prune_sources: Option<PruneSources>,
     pub(super) deletes: Deletes,
     pub(super) dry_run_changes: DryRunChanges,
     /// Descriptor-session capability for the source currently feeding
@@ -282,6 +284,73 @@ pub(super) struct FailedEntry<'a> {
     pub(super) dst: &'a [u8],
     pub(super) src: Option<&'a [u8]>,
     pub(super) kind: Option<DeclaredKind>,
+}
+
+/// The directories and exact files a copy reads, by the directory's device and
+/// inode. A second mount gives a directory another path, with other parents, so
+/// neither the paths nor the check of a source's ancestors shows that a
+/// destination directory is one the copy reads. Pruning must not delete there.
+#[derive(Default)]
+pub(super) struct PruneSources {
+    directories: std::collections::HashSet<(u64, u64)>,
+    leaves: std::collections::HashMap<(u64, u64), Vec<PathBytes>>,
+}
+
+impl PruneSources {
+    pub(super) fn add_directory(&mut self, entry: &Entry) {
+        if entry.kind == Kind::Dir {
+            self.directories.insert((entry.dev, entry.ino));
+        }
+    }
+
+    /// A file or symlink named as a source, by its parent and name.
+    pub(super) fn add_leaf(&mut self, parent: (u64, u64), name: &[u8]) {
+        self.leaves.entry(parent).or_default().push(name.to_vec());
+    }
+
+    /// Add to `found` what the copy reads of a destination entry found in
+    /// `root`: the directory itself, or exact files in it.
+    pub(super) fn find(
+        &self,
+        root: &[u8],
+        entry: &Entry,
+        found: &mut std::collections::HashSet<PathBytes>,
+    ) {
+        if entry.kind != Kind::Dir {
+            return;
+        }
+        let identity = (entry.dev, entry.ino);
+        if self.directories.contains(&identity) {
+            found.insert(join(root, &entry.path));
+        }
+        for name in self.leaves.get(&identity).into_iter().flatten() {
+            found.insert(join(&join(root, &entry.path), name));
+        }
+    }
+}
+
+/// Refuse a plan that deletes `path`, inside the pruned `root`, when it is one
+/// of `source_paths` or lies beneath one.
+pub(super) fn refuse_pruning_source(
+    source_paths: &std::collections::HashSet<PathBytes>,
+    root: &[u8],
+    path: &[u8],
+) -> Result<()> {
+    if source_paths.is_empty() {
+        return Ok(());
+    }
+    // The prefixes of a path leave out a root that is `/` or empty.
+    let source = ancestor_prefixes(path)
+        .chain([root, path])
+        .find(|path| source_paths.contains(*path));
+    match source {
+        Some(source) => bail!(CopyProblem::Conflict(format!(
+            "cannot prune destination {:?}: {:?} is also part of the source, seen through another mount",
+            display(root),
+            display(source)
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Keep destination-only candidates, borrowing source claim paths instead of
@@ -2230,6 +2299,9 @@ impl Planner<'_> {
             let Some(claim) = self.claim_for(&e) else {
                 continue;
             };
+            if let Some(sources) = &mut self.prune_sources {
+                sources.add_directory(&e);
+            }
             let dst_rel = join(sub, &e.path);
             if opts.expected_for(&dst_rel).is_some()
                 && e.kind != Kind::File
@@ -5881,7 +5953,8 @@ impl Planner<'_> {
     /// sides and never deleted — and a directory holding one can't be deleted
     /// either, which is decided here (not by a failing rmdir) so -n and the
     /// real run agree. Partials are recorded separately: whether one is
-    /// garbage depends on how its file fares this run.
+    /// garbage depends on how its file fares this run. An extra that is part
+    /// of a source, seen through a second mount, fails the whole plan.
     fn plan_deletes(
         &mut self,
         before: bool,
@@ -5901,6 +5974,8 @@ impl Planner<'_> {
             paths.sort_unstable();
             paths
         });
+        // Destination paths that are also a source.
+        let mut source_paths = std::collections::HashSet::new();
         // Destination-only directories a removal may find without access.
         let mut access_candidates = Vec::new();
         for root in roots.clone() {
@@ -5960,6 +6035,9 @@ impl Planner<'_> {
                                         continue;
                                     }
                                     entry.path = join(&prefix, &entry.path);
+                                }
+                                if let Some(sources) = &self.prune_sources {
+                                    sources.find(&root, &entry, &mut source_paths);
                                 }
                                 if save_times && entry.kind == Kind::Dir {
                                     let path = join(&root, &entry.path);
@@ -6192,6 +6270,7 @@ impl Planner<'_> {
                 }
             };
             for (path, ..) in &found.leaves {
+                refuse_pruning_source(&source_paths, &root, path)?;
                 needs_access(path, true);
             }
             self.deletes.leaves.append(&mut found.leaves);
@@ -6218,6 +6297,7 @@ impl Planner<'_> {
                             shown()
                         ));
                     } else {
+                        refuse_pruning_source(&source_paths, &root, &path)?;
                         needs_access(&path, false);
                         needs_access(&path, true);
                         self.deletes.dirs.entry(d).or_default().push((path, kind));
@@ -6299,7 +6379,9 @@ impl Planner<'_> {
                 Ok((self.run_deletes(original_times)?, planned))
             }
             Err(error) => {
-                self.progress.error(&format!("syq: delete: {error:#}"));
+                let (class, os_kind) = copy_error_details(&error);
+                self.progress
+                    .error_classified(&format!("syq: delete: {error:#}"), class, os_kind);
                 Ok((0, DeletePlan::Skipped("destination planning failed")))
             }
         }

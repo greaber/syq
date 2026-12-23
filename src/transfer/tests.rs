@@ -1410,6 +1410,56 @@ fn prune_walk_keeps_shields_recovery_and_nested_scopes() {
     assert!(walk.recovery_parents.contains(b"dst/old".as_slice()));
 }
 
+/// A mount gives a source directory a second path, which only its device and
+/// inode show. An exact file is known by its parent and name instead, so that
+/// a hard link to it is not taken for the source.
+#[test]
+fn prune_sources_are_found_by_directory_identity() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let mut entry = crate::fsops::lstat_entry(Vec::new(), directory.path()).unwrap();
+    let mut sources = PruneSources::default();
+    entry.ino = 1;
+    let dev = entry.dev;
+    sources.add_directory(&entry);
+    sources.add_leaf((dev, 2), b"named");
+    let find = |path: &str, dev: u64, ino: u64, kind: Kind| {
+        let mut found = std::collections::HashSet::new();
+        let entry = Entry {
+            path: path.into(),
+            dev,
+            ino,
+            kind,
+            ..entry.clone()
+        };
+        sources.find(b"dst", &entry, &mut found);
+        found.into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(find("", dev, 1, Kind::Dir), [b"dst".to_vec()]);
+    assert_eq!(find("m", dev, 1, Kind::Dir), [b"dst/m".to_vec()]);
+    assert_eq!(find("m", dev, 2, Kind::Dir), [b"dst/m/named".to_vec()]);
+    assert!(find("m", dev, 3, Kind::Dir).is_empty());
+    assert!(find("m", dev + 1, 1, Kind::Dir).is_empty());
+    assert!(find("file", dev, 1, Kind::File).is_empty());
+}
+
+#[test]
+fn prune_refuses_a_source_and_everything_beneath_it() {
+    for (source, root, path, refused) in [
+        ("dst/m", "dst", "dst/m", true),
+        ("dst/m", "dst", "dst/m/a/b", true),
+        ("dst/m", "dst", "dst/mm", false),
+        ("dst/m/a", "dst", "dst/m", false),
+        ("dst", "dst", "dst/a", true),
+        ("dst", "dst/a", "dst/a/b", true),
+        ("/", "/", "/a", true),
+        ("", "", "a", true),
+    ] {
+        let sources = [source.into()].into_iter().collect();
+        let result = refuse_pruning_source(&sources, root.as_bytes(), path.as_bytes());
+        assert_eq!(result.is_err(), refused, "{source:?} {root:?} {path:?}");
+    }
+}
+
 #[test]
 fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     let directory = crate::test_support::tempdir().unwrap();
