@@ -297,6 +297,24 @@ async fn an_object_that_always_needs_both_lookups_gets_them_at_once() {
     assert_eq!((seen.heads, seen.tags), (100, 10));
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_first_of_two_lookups_decides_without_the_second() {
+    let never = || std::future::pending::<Result<Option<()>>>();
+    let gone = async { Ok(None::<()>) };
+    assert_eq!(in_turn(gone, never()).await.unwrap(), None);
+    let refused = async { Err::<Option<()>, _>(anyhow::anyhow!("refused")) };
+    assert!(in_turn(refused, never()).await.is_err());
+    // An error of the second waits for what the first finds.
+    for found in [None, Some(())] {
+        let late = async {
+            tokio::time::sleep(ROUND_TRIP).await;
+            Ok(found)
+        };
+        let refused = async { Err::<Option<()>, _>(anyhow::anyhow!("refused")) };
+        assert_eq!(in_turn(late, refused).await.is_err(), found.is_some());
+    }
+}
+
 /// Output keeps the listed order, so results wait for a slow object before
 /// them. That holds up neither other lookups nor, until many wait, listing.
 #[tokio::test(start_paused = true)]

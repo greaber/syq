@@ -28,6 +28,7 @@ use listing::pattern::Pattern;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     io::Write,
     sync::atomic::AtomicUsize,
     task::{Poll, Waker},
@@ -849,21 +850,15 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
                         .transpose()?;
                 }
                 Need::HeadAndTags | Need::TagsAndHead if head.is_none() => {
-                    let (output, found) = tokio::join!(
-                        requests.head(store, &entry.key, first.take()),
-                        self.tags(&entry.key, None)
-                    );
-                    // Read them in the order in which they would have been
-                    // sent one by one: the first that fails, or finds the
-                    // object gone, decides.
-                    let tags_first = matches!(need, Need::TagsAndHead);
-                    if tags_first && !matches!(found, Ok(Some(_))) {
-                        return found.map(|_| None);
-                    }
-                    let Some(output) = output? else {
-                        return Ok(None);
+                    let output = requests.head(store, &entry.key, first.take());
+                    let found = self.tags(&entry.key, None);
+                    let both = if matches!(need, Need::HeadAndTags) {
+                        in_turn(output, found).await?
+                    } else {
+                        let both = in_turn(found, output).await?;
+                        both.map(|(found, output)| (output, found))
                     };
-                    let Some(found) = found? else {
+                    let Some((output, found)) = both else {
                         return Ok(None);
                     };
                     (head, tags) = (Some(output), Some(found));
@@ -933,6 +928,30 @@ impl<'a, 'f, W: Write> State<'a, 'f, W> {
             }
         }
     }
+}
+
+/// Run two lookups at once, and end as if `second` had followed `first`: if
+/// that fails or finds the object gone, `second` does not matter.
+async fn in_turn<A, B>(
+    first: impl Future<Output = Result<Option<A>>>,
+    second: impl Future<Output = Result<Option<B>>>,
+) -> Result<Option<(A, B)>> {
+    tokio::pin!(first, second);
+    let mut early = None;
+    let first = loop {
+        tokio::select! {
+            result = &mut first => break result?,
+            result = &mut second, if early.is_none() => early = Some(result),
+        }
+    };
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let second = match early {
+        Some(second) => second,
+        None => second.await,
+    };
+    Ok(second?.map(|second| (first, second)))
 }
 
 fn select_object(

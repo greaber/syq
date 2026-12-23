@@ -1660,7 +1660,7 @@ fn metadata_of_many_objects_is_read_together_and_written_in_order() {
         let bucket = Bucket::start(
             &objects,
             Faults {
-                heads_together: 60,
+                heads_together: 40,
                 ..Faults::default()
             },
         );
