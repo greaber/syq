@@ -1186,9 +1186,14 @@ impl Root {
         if !parent.settled() {
             return None;
         }
-        let name = component_cstring(leaf);
-        let directory = &parent.directory;
-        crate::inode_metadata::capture_entry(directory, &name, seen, selection, atime)
+        let (name, directory) = (component_cstring(leaf), &parent.directory);
+        let captured =
+            crate::inode_metadata::capture_entry(directory, &name, seen, selection, atime);
+        if captured.is_none() {
+            // The directory may have changed: look before the next entry.
+            parent.settled = None;
+        }
+        captured
     }
 
     /// Look at `path` itself without opening it, with `held` as for
@@ -3870,7 +3875,7 @@ impl HeldParent {
     }
 
     /// Whether the directory shows changes of its entries, and there were none
-    /// for a while when it was first asked.
+    /// for a while when this was last looked at.
     #[cfg(target_os = "linux")]
     fn settled(&mut self) -> bool {
         *self.settled.get_or_insert_with(|| {

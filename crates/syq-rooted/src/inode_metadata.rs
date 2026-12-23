@@ -594,10 +594,10 @@ mod platform {
     }
 
     /// `super::capture_entry`. Each call resolves the name anew. That it led to
-    /// the same file each time is shown by the directory, whose entries have not
-    /// changed since before the first. The file's own change time could not show
-    /// it: a file that is moved away and back within a tick of the clock can keep
-    /// the same one, and an exchange does not set it on XFS.
+    /// the same file each time is shown by the directory, looked at last: its
+    /// entries have not changed since before the first. The file's own change
+    /// time could not show it: a file that is moved away and back within a tick
+    /// of the clock can keep the same one, and an exchange does not set it on XFS.
     pub(super) fn capture_entry(
         directory: &File,
         name: &CStr,
