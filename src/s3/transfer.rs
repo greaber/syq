@@ -309,7 +309,8 @@ struct UploadState {
     metadata: Metadata,
     #[serde(default, skip_serializing_if = "Algorithm::is_sha256")]
     algorithm: Algorithm,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    // Comes last: `State::add` adds parts at the end of the record.
+    #[serde(default)]
     completed: BTreeMap<i32, UploadedPart>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -320,11 +321,6 @@ struct UploadedPart {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     checksum: String,
     length: u64,
-}
-struct Acknowledged {
-    parts: BTreeMap<i32, UploadedPart>,
-    saved: tokio::time::Instant,
-    dirty: bool,
 }
 impl UploadState {
     fn acknowledged_part(&self, number: i32, etag: &str, checksum: &str, length: u64) -> bool {
@@ -427,9 +423,10 @@ struct DownloadState {
     partial: String,
     dev: u64,
     ino: u64,
-    parts: BTreeMap<u64, String>,
     #[serde(default)]
     hash_algorithm: HashAlgorithm,
+    // Comes last: `State::add` adds parts at the end of the record.
+    parts: BTreeMap<u64, String>,
 }
 
 /// What listing an upload's destination found, and under which prefixes it
@@ -2390,13 +2387,11 @@ impl Engine {
             let state = if recorded {
                 let state = State::open(&self.identity(&source.key, "upload"))?;
                 let saved: Option<UploadState> = state.load()?;
-                anyhow::ensure!(
-                    saved
-                        .as_ref()
-                        .is_some_and(|saved| saved.upload_id == upload.upload_id
-                            && saved.digest == upload.digest),
-                    "upload recovery changed during preparation; rerun the copy"
-                );
+                let saved = saved.filter(|saved| {
+                    saved.upload_id == upload.upload_id && saved.digest == upload.digest
+                });
+                let changed = "upload recovery changed during preparation; rerun the copy";
+                state.go_on_with(&saved.context(changed)?)?;
                 state
             } else {
                 // This upload has never been published in the recovery cache.
@@ -2413,16 +2408,6 @@ impl Engine {
                     }
                 } else {
                     payload
-                };
-                let acknowledged = Mutex::new(Acknowledged {
-                    parts: upload.completed.clone(),
-                    saved: tokio::time::Instant::now(),
-                    dirty: false,
-                });
-                let save = |parts: &BTreeMap<i32, UploadedPart>| {
-                    let mut record = upload.clone();
-                    record.completed = parts.clone();
-                    state.save(&record)
                 };
                 // Stop admitting parts on failure, but drain requests already in flight.
                 let failed = Failed::default();
@@ -2449,8 +2434,7 @@ impl Engine {
                     let payload = &payload;
                     let upload = &upload;
                     let uploaded = &uploaded;
-                    let acknowledged = &acknowledged;
-                    let save = &save;
+                    let state = &state;
                     let failed = &failed;
                     let parts = &parts;
                     let (sent_before, sending) = (&sent_before, &sending);
@@ -2585,24 +2569,12 @@ impl Engine {
                             None => (!algorithm.is_sha256()).then(|| recorded.to_owned()),
                         };
                         if let Some(identity) = identity {
-                            let mut acknowledged = acknowledged.lock().await;
-                            acknowledged.parts.insert(
-                                number,
-                                UploadedPart {
-                                    etag: etag.into(),
-                                    checksum: identity,
-                                    length,
-                                },
-                            );
-                            acknowledged.dirty = true;
-                            // The record grows with each part. Saving at most
-                            // once a second bounds its rewrites; an unsaved
-                            // acknowledgment only uploads that part again.
-                            if acknowledged.saved.elapsed() >= Duration::from_secs(1) {
-                                save(&acknowledged.parts)?;
-                                acknowledged.saved = tokio::time::Instant::now();
-                                acknowledged.dirty = false;
-                            }
+                            let part = UploadedPart {
+                                etag: etag.into(),
+                                checksum: identity,
+                                length,
+                            };
+                            state.add(index + 1, &part)?;
                         }
                         slot.completed(length);
                         self.progress.add_bytes(length);
@@ -2631,13 +2603,6 @@ impl Engine {
                         })
                         .collect::<Vec<Result<_>>>()
                         .await;
-                if results.iter().any(Result::is_err) {
-                    let acknowledged = acknowledged.lock().await;
-                    if acknowledged.dirty {
-                        // Keep the part failure as the reported error.
-                        let _ = save(&acknowledged.parts);
-                    }
-                }
                 let completed = results.into_iter().collect::<Result<Vec<_>>>()?;
                 self.check_cancelled()?;
                 // The parts' bodies checked the opened file after reading it;
@@ -4230,20 +4195,11 @@ impl Engine {
         } else {
             range_size
         };
-        struct DownloadRecord {
-            state: DownloadState,
-            saved: tokio::time::Instant,
-            dirty: bool,
-        }
-        let record = Arc::new(Mutex::new(DownloadRecord {
-            state: record,
-            saved: tokio::time::Instant::now(),
-            dirty: false,
-        }));
+        let record = Arc::new(Mutex::new(record));
         // Without a part, as when there is no room for the object or it can be
         // found but not read, there is no progress for a rerun to keep.
-        let abandon = |record: &DownloadRecord| {
-            if record.state.parts.is_empty() && remove_partial(root, &record.state).is_ok() {
+        let abandon = |record: &DownloadState| {
+            if record.parts.is_empty() && remove_partial(root, record).is_ok() {
                 let _ = state.clear();
             }
         };
@@ -4322,7 +4278,7 @@ impl Engine {
                         self.progress.bytes_unchanged.fetch_add(length, Relaxed);
                         return Ok::<_, anyhow::Error>((index, None));
                     }
-                    let previous = record.lock().await.state.parts.get(&index).cloned();
+                    let previous = record.lock().await.parts.get(&index).cloned();
                     if let Some(hash) = previous {
                         let f = file.clone();
                         let actual = tokio::task::spawn_blocking(move || {
@@ -4372,18 +4328,9 @@ impl Engine {
                         result => result?,
                     };
                     let mut record = record.lock().await;
-                    record.state.parts.insert(index, hash);
-                    if let Some(hash) = second {
-                        record.state.parts.insert(index + 1, hash);
-                    }
-                    record.dirty = true;
-                    // The record grows with each part. Saving at most once a
-                    // second bounds its rewrites; an unsaved part only
-                    // downloads again on resume.
-                    if record.saved.elapsed() >= Duration::from_secs(1) {
-                        state.save(&record.state)?;
-                        record.saved = tokio::time::Instant::now();
-                        record.dirty = false;
+                    for (index, hash) in (index..).zip([Some(hash), second].into_iter().flatten()) {
+                        state.add(index, &hash)?;
+                        record.parts.insert(index, hash);
                     }
                     Ok((index, pieces))
                 }
@@ -4402,7 +4349,7 @@ impl Engine {
         let published = async {
             let copied = copied?;
             flushed?;
-            let partial = record.lock().await.state.partial.clone();
+            let partial = record.lock().await.partial.clone();
             let partial_path = RelativePath::new(partial.as_bytes())?;
             // A network filesystem may flush here; keep that off the async workers.
             let writer = file.clone();
@@ -4467,12 +4414,7 @@ impl Engine {
         }
         .await;
         if let Err(error) = published {
-            let record = record.lock().await;
-            abandon(&record);
-            if record.dirty {
-                // Keep the download or publication failure as the reported error.
-                let _ = state.save(&record.state);
-            }
+            abandon(&*record.lock().await);
             return Err(error);
         }
         if let Some(cleanup) = &mut cleanup {
@@ -6078,10 +6020,37 @@ mod tests {
         assert_eq!(record.schema, 1);
         assert_eq!(record.algorithm, Algorithm::Sha256);
         assert!(record.completed.is_empty());
+        let mut written = serde_json::to_value(&record).unwrap();
+        // Now also written while it is empty: that is where parts are added.
+        let completed = written.as_object_mut().unwrap().remove("completed");
+        assert_eq!(completed, Some(serde_json::json!({})));
         assert_eq!(
-            serde_json::to_value(&record).unwrap(),
+            written,
             serde_json::from_str::<serde_json::Value>(fixture).unwrap()
         );
+    }
+
+    /// `State::add` relies on it.
+    #[test]
+    fn records_end_with_their_parts() {
+        let upload: UploadState =
+            serde_json::from_str(include_str!("../../tests/fixtures/s3-upload-v1.json")).unwrap();
+        let download = DownloadState {
+            schema: 2,
+            etag: "etag".into(),
+            version: None,
+            size: 1,
+            part_size: 1,
+            partial: "partial".into(),
+            dev: 1,
+            ino: 1,
+            hash_algorithm: HashAlgorithm::Blake3,
+            parts: BTreeMap::new(),
+        };
+        let upload = serde_json::to_string(&upload).unwrap();
+        assert!(upload.ends_with(r#","completed":{}}"#), "{upload}");
+        let download = serde_json::to_string(&download).unwrap();
+        assert!(download.ends_with(r#","parts":{}}"#), "{download}");
     }
 
     #[test]
