@@ -48,6 +48,7 @@ pub(in crate::fsops) struct PatchStream {
     received: u64,
     /// For a new file only, the copy that may resume a dropped connection.
     streaming: Option<stages::Streaming>,
+    stop: Stop,
     prefix: Prefix,
     #[cfg(target_os = "linux")]
     writeback: Option<writeback::Stream>,
@@ -101,7 +102,8 @@ impl Drop for PatchStream {
                 self.data_len,
             );
         } else {
-            discard_stage(&stage);
+            // A retry replaces it, once this connection is given up.
+            self.stop.unless_set(|| discard_stage(&stage));
         }
     }
 }
@@ -230,6 +232,7 @@ impl FsOps {
             data_len,
             received: 0,
             streaming: None,
+            stop: self.stop.clone(),
             prefix: Prefix::default(),
             #[cfg(target_os = "linux")]
             writeback: None,

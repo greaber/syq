@@ -260,6 +260,8 @@ fn read_stream_shrinks_before_the_next_read_and_fences_late_updates() {
 
 use super::*;
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
@@ -366,6 +368,213 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
     server.join().unwrap();
     assert_eq!(std::fs::read(&partial).unwrap(), b"keep");
     assert!(!target.exists(), "revoked writes must not publish the file");
+}
+
+/// What a server writes waits while `shut` is locked.
+#[derive(Default)]
+struct Gate {
+    shut: std::sync::Mutex<()>,
+    reached: AtomicBool,
+}
+
+struct Gated(TcpStream, Arc<Gate>);
+
+impl Write for Gated {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.1.reached.store(true, Ordering::SeqCst);
+        drop(self.1.shut.lock());
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+struct TestWorker {
+    reader: FrameReader<TcpStream>,
+    writer: FrameWriter<TcpStream>,
+    number: u64,
+    server: std::thread::JoinHandle<anyhow::Result<()>>,
+}
+
+impl TestWorker {
+    fn new(authority: &Arc<crate::restricted::RestrictedAuthority>, gate: &Arc<Gate>) -> Self {
+        let (socket, served) = tcp_test_pair();
+        let (authority, gate) = (authority.clone(), gate.clone());
+        let server = std::thread::spawn(move || {
+            serve(
+                served.try_clone().unwrap(),
+                Gated(served.try_clone().unwrap(), gate),
+                ServeSession {
+                    data_socket: Some(served.into()),
+                    checker: Some(Checker::Destination(authority)),
+                    ..ServeSession::new(DescriptorSessionSlot::default())
+                },
+            )
+        });
+        let mut reader = FrameReader::new(socket.try_clone().unwrap());
+        let mut writer = FrameWriter::new(socket, true);
+        writer.write_msg(&tcp_test_hello(b"")).unwrap();
+        let hello = reader.read_msg::<Response>().unwrap();
+        let Response::HelloOk { number, .. } = hello else {
+            panic!("{hello:?}");
+        };
+        Self {
+            reader,
+            writer,
+            number: number.unwrap(),
+            server,
+        }
+    }
+
+    fn wait_until(&self, what: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !what() {
+            assert!(!self.server.is_finished() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Hold the first request of a kind from when the first of these files exists
+/// until the second does.
+#[cfg(debug_assertions)]
+fn hold_request(kind: &str, directory: &Path) -> [PathBuf; 2] {
+    let files = ["ready", "go-on"].map(|name| directory.join(name));
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST", kind);
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_READY_FILE", &files[0]);
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &files[1]);
+    files
+}
+
+/// What arrived on it before is done again over another connection.
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
+    // A restricted receiver takes whole blocks of this size.
+    const BLOCK: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+    let (old, new) = ([b'o'; BLOCK], [b'n'; BLOCK]);
+    let root = crate::test_support::tempdir().unwrap();
+    let markers = crate::test_support::tempdir().unwrap();
+    let [ready, go_on] = hold_request("write", markers.path());
+    let authority = crate::restricted::tests::time_preserving_test_authority(root.path());
+    let authority = Arc::new(authority);
+    let connect = || TestWorker::new(&authority, &Arc::default());
+    let target = root.path().join("target");
+    let path = target.as_os_str().as_bytes().to_vec();
+    let copy_id = CopyId::default();
+    let write = |off, data: &[u8]| Request::WriteRange {
+        path: path.clone(),
+        inplace: false,
+        copy_id,
+        attempt: 0,
+        off,
+        hash: fsops::content_digest(data),
+        data: data.to_vec().into(),
+    };
+
+    let mut slow = connect();
+    slow.writer
+        .write_msg(&Request::Prepare {
+            path: path.clone(),
+            size: 2 * BLOCK as u64,
+            inplace: false,
+            copy_id,
+            mode: 0o600,
+            flags: 0,
+            acl: false,
+            scanned: crate::proto::ScannedDestination::Unknown,
+            attempt: 0,
+            create_if_missing: true,
+            group: None,
+            update: None,
+        })
+        .unwrap();
+    let prepared = slow.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(prepared, Response::Prepared(_)), "{prepared:?}");
+    slow.writer.write_msg(&write(0, &old)).unwrap();
+    slow.writer.write_msg(&write(BLOCK as u64, &old)).unwrap();
+    slow.wait_until(|| ready.exists());
+
+    let mut other = connect();
+    let gave_up = Request::GaveUp(vec![slow.number]);
+    other.writer.write_msg(&gave_up).unwrap();
+    other.writer.write_msg(&write(0, &new)).unwrap();
+    other.wait_until(|| given_up::is_given_up(slow.number));
+    let partial = fsops::partial_path(&target, &copy_id).unwrap();
+    assert!(std::fs::read(&partial).unwrap() == [0; 2 * BLOCK]);
+    std::fs::write(&go_on, b"").unwrap();
+    // Its client may have lost only the source, and still listen.
+    for worker in [&mut other, &mut slow] {
+        let written = worker.reader.read_msg::<Response>().unwrap();
+        assert!(matches!(written, Response::Ok), "{written:?}");
+    }
+    slow.server.join().unwrap().unwrap();
+    assert!(std::fs::read(&partial).unwrap() == [new, [0; BLOCK]].concat());
+}
+
+/// A client that still listens would blame the file for it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_request_that_was_cut_short_gets_no_answer() {
+    let root = crate::test_support::tempdir().unwrap();
+    let markers = crate::test_support::tempdir().unwrap();
+    let [ready, go_on] = hold_request("file-hash", markers.path());
+    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
+    let target = root.path().join("target");
+    std::fs::write(&target, b"contents").unwrap();
+    let hash = Request::FileHash {
+        path: target.as_os_str().as_bytes().to_vec(),
+        source: None,
+    };
+    let [mut slow, mut other] = [(); 2].map(|()| TestWorker::new(&authority, &Arc::default()));
+    slow.writer.write_msg(&hash).unwrap();
+    slow.wait_until(|| ready.exists());
+    let gave_up = Request::GaveUp(vec![slow.number]);
+    other.writer.write_msg(&gave_up).unwrap();
+    other.writer.write_msg(&hash).unwrap();
+    other.wait_until(|| given_up::is_given_up(slow.number));
+    std::fs::write(&go_on, b"").unwrap();
+    let answer = other.reader.read_msg::<Response>().unwrap();
+    assert!(matches!(answer, Response::FileHash { .. }), "{answer:?}");
+    let answer = slow.reader.read_msg::<Response>();
+    assert!(answer.is_err(), "{answer:?}");
+    slow.server.join().unwrap().unwrap();
+}
+
+/// A client that is gone may never take its reply.
+#[test]
+fn a_worker_that_waits_to_reply_holds_nobody_up() {
+    let root = crate::test_support::tempdir().unwrap();
+    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
+    let probe = |name: &str| Request::ProbePartial {
+        path: root.path().join(name).as_os_str().as_bytes().to_vec(),
+        copy_id: CopyId::default(),
+    };
+    let mut other = TestWorker::new(&authority, &Arc::default());
+    // The authority is for the target alone.
+    let (carried_out, refused) = (probe("target"), probe("other"));
+    for request in [&carried_out, &refused, &Request::TransportStats] {
+        let gate = Arc::<Gate>::default();
+        let mut lost = TestWorker::new(&authority, &gate);
+        let shut = gate.shut.lock().unwrap();
+        gate.reached.store(false, Ordering::SeqCst);
+        lost.writer.write_msg(request).unwrap();
+        lost.wait_until(|| gate.reached.load(Ordering::SeqCst));
+
+        let gave_up = Request::GaveUp(vec![lost.number]);
+        other.writer.write_msg(&gave_up).unwrap();
+        other.writer.write_msg(&carried_out).unwrap();
+        let reply = other.reader.read_msg::<Response>();
+        let answered = matches!(&reply, Ok(reply) if !matches!(reply, Response::Err(_)));
+        assert!(answered, "{request:?}: {reply:?}");
+        drop(shut);
+        let reply = lost.reader.read_msg::<Response>().unwrap();
+        let was_refused = matches!(reply, Response::Err(_));
+        assert_eq!(was_refused, std::ptr::eq(request, &refused), "{reply:?}");
+        drop((lost.reader, lost.writer));
+        lost.server.join().unwrap().unwrap();
+    }
 }
 
 #[test]

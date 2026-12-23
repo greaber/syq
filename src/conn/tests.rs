@@ -80,6 +80,7 @@ fn hello_ok() -> Response {
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: None,
+        number: None,
     }
 }
 
@@ -181,6 +182,7 @@ fn response_start_precedes_payload_and_buffered_replies_have_no_wait() {
         reader: None,
         label: "reply timing test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -242,6 +244,7 @@ fn try_recv_takes_arrived_deferred_replies_and_waits_for_none() {
         reader: Some(reader),
         label: "deferred reply test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -989,6 +992,7 @@ fn inactive_remote_stream_fence_does_not_write_or_take_the_reader() {
         reader: None,
         label: "inactive stream test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -1112,6 +1116,7 @@ fn remote_streaming_reuses_the_connection_reader_across_large_ranges() {
         reader: Some(reader),
         label: "stream reply reader test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -1269,6 +1274,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let info = TcpInfo {
@@ -1407,6 +1413,7 @@ fn hello_carries_destination_initialization_before_readiness() {
                 platform: crate::identity::platform(),
                 supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
                 ssh_worker_ticket: None,
+                number: None,
             })
             .unwrap();
     });
@@ -1430,6 +1437,7 @@ fn hello_carries_destination_initialization_before_readiness() {
         reader: Some(reader),
         label: "pipelined hello test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -1491,6 +1499,7 @@ fn unexpected_hello_response_reports_version_skew_without_retry() {
         reader: Some(reader),
         label: "version-skew test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -1571,6 +1580,7 @@ fn ssh_exit_255_wins_over_a_missing_wire_preamble() {
         reader: None,
         label: "retryable SSH test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -1629,6 +1639,7 @@ fn dropping_a_pipe_connection_closes_stdin_before_waiting_for_the_peer() {
         reader: None,
         label: "pipe teardown test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -1779,6 +1790,7 @@ fn a_full_reply_byte_limit_still_drains_replies_while_requests_are_sent() {
         reader: Some(reader),
         label: "reply byte limit test".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -1941,6 +1953,7 @@ fn repeatedly_retiring_timed_out_tcp_connections_joins_their_readers() {
             reader: Some(reader),
             label: "test tcp".into(),
             dead: false,
+            given_up: Default::default(),
             rpc_observation: None,
             write_stream: None,
             peer: None,
@@ -2024,6 +2037,7 @@ fn hostile_scan_cannot_deliver_excluded_entries_to_the_planner() {
             reader: Some(reader),
             label: "hostile source".into(),
             dead: false,
+            given_up: Default::default(),
             rpc_observation: None,
             write_stream: None,
             peer: None,
@@ -2370,6 +2384,7 @@ fn ssh_inherits_host_key_policy() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let command = spec.ssh_command(SshConnection::Independent, false);
@@ -2439,6 +2454,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let endpoint = Endpoint::Remote(spec.clone());
@@ -2481,6 +2497,7 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -2577,6 +2594,7 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let resolved = |connection| {
@@ -3200,6 +3218,7 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -3407,6 +3426,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
 
@@ -3679,6 +3699,7 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
         reader: Some(reader),
         label: "hostile vector reply".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,
@@ -3690,6 +3711,50 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
         detached: false,
     };
     receive_hello(conn, false).unwrap()
+}
+
+#[test]
+fn a_connection_names_those_that_were_given_up_before_its_next_request() {
+    let shared = Default::default();
+    let connect = |number| {
+        let mut conn = connection_replaying(&[]);
+        conn.given_up = given_up::Membership::new(&shared);
+        conn.given_up.set_number(number);
+        let (sent, output) = std::io::pipe().unwrap();
+        conn.w = FrameWriter::new(Box::new(output), false);
+        (conn, FrameReader::new(sent))
+    };
+    let named_before_next = |conn: &mut RemoteConn, sent: &mut FrameReader<_>| {
+        conn.send(Request::TransportStats).unwrap();
+        let mut named = Vec::new();
+        loop {
+            match sent.read_msg::<Request>().unwrap() {
+                Request::GaveUp(numbers) => named.push(numbers),
+                Request::TransportStats => return named,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let (mut control, mut from_control) = connect(None);
+    let (mut lost, _) = connect(Some(5));
+    let (mut other, mut from_other) = connect(Some(6));
+    assert!(named_before_next(&mut other, &mut from_other).is_empty());
+    lost.lost(&anyhow!("no route"));
+    assert_eq!(named_before_next(&mut other, &mut from_other), [[5]]);
+    assert!(named_before_next(&mut other, &mut from_other).is_empty());
+    assert_eq!(named_before_next(&mut control, &mut from_control), [[5]]);
+
+    // A worker needs both of its connections. One that it closes itself has
+    // left nothing undone.
+    let mut source = connection_replaying(&[]);
+    source.set_partner(other.replaced());
+    source.end_early();
+    assert!(named_before_next(&mut control, &mut from_control).is_empty());
+    source.lost(&anyhow!("no route"));
+    source.lost(&anyhow!("no route"));
+    assert_eq!(named_before_next(&mut control, &mut from_control), [[6]]);
+    // The copy ends with its control, so nobody takes over from that.
+    assert!(control.replaced().is_none());
 }
 
 /// Scans of named sources of this machine come from what was looked up when
@@ -3787,7 +3852,7 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         ]);
         let sent = conn.requests_sent().unwrap();
         let registration = conn.send_pending(Request::TransportStats).unwrap();
-        conn.scan_registered(b"root", true, false).unwrap();
+        conn.scan_registered(b"root", true, false, None).unwrap();
         // Its reply comes first, and the scan waits behind it.
         assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
         if registered {
@@ -3806,6 +3871,85 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         );
         assert_eq!(result.is_ok(), expected);
         assert_eq!(conn.requests_sent(), Some(sent + 2));
+    }
+}
+
+/// The contents that come with a listing are kept if they were asked for and
+/// are no more than that.
+#[test]
+fn a_listing_brings_only_the_contents_that_were_asked_for() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session
+        .register(std::fs::File::open(temporary.path()).unwrap())
+        .unwrap();
+    let source = RegisteredPath::new(ticket.root_id(), b"source".to_vec()).unwrap();
+    let mut with_attributes = entry(b"file");
+    with_attributes.inode_metadata = Some(Box::new(crate::inode_metadata::InodeMetadata {
+        xattrs: Some(crate::inode_metadata::ExtendedAttributes {
+            privileged: false,
+            values: vec![(b"user.x".to_vec(), vec![b'x'; 100])],
+        }),
+        ..Default::default()
+    }));
+    let contents = |path: &[u8], bytes: usize, source: Option<Entry>| {
+        let block = crate::proto::SmallBlock {
+            source,
+            data: vec![1; bytes],
+            hash: [0; 32],
+        };
+        Response::ScanContents(vec![(path.to_vec(), block)])
+    };
+    let listing = || Response::ScanBatch(vec![entry(b"")]);
+    for (asked, replies, kept) in [
+        (Some(20), vec![contents(b"file", 20, None), listing()], true),
+        (
+            Some(20),
+            vec![contents(b"file", 21, None), listing()],
+            false,
+        ),
+        (
+            Some(20),
+            vec![contents(b"file", 20, Some(with_attributes)), listing()],
+            false,
+        ),
+        (
+            Some(20),
+            vec![contents(b"../file", 20, None), listing()],
+            false,
+        ),
+        (
+            Some(20),
+            vec![listing(), contents(b"file", 20, None)],
+            false,
+        ),
+        (
+            Some(20),
+            vec![contents(b"a", 5, None), contents(b"b", 5, None), listing()],
+            false,
+        ),
+        (None, vec![contents(b"file", 20, None), listing()], false),
+    ] {
+        let described = format!("{asked:?} {replies:?}");
+        let mut conn = connection_replaying(&[replies, vec![Response::ScanDone]].concat());
+        let store = ListedContents::default();
+        let asked = asked.map(|bytes| (bytes, store.clone()));
+        conn.scan_registered(b"root", true, false, asked).unwrap();
+        conn.registered_scan_is_of(&source);
+        let result = conn.scan(
+            b"root",
+            Some(&source),
+            true,
+            &[],
+            false,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |warning| panic!("{warning}"),
+        );
+        assert_eq!(result.is_ok(), kept, "{described}");
+        if kept {
+            assert_eq!(store.lock().unwrap()[&b"source/file"[..]].data, [1; 20]);
+        }
     }
 }
 
@@ -4085,6 +4229,7 @@ fn only_sessions_within_a_run_use_the_handshake_platform() {
         primed_control: Default::default(),
         receiver_host: None,
         connections: Default::default(),
+        given_up: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let server = ["--server".to_string()];
@@ -4450,6 +4595,7 @@ fn batch_acknowledgments_reach_progress_before_the_worker_consumes_them() {
         reader: Some(reader),
         label: "batch progress test".into(),
         dead: false,
+        given_up: Default::default(),
         peer: None,
         data_socket: None,
         udp: None,
@@ -5126,6 +5272,7 @@ fn connection_with_peer() -> (
         reader: Some(reader),
         label: "peer test".into(),
         dead: false,
+        given_up: Default::default(),
         peer: None,
         data_socket: None,
         udp: None,
@@ -5172,9 +5319,11 @@ fn a_timed_request_is_not_waited_for_and_reports_its_round_trip_once_read() {
     let arrived_within = before_send.elapsed();
     // The time ends when the reply arrives, however much later it is read.
     std::thread::sleep(std::time::Duration::from_millis(100));
+    let seen = conn.timed_round_trip();
     let round_trip = conn
         .take_timed_round_trip()
         .expect("the arrived reply is read without a later one");
+    assert_eq!(seen, Some(round_trip), "it is still there to take");
     assert!(round_trip >= wait, "{round_trip:?}");
     assert!(
         round_trip <= arrived_within,
@@ -5302,6 +5451,7 @@ fn a_failed_tree_read_does_not_wait_for_its_requests() {
         reader: Some(reader),
         label: "peer".into(),
         dead: false,
+        given_up: Default::default(),
         rpc_observation: None,
         write_stream: None,
         peer: None,

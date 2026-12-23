@@ -40,8 +40,10 @@ struct State {
     reversed: bool,
     /// List these keys first, in this order.
     order: Mutex<Vec<&'static str>>,
-    /// Milliseconds before an answer to a question.
+    /// Milliseconds before an answer to a question, and before the second half of
+    /// an object.
     slow: AtomicUsize,
+    pauses: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
     /// Refuse every listing, or those of less than a directory, with this
@@ -367,6 +369,16 @@ fn respond(
             }
             let status = if range.is_some() { 206 } else { 200 };
             let body = &object.bytes[range.unwrap_or(0..size)];
+            let pause = state.pauses.load(Ordering::Relaxed);
+            if pause > 0 && method == "GET" {
+                drop(objects);
+                fields.push(("Content-Length".into(), body.len().to_string()));
+                let (first, second) = body.split_at(body.len() / 2);
+                reply(socket, status, &fields, first, false);
+                thread::sleep(Duration::from_millis(pause as u64));
+                let _ = socket.write_all(second);
+                return;
+            }
             reply(socket, status, &fields, body, method == "HEAD");
         }
         _ => panic!("unexpected {method} {target}"),
@@ -389,6 +401,7 @@ impl Store {
             reversed,
             order: Mutex::default(),
             slow: AtomicUsize::new(0),
+            pauses: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
@@ -454,7 +467,11 @@ impl Store {
         self.state.clock.fetch_add(seconds, Ordering::Relaxed);
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_syq"))
+        self.command(args).capture_output().unwrap()
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
             .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
             .args(["--s3-endpoint", &self.address])
             .args(args)
@@ -470,9 +487,8 @@ impl Store {
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
             .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
-            .current_dir(self.temp.path())
-            .capture_output()
-            .unwrap()
+            .current_dir(self.temp.path());
+        command
     }
     /// Run a copy that must succeed, and count its requests by kind.
     fn cp(&self, args: &[&str]) -> BTreeMap<String, usize> {
@@ -580,6 +596,41 @@ fn replace_two(store: &Store) {
         object.metadata.insert("syq-mtime".into(), "6".into());
         object.metadata.remove("syq-blake3");
     });
+}
+
+/// A download from a distant service starts with many requests. Each needs a
+/// connection and a file, so where few can be open, it starts with fewer.
+#[test]
+fn a_download_from_far_away_starts_with_no_more_than_can_be_open() {
+    use std::os::unix::process::CommandExt as _;
+    let store = Store::new();
+    let object = Stored {
+        bytes: vec![1; 1 << 20],
+        modified: START,
+        parts: false,
+        metadata: BTreeMap::new(),
+    };
+    for i in 0..72 {
+        let mut objects = store.state.objects.lock().unwrap();
+        objects.insert(format!("d/{i:02}"), object.clone());
+    }
+    store.state.slow.store(30, Ordering::Relaxed);
+    store.state.pauses.store(300, Ordering::Relaxed);
+    let mut command = store.command(&["--from", "s3://bucket", "d", "--as", "out"]);
+    unsafe {
+        command.pre_exec(|| {
+            let (rlim_cur, rlim_max) = (112, 112);
+            let limit = libc::rlimit { rlim_cur, rlim_max };
+            match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let output = command.capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let copied = std::fs::read_dir(store.path("out")).unwrap();
+    assert_eq!(copied.count(), 72);
 }
 
 #[test]

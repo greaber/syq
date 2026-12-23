@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
+mod given_up;
 mod interfaces;
 mod udp;
 use interfaces::{local_addrs, BoundFamilies};
@@ -1279,11 +1280,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     }
     let sweep_on_loss = owns_process.then(|| SweepOnLoss::new(is_control));
     let _sweep = sweep_on_loss.clone();
+    // Until `ops` has ended, others may have to wait for it.
+    let worker;
     let mut ops = FsOps::with_descriptor_session(descriptor_session.clone());
     let mut automatic_local_scan = false;
     if let Some(authority) = &authority {
         authority.configure_session(&mut ops);
     }
+    worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
+        .then(|| given_up::Worker::new(&ops));
+    let stop = ops.stop();
     // The files a copy is writing are let go when its control ends; a
     // receiver that serves many copies would otherwise keep those that never
     // reached Finalize.
@@ -1409,6 +1415,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: if is_control { ssh_worker_ticket } else { None },
+        number: worker.as_ref().map(given_up::Worker::number),
     })?;
 
     if let Some(pending) = handshake_pending {
@@ -1485,6 +1492,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 (req, Some(hold))
             }
         };
+        // It only holds back this copy's own workers, so it needs no authority.
+        if let Request::GaveUp(numbers) = &req {
+            given_up::give_up(ops.stage_scope(), numbers);
+            continue;
+        }
         // A connection with a streamed patch open carries nothing else
         // until the patch ends; closing the connection abandons it.
         if (ops.patch_stream_open()
@@ -1506,10 +1518,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             continue;
         }
         // From here on it is an ordinary scan, with every check of one.
+        let mut contents = 0;
         if let Request::ScanRegistered {
             root,
             follow_root,
             refuses_directory,
+            contents: bytes,
         } = req
         {
             let Some(source) = ops.only_source() else {
@@ -1521,6 +1535,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&Response::ScanDone)?;
                 continue;
             }
+            // An approved source is charged for what it reads.
+            contents = if source_permit.is_none() { bytes } else { 0 };
             req = Request::Scan {
                 root,
                 source: Some(source),
@@ -1555,7 +1571,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             }
             let batches = scan_batches(ordinary && roots[0].1.is_some(), capacity);
             let left_out = (&*ignore, report_ignored);
-            let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
+            let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches, false));
             // What fails here fails again for the root it concerns.
             let named = named.and_then(Result::ok);
             scans = Some(PendingScans {
@@ -1592,6 +1608,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             w.write_msg(&Response::WriteStreamDone)?;
             continue;
         }
+        let turn = match worker.as_ref().map(given_up::Worker::turn) {
+            // Another worker does this again.
+            Some(None) => break,
+            turn => turn.flatten(),
+        };
         let mut settlement = match &mut stream_gate {
             Some(gate) => match gate.authorize(&mut req, over_ssh) {
                 Ok(settlement) => Some(settlement),
@@ -1607,6 +1628,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         }
                         _ => {}
                     }
+                    // A reply can wait for a client that is gone.
+                    drop(turn);
                     w.write_msg(&Response::Err(error))?;
                     continue;
                 }
@@ -2029,6 +2052,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 let warns = std::cell::RefCell::new(Vec::new());
                 let wref = std::cell::RefCell::new((&mut w, Vec::new()));
                 let batches = scan_batches(ordinary && source_scan.is_some(), capacity);
+                // A small source is one batch, which comes when all of it is
+                // known. The contents of its files go before it.
+                let first = std::cell::RefCell::new(None);
+                let mut holds_first = contents > 0;
                 let mut sink = |mut batch: Vec<crate::proto::Entry>| {
                     if let Some(permit) = &source_permit {
                         permit.record_scan(
@@ -2045,9 +2072,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         &mut batch,
                     )?;
                     let (w, tail) = &mut *wref.borrow_mut();
+                    if let Some(first) = first.take() {
+                        w.write_scan_batch(first, batches, tail)?;
+                    }
                     for m in warns.borrow_mut().drain(..) {
                         w.flush_scan_tail(tail)?;
                         w.write_msg(&Response::ScanWarnAt(m))?;
+                    }
+                    if std::mem::take(&mut holds_first) && batch.len() < crate::scan::FIRST_BATCH {
+                        first.replace(Some(batch));
+                        return Ok(());
                     }
                     w.write_scan_batch(batch, batches, tail)?;
                     Ok(())
@@ -2105,6 +2139,19 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     )
                 };
                 let (_, mut tail) = wref.into_inner();
+                if let Some(first) = first.into_inner() {
+                    if let (Ok(_), Some(source)) = (&res, &source) {
+                        // Without them the receiver asks as usual, and then
+                        // learns what is wrong.
+                        let files = ops
+                            .read_listed(source, &first, contents)
+                            .unwrap_or_default();
+                        if !files.is_empty() {
+                            w.write_owned(Response::ScanContents(files))?;
+                        }
+                    }
+                    w.write_scan_batch(first, batches, &mut tail)?;
+                }
                 if res.is_ok() {
                     w.flush_scan_tail(&mut tail)?;
                 }
@@ -2122,6 +2169,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 }
             }
             Request::TransportStats => {
+                drop(turn);
                 #[cfg(debug_assertions)]
                 if let Some(mode) = std::env::var_os("SYQ_TEST_REJECT_TELEMETRY") {
                     if mode == "disconnect" {
@@ -2174,6 +2222,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&response)?;
             }
             mut other => {
+                #[cfg(debug_assertions)]
+                hold_for_test(&other)?;
                 let resp = if let Some(source) = source_permit.as_ref().filter(|_| {
                     matches!(other, Request::FileHash { .. } | Request::FileHashBatch(_))
                 }) {
@@ -2184,6 +2234,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 } else {
                     let mut execute = |ops: &mut FsOps| {
                         ops.handle_with_copy_progress(&mut other, &mut |bytes| {
+                            stop.check()?;
                             w.write_msg(&Response::CopyLocalProgress(bytes))?;
                             Ok(())
                         })
@@ -2195,6 +2246,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 };
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
+                }
+                if stop.cut_short() {
+                    // Another worker does this again.
+                    break;
                 }
                 if loopback_only && is_control {
                     match (&other, &resp) {
@@ -2235,6 +2290,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 if drop_after_handling_for_test(&other) {
                     return Ok(());
                 }
+                drop(turn);
                 w.write_reply(resp)?;
             }
         }
@@ -2627,11 +2683,11 @@ impl TcpConnectionId<'_> {
 static TEST_DROP_MATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(debug_assertions)]
-fn drop_after_handling_for_test(request: &Request) -> bool {
-    let Some(kind) = std::env::var_os("SYQ_TEST_DROP_AFTER_REQUEST") else {
+fn is_kind_for_test(variable: &str, request: &Request) -> bool {
+    let Some(kind) = std::env::var_os(variable) else {
         return false;
     };
-    let matches = match kind.to_string_lossy().as_ref() {
+    match kind.to_string_lossy().as_ref() {
         "read" => matches!(
             request,
             Request::ReadRange { .. } | Request::ReadComparedRange { .. }
@@ -2646,9 +2702,30 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
         "file-hash" => matches!(request, Request::FileHash { .. }),
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),
+        "patch-end" => matches!(request, Request::PatchEnd { .. }),
+        "hash-and-hold" => matches!(request, Request::HashAndHold { .. }),
         _ => false,
-    };
-    if !matches {
+    }
+}
+
+/// Hold the first request of a kind before it takes effect, as slow storage
+/// does.
+#[cfg(debug_assertions)]
+fn hold_for_test(request: &Request) -> Result<()> {
+    static LATER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !is_kind_for_test("SYQ_TEST_HOLD_REQUEST", request) || LATER.swap(true, Relaxed) {
+        return Ok(());
+    }
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_HOLD_REQUEST_READY_FILE",
+        "SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE",
+        "held request",
+    )
+}
+
+#[cfg(debug_assertions)]
+fn drop_after_handling_for_test(request: &Request) -> bool {
+    if !is_kind_for_test("SYQ_TEST_DROP_AFTER_REQUEST", request) {
         return false;
     }
     let target = std::env::var_os("SYQ_TEST_DROP_AFTER_N_REQUESTS")

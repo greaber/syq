@@ -3060,6 +3060,10 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
         let ssh = fake_ssh(&t);
         write(&t.path("src/one"), b"one");
         write(&t.path("src/two"), b"two");
+        if pull {
+            // One into an empty directory needs no request for the files.
+            write(&t.path("dst/other"), b"other");
+        }
         let marker = t.path("dropped");
         let out = small_plan_copy(&t, &ssh, pull)
             .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
@@ -3411,6 +3415,10 @@ fn a_small_file_that_grows_large_is_copied_on_the_control_connection() {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
         write(&t.path("src/file"), b"small");
+        if pull {
+            // One into an empty directory gets the file with its listing.
+            write(&t.path("dst/other"), b"other");
+        }
         let (ready, proceed) = (t.path("ready"), t.path("continue"));
         let mut child = small_plan_copy(&t, &ssh, pull)
             .arg("--whole-file")
@@ -3901,6 +3909,124 @@ fn shared_ssh_upload_retries_a_lost_companion_batch_reply() {
     assert!(!events.contains("batch 1 "), "{events}");
     assert!(read(&t.path("dst/file")) == contents);
     assert_eq!(read(&t.path("dst/note")), b"small");
+}
+
+/// The receiver can still be busy with a request when its connection fails, or
+/// that to the source. By the time the request takes effect, the files have
+/// been sent again.
+#[cfg(debug_assertions)]
+#[test]
+fn a_request_of_a_lost_connection_leaves_the_finished_file_alone() {
+    // The request that the receiver holds, the size of each of two files, how
+    // the copy gets one worker, and whether it is a download that loses its
+    // source. Only automatic tuning streams a file.
+    for (request, size, one_worker, download) in [
+        ("write", 5 << 20, "--performance-tuning=workers=1", false),
+        (
+            "put-small-batch",
+            30_000,
+            "--performance-tuning=workers=1",
+            false,
+        ),
+        ("patch-end", 3 << 20, "--resource-limits=workers=1", true),
+    ] {
+        let t = Tmp::new();
+        let rsh = t.path("rsh");
+        // The second login is the worker's. It goes through two processes that
+        // the test can end. Later ones wait for the sources to change.
+        executable(
+            &rsh,
+            br#"#!/bin/sh
+shift
+echo >> "$LOGINS"
+if [ "$(wc -l < "$LOGINS")" -ne 2 ]; then
+    while [ "$(wc -l < "$LOGINS")" -gt 2 ] && [ ! -e "$LOGINS.changed" ]; do
+        sleep 0.1
+    done
+    exec /bin/sh -c "$1"
+fi
+mkfifo "$LOGINS.in" "$LOGINS.out"
+/bin/sh -c "$1" < "$LOGINS.in" > "$LOGINS.out" &
+cat < "$LOGINS.out" &
+echo $! $$ > "$LOGINS.relay"
+exec cat > "$LOGINS.in"
+"#,
+        );
+        let contents = |version: u64, file: u64| prng(size, 10 * version + file);
+        let write_sources = |version: u64| {
+            for file in [0, 1] {
+                let source = t.path(&format!("src/{file}"));
+                write(&source, &contents(version, file));
+                set_mtime(&source, 1_000_000_000 + version as i64);
+            }
+        };
+        write_sources(1);
+        fs::create_dir(t.path("dst")).unwrap();
+        let (held, go_on) = (t.path("held"), t.path("go-on"));
+        let (mut from, mut to) = (t.s("src/"), t.s("dst/"));
+        let remote = if download { &mut from } else { &mut to };
+        remote.insert_str(0, "127.0.0.1:");
+        let mut child = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["-a", "--no-progress", "--syq-no-tcp", one_worker])
+            .args([from, to])
+            .env("LOGINS", t.path("logins"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            // A remote source ends in the second of its two files.
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
+            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", "5")
+            .env("SYQ_TEST_DROP_MARKER", t.path("source-ended"))
+            .env("SYQ_TEST_HANDED_WORKER_EVENTS", t.path("events"))
+            .env("SYQ_TEST_HOLD_REQUEST", request)
+            .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+            .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &held, "the request");
+        write_sources(2);
+        write(&t.path("logins.changed"), b"");
+        if !download {
+            let relay = fs::read_to_string(t.path("logins.relay")).unwrap();
+            let ended = Command::new("kill").args(relay.split_whitespace()).status();
+            assert!(ended.unwrap().success(), "{relay}");
+        }
+
+        let copies = [0, 1].map(|file| t.path(&format!("dst/{file}")));
+        let none_finished = || {
+            let finished = copies.iter().find(|copy| copy.exists());
+            assert_eq!(finished, None, "finished before the held {request}");
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            none_finished();
+            let events = fs::read_to_string(t.path("events")).unwrap_or_default();
+            if events.contains("gave up") {
+                break;
+            }
+            assert!(child.try_wait().unwrap().is_none(), "{events}");
+            assert!(std::time::Instant::now() < deadline, "{events}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // If the copy went on now, it would hardly take longer than this.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        none_finished();
+        release_confinement_barrier(&go_on);
+        let out = wait_for_child_output(child, std::time::Duration::from_secs(60));
+        assert_output_ok(&out);
+        let stderr = stderr_of(&out);
+        assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
+        for (file, copy) in copies.iter().enumerate() {
+            let right = read(copy) == contents(2, file as u64);
+            assert!(right, "{request}: an old version of {file}");
+            let time = fs::metadata(copy).unwrap().mtime();
+            assert_eq!(time, 1_000_000_002, "{request}: {file}");
+        }
+    }
 }
 
 #[cfg(debug_assertions)]

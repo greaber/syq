@@ -3809,3 +3809,323 @@ fn recycling_keeps_link_counts_and_resets_per_file_state() {
         assert_eq!(sched.retire_jobs(Some(1)), Some(round != 0));
     }
 }
+
+/// A scheduler that spreads workers over the directories of a slow
+/// destination, with so many small files in each.
+fn spread_over(directories: &[(&str, usize)], reads_fast: bool) -> Arc<Sched> {
+    let sched = Arc::new(Sched::new(4096, 8192));
+    sched.spread_over_directories(64 << 10, reads_fast);
+    sched.inner.lock().unwrap().work_released = true;
+    for &(directory, files) in directories {
+        for file in 0..files {
+            sched.push_file(test_job(format!("{directory}/{file}").as_bytes(), 4096));
+        }
+    }
+    sched
+}
+
+/// The directory of the next file for a worker, which stays there until
+/// the second value is dropped.
+fn enter(sched: &Arc<Sched>) -> Option<(String, InDirectory)> {
+    let Some(Item::File(idx)) = sched.try_next() else {
+        return None;
+    };
+    let name = sched.jobs.lock().unwrap()[idx].paths.dst();
+    let name = String::from_utf8(name.to_vec()).unwrap();
+    let directory = name.rsplit('/').nth(1).unwrap().to_owned();
+    Some((directory, sched.in_directory(idx).unwrap()))
+}
+
+#[test]
+fn workers_go_where_nobody_is_yet_and_most_files_are_left() {
+    let sched = spread_over(&[("a", 10), ("b", 30), ("c", 20)], true);
+    let mut inside: Vec<_> = (0..3).map(|_| enter(&sched).unwrap()).collect();
+    let order: Vec<_> = inside.iter().map(|(directory, _)| &directory[..]).collect();
+    assert_eq!(order, ["b", "c", "a"]);
+    // Each has the one worker that keeps it busy. Others wait for the
+    // directories that planning still finds, or for one to leave.
+    assert!(enter(&sched).is_none());
+    sched.push_file(test_job(b"d/0", 4096));
+    let (directory, _new) = enter(&sched).unwrap();
+    assert_eq!(directory, "d");
+    assert!(enter(&sched).is_none());
+    drop(inside.remove(1));
+    let (directory, _again) = enter(&sched).unwrap();
+    assert_eq!(directory, "c");
+}
+
+#[test]
+fn workers_join_others_once_no_more_directories_come() {
+    for known in [true, false] {
+        let sched = spread_over(&[("a", 30), ("b", 20)], true);
+        let _first = [enter(&sched).unwrap(), enter(&sched).unwrap()];
+        assert!(enter(&sched).is_none());
+        if known {
+            let held = Duration::from_secs(1);
+            sched.note_directory_turns(8, held, held);
+        }
+        sched.scan_done();
+        let more: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
+        let order: Vec<_> = more.iter().map(|(directory, _)| &directory[..]).collect();
+        assert_eq!(order[..4], ["a", "b", "a", "b"]);
+        // Any number at first, as requests may take their time elsewhere.
+        assert_eq!(order.len(), if known { 4 } else { 48 });
+    }
+}
+
+#[test]
+fn as_many_workers_enter_a_directory_as_keep_it_busy() {
+    let millis = Duration::from_millis;
+    for (busy, held, planning, workers) in [
+        // Changing the directory takes all the time, or a third of it.
+        (110, 100, true, 1),
+        (110, 100, false, 4),
+        (320, 100, true, 3),
+        (320, 100, false, 10),
+        // Clocks can say that it took no time but that.
+        (0, 100, true, 1),
+        (0, 100, false, 3),
+        // The source is slow, or closing files is. No worker is in line.
+        (500, 2, true, 40),
+        (500, 0, true, 40),
+    ] {
+        let sched = spread_over(&[("a", 40)], true);
+        for _ in 0..40 {
+            sched.note_directory_turns(8, millis(busy), millis(held));
+        }
+        if !planning {
+            sched.scan_done();
+        }
+        let inside: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
+        assert_eq!(inside.len(), workers, "{busy} {held} {planning}");
+    }
+    // Nothing is assumed about a source that may be slow.
+    let sched = spread_over(&[("a", 40)], false);
+    assert_eq!(std::iter::from_fn(|| enter(&sched)).count(), 40);
+}
+
+#[test]
+fn a_worker_that_waits_enters_once_there_is_room() {
+    for leaves in [true, false] {
+        let sched = spread_over(&[("a", 20)], true);
+        let first = enter(&sched).unwrap();
+        let peer = sched.clone();
+        let waiting = std::thread::spawn(move || matches!(peer.next(), Item::File(_)));
+        while sched.inner.lock().unwrap().waiting_workers == 0 {
+            std::thread::yield_now();
+        }
+        if leaves {
+            drop(first);
+        } else {
+            // It turns out that reading takes most of the time.
+            sched.note_directory_turns(8, Duration::from_secs(9), Duration::from_secs(1));
+        }
+        assert!(waiting.join().unwrap());
+    }
+}
+
+#[test]
+fn a_higher_limit_wakes_a_worker_for_each_directory() {
+    let sched = spread_over(&[("a", 9), ("b", 9), ("c", 9)], true);
+    let _inside: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
+    let waiting = [(); 5].map(|()| {
+        let peer = sched.clone();
+        std::thread::spawn(move || matches!(peer.next(), Item::File(_)))
+    });
+    while sched.inner.lock().unwrap().waiting_workers < 5 {
+        std::thread::yield_now();
+    }
+    assert_eq!(sched.workers_in_directories(), 3);
+    // Now each has room for a second one.
+    sched.note_directory_turns(8, Duration::from_secs(3), Duration::from_secs(1));
+    while sched.workers_in_directories() < 6 {
+        std::thread::yield_now();
+    }
+    sched.abort();
+    let took = waiting.map(|worker| worker.join().unwrap());
+    assert_eq!(took.iter().filter(|&&file| file).count(), 3);
+}
+
+#[test]
+fn a_file_handed_back_leaves_room_in_its_directory() {
+    // As by a worker that the tuner parked while it waited for the file.
+    let sched = spread_over(&[("a", 3)], true);
+    for _ in 0..5 {
+        let item = sched.try_next().unwrap();
+        assert!(sched.try_next().is_none());
+        sched.return_unstarted(item);
+    }
+    assert!(enter(&sched).is_some());
+}
+
+#[test]
+fn files_too_large_for_a_batch_go_first_and_to_any_worker() {
+    let sched = spread_over(&[("a", 9)], true);
+    let large = |name: &str| sched.push_file(test_job(name.as_bytes(), 1 << 20));
+    let (first, second) = (large("b/large"), large("a/large"));
+    let take = || match sched.try_next() {
+        Some(Item::File(idx)) => Some(idx),
+        _ => None,
+    };
+    let mut taken = [take(), take()];
+    taken.sort_unstable();
+    assert_eq!(taken, [Some(first), Some(second)]);
+    // One worker is enough for the small ones, but not for others.
+    assert!(take().is_some() && take().is_none());
+    let third = large("a/another");
+    assert_eq!(take(), Some(third));
+}
+
+#[test]
+fn a_batch_leaves_most_files_of_a_large_directory_to_others() {
+    let batch = |directories: &[(&str, usize)], active, scan_done| {
+        let sched = spread_over(directories, true);
+        if scan_done {
+            sched.scan_done();
+        }
+        let Some(Item::File(first)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        sched.directory_batch(first, active)
+    };
+    assert_eq!(batch(&[("a", 100)], 32, false), Some(8));
+    // The last few would need a batch of their own.
+    assert_eq!(batch(&[("a", 12)], 32, false), Some(12));
+    assert_eq!(batch(&[("a", 13)], 32, false), Some(8));
+    // Unless another worker can take them meanwhile.
+    assert_eq!(batch(&[("a", 12)], 32, true), Some(8));
+    // Other directories are for other workers.
+    assert_eq!(batch(&[("a", 3), ("b", 3)], 32, true), Some(3));
+    // A single worker keeps nobody waiting.
+    assert_eq!(batch(&[("a", 100)], 1, true), None);
+}
+
+#[test]
+fn batches_grow_where_changes_take_little_time() {
+    let sched = spread_over(&[("a", 500)], true);
+    let Some(Item::File(first)) = sched.try_next() else {
+        panic!("expected a file")
+    };
+    for (micros, files) in [(20_000, 8), (470, 34), (100, 64)] {
+        for _ in 0..80 {
+            let held = Duration::from_micros(8 * micros);
+            sched.note_directory_turns(8, held, held);
+        }
+        assert_eq!(sched.directory_batch(first, 32), Some(files), "{micros}");
+    }
+    // Where files take time outside the directory, too, workers overlap
+    // their requests as elsewhere.
+    for _ in 0..80 {
+        sched.note_directory_turns(8, Duration::from_secs(3), Duration::from_secs(1));
+    }
+    assert_eq!(sched.directory_batch(first, 32), None);
+}
+
+#[test]
+fn unread_files_of_a_batch_go_to_any_worker() {
+    let sched = spread_over(&[("a", 4), ("b", 4)], true);
+    let Some(Item::File(first)) = sched.try_next() else {
+        panic!("expected a file")
+    };
+    let mut batch = vec![first];
+    batch.extend(sched.take_small_near(first, 4096, 7, 1 << 20));
+    sched.begin_fast_batch(1, 8);
+    sched.mark_fast(7);
+    let files = batch.into_iter().map(|idx| (4096, idx)).collect();
+    // The unread ones begin with those of `a`, which has its worker.
+    let _shared = sched.share_fast_groups(files, [0..2, 2..8].into());
+    sched.push_file(test_job(b"a/another", 4096));
+    assert!(sched.needs_worker_capacity());
+    let (first, _place) = enter(&sched).unwrap();
+    sched.begin_fast_batch(1, 1);
+    let (second, _place) = enter(&sched).unwrap();
+    sched.begin_fast_batch(1, 1);
+    assert_eq!([first, second], ["a", "b"]);
+    // Queued files still wait for room.
+    assert!(!sched.needs_worker_capacity() && enter(&sched).is_none());
+}
+
+#[test]
+fn a_worker_leaves_files_for_those_that_took_only_a_few() {
+    for (few, target) in [(true, 3), (false, 41)] {
+        let sched = Arc::new(Sched::new(4096, 8192));
+        sched.spread_over_directories(64 << 10, true);
+        for file in 0..60 {
+            sched.push_file(test_job(format!("{file}/file").as_bytes(), 4096));
+        }
+        sched.scan_done();
+        for _ in 0..19 {
+            let Some(Item::File(first)) = sched.try_next() else {
+                panic!("expected a file")
+            };
+            sched.begin_fast_batch(20, 1);
+            if few {
+                assert_eq!(sched.directory_batch(first, 20), Some(1));
+            }
+        }
+        let Some(Item::File(next)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        assert_eq!(sched.begin_fast_batch(20, 2048), target);
+        // It counts as busy again once it has more than a few.
+        if few {
+            sched.directory_batch(next, 20);
+            drop(sched.in_directory(next));
+            assert_eq!(sched.workers_in_directories(), 19);
+        }
+    }
+}
+
+#[test]
+fn a_file_taken_again_early_leaves_no_worker_behind() {
+    // Its first worker hands it back and is still in the directory when the
+    // next one takes it, as when a source changed or a connection was lost.
+    let sched = spread_over(&[("a", 1)], false);
+    let take = || {
+        let Some(Item::File(idx)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        (idx, sched.in_directory(idx))
+    };
+    let mut inside = Vec::new();
+    for _ in 0..4 {
+        let (idx, place) = take();
+        inside.push(place);
+        sched.requeue(idx);
+    }
+    let (_, last) = take();
+    // The earlier ones leave no room and take none with them.
+    drop(inside);
+    assert_eq!(sched.workers_in_directories(), 1);
+    drop(last);
+    assert_eq!(sched.workers_in_directories(), 0);
+}
+
+#[test]
+fn the_tuner_sees_no_work_for_workers_that_would_only_wait() {
+    let sched = spread_over(&[("a", 200), ("b", 200)], true);
+    sched.scan_done();
+    // Nothing is known yet, so any number may help.
+    assert!(sched.work_left_for(64, 0, 1) && sched.needs_worker_capacity());
+    let held = Duration::from_secs(1);
+    sched.note_directory_turns(8, held, held);
+    assert!(sched.work_left_for(6, 0, 1) && !sched.work_left_for(7, 0, 1));
+    // A directory with fewer files than that has room for one worker each.
+    sched.push_file(test_job(b"c/0", 4096));
+    sched.push_file(test_job(b"d/0", 4096));
+    assert!(sched.work_left_for(8, 0, 1) && !sched.work_left_for(9, 0, 1));
+    let _inside: Vec<_> = std::iter::from_fn(|| {
+        let inside = enter(&sched)?;
+        sched.begin_fast_batch(1, 1);
+        Some(inside)
+    })
+    .collect();
+    assert!(!sched.needs_worker_capacity());
+    // Large files are split among any number, before a worker takes one and
+    // after.
+    let large = sched.push_file(test_job(b"a/large", 1 << 20));
+    assert!(sched.work_left_for(64, 0, 1) && sched.needs_worker_capacity());
+    assert!(matches!(sched.try_next(), Some(Item::File(idx)) if idx == large));
+    let _range = sched.ranges_ready(large, vec![(0, 1 << 20)]);
+    assert!(sched.work_left_for(64, 0, 1));
+}

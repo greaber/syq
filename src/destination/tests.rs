@@ -1550,6 +1550,56 @@ fn a_named_pruning_dry_run_plans_against_the_machines_limit() {
     assert_eq!(fs::read(root.join("source/kept")).unwrap(), b"old");
 }
 
+/// Whoever gets a reply may ask for another copy at once, so the lock on
+/// decisions is free by then.
+#[test]
+fn an_approval_is_sent_once_another_copy_can_be_asked_for() {
+    struct Answer<'a>(&'a Mutex<()>, usize);
+    impl Write for Answer<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            assert!(self.0.try_lock().is_ok(), "the lock is still held");
+            self.1 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let root = temp.path().join("receiving");
+    fs::create_dir_all(&root).unwrap();
+    let source = fs::canonicalize(temp.path()).unwrap().join("source");
+    fs::write(&source, b"new").unwrap();
+    let (_broker, receiver, _, _) = broker_with_max_delete(&root, Approval::Always, 0);
+    let (command, inputs) = requested(&source, &[]);
+    let mut answer = Answer(&receiver.request_lock, 0);
+    approve::Approver {
+        origin: approve::Origin::Receiving(&receiver),
+        requester: &receiver.requester,
+        approvals: &receiver.approvals,
+        notifications: receiver.notifications,
+        caps: crate::directive::Caps {
+            max_bytes: receiver.max_bytes,
+            max_entries: receiver.max_entries,
+            max_delete: receiver.max_delete,
+        },
+        request_lock: &receiver.request_lock,
+        forward_count: &receiver.forward_count,
+        cancelled: &|| false,
+    }
+    .approve(
+        approve::Asked {
+            cwd: String::new(),
+            command,
+            inputs,
+            results_key: None,
+        },
+        &mut answer,
+    )
+    .unwrap();
+    assert!(answer.1 > 0);
+}
+
 /// Pruning is off until the machine sets a positive --max-delete. A pruning
 /// copy is refused before it is approved, and a dry run of it is refused the
 /// same way, even with nothing to delete, so that it predicts the copy.

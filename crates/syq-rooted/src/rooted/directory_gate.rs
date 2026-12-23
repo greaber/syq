@@ -24,12 +24,20 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 // capacity.
 const MUTATORS: usize = 2;
 
+// On a network filesystem a change waits for its request with the lock held,
+// and the second contender only fills what the first leaves of the time. While
+// many directories are changed, those requests crowd the storage more than
+// they help, so then only one enters each.
+#[cfg(any(target_os = "linux", test))]
+const FEW_DIRECTORIES: usize = 4;
+
 // Replacing a file frees its inode. On ext4 the throughput of that falls
 // once more than about eight threads replace files at once, whichever
 // directories they work in, with or without the orphan_file feature; btrfs
-// gains a little from the same bound, and tmpfs, ZFS and NFS are unmoved by
-// it. XFS roots do not take this permit: they free inodes per allocation
-// group and replaced files faster with every worker.
+// gains a little from the same bound, and tmpfs and ZFS are unmoved by it.
+// XFS roots do not take this permit: they free inodes per allocation group
+// and replaced files faster with every worker. Nor do those on network
+// filesystems, where each replacement waits a round trip.
 #[cfg(any(target_os = "linux", test))]
 const REPLACERS: usize = 8;
 
@@ -46,30 +54,40 @@ struct Directory {
     parents: Vec<u8>,
 }
 
-#[derive(Default)]
 struct State {
     active: usize,
     waiting: usize,
+    limit: usize,
 }
 
 pub struct Gate {
     state: Mutex<State>,
     available: Condvar,
-    limit: usize,
 }
 
 impl Gate {
     pub fn new(limit: usize) -> Self {
         Self {
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                active: 0,
+                waiting: 0,
+                limit,
+            }),
             available: Condvar::new(),
-            limit,
         }
     }
 
     pub fn acquire(self: &Arc<Self>) -> Permit {
+        self.acquire_among(None)
+    }
+
+    /// `acquire`, with another limit from now on. It holds for those who wait
+    /// as well, so that whoever is woken is one who can go. A limit of two
+    /// instead of one leaves room for the caller, not for anyone who waits.
+    fn acquire_among(self: &Arc<Self>, limit: Option<usize>) -> Permit {
         let mut state = self.state.lock().unwrap();
-        while state.active == self.limit {
+        state.limit = limit.unwrap_or(state.limit);
+        while state.active >= state.limit {
             state.waiting += 1;
             state = self.available.wait(state).unwrap();
             state.waiting -= 1;
@@ -124,6 +142,17 @@ impl<K: Eq + std::hash::Hash> Registry<K> {
             gates: HashMap::new(),
             sweep_at: 1024,
             limit: MUTATORS,
+        }
+    }
+
+    /// How many may enter one gate, by how many are in use.
+    #[cfg(any(target_os = "linux", test))]
+    fn limit(&self) -> usize {
+        let mut in_use = (self.gates.values()).filter(|gate| gate.strong_count() != 0);
+        if in_use.nth(FEW_DIRECTORIES).is_some() {
+            1
+        } else {
+            self.limit
         }
     }
 
@@ -186,10 +215,10 @@ pub fn apfs_turn(gate: &Arc<Gate>) -> Turn {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn turn(root: RootIdentity, parents: &[u8]) -> Turn {
+pub(super) fn turn(root: RootIdentity, parents: &[u8], network: bool) -> Turn {
     // A nested turn waits for nothing either: waiting for a second directory
     // while holding the first could deadlock two batches.
-    enter(acquire(root, parents))
+    enter(acquire_on(root, parents, network))
 }
 
 fn enter(permit: Permit) -> Turn {
@@ -202,6 +231,11 @@ fn enter(permit: Permit) -> Turn {
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
+    acquire_on(root, parents, false)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn acquire_on(root: RootIdentity, parents: &[u8], network: bool) -> Permit {
     if TURNS.with(Cell::get) != 0 {
         return Permit(None);
     }
@@ -210,15 +244,15 @@ pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
         root,
         parents: parents.to_vec(),
     };
-    let gate = REGISTRY
-        .get_or_init(|| Mutex::new(Registry::new()))
-        .lock()
-        .unwrap()
-        .gate(key);
+    let registry = REGISTRY.get_or_init(|| Mutex::new(Registry::new()));
+    let mut registry = registry.lock().unwrap();
+    let gate = registry.gate(key);
+    let limit = network.then(|| registry.limit());
+    drop(registry);
     // The caller keeps its root descriptor alive throughout the operation,
     // preventing root inode reuse while a permit or its waiter is live.
     // Never hold the registry lock while waiting or performing filesystem I/O.
-    gate.acquire()
+    gate.acquire_among(limit)
 }
 
 /// Small-file deletion keeps a few syscalls active while other callers park.
@@ -305,17 +339,75 @@ mod tests {
     }
 
     #[test]
+    fn one_worker_enters_each_of_many_directories_on_a_network_filesystem() {
+        let mut registry = Registry::new();
+        let mut directories: Vec<_> = (0..=FEW_DIRECTORIES as u64)
+            .map(|directory| registry.gate(key(directory, b"")).acquire())
+            .collect();
+        assert_eq!(registry.limit(), 1);
+        // Another waits until the first is done, and then enters.
+        let gate = registry.gate(key(0, b""));
+        let (entered, waited) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let permit = gate.acquire_among(Some(1));
+                entered.send(()).unwrap();
+                drop(permit);
+            });
+            while gate.state.lock().unwrap().waiting == 0 {
+                std::thread::yield_now();
+            }
+            assert!(waited.try_recv().is_err());
+            drop(directories.remove(0));
+            waited.recv().unwrap();
+        });
+        drop(gate);
+        // With one directory less they are few.
+        assert_eq!(registry.limit(), MUTATORS);
+    }
+
+    #[test]
+    fn a_limit_that_changes_leaves_nobody_waiting_who_can_go() {
+        for limits in [[1, 2], [2, 1]] {
+            let gate = Arc::new(Gate::new(MUTATORS));
+            let mut held = vec![gate.acquire(), gate.acquire()];
+            let (entered, waited) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for (before, limit) in limits.into_iter().enumerate() {
+                    let (gate, entered) = (&gate, entered.clone());
+                    scope.spawn(move || {
+                        let permit = gate.acquire_among(Some(limit));
+                        entered.send(()).unwrap();
+                        drop(permit);
+                    });
+                    while gate.state.lock().unwrap().waiting == before {
+                        std::thread::yield_now();
+                    }
+                }
+                // The last to come knows best how many may enter.
+                drop(held.pop());
+                if limits[1] == 2 {
+                    waited.recv().unwrap();
+                    waited.recv().unwrap();
+                }
+                assert!(waited.try_recv().is_err());
+                drop(held.pop());
+            });
+        }
+    }
+
+    #[test]
     fn a_turn_covers_its_own_threads_operations_until_it_ends() {
         let root = RootIdentity { dev: 7, ino: 7 };
         let parent = b"burst".to_vec();
         let other = b"elsewhere".to_vec();
-        let held = turn(root, &parent);
+        let held = turn(root, &parent, false);
         // Operations inside the turn, a nested turn, and a panic that unwinds
         // through a nested turn all leave the outer turn in place.
         assert!(acquire(root, &parent).0.is_none());
         assert!(acquire(root, &other).0.is_none());
         assert!(std::panic::catch_unwind(|| {
-            let _nested = turn(root, &other);
+            let _nested = turn(root, &other, false);
             assert!(acquire(root, &other).0.is_none());
             panic!("mutation failed");
         })
@@ -355,7 +447,7 @@ mod tests {
     fn apfs_turns_share_four_slots_per_volume_and_never_wait_on_themselves() {
         let device = u64::MAX - 2;
         let gate = apfs_gate(device);
-        assert_eq!(gate.limit, 4);
+        assert_eq!(gate.state.lock().unwrap().limit, 4);
         let other = apfs_gate(device - 1);
         let full = Barrier::new(4);
         std::thread::scope(|scope| {
