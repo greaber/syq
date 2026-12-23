@@ -220,10 +220,11 @@ impl Engine {
     /// open now, including the ones held by preparation.
     ///
     /// If either small batch needs the whole-batch allowance, also reserve room
-    /// for the DELETE connections. Otherwise as many fit as a quarter of the free
-    /// descriptors, which is the share of the workers' own connections, since
-    /// uploads take them over. Deletions keep to that unless the user fixed the
-    /// number of requests. Reserve room for the rest then.
+    /// for the DELETE connections. Otherwise there is room for them beside the
+    /// workers' three other descriptors each, as long as they take no more than
+    /// a quarter of the free ones. Deletions keep to that unless the user fixed
+    /// the number of requests. Then reserve room for those connections that are
+    /// more than the workers can take over.
     ///
     /// Other batches keep the usual check after pruning.
     pub(super) fn workers_before_pruning(
@@ -257,8 +258,7 @@ impl Engine {
         } else if limit.automatic {
             0
         } else {
-            let connections = deletes.min(limit.maximum);
-            connections.saturating_sub(tuning::small_object_capacity(1)?)
+            deletes.min(limit.maximum).saturating_sub(workers)
         };
         self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
             .map(Some)
