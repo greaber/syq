@@ -2919,12 +2919,31 @@ fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
     ];
     assert_eq!(options(unset, None).unwrap(), asks);
     // This asks for what is usual anyway, and ssh does not tell.
-    assert_eq!(options(unset, Some("-oServerAliveInterval=0")), None);
+    for option in ["-oServerAliveInterval=0", "-4oserveralivecountmax 3"] {
+        assert_eq!(options(unset, Some(option)), None);
+    }
+    // But this is only about the host on the way.
+    let on_the_way = "-oProxyCommand=ssh -oServerAliveInterval=15 -W %h:%p bastion";
+    assert_eq!(options(unset, Some(on_the_way)).unwrap(), asks);
     // Some builds of ssh ask by themselves in batch mode.
     let chosen = "echo 'serveraliveinterval 300'\necho 'serveralivecountmax 3'";
     assert_eq!(options(chosen, None), None);
     // One that does not say is left alone.
     assert_eq!(options("exit 255", None), None);
+    // With `Match exec`, ssh needs a shell. But nobody asked for this command to
+    // run, and either outcome counts.
+    let ran = temporary.path().join("ran");
+    let depends = |condition: &str, setting: &str| {
+        let command = format!("\"$SHELL\" -c 'touch \"{}\"'", ran.display());
+        let block = format!("if {condition} {command}; then {setting}; fi");
+        format!("[ -x \"$SHELL\" ] || exit 255\n{block}\n{unset}")
+    };
+    for condition in ["", "!"] {
+        let config = depends(condition, "echo 'proxyjump bastion'");
+        assert_eq!(options(&config, None).unwrap(), asks);
+        assert_eq!(options(&depends(condition, chosen), None), None);
+    }
+    assert!(!ran.exists());
     // As with `Match command`, each login has settings of its own.
     let differs = format!("case \"$*\" in *chosen) {chosen} ;; esac\n{unset}");
     let spec = endpoint(&differs, None);

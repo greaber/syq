@@ -62,6 +62,14 @@ const LOOK: libc::c_int = 20;
 /// the socket, may be slow to start, or may run no commands at all.
 const SHELL: &str = "/bin/sh";
 
+/// Each stands for the command of a `Match exec`: one that succeeds, and one
+/// that fails.
+const OUTCOMES: [&str; 2] = if cfg!(target_os = "macos") {
+    ["/usr/bin/true", "/usr/bin/false"]
+} else {
+    ["/bin/true", "/bin/false"]
+};
+
 /// How long a route is good for. The logins that start together share it; one
 /// that starts later may find another network.
 const ROUTE: Duration = Duration::from_secs(1);
@@ -479,8 +487,14 @@ impl Known {
                     return None;
                 }
                 let connected = with_connection_from(&directory.join("0"), program, &[], login)?;
+                let asked = Instant::now();
                 let answer = configuration(login, &connected, cancelled);
-                self.note(&arguments, answer.as_ref().map(|(config, _)| &**config));
+                match &answer {
+                    Some((config, _)) => self.note(&arguments, waits_for_good(config)),
+                    // Do not wait for such a slow ssh once more.
+                    None if asked.elapsed() >= CONFIGURATION => self.note(&arguments, false),
+                    None => false,
+                };
                 let (config, _) = answer.filter(|(_, same)| *same)?;
                 self.recent.push(Direct {
                     arguments,
@@ -502,28 +516,38 @@ impl Known {
         }
         let arguments: Vec<_> = login.get_args().map(OsString::from).collect();
         let deadline = Instant::now() + CONFIGURATION;
-        let config = is_openssh(login.get_program())
-            .then(|| ask(login, "/dev/null", deadline, cancelled))
-            .flatten();
-        self.note(&arguments, config.as_deref())
+        // Only the login itself runs the command of a `Match exec`, as for a
+        // `configuration`. The user may have chosen something for one outcome.
+        let waits = |outcome: &&str| {
+            ask(login, outcome, deadline, cancelled).is_some_and(|config| waits_for_good(&config))
+        };
+        let waits = is_openssh(login.get_program()) && OUTCOMES.iter().all(waits);
+        self.note(&arguments, waits)
     }
 
-    /// Note what `config` says about a login with these `arguments`. If ssh does
-    /// not say, or if they are about this themselves, it is left alone, even if
-    /// they ask for what is usual anyway.
-    fn note(&mut self, arguments: &[OsString], config: Option<&str>) -> bool {
-        let chooses = |argument: &OsString| {
-            let argument = argument.to_string_lossy().to_ascii_lowercase();
-            argument.contains("serveralive")
-        };
+    /// Note whether ssh `waits` for good for a login with these `arguments`. It is
+    /// left alone if they are about that themselves, even if they ask for what is
+    /// usual anyway.
+    fn note(&mut self, arguments: &[OsString], waits: bool) -> bool {
         let mut options = arguments.iter().take_while(|argument| *argument != "--");
-        let waits = config.is_some_and(waits_for_good) && !options.any(chooses);
+        let waits = waits && !options.any(|option| is_about_signs_of_life(option));
         match self.asked.iter_mut().find(|(same, _)| same == arguments) {
             Some((_, known)) => *known = waits,
             None => self.asked.push((arguments.to_vec(), waits)),
         }
         waits
     }
+}
+
+/// Whether an argument of ssh's sets one of the options `ServerAlive…`. The name
+/// comes first, after `-o` or in the argument that follows it. Elsewhere it can be
+/// part of a `ProxyCommand`, which is about another connection.
+fn is_about_signs_of_life(argument: &OsStr) -> bool {
+    let argument = argument.to_string_lossy().to_ascii_lowercase();
+    let flags = argument.strip_prefix('-');
+    let option = flags.and_then(|flags| Some(flags.split_once('o')?.1));
+    let option = option.unwrap_or(&argument).trim_start();
+    option.starts_with("serveralive")
 }
 
 /// Whether ssh waits for good, or for hours, when a connection of its own dies.

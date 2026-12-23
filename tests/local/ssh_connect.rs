@@ -18,6 +18,8 @@ if arguments[0] == '-G':
     if os.environ.get('FAKE_NO_FETCH') == 'interrupts the question':
         os.kill(os.getppid(), signal.SIGINT)
         signal.pause()
+    if 'match exec' in '''{config}''' and not os.access(os.environ['SHELL'], os.X_OK):
+        sys.exit(255)
     if commands:
         print('proxycommand', commands[0])
         print('proxyusefdpass yes')
@@ -229,6 +231,7 @@ fn every_login_of_a_copy_asks_for_signs_of_life() {
     let unknown = "stricthostkeychecking ask\nuserknownhostsfile no-such-file";
     let jump = |setting: &str| format!("proxyjump bastion\n{setting}");
     let own = " -oServerAliveInterval=0";
+    let on_the_way = " '-oProxyCommand=ssh -oServerAliveInterval=15 bastion'";
     // What ssh is told, an option of the user's, whether ssh gets no connection
     // from syq, and who asks for the first login and for the others.
     for (config, option, fails, first, others) in [
@@ -236,6 +239,9 @@ fn every_login_of_a_copy_asks_for_signs_of_life() {
         (String::new(), "", true, ssh_asks, ssh_asks),
         (unknown.into(), "", false, ssh_asks, ssh_asks),
         (jump(""), "", false, ssh_asks, ssh_asks),
+        (jump(""), on_the_way, false, ssh_asks, ssh_asks),
+        // ssh does not say much about this at first.
+        (jump("match exec"), "", false, ssh_asks, ssh_asks),
         // The user's choice stays.
         (jump("serveraliveinterval 60"), "", false, nobody, nobody),
         (jump("serveralivecountmax 5"), "", false, nobody, nobody),
