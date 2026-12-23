@@ -83,6 +83,19 @@ impl ChangedWrites {
     }
 }
 
+/// How a worker copies a file it took from the queue: looked up in a
+/// snapshot, previewed, kept by its expected hash, or compared, in groups;
+/// whole, in a batch; or by itself.
+enum Way {
+    Snapshot,
+    Preview,
+    Digest,
+    HashAhead,
+    Compare,
+    Whole,
+    Alone,
+}
+
 /// A read of small files that stops at the end of one after a while.
 #[derive(Clone, Copy)]
 struct Portion {
@@ -754,88 +767,90 @@ impl Worker {
                 }
                 let progress = self.progress.clone();
                 let _copying = progress.copying_interval();
-                let _directory = (self.sched.in_directory(idx)).filter(|_| self.copies_whole(idx));
-                if self.snapshot_candidate(idx) {
-                    self.snapshot_batch(idx)?;
-                } else if self.previews_in_group(idx) {
-                    self.preview_batch(idx)?;
-                } else if self.digest_candidate(idx) {
-                    self.keep_by_digest(idx)?;
-                } else if self.look_ahead_hash(idx) {
-                    self.compare_whole_files(idx)?;
-                } else if self.compare_candidate(idx) {
-                    self.compare_small_batch(idx)?;
-                } else if self.fast_eligible(idx) {
-                    let first_bytes = self.job(idx).entry.size;
-                    // The whole-file batch may be in flight at once. Size
-                    // it when claiming work, before reading any payload.
-                    let upload = self.upload_window();
-                    let mut batch_bytes = self.opts.tuning.batch_bytes();
-                    if let Some(upload) = &upload {
-                        batch_bytes = batch_bytes.min(upload.window());
-                    }
-                    // A shared upload has at most one startup batch of
-                    // companions. Don't split it into more round trips for
-                    // senders that are still busy with the large file.
-                    let peers = if self.sched.is_upload_companion(idx) {
-                        1
-                    } else {
-                        self.gate.active()
-                    };
-                    let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
-                    let share = self.sched.directory_batch(idx, peers);
-                    self.one_request = share.is_some();
-                    let target = share.map_or(target, |files| files.min(self.fast_batch_files));
-                    // Share at most one normal write window across active
-                    // workers, even at high rates. A larger first file
-                    // still goes alone.
-                    if let Some(limit) = &self.bwlimit {
-                        let window = FAST_GROUP_BYTES
-                            * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
-                        let share = limit.burst_bytes().min(window) / peers.max(1) as u64;
-                        batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
-                    }
-                    let mut batch = vec![idx];
-                    // A worker-paced push must not accumulate data locally
-                    // and then hit the network in a burst.
-                    if self.bwlimit.is_none() || (self.opts.same_host && first_bytes < batch_bytes)
-                    {
-                        batch.extend(self.sched.take_small_near(
-                            idx,
-                            fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
-                            target - batch.len(),
-                            batch_bytes.saturating_sub(first_bytes),
-                        ));
-                    }
-                    let (fast, mut slow): (Vec<usize>, Vec<usize>) =
-                        batch.into_iter().partition(|&i| self.fast_eligible(i));
-                    // A fresh file can lead a batch of existing neighbours.
-                    // Give those that are compared, checked or looked up in a
-                    // snapshot in groups back while the leader still holds
-                    // its probe, so that they can go together.
-                    slow.retain(|&i| {
-                        if self.compare_candidate(i)
-                            || self.digest_candidate(i)
-                            || self.snapshot_candidate(i)
-                        {
-                            self.sched.return_unstarted(Item::File(i));
-                            false
-                        } else {
-                            true
+                let way = self.way(idx);
+                // Comparing files leaves room for others in their directory.
+                let _directory =
+                    (self.sched.in_directory(idx)).filter(|_| matches!(way, Way::Whole));
+                match way {
+                    Way::Snapshot => self.snapshot_batch(idx)?,
+                    Way::Preview => self.preview_batch(idx)?,
+                    Way::Digest => self.keep_by_digest(idx)?,
+                    Way::HashAhead => self.compare_whole_files(idx)?,
+                    Way::Compare => self.compare_small_batch(idx)?,
+                    Way::Whole => {
+                        let first_bytes = self.job(idx).entry.size;
+                        // The whole-file batch may be in flight at once. Size
+                        // it when claiming work, before reading any payload.
+                        let upload = self.upload_window();
+                        let mut batch_bytes = self.opts.tuning.batch_bytes();
+                        if let Some(upload) = &upload {
+                            batch_bytes = batch_bytes.min(upload.window());
                         }
-                    });
-                    self.sched.mark_fast(fast.len() - 1);
-                    let copied = self.copy_claimed(fast, slow, upload);
-                    self.one_request = false;
-                    copied?;
-                } else {
-                    let res = if self.opts.dry_run {
-                        self.preview_file(idx)
-                    } else {
-                        self.handle_file(idx)
-                    };
-                    if let Err(e) = res {
-                        self.file_error(idx, e)?;
+                        // A shared upload has at most one startup batch of
+                        // companions. Don't split it into more round trips for
+                        // senders that are still busy with the large file.
+                        let peers = if self.sched.is_upload_companion(idx) {
+                            1
+                        } else {
+                            self.gate.active()
+                        };
+                        let target = self.sched.begin_fast_batch(peers, self.fast_batch_files);
+                        let share = self.sched.directory_batch(idx, peers);
+                        self.one_request = share.is_some();
+                        let target = share.map_or(target, |files| files.min(self.fast_batch_files));
+                        // Share at most one normal write window across active
+                        // workers, even at high rates. A larger first file
+                        // still goes alone.
+                        if let Some(limit) = &self.bwlimit {
+                            let window = FAST_GROUP_BYTES
+                                * crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH as u64;
+                            let share = limit.burst_bytes().min(window) / peers.max(1) as u64;
+                            batch_bytes = batch_bytes.min(share).min(FAST_GROUP_BYTES);
+                        }
+                        let mut batch = vec![idx];
+                        // A worker-paced push must not accumulate data locally
+                        // and then hit the network in a burst.
+                        if self.bwlimit.is_none()
+                            || (self.opts.same_host && first_bytes < batch_bytes)
+                        {
+                            batch.extend(self.sched.take_small_near(
+                                idx,
+                                fast_file_size_limit(&self.opts, self.bwlimit.as_deref()),
+                                target - batch.len(),
+                                batch_bytes.saturating_sub(first_bytes),
+                            ));
+                        }
+                        let (fast, mut slow): (Vec<usize>, Vec<usize>) =
+                            batch.into_iter().partition(|&i| self.fast_eligible(i));
+                        // A fresh file can lead a batch of existing neighbours.
+                        // Give those that are compared, checked or looked up in a
+                        // snapshot in groups back while the leader still holds
+                        // its probe, so that they can go together.
+                        slow.retain(|&i| {
+                            if self.compare_candidate(i)
+                                || self.digest_candidate(i)
+                                || self.snapshot_candidate(i)
+                            {
+                                self.sched.return_unstarted(Item::File(i));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        self.sched.mark_fast(fast.len() - 1);
+                        let copied = self.copy_claimed(fast, slow, upload);
+                        self.one_request = false;
+                        copied?;
+                    }
+                    Way::Alone => {
+                        let res = if self.opts.dry_run {
+                            self.preview_file(idx)
+                        } else {
+                            self.handle_file(idx)
+                        };
+                        if let Err(e) = res {
+                            self.file_error(idx, e)?;
+                        }
                     }
                 }
             }
@@ -883,14 +898,23 @@ impl Worker {
         Ok(())
     }
 
-    /// Whether a file taken from the queue is copied whole in a batch, rather
-    /// than compared first.
-    fn copies_whole(&self, idx: usize) -> bool {
-        !self.snapshot_candidate(idx)
-            && !self.previews_in_group(idx)
-            && !self.look_ahead_hash(idx)
-            && !self.compare_candidate(idx)
-            && self.fast_eligible(idx)
+    /// How to copy a file taken from the queue.
+    fn way(&self, idx: usize) -> Way {
+        if self.snapshot_candidate(idx) {
+            Way::Snapshot
+        } else if self.previews_in_group(idx) {
+            Way::Preview
+        } else if self.digest_candidate(idx) {
+            Way::Digest
+        } else if self.look_ahead_hash(idx) {
+            Way::HashAhead
+        } else if self.compare_candidate(idx) {
+            Way::Compare
+        } else if self.fast_eligible(idx) {
+            Way::Whole
+        } else {
+            Way::Alone
+        }
     }
 
     /// Copy files claimed together: `fast` as one batch, whose claims are
