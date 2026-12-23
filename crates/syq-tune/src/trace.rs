@@ -1,5 +1,6 @@
 //! Record observations for startup inference and decisions for diagnosis.
 use super::*;
+use crate::history::Verdict;
 use serde_json::{json, Value};
 
 pub struct Trace {
@@ -63,26 +64,38 @@ impl Trace {
         }
     }
 
-    /// The score of the active count from its first files, and whether the
-    /// count stays. One that is far too low says that storage changed, but not
+    /// The score of the active count from its first files, and what becomes of
+    /// the count. A score that is far too low says that storage changed, but not
     /// how fast the count is.
     pub(super) fn first_files(&mut self, policy: &Policy, score: &first_files::Delivered) {
-        let (usable, stayed) = (!policy.doubts(score), policy.keeps(score.rate));
-        self.score(policy.active(), score, usable, stayed);
+        let verdict = if !policy.keeps(score.rate) {
+            Verdict::GivenUp
+        } else if policy.came_down() {
+            Verdict::CameDown
+        } else {
+            Verdict::Stayed
+        };
+        self.score(policy.active(), score, !policy.doubts(score), verdict);
     }
 
     /// The same for the count before a larger start.
     pub(super) fn first_files_before(&mut self, active: usize, score: &first_files::Delivered) {
-        self.score(active, score, true, true);
+        self.score(active, score, true, Verdict::Stayed);
     }
 
-    fn score(&mut self, active: usize, score: &first_files::Delivered, usable: bool, stayed: bool) {
+    fn score(
+        &mut self,
+        active: usize,
+        score: &first_files::Delivered,
+        usable: bool,
+        verdict: Verdict,
+    ) {
         self.observation += 1;
         self.event(
             "observation",
             json!({"observation":self.observation,"active":active,"seconds":score.seconds,
             "bytes":score.bytes,"files":score.files,"rate":score.rate,
-            "usable":usable,"stayed":stayed,"disposition":"first_files"}),
+            "usable":usable,"verdict":verdict.name(),"disposition":"first_files"}),
         );
     }
 

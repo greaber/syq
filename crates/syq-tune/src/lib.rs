@@ -1411,6 +1411,11 @@ impl Policy {
             .fold(0.0, f64::max)
     }
 
+    /// Whether this copy began with more workers.
+    fn came_down(&self) -> bool {
+        self.active < self.history[0]
+    }
+
     /// Whether the active count stays with such a score.
     fn keeps(&self, score: f64) -> bool {
         let State::Explore {

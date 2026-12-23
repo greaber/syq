@@ -433,7 +433,7 @@ fn a_first_copy_gives_up_a_count_from_better_times() {
     let scores = scores.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
     let scores: Vec<(i64, i64)> = scores.unwrap().map(Result::unwrap).collect();
     let start = next.path[0].1 as i64;
-    assert_eq!(scores, [(0, start), (0, start), (2, 32)]);
+    assert_eq!(scores, [(0, start), (0, start), (4, 32)]);
 }
 
 #[test]
@@ -694,21 +694,25 @@ fn a_small_first_copy_does_not_slow_down_the_next_update() {
 }
 
 #[test]
-fn a_small_first_copy_teaches_that_storage_serves_few_requests() {
-    let tight = |files, new| Spec {
-        read_us: 100_000,
-        read_slots: 2,
-        contention_pct: 40,
-        new,
-        ..first_copy(files)
-    };
-    let tmp = crate::test_support::tempdir().unwrap();
-    let path = tmp.path().join("history.sqlite");
-    let first = run(&tight(160, true), 1, 0, 256, Some(&path));
-    let next = run(&tight(1000, false), 1, 0, 256, Some(&path));
-    assert_eq!(next.learned, Some(2), "{first:?}");
-    let alone = run(&tight(1000, false), 1, 0, 256, None);
-    assert!(3 * next.elapsed_us < alone.elapsed_us, "{next:?} {alone:?}");
+fn a_first_copy_teaches_that_storage_serves_few_requests() {
+    // A small one begins with 2 workers. The other goes down to 1, and goes on
+    // for so long that the next copy only reads a later search.
+    for (files, read_slots) in [(160, 2), (1900, 1)] {
+        let tight = |files, new| Spec {
+            read_us: 200_000,
+            read_slots,
+            contention_pct: 40,
+            new,
+            ..first_copy(files)
+        };
+        let tmp = crate::test_support::tempdir().unwrap();
+        let path = tmp.path().join("history.sqlite");
+        let first = run(&tight(files, true), 1, 0, 256, Some(&path));
+        let next = run(&tight(1000, false), 1, 0, 256, Some(&path));
+        assert_eq!(next.learned, Some(read_slots), "{first:?}");
+        let alone = run(&tight(1000, false), 1, 0, 256, None);
+        assert!(3 * next.elapsed_us < alone.elapsed_us, "{next:?} {alone:?}");
+    }
 }
 
 #[test]

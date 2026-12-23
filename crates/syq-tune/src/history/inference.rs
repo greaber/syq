@@ -402,11 +402,7 @@ pub(super) fn starting_count(
                     seconds: row.get(3)?,
                     rate: row.get(4)?,
                     usable: stored_use != 0,
-                    stayed: match stored_use {
-                        STAYED => Some(true),
-                        GIVEN_UP => Some(false),
-                        _ => None,
-                    },
+                    verdict: Verdict::stored(stored_use),
                 });
             }
             evidence.finish_segment();
@@ -561,15 +557,37 @@ pub(super) struct Observation {
     pub seconds: f64,
     pub rate: f64,
     pub usable: bool,
-    /// For a score from first files: whether the copy went on with this count.
-    pub stayed: Option<bool>,
+    /// Only for a score from first files.
+    pub verdict: Option<Verdict>,
 }
 
-/// How the `usable` column marks a score from first files: of a count that
-/// stayed, and of one that the copy gave up. Older builds read both as usable,
-/// and too short to count.
-const STAYED: i64 = 2;
-const GIVEN_UP: i64 = 3;
+/// What a copy did with a count after a score from its first files.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Verdict {
+    Stayed,
+    GivenUp,
+    /// It stayed, and the copy began with more workers.
+    CameDown,
+}
+
+impl Verdict {
+    const ALL: [(Self, i64, &str); 3] = [
+        (Self::Stayed, 2, "stayed"),
+        (Self::GivenUp, 3, "given_up"),
+        (Self::CameDown, 4, "came_down"),
+    ];
+
+    /// How the `usable` column says it. Older builds read all of them as
+    /// usable, and too short to count.
+    fn stored(usable: i64) -> Option<Self> {
+        let known = Self::ALL.iter().find(|known| known.1 == usable);
+        known.map(|known| known.0)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        Self::ALL[self as usize].2
+    }
+}
 
 impl Observation {
     pub(super) fn from_event(event: &Value) -> Option<Self> {
@@ -589,16 +607,16 @@ impl Observation {
                 .filter(|r| r.is_finite())
                 .unwrap_or(-1.0),
             usable: data["usable"] == true,
-            stayed: data["stayed"].as_bool(),
+            verdict: (Verdict::ALL.iter())
+                .find(|known| data["verdict"] == known.2)
+                .map(|known| known.0),
         })
     }
 
     pub(super) fn stored_use(&self) -> i64 {
-        match (self.usable, self.stayed) {
-            (false, _) => 0,
-            (true, None) => 1,
-            (true, Some(true)) => STAYED,
-            (true, Some(false)) => GIVEN_UP,
+        match self.verdict.filter(|_| self.usable) {
+            Some(verdict) => Verdict::ALL[verdict as usize].1,
+            None => i64::from(self.usable),
         }
     }
 
@@ -619,8 +637,8 @@ struct Search {
     /// Larger counts that did not pay, and how fast they were. Without any, it
     /// was cut short.
     rejected: BTreeMap<usize, f64>,
-    /// Whether it came down to this count, because fewer were faster.
-    down: bool,
+    /// Whether the copy began with more workers, and fewer were faster.
+    came_down: bool,
     /// The score of this count, and its place in the history.
     rate: f64,
     run: i64,
@@ -630,7 +648,7 @@ struct Search {
 impl Search {
     /// Whether it says anything about the next start.
     fn counts(&self, usual: usize) -> bool {
-        self.workers >= usual || self.down || self.crowded()
+        self.workers >= usual || self.came_down || self.crowded()
     }
 
     /// Whether storage serves only so few requests at once. Small copies begin
@@ -716,11 +734,11 @@ impl RunEvidence {
     }
 
     fn push(&mut self, observation: Observation) {
-        if let Some(stayed) = observation.stayed.filter(|_| observation.valid()) {
+        if let Some(verdict) = observation.verdict.filter(|_| observation.valid()) {
             self.finish_segment();
             let begins = self.current.take().is_some();
             self.current_rate = None;
-            self.first_files(observation, stayed, begins);
+            self.first_files(observation, verdict, begins);
             return;
         }
         let current = (observation.segment, observation.workers);
@@ -756,13 +774,15 @@ impl RunEvidence {
 
     /// A score from first files. It `begins` a search after ordinary
     /// measurements, or if the last count is scored again. Others are trials.
-    fn first_files(&mut self, score: Observation, stayed: bool, begins: bool) {
+    fn first_files(&mut self, score: Observation, verdict: Verdict, begins: bool) {
+        let stayed = verdict != Verdict::GivenUp;
+        let came_down = verdict == Verdict::CameDown;
         let last = self.searches.last_mut();
         match last.filter(|last| !begins && last.workers != score.workers) {
             Some(last) if stayed => {
                 last.rejected.insert(last.workers, last.rate);
                 last.rejected.retain(|&workers, _| workers > score.workers);
-                last.down = score.workers < last.workers;
+                last.came_down = came_down;
                 (last.workers, last.rate) = (score.workers, score.rate);
                 last.sequence = self.sequence;
             }
@@ -772,7 +792,7 @@ impl RunEvidence {
             None if stayed => self.searches.push(Search {
                 workers: score.workers,
                 rejected: BTreeMap::new(),
-                down: false,
+                came_down,
                 rate: score.rate,
                 run: self.run,
                 sequence: self.sequence,
@@ -1559,7 +1579,7 @@ mod tests {
                         seconds: 2.5,
                         rate,
                         usable: true,
-                        stayed: None,
+                        verdict: None,
                     });
                 }
             }
@@ -1677,7 +1697,7 @@ mod tests {
                 let mut data = observation(workers, rate, true)["data"].clone();
                 data["seconds"] = json!(seconds);
                 if first_files {
-                    data["stayed"] = json!(workers <= 64);
+                    data["verdict"] = json!(if workers <= 64 { "stayed" } else { "given_up" });
                 }
                 (data["files"], data["bytes"]) = (json!(10), json!(1000));
                 writer.event("observation", data);
@@ -1709,7 +1729,7 @@ mod tests {
     fn scored(tried: &[(i64, f64)]) -> Vec<Value> {
         let scores = tried.iter().map(|&(workers, rate)| {
             let mut event = observation(workers.unsigned_abs() as usize, rate, true);
-            event["data"]["stayed"] = json!(workers > 0);
+            event["data"]["verdict"] = json!(if workers > 0 { "stayed" } else { "given_up" });
             event
         });
         scores.chain([observation(1, 0.0, false)]).collect()
@@ -1732,8 +1752,16 @@ mod tests {
             writer.context(&key);
             writer.event("start", json!({"automatic":true}));
             writer.event("learning_context", context()["data"].clone());
+            let mut began = None;
             for event in events {
-                writer.event("observation", event["data"].clone());
+                let mut data = event["data"].clone();
+                if data["verdict"] == "stayed" {
+                    let workers = data["active"].as_u64();
+                    if workers < *began.get_or_insert(workers) {
+                        data["verdict"] = json!("came_down");
+                    }
+                }
+                writer.event("observation", data);
             }
             writer.complete(true, json!({}));
             hint = writer.starting_count(&key, false, 32, crate::TransportProfile::Local);
@@ -1779,6 +1807,9 @@ mod tests {
     #[test]
     fn later_searches_correct_earlier_ones() {
         let all = &[32, 64, 128, 256][..];
+        let copies = |searches: &[&[i64]]| -> Vec<_> {
+            searches.iter().map(|tried| search(tried)).collect()
+        };
         for (searches, expected) in [
             // Storage paused during the first one, or serves more now.
             (&[&[32, 64, -128][..], &[64, 128, 256]][..], Some(256)),
@@ -1791,16 +1822,21 @@ mod tests {
             (&[&[32, 64, -128], &[64]], Some(64)),
             (&[&[32, -64], &[32, 64, 128]], Some(128)),
             (&[all, &[32, 64, -128], &[64, 128]], Some(128)),
-            (&[all, &[4, -16, 8, 16, 32]], Some(256)),
-            // It says nothing about the usual start.
-            (&[all, &[4, -16, -8]], Some(256)),
-            (&[all, &[32, -64], &[5, 16]], Some(32)),
+            // It confirms that few are best.
             (&[&[32, -64, 16, 8, -4], &[8, -16, -4]], Some(8)),
         ] {
             // The same whether one copy did them all, or several.
-            let copies: Vec<_> = searches.iter().map(|tried| search(tried)).collect();
-            assert_eq!(taught(&copies), expected, "{searches:?}");
-            assert_eq!(taught(&[copies.concat()]), expected, "{searches:?}");
+            assert_eq!(taught(&copies(searches)), expected, "{searches:?}");
+            let one = [copies(searches).concat()];
+            assert_eq!(taught(&one), expected, "{searches:?}");
+        }
+        // Small copies begin with few, and say nothing about the usual start.
+        for (searches, expected) in [
+            (&[all, &[4, -16, -8]][..], Some(256)),
+            (&[all, &[32, -64], &[5, 16]], Some(32)),
+            (&[all, &[4, -16, 8, 16, 32]], Some(256)),
+        ] {
+            assert_eq!(taught(&copies(searches)), expected, "{searches:?}");
         }
         // However many copies say nothing about it.
         let many = [vec![search(all)], vec![search(&[4, 8]); 70]].concat();
@@ -2115,7 +2151,7 @@ mod tests {
                             seconds: 0.5,
                             rate: n as f64,
                             usable: true,
-                            stayed: None,
+                            verdict: None,
                         });
                     }
                 }

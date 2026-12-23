@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod inference;
+pub(crate) use inference::Verdict;
 #[cfg(test)]
 pub(super) mod tests;
 pub const SCHEMA: i64 = 2;
