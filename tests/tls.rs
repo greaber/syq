@@ -202,6 +202,74 @@ fn s3_upload_and_download_share_system_trust() {
         .any(|(request, _)| request.starts_with("GET /bucket/object")));
 }
 
+/// The clients for credentials and those for S3 share the certificates. On some
+/// systems it takes long to load them, and a pipe gives them only once.
+#[test]
+fn credentials_and_s3_load_the_certificates_once() {
+    use std::io::Write as _;
+    for prefix in ["s3", "other"] {
+        let temp = test_support::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        let server = Server::start("127.0.0.1");
+        std::fs::write(path("source"), b"data").unwrap();
+        // The profile has a login, for which the SSO service gives out keys.
+        std::fs::create_dir_all(path(".aws/sso/cache")).unwrap();
+        std::fs::write(
+            path(".aws/config"),
+            "[profile login]\nsso_start_url = https://sso.test/start\nsso_region = us-east-1\nsso_account_id = 1\nsso_role_name = role\n",
+        )
+        .unwrap();
+        // The SDK looks for the SHA-1 of the start URL.
+        std::fs::write(
+            path(".aws/sso/cache/c2e09b4fac288e7a35fb1a0f7b55446a509137e5.json"),
+            r#"{"accessToken": "test", "expiresAt": "2100-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(path("sso")).unwrap();
+        std::fs::write(
+            path("sso/credentials?role_name=role&account_id=1"),
+            r#"{"roleCredentials": {"accessKeyId": "test", "secretAccessKey": "test", "sessionToken": "test", "expiration": 4102444800000}}"#,
+        )
+        .unwrap();
+        let sso = Server::serving("127.0.0.1", path("sso"));
+        let mut command = server.command(temp.path(), Path::new("/dev/stdin"));
+        for variable in [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_PROFILE",
+            "SYQ_S3_ACCESS_KEY_ID",
+            "SYQ_S3_SECRET_ACCESS_KEY",
+        ] {
+            command.env_remove(variable);
+        }
+        let mut child = command
+            .env("HOME", temp.path())
+            .env("AWS_CONFIG_FILE", path(".aws/config"))
+            .env("AWS_SHARED_CREDENTIALS_FILE", path("no-credentials"))
+            .env("AWS_ENDPOINT_URL_SSO", sso.url())
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args(["cp", "source", "--to", &format!("{prefix}://bucket")])
+            .args(["--as", "object", "--s3-retries", "0", "--no-progress"])
+            .args(["--s3-endpoint", &format!("{prefix}={}", server.url())])
+            .args(["--s3-region", &format!("{prefix}=us-east-1")])
+            .args(["--s3-profile", &format!("{prefix}=login")])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // Some systems have certificates that rustls cannot read.
+        let unreadable = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        write!(stdin, "{unreadable}\n{}{}", server.ca, sso.ca).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{prefix}: {output:?}");
+        assert_eq!(sso.requests.lock().unwrap().len(), 1);
+    }
+}
+
 #[test]
 fn http_source_refuses_https_downgrade_before_sending_another_request() {
     let temp = test_support::tempdir().unwrap();
