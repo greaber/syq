@@ -843,9 +843,11 @@ impl Policy {
         found.is_some_and(|found| found.is_outdated(self.active, speed))
     }
 
-    /// Start over from the active count, by doubling or halving it, or from
-    /// the usual one if this one no longer delivers what it did.
+    /// Start over from the active count, judged by its next files, by
+    /// doubling or halving it, or from the usual one if this one no longer
+    /// delivers what it did.
     fn search_again(&mut self) {
+        self.first_files = true;
         self.state = State::Initial;
         self.startup_doubling = true;
         self.local_discovery = true;
@@ -2481,7 +2483,9 @@ pub fn run_with_interval<S: WorkSource>(
                     let slow = (sched.slow_reads())
                         .is_some_and(|slow| first_files::slow_within(gate.now(), slow, time));
                     if slow && next_search.is_some() && policy.became_slow(&observations.scored) {
-                        next_search = Some(Duration::ZERO);
+                        policy.search_again();
+                        first_files = Some(FirstFiles::new(gate.now(), delivered()));
+                        next_search = None;
                         continue;
                     }
                     policy.settle(observations.scored);
