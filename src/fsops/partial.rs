@@ -3732,7 +3732,7 @@ impl FsOps {
         // (`create_inplace_output`), which is published as any stage is.
         let in_place = inplace && held.relative == target.relative;
         // What is known of its length outlives an attempt that fails.
-        let length = self.guarded_length(&held.file, held.opened.as_ref())?;
+        let _length = self.guarded_length(&held.file, held.opened.as_ref())?;
         let kept = (
             held.file.try_clone()?,
             held.opened.clone(),
