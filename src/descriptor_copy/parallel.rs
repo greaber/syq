@@ -41,9 +41,11 @@ const ONE_LOGIN: u64 = 4 << 20;
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 /// If so much waits, the stream is long enough to wait for all logins.
 const LONG: u64 = 32 << 20;
-/// The tuner tries no more workers after so many trials in which one got no
-/// connection. A server may block an address after too many failed logins.
+/// The tuner is done after so many trials in which a worker got no connection. A
+/// server may block an address after too many failed logins.
 const FAILED_TRIALS: usize = 3;
+/// How long a trial waits for a connection that an earlier one left.
+const BIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How many jobs can wait for a worker, or for the consumer.
 const QUEUE: usize = 64;
 
@@ -227,14 +229,14 @@ impl Room {
                 memory = memory.combine(there);
             }
             let there = spec.diagnostics().peer.and_then(|peer| peer.descriptors);
-            files = files.min(match there {
-                Some(there) if upload => there.receiver_workers(1),
-                // Over SSH, each worker that reads is a process of its own.
-                Some(there) if spec.data_transport() != conn::DataTransport::Ssh => {
-                    there.source_workers(1)
-                }
-                _ => usize::MAX,
-            });
+            // Over SSH, each worker there is a process of its own.
+            let shared = spec.data_transport() != conn::DataTransport::Ssh;
+            if let Some(there) = there.filter(|_| shared) {
+                files = files.min(match upload {
+                    true => there.receiver_workers(1),
+                    false => there.source_workers(1),
+                });
+            }
         }
         Self {
             memory: memory.workers(),
@@ -338,11 +340,15 @@ impl Workers {
     /// The same for a worker that the tuner only tries, which the copy can
     /// always do without.
     async fn try_out(&self, id: usize) -> Result<Joining> {
+        if self.trial_is_over(id) {
+            return Ok(Joining::Unneeded);
+        }
         while let Some(idle) = self.session.idle_connection() {
             let (ticket, settings) = (self.ticket.clone(), self.controls.settings);
             // It may be dead, and nobody notice for minutes.
             let bind = move |_: &dyn Fn() -> bool| Session::bind(idle, ticket, settings);
-            match self.attempt(id, bind).await? {
+            let bound = tokio::time::timeout(BIND_TIMEOUT, self.attempt(id, bind)).await;
+            match bound.unwrap_or(Ok(Login::Failed))? {
                 Login::Made(conn) => return Ok(Joining::Joined(conn)),
                 Login::Failed => {}
                 Login::Unneeded => return Ok(Joining::Unneeded),
@@ -366,13 +372,14 @@ impl Workers {
             if !matches!(login, Login::Failed) || *first.lock().await == Some(false) {
                 break;
             }
+            // Then it may not even have tried.
+            if self.trial_is_over(id) {
+                return Ok(Joining::Unneeded);
+            }
             conn::tighten_connect_limit();
             tokio::select! {
                 () = self.has_ended() => return Ok(Joining::Unneeded),
                 () = tokio::time::sleep(wait) => wait *= 2,
-            }
-            if self.trial_is_over(id) {
-                return Ok(Joining::Unneeded);
             }
             login = self.log_in(id).await?;
         }
@@ -515,12 +522,13 @@ impl Workers {
         let request = self.controls.settings.request_size;
         if self.upload {
             // A worker that waits for a job holds the lock. With many workers,
-            // it can also be that all the memory is under way.
+            // it can also be that nearly all the memory is under way.
             self.jobs.try_lock().is_err()
-                && self.session.budget.available_permits() >= request.div_ceil(GRANULE)
+                && self.session.budget.available_permits()
+                    >= (BUFFER_BYTES / 4).max(request).div_ceil(GRANULE)
         } else {
             let waiting = self.results.max_capacity() - self.results.capacity();
-            waiting > (QUEUE / 4).min(BUFFER_BYTES / 4 / request)
+            waiting > (QUEUE / 4).min(BUFFER_BYTES / 4 / request).max(1)
         }
     }
     /// `joined` is the connection of a worker that joins others. False if the
@@ -1186,7 +1194,7 @@ pub(crate) async fn execute(
                     for id in gate.begin_warming(policy.n) { spawn(&mut tasks, id); }
                 }
                 value = &mut transfer => break value?,
-                _ = interval.tick(), if args.transfer.connections_default && others_start => {
+                _ = interval.tick(), if args.transfer.connections_default && others_start && failed_trials < FAILED_TRIALS => {
                     let now = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
                     if policy.n > gate.active() {
@@ -1194,10 +1202,9 @@ pub(crate) async fn execute(
                             trace.cancel(&mut policy, "candidate_setup_failed", None, sample);
                             let active = gate.active();
                             failed_trials += 1;
-                            if failed_trials >= FAILED_TRIALS { most = active; }
                             // It may have wanted to go back up after a trial with fewer.
-                            if policy.n != active || most == active { policy = tuner(active, most); }
-                            gate.set_connect_target(active.max(2));
+                            if policy.n != active { policy = tuner(active, most); }
+                            gate.set_connect_target(active);
                             sampler.reset(); last = now; continue;
                         }
                         // One that was still leaving when the trial began. Any
@@ -1239,8 +1246,6 @@ pub(crate) async fn execute(
                                             "syq: open-file limits restrict this copy to {there_is} workers; increasing the endpoint limits may improve performance"
                                         );
                                     });
-                                    // It may have as many already.
-                                    gate.set_active(gate.active());
                                 }
                             }
                         }
@@ -1258,7 +1263,7 @@ pub(crate) async fn execute(
                         let target = policy.n;
                         if target != gate.active() {
                             if target < gate.active() {
-                                gate.set_active(target); gate.set_connect_target(target.max(2)); policy.activated();
+                                gate.set_active(target); gate.set_connect_target(target); policy.activated();
                                 trace.transition(&policy,"decrease_activated");
                             } else {
                                 // Also of workers that failed after their trial.

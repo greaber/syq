@@ -93,12 +93,16 @@ fi
 }
 
 /// A copy over SSH. With `SEVEN` set, descriptor 7 is its standard input, and
-/// `FILES` is how many files it can open. A leading `-A` is an option for ssh.
+/// `FILES` is how many files it can open. A leading `-A` is an option for ssh, and
+/// `ssh` or `tcp` before the arguments is what the data goes over.
 fn command(t: &Tmp, arguments: &[&str]) -> Command {
     let ssh = ssh(t).display().to_string();
-    let (rsh, arguments) = match arguments {
-        ["-A", rest @ ..] => (format!("{ssh} -A"), rest),
-        arguments => (ssh, arguments),
+    let over_ssh = &["--no-tcp"][..];
+    let over_tcp = &["--no-udp", "--tcp-ports", EPHEMERAL_TCP_PORTS];
+    let (rsh, over, arguments) = match arguments {
+        ["-A", rest @ ..] => (format!("{ssh} -A"), over_ssh, rest),
+        ["tcp", rest @ ..] => (ssh, &over_tcp[..], rest),
+        ["ssh", rest @ ..] | rest => (ssh, over_ssh, rest),
     };
     let _ = fs::remove_file(t.path("log"));
     fs::create_dir_all(t.runtime()).unwrap();
@@ -107,7 +111,9 @@ fn command(t: &Tmp, arguments: &[&str]) -> Command {
         .arg("-c")
         .arg(r#"[ -z "$SEVEN" ] || exec 7<&0 </dev/null; [ -z "$FILES" ] || ulimit -n $FILES; exec "$@""#)
         .args(["sh", env!("CARGO_BIN_EXE_syq")])
-        .args(["cp", "--no-tcp", "--no-progress", "--syq-path"])
+        .arg("cp")
+        .args(over)
+        .args(["--no-progress", "--syq-path"])
         .args([env!("CARGO_BIN_EXE_syq"), "--rsh"])
         .arg(rsh)
         .args(arguments)
@@ -117,6 +123,8 @@ fn command(t: &Tmp, arguments: &[&str]) -> Command {
         // Short enough for a control socket.
         .env("TMPDIR", t.runtime())
         .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+        .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -646,18 +654,23 @@ fn a_stream_can_get_more_workers_than_it_starts_with() {
     }
 }
 
-/// As other copies, it leaves some open files for everything else at both ends.
+/// As other copies, it leaves some open files for everything else. Over SSH, each
+/// worker at the other end is a process of its own.
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_gets_no_more_workers_than_there_is_room_for() {
-    for limit in ["FILES", "FAR_FILES"] {
+    for (over, limit, files, expected) in [
+        ("ssh", "FILES", "400", 8..16),
+        ("ssh", "FAR_FILES", "400", 16..1000),
+        ("tcp", "FAR_FILES", "800", 16..32),
+    ] {
         let t = Tmp::new();
         write(&t.path("go"), b"");
         let history = t.path("history.sqlite");
         let target = t.s("target");
-        let place = ["--src-fd", "0", "--to", "server", "--as", &target];
-        let mut child = command(&t, &[&STEADY[..], &place].concat())
-            .env(limit, "400")
+        let place = ["--src-fd", "0", "--to", "127.0.0.1", "--as", &target];
+        let mut child = command(&t, &[&[over][..], &STEADY, &place].concat())
+            .env(limit, files)
             .env("SYQ_TUNING_HISTORY", &history)
             .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
             .start()
@@ -670,13 +683,48 @@ fn a_stream_gets_no_more_workers_than_there_is_room_for() {
         drop(pipe);
         let output = child.wait_with_output().unwrap();
         assert_output_ok(&output);
-        let told = String::from_utf8_lossy(&output.stderr);
-        let times = told.matches("open-file limits restrict").count();
-        assert_eq!(times, 1, "{limit}: {told}");
+        let case = format!("{over} {limit} {}", String::from_utf8_lossy(&output.stderr));
+        let told = case.matches("open-file limits restrict").count();
+        assert_eq!(told, usize::from(expected.end < 1000), "{case}");
         let most =
             history_of(&history)("SELECT max(json_extract(data, '$.data.active')) FROM events");
-        assert!((8..16).contains(&most), "{limit}: {most}");
+        assert!(expected.contains(&most), "{most} {case}");
     }
+}
+
+/// A server may block an address for a while after too many failed logins.
+#[cfg(debug_assertions)]
+#[test]
+fn a_stream_asks_a_server_that_refuses_only_three_times() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    let first = all_workers().len();
+    write(&t.path("refuses"), format!("{first}\n").as_bytes());
+    let (log, target) = (t.path("log"), t.s("target"));
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let mut child = command(&t, &[&STEADY[..], &place].concat())
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .start()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let start = Instant::now();
+    let mut asked = None;
+    // Each trial takes less than a second.
+    while asked.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(4)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            logged(&t)
+        );
+        pipe.write_all(&[7; 1 << 20]).unwrap();
+        let logged = fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+        if logged >= first + 3 {
+            asked.get_or_insert_with(Instant::now);
+        }
+    }
+    drop(pipe);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_eq!(logged(&t).len(), first + 3);
 }
 
 /// The server may allow no more. Then the tuner goes on with those there are. It
