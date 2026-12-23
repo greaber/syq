@@ -65,6 +65,7 @@ mod operator;
 mod publication;
 
 pub use operator::*;
+pub use publication::rename_flag_unsupported;
 
 static NEXT_SWAP_NAME: AtomicU64 = AtomicU64::new(0);
 

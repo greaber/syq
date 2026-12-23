@@ -54,7 +54,7 @@ const KERNEL_ENOTSUPP: i32 = 524;
 /// implement the flag. Linux filesystems reject an unknown flag with
 /// `EINVAL`; for two names in one directory and the leaves syq publishes,
 /// `EINVAL` has no other cause. macOS volumes answer `ENOTSUP`.
-pub(super) fn rename_flag_unsupported(error: &io::Error) -> bool {
+pub fn rename_flag_unsupported(error: &io::Error) -> bool {
     error.raw_os_error().is_some_and(|code| {
         #[cfg(target_os = "linux")]
         if code == KERNEL_ENOTSUPP {
