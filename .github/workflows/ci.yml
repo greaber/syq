@@ -133,6 +133,7 @@ jobs:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-shellcheck-jq-python-nextest${{ needs.scope.outputs.tooling == 'true' && '-node' || '' }}-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
       - name: Install pinned development tools
+        id: tools
         if: >-
           needs.scope.outputs.native == 'true' ||
           needs.scope.outputs.tooling == 'true' ||
@@ -162,10 +163,101 @@ jobs:
           restore-keys: |
             cargo-ci-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Install Rust check components
+        id: rust-components
         if: needs.scope.outputs.native == 'true'
         run: rustup component add rustfmt clippy
+      - name: Check Rust formatting
+        if: needs.scope.outputs.native == 'true'
+        run: cargo fmt --all -- --check
+      # On master, each check from here on runs even if an earlier one failed, so
+      # that one failure does not hide others until the next run. On a task
+      # branch the first failure ends the job, because the merge gate does not
+      # see a failure in a job that is still running.
+      - name: Lint every Rust target
+        id: lint
+        if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # Tests bind-mount directories in a user namespace of their own, which
+      # Ubuntu's AppArmor policy otherwise denies.
+      - name: Allow mounts in user namespaces
+        if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Test native targets
+        id: native-tests
+        if: ${{ (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.rust-components.outcome == 'success' }}
+        env:
+          INTEGRATION_TARGETS: ${{ needs.scope.outputs.integration_targets }}
+          FULL_SUITE: ${{ needs.scope.outputs.full_suite }}
+        run: |
+          read -r -a integration_targets <<< "$INTEGRATION_TARGETS"
+          if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
+            cargo nextest run --locked --all-targets
+          else
+            status=0
+            cargo nextest run --locked --workspace --lib || status=$?
+            targets=(--bin syq)
+            for target in "${integration_targets[@]}"; do
+              targets+=(--test "$target")
+            done
+            cargo nextest run --locked "${targets[@]}" || status=$?
+            exit "$status"
+          fi
+      - name: Test executable mapping documentation
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
+          needs.scope.outputs.mapping_docs == 'true' &&
+          (needs.scope.outputs.native != 'true' ||
+           needs.scope.outputs.full_suite != 'true')
+        run: cargo nextest run --locked --test local _md_
+      - name: Run cheap tooling checks
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
+          needs.scope.outputs.quick_tooling == 'true' &&
+          needs.scope.outputs.all_tooling != 'true'
+        run: scripts/run-tooling-tests.py --quick
+      - name: Test every repository tooling script
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
+          needs.scope.outputs.all_tooling == 'true'
+        env:
+          # test-cargo-package.py runs first and builds a syq to reuse.
+          SYQ_RELEASE_TOOLS_SYQ: ${{ github.workspace }}/target/package-identity/debug/syq
+        run: scripts/run-tooling-tests.py
+      - name: Test the selected repository tooling groups
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
+          needs.scope.outputs.all_tooling != 'true' &&
+          needs.scope.outputs.tooling_checks != ''
+        env:
+          TOOLING_CHECKS: ${{ needs.scope.outputs.tooling_checks }}
+        run: |
+          # test-cargo-package.py runs first and builds a syq to reuse.
+          if [[ " $TOOLING_CHECKS " == *" package "* ]]; then
+            export SYQ_RELEASE_TOOLS_SYQ="$GITHUB_WORKSPACE/target/package-identity/debug/syq"
+          fi
+          read -r -a groups <<< "$TOOLING_CHECKS"
+          scripts/run-tooling-tests.py --group "${groups[@]}"
+      - name: Validate workflow syntax and script references
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
+          contains(format(' {0} ', needs.scope.outputs.tooling_checks), ' workflows ')
+        run: |
+          scripts/check-workflows.py
+          scripts/check-script-references.py
+      - name: Lint tracked shell scripts
+        if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
+          ((needs.scope.outputs.tooling == 'true' &&
+            (needs.scope.outputs.quick_tooling != 'true' || needs.scope.outputs.all_tooling == 'true')) ||
+           needs.scope.outputs.shellcheck == 'true' ||
+           (needs.scope.outputs.native == 'true' &&
+            needs.scope.outputs.full_suite == 'true'))
+        run: git ls-files -z -- '*.sh' | xargs -0 shellcheck
+      # New advisories fail this without any change here, so it runs after the
+      # tests.
       - name: Check dependency policy
         if: >-
+          (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
           needs.scope.outputs.native == 'true' &&
           needs.scope.outputs.full_suite == 'true'
         env:
@@ -183,87 +275,16 @@ jobs:
           test "$("$RUNNER_TEMP/$directory/cargo-deny" --version)" = \
             "cargo-deny $CARGO_DENY_VERSION"
           "$RUNNER_TEMP/$directory/cargo-deny" --locked check
-      - name: Check Rust formatting
-        if: needs.scope.outputs.native == 'true'
-        run: cargo fmt --all -- --check
-      - name: Lint every Rust target
-        if: needs.scope.outputs.native == 'true'
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      # Tests bind-mount directories in a user namespace of their own, which
-      # Ubuntu's AppArmor policy otherwise denies.
-      - name: Allow mounts in user namespaces
-        if: needs.scope.outputs.native == 'true'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Test native targets
-        id: native-tests
-        if: needs.scope.outputs.native == 'true'
-        env:
-          INTEGRATION_TARGETS: ${{ needs.scope.outputs.integration_targets }}
-          FULL_SUITE: ${{ needs.scope.outputs.full_suite }}
-        run: |
-          read -r -a integration_targets <<< "$INTEGRATION_TARGETS"
-          if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
-            cargo nextest run --locked --all-targets
-          else
-            cargo nextest run --locked --workspace --lib
-            targets=(--bin syq)
-            for target in "${integration_targets[@]}"; do
-              targets+=(--test "$target")
-            done
-            cargo nextest run --locked "${targets[@]}"
-          fi
-      - name: Test executable mapping documentation
-        if: >-
-          needs.scope.outputs.mapping_docs == 'true' &&
-          (needs.scope.outputs.native != 'true' ||
-           needs.scope.outputs.full_suite != 'true')
-        run: cargo nextest run --locked --test local _md_
-      - name: Run cheap tooling checks
-        if: >-
-          needs.scope.outputs.quick_tooling == 'true' &&
-          needs.scope.outputs.all_tooling != 'true'
-        run: scripts/run-tooling-tests.py --quick
-      - name: Test every repository tooling script
-        if: needs.scope.outputs.all_tooling == 'true'
-        env:
-          # test-cargo-package.py runs first and builds a syq to reuse.
-          SYQ_RELEASE_TOOLS_SYQ: ${{ github.workspace }}/target/package-identity/debug/syq
-        run: scripts/run-tooling-tests.py
-      - name: Test the selected repository tooling groups
-        if: >-
-          needs.scope.outputs.all_tooling != 'true' &&
-          needs.scope.outputs.tooling_checks != ''
-        env:
-          TOOLING_CHECKS: ${{ needs.scope.outputs.tooling_checks }}
-        run: |
-          # test-cargo-package.py runs first and builds a syq to reuse.
-          if [[ " $TOOLING_CHECKS " == *" package "* ]]; then
-            export SYQ_RELEASE_TOOLS_SYQ="$GITHUB_WORKSPACE/target/package-identity/debug/syq"
-          fi
-          read -r -a groups <<< "$TOOLING_CHECKS"
-          scripts/run-tooling-tests.py --group "${groups[@]}"
-      - name: Validate workflow syntax and script references
-        if: >-
-          contains(format(' {0} ', needs.scope.outputs.tooling_checks), ' workflows ')
-        run: |
-          scripts/check-workflows.py
-          scripts/check-script-references.py
-      - name: Lint tracked shell scripts
-        if: >-
-          (needs.scope.outputs.tooling == 'true' &&
-           (needs.scope.outputs.quick_tooling != 'true' || needs.scope.outputs.all_tooling == 'true')) ||
-          needs.scope.outputs.shellcheck == 'true' ||
-          (needs.scope.outputs.native == 'true' &&
-           needs.scope.outputs.full_suite == 'true')
-        run: git ls-files -z -- '*.sh' | xargs -0 shellcheck
       # Full-suite runs on master (nightly and manual) save the entry, so it
-      # holds every target's dependencies. It is saved once the native tests
-      # have run, even if a test or a later check failed.
+      # holds every target's dependencies. It is saved once the lint has shown
+      # that everything compiles and the native tests have run, even if a test or
+      # a later check failed: a saved entry is never replaced.
       - name: Save Cargo dependencies and build output
         if: >-
           !cancelled() &&
           github.ref == 'refs/heads/master' &&
           needs.scope.outputs.full_suite == 'true' &&
+          steps.lint.outcome == 'success' &&
           (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure') &&
           steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

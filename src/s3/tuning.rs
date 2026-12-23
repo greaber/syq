@@ -126,6 +126,19 @@ pub(super) const NEAR_FAR_LATENCY: Duration = Duration::from_millis(32);
 /// many and hold far less memory in flight.
 pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 
+/// Requests in flight when a batch of small objects other than files to
+/// upload starts on a far endpoint.
+const FAR_SMALL_REQUESTS: usize = 256;
+/// The requests in flight when lookups or downloads of small objects start,
+/// and whether they grow from there gradually.
+pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
+    if far {
+        (FAR_SMALL_REQUESTS, true)
+    } else {
+        (OBJECT_PARTS, false)
+    }
+}
+
 /// The parts one object has in flight at most when a batch has others to
 /// fill the request limit, and the requests a batch in parts starts with.
 pub(super) const OBJECT_PARTS: usize = 64;

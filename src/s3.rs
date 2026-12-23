@@ -16,6 +16,7 @@ mod file_body;
 pub(crate) mod find;
 pub(crate) mod listing;
 mod local;
+mod lookups;
 pub(crate) mod map;
 mod metadata_copy;
 pub(crate) mod metadata_fields;
@@ -396,16 +397,25 @@ impl Options {
             )
     }
 
+    fn endpoint_host(&self) -> Option<String> {
+        let endpoint = url::Url::parse(self.endpoint.as_deref()?).ok()?;
+        let host = endpoint.host_str()?;
+        Some(host.strip_suffix('.').unwrap_or(host).to_owned())
+    }
+
     pub fn is_tigris(&self) -> bool {
-        self.endpoint
-            .as_deref()
-            .and_then(|s| url::Url::parse(s).ok())
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .is_some_and(|host| {
-                host == "t3.storage.dev"
-                    || host == "fly.storage.tigris.dev"
-                    || host.ends_with(".tigris.dev")
-            })
+        self.endpoint_host().is_some_and(|host| {
+            host == "t3.storage.dev"
+                || host == "fly.storage.tigris.dev"
+                || host.ends_with(".tigris.dev")
+        })
+    }
+
+    /// Backblaze B2 takes a request that sets an object's tags for an upload:
+    /// it replaces the contents with the list of tags, and reports success.
+    pub fn is_backblaze(&self) -> bool {
+        self.endpoint_host()
+            .is_some_and(|host| host.ends_with(".backblazeb2.com"))
     }
 
     pub fn headers_for<'a>(
@@ -865,6 +875,25 @@ mod directory_marker_tests {
     fn parse(words: &[&str]) -> anyhow::Result<Args> {
         let words: Vec<OsString> = words.iter().map(OsString::from).collect();
         Args::parse_args(&words)
+    }
+
+    #[test]
+    fn backblaze_is_known_by_its_endpoint() {
+        for (endpoint, expected) in [
+            ("https://s3.eu-central-003.backblazeb2.com", true),
+            ("https://s3.us-west-004.backblazeb2.com/", true),
+            ("https://S3.us-west-004.BackblazeB2.com.:443", true),
+            ("https://backblazeb2.com.example.org", false),
+            ("https://t3.storage.dev", false),
+        ] {
+            let endpoint = format!("--s3-endpoint={endpoint}");
+            let args = parse(&["cp", "a", "--to", "s3://bucket", "--as", "b", &endpoint]).unwrap();
+            assert_eq!(
+                args.storage.options.as_ref().unwrap().is_backblaze(),
+                expected,
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]
