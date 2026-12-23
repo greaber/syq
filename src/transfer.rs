@@ -662,18 +662,6 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
     })
 }
 
-/// Budget a second group of stages for the first few snapshot workers.
-/// The local receiver inherits our descriptor limit. Only overlap if its
-/// staging quarter can cover the entire registry. Allow for the full worker
-/// pool even before it grows and leave half the spare room for interrupted work.
-fn snapshot_overlap_workers(workers: usize, nofile: u64) -> usize {
-    if nofile / 4 < crate::fsops::MAX_HELD_STAGES as u64 {
-        return 0;
-    }
-    let groups = crate::fsops::MAX_HELD_STAGES / publication::SNAPSHOT_GROUP;
-    workers.min(groups.saturating_sub(workers) / 2)
-}
-
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -711,7 +699,6 @@ pub struct Opts {
     pub widen_dirs: WidenDirs,
     pub hardlinks: bool,
     snapshots: crate::fsops::snapshots::Options,
-    snapshot_overlap_workers: usize,
     pub sparse: bool,
     pub inode_preservation: crate::inode_metadata::Selection,
     hardlink_completions: Mutex<std::collections::HashMap<usize, Option<(u64, u64)>>>,
@@ -3699,7 +3686,6 @@ fn run_transfer(
             .cloned(),
         source_host: plan_host(&srcs[0], &args),
         local_copy_fd_budget: true,
-        snapshot_overlap_workers: 0,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
         mapping_metadata: mapping_entries
@@ -3863,12 +3849,6 @@ fn run_transfer(
     } else {
         args.transfer.connections
     };
-    if opts.snapshots.enabled() && opts.src_remote && !opts.dst_remote {
-        if let Ok(limits) = crate::fsops::nofile_limits() {
-            opts.snapshot_overlap_workers =
-                snapshot_overlap_workers(maximum_workers, limits.rlim_cur);
-        }
-    }
     let local_descriptors = autotune
         .then(crate::resources::Descriptors::current)
         .flatten();

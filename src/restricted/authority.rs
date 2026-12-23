@@ -4038,8 +4038,8 @@ impl RestrictedAuthority {
             }
             Request::PatchData { .. } | Request::PatchEnd { .. } => {}
             Request::TrySnapshot { .. }
-            | Request::TrySnapshotAhead { .. }
-            | Request::PublishSnapshot { .. }
+            | Request::TrySnapshots { .. }
+            | Request::PublishSnapshots(_)
             | Request::SnapshotNotices
             | Request::CopyLocal { .. }
             | Request::ReadRange { .. }

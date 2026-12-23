@@ -284,11 +284,17 @@ fn snapshot_flags_reject_unsupported_endpoints() {
 }
 
 fn ssh_pull_command(tree: &Tmp, snapshot: &str) -> Command {
+    pull_command(tree, &["--no-tcp", snapshot, "--from", "host"])
+}
+
+fn pull_command(tree: &Tmp, args: &[&str]) -> Command {
     let rsh = fake_rsh(tree);
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .current_dir(&tree.0)
-        .args(["cp", "--no-tcp", snapshot, "--from", "host", "--rsh"])
+        .arg("cp")
+        .args(args)
+        .arg("--rsh")
         .arg(rsh)
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .env("FAKE_REMOTE_HOME", tree.path("remote-home"))
@@ -316,6 +322,71 @@ fn ssh_pull_links_against_local_snapshot() {
     let output = ssh_pull(&tree, "--link-dest=old");
     assert_output_ok(&output);
     assert_eq!(inode(&tree, "dst/item"), inode(&tree, "old/item"));
+}
+
+/// How many source files each request for metadata asks about, when a pull
+/// of 40 files with a match and 40 without runs with one worker, and at most
+/// `open_files` descriptors.
+#[cfg(debug_assertions)]
+fn mixed_pull_source_checks(tcp: bool, open_files: u64) -> Vec<usize> {
+    let tree = Tmp::new();
+    for i in 0..40 {
+        fixture(&tree, &format!("src/{i:02}"), b"same");
+        fixture(&tree, &format!("old/{i:02}"), b"same");
+        fixture(&tree, &format!("src/new{i:02}"), b"new!");
+    }
+    let mut command = if tcp {
+        let tcp = ["--tcp-ports", EPHEMERAL_TCP_PORTS, "--from", "localhost"];
+        let mut command = pull_command(&tree, &tcp);
+        command.env("SYQ_TEST_REQUIRE_TCP", "1");
+        command
+    } else {
+        pull_command(&tree, &["--no-tcp", "--from", "host"])
+    };
+    command
+        .args(["--link-dest=old", "--performance-tuning=workers=1"])
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .env("SYQ_TEST_REGISTERED_STATS", tree.path("stats"));
+    // syq raises its own soft limit, so lower the hard one.
+    let limit = libc::rlimit {
+        rlim_cur: open_files as libc::rlim_t,
+        rlim_max: open_files as libc::rlim_t,
+    };
+    unsafe {
+        command.pre_exec(move || syq_rooted::limits::set_nofile_limits(&limit));
+    }
+    let output = command.run().unwrap();
+    assert_output_ok(&output);
+    for i in 0..40 {
+        let name = format!("{i:02}");
+        assert_eq!(
+            inode(&tree, &format!("dst/{name}")),
+            inode(&tree, &format!("old/{name}"))
+        );
+        assert_eq!(read(&tree.path(&format!("dst/new{name}"))), b"new!");
+    }
+    fs::read_to_string(tree.path("stats"))
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn snapshot_pull_checks_sources_in_groups_over_ssh_and_tcp() {
+    // One check for the files with a match before they are linked, and one
+    // for the others after they are read.
+    for tcp in [true, false] {
+        assert_eq!(mixed_pull_source_checks(tcp, 8192), [40, 40]);
+    }
+    // With fewer descriptors a worker holds no more than 16 matches open.
+    let checks = mixed_pull_source_checks(false, 512);
+    assert_eq!(checks.iter().sum::<usize>(), 80, "{checks:?}");
+    assert_eq!(checks[..2], [16, 16], "{checks:?}");
 }
 
 #[test]
@@ -637,8 +708,8 @@ fn snapshot_pull_rechecks_each_held_donor_source_and_destination() {
     assert_earlier_partial_removed_where_possible(&partial);
 }
 
-/// The first check happens after the receiver has written the first
-/// file. A rejected leaf must not fail the other files in flight.
+/// The sources are checked again once all of them have been read. A rejected
+/// leaf must not fail the other files read with it.
 #[cfg(debug_assertions)]
 #[test]
 fn snapshot_pull_replaced_exact_source_fails_only_that_miss() {
@@ -660,17 +731,7 @@ fn snapshot_pull_replaced_exact_source_fails_only_that_miss() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "staged snapshot miss");
-    let staged = fs::read_dir(tree.path("dst"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .as_encoded_bytes()
-                .starts_with(b".a.syq-tmp.")
-        });
-    assert_eq!(read(&staged.expect("first miss already staged")), b"good");
+    wait_for_confinement_marker(&mut child, &ready, "snapshot misses read");
     fs::rename(tree.path("src/a"), tree.path("original")).unwrap();
     fixture(&tree, "src/a", b"evil");
     release_confinement_barrier(&go);
@@ -688,7 +749,7 @@ fn snapshot_pull_replaced_exact_source_fails_only_that_miss() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn snapshot_pull_retries_a_written_miss_and_respects_a_new_target_in_the_next_group() {
+fn snapshot_pull_retries_a_changed_miss_and_respects_a_new_target() {
     let tree = Tmp::new();
     fs::create_dir(tree.path("old")).unwrap();
     let names = ["a", "b", "c", "d", "e", "f"];
@@ -712,27 +773,7 @@ fn snapshot_pull_retries_a_written_miss_and_respects_a_new_target_in_the_next_gr
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_for_confinement_marker(&mut child, &ready, "first miss awaiting source recheck");
-    let partials = partial_files(&tree.path("dst"));
-    // At a high enough descriptor limit f's stage must already exist.
-    // Its final publication, not a later Prepare, must respect the race.
-    if syq_rooted::limits::nofile_limits().unwrap().rlim_cur >= 4096 {
-        assert!(partials.iter().any(|p| p
-            .file_name()
-            .unwrap()
-            .as_encoded_bytes()
-            .starts_with(b".f.syq-tmp.")));
-    }
-    let first = partials.iter().find(|p| {
-        p.file_name()
-            .unwrap()
-            .as_encoded_bytes()
-            .starts_with(b".a.syq-tmp.")
-    });
-    assert_eq!(
-        read(first.expect("first miss staged before recheck")),
-        b"good"
-    );
+    wait_for_confinement_marker(&mut child, &ready, "misses awaiting source recheck");
     fixture(&tree, "src/a", b"new!");
     set_mtime(&tree.path("src/a"), TIME + 1);
     fixture(&tree, "dst/f", b"mine");
@@ -769,48 +810,45 @@ fn snapshot_pull_coordinates_a_single_name_reachable_from_two_snapshot_roots() {
 #[cfg(debug_assertions)]
 #[test]
 fn snapshot_pull_reconnect_cannot_reselect_a_rejected_donor() {
-    for lost in ["1", "2"] {
-        let tree = Tmp::new();
-        let names = ["a", "b", "c", "d"];
-        for name in names {
-            fixture(&tree, &format!("old/{name}"), b"good");
-            fixture(&tree, &format!("src/{name}"), b"good");
-        }
-        let ready = tree.path("ready");
-        let go = tree.path("continue");
-        let drop = tree.path("dropped");
-        let mut child = ssh_pull_command(&tree, "--link-dest=old")
-            .arg("--srcs-in")
-            .arg(tree.path("src"))
-            .args(["--into", "dst", "--performance-tuning=workers=1"])
-            .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
-            .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
-            .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
-            .env("SYQ_TEST_DROP_AFTER_REQUEST", "read")
-            .env("SYQ_TEST_DROP_AFTER_N_REQUESTS", lost)
-            .env("SYQ_TEST_DROP_MARKER", &drop)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        wait_for_confinement_marker(&mut child, &ready, "held donors before reconnect");
-        for name in names {
-            fs::remove_file(tree.path(&format!("old/{name}"))).unwrap();
-            fixture(&tree, &format!("old/{name}"), b"evil");
-        }
-        release_confinement_barrier(&go);
-        let output = child.wait_with_output().unwrap();
-        assert_output_ok(&output);
-        assert!(drop.exists(), "{output:?}");
-        for name in names {
-            let dst = format!("dst/{name}");
-            let donor = format!("old/{name}");
-            assert_eq!(read(&tree.path(&dst)), b"good", "{dst}, lost reply {lost}");
-            assert_eq!(read(&tree.path(&donor)), b"evil");
-            assert_ne!(inode(&tree, &dst), inode(&tree, &donor));
-        }
-        assert!(partial_files(&tree.path("dst")).is_empty());
+    let tree = Tmp::new();
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        fixture(&tree, &format!("old/{name}"), b"good");
+        fixture(&tree, &format!("src/{name}"), b"good");
     }
+    let ready = tree.path("ready");
+    let go = tree.path("continue");
+    let drop = tree.path("dropped");
+    let mut child = ssh_pull_command(&tree, "--link-dest=old")
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst", "--performance-tuning=workers=1"])
+        .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
+        .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
+        .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", "read-small-batch")
+        .env("SYQ_TEST_DROP_MARKER", &drop)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "held donors before reconnect");
+    for name in names {
+        fs::remove_file(tree.path(&format!("old/{name}"))).unwrap();
+        fixture(&tree, &format!("old/{name}"), b"evil");
+    }
+    release_confinement_barrier(&go);
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    assert!(drop.exists(), "{output:?}");
+    for name in names {
+        let dst = format!("dst/{name}");
+        let donor = format!("old/{name}");
+        assert_eq!(read(&tree.path(&dst)), b"good", "{dst}");
+        assert_eq!(read(&tree.path(&donor)), b"evil");
+        assert_ne!(inode(&tree, &dst), inode(&tree, &donor));
+    }
+    assert!(partial_files(&tree.path("dst")).is_empty());
 }
 
 #[test]

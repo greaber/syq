@@ -712,13 +712,14 @@ impl Worker {
                             batch_bytes.saturating_sub(first_bytes),
                         ));
                     }
-                    let (mut fast, mut slow): (Vec<usize>, Vec<usize>) =
+                    let (fast, mut slow): (Vec<usize>, Vec<usize>) =
                         batch.into_iter().partition(|&i| self.fast_eligible(i));
                     // A fresh file can lead a batch of existing neighbours.
                     // Give comparable files back while the leader still holds
-                    // its probe so they can be compared together.
+                    // its probe so they can be compared together. The same
+                    // goes for files to look up in a snapshot.
                     slow.retain(|&i| {
-                        if self.compare_candidate(i) {
+                        if self.compare_candidate(i) || self.snapshot_candidate(i) {
                             self.sched.return_unstarted(Item::File(i));
                             false
                         } else {
@@ -726,69 +727,7 @@ impl Worker {
                         }
                     });
                     self.sched.mark_fast(fast.len() - 1);
-                    let fast_result = self.fast_batch(&mut fast);
-                    // A slower neighbour can start its own upload below.
-                    drop(upload);
-                    // Local batches have already returned just the files
-                    // without replies. Remote batches retry as a whole.
-                    let requeue = fast_result.is_err() && self.transport_dead();
-                    if requeue && !self.opts.same_host {
-                        for &i in &fast {
-                            self.sched.requeue(i);
-                        }
-                    }
-                    self.sched.complete_fast_batch(fast.len());
-                    if let Err(e) = fast_result {
-                        if requeue {
-                            for &i in &slow {
-                                self.sched.requeue_probed(i);
-                            }
-                            return Err(e);
-                        }
-                        // Not these files' failure (`file_error`).
-                        if crate::conn::is_deferred_request_error(&e) {
-                            return Err(e);
-                        }
-                        let hint = self.opts.failure_hint().filter(|_| {
-                            fast.iter()
-                                .all(|&i| self.opts.failure_hint_at(&self.job(i).dst()).is_some())
-                        });
-                        let message = copy_error_message(&e, hint);
-                        let corrupted = crate::fsops::corrupted_in_transit(&e);
-                        for &i in &fast {
-                            let error = if corrupted {
-                                anyhow::Error::new(crate::fsops::CorruptedInTransit)
-                            } else {
-                                anyhow::anyhow!(message.clone())
-                            };
-                            self.file_error(i, error)?;
-                        }
-                    }
-                    for (position, &i) in slow.iter().enumerate() {
-                        if self.opts.same_host {
-                            // A previous neighbour can still have a Finalize
-                            // in flight. Settle it before preparing another
-                            // neighbour, which can truncate a file in place.
-                            let settled = self.settle_publications(true);
-                            if settled.is_err()
-                                || self.sched.is_aborted()
-                                || !self.gate.allowed(self.id)
-                            {
-                                for &pending in &slow[position..] {
-                                    self.sched.return_unstarted(Item::File(pending));
-                                }
-                                return settled;
-                            }
-                        }
-                        if let Err(e) = self.handle_file(i) {
-                            if self.transport_dead() {
-                                for &pending in &slow[position + 1..] {
-                                    self.sched.requeue_probed(pending);
-                                }
-                            }
-                            self.file_error(i, e)?;
-                        }
-                    }
+                    self.copy_claimed(fast, slow, upload)?;
                 } else {
                     let res = if self.opts.dry_run {
                         self.preview_file(idx)
@@ -844,13 +783,86 @@ impl Worker {
         Ok(())
     }
 
+    /// Copy files claimed together: `fast` as one batch, whose claims are
+    /// marked as such, then each of `slow` on its own.
+    pub(super) fn copy_claimed(
+        &mut self,
+        mut fast: Vec<usize>,
+        slow: Vec<usize>,
+        upload: Option<crate::sched::Upload>,
+    ) -> Result<()> {
+        if !fast.is_empty() {
+            let fast_result = self.fast_batch(&mut fast);
+            // A slower neighbour can start its own upload below.
+            drop(upload);
+            // Local batches have already returned just the files
+            // without replies. Remote batches retry as a whole.
+            let requeue = fast_result.is_err() && self.transport_dead();
+            if requeue && !self.opts.same_host {
+                for &i in &fast {
+                    self.sched.requeue(i);
+                }
+            }
+            self.sched.complete_fast_batch(fast.len());
+            if let Err(e) = fast_result {
+                if requeue {
+                    for &i in &slow {
+                        self.sched.requeue_probed(i);
+                    }
+                    return Err(e);
+                }
+                // Not these files' failure (`file_error`).
+                if crate::conn::is_deferred_request_error(&e) {
+                    return Err(e);
+                }
+                let hint = self.opts.failure_hint().filter(|_| {
+                    fast.iter()
+                        .all(|&i| self.opts.failure_hint_at(&self.job(i).dst()).is_some())
+                });
+                let message = copy_error_message(&e, hint);
+                let corrupted = crate::fsops::corrupted_in_transit(&e);
+                for &i in &fast {
+                    let error = if corrupted {
+                        anyhow::Error::new(crate::fsops::CorruptedInTransit)
+                    } else {
+                        anyhow::anyhow!(message.clone())
+                    };
+                    self.file_error(i, error)?;
+                }
+            }
+        }
+        for (position, &i) in slow.iter().enumerate() {
+            if self.opts.same_host {
+                // A previous neighbour can still have a Finalize
+                // in flight. Settle it before preparing another
+                // neighbour, which can truncate a file in place.
+                let settled = self.settle_publications(true);
+                if settled.is_err() || self.sched.is_aborted() || !self.gate.allowed(self.id) {
+                    for &pending in &slow[position..] {
+                        self.sched.return_unstarted(Item::File(pending));
+                    }
+                    return settled;
+                }
+            }
+            if let Err(e) = self.handle_file(i) {
+                if self.transport_dead() {
+                    for &pending in &slow[position + 1..] {
+                        self.sched.requeue_probed(pending);
+                    }
+                }
+                self.file_error(i, e)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Small files are sent without a per-file protocol round trip. The
     /// default publishes sidecars atomically; `--in-place=new` writes a new
     /// file at its name directly when no placement guard requires staging.
     pub(super) fn fast_eligible(&self, idx: usize) -> bool {
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        !self.opts.snapshots.enabled() && !self.opts.dry_run
+        self.past_snapshots(&jobs, idx) && !self.opts.dry_run
             // A source-change retry may have a completed partial to reuse,
             // even when the new source is small enough for a batch.
             && j.attempt == 0
@@ -979,7 +991,7 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        !self.opts.snapshots.enabled() && !j.compared
+        self.past_snapshots(&jobs, idx) && !j.compared
             && !self.opts.dry_run
             && j.attempt == 0
             && !self.opts.has_expected_for(j)
@@ -1888,7 +1900,7 @@ impl Worker {
                 // A worker can retire or another can join while earlier
                 // files are being handled. Each file has its own data window.
                 self.select_windows();
-                self.handle_with_hash(i, &mut hash, false)
+                self.handle_with_hash(i, &mut hash)
                     .or_else(|e| self.file_error(i, e))
             };
             // Preparation can choose another route before the source hashes
@@ -1905,14 +1917,13 @@ impl Worker {
     }
 
     pub(super) fn handle_file(&mut self, idx: usize) -> Result<()> {
-        self.handle_with_hash(idx, &mut None, false)
+        self.handle_with_hash(idx, &mut None)
     }
 
     fn handle_with_hash(
         &mut self,
         idx: usize,
         hash: &mut Option<crate::conn::PendingReply>,
-        snapshot_checked: bool,
     ) -> Result<()> {
         /// How the file is completed once planned.
         enum Plan {
@@ -1986,8 +1997,9 @@ impl Worker {
                 }
             }
 
-            if !snapshot_checked
-                && opts.snapshots.enabled()
+            if opts.snapshots.enabled()
+                && !(job.attempt == 0
+                    && self.sched.jobs.lock().unwrap().has_looked_up_snapshot(idx))
                 && !job.compare_per_file
                 && !self.sched.is_aborted()
                 && opts.expected_hashes_for(&job).is_none()
@@ -2268,11 +2280,6 @@ impl Worker {
         let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
-                if snapshot_checked && self.transport_dead() {
-                    // This individual copy already rejected its donor. Keep
-                    // that decision if Prepare itself lost its reply.
-                    self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
-                }
                 if self.end_failed_probe(idx, &e) {
                     return Ok(());
                 }
@@ -2291,7 +2298,10 @@ impl Worker {
             }
             Plan::Send(ranges) => (ranges, None),
             Plan::Matched(outcome) => (Vec::new(), Some(outcome)),
-            Plan::Linked => return self.complete_link(idx, job),
+            Plan::Linked => {
+                self.sched.ranges_ready(idx, vec![]);
+                return self.complete_link(job);
+            }
             Plan::Copied => {
                 self.sched.ranges_ready(idx, vec![]);
                 return self.publish(idx, None);
@@ -2351,6 +2361,27 @@ impl Worker {
         }
     }
 
+    fn snapshot_hash_request(&self, job: &WorkerJob) -> Request {
+        Request::FileHash {
+            path: job.src(),
+            source: self.source_reference(job),
+        }
+    }
+
+    /// The source's hash for comparing a snapshot file, or None when its
+    /// size has changed.
+    fn snapshot_source_hash(
+        &self,
+        job: &WorkerJob,
+        response: Response,
+    ) -> Result<Option<crate::hashing::Digest>> {
+        let Response::FileHash { size, hash } = ok(response, "hash snapshot source")? else {
+            bail!("unexpected source hash response");
+        };
+        let algorithm = self.opts.hash_policy.algorithm;
+        Ok((size == job.entry.size).then(|| crate::hashing::Digest::from_hash(algorithm, &hash)))
+    }
+
     /// Link a matching snapshot file. Hash the source only when a candidate
     /// has passed the metadata checks and the copy requires equal contents.
     fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
@@ -2360,20 +2391,11 @@ impl Worker {
             plan: Box::new(plan.clone()),
         })?;
         if reply == SnapshotReply::NeedsHash {
-            let response = self.src.call(Request::FileHash {
-                path: job.src(),
-                source: self.source_reference(job),
-            })?;
-            let Response::FileHash { size, hash } = ok(response, "hash snapshot source")? else {
-                bail!("unexpected source hash response");
-            };
-            if size != job.entry.size {
+            let response = self.src.call(self.snapshot_hash_request(job))?;
+            let Some(hash) = self.snapshot_source_hash(job, response)? else {
                 return Ok(SnapshotReply::Unused);
-            }
-            plan.hash = Some(crate::hashing::Digest::from_hash(
-                self.opts.hash_policy.algorithm,
-                &hash,
-            ));
+            };
+            plan.hash = Some(hash);
             reply = self.snapshot_request(Request::TrySnapshot {
                 path: job.dst(),
                 plan: Box::new(plan),
@@ -2386,10 +2408,8 @@ impl Worker {
         if reply != SnapshotReply::Ready {
             return Ok(reply);
         }
-        let now = super::publication::source_recheck_reply(
-            self.src
-                .call(super::publication::source_recheck_request(job))?,
-        )?;
+        let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+        let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
         if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
             return Ok(SnapshotReply::Unused);
         }
@@ -2397,19 +2417,39 @@ impl Worker {
     }
 
     fn publish_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+        let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
+        let mut replies = self.snapshot_requests(request, 1)?;
+        replies.pop().expect("one reply")
+    }
+
+    fn snapshot_link(&self, job: &WorkerJob) -> SnapshotLink {
         // As in `publication_checks`: a source file this copy writes named
         // as one of this file's partials is not an earlier copy's.
-        let dst = job.dst();
-        let remove_partials = !self.writes_partial_named_payload_for(&dst);
-        self.snapshot_request(Request::PublishSnapshot {
-            path: dst,
-            remove_partials,
-        })
+        let path = job.dst();
+        SnapshotLink {
+            remove_partials: !self.writes_partial_named_payload_for(&path),
+            path,
+        }
     }
 
     fn snapshot_request(&mut self, request: Request) -> Result<SnapshotReply> {
-        match change_ok(self.dst.call(request)?, "snapshot basis")? {
+        match change_ok(self.dst.call(request)?, SNAPSHOT_REQUEST)? {
             Response::Snapshot(reply) => Ok(reply),
+            other => bail!("unexpected snapshot response {other:?}"),
+        }
+    }
+
+    /// The same for a request about `count` files, each with its own result.
+    fn snapshot_requests(
+        &mut self,
+        request: Request,
+        count: usize,
+    ) -> Result<Vec<Result<SnapshotReply>>> {
+        match change_ok(self.dst.call(request)?, SNAPSHOT_REQUEST)? {
+            Response::Snapshots(replies) if replies.len() == count => Ok(replies
+                .into_iter()
+                .map(|reply| reply.map_err(|error| ChangeFailed::replying(SNAPSHOT_REQUEST, error)))
+                .collect()),
             other => bail!("unexpected snapshot response {other:?}"),
         }
     }
@@ -2625,10 +2665,8 @@ impl Worker {
             && !len.is_multiple_of(self.opts.block)
             && matches!(source, Response::Err(_) | Response::EndpointError(_))
         {
-            let now = super::publication::source_recheck_reply(
-                self.src
-                    .call(super::publication::source_recheck_request(job))?,
-            )?;
+            let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+            let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
             if let Some(now) =
                 now.filter(|entry| entry.kind == Kind::File && entry.size > job.entry.size)
             {
@@ -4575,6 +4613,9 @@ impl Worker {
 
 /// Where snapshot directories hold `job`'s file: its path in the copy's
 /// destination, or, for a file copied to an exact name, that name.
+/// What a failed request about snapshot files is reported as.
+const SNAPSHOT_REQUEST: &str = "snapshot basis";
+
 fn snapshot_lookup(job: &WorkerJob) -> PathBytes {
     if job.rel_bytes().is_empty() {
         let dst = job.dst();

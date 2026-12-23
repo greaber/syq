@@ -1791,12 +1791,9 @@ pub enum WireRequest<Data> {
         path: PathBytes,
         plan: Box<SnapshotPlan>,
     },
-    /// Link the file `TrySnapshot` holds ready, and remove the partials
-    /// earlier copies left for it when `remove_partials`. Replies `Snapshot`.
-    PublishSnapshot {
-        path: PathBytes,
-        remove_partials: bool,
-    },
+    /// Link files that `TrySnapshot` or `TrySnapshots` holds ready. Replies
+    /// `Snapshots`.
+    PublishSnapshots(Vec<SnapshotLink>),
     /// Which snapshot fallbacks this receiver has met. Replies
     /// `SnapshotNotices`.
     SnapshotNotices,
@@ -1816,16 +1813,38 @@ pub enum WireRequest<Data> {
     /// Scan exact registered regular files in order. Each has the usual
     /// ScanBatch and ScanDone replies. The first error ends the request.
     ScanFiles(Vec<RegisteredPath>),
-    /// Like TrySnapshot, on the local receiver only. Keep the other
-    /// candidates of this group open, starting a new group at `first`.
-    /// PublishSnapshot consumes a candidate by its rooted destination.
-    TrySnapshotAhead {
-        path: PathBytes,
-        plan: Box<SnapshotPlan>,
+    /// Like TrySnapshot for several files, on the local receiver only. Those
+    /// that match are held open together, up to `MAX_HELD_SNAPSHOTS`, in
+    /// addition to those of the requests before it unless it is the `first`.
+    /// PublishSnapshots consumes a candidate by its rooted destination.
+    /// Replies `Snapshots`.
+    TrySnapshots {
+        files: Vec<SnapshotLookup>,
         first: bool,
-        /// Coordinate aliases across local workers before holding a donor.
-        reserved: Option<(u64, u64)>,
     },
+}
+
+/// A file to look up with others in the snapshot directories.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SnapshotLookup {
+    pub path: PathBytes,
+    pub plan: SnapshotPlan,
+    /// Coordinate aliases across local workers before holding a donor.
+    pub reserved: Option<(u64, u64)>,
+}
+
+impl SnapshotLookup {
+    pub(crate) fn size_hint(&self) -> usize {
+        self.path.len() + self.plan.lookup.len() + self.plan.meta.size_hint() + 192
+    }
+}
+
+/// A name to link to the snapshot file held for it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SnapshotLink {
+    pub path: PathBytes,
+    /// Remove the partials earlier copies left for it.
+    pub remove_partials: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1846,7 +1865,7 @@ pub struct SnapshotPlan {
     pub source: Option<(u64, u64)>,
 }
 
-/// What `TrySnapshot` or `PublishSnapshot` found.
+/// What `TrySnapshot`, `TrySnapshots` or `PublishSnapshots` found.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotReply {
     /// Nothing to use: the file is copied as usual.
@@ -1855,7 +1874,7 @@ pub enum SnapshotReply {
     /// the source's hash.
     NeedsHash,
     /// A matching file is held open: check the source again, then
-    /// `PublishSnapshot`.
+    /// `PublishSnapshots`.
     Ready,
     /// The name now links to this inode. Partials earlier copies left for it
     /// remain beside it when `partials_remain`.
@@ -1868,7 +1887,14 @@ pub enum SnapshotReply {
     TryAlone,
     /// Recheck this potentially shared donor after reserving its identity.
     Shared((u64, u64)),
+    /// The receiver holds as many candidates open as it may. Ask again once
+    /// some of them are published.
+    Full,
 }
+
+/// Snapshot files one connection may hold open between `TrySnapshots` and
+/// `PublishSnapshots`: those a worker checks in one round trip.
+pub const MAX_HELD_SNAPSHOTS: usize = 256;
 
 /// A non-fatal scan problem. `path` is where it happened, relative to the
 /// scanned root, as bytes: callers match it against paths they know, so it is
@@ -2327,6 +2353,8 @@ pub enum WireResponse<Data> {
         extents: Vec<SparseExtent>,
     },
     Snapshot(SnapshotReply),
+    /// For each file of the request, in order.
+    Snapshots(Vec<Result<SnapshotReply, WireError>>),
     SnapshotNotices(u8),
     /// A successful ConfigureTransferHashing response with optional worker limits.
     Configured(crate::resources::Capacity),
@@ -2738,6 +2766,12 @@ impl SizeHint for Request {
                     + 64
             }
             Request::NativeRemoveListing(entries) => entries.len() * 16 + 16,
+            Request::TrySnapshots { files, .. } => {
+                files.iter().map(SnapshotLookup::size_hint).sum::<usize>() + 16
+            }
+            Request::PublishSnapshots(links) => {
+                links.iter().map(|link| link.path.len() + 16).sum::<usize>() + 16
+            }
             Request::ListDir {
                 directory,
                 confined_root,

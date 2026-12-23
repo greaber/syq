@@ -1,8 +1,9 @@
 //! Optional bases on the receiving machine. Only the local child process's
 //! command line can register a snapshot root. Requests carry destination names.
 use super::*;
+use crate::proto::MAX_HELD_SNAPSHOTS;
 use clap::Parser;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Default, Parser)]
 pub(crate) struct Options {
@@ -131,7 +132,38 @@ pub(crate) fn configure(argv: &[OsString]) -> Result<()> {
         .map_err(|_| anyhow!("snapshot directories already configured"))
 }
 
+/// Candidates that the connections of this receiver hold open beyond the
+/// `FD_CACHE_MAX` that each may keep in place of its other cached files.
+static EXTRA_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// One of `EXTRA_HELD`.
+struct ExtraHeld;
+
+impl ExtraHeld {
+    /// `Descriptors::workers` leaves these descriptors out of its estimate.
+    /// Hold none unless the limit is well above what the workers and stages
+    /// of an ordinary copy can use, and then only a small share of it.
+    fn take() -> Option<Self> {
+        static LIMIT: OnceLock<usize> = OnceLock::new();
+        let limit = *LIMIT.get_or_init(|| {
+            let descriptors = nofile_limits().map_or(0, |limits| limits.rlim_cur);
+            (descriptors.saturating_sub(4096) / 8) as usize
+        });
+        EXTRA_HELD
+            .fetch_update(Relaxed, Relaxed, |held| (held < limit).then_some(held + 1))
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ExtraHeld {
+    fn drop(&mut self) {
+        EXTRA_HELD.fetch_sub(1, Relaxed);
+    }
+}
+
 pub(super) struct PendingLink {
+    _extra: Option<ExtraHeld>,
     root: &'static Root,
     /// The donor's path in `root`, which macOS links by name.
     donor: RelativePath,
@@ -171,7 +203,7 @@ impl FsOps {
         &mut self,
         path: &[u8],
         remove_partials: bool,
-    ) -> Result<Response> {
+    ) -> Result<SnapshotReply> {
         let target = self.destination_mutation_target(path)?;
         let index = self
             .snapshot_links
@@ -182,7 +214,7 @@ impl FsOps {
         // Whatever stops the link, the file is copied instead.
         let unused = |raised: u8| {
             notice(pending.passed_over | raised);
-            Ok(Response::Snapshot(SnapshotReply::Unused))
+            Ok(SnapshotReply::Unused)
         };
         // The source was rechecked while we kept this exact candidate open.
         // Fall back to copying if the candidate changed during that round trip.
@@ -203,11 +235,11 @@ impl FsOps {
         let Err(error) = linked else {
             let partials_remain =
                 remove_partials && self.remove_earlier_partials(&target) == Some(true);
-            return Ok(Response::Snapshot(SnapshotReply::Linked {
+            return Ok(SnapshotReply::Linked {
                 dev: identity.0,
                 ino: identity.1,
                 partials_remain,
-            }));
+            });
         };
         let cause = error
             .chain()
@@ -239,23 +271,34 @@ impl FsOps {
         plan: &SnapshotPlan,
         ahead: bool,
         reserved: Option<(u64, u64)>,
-    ) -> Result<Response> {
+    ) -> Result<SnapshotReply> {
         let snapshots = SNAPSHOTS
             .get()
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
+        let mut extra = None;
         if ahead {
-            // A miss can overlap its read with other misses only if there is
-            // nothing to resume or clean up. An unknown scan proves nothing.
+            // A miss can be copied with others only if there is nothing to
+            // resume or clean up. An unknown scan proves nothing.
             if self.descriptor_session.partials.contains(&target) != Some(false)
-                || self.snapshot_links.len() >= FD_CACHE_MAX
                 || self.snapshot_links.iter().any(|link| link.targets(&target))
             {
-                return Ok(Response::Snapshot(SnapshotReply::TryAlone));
+                return Ok(SnapshotReply::TryAlone);
             }
-            // Charge the held files to this connection's existing descriptor
-            // cache. No range reads or writes interleave with a group.
-            self.make_cache_room();
+            if self.snapshot_links.len() >= MAX_HELD_SNAPSHOTS {
+                return Ok(SnapshotReply::Full);
+            }
+            if self.snapshot_links.len() >= FD_CACHE_MAX {
+                extra = ExtraHeld::take();
+                if extra.is_none() {
+                    return Ok(SnapshotReply::Full);
+                }
+            } else {
+                // Charge the held files to this connection's existing
+                // descriptor cache. No range reads or writes interleave with
+                // a group.
+                self.make_cache_room();
+            }
         }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
         // With overlapping snapshot roots even a single name can be
@@ -279,7 +322,7 @@ impl FsOps {
                     reserve_from_nlink,
                 ) {
                     Ok(Some(Candidate::Shared(key))) => {
-                        return Ok(Response::Snapshot(SnapshotReply::Shared(key)));
+                        return Ok(SnapshotReply::Shared(key));
                     }
                     Ok(Some(Candidate::Link(checked))) => {
                         let key = (checked.dev, checked.ino);
@@ -287,9 +330,10 @@ impl FsOps {
                             // The old name changed while waiting for a peer.
                             // Do not link the replacement.
                             notice(passed_over);
-                            return Ok(Response::Snapshot(SnapshotReply::Unused));
+                            return Ok(SnapshotReply::Unused);
                         }
                         self.snapshot_links.push(PendingLink {
+                            _extra: extra,
                             root,
                             donor: lookup,
                             file,
@@ -303,18 +347,18 @@ impl FsOps {
                                 .is_some_and(|m| m.atime.is_some()),
                             passed_over,
                         });
-                        return Ok(Response::Snapshot(SnapshotReply::Ready));
+                        return Ok(SnapshotReply::Ready);
                     }
                     // Asked again with the hash, the lookup raises them again.
                     Ok(Some(Candidate::NeedsHash)) => {
-                        return Ok(Response::Snapshot(SnapshotReply::NeedsHash));
+                        return Ok(SnapshotReply::NeedsHash);
                     }
                     Ok(None) | Err(_) => {}
                 }
             }
         }
         notice(passed_over);
-        Ok(Response::Snapshot(SnapshotReply::Unused))
+        Ok(SnapshotReply::Unused)
     }
 
     fn match_snapshot(
