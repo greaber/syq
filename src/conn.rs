@@ -2243,7 +2243,7 @@ fn end_login(pid: libc::pid_t, group: bool) {
 }
 
 /// How long a finished copy waits for logins it no longer needs. A login
-/// takes about seventeen round trips and the server's own time, which can be
+/// takes about a dozen round trips and the server's own time, which can be
 /// seconds where it looks keys up elsewhere. One that is waiting for the
 /// user, or for a server that has stopped answering, gets no more.
 fn login_patience(round_trip: std::time::Duration) -> std::time::Duration {
@@ -2850,6 +2850,35 @@ impl RemoteSpec {
         cmd
     }
 
+    /// Offer to connect for `login`, a complete command for a login
+    /// (`ssh_connect`), and return the command to start instead. None if ssh
+    /// is to connect, or needs no connection.
+    fn offer_connection(
+        &self,
+        connection: SshConnection,
+        login: &Command,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+    ) -> Option<(Command, crate::ssh_connect::Offer)> {
+        let mux = self.ssh_multiplexer.as_ref()?;
+        let applies = self.rsh[0].ends_with("ssh")
+            && self.receiver_host.is_none()
+            && !mux.existing_only
+            && match connection {
+                SshConnection::Independent | SshConnection::OptionalUpload => true,
+                // It joins a persistent master that is there.
+                SshConnection::Control => !mux.persistent,
+                SshConnection::Worker | SshConnection::OptionalChannel => false,
+            };
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        applies
+            .then(|| {
+                let directory = mux.directory.as_ref().map(|directory| directory.path());
+                mux.connections
+                    .offer(login, &self.host, directory, &cancelled)
+            })
+            .flatten()
+    }
+
     fn ssh_connection(&self, limited: bool, first_worker: bool) -> SshConnection {
         // Startup workers can begin on this copy's authenticated transport.
         // The others retain independent cipher processes and TCP streams.
@@ -3384,6 +3413,13 @@ impl RemoteSpec {
             .receiver_host
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
+        let mut offer = None;
+        if !self.local_process && login.is_none() {
+            if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
+                cmd = command;
+                offer = Some(offered);
+            }
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
             if matches!(
                 ssh_connection,
@@ -3399,7 +3435,7 @@ impl RemoteSpec {
                 Stdio::inherit()
             },
         );
-        let worker_setup = setups.map(|setups| setups.begin()).transpose()?;
+        let mut worker_setup = setups.map(|setups| setups.begin()).transpose()?;
         let mut child = cmd
             .spawn_guarded()
             .map_err(crate::resources::allocation_error)
@@ -3447,6 +3483,34 @@ impl RemoteSpec {
         }
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
+        if let Some(offer) = offer {
+            let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+            let mut interrupted = false;
+            let served = offer.serve(&output, &cancelled, || {
+                let _ = child.kill();
+                // The copy may signal the child until the child is reaped.
+                drop(worker_setup.take());
+                interrupted = child.wait().is_ok_and(|status| {
+                    use std::os::unix::process::ExitStatusExt as _;
+                    status
+                        .signal()
+                        .is_some_and(|signal| signal != libc::SIGKILL)
+                });
+            });
+            // The signal that ended ssh may be ending syq as well.
+            if !served && !interrupted {
+                if let Some(mux) = &self.ssh_multiplexer {
+                    mux.connections.leave_to_ssh();
+                }
+                return self.connect_once(
+                    compress,
+                    ssh_connection,
+                    role,
+                    classify_ssh_failure,
+                    setups,
+                );
+            }
+        }
         let transport = Transport {
             child: Some(child),
             approved_login,

@@ -55,13 +55,9 @@ pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry 
     }
 }
 
-pub(crate) fn rooted_entry(
-    root: &Root,
-    relative: &RelativePath,
-    path: PathBytes,
-    metadata: RootMetadata,
-) -> Result<Entry> {
-    let kind = match metadata.file_type() {
+/// The kind of entry with this file type (`S_IFMT` bits).
+pub(crate) fn entry_kind(file_type: u32) -> Kind {
+    match file_type {
         MODE_DIRECTORY => Kind::Dir,
         MODE_REGULAR => Kind::File,
         MODE_SYMLINK => Kind::Symlink,
@@ -70,7 +66,16 @@ pub(crate) fn rooted_entry(
         MODE_CHAR => Kind::CharDev,
         MODE_BLOCK => Kind::BlockDev,
         _ => Kind::Other,
-    };
+    }
+}
+
+pub(crate) fn rooted_entry(
+    root: &Root,
+    relative: &RelativePath,
+    path: PathBytes,
+    metadata: RootMetadata,
+) -> Result<Entry> {
+    let kind = entry_kind(metadata.file_type());
     let link = if kind == Kind::Symlink {
         let target = root.read_link(relative)?;
         let after = root.metadata(relative)?;
@@ -135,16 +140,7 @@ pub(crate) fn rooted_entry_in_directory(
     metadata: RootMetadata,
     read_symlink_target: bool,
 ) -> Result<Entry> {
-    let kind = match metadata.file_type() {
-        MODE_DIRECTORY => Kind::Dir,
-        MODE_REGULAR => Kind::File,
-        MODE_SYMLINK => Kind::Symlink,
-        MODE_FIFO => Kind::Fifo,
-        MODE_SOCKET => Kind::Socket,
-        MODE_CHAR => Kind::CharDev,
-        MODE_BLOCK => Kind::BlockDev,
-        _ => Kind::Other,
-    };
+    let kind = entry_kind(metadata.file_type());
     let link = if read_symlink_target && kind == Kind::Symlink {
         let target = root.read_link_in_directory(directory, name)?;
         let after = root.metadata_in_directory(directory, name)?;

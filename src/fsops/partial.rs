@@ -4146,6 +4146,17 @@ impl FsOps {
             } => self
                 .anchor_destination(*expected, request_prefix)
                 .map(Response::DestinationRegistered),
+            Request::PrepareDestination {
+                root,
+                directory,
+                symlink_policy,
+                require_search,
+            } => (|| {
+                #[cfg(debug_assertions)]
+                record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
+                self.prepare_destination(root, directory, *symlink_policy, *require_search)
+                    .map(|prepared| Response::DestinationPrepared(Box::new(prepared)))
+            })(),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
             Request::CopySmallFiles(payloads) => self.copy_small_files(payloads),
             Request::DestinationFilesystemInfo {
@@ -4722,9 +4733,12 @@ impl FsOps {
                     )
                 }
             }
-            (Request::CheckOperatorDirectory { path, .. }, Response::EndpointError(error)) => {
-                self.annotate_operator_failure(Some(path), error)
-            }
+            // Only its lookup fails the whole request.
+            (
+                Request::CheckOperatorDirectory { path, .. }
+                | Request::PrepareDestination { root: path, .. },
+                Response::EndpointError(error),
+            ) => self.annotate_operator_failure(Some(path), error),
             (Request::CreateOperatorDirectory { .. }, Response::EndpointError(error)) => {
                 self.annotate_operator_failure(None, error)
             }
