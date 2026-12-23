@@ -138,6 +138,14 @@ impl Linked {
         Entry::FIXED_SIZE + metadata.map_or(0, |metadata| metadata.size_hint())
     }
 
+    /// Its source's device, inode and change time.
+    fn source_identity(&self) -> (u64, u64, i64, u32) {
+        match self {
+            Self::Job(job) => job.entry.identity(),
+            Self::Kept(kept) => kept.leaf.e.identity(),
+        }
+    }
+
     /// Whether `current` is the source file the scan found (`same_source`).
     fn same_source(&self, current: Option<&Entry>) -> bool {
         match self {
@@ -832,7 +840,8 @@ impl Planner<'_> {
             }
         };
         for (&group, now) in groups.iter().zip(current) {
-            if !source_changed(&self.hardlinks.kept_leaf(group).e, now.as_ref()) {
+            let kept = &self.hardlinks.kept_leaf(group).e;
+            if !self.opts.source_changed(kept, now.as_ref()) {
                 continue;
             }
             let kept = self.hardlinks.groups[group].kept.as_ref().unwrap();
@@ -1077,12 +1086,13 @@ impl Planner<'_> {
 
     /// Whether `follower` is a name of the file `published` already, as the
     /// lookup of the destination found it. Like any unchanged file, it is
-    /// left alone then. A copy that removes its sources asks the receiver
-    /// all the same.
+    /// left alone then. Where the sources are removed after the copy, each is
+    /// still looked at once more.
     fn is_linked(&self, follower: &Follower, published: Option<(u64, u64)>) -> bool {
         published.is_some_and(|(device, _)| self.numbered_device == Some(device))
             && follower.destination == published
             && !follower.compare_before_link
+            && !self.opts.moving
             && self.opts.source_removals.is_none()
     }
 
@@ -1195,6 +1205,11 @@ impl Planner<'_> {
     ) -> Result<()> {
         let errors = self.applied(response, links.len())?;
         for (&(group, follower), error) in links.iter().zip(errors) {
+            if error.is_none() {
+                // Its source was just the representative's (`same_source`).
+                let source = group.representative.source_identity();
+                super::source_removal::moved_file(self.progress, &follower.src, source);
+            }
             if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !self.opts.quiet {
@@ -1351,19 +1366,25 @@ fn ask_about_links<'a>(
     links: &mut std::iter::Peekable<impl Iterator<Item = Link<'a>>>,
 ) -> (Request, Vec<Link<'a>>) {
     let (mut paths, mut sources, mut batch) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut last, mut bytes) = (None, 0usize);
+    // About what the question and its reply hold, and the links it is for. Each
+    // of those names both files, however long the names are.
+    let (mut asked, mut made, mut linked_to) = (0usize, 0usize, 0usize);
+    let mut last = None;
     while let Some(&(group, follower)) = links.peek() {
         let mut names = Vec::with_capacity(2);
         if is_next_group(&mut last, group) {
             names.push((group.representative.src(), group.representative.source()));
+            linked_to = group.representative.dst().len();
         }
         names.push((follower.src.clone(), follower.source.clone()));
         for (path, source) in &names {
-            bytes = bytes
+            asked = asked
                 .saturating_add(source_request_bytes(path, Some(source)))
                 .saturating_add(group.representative.reply_size());
         }
-        if !batch.is_empty() && (batch.len() >= LINKS_IN_REQUEST || bytes > SOURCE_BATCH_PATH_BYTES)
+        made = made.saturating_add(source_request_len(linked_to, follower.dst.len()));
+        if !batch.is_empty()
+            && (batch.len() >= LINKS_IN_REQUEST || asked.max(made) > SOURCE_BATCH_PATH_BYTES)
         {
             break;
         }

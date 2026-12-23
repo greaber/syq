@@ -121,7 +121,9 @@ pub(crate) use entry::*;
 pub(crate) use fs_caps::override_profiles_for_test;
 #[cfg(all(target_os = "linux", not(test)))]
 pub(crate) use fs_caps::profile;
-pub(crate) use fs_caps::{kind_has_two_second_mtimes, kind_sets_symlink_times, Profile};
+pub(crate) use fs_caps::{
+    kind_has_two_second_mtimes, kind_numbers_files, kind_sets_symlink_times, Profile,
+};
 pub(crate) use limits::*;
 pub(crate) use operator::*;
 pub(crate) use partial::*;
@@ -2237,6 +2239,7 @@ impl FsOps {
                     source.expected_leaf,
                     filesystem,
                     directory_mode,
+                    source.followed_link,
                 ),
             ))
         });
@@ -2249,19 +2252,20 @@ impl FsOps {
         let registered: Vec<_> = tickets
             .into_iter()
             .zip(registrations)
-            .map(
-                |((ticket, leaf_ticket), (relative, expected_leaf, filesystem, directory_mode))| {
-                    let selection = RegisteredPath::new(ticket.root_id(), relative)?;
-                    Ok(RegisteredSourceRoot {
-                        filesystem,
-                        ticket,
-                        leaf_ticket,
-                        selection,
-                        expected_leaf,
-                        directory_mode,
-                    })
-                },
-            )
+            .map(|((ticket, leaf_ticket), registration)| {
+                let (relative, expected_leaf, filesystem, directory_mode, followed_link) =
+                    registration;
+                let selection = RegisteredPath::new(ticket.root_id(), relative)?;
+                Ok(RegisteredSourceRoot {
+                    filesystem,
+                    ticket,
+                    leaf_ticket,
+                    selection,
+                    expected_leaf,
+                    directory_mode,
+                    followed_link,
+                })
+            })
             .collect::<Result<_>>()?;
         self.initialize_source_capabilities(&registered, false)?;
         #[cfg(debug_assertions)]

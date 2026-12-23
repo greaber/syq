@@ -948,18 +948,19 @@ fn many_hard_links_are_asked_about_and_made_ahead() {
     let total = |events: &[(usize, usize)]| events.iter().map(|event| event.0).sum::<usize>();
     let ahead = |events: &[(usize, usize)]| {
         // Long paths can make a request smaller.
-        assert!((2..=6).contains(&events.len()), "{events:?}");
-        assert!(events.iter().all(|event| event.0 <= 2 * 4096), "{events:?}");
+        assert!((3..=8).contains(&events.len()), "{events:?}");
         assert!(events.iter().any(|event| event.1 > 0), "{events:?}");
     };
     let links = events(&t, "link");
     ahead(&links);
+    assert!(links.iter().all(|event| event.0 <= 4096), "{links:?}");
     assert_eq!(total(&links), 8300);
     let sources = events(&t, "sources");
     ahead(&sources);
-    // Each file is asked about once for all its links in a request.
+    // Each file is asked about once for all its links in a request, and the
+    // one with many names in two requests at least.
     let asked = total(&sources) - 8300;
-    assert!((301..=300 + sources.len()).contains(&asked), "{sources:?}");
+    assert!((302..=300 + sources.len()).contains(&asked), "{sources:?}");
     let many = identity(&t.path("dst/many"));
     for index in 0..8000 {
         let name = |name: &str| t.path(&format!("dst/d{}/{name}{index}", index / 200));
