@@ -354,33 +354,58 @@ fn a_second_reader_stays_behind_when_the_first_connection_goes_on() {
     assert_eq!(plan.free, BTreeMap::from([(7 * MIB, 8 * MIB)]));
 }
 
+/// Let the only connection fail as often as `plan` allows. Returns after how
+/// many seconds it gives up, and the attempts.
+fn try_until_given_up(plan: &mut Plan, now: Instant, error: impl Fn(u32) -> Refusal) -> (u64, u32) {
+    let mut time = now;
+    let mut attempts = 0;
+    while !plan.given_up(time) {
+        if plan.wanted(time) {
+            attempts += 1;
+            plan.running = 1;
+            plan.failed(error(attempts).into(), false, time);
+        }
+        time += Duration::from_millis(50);
+    }
+    ((time - now).as_secs(), attempts)
+}
+
 #[test]
 fn a_busy_server_is_given_time() {
-    let (mut plan, now) = plan(MIB, 1);
-    let second = Duration::from_secs(1);
-    let status = StatusCode::TOO_MANY_REQUESTS;
-    let mut time = now;
-    for number in 0..7 {
-        plan.running = 1;
-        plan.failed(Refusal::Busy(status, second * 3).into(), false, time);
-        assert!(!plan.given_up(time), "attempt {number}");
-        assert!(!plan.wanted(time + second * 2));
-        time += second * 4;
-        assert!(plan.wanted(time));
-    }
-    assert!(plan.given_up(time));
+    let busy = |seconds| {
+        let wait = Duration::from_secs(seconds);
+        move |_| Refusal::Busy(StatusCode::TOO_MANY_REQUESTS, wait)
+    };
+    let try_for = |error: &dyn Fn(u32) -> Refusal| {
+        let (mut plan, now) = plan(MIB, 1);
+        try_until_given_up(&mut plan, now, error)
+    };
+    let (seconds, attempts) = try_for(&busy(0));
+    assert!(
+        (20..25).contains(&seconds) && attempts < 12,
+        "{seconds} s, {attempts}"
+    );
     // One that asks for more time gets it, within limits.
-    for (asked, given) in [(30, 80), (3600, 140)] {
-        plan.patient = None;
-        plan.running = 1;
-        plan.failed(Refusal::Busy(status, second * asked).into(), false, now);
-        assert!(!plan.given_up(now + second * (given - 1)));
-        assert!(plan.given_up(now + second * given));
-        assert!(plan.wanted(now + LONGEST));
-    }
-    // One that is not busy is given up after a few attempts.
-    (plan.patient, plan.quiet) = (None, None);
-    assert!(plan.given_up(now));
+    assert_eq!(try_for(&busy(30)).0, 90);
+    let (seconds, attempts) = try_for(&busy(3600));
+    assert!(
+        (179..=181).contains(&seconds) && attempts == 3,
+        "{seconds} s, {attempts}"
+    );
+    // Others are given up after a few attempts, also when it was busy before.
+    let (seconds, attempts) = try_for(&|_| Refusal::Status(StatusCode::FORBIDDEN));
+    assert!(
+        seconds < 5 && attempts == ATTEMPTS,
+        "{seconds} s, {attempts}"
+    );
+    let (seconds, attempts) = try_for(&|attempt| match attempt {
+        1 => Refusal::Busy(StatusCode::TOO_MANY_REQUESTS, Duration::from_secs(60)),
+        _ => Refusal::Changed,
+    });
+    assert!(
+        (60..66).contains(&seconds) && attempts == ATTEMPTS,
+        "{seconds} s, {attempts}"
+    );
 }
 
 /// Not only the connection that it told so.
@@ -398,7 +423,7 @@ fn a_server_that_wants_quiet_is_not_asked_by_others() {
     assert!(!plan.wanted(now + second * 29) && plan.wanted(now + second * 30));
     // It is not given up in the meantime either, so the whole file is not
     // asked for.
-    (plan.failures, plan.patient) = (ATTEMPTS, None);
+    plan.patient = Some(now);
     assert!(!plan.given_up(now + second * 29) && plan.given_up(now + second * 30));
 }
 

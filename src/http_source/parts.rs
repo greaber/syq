@@ -302,7 +302,7 @@ struct Plan {
     free: BTreeMap<u64, u64>,
     /// What is being read.
     parts: BTreeMap<usize, Part>,
-    /// The part that the first response is or was at.
+    /// The part that the first response is at, or 0.
     first: usize,
     /// The parts there have been.
     taken: usize,
@@ -556,7 +556,12 @@ impl Plan {
 
     /// A connection no longer reads part `id`. What nobody reads is free.
     fn leave(&mut self, id: usize) {
-        let id = self.id(id);
+        let part = self.id(id);
+        if id == FIRST {
+            // Whoever still reads it did not ask for the whole file.
+            self.first = 0;
+        }
+        let id = part;
         let Some(part) = self.parts.get_mut(&id) else {
             return;
         };
@@ -589,7 +594,9 @@ impl Plan {
         if let Some(Refusal::Busy(_, asked)) = error.downcast_ref() {
             let wait = (*asked).min(LONGEST);
             self.quiet = self.quiet.max(Some(now + wait));
-            self.patient.get_or_insert(now + PATIENCE + wait * 2);
+            if self.running == 0 {
+                self.patient.get_or_insert(now + PATIENCE + wait * 2);
+            }
         }
         if !delivered {
             self.refused = true;
@@ -621,10 +628,18 @@ impl Plan {
         }
     }
 
-    /// Whether no attempt is left.
+    /// Whether no attempt is left. A server that is busy gets time instead of
+    /// a number of attempts.
     fn given_up(&self, now: Instant) -> bool {
-        let patient = self.patient.is_some_and(|until| now < until);
-        self.running == 0 && self.failures >= ATTEMPTS && !patient && !self.quiet(now)
+        let busy = matches!(
+            self.error.as_ref().and_then(|error| error.downcast_ref()),
+            Some(Refusal::Busy(..))
+        );
+        let last = match self.patient.filter(|_| busy) {
+            Some(until) => now >= until,
+            None => self.failures >= ATTEMPTS,
+        };
+        self.running == 0 && last && !self.quiet(now)
     }
 
     /// Whether the server wants to be left alone for now. Responses that have
@@ -710,7 +725,9 @@ pub(super) fn download(
         }
         let now = Instant::now();
         if plan.given_up(now) {
-            return Ok(plan.error.take());
+            // Without an error the file would count as complete.
+            let error = plan.error.take();
+            return Ok(Some(error.expect("a failure has a reason")));
         }
         let before = plan.limit;
         let mut pause = POLL;
@@ -900,15 +917,19 @@ impl Download {
                     Err(error) => break Err(Some(error)),
                 }
             };
-            let arrived = at..at + filled as u64;
-            let (wanted, more) = lock(&self.plan).arrived(id, arrived, whole, Instant::now());
-            for range in wanted {
-                let bytes = (range.start - at) as usize..(range.end - at) as usize;
-                self.write(&buffer[bytes], range.start)?;
-                used += range.end - range.start;
+            let mut more = true;
+            if filled > 0 {
+                let arrived = at..at + filled as u64;
+                let wanted;
+                (wanted, more) = lock(&self.plan).arrived(id, arrived, whole, Instant::now());
+                for range in wanted {
+                    let bytes = (range.start - at) as usize..(range.end - at) as usize;
+                    self.write(&buffer[bytes], range.start)?;
+                    used += range.end - range.start;
+                }
+                at += filled as u64;
+                *delivered = true;
             }
-            at += filled as u64;
-            *delivered |= filled > 0;
             match result {
                 Ok(()) => {}
                 Err(Some(error)) => return Err(error.into()),

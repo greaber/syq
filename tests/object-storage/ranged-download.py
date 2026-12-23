@@ -21,7 +21,8 @@ OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
 
 # So many requests come before the first response goes on, however slow the
 # machine is. Of those not named here, one more than the first.
-REQUESTS = {'plain': 3, 'dated': 3, 'interrupted': 3, 'weak': 1, 'unversioned': 1, 'fresh': 1, 'unannounced': 1}
+REQUESTS = {'plain': 3, 'dated': 3, 'interrupted': 3, 'expiring': 4,
+            'weak': 1, 'unversioned': 1, 'fresh': 1, 'unannounced': 1}
 
 
 class Source(BaseHTTPRequestHandler):
@@ -206,8 +207,8 @@ def download(binary, directory, server, name, error=None):
 
 def check(binary, directory, server):
     names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong',
-             'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled', 'weak', 'unversioned',
-             'fresh', 'unannounced']
+             'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled',
+             'weak', 'unversioned', 'fresh', 'unannounced']
     with ThreadPoolExecutor(len(names) + 3) as pool:
         regrown = pool.submit(download, binary, directory, server, 'regrown', 'length differs')
         conflicting = pool.submit(download, binary, directory, server, 'conflicting', 'length differs')
