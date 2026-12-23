@@ -52,11 +52,13 @@ elif [ -e "$socket" ]; then
     /bin/sh -c "$3"
     rm $root/session-$$
 else
+    # What a test changes once it sees this login is only for the next one.
+    [ -e $root/refuses ] && refused=yes
     echo login >> $root/log
     echo "$arguments" >> $root/arguments
     # Of the terminal of a test that has one.
     (: < /dev/tty) 2>/dev/null && : > $root/terminal
-    if [ -e $root/refuses ]; then
+    if [ "$refused" ]; then
         # The first worker is always long there.
         while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
         exit 255
@@ -606,7 +608,8 @@ fn a_stream_does_without_the_workers_that_the_tuner_only_tries() {
     let t = Tmp::new();
     write(&t.path("go"), b"");
     let (history, log) = (t.path("history.sqlite"), t.path("log"));
-    let target = t.s("target");
+    fs::create_dir(t.path("into")).unwrap();
+    let target = t.s("into/target");
     let place = ["--src-fd", "0", "--to", "server", "--as", &target];
     let steady = ["--resource-limits", "bandwidth=30M"];
     let mut child = command(&t, &[&steady[..], &place].concat())
@@ -618,11 +621,13 @@ fn a_stream_does_without_the_workers_that_the_tuner_only_tries() {
     let start = Instant::now();
     let logged = || fs::read_to_string(&log).map_or(0, |log| log.lines().count());
     let mut refused = None;
-    // As fast as it is sent, so that little waits.
+    let mut sent = 0;
     while refused.is_none_or(|since: Instant| since.elapsed() < Duration::from_secs(1)) {
         assert!(start.elapsed() < Duration::from_secs(20), "no trial");
+        // As fast as it arrives, so that little waits.
         pipe.write_all(&[7; 1 << 20]).unwrap();
-        std::thread::sleep(Duration::from_millis(33));
+        sent += 1 << 20;
+        wait_for_bytes(&t.path("into"), sent);
         if logged() == 9 {
             write(&t.path("refuses"), b"");
             write(&t.path("refuses-sessions"), b"");
