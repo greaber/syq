@@ -1159,18 +1159,12 @@ pub(super) fn require_operator_identity(
     Ok(())
 }
 
-/// Require that `directory` is the one that was found as `expected`. If its
-/// filesystem renumbers what nobody has open, as that of a memory card does,
-/// another inode number says nothing.
-pub(super) fn require_same_directory(
-    directory: &File,
+pub(super) fn require_metadata_identity(
     expected: RootMetadata,
+    actual: RootMetadata,
     label: &str,
 ) -> Result<()> {
-    let actual = root_metadata_from_std(&directory.metadata()?)?;
-    let same = same_identity(expected, actual)
-        || (expected.dev == actual.dev && crate::fs_caps::renumbers_files(directory));
-    anyhow::ensure!(same, "{label} changed identity");
+    anyhow::ensure!(same_identity(expected, actual), "{label} changed identity");
     Ok(())
 }
 

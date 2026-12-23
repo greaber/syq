@@ -82,29 +82,48 @@ impl Source {
         Ok(file)
     }
     pub fn check(&self, file: &File) -> Result<()> {
-        let now = root_metadata_from_std(&file.metadata()?)?;
-        if !self.is_still(now, || renumbers_files(file)) {
+        let m = file.metadata()?;
+        if self.is_renumbered(root_metadata_from_std(&m)?, || renumbers_files(file)) {
+            return Ok(());
+        }
+        if (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ) != (
+            self.meta.dev,
+            self.meta.ino,
+            self.meta.len,
+            self.meta.mtime,
+            self.meta.mtime_nsec as i64,
+            self.meta.ctime,
+            self.meta.ctime_nsec as i64,
+        ) || (m.nlink() == 0 && self.meta.nlink > 0)
+        {
+            // Some filesystems, such as ZFS, keep the change time when the
+            // last name of a file is removed.
             return Err(self.changed());
         }
         Ok(())
     }
-    /// Whether what is there `now` is still the selected file or symlink. If its
-    /// filesystem `renumbers` files, as on a memory card, another inode number says
-    /// nothing. On exFAT, the change time says nothing then either: that keeps none,
-    /// and gives a file with another number its modification time instead.
-    fn is_still(&self, now: RootMetadata, renumbers: impl FnOnce() -> bool) -> bool {
+    /// Whether what is there `now` is the selected file or symlink with another
+    /// inode number, on a filesystem that `renumbers` what nobody has open, as that
+    /// of a memory card does. exFAT keeps no change time either, and then gives it
+    /// its modification time instead.
+    fn is_renumbered(&self, now: RootMetadata, renumbers: impl FnOnce() -> bool) -> bool {
         let before = self.meta;
         let changed_at = |file: RootMetadata| (file.ctime, file.ctime_nsec);
         let modified_at = |file: RootMetadata| (file.mtime, file.mtime_nsec);
-        let same_number = now.ino == before.ino;
-        let made_up = !same_number && changed_at(now) == modified_at(now);
         let looks = |file: RootMetadata| (file.dev, file.file_type(), file.len, modified_at(file));
-        looks(now) == looks(before)
-            && (changed_at(now) == changed_at(before) || made_up)
-            // Some filesystems, such as ZFS, keep the change time when the
-            // last name of a file is removed.
-            && (now.nlink > 0 || before.nlink == 0)
-            && (same_number || renumbers())
+        now.ino != before.ino
+            && now.nlink > 0
+            && looks(now) == looks(before)
+            && [changed_at(before), modified_at(now)].contains(&changed_at(now))
+            && renumbers()
     }
     /// The error for a source that no longer matches its selected file.
     pub fn changed(&self) -> anyhow::Error {
@@ -135,8 +154,10 @@ impl Source {
             let directory = self.root.parent_directory(&path);
             directory.is_ok_and(|it| renumbers_files(&it))
         };
-        let unchanged =
-            || -> Result<bool> { Ok(self.is_still(self.root.metadata(&path)?, renumbers)) };
+        let unchanged = || -> Result<bool> {
+            let now = self.root.metadata(&path)?;
+            Ok(now.same_except_access_time(self.meta) || self.is_renumbered(now, renumbers))
+        };
         if !unchanged()? {
             bail!("symlink changed during S3 copy");
         }
@@ -1112,11 +1133,10 @@ mod tests {
         for source in sources {
             let mut planned = source.clone();
             planned.meta.mtime -= 10;
-            // Whether what is there now can be the same file on a card. Elsewhere,
-            // that can be only what has not changed.
+            // Whether what is there now can be the same file with another number.
             type Change = fn(&mut RootMetadata);
             let changes: [(Change, bool); 8] = [
-                (|_| {}, true),
+                (|_| {}, false),
                 (|now| now.ino += 1, true),
                 // As exFAT does it, which keeps no change time.
                 (
@@ -1144,8 +1164,8 @@ mod tests {
             for (index, (change, same)) in changes.into_iter().enumerate() {
                 let mut now = planned.meta;
                 change(&mut now);
-                let still = |renumbers| planned.is_still(now, || renumbers);
-                assert_eq!((still(false), still(true)), (index == 0, same), "{index}");
+                assert_eq!(planned.is_renumbered(now, || true), same, "{index}");
+                assert!(!planned.is_renumbered(now, || false), "{index}");
             }
             // Both ways to look at one ask about the place where it is.
             let mut planned = source;

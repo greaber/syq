@@ -174,18 +174,18 @@ impl Opts {
         looks: Option<Looks>,
         found: Option<(u64, u64)>,
     ) {
-        let doubtful = |(dev, ino)| ino == source.1 && !self.are_apart(source.0, dev);
+        // On a memory card, it can be the file whatever its number was.
+        let renumbered = !self.numbers_files(source.0);
+        let doubtful = |(dev, ino)| {
+            let same_number = ino == source.1 && !self.are_apart(source.0, dev);
+            same_number || (renumbered && dev == source.0)
+        };
         if found.is_some_and(doubtful) {
             let (from, to) = ends();
             let mut files = self.doubtful.lock().unwrap();
             files.push((path, from, to, source));
         } else {
-            // On a memory card, what was there can be the file even with another
-            // inode number. Then only the number that the file has when it is
-            // removed can still save it, so the move must not know it by its looks.
-            let apart = found.is_none_or(|(dev, _)| dev != source.0);
-            let looks = looks.filter(|_| apart && !self.numbers_files(source.0));
-            tell_moved(progress, &path, source, looks);
+            tell_moved(progress, &path, source, looks.filter(|_| renumbered));
         }
     }
 
@@ -229,7 +229,12 @@ impl Opts {
             // One that has changed since stays as well. It can have changed after
             // its destination was looked at.
             if !itself && now.identity() == *copied {
-                tell_moved(progress, path, *copied, None);
+                // On the same card, one of the two could have got another number just
+                // now. Then only the number that the file has when it is removed can
+                // still save it, so the move must not know it by its looks.
+                let by_looks = now.dev != there.dev && !self.numbers_files(now.dev);
+                let looks = by_looks.then_some((now.size, (now.mtime, now.mtime_nsec)));
+                tell_moved(progress, path, *copied, looks);
             }
         }
         Ok(())

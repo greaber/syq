@@ -1020,6 +1020,35 @@ fn a_scan_enters_a_directory_that_got_another_inode_number() {
     }
 }
 
+/// Pruning must not enter another directory than the one it has listed, though:
+/// that can hold what nobody has asked it to delete.
+#[cfg(debug_assertions)]
+#[test]
+fn pruning_a_card_does_not_enter_a_directory_with_another_inode_number() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
+    write(&t.path("dst/extra/file"), b"extra");
+    let scan = (t.path("scan-ready"), t.path("scan-continue"));
+    let mut child = verb(&t, &["cp", "--prune", "--srcs-in", "src", "--into", "dst"])
+        .env("SYQ_TEST_RENUMBERED_FILES", "1")
+        .env("SYQ_TEST_HOLD_DESTINATION_SCAN_DIRECTORY", "extra")
+        .env("SYQ_TEST_DESTINATION_SCAN_DIRECTORY_READY_FILE", &scan.0)
+        .env("SYQ_TEST_DESTINATION_SCAN_DIRECTORY_CONTINUE_FILE", &scan.1)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &scan.0, "destination scan of extra");
+    fs::rename(t.path("dst/extra"), t.path("aside")).unwrap();
+    write(&t.path("dst/extra/another"), b"another");
+    release_confinement_barrier(&scan.1);
+    let output = child.wait_with_output().unwrap();
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(23), "{stderr}");
+    assert!(stderr.contains("changed identity"), "{stderr}");
+    assert_eq!(read(&t.path("dst/extra/another")), b"another", "{stderr}");
+}
+
 /// Of two sources, one is copied and the other then only renamed. That one can
 /// get another inode number during the copy as well.
 #[cfg(debug_assertions)]
