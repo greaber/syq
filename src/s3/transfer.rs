@@ -2941,8 +2941,11 @@ impl Engine {
         first: Option<Page>,
     ) -> Result<client::Listing> {
         let locations = &self.args.native.locations;
-        self.recall_downloads(base, &locations[..locations.len() - 1]);
+        let sources = &locations[..locations.len() - 1];
+        self.recall_downloads(base, sources);
         let bucket = self.options.route.source_bucket();
+        // The names after this one are looked up meanwhile.
+        let requests = (sources.len() > 1).then(|| self.source_requests());
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
@@ -2958,7 +2961,7 @@ impl Engine {
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,
-                requests: Some(self.source_requests()),
+                requests,
                 first,
                 seen: self.seen.get().map(Arc::as_ref),
             },
@@ -3119,9 +3122,17 @@ impl Engine {
                 let bucket = bucket.unwrap_or(&engine.options.bucket);
                 let path = prefix_for(key);
                 let maybe = !mapped && selection != SourceSelection::File;
+                let locations = &engine.args.native.locations;
+                let sources = &locations[..locations.len() - 1];
+                let ahead = || {
+                    several && {
+                        engine.recall_downloads(&base, sources);
+                        matcher.is_some() || !engine.notes_pages(&path)
+                    }
+                };
                 if !mapped && directory(selection) {
                     let mut early = None;
-                    if several {
+                    if ahead() {
                         let checked = engine.check_prefix(bucket, key);
                         let page = engine.first_page(bucket, &path);
                         early = Some(Early::Page(tokio::try_join!(checked, page)?.1));
@@ -3137,9 +3148,7 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let locations = &engine.args.native.locations;
-                    let expected =
-                        maybe && engine.expects_directory(&locations[..locations.len() - 1]);
+                    let expected = maybe && engine.expects_directory(sources);
                     let listing = async {
                         match expected {
                             true => {
@@ -3173,7 +3182,7 @@ impl Engine {
                         exact = source.map(|(object, _)| object);
                     }
                 }
-                if several && maybe && exact.is_none() {
+                if maybe && exact.is_none() && ahead() {
                     early = Some(Early::Page(engine.first_page(bucket, &path).await?));
                 }
                 Ok::<_, anyhow::Error>((selector, exact, copy_source, early))

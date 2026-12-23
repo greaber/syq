@@ -120,6 +120,8 @@ fn answer(mut socket: TcpStream, state: &State) {
             state.slow.load(Ordering::Relaxed) as u64
         ));
     }
+    // The next request can arrive as soon as this one is answered.
+    state.active.fetch_sub(1, Ordering::Relaxed);
     respond(
         &mut socket,
         state,
@@ -129,7 +131,6 @@ fn answer(mut socket: TcpStream, state: &State) {
         key,
         body,
     );
-    state.active.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn respond(
