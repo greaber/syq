@@ -8,6 +8,8 @@ struct Stored {
     bytes: Vec<u8>,
     /// When it was written, in seconds, by the service's clock.
     modified: i64,
+    /// Whether it was uploaded in parts.
+    parts: bool,
     metadata: BTreeMap<String, String>,
 }
 impl Stored {
@@ -15,7 +17,8 @@ impl Stored {
         use md5::Digest as _;
         let digest = md5::Md5::digest(&self.bytes);
         let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("\"{hex}\"")
+        let parts = if self.parts { "-1" } else { "" };
+        format!("\"{hex}{parts}\"")
     }
 }
 
@@ -40,6 +43,14 @@ struct State {
     /// status.
     unlisted: AtomicBool,
     undivided: AtomicUsize,
+    /// An object that may be listed, but not read.
+    unreadable: Mutex<Option<&'static str>>,
+    /// Leave out that a page is the last.
+    undecided: AtomicBool,
+    /// Give the last page an empty token, which could stand for more.
+    empty_token: AtomicBool,
+    /// An object that listings leave out.
+    unlisted_key: Mutex<Option<&'static str>>,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
 }
@@ -53,6 +64,8 @@ struct Store {
     temp: tempfile::TempDir,
     /// Whether syq takes the service to list in byte order, in debug builds.
     divides: &'static str,
+    /// Whether it takes files to be in memory.
+    in_memory: &'static str,
     /// What the last copy printed.
     said: Mutex<String>,
 }
@@ -63,6 +76,11 @@ fn http_date(seconds: i64) -> String {
     aws_smithy_types::DateTime::from_secs(seconds)
         .fmt(aws_smithy_types::date_time::Format::HttpDate)
         .unwrap()
+}
+
+fn decoded(text: &str) -> String {
+    let text = percent_encoding::percent_decode_str(text);
+    text.decode_utf8().unwrap().into_owned()
 }
 
 fn answer(mut socket: TcpStream, state: &State) {
@@ -86,12 +104,7 @@ fn answer(mut socket: TcpStream, state: &State) {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    let decode = |text: &str| {
-        percent_encoding::percent_decode_str(text)
-            .decode_utf8()
-            .unwrap()
-            .into_owned()
-    };
+    let decode = decoded;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let query: BTreeMap<String, String> = query
         .split('&')
@@ -176,6 +189,16 @@ fn respond(
             .map(|(name, value)| (name.to_owned(), value.clone()))
             .collect::<BTreeMap<_, _>>()
     };
+    let read = match operation {
+        "COPY" => copied.map(|source| decoded(source)),
+        "HEAD" | "GET" => Some(format!("/bucket/{key}")),
+        _ => None,
+    };
+    let refused = *state.unreadable.lock().unwrap();
+    if read.is_some_and(|read| refused.is_some_and(|key| read.ends_with(&format!("bucket/{key}"))))
+    {
+        return reply(socket, 403, &[date], b"", method == "HEAD");
+    }
     match operation {
         "LIST" => {
             let text = |name: &str| query.get(name).cloned().unwrap_or_default();
@@ -185,7 +208,9 @@ fn respond(
                 // No test has a thousand directories.
                 false => 100_000,
             };
-            let mut keys: Vec<_> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
+            let hidden = *state.unlisted_key.lock().unwrap();
+            let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
+            let mut keys: Vec<_> = objects.keys().filter(listed).collect();
             let mut after = text("start-after");
             let status = state.undivided.load(Ordering::Relaxed);
             if status != 0 && (!delimiter.is_empty() || prefix != "backup/tree/") {
@@ -236,31 +261,45 @@ fn respond(
                     "<NextContinuationToken>{}</NextContinuationToken>",
                     from + most
                 )
+            } else if state.empty_token.load(Ordering::Relaxed) {
+                "<NextContinuationToken></NextContinuationToken>".into()
             } else {
                 String::new()
             };
-            let text = format!(
-                "<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{out}</ListBucketResult>"
-            );
+            let truncated = match !more && state.undecided.load(Ordering::Relaxed) {
+                true => String::new(),
+                false => format!("<IsTruncated>{more}</IsTruncated>"),
+            };
+            let text = format!("<ListBucketResult>{truncated}{next}{out}</ListBucketResult>");
             reply(socket, 200, &[date], text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
                 then(&about, &mut objects);
             }
         }
         "COPY" => {
-            let object = objects.get_mut(&key).unwrap();
+            let source = decoded(copied.unwrap());
+            let source = source.trim_start_matches('/').strip_prefix("bucket/");
+            let mut object = objects[source.unwrap()].clone();
             object.modified = now;
-            object.metadata = metadata();
+            object.parts = false;
+            if headers
+                .get("x-amz-metadata-directive")
+                .is_some_and(|v| v == "REPLACE")
+            {
+                object.metadata = metadata();
+            }
             let text = format!(
                 "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
                 object.etag()
             );
+            objects.insert(key, object);
             reply(socket, 200, &[date], text.as_bytes(), false);
         }
         "PUT" => {
             let object = Stored {
                 bytes: body,
                 modified: now,
+                parts: false,
                 metadata: metadata(),
             };
             let etag = object.etag();
@@ -314,6 +353,10 @@ impl Store {
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
+            unreadable: Mutex::default(),
+            undecided: AtomicBool::new(false),
+            empty_token: AtomicBool::new(false),
+            unlisted_key: Mutex::default(),
             then: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -344,6 +387,7 @@ impl Store {
             worker: Some(worker),
             temp: test_support::tempdir().unwrap(),
             divides: "0",
+            in_memory: "1",
             said: Mutex::default(),
         }
     }
@@ -358,6 +402,10 @@ impl Store {
             std::fs::write(&path, format!("contents {i}")).unwrap();
             set_time(&path, 1_700_000_000 + i as i64);
         }
+    }
+    /// As on a machine that has not copied anything yet.
+    fn forget(&self) {
+        let _ = std::fs::remove_dir_all(self.path("cache"));
     }
     fn wait(&self, seconds: i64) {
         self.state.clock.fetch_add(seconds, Ordering::Relaxed);
@@ -377,6 +425,8 @@ impl Store {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
+            .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
+            .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
             .current_dir(self.temp.path())
             .capture_output()
             .unwrap()
@@ -413,6 +463,19 @@ impl Store {
             "--as",
             "out",
         ])
+    }
+    /// Copy objects of the bucket to `copy` in it.
+    fn between(&self, sources: &[&str]) -> BTreeMap<String, usize> {
+        let from = ["--from", "s3://bucket"];
+        let into = ["--to", "s3://bucket", "--into", "copy"];
+        self.cp(&[&from[..], sources, &into].concat())
+    }
+    /// How often copies have read a file to compare it, since last asked.
+    fn compared(&self) -> usize {
+        let path = self.path("hashes");
+        let hashes = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        hashes.lines().count()
     }
     fn edit(&self, key: &str, change: impl FnOnce(&mut Stored)) {
         change(self.state.objects.lock().unwrap().get_mut(key).unwrap());
@@ -531,7 +594,8 @@ fn new_files_beside_remembered_ones_need_no_request_each() {
         for i in 0..new {
             std::fs::write(store.path(&format!("tree/new{i:05}")), "new").unwrap();
         }
-        let again = store.upload(&["--dry-run"]);
+        // With few requests at once, the listing answers before most of them.
+        let again = store.upload(&["--dry-run", "--resource-limits", "s3-requests=16"]);
         assert!(asked(&again, "HEAD") < new / 2, "{known} {new} {again:?}");
     }
 }
@@ -572,9 +636,10 @@ fn a_small_upload_into_a_large_prefix_reads_one_page() {
     assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
 }
 
-/// Another client stores the same bytes without syq's metadata.
+/// Another client stores the same bytes without syq's metadata. Equal contents
+/// are left alone, unless the time is asked for.
 #[test]
-fn an_upload_restores_metadata_that_another_client_dropped() {
+fn an_upload_restores_metadata_that_another_client_dropped_if_asked_to() {
     let store = uploaded(100);
     store.wait(10);
     let now = store.state.clock.load(Ordering::Relaxed);
@@ -582,7 +647,13 @@ fn an_upload_restores_metadata_that_another_client_dropped() {
         object.modified = now;
         object.metadata.clear();
     });
-    assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
+    let again = store.upload(&TIMES);
+    assert_eq!(
+        (asked(&again, "PUT"), asked(&again, "COPY")),
+        (0, 1),
+        "{again:?}"
+    );
     assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), "1700000007");
 }
 
@@ -628,6 +699,367 @@ fn changed_files_are_uploaded_without_asking_first() {
     let again = store.upload(&TIMES);
     assert_eq!(asked(&again, "COPY"), 1, "{again:?}");
     assert_eq!(store.stored("backup/tree/00020", "syq-mtime"), "1600000001");
+}
+
+/// On another machine nothing is remembered, and a checkout has times of its
+/// own. The listing still shows the MD5 of what is stored.
+#[test]
+fn another_machine_recognizes_small_files_by_their_contents() {
+    let store = Store::new();
+    std::fs::create_dir(store.path("tree")).unwrap();
+    for i in 0..1000 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    store.download();
+    let elsewhere = || {
+        store.forget();
+        for tree in ["tree", "out"] {
+            for i in 0..1000 {
+                set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+            }
+        }
+    };
+    elsewhere();
+    let again = store.download();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
+    elsewhere();
+    only_lists(&store.upload(&[]));
+    // Another time, too, and files whose contents differ are copied.
+    only_lists(&store.upload(&[]));
+    std::fs::write(store.path("out/00007"), "LINE 7\n").unwrap();
+    let again = store.download();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (2, 1));
+}
+
+/// The marker of an empty directory has the MD5 of an empty file.
+#[test]
+fn an_empty_file_is_no_directory() {
+    let store = Store::new();
+    store.files(20);
+    std::fs::create_dir(store.path("tree/empty")).unwrap();
+    store.cp(&["tree", "--to", "s3://bucket", "--into", "backup"]);
+    store.forget();
+    std::fs::create_dir(store.path("out")).unwrap();
+    std::fs::write(store.path("out/empty"), "").unwrap();
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--src-dir",
+        "backup/tree",
+        "--as",
+        "out",
+    ];
+    let output = store.run(&args);
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+}
+
+/// Changes to a file show in its times after this long.
+const SETTLES: Duration = Duration::from_secs(4);
+
+/// Another tool stored these, without a time. What syq does with files of the
+/// same contents and other times depends on nothing but their contents.
+#[test]
+fn equal_contents_are_left_alone_however_syq_finds_out() {
+    let large = "a line of text\n".repeat(20_000);
+    let contents = ["short", "short\n", "", large.as_str()];
+    for (in_memory, remembers) in [("1", true), ("1", false), ("0", true), ("0", false)] {
+        let mut store = Store::new();
+        store.in_memory = in_memory;
+        std::fs::create_dir(store.path("tree")).unwrap();
+        for i in 0..40 {
+            let path = store.path(&format!("tree/{i:05}"));
+            std::fs::write(&path, contents[i % contents.len()]).unwrap();
+        }
+        store.upload(&[]);
+        for object in store.state.objects.lock().unwrap().values_mut() {
+            object.metadata.clear();
+        }
+        store.wait(60);
+        store.download();
+        let retime = || {
+            for tree in ["tree", "out"] {
+                for i in 0..40 {
+                    set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+                }
+            }
+        };
+        retime();
+        let case = format!("in memory: {in_memory}, remembers: {remembers}");
+        if remembers {
+            thread::sleep(SETTLES);
+        }
+        for _ in 0..3 {
+            if !remembers {
+                store.forget();
+            }
+            let up = store.upload(&[]);
+            assert_eq!(
+                (asked(&up, "PUT"), asked(&up, "COPY")),
+                (0, 0),
+                "{case} {up:?}"
+            );
+            let down = store.download();
+            assert_eq!(asked(&down, "GET"), 0, "{case} {down:?}");
+            assert_eq!(time(&store.path("out/00003")), 1_500_000_000, "{case}");
+        }
+        // One that differs is copied, whatever its size.
+        for (i, text) in contents
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| !text.is_empty())
+        {
+            for tree in ["tree", "out"] {
+                let path = store.path(&format!("{tree}/{i:05}"));
+                std::fs::write(&path, text.to_uppercase()).unwrap();
+                set_time(&path, 1_500_000_000);
+            }
+        }
+        assert_eq!(asked(&store.download(), "GET"), 3, "{case}");
+        assert_eq!(asked(&store.upload(&[]), "PUT"), 3, "{case}");
+    }
+}
+
+/// The same with an object that another tool uploaded in one piece, though syq
+/// would send its file in several.
+#[test]
+fn equal_contents_larger_than_a_part_are_left_alone() {
+    let store = Store::new();
+    let bytes = vec![b'x'; 11 << 20];
+    for tree in ["tree", "out"] {
+        std::fs::create_dir(store.path(tree)).unwrap();
+        std::fs::write(store.path(&format!("{tree}/large")), &bytes).unwrap();
+    }
+    std::fs::write(store.path("out/small"), "small").unwrap();
+    set_time(&store.path("out/small"), 1_600_000_000);
+    let object = Stored {
+        bytes,
+        modified: 1_600_000_000,
+        parts: false,
+        metadata: BTreeMap::new(),
+    };
+    let small = Stored {
+        bytes: b"small".to_vec(),
+        ..object.clone()
+    };
+    for (name, object) in [("large", object), ("small", small)] {
+        let key = format!("backup/tree/{name}");
+        store.state.objects.lock().unwrap().insert(key, object);
+    }
+    thread::sleep(SETTLES);
+    // Even by a copy of one file, it is read once.
+    for reads in [1, 0] {
+        let up = store.upload(&["--performance-tuning", "s3-part-size=5M"]);
+        assert_eq!(up.keys().collect::<Vec<_>>(), ["HEAD"], "{up:?}");
+        assert_eq!(store.compared(), reads);
+        assert_eq!(asked(&store.download(), "GET"), 0);
+        assert_eq!(store.compared(), reads);
+        for others in [&["backup/tree/small"][..], &[]] {
+            let named = [&["--from", "s3://bucket", "backup/tree/large"], others].concat();
+            let down = store.cp(&[&named[..], &["--into", "out"]].concat());
+            assert_eq!(asked(&down, "GET"), 0, "{others:?} {down:?}");
+            assert_eq!(store.compared(), reads, "{others:?}");
+        }
+    }
+}
+
+/// A file with another time than its object is read again only if it changed.
+#[test]
+fn a_comparison_is_remembered_for_the_file_it_was_about() {
+    let mut store = Store::new();
+    store.in_memory = "0";
+    store.files(20);
+    store.upload(&[]);
+    // Others have the hash that syq stored.
+    for object in store.state.objects.lock().unwrap().values_mut().step_by(2) {
+        object.metadata.clear();
+    }
+    store.wait(60);
+    store.download();
+    for tree in ["tree", "out"] {
+        for i in 0..20 {
+            set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+        }
+    }
+    store.forget();
+    store.compared();
+    thread::sleep(SETTLES);
+    let first = [store.upload(&[]), store.download()];
+    assert_eq!(first.map(|counts| asked(&counts, "HEAD")), [20, 21]);
+    assert_eq!(store.compared(), 40);
+    only_lists(&store.upload(&[]));
+    assert_eq!(asked(&store.download(), "HEAD"), 1);
+    assert_eq!(store.compared(), 0);
+    // The same size and time, and other contents.
+    for tree in ["tree", "out"] {
+        let path = store.path(&format!("{tree}/00003"));
+        let set = time(&path);
+        std::fs::write(&path, "CONTENTS 3").unwrap();
+        set_time(&path, set);
+    }
+    let down = store.download();
+    assert_eq!(
+        (asked(&down, "HEAD"), asked(&down, "GET")),
+        (2, 1),
+        "{down:?}"
+    );
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+}
+
+/// What such a page shows still counts, but not what it leaves out.
+#[test]
+fn an_upload_goes_on_without_knowing_which_page_is_the_last() {
+    for (count, remembers) in [(20, false), (20, true), (60, false), (60, true)] {
+        let store = uploaded(count);
+        store.wait(60);
+        store.state.undecided.store(true, Ordering::Relaxed);
+        for i in count..count + 10 {
+            std::fs::write(store.path(&format!("tree/{i:05}")), format!("new {i}")).unwrap();
+        }
+        for (changed, copies) in [(0, 10), (1, 1), (0, 0)] {
+            if !remembers {
+                store.forget();
+            }
+            for i in 0..changed {
+                let path = store.path(&format!("tree/{i:05}"));
+                std::fs::write(path, "CONTENTS 0").unwrap();
+            }
+            let again = store.upload(&[]);
+            assert_eq!(
+                asked(&again, "PUT"),
+                copies,
+                "{count} {remembers} {again:?}"
+            );
+        }
+        assert_eq!(store.state.objects.lock().unwrap().len(), count + 10);
+    }
+}
+
+/// Builds and checkouts often write the same files again. What a request says
+/// about their objects then holds for all later copies.
+#[test]
+fn files_written_again_are_asked_about_once() {
+    let mut store = uploaded(20);
+    store.in_memory = "0";
+    store.wait(60);
+    for asks in [20, 0, 0] {
+        for i in 0..20 {
+            let path = store.path(&format!("tree/{i:05}"));
+            std::fs::write(&path, format!("contents {i}")).unwrap();
+        }
+        thread::sleep(SETTLES);
+        let again = store.upload(&[]);
+        let counts = (asked(&again, "HEAD"), asked(&again, "PUT"));
+        assert_eq!(counts, (asks, 0), "{again:?}");
+    }
+}
+
+/// What matched says nothing about other files of the same times and sizes.
+#[test]
+fn a_match_by_contents_is_not_remembered_for_other_files() {
+    let mut store = Store::new();
+    for tree in ["tree", "other"] {
+        std::fs::create_dir(store.path(tree)).unwrap();
+        for i in 0..100 {
+            let path = store.path(&format!("{tree}/{i:05}"));
+            std::fs::write(&path, format!("line {i:03}\n")).unwrap();
+        }
+    }
+    std::fs::write(store.path("other/00042"), "LINE 042\n").unwrap();
+    let copy = |store: &Store, tree| {
+        let into = ["--to", "s3://bucket", "--into", "backup"];
+        store.cp(&[&["--srcs-in", tree][..], &into].concat())
+    };
+    copy(&store, "tree");
+    store.wait(60);
+    store.forget();
+    for tree in ["tree", "other"] {
+        for i in 0..100 {
+            set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+        }
+    }
+    thread::sleep(SETTLES);
+    only_lists(&copy(&store, "tree"));
+    // Without a look at what is listed, only what is remembered can tell.
+    store.in_memory = "0";
+    only_lists(&copy(&store, "tree"));
+    assert_eq!(asked(&copy(&store, "other"), "PUT"), 1);
+}
+
+/// A later page shows an object that has grown too large to compare.
+#[test]
+fn a_later_page_counts_also_if_there_is_nothing_to_compare() {
+    let store = Store::new();
+    std::fs::create_dir(store.path("tree")).unwrap();
+    for i in 0..100 {
+        std::fs::write(
+            store.path(&format!("tree/{i:05}")),
+            format!("line {i:03}\n"),
+        )
+        .unwrap();
+    }
+    store.upload(&[]);
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    for i in 0..100 {
+        set_time(&store.path(&format!("tree/{i:05}")), 1_500_000_000);
+    }
+    *store.state.then.lock().unwrap() = Some(|_, objects| {
+        let object = objects.get_mut("backup/tree/00001").unwrap();
+        object.bytes = vec![b'x'; 200_000];
+    });
+    store.state.slow.store(5, Ordering::Relaxed);
+    store.state.most.store(0, Ordering::Relaxed);
+    let again = store.upload(&["--resource-limits", "s3-requests=1"]);
+    assert_eq!(asked(&again, "PUT"), 1, "{again:?}");
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 1);
+}
+
+/// The same with directories and their markers.
+#[test]
+fn another_machine_asks_about_no_directory() {
+    let store = Store::new();
+    for i in 0..1200 {
+        let directory = store.path(&format!("tree/{}", i % 3));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    let upload = ["tree", "--to", "s3://bucket", "--into", "backup"];
+    store.cp(&upload);
+    store.wait(10);
+    store.download();
+    store.forget();
+    only_lists(&store.cp(&upload));
+    store.forget();
+    std::fs::create_dir(store.path("out/private")).unwrap();
+    std::fs::write(store.path("out/private/file"), "mine").unwrap();
+    let again = store.download();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
+    // What is in the directory, its first page, and one page for each below.
+    assert!(asked(&again, "LIST") <= 5, "{again:?}");
+    let log = store.state.log.lock().unwrap().join("\n");
+    assert!(!log.contains("private"), "{log}");
+}
+
+/// A symlink is stored as its target, with the kind in its metadata: a file
+/// with the same contents is not it.
+#[test]
+fn a_file_that_could_be_a_symlinks_target_is_asked_about() {
+    let store = Store::new();
+    store.files(20);
+    std::fs::create_dir(store.path("out")).unwrap();
+    let targets = ["00001", "two\nlines"];
+    for (i, target) in targets.iter().enumerate() {
+        std::os::unix::fs::symlink(target, store.path(&format!("tree/link{i}"))).unwrap();
+        std::fs::write(store.path(&format!("out/link{i}")), target).unwrap();
+    }
+    store.upload(&[]);
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    store.download();
+    for (i, target) in targets.iter().enumerate() {
+        let link = std::fs::read_link(store.path(&format!("out/link{i}"))).unwrap();
+        assert_eq!(link.to_str(), Some(*target));
+    }
 }
 
 /// Bytes that match can still be another kind of object than the one uploaded.
@@ -1173,4 +1605,446 @@ fn a_rerun_filters_by_the_time_of_the_object() {
     assert!(asked(&again, "HEAD") <= 1, "{again:?}");
     let said = store.said.lock().unwrap();
     assert!(said.contains("100 matched"), "{said}");
+}
+
+/// The listings of both sides show which objects are copies of their sources.
+#[test]
+fn a_rerun_between_buckets_needs_only_the_listings() {
+    for (count, divides) in [(20, "0"), (300, "0"), (300, "1"), (2100, "1"), (2100, "0")] {
+        let mut store = uploaded(count);
+        store.divides = divides;
+        let copy = |options: &[&str]| {
+            let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+            let into = ["--to", "s3://bucket", "--into", "copy"];
+            store.cp(&[&args[..], &into, options].concat())
+        };
+        store.wait(10);
+        let first = copy(&[]);
+        assert_eq!(
+            (asked(&first, "HEAD"), asked(&first, "COPY")),
+            (1 + count, count)
+        );
+        let case = format!("{count} {divides}");
+        let again = copy(&[]);
+        // One is about the name of the source.
+        assert_eq!(asked(&again, "HEAD"), 1, "{case} {again:?}");
+        assert_eq!(asked(&again, "COPY"), 0, "{case} {again:?}");
+        assert!(
+            asked(&again, "LIST") <= 2 + 2 * count.div_ceil(200),
+            "{case} {again:?}"
+        );
+        only_said(&store, count);
+        for option in [&["--compare", "size"][..], &["--prune"]] {
+            let again = copy(option);
+            assert_eq!(asked(&again, "HEAD"), 1, "{case} {option:?} {again:?}");
+        }
+        // One that changed on either side, and one whose source was written
+        // again with the same contents.
+        store.wait(10);
+        let now = store.state.clock.load(Ordering::Relaxed);
+        let change = |object: &mut Stored| {
+            object.bytes[0] = b'X';
+            object.modified = now;
+            object.metadata.remove("syq-blake3");
+            object.metadata.insert("syq-mtime".into(), "7".into());
+        };
+        store.edit("backup/tree/00003", change);
+        store.edit("copy/00004", change);
+        store.edit("backup/tree/00005", |object| object.modified = now);
+        let again = copy(&[]);
+        assert_eq!(asked(&again, "COPY"), 2, "{case} {again:?}");
+        assert!(asked(&again, "HEAD") <= 1 + 3 * 2, "{case} {again:?}");
+        // What needs more than equal contents asks about each object.
+        for option in [
+            &["--copy-metadata", "content-type"][..],
+            &["--compare", "hash"],
+        ] {
+            let again = copy(option);
+            assert!(asked(&again, "HEAD") >= 2 * count, "{case} {again:?}");
+        }
+    }
+}
+
+/// The same without anything remembered, and for few objects.
+#[test]
+fn a_first_rerun_between_buckets_needs_only_the_listings() {
+    for (count, divides) in [
+        (8, "0"),
+        (20, "0"),
+        (40, "0"),
+        (41, "0"),
+        (63, "0"),
+        (63, "1"),
+        (100, "0"),
+    ] {
+        let mut store = uploaded(count);
+        store.divides = divides;
+        store.wait(10);
+        store.between(&["--srcs-in", "backup/tree"]);
+        for remembers in [true, false] {
+            if !remembers {
+                store.forget();
+            }
+            let again = store.between(&["--srcs-in", "backup/tree"]);
+            let case = format!("{count} {divides} {remembers} {again:?}");
+            assert_eq!(
+                (asked(&again, "HEAD"), asked(&again, "COPY")),
+                (1, 0),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The directories of the source tell where the copies are.
+#[test]
+fn a_first_rerun_between_buckets_lists_both_by_directory() {
+    let store = Store::new();
+    for i in 0..1200 {
+        let directory = store.path(&format!("tree/{}", i % 3));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    store.between(&["--srcs-in", "backup/tree"]);
+    store.forget();
+    let again = store.between(&["--srcs-in", "backup/tree"]);
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
+    // The first page of all and what is in there, for both, and one page for
+    // each directory.
+    assert!(asked(&again, "LIST") <= 10, "{again:?}");
+    let log = store.state.log.lock().unwrap().join("\n");
+    for side in ["backup/tree", "copy"] {
+        for i in 0..3 {
+            assert!(log.contains(&format!("{side}/{i}/")), "{log}");
+        }
+    }
+}
+
+/// The names of a source's directories are nobody's business but its own and
+/// that of the places they are copied to.
+#[test]
+fn another_destination_is_not_asked_about_names_it_does_not_get() {
+    let store = Store::new();
+    for i in 0..600 {
+        let directory = ["public/a", "public/b", "secret"][i % 3];
+        let directory = store.path("tree").join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+    let copy = |into, options: &[&str]| {
+        let into = ["--to", "s3://bucket", "--into", into];
+        let counts = store.cp(&[&from[..], &into, options].concat());
+        (counts, store.state.log.lock().unwrap().join("\n"))
+    };
+    copy("copy", &[]);
+    // The second copy to one place finds its directories at once.
+    let (again, log) = copy("copy", &[]);
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
+    assert!(log.contains("copy/secret/"), "{log}");
+    for _ in 0..2 {
+        let (_, log) = copy("other", &["--ignore", "secret/"]);
+        assert!(!log.contains("other/secret"), "{log}");
+    }
+    // Nor is one where nothing came to be.
+    let into = ["--to", "s3://bucket", "--into-existing", "fourth"];
+    let refused = store.run(&[&from[..], &into].concat());
+    assert!(!refused.status.success());
+    let (_, log) = copy("fourth", &["--ignore", "secret/"]);
+    assert!(!log.contains("fourth/secret"), "{log}");
+    // Or a directory with nothing in it that would be copied.
+    let mut objects = store.state.objects.lock().unwrap();
+    for i in (2..600).step_by(3) {
+        objects.remove(&format!("backup/tree/secret/{i:05}"));
+    }
+    let marker = Stored {
+        bytes: Vec::new(),
+        ..objects["backup/tree/public/a/00000"].clone()
+    };
+    objects.insert("backup/tree/secret/".into(), marker);
+    drop(objects);
+    for _ in 0..2 {
+        let (_, log) = copy("fifth", &["--s3-directory-markers", "none"]);
+        assert!(!log.contains("fifth/secret"), "{log}");
+    }
+    let removed = store
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .remove("backup/tree/secret/");
+    assert!(removed.is_some());
+    for _ in 0..2 {
+        let (_, log) = copy("third", &[]);
+        assert!(!log.contains("third/secret"), "{log}");
+    }
+}
+
+/// A page of each side shows a few objects, however many directories they are
+/// in, and a look at a large destination that has none of them.
+#[test]
+fn a_few_objects_in_directories_take_a_page_of_each_side() {
+    let store = Store::new();
+    for i in 0..60 {
+        let directory = store.path(&format!("tree/{}", i % 12));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let copy = || store.between(&["--srcs-in", "backup/tree"]);
+    copy();
+    let again = [copy(), copy()];
+    for counts in &again {
+        let sent = (
+            asked(counts, "HEAD"),
+            asked(counts, "LIST"),
+            asked(counts, "COPY"),
+        );
+        assert_eq!(sent, (1, 2, 0), "{again:?}");
+    }
+    // Much else that comes after them is listed once, up to a limit.
+    let mut objects = store.state.objects.lock().unwrap();
+    let other = objects["backup/tree/0/00000"].clone();
+    for i in 0..30_000 {
+        objects.insert(format!("copy/~{:02}/{i:05}", i % 40), other.clone());
+    }
+    drop(objects);
+    copy();
+    let again = copy();
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "COPY")), (1, 0));
+    assert!(asked(&again, "LIST") <= 7, "{again:?}");
+    // And what comes before them hides them.
+    let mut objects = store.state.objects.lock().unwrap();
+    objects.retain(|key, _| !key.starts_with("copy/"));
+    let other = objects["backup/tree/0/00000"].clone();
+    for i in 0..30_000 {
+        objects.insert(format!("copy/!{:02}/{i:05}", i % 40), other.clone());
+    }
+    drop(objects);
+    for forget in [true, false] {
+        if forget {
+            store.forget();
+        }
+        let counts = copy();
+        assert!(asked(&counts, "LIST") <= 20, "{counts:?}");
+    }
+}
+
+/// Objects named one by one can be many more than those that a directory
+/// beside them lists.
+#[test]
+fn a_rerun_between_buckets_of_a_few_listed_objects_ends() {
+    let store = uploaded(75);
+    store.wait(10);
+    let mut objects = store.state.objects.lock().unwrap();
+    for i in 0..5 {
+        let object = objects[&format!("backup/tree/{i:05}")].clone();
+        objects.insert(format!("backup/few/{i}"), object);
+    }
+    drop(objects);
+    let names: Vec<_> = (5..75).map(|i| format!("backup/tree/{i:05}")).collect();
+    let sources = ["backup/few"]
+        .into_iter()
+        .chain(names.iter().map(String::as_str));
+    let sources: Vec<_> = sources.collect();
+    let first = store.between(&sources);
+    assert_eq!(asked(&first, "COPY"), 75);
+    for _ in 0..2 {
+        assert_eq!(asked(&store.between(&sources), "COPY"), 0);
+    }
+}
+
+/// What is in the way of new objects is not listed for them.
+#[test]
+fn new_objects_do_not_wait_for_a_listing_of_many_others() {
+    let store = uploaded(100);
+    store.wait(10);
+    let mut objects = store.state.objects.lock().unwrap();
+    let other = objects["backup/tree/00001"].clone();
+    for i in 0..30_000 {
+        objects.insert(format!("copy/other{i:05}"), other.clone());
+    }
+    drop(objects);
+    let first = store.between(&["--srcs-in", "backup/tree"]);
+    assert_eq!(asked(&first, "COPY"), 100);
+    // All of them would take 30. How many it takes to notice depends on how
+    // busy the machine is.
+    assert!(asked(&first, "LIST") <= 15, "{first:?}");
+}
+
+/// Nor does the listing of the source share its requests with that for long.
+#[test]
+fn a_far_larger_destination_is_not_listed_while_the_source_is() {
+    let store = Store::new();
+    for i in 0..300 {
+        let directory = store.path(&format!("tree/{i:03}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let mut objects = store.state.objects.lock().unwrap();
+    let other = objects["backup/tree/000/00000"].clone();
+    for i in 0..80_000 {
+        objects.insert(format!("copy/other{i:05}"), other.clone());
+    }
+    drop(objects);
+    store.state.slow.store(10, Ordering::Relaxed);
+    let names: Vec<_> = (0..300).map(|i| format!("backup/tree/{i:03}")).collect();
+    let mut sources = vec!["--resource-limits", "s3-requests=4"];
+    sources.extend(names.iter().map(String::as_str));
+    let first = store.between(&sources);
+    assert_eq!(asked(&first, "COPY"), 300);
+    let log = store.state.log.lock().unwrap();
+    let pages = log.iter().filter(|line| line.starts_with("LIST copy/"));
+    let pages = pages.count();
+    // All of it would take 80. Enough of them were read to see that.
+    assert!((10..=25).contains(&pages), "{pages}");
+}
+
+/// Small objects that a tool uploaded in parts are asked about, and do not end
+/// the comparison of the others.
+#[test]
+fn objects_uploaded_in_parts_are_the_only_ones_asked_about() {
+    let store = Store::new();
+    std::fs::create_dir(store.path("tree")).unwrap();
+    for i in 0..300 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), format!("line {i}\n")).unwrap();
+    }
+    store.upload(&[]);
+    store.forget();
+    for i in 0..300 {
+        set_time(&store.path(&format!("tree/{i:05}")), 1_500_000_000);
+        store.edit(&format!("backup/tree/{i:05}"), |object| {
+            object.parts = i < 20
+        });
+    }
+    let again = store.upload(&[]);
+    assert_eq!(
+        (asked(&again, "HEAD"), asked(&again, "PUT")),
+        (20, 0),
+        "{again:?}"
+    );
+    // The copies that a service makes of them have other ETags. A question
+    // about each side then finds the same hash, stored by syq.
+    store.wait(10);
+    store.between(&["--srcs-in", "backup/tree"]);
+    for _ in 0..2 {
+        let again = store.between(&["--srcs-in", "backup/tree"]);
+        let counts = (asked(&again, "HEAD"), asked(&again, "COPY"));
+        assert_eq!(counts, (1 + 2 * 20, 0), "{again:?}");
+    }
+}
+
+fn only_said(store: &Store, matched: usize) {
+    let said = store.said.lock().unwrap().replace(',', "");
+    assert!(said.contains(&format!("{matched} matched")), "{said}");
+}
+
+/// Whoever may no longer read an object learns that once there is something
+/// new to read, however long ago the last copy was. Until then the copy is as
+/// it should be.
+#[test]
+fn a_changed_source_that_cannot_be_read_is_an_error() {
+    const KEY: &str = "backup/tree/00003";
+    for remembers in [true, false] {
+        let store = uploaded(20);
+        let copy = |options: &[&str]| {
+            let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+            let into = ["--to", "s3://bucket", "--into", "copy"];
+            if !remembers {
+                store.forget();
+            }
+            store.run(&[&from[..], &into, options].concat())
+        };
+        store.wait(10);
+        assert!(copy(&[]).status.success());
+        assert!(copy(&[]).status.success());
+        store.wait(300 * 86_400);
+        *store.state.unreadable.lock().unwrap() = Some(KEY);
+        assert!(copy(&[]).status.success());
+        // Then someone else changes it, or only writes the same again.
+        let now = store.state.clock.load(Ordering::Relaxed);
+        for contents in ["contents 3", "CONTENTS 3"] {
+            store.edit(KEY, |object| {
+                object.bytes = contents.into();
+                object.modified = now;
+            });
+            store.wait(300 * 86_400);
+            for options in [&[][..], &["--prune"]] {
+                let output = copy(options);
+                let said = output_text(&output);
+                assert_eq!(output.status.code(), Some(23), "{contents} {said}");
+                assert!(said.contains("00003"), "{said}");
+                assert_eq!(
+                    store.state.objects.lock().unwrap()["copy/00003"].bytes,
+                    b"contents 3"
+                );
+            }
+        }
+    }
+}
+
+/// An object is not written over because a page left it out that may not have
+/// been the last.
+#[test]
+fn only_a_whole_listing_shows_that_a_copy_between_buckets_is_missing() {
+    for (count, remembers, empty) in [
+        (20, true, true),
+        (20, true, false),
+        (20, false, true),
+        (60, true, true),
+        (60, true, false),
+        (60, false, true),
+    ] {
+        let store = uploaded(count);
+        store.wait(10);
+        let args = ["--srcs-in", "backup/tree"];
+        store.between(&args);
+        store.between(&args);
+        store.edit("copy/00003", |object| {
+            object.metadata.insert("note".into(), "mine".into());
+        });
+        *store.state.unlisted_key.lock().unwrap() = Some("copy/00003");
+        let doubt = match empty {
+            true => &store.state.empty_token,
+            false => &store.state.undecided,
+        };
+        // Without IsTruncated, the listing of the source is refused too, and
+        // nothing is copied.
+        doubt.store(true, Ordering::Relaxed);
+        if !remembers {
+            store.forget();
+        }
+        let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+        let into = ["--to", "s3://bucket", "--into", "copy"];
+        let output = store.run(&[&from[..], &into].concat());
+        let case = format!("{count} {remembers} {empty} {}", output_text(&output));
+        assert_eq!(output.status.success(), empty, "{case}");
+        assert_eq!(store.stored("copy/00003", "note"), "mine", "{case}");
+    }
+}
+
+/// A source that became another kind of object since is told by its time.
+#[test]
+fn a_copy_between_buckets_older_than_its_source_is_asked_about() {
+    let store = uploaded(20);
+    let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+    let into = ["--to", "s3://bucket", "--into", "copy"];
+    let args = [&args[..], &into].concat();
+    store.wait(10);
+    store.cp(&args);
+    store.wait(10);
+    let now = store.state.clock.load(Ordering::Relaxed);
+    store.edit("backup/tree/00003", |object| {
+        object.modified = now;
+        object.metadata.insert("syq-kind".into(), "symlink".into());
+    });
+    assert_eq!(asked(&store.cp(&args), "COPY"), 1);
+    assert_eq!(store.stored("copy/00003", "syq-kind"), "symlink");
 }
