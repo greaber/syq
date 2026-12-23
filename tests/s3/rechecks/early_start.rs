@@ -123,6 +123,28 @@ fn a_download_that_could_replace_files_waits_for_the_whole_listing() {
     store.holds("out", &FLAT);
 }
 
+/// What counts is where the source goes. Something else beside that does not matter,
+/// and an empty directory there is there.
+#[test]
+fn a_download_into_a_directory_begins_early_if_it_adds_one() {
+    for there in [false, true] {
+        let store = listed(&FLAT, 3);
+        std::fs::create_dir(store.path("in")).unwrap();
+        std::fs::write(store.path("in/other"), "").unwrap();
+        if there {
+            std::fs::create_dir(store.path("in/d")).unwrap();
+        } else {
+            store.hold(read);
+        }
+        store.cp(&["--from", "s3://bucket", "d", "--into", "in"]);
+        let log = store.log();
+        let first = log.iter().position(|entry| entry.starts_with("GET"));
+        let last = log.iter().rposition(|entry| entry.starts_with("LIST"));
+        assert_eq!(last < first, there, "{log:?}");
+        store.holds("in/d", &FLAT);
+    }
+}
+
 /// Whether so many pages of objects have been asked for.
 fn pages(state: &State, count: usize) -> bool {
     let log = state.log.lock().unwrap();
@@ -318,7 +340,8 @@ fn late(order: &[&'static str], page: usize) -> Store {
 
 /// A marker can still come after what is in its directory: from a store that only
 /// sorts within a page, or if its name ends in more than one slash. Then its
-/// directory gets what the marker asks for as well, and keeps what it inherited.
+/// directory gets what the marker asks for as well, and keeps what it inherited. It
+/// is as new to a condition as it would be otherwise.
 #[test]
 fn a_marker_that_comes_late_still_counts() {
     for (order, page) in [
@@ -330,7 +353,8 @@ fn a_marker_that_comes_late_still_counts() {
         let _ = std::fs::set_permissions(store.path(""), std::fs::Permissions::from_mode(0o2755));
         std::fs::create_dir(store.path("probe")).unwrap();
         let mode = |name| std::fs::metadata(store.path(name)).unwrap().mode() & 0o7777;
-        store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let new = "--copy-if=not dst.exists";
+        store.cp(&["--from", "s3://bucket", "d", new, "--as", "out"]);
         assert_eq!(mode("out/p"), mode("probe") & 0o7000 | 0o700, "{order:?}");
         assert_eq!(time(&store.path("out/p")), 1_700_000_000, "{order:?}");
         let files = order.iter().filter(|key| !key.ends_with('/'));

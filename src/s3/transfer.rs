@@ -1075,10 +1075,10 @@ impl Engine {
                 .bytes_total
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(whole, Relaxed);
-            for job in &plan {
-                directories.expect(&destination.root, job, &self.args)?;
-            }
             if whole {
+                for job in &plan {
+                    directories.expect(&destination.root, job, &self.args)?;
+                }
                 directories.all_known();
             }
             let overlaps = self.copies_during_lookups();
@@ -3469,7 +3469,9 @@ impl Engine {
                     let ask_checksums =
                         !engine.options.route.between_buckets() && engine.uses_provider_checksums();
                     let head = engine.source_head(key, ask_checksums);
-                    let here = maybe && recall::holds_files(destination.as_ref(), &selector.1);
+                    let here = maybe
+                        && start.is_none()
+                        && recall::holds_files(destination.as_ref(), &selector.1);
                     let expected = maybe && engine.expects_directory(sources, here);
                     let confirmed = start.as_mut().filter(|_| expected);
                     let confirmed = confirmed.map(EarlyStart::confirmation);
