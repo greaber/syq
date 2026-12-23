@@ -352,11 +352,7 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
                 "{mounts:?} {args:?}: {out:?}"
             );
             for path in sources {
-                // Copying first can write into the source through its mount.
-                if before || options.contains(&"-n") {
-                    assert_eq!(read(&t.path(path)), path.as_bytes(), "{mounts:?} {args:?}");
-                }
-                assert!(t.path(path).exists(), "{path}: {mounts:?} {args:?}");
+                assert_eq!(read(&t.path(path)), path.as_bytes(), "{mounts:?} {args:?}");
             }
             assert!(
                 !before || !t.path("dst/file").exists(),
