@@ -95,8 +95,8 @@ pub(super) fn serve_upload(
     }
     let mut body = vec![0; length];
     socket.read_exact(&mut body).unwrap();
-    if fault == "recovery-upload-resume" {
-        return serve_interrupted_upload(socket, method, target, length, gate);
+    if let Some(cut) = fault.strip_prefix("recovery-upload-resume-after-") {
+        return serve_interrupted_upload(socket, cut, method, target, length, gate);
     }
     match (fault, method) {
         ("recovery-upload-denied-start", "POST") if target.contains("uploads") => {
@@ -239,28 +239,46 @@ pub(super) fn serve_upload(
 // A size that neither a nearby nor a distant server's plan would choose.
 const RECORDED_PART: usize = 12 << 20;
 const LAST_PART: usize = 5 << 20;
-/// Refuse the second part of an upload once. The next run lists the first,
-/// which must not be sent again, and sends the second at the same size.
+/// Cut an upload off once, as `cut` says: refuse its second part, never answer
+/// it, or refuse the completion. The next run lists the parts that were taken,
+/// which must not be sent again, and goes on from there.
 fn serve_interrupted_upload(
     socket: &mut TcpStream,
+    cut: &str,
     method: &str,
     target: &str,
     length: usize,
-    (refused, listed): &(AtomicBool, AtomicBool),
+    (interrupted, listed): &(AtomicBool, AtomicBool),
 ) {
     let mut fields = Vec::new();
+    let first = || !interrupted.swap(true, Ordering::SeqCst);
+    let part = |number: usize, size: usize| {
+        format!("<Part><PartNumber>{number}</PartNumber><ETag>\"part\"</ETag><Size>{size}</Size></Part>")
+    };
     let (status, body) = match method {
         "HEAD" => (404, String::new()),
         "GET" if target.contains("uploadId=new-upload") => {
             listed.store(true, Ordering::SeqCst);
-            (200, format!("<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>\"part\"</ETag><Size>{RECORDED_PART}</Size></Part></ListPartsResult>"))
+            let mut parts = part(1, RECORDED_PART);
+            if cut == "both-parts" {
+                parts += &part(2, LAST_PART);
+            }
+            (
+                200,
+                format!(
+                    "<ListPartsResult><IsTruncated>false</IsTruncated>{parts}</ListPartsResult>"
+                ),
+            )
         }
         "GET" => (
             200,
             "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
         ),
         "POST" if target.contains("uploads") => {
-            assert!(!refused.load(Ordering::SeqCst), "the upload started again");
+            assert!(
+                !interrupted.load(Ordering::SeqCst),
+                "the upload started again"
+            );
             (200, "<InitiateMultipartUploadResult><UploadId>new-upload</UploadId></InitiateMultipartUploadResult>".into())
         }
         "PUT" => {
@@ -272,10 +290,22 @@ fn serve_interrupted_upload(
             } else {
                 assert!(target.contains("partNumber=2&"), "{target}");
                 assert_eq!(length, LAST_PART);
-                let first = !refused.swap(true, Ordering::SeqCst);
-                (if first { 403 } else { 200 }, String::new())
+                match cut {
+                    "a-refusal" if first() => (403, String::new()),
+                    "a-kill" if first() => {
+                        // Until the client is gone.
+                        let _ = std::io::copy(socket, &mut std::io::sink());
+                        return;
+                    }
+                    "both-parts" => {
+                        assert!(!listed.load(Ordering::SeqCst), "a listed part was resent");
+                        (200, String::new())
+                    }
+                    _ => (200, String::new()),
+                }
             }
         }
+        "POST" if cut == "both-parts" && first() => (403, String::new()),
         "POST" => (
             200,
             "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>"
@@ -762,7 +792,7 @@ fn a_refused_part_stops_those_still_waiting_for_a_request() {
 #[test]
 fn an_interrupted_upload_keeps_its_part_size() {
     let temp = crate::test_support::tempdir().unwrap();
-    let server = Server::start("recovery-upload-resume");
+    let server = Server::start("recovery-upload-resume-after-a-refusal");
     std::fs::write(
         temp.path().join("source"),
         vec![b'x'; RECORDED_PART + LAST_PART],
@@ -791,6 +821,55 @@ fn an_interrupted_upload_keeps_its_part_size() {
         server.gate.1.load(Ordering::SeqCst),
         "the parts were listed"
     );
+}
+
+/// Each part is recorded as soon as the server has it. A rerun does not send
+/// it again, whether the upload could not be completed or syq was killed.
+#[test]
+fn a_rerun_sends_no_part_again_that_the_server_has() {
+    for cut in [
+        "recovery-upload-resume-after-both-parts",
+        "recovery-upload-resume-after-a-kill",
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let server = Server::start(cut);
+        let data = vec![b'x'; RECORDED_PART + LAST_PART];
+        std::fs::write(temp.path().join("source"), data).unwrap();
+        let copy = || {
+            let mut command = server.command_with_part_size(temp.path(), 0, false);
+            command
+                .args(["--performance-tuning", "s3-part-size=12M"])
+                .args(["--s3-endpoint", &server.address])
+                .args(["source", "--to", "s3://bucket", "--as", "object"]);
+            command
+        };
+        let mut first = copy()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_guarded()
+            .unwrap();
+        if cut.ends_with("a-kill") {
+            let recorded = || {
+                let records = std::fs::read_dir(temp.path().join("cache/syq/s3")).ok()?;
+                let mut records = records.map(|entry| entry.unwrap().path());
+                let record = records.find(|path| path.extension().is_some_and(|e| e == "json"))?;
+                let record: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(record).ok()?).ok()?;
+                record["completed"].get("1").cloned()
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while recorded().is_none() {
+                assert!(std::time::Instant::now() < deadline, "not recorded");
+                thread::sleep(Duration::from_millis(5));
+            }
+            first.kill().unwrap();
+        }
+        assert!(!first.wait().unwrap().success(), "{cut}");
+        assert!(server.gate.0.load(Ordering::SeqCst), "{cut}");
+        let rerun = copy().capture_output().unwrap();
+        assert!(rerun.status.success(), "{cut}: {}", output_text(&rerun));
+        assert!(server.gate.1.load(Ordering::SeqCst), "{cut}");
+    }
 }
 
 #[test]
