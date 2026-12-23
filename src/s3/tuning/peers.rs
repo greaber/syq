@@ -1,21 +1,19 @@
 //! When refused requests go again that take no slots.
 //!
-//! The requests that create the multipart uploads of files, list their parts and
-//! complete them take none. There is one at a time for each file, and a service may
-//! refuse to complete uploads for some seconds although it accepts parts all the
-//! while. After that, each file would still wait for the end of its own backoff, of
-//! up to 20 seconds.
+//! The requests that complete the multipart uploads of files take none. There is one
+//! for each file, and a service may refuse them for some seconds although it accepts
+//! parts all the while. After that, each file would still wait for the end of its
+//! own backoff, of up to 20 seconds.
 //!
-//! So a request goes again as soon as the service has accepted another one for the
-//! same step that was sent after this one was refused. It does so only once. A
-//! service that takes just a few at once or per second refuses most of those that
-//! go together then, and each refusal costs one of the few retries. The last
-//! attempt makes up for the time that this one saved, so that no request gives up
-//! sooner than it would have alone.
-use std::{cell::Cell, future::Future, time::Duration};
+//! So such a request goes again as soon as the service has accepted another one that
+//! was sent after this one was refused. It does so only once. A service that takes
+//! just a few at once or per second refuses most of those that go together then, and
+//! each refusal costs one of the few retries. The last attempt makes up for the time
+//! that this one saved, so that no request gives up sooner than it would have alone.
+use std::{cell::Cell, future::Future, pin::Pin, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
-/// The requests for one step of all multipart uploads.
+/// Requests of one kind.
 pub(in crate::s3) struct Peers {
     /// When the last one was sent that the service accepted.
     accepted: watch::Sender<Option<Instant>>,
@@ -56,65 +54,64 @@ impl Peers {
         };
         CURRENT.scope(peer, call)
     }
-}
-
-/// Note how an attempt at the current request ended. It `failed` because the
-/// service `refused` it, and asked it to `wait` so long, if at all, or for another
-/// reason. Otherwise the service accepted it.
-pub(super) fn attempted(refused: bool, failed: bool, wait: Duration) {
-    let _ = CURRENT.try_with(|peer| {
-        // A service that names the time to wait is obeyed.
-        let early = refused && wait.is_zero();
-        peer.refused.set(early.then(Instant::now));
-        if failed {
+    /// Note how an attempt at the current request ended, if it is one of these. The
+    /// service `accepted` it, or `refused` it and asked it to wait so long, if at
+    /// all, or it failed for another reason.
+    pub fn attempted(accepted: bool, refused: Option<Duration>) {
+        let _ = CURRENT.try_with(|peer| {
             peer.retries.set(peer.retries.get().saturating_sub(1));
-            return;
-        }
-        let sent = Some(peer.sent.get());
-        peer.accepted.send_if_modified(|last| {
-            let later = sent > *last;
-            if later {
-                *last = sent;
-            }
-            later
-        });
-    });
-}
-
-/// Wait `delay` before the SDK sends the current request again, or less, or longer
-/// if it is the last time.
-pub(super) fn back_off(delay: Duration) -> impl Future<Output = ()> + Send + Sync {
-    let (mut until, mut accepted) = (Instant::now() + delay, None);
-    let _ = CURRENT.try_with(|peer| {
-        // The SDK also sleeps for its timeouts, during an attempt. It was not refused
-        // then, and nothing is owed any more.
-        let refused = peer.refused.take();
-        if peer.retries.get() == 0 {
-            until += peer.saved.take().unwrap_or_default();
-        } else if let (Some(refused), None) = (refused, peer.saved.get()) {
-            accepted = Some((refused, peer.accepted.subscribe()));
-        }
-    });
-    async move {
-        let sleep = tokio::time::sleep_until(until);
-        if let Some((refused, mut accepted)) = accepted {
-            tokio::select! {
-                () = sleep => {}
-                Ok(_) = accepted.wait_for(|sent| *sent > Some(refused)) => {
-                    let saved = until.saturating_duration_since(Instant::now());
-                    let _ = CURRENT.try_with(|peer| peer.saved.set(Some(saved)));
+            // If the service named a time to wait, it knows best.
+            let early = refused.is_some_and(|wait| wait.is_zero());
+            peer.refused.set(early.then(Instant::now));
+            let sent = accepted.then(|| peer.sent.get());
+            peer.accepted.send_if_modified(|last| {
+                let later = sent > *last;
+                if later {
+                    *last = sent;
                 }
+                later
+            });
+        });
+    }
+    /// Wait `delay` before the SDK sends the current request again, or less, or
+    /// longer if it is the last time. `None` if it is none of these.
+    pub fn back_off(delay: Duration) -> Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>> {
+        let (until, accepted) = CURRENT
+            .try_with(|peer| {
+                let until = Instant::now() + delay;
+                // The SDK also sleeps for its timeouts, during an attempt. It was not
+                // refused then, and nothing is owed any more.
+                let refused = peer.refused.take();
+                if peer.retries.get() == 0 {
+                    return (until + peer.saved.take().unwrap_or_default(), None);
+                }
+                let refused = refused.filter(|_| peer.saved.get().is_none());
+                let accepted = refused.map(|refused| (refused, peer.accepted.subscribe()));
+                (until, accepted)
+            })
+            .ok()?;
+        Some(Box::pin(async move {
+            let sleep = tokio::time::sleep_until(until);
+            if let Some((refused, mut accepted)) = accepted {
+                tokio::select! {
+                    biased;
+                    () = sleep => {}
+                    Ok(_) = accepted.wait_for(|sent| *sent > Some(refused)) => {
+                        let saved = until.saturating_duration_since(Instant::now());
+                        let _ = CURRENT.try_with(|peer| peer.saved.set(Some(saved)));
+                    }
+                }
+            } else {
+                sleep.await;
             }
-        } else {
-            sleep.await;
-        }
-        let _ = CURRENT.try_with(|peer| peer.sent.set(Instant::now()));
+            let _ = CURRENT.try_with(|peer| peer.sent.set(Instant::now()));
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{attempted, back_off};
+    use super::super::back_off;
     use super::*;
     use futures_util::future::join_all;
 
@@ -128,6 +125,15 @@ mod tests {
     }
     fn request(at: f64, backoff: f64, takes: f64) -> Request {
         Request { at, backoff, takes }
+    }
+    fn accepted() {
+        Peers::attempted(true, None);
+    }
+    fn refused() {
+        Peers::attempted(false, Some(Duration::ZERO));
+    }
+    fn failed() {
+        Peers::attempted(false, None);
     }
     fn seconds(seconds: f64) -> Duration {
         Duration::from_secs_f64(seconds)
@@ -157,10 +163,10 @@ mod tests {
                     for sent in 1.. {
                         if accepts(place, since(start)) {
                             tokio::time::sleep(seconds(takes)).await;
-                            attempted(Some(200), Duration::ZERO);
+                            accepted();
                             return (since(start), sent);
                         }
-                        attempted(Some(503), seconds(wait));
+                        Peers::attempted(false, Some(seconds(wait)));
                         assert!(sent <= retries, "gave up at {}", since(start));
                         back_off(seconds(backoff)).await;
                     }
@@ -202,6 +208,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_wait_that_has_just_ended_is_not_an_early_try() {
+        // One is accepted as the backoffs of the others end. They are refused again,
+        // and go early once another one is accepted at four seconds.
+        let others = [request(1.0, 0.0, 1.0), request(3.0, 0.0, 1.0)];
+        let requests = [&others[..], &[request(0.0, 2.0, 1.0); 20]].concat();
+        let accepts = |place, at| place < 2 || at >= 3.5;
+        let done = send(10, &requests, 0.0, accepts).await;
+        assert!(done[2..].iter().all(|done| *done == (5.0, 3)), "{done:?}");
+    }
+
+    /// An attempt that failed for another reason has cost a retry as well.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_attempt_after_another_error_waits_out_its_backoff() {
+        let peers = Peers::new(2);
+        let start = Instant::now();
+        let other = async {
+            tokio::time::sleep(seconds(5.0)).await;
+            let call = async { accepted() };
+            peers.run(call).await;
+        };
+        let this = peers.run(async {
+            failed();
+            back_off(seconds(4.0)).await;
+            refused();
+            back_off(seconds(4.0)).await;
+            assert_eq!(since(start), 8.0);
+        });
+        tokio::join!(other, this);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_last_attempt_is_never_earlier_than_without_others() {
         let requests = [request(0.0, 5.0, 1.0), request(1.0, 0.0, 1.0)];
         // It waits for the end of its backoff, or goes again after two seconds, and
@@ -213,7 +250,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_service_that_names_the_time_to_wait_is_obeyed() {
+    async fn none_goes_early_if_the_service_named_a_time_to_wait() {
         let requests = [request(0.0, 5.0, 1.0), request(1.0, 0.0, 1.0)];
         let done = send(10, &requests, 3.0, |place, at| place > 0 || at >= 4.0).await;
         assert_eq!(done[0], (6.0, 2));
@@ -228,22 +265,20 @@ mod tests {
         let others = async {
             for _ in 0..20 {
                 tokio::time::sleep(seconds(1.0)).await;
-                peers
-                    .run(async { attempted(Some(200), Duration::ZERO) })
-                    .await;
+                peers.run(async { accepted() }).await;
             }
         };
         let this = peers.run(async {
-            attempted(Some(503), Duration::ZERO);
+            refused();
             back_off(seconds(0.5)).await;
             assert_eq!(since(start), 0.5);
             // A timeout for the next attempt, which fails for another reason.
             back_off(seconds(3.0)).await;
             assert_eq!(since(start), 3.5);
-            attempted(Some(500), Duration::ZERO);
+            failed();
             back_off(seconds(3.0)).await;
             assert_eq!(since(start), 6.5);
-            attempted(Some(503), Duration::ZERO);
+            refused();
             back_off(seconds(3.0)).await;
             assert_eq!(since(start), 7.0);
         });

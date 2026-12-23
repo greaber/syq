@@ -60,7 +60,7 @@ use apart::Apart;
 use early::Early;
 pub(super) use overdue::Attempt;
 use overdue::Overdue;
-use peers::Peers;
+pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use std::{
     collections::VecDeque,
@@ -236,10 +236,7 @@ pub(super) struct Tuning {
     tigris: bool,
     upload: bool,
     pub requests: Arc<Budget>,
-    /// The requests that create multipart uploads, list their parts, and complete
-    /// them. They take no slots.
-    pub creations: Peers,
-    pub part_listings: Peers,
+    /// The requests that complete the multipart uploads of files. They take no slots.
     pub completions: Peers,
     pub reads: crate::s3::read_recovery::Recovery,
     retained_upload_files: std::sync::OnceLock<UploadFiles>,
@@ -301,8 +298,6 @@ impl Tuning {
             // same starts for all providers.
             tigris: !options.route.is_server_copy() && options.is_tigris(),
             requests,
-            creations: Peers::new(options.retries),
-            part_listings: Peers::new(options.retries),
             completions: Peers::new(options.retries),
             object_parts: AtomicUsize::new(OBJECT_PARTS),
             upload_part: AtomicU64::new(UPLOAD_PART),
@@ -1087,15 +1082,12 @@ tokio::task_local! {
 /// Report the end of an attempt at the request being made: the status it was
 /// answered with, if it was, and how long the service asked to wait, if it did.
 /// HTTP 429 or 503 means that it refused the request for want of room.
-/// Requests that take no slot have no effect, except on their `Peers`, if they
-/// have any.
+/// Requests that take no slot, such as listings, have no effect.
 pub(super) fn attempted(status: Option<u16>, wait: Duration) {
-    let refused = matches!(status, Some(429 | 503));
-    let failed = status.is_none_or(super::outage::transient_status);
-    peers::attempted(refused, failed, wait);
     let _ = CURRENT.try_with(|turn| match status {
         Some(429 | 503) => turn.budget.refuse(turn, wait),
-        _ => {
+        status => {
+            let failed = status.is_none_or(super::outage::transient_status);
             let mut place = turn.place.lock().unwrap();
             place.accepted = !failed;
             place.retries = place.retries.saturating_sub(failed.into());
@@ -1116,11 +1108,12 @@ pub(super) fn back_off(delay: Duration) -> impl Future<Output = ()> + Send + Syn
     // The SDK also sleeps for its timeouts, during an attempt. Nothing is
     // owed any more then.
     let owed = turn.as_ref().filter(|_| !refused).map(|turn| turn.owed());
-    let peers = peers::back_off(delay + owed.unwrap_or_default());
+    let peers = Peers::back_off(delay);
     async move {
-        match turn {
-            Some(turn) if refused => turn.back_off(delay).await,
-            _ => peers.await,
+        match (turn, peers) {
+            (Some(turn), _) if refused => turn.back_off(delay).await,
+            (None, Some(peers)) => peers.await,
+            _ => tokio::time::sleep(delay + owed.unwrap_or_default()).await,
         }
     }
 }

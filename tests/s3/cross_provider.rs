@@ -35,25 +35,13 @@ struct State {
     aborted: Vec<String>,
     /// The bodies of CompleteMultipartUpload requests.
     completions: Vec<String>,
-    /// The requests for each step of a multipart upload.
-    steps: BTreeMap<Step, Asked>,
+    /// When the first of them arrived, the keys for which one was refused, and when
+    /// each was accepted.
+    first_completion: Option<std::time::Instant>,
+    refused_completions: BTreeSet<String>,
+    accepted_completions: BTreeMap<String, std::time::Instant>,
     /// Requests signed with another access key.
     foreign: Vec<String>,
-}
-
-/// What a request does about a whole multipart upload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Step {
-    Create,
-    List,
-    Complete,
-}
-/// When it was first asked for, the objects for which it was refused, and those for
-/// which it was accepted, and when.
-struct Asked {
-    first: std::time::Instant,
-    refused: BTreeSet<String>,
-    accepted: BTreeMap<String, std::time::Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,15 +54,6 @@ struct Request {
 }
 
 impl Request {
-    fn step(&self) -> Option<Step> {
-        let upload = self.query.contains_key("uploadId");
-        match self.method.as_str() {
-            "POST" if self.query.contains_key("uploads") => Some(Step::Create),
-            "POST" if upload => Some(Step::Complete),
-            "GET" if upload => Some(Step::List),
-            _ => None,
-        }
-    }
     fn reads_object(&self) -> bool {
         // The SDK names the operation in the query.
         let mut query = self.query.keys();
@@ -118,9 +97,8 @@ struct Faults {
     hold_create: Option<Arc<AtomicBool>>,
     /// CompleteMultipartUpload is throttled, asking for a long wait.
     throttle_completion: bool,
-    /// Requests for these steps of multipart uploads are refused for so long from
-    /// the first one on.
-    refuse_steps: BTreeMap<Step, Duration>,
+    /// CompleteMultipartUpload is refused for so long from the first one on.
+    refuse_completions_for: Option<Duration>,
     /// PutObject or CopyObject of this key fails with an error retries
     /// cannot fix.
     fail_put: Option<String>,
@@ -369,21 +347,17 @@ fn hold_continued_listing(faults: &Mutex<Faults>) {
     wait_for_release(released);
 }
 
-/// Whether to refuse a request for `step` of the upload of `key` now.
-fn refuses(step: Step, key: &str, state: &Mutex<State>, faults: &Mutex<Faults>) -> bool {
+/// Whether to refuse to complete the upload of `key` now.
+fn refuses_to_complete(key: &str, state: &Mutex<State>, faults: &Mutex<Faults>) -> bool {
     let now = std::time::Instant::now();
-    let refused_for = faults.lock().unwrap().refuse_steps.get(&step).copied();
+    let refused_for = faults.lock().unwrap().refuse_completions_for;
     let mut state = state.lock().unwrap();
-    let asked = state.steps.entry(step).or_insert(Asked {
-        first: now,
-        refused: BTreeSet::new(),
-        accepted: BTreeMap::new(),
-    });
-    let refuses = refused_for.is_some_and(|time| now < asked.first + time);
+    let first = *state.first_completion.get_or_insert(now);
+    let refuses = refused_for.is_some_and(|time| now < first + time);
     if refuses {
-        asked.refused.insert(key.to_owned());
+        state.refused_completions.insert(key.to_owned());
     } else {
-        asked.accepted.insert(key.to_owned(), now);
+        state.accepted_completions.insert(key.to_owned(), now);
     }
     refuses
 }
@@ -503,12 +477,7 @@ fn serve_store(
         );
         return;
     }
-    let step = request.step();
     state.lock().unwrap().log.push(request);
-    if step.is_some_and(|step| refuses(step, &key, state, faults)) {
-        let slow_down = b"<Error><Code>SlowDown</Code></Error>";
-        return reply(&mut socket, 503, &[], slow_down, false);
-    }
     if method == "PUT"
         && faults.lock().unwrap().require_content_md5
         && !headers.contains_key("content-md5")
@@ -1068,6 +1037,10 @@ fn serve_store(
                 b"<Error><Code>SlowDown</Code></Error>",
                 false,
             );
+        }
+        "POST" if query.contains_key("uploadId") && refuses_to_complete(&key, state, faults) => {
+            let slow_down = b"<Error><Code>SlowDown</Code></Error>";
+            reply(&mut socket, 503, &[], slow_down, false);
         }
         "POST" if query.contains_key("uploadId") => {
             let xml = String::from_utf8(body).unwrap();
@@ -2686,8 +2659,8 @@ fn a_failed_write_reports_the_kind_the_source_stored() {
     }
 }
 
-#[path = "cross_provider/refused_steps.rs"]
-mod refused_steps;
+#[path = "cross_provider/refused_completions.rs"]
+mod refused_completions;
 #[path = "cross_provider/resume.rs"]
 mod resume;
 

@@ -2024,8 +2024,6 @@ fn new_tuning(tigris: bool, upload: bool) -> Tuning {
         tigris,
         upload,
         requests: new_budget(None, None),
-        creations: Peers::new(0),
-        part_listings: Peers::new(0),
         completions: Peers::new(0),
         reads: crate::s3::read_recovery::Recovery::default(),
         retained_upload_files: Default::default(),

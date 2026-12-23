@@ -2983,15 +2983,16 @@ impl Engine {
         if let Some(old) = &previous {
             let mut marker = None;
             loop {
-                let list = self
+                let result = self
                     .client
                     .list_parts()
                     .bucket(&self.options.bucket)
                     .key(&source.key)
                     .upload_id(&old.upload_id)
                     .set_part_number_marker(marker.clone())
-                    .send();
-                match self.tuning.part_listings.run(list).await {
+                    .send()
+                    .await;
+                match result {
                     Ok(output) => {
                         for p in output.parts() {
                             if let (Some(number), Some(etag)) = (p.part_number(), p.e_tag()) {
@@ -3032,7 +3033,7 @@ impl Engine {
         let upload = if let Some(old) = previous {
             old
         } else {
-            let create = self
+            let output = self
                 .client
                 .create_multipart_upload()
                 .bucket(&self.options.bucket)
@@ -3043,11 +3044,7 @@ impl Engine {
                         .is_sha256()
                         .then_some(aws_sdk_s3::types::ChecksumAlgorithm::Sha256),
                 )
-                .send();
-            let output = self
-                .tuning
-                .creations
-                .run(create)
+                .send()
                 .await
                 .map_err(|e| client::request_error("S3 CreateMultipartUpload", e))
                 .context("create multipart upload")?;
