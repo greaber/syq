@@ -3488,9 +3488,9 @@ impl FsOps {
                 }
             }
             if let Some(end) = &end {
-                // What the file holds past its new end goes first.
+                // What the file holds in that unit goes first.
                 let cut = if inplace {
-                    shorten_in_place(&rooted, file.file(), **end)
+                    clear_end_in_place(&rooted, file.file(), **end)
                 } else {
                     shorten(file.file(), **end).map_err(Into::into)
                 };
@@ -3736,12 +3736,10 @@ impl FsOps {
             "incomplete in-place write to {}",
             target.label.display()
         );
-        // A write that ends inside a unit has cut the file there already. If
-        // none came, the old suffix would leave part of its unit behind.
+        // If the copy never wrote the new end, the cut would leave part of a
+        // unit of old contents.
         anyhow::ensure!(
-            !self.whole_unit_writes
-                || size.is_multiple_of(MIN_HASH_BLOCK_BYTES)
-                || current.len() < size,
+            !self.whole_unit_writes || end_is_clear(file, current.len(), size)?,
             "the new end of {} was not written",
             target.label.display()
         );

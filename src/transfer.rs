@@ -3934,7 +3934,7 @@ fn run_transfer(
             opts.write_size(opts.tuning.request_size(block, bwlimit.as_deref())),
             opts.adaptive_ranges(),
             opts.write_size(opts.tuning.streaming_request_size(block, bwlimit.as_deref())),
-            opts.tuning.pipeline_label(opts.same_host, opts.tuning.request_size(block, bwlimit.as_deref())), block,
+            opts.tuning.pipeline_label(opts.same_host, opts.write_size(opts.tuning.request_size(block, bwlimit.as_deref()))), block,
             opts.tuning.copy_path.unwrap_or_default(),
             opts.transfer_strategy.as_str(),
             if opts.transfer_strategy.reuse_destination_blocks(opts.same_host) { "on" } else { "off" },

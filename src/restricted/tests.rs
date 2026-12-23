@@ -16635,7 +16635,7 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
     }
 
     // A file updated in place holds no unit of both either, before it is
-    // finished: writing a new end cuts it there.
+    // finished. It keeps its length until then.
     {
         let almost = 2 * UNIT - 1;
         let (authority, mut ops, path) = fresh(true);
@@ -16646,7 +16646,9 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
             write(&path, true, UNIT, &vec![0; UNIT - 1]),
         )
         .unwrap();
-        assert_eq!(fs::read(&path).unwrap()[UNIT..], vec![0; UNIT - 1]);
+        let held = fs::read(&path).unwrap();
+        assert!(held[UNIT..2 * UNIT].iter().all(|byte| *byte == 0));
+        assert!(held[2 * UNIT..] == secret[2 * UNIT..]);
     }
 
     // A file updated in place ends in bytes the sender wrote.
@@ -16677,11 +16679,11 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
     }
 }
 
-/// An existing file updated in place is cut where its new end comes. Once it
-/// has another name, or its own leads elsewhere, the cut would take the old
-/// end from a file that the copy does not own.
+/// Where the new end of an existing file updated in place comes, the rest of
+/// its unit is cleared first. Once the file has another name, or its own leads
+/// elsewhere, those bytes are not the copy's to clear.
 #[test]
-fn an_in_place_update_cuts_no_file_that_has_another_name() {
+fn an_in_place_update_clears_nothing_of_a_file_that_has_another_name() {
     const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
     for renamed in [false, true] {
         for patched in [false, true] {
@@ -16762,6 +16764,53 @@ fn an_in_place_update_cuts_no_file_that_has_another_name() {
                 response
             };
             assert!(fs::read(&other).unwrap() == old, "{case}: {response:?}");
+        }
+    }
+}
+
+/// An in-place update that fails after its writes leaves the file as long as
+/// it was, also where the new end is inside a unit, so that a later copy does
+/// not take it for finished.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_in_place_update_keeps_the_old_length_at_a_restricted_receiver() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    for len in [2 * UNIT, 2 * UNIT + 100] {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let path = target.join("late-error");
+        fs::write(&path, vec![7; 5 * UNIT]).unwrap();
+        let mut authority = in_place_update_test_authority_for(&root, 100);
+        set_hash_block(&mut authority, UNIT as u64);
+        let mut ops = authority.test_ops();
+        for fails in [true, false] {
+            if fails {
+                std::env::set_var("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error");
+            } else {
+                std::env::remove_var("SYQ_TEST_FAIL_WRITER_CLOSE");
+            }
+            let blocks = len.div_ceil(UNIT);
+            let new = vec![1; len];
+            let mut patch = small_patch(&path, len as u64, UNIT as u64, vec![None; blocks], &new);
+            patch.update_in_place = true;
+            let mut request = Request::PatchSmallBatch(vec![patch]);
+            let settlement = authority.authorize(&mut request, false).unwrap();
+            let response = ops.handle(&request);
+            authority.settle(settlement, &response);
+            let proto::Response::PatchedBatch(outcome) = response else {
+                panic!("no patch outcome: {response:?}");
+            };
+            assert_eq!(outcome[0].is_err(), fails, "{len}: {outcome:?}");
+            let after = fs::read(&path).unwrap();
+            assert!(after[..len] == new, "{len}");
+            if fails {
+                assert_eq!(after.len(), 5 * UNIT, "{len}");
+                assert!(after[3 * UNIT..] == vec![7; 2 * UNIT], "{len}");
+            } else {
+                assert_eq!(after.len(), len);
+            }
         }
     }
 }

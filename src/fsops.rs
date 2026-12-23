@@ -79,25 +79,46 @@ fn reusable_len(old_len: u64, len: u64) -> u64 {
 /// Shorten a file with older contents to `len`, if it is longer. It is cut
 /// where a unit starts first, so that it never holds part of one of theirs.
 fn shorten(file: &File, len: u64) -> io::Result<()> {
-    let old_len = file.metadata()?.len();
-    if old_len > len {
-        file.set_len(unit_start(len))?;
+    let start = unit_start(len);
+    if file.metadata()?.len() > len {
+        if start < len {
+            file.set_len(start)?;
+        }
         file.set_len(len)?;
     }
     Ok(())
 }
 
-/// `shorten` for an existing file at `target` that is updated in place: only
-/// while its name leads to it, and is the only one it has. Another name would
-/// lose the old end too.
-fn shorten_in_place(target: &RootedTarget, file: &File, len: u64) -> Result<()> {
+/// Before new bytes end at `len`, inside a unit of the existing file at
+/// `target`, which is updated in place and goes on there: clear that unit in one
+/// write, so that it never holds old bytes beside new ones. The rest of the old
+/// end stays until the update is finished, which shows an unfinished one by its
+/// length. A file that has another name, or that its own no longer leads to,
+/// is not the copy's to clear.
+fn clear_end_in_place(target: &RootedTarget, file: &File, len: u64) -> Result<()> {
     let current = file.metadata()?;
-    if current.len() > len {
+    let start = unit_start(len);
+    if start < len && current.len() > len {
         require_only_name(target, &current)?;
-        shorten(file, len)
-            .with_context(|| format!("resize confined file {}", target.label.display()))?;
+        let end = current.len().min(start + MIN_HASH_BLOCK_BYTES);
+        file.write_all_at(&vec![0; (end - start) as usize], start)
+            .with_context(|| format!("write {} @{start}", target.label.display()))?;
     }
     Ok(())
+}
+
+/// Whether `clear_end_in_place` has run for an update of `file`, `old_len`
+/// bytes long, to `len`: nothing is left of the unit after that. A file that
+/// held zeros there shows no more of itself without them.
+fn end_is_clear(file: &File, old_len: u64, len: u64) -> io::Result<bool> {
+    let start = unit_start(len);
+    if start == len || old_len <= len {
+        return Ok(true);
+    }
+    let end = old_len.min(start + MIN_HASH_BLOCK_BYTES);
+    let mut rest = vec![0; (end - len) as usize];
+    file.read_exact_at(&mut rest, len)?;
+    Ok(rest.iter().all(|byte| *byte == 0))
 }
 
 /// Fail unless `target` names the file updated in place that has the metadata

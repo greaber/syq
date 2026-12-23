@@ -1424,8 +1424,8 @@ impl FsOps {
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
         if self.whole_unit_writes && patch.reuse.last().is_some_and(Option::is_none) {
-            // It carries the new end of a file that gets shorter.
-            shorten_in_place(target, file, patch.len)?;
+            // It carries the new end of the file.
+            clear_end_in_place(target, file, patch.len)?;
         }
         let written = write_new_blocks(file, patch, self.sparse, &target.label, |_off, _len| {
             #[cfg(debug_assertions)]
