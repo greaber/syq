@@ -658,7 +658,7 @@ fn a_pause_or_a_change_during_a_copy_teaches_the_right_count() {
 #[test]
 fn a_small_first_copy_does_not_slow_down_the_next_update() {
     // Small ones end soon after they went from a few workers to 16. Others start
-    // with almost as many, which is no trial. The last one pauses in its trial.
+    // with almost as many, which is no trial. The last two pause then.
     for (files, stalls, most) in [
         (150, vec![], 16),
         (300, vec![], 16),
@@ -667,6 +667,7 @@ fn a_small_first_copy_does_not_slow_down_the_next_update() {
         (1700, vec![], 32),
         (1900, vec![], 32),
         (500, vec![(100_000, 1_100_000)], 16),
+        (1500, vec![(100_000, 600_000)], 32),
     ] {
         let tmp = crate::test_support::tempdir().unwrap();
         let path = tmp.path().join("history.sqlite");
