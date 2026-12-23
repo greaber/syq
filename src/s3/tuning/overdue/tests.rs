@@ -319,8 +319,10 @@ async fn requests_stay_when_the_path_slows_down_for_all() {
             request.attempt.succeeded();
         }
         copy.run(0.5).await;
-        // Three have much more left than the others.
-        copy.left.store((7 * 40 + 3 * 100) * MIB, Relaxed);
+        // Three have much more left than the others. If they are the last ones, a
+        // download may try an idle connection.
+        let unsent = if upload { 0 } else { 100 };
+        copy.left.store((7 * 40 + 3 * 100 + unsent) * MIB, Relaxed);
         for (i, request) in copy.requests.iter_mut().enumerate() {
             request.speed = (5 + i as u64 % 2) * MIB;
         }
@@ -481,28 +483,35 @@ async fn a_slow_part_does_not_start_over_again_and_again() {
 /// so it soon stays where it is.
 #[tokio::test(start_paused = true)]
 async fn a_request_on_a_slow_path_does_not_go_again_and_again() {
-    let mut copy = Fixture::new(16, 16 * 64 * MIB);
-    for _ in 0..16 {
-        copy.send(false, 64 * MIB, 32 * MIB).await;
-    }
-    copy.run(1.75).await;
-    copy.requests.truncate(1);
-    copy.left.store(64 * MIB, Relaxed);
-    let last = copy.requests.pop().unwrap();
-    let (mut attempt, mut done, mut again) = (last.attempt, 56 * MIB, 0);
-    while done < 64 * MIB {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        attempt.moved((MIB / 100) as usize);
-        done += MIB / 100;
-        if attempt.is_overdue() {
-            again += 1;
-            drop(attempt);
-            last.permit.go_again().await;
-            attempt = last.permit.attempt(false, 64 * MIB, done);
+    // Those that finished may have left connections that are up to speed.
+    for idle in [false, true] {
+        let mut copy = Fixture::new(16, 16 * 64 * MIB);
+        for _ in 0..16 {
+            copy.send(false, 64 * MIB, 32 * MIB).await;
         }
+        copy.run(1.75).await;
+        for request in copy.requests.drain(1..) {
+            if idle {
+                request.attempt.succeeded();
+            }
+        }
+        copy.left.store(64 * MIB, Relaxed);
+        let last = copy.requests.pop().unwrap();
+        let (mut attempt, mut done, mut again) = (last.attempt, 56 * MIB, 0);
+        while done < 64 * MIB {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            attempt.moved((MIB / 100) as usize);
+            done += MIB / 100;
+            if attempt.is_overdue() {
+                again += 1;
+                drop(attempt);
+                last.permit.go_again().await;
+                attempt = last.permit.attempt(false, 64 * MIB, done);
+            }
+        }
+        // In 8 seconds. It waits twice as long before each time.
+        assert!((1..=6).contains(&again), "{idle}: {again}");
     }
-    // In 8 seconds. It waits twice as long before each time.
-    assert!((1..=5).contains(&again), "{again}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -598,6 +607,65 @@ async fn one_that_goes_again_does_not_make_the_limit_grow() {
     }
     slow.permit.go_again().await;
     assert_eq!(copy.budget.limit(), 15);
+}
+
+/// A new connection would come up to speed after 14 round trips, in which a
+/// request moves 2.24 MiB. By then four of these have made room for others.
+#[tokio::test(start_paused = true)]
+async fn the_limit_does_not_grow_if_the_last_requests_soon_have_a_slot() {
+    let mut copy = Fixture::new(16, 0);
+    for i in 0..16 {
+        copy.send(false, 8 * MIB, 0).await;
+        copy.requests[i].attempt.moved((i << 20) / 2);
+    }
+    let too_late = |unsent: u64, free| {
+        copy.left.store(16 * 8 * MIB + unsent, Relaxed);
+        let state = copy.budget.state.lock().unwrap();
+        let time = 1.0 / (8 * MIB) as f64;
+        copy.budget.too_late(&state.overdue, free, time)
+    };
+    assert!(too_late(0, 0) && too_late(4 * 8 * MIB, 0));
+    assert!(!too_late(4 * 8 * MIB + 1, 0) && !too_late(1000 * MIB, 0));
+    assert!(too_late(5 * 8 * MIB, 1));
+
+    for (unsent, limit) in [(0, 16), (16, 32)] {
+        let mut copy = Fixture::new(16, (32 + unsent) * 8 * MIB);
+        for _ in 0..16 {
+            copy.send(false, 8 * MIB, 8 * MIB).await;
+        }
+        copy.run(1.0).await;
+        for _ in 0..16 {
+            let mut request = copy.requests.remove(0);
+            drop(request.attempt);
+            copy.left.fetch_sub(8 * MIB, Relaxed);
+            request.permit.completed(8 * MIB);
+            drop(request.permit);
+            copy.send(false, 8 * MIB, 8 * MIB).await;
+        }
+        assert_eq!(copy.budget.limit(), limit, "{unsent}");
+    }
+}
+
+/// The last request of a copy crawls, while the connections of the others have
+/// nothing to do. It does not take long to see that it had better go on there.
+#[tokio::test(start_paused = true)]
+async fn the_last_slow_download_moves_to_an_idle_connection() {
+    for (upload, overdue) in [(false, vec![0]), (true, vec![])] {
+        let mut copy = Fixture::new(16, 16 * 8 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for _ in 0..15 {
+            copy.send(upload, 8 * MIB, 40 * MIB).await;
+        }
+        copy.run(0.19).await;
+        copy.send(upload, 8 * MIB, 4 * MIB).await;
+        copy.run(0.01).await;
+        for request in copy.requests.drain(..15) {
+            request.attempt.succeeded();
+        }
+        copy.left.store(8 * MIB, Relaxed);
+        copy.run(0.15).await;
+        assert_eq!(copy.overdue(), overdue, "{upload}");
+    }
 }
 
 /// A wait that is given up, as when the copy fails, leaves the count right.
