@@ -668,7 +668,8 @@ fn a_listing_out_of_order_forgets_how_far_the_copy_came() {
             second.text()
         );
         // The plan listed first looks at every key, the earliest too.
-        assert!(second.objects().contains("tree/a"), "{route:?}");
+        let asked = second.objects().contains("tree/a");
+        assert_eq!(asked, asked_again(route), "{route:?}");
         assert_eq!(runs.copied(), whole(), "{route:?}");
         assert_eq!(runs.databases(), 0, "{route:?}");
         runs.source.faults.lock().unwrap().first_listed_last = false;
