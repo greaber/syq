@@ -1483,6 +1483,11 @@ pub(crate) enum WireRequest<Data> {
     Apply {
         ops: Vec<Op>,
     },
+    /// `Apply` these, unless a file of a batch that came before them on this
+    /// connection could not be written. Answered with `NotApplied` then.
+    ApplyAfterFiles {
+        ops: Vec<Op>,
+    },
     /// Inspect an existing destination batch in one turn. Leaf stats are
     /// returned only when every directory is still a directory, so callers
     /// can preserve parent-before-child replacement.
@@ -2291,6 +2296,13 @@ impl Request {
         )
     }
 
+    pub(crate) fn writes_small_files(&self) -> bool {
+        matches!(
+            self,
+            Request::PutSmallBatch(_) | Request::PatchSmallBatch(_)
+        )
+    }
+
     /// Requests only a control connection may execute: they create or use
     /// session capabilities, select operator paths, or list directories.
     /// Shared by remote dispatch and the in-process adapter.
@@ -2298,6 +2310,7 @@ impl Request {
         matches!(
             self,
             Request::ConfigureTransferHashing(_)
+                | Request::ApplyAfterFiles { .. }
                 | Request::Scans { .. }
                 | Request::ScanRegistered { .. }
                 | Request::ReadTree(_)
@@ -2424,6 +2437,7 @@ pub(crate) enum WireResponse<Data> {
     Applied(Vec<ApplyResult>),
     /// `Applied` for small files on a network filesystem.
     AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
+    NotApplied,
     BasisKept(KeptFile),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
@@ -3038,7 +3052,9 @@ impl SizeHint for Request {
                     .sum::<usize>()
                     + 16
             }
-            Request::Apply { ops, .. } => ops.iter().map(Op::size_hint).sum::<usize>() + 16,
+            Request::Apply { ops } | Request::ApplyAfterFiles { ops } => {
+                ops.iter().map(Op::size_hint).sum::<usize>() + 16
+            }
             Request::NativeFind(options) => {
                 options.paths.iter().map(|p| p.len() + 16).sum::<usize>()
                     + options.ignore.iter().map(|l| l.len() + 8).sum::<usize>()
@@ -3096,6 +3112,18 @@ impl SizeHint for Request {
 }
 
 impl Response {
+    /// The reply to `Request::writes_small_files`, if none of them failed.
+    pub(crate) fn wrote_every_file(&self) -> bool {
+        match self {
+            Response::Applied(files) | Response::AppliedInTurns(files, _) => {
+                files.iter().all(Result::is_ok)
+            }
+            Response::PublishedBatch(files) => files.iter().all(Result::is_ok),
+            Response::PatchedBatch(files) => files.iter().all(Result::is_ok),
+            _ => false,
+        }
+    }
+
     /// An extra lookup or scan batch costs a round trip. Above the usual
     /// estimate, check the encoded length without allocating a frame.
     pub(crate) fn oversized_metadata(&self) -> io::Result<bool> {
