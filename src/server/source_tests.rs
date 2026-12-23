@@ -499,6 +499,65 @@ fn approved_source_control_and_worker_confine_reads_hashes_stats_and_mutation() 
     server.control.shutdown();
 }
 
+/// A batch of whole-file hashes answers for each file as a request of its own
+/// would: one the approval does not cover, or that grew past its limit, is
+/// refused without its hash, and the others are hashed.
+#[test]
+fn approved_source_hashes_only_the_approved_files_of_a_batch() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let approved = temporary.path().join("approved");
+    fs::create_dir(&approved).unwrap();
+    fs::write(approved.join("small"), b"approved").unwrap();
+    fs::write(approved.join("large"), vec![1; 2000]).unwrap();
+    fs::write(temporary.path().join("secret"), b"secret").unwrap();
+    let mut policy = source_policy(&approved);
+    policy.preview = true;
+    policy.limits.max_file_bytes = 1000;
+    let register = registration(&policy);
+    let mut server = SourceServer::new(policy);
+    let roots = server.register(register);
+    let root = roots[0].selection.clone();
+    let inside = |name: &[u8]| Some(root.join(name).unwrap());
+    let outside = RegisteredPath::new(root.root(), b"secret".to_vec()).unwrap();
+    let (mut worker, _) = server.worker(ConnectionRole::SourceWorker {
+        roots,
+        send_budget: None,
+    });
+    let files = [Some(outside), inside(b"small"), None, inside(b"large")];
+    let secret = temporary
+        .path()
+        .join("secret")
+        .as_os_str()
+        .as_bytes()
+        .to_vec();
+    let batch = Request::FileHashBatch(
+        files
+            .into_iter()
+            .map(|source| crate::proto::HashedFile {
+                path: secret.clone(),
+                source,
+            })
+            .collect(),
+    );
+    for channel in [&mut server.control, &mut worker] {
+        let response = channel.request(batch.clone());
+        let Response::FileHashBatch(hashes) = response else {
+            panic!("unexpected reply {response:?}");
+        };
+        let expected = crate::hashing::HashAlgorithm::Sha256.hash(b"approved");
+        assert!(
+            matches!(
+                hashes.as_slice(),
+                [Err(_), Ok((8, hash)), Err(_), Err(limit)]
+                    if *hash == expected && limit.message.contains("byte limit")
+            ),
+            "{hashes:?}"
+        );
+    }
+    worker.shutdown();
+    server.control.shutdown();
+}
+
 /// Grouped comparison of small files reads only registered files, only on
 /// workers, and counts every compared byte against the approved total.
 #[test]

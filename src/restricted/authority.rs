@@ -3716,6 +3716,14 @@ impl RestrictedAuthority {
                 }
                 self.check_observation_path(path)?;
             }
+            Request::FileHashBatch(files) => {
+                for file in files.iter() {
+                    if file.source.is_some() {
+                        bail!("source references are not valid on a restricted destination");
+                    }
+                    self.check_observation_path(&file.path)?;
+                }
+            }
             Request::HashBlocks {
                 path,
                 source,

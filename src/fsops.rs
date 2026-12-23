@@ -97,7 +97,6 @@ use syq_rooted::fs_caps;
 pub(crate) use syq_rooted::fs_traits::*;
 pub(crate) mod keep;
 mod leases;
-pub(crate) use leases::LEASE_MIN_BYTES;
 use syq_rooted::limits;
 pub(crate) mod lookups;
 mod operator;
@@ -2782,6 +2781,11 @@ impl FsOps {
             }
             Request::PatchBegin { patch, .. } => map(&mut patch.path)?,
             Request::HashExistingBatch { files, .. } => {
+                for file in files {
+                    map(&mut file.path)?;
+                }
+            }
+            Request::FileHashBatch(files) => {
                 for file in files {
                     map(&mut file.path)?;
                 }

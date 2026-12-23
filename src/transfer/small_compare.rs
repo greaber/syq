@@ -71,12 +71,6 @@
 //! decides whether the file is unchanged, and one that differs is copied
 //! whole on the per-file path; without either, the file is not compared,
 //! and its whole contents are sent in its group and written over it.
-//!
-//! A dry run compares files up to `PREVIEW_MAX_FILE` in the same groups, and
-//! ends each with the source's reply: it says whether the contents match and
-//! carries none of them, and nothing goes to the destination but the request
-//! for its hashes. A file this cannot decide, as one that changed since it
-//! was planned, is previewed on the per-file path.
 
 use super::*;
 use crate::proto::{COMPACT_PATCH_BYTES, PATCH_PIECE_BYTES};
@@ -192,13 +186,6 @@ const PATCH_MAX_FILE: u64 = crate::proto::MAX_PATCH_FILE_BYTES;
 // `COMPARE_GROUP_BYTES`, and a larger file, of at most `PATCH_MAX_FILE`,
 // makes a group of its own.
 const _: () = assert!(COMPARE_GROUP_BYTES <= crate::proto::MAX_READ_BYTES);
-/// Files up to this size are compared in groups by a dry run. The per-file
-/// path, which hashes both files at once, soon spends longer reading a larger
-/// one than on its single round trip. The receiver leases no file this small
-/// while it is compared, so a preview never holds up a program that writes
-/// one (`fsops::LEASE_MIN_BYTES`).
-const PREVIEW_MAX_FILE: u64 = (1 << 20) - 1;
-const _: () = assert!(PREVIEW_MAX_FILE < crate::fsops::LEASE_MIN_BYTES);
 /// Comparison block of the grouped path unless one is configured. A small
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
@@ -243,8 +230,6 @@ pub(super) enum Compared {
     /// A new file has no comparison basis to refresh. A failed
     /// publication must be reported, even if a later stream disconnects.
     PublishFailed(WireError),
-    /// A dry run learned whether the destination holds the contents.
-    Previewed { contents_match: bool },
     /// Completed or failed when the receiver's final reply arrived.
     Completed,
     /// Its patch was left for any worker to stream, and the worker that
@@ -404,16 +389,15 @@ impl Worker {
     }
 
     /// Whether the grouped comparison hashes `job`'s destination: always for
-    /// a file it replaces, in a dry run, and for one `--in-place=update`
-    /// writes in place when the per-file path would compare it, with block
-    /// reuse or with `--compare hash` at the same size. Another such file is
-    /// sent whole, in its group, and written over.
+    /// a file it replaces, and for one `--in-place=update` writes in place
+    /// when the per-file path would compare it, with block reuse or with
+    /// `--compare hash` at the same size. Another such file is sent whole, in its
+    /// group, and written over.
     fn hashes_destination(&self, job: &WorkerJob) -> bool {
         let Some(existing) = job.dst_entry.as_deref() else {
             return false;
         };
         !job.inplace
-            || self.opts.dry_run
             || self.opts.reuses_blocks()
             || (self.opts.checksum && existing.size() == job.entry.size)
     }
@@ -429,15 +413,13 @@ impl Worker {
             && !(self.opts.restricted_receiver && self.opts.inplace)
     }
 
-    /// A dry run never asks for contents. With whole-file copies a changed
-    /// file must be sent in full. An approved source can compare and send it
-    /// in one charged request when the whole file is one block. Larger files
-    /// use hashes first.
+    /// With whole-file copies a changed file must be sent in full. An
+    /// approved source can compare and send it in one charged request
+    /// when the whole file is one block. Larger files use hashes first.
     fn compare_only(&self, job: &WorkerJob) -> bool {
-        self.opts.dry_run
-            || (!self.opts.reuses_blocks()
-                && self.hashes_destination(job)
-                && !(self.opts.restricted_source && job.entry.size <= self.patch_block()))
+        !self.opts.reuses_blocks()
+            && self.hashes_destination(job)
+            && !(self.opts.restricted_source && job.entry.size <= self.patch_block())
     }
 
     /// An approved source charges the entire grouped comparison, even
@@ -473,12 +455,7 @@ impl Worker {
         } else {
             COMPARE_GROUP_BYTES
         };
-        let file = if self.opts.dry_run {
-            PREVIEW_MAX_FILE
-        } else {
-            PATCH_MAX_FILE
-        };
-        (file, group)
+        (PATCH_MAX_FILE, group)
     }
 
     /// Claim files near `idx` whose destinations can be compared, and
@@ -834,9 +811,6 @@ impl Worker {
                 )?;
                 if let Stage::Patch = stage {
                     writes.acknowledged(groups[group].inline_bytes);
-                }
-                // A dry run's groups end with the source's reply.
-                if next.is_none() {
                     let files = groups[group].files.iter().copied();
                     self.complete_settled(batch, files, &mut outcomes)?;
                 }
@@ -944,8 +918,7 @@ impl Worker {
                 | Compared::Published { .. }
                 | Compared::UpdateFailed(_)
                 | Compared::PublishFailed(_)
-                | Compared::KeepFailed(_)
-                | Compared::Previewed { .. },
+                | Compared::KeepFailed(_),
             ) = outcomes[i]
             {
                 let outcome = outcomes[i].replace(Compared::Completed);
@@ -1530,7 +1503,7 @@ impl Worker {
                     Err(_) => Vec::new(),
                 };
                 for &i in &group.files {
-                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() || self.opts.dry_run {
+                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() {
                         Compared::ComparePerFile
                     } else {
                         Compared::Differs
@@ -1570,11 +1543,6 @@ impl Worker {
                                 compared_in: compare_batch,
                             });
                         }
-                        continue;
-                    }
-                    // A dry run compares again, on its own, a file that is
-                    // not the one it planned for.
-                    if self.opts.dry_run && basis.is_none_or(|basis| basis.len != job.entry.size) {
                         continue;
                     }
                     // A comparison that sends no payload only decides
@@ -1668,19 +1636,7 @@ impl Worker {
                         continue;
                     };
                     if source_changed(&job.entry, source.as_ref()) {
-                        if !self.opts.dry_run {
-                            outcomes[i] = Some(Compared::SourceChanged(source));
-                        }
-                        continue;
-                    }
-                    if self.opts.dry_run {
-                        // The comparison stops at the first difference.
-                        let contents_match = !matching.contains(&false);
-                        if !contents_match
-                            || matching.len() as u64 == job.entry.size.div_ceil(block)
-                        {
-                            outcomes[i] = Some(Compared::Previewed { contents_match });
-                        }
+                        outcomes[i] = Some(Compared::SourceChanged(source));
                         continue;
                     }
                     // The source sends none of a file of which more differs
@@ -1904,12 +1860,6 @@ impl Worker {
             }
             Compared::UpdateFailed(error) => {
                 self.record_file_failure(idx, &ChangeFailed::replying("update in place", error));
-                Ok(())
-            }
-            Compared::Previewed { contents_match } => {
-                if let Err(error) = self.report_preview(idx, &job, contents_match, false) {
-                    self.record_file_failure(idx, &error);
-                }
                 Ok(())
             }
             Compared::SourceChanged(_)

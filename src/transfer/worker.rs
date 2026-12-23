@@ -669,6 +669,8 @@ impl Worker {
                 let _copying = progress.copying_interval();
                 if self.snapshot_candidate(idx) {
                     self.snapshot_batch(idx)?;
+                } else if self.previews_in_group(idx) {
+                    self.preview_batch(idx)?;
                 } else if self.look_ahead_hash(idx) {
                     self.compare_whole_files(idx)?;
                 } else if self.compare_candidate(idx) {
@@ -979,10 +981,8 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        if self.opts.dry_run {
-            return self.previews_in_group(j, jobs.destination(idx));
-        }
         !self.opts.snapshots.enabled() && !j.compared
+            && !self.opts.dry_run
             && j.attempt == 0
             && !self.opts.has_expected_for(j)
             && !self.opts.tuning.force_ranges()
@@ -1009,25 +1009,6 @@ impl Worker {
                 // comparing first. On the same host without block reuse,
                 // the per-file path copies it in the kernel.
                 (j.inplace || self.compares_first(j, existing)) && !self.probes_per_file()
-            })
-    }
-
-    /// Whether a dry run compares a file in a group (`small_compare`), which
-    /// then only reports whether its contents match. `preview_file` settles
-    /// every other file: one that needs no comparison, or, with a round trip
-    /// of its own, one that is large, could not be compared in its group, or
-    /// comes from an approved source, whose previews serve only the hashes
-    /// of whole files. On the same host a round trip costs nothing, and that
-    /// path hashes both files at once.
-    fn previews_in_group(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
-        !self.opts.same_host
-            && !self.opts.restricted_source
-            && !job.compare_per_file
-            && !(self.opts.hardlinks && job.entry.nlink > 1)
-            && !self.opts.tuning.force_ranges()
-            && job.entry.size <= self.compare_group_limits().0
-            && existing.is_some_and(|existing| {
-                existing.kind() == Kind::File && existing.size() == job.entry.size
             })
     }
 

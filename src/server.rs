@@ -1446,7 +1446,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             }
             // Whole-file hashing authorizes and checks each chunk in its
             // dedicated executor below, including standalone callers.
-            if !matches!(req, Request::FileHash { .. }) {
+            if !matches!(req, Request::FileHash { .. } | Request::FileHashBatch(_)) {
                 if let Err(error) = source.authorize(&req) {
                     w.write_msg(&Response::Err(format!("{error:#}")))?;
                     continue;
@@ -2020,10 +2020,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&response)?;
             }
             mut other => {
-                let resp = if let Some(source) = source_permit
-                    .as_ref()
-                    .filter(|_| matches!(other, Request::FileHash { .. }))
-                {
+                let resp = if let Some(source) = source_permit.as_ref().filter(|_| {
+                    matches!(other, Request::FileHash { .. } | Request::FileHashBatch(_))
+                }) {
                     match source.file_hash(&mut ops, &other) {
                         Ok(response) => response,
                         Err(error) => Response::Err(format!("{error:#}")),

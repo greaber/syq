@@ -5249,12 +5249,11 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
     }
 }
 
-/// A dry run compares small files in groups that carry no contents and ask
-/// the destination for nothing but hashes. It previews on its own each file
-/// a group could not decide: one that changed since the scan, on either
-/// side, one the destination could not hash, and one too large to group.
+/// A dry run compares small files in groups for which each side hashes its
+/// own files and learns nothing of the other's. It previews on its own each
+/// file a side could not hash, and one too large to group.
 #[test]
-fn dry_run_compares_small_files_in_groups_that_only_read() {
+fn dry_run_compares_small_files_in_groups_that_only_hash() {
     use std::os::unix::fs::MetadataExt;
     for (src_remote, refuse_groups, protect) in [
         (false, false, false),
@@ -5270,7 +5269,7 @@ fn dry_run_compares_small_files_in_groups_that_only_read() {
         let small = vec![7; 100 << 10];
         let mut edited = small.clone();
         edited[90 << 10] = 8;
-        let large = vec![7; 1 << 20];
+        let large = vec![7; (4 << 20) + 1];
         let grown = [small.as_slice(), b"more"].concat();
         for (name, source, destination) in [
             ("same", &small, &small),
@@ -5279,6 +5278,7 @@ fn dry_run_compares_small_files_in_groups_that_only_read() {
             ("replaced", &small, &small),
             ("touched-source", &small, &small),
             ("grown-destination", &small, &grown),
+            ("gone", &small, &small),
             ("large", &large, &large),
         ] {
             let path = temp.path().join(name);
@@ -5302,6 +5302,7 @@ fn dry_run_compares_small_files_in_groups_that_only_read() {
             job.replace = name == "replaced";
             sched.push_file(job);
         }
+        std::fs::remove_file(target.join("gone")).unwrap();
         sched.scan_done();
         let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
         worker.fast_batch_files = 128;
@@ -5312,42 +5313,36 @@ fn dry_run_compares_small_files_in_groups_that_only_read() {
         opts.src_remote = src_remote;
         opts.dst_remote = !src_remote;
         opts.block = 4 << 20;
-        let asked = |request: &Request| match request {
-            Request::HashExistingBatch { files, .. } => {
-                assert!(files.iter().all(|file| file.len < 1 << 20));
+        // What each side is asked: only the hashes of its own files.
+        let asked = |request: &Request, root: &[u8]| match request {
+            Request::FileHashBatch(files) => {
+                assert!(files.iter().all(|file| file.path.starts_with(root)));
                 format!("group {}", files.len())
             }
-            Request::ReadDifferingBatch { reads, .. }
-            | Request::ReadCompactDifferingBatch { reads, .. } => {
-                assert!(reads.iter().all(|read| read.compare_only));
-                format!("group {}", reads.len())
-            }
             Request::FileHash { path, .. } => {
+                assert!(path.starts_with(root));
                 let name = path.rsplit(|&byte| byte == b'/').next().unwrap();
                 String::from_utf8(name.to_vec()).unwrap()
             }
             other => panic!("a dry run asked for {other:?}"),
         };
+        let roots = [temp.path(), &target].map(|root| root.as_os_str().as_bytes().to_vec());
+        let [source_root, target_root] = roots;
         let requests: [Arc<Mutex<Vec<String>>>; 2] = Default::default();
         let mut source = crate::fsops::FsOps::new();
         let seen = requests[0].clone();
         worker.src = Box::new(AnsweringConn {
             answer: move |mut request| {
-                seen.lock().unwrap().push(asked(&request));
+                seen.lock().unwrap().push(asked(&request, &source_root));
                 // Read by path, as no source roots are registered.
                 match &mut request {
-                    Request::ReadDifferingBatch { reads, .. }
-                    | Request::ReadCompactDifferingBatch { reads, .. } => {
-                        reads.iter_mut().for_each(|read| read.source = None);
+                    Request::FileHashBatch(files) => {
+                        files.iter_mut().for_each(|file| file.source = None);
                     }
                     Request::FileHash { source, .. } => *source = None,
                     _ => {}
                 }
-                let reply = source.handle(&request);
-                if let Response::DifferingBlocks(files) = &reply {
-                    assert!(files.iter().flatten().all(|file| file.data.is_empty()));
-                }
-                reply
+                source.handle(&request)
             },
             replies: Default::default(),
         });
@@ -5355,19 +5350,19 @@ fn dry_run_compares_small_files_in_groups_that_only_read() {
         let seen = requests[1].clone();
         worker.dst = Box::new(AnsweringConn {
             answer: move |request| {
-                seen.lock().unwrap().push(asked(&request));
-                if refuse_groups && matches!(request, Request::HashExistingBatch { .. }) {
+                seen.lock().unwrap().push(asked(&request, &target_root));
+                if refuse_groups && matches!(request, Request::FileHashBatch(_)) {
                     return Response::Err("injected hash failure".into());
                 }
                 receiver.handle(&request)
             },
             replies: Default::default(),
         });
-        worker.progress.files_total.store(7, Relaxed);
+        worker.progress.files_total.store(8, Relaxed);
         worker
             .progress
             .bytes_total
-            .store((5 * (100 << 10)) + (1 << 20), Relaxed);
+            .store(6 * (100 << 10) + large.len() as u64, Relaxed);
         loop {
             match sched.next() {
                 Item::Exit => break,
@@ -5385,6 +5380,7 @@ fn dry_run_compares_small_files_in_groups_that_only_read() {
             &[
                 "edited",
                 "empty",
+                "gone",
                 "grown-destination",
                 "large",
                 "replaced",
@@ -5392,26 +5388,26 @@ fn dry_run_compares_small_files_in_groups_that_only_read() {
                 "touched-source",
             ]
         } else {
-            &["grown-destination", "large", "touched-source"]
+            &["gone", "large"]
         };
         for side in [0, 1] {
             assert_eq!(per_file(side), expected, "{case}");
         }
-        assert!(
-            requests[1].lock().unwrap().contains(&"group 6".to_string()),
-            "{case}: {requests:?}"
-        );
-        // The edited and the grown file differ, and the receiver would not
-        // keep the replaced one. The policy reports only the first two.
+        for side in &requests {
+            assert!(side.lock().unwrap().contains(&"group 7".to_string()));
+        }
+        // The edited and the grown file differ, the receiver would not keep
+        // the replaced one, and one cannot be compared at all. The policy
+        // reports the first two.
         let progress = &worker.progress;
-        let (copied, conflicts) = if protect { (1, 2) } else { (3, 0) };
+        let (copied, errors) = if protect { (1, 3) } else { (3, 1) };
         assert_eq!(progress.files_done.load(Relaxed), copied, "{case}");
-        assert_eq!(progress.errors.load(Relaxed), conflicts, "{case}");
+        assert_eq!(progress.errors.load(Relaxed), errors, "{case}");
         assert_eq!(progress.files_unchanged.load(Relaxed), 4, "{case}");
         assert_eq!(progress.hash_matches.load(Relaxed), 4, "{case}");
         assert_eq!(
             progress.bytes_unchanged.load(Relaxed),
-            2 * (100 << 10) + (1 << 20),
+            2 * (100 << 10) + large.len() as u64,
             "{case}"
         );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 7, "{case}");
