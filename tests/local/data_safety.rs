@@ -225,17 +225,35 @@ type MountedCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
 /// mount in one, except on GitHub, whose workflows allow it.
 #[cfg(target_os = "linux")]
 pub(super) fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
-    run_with_mounts(t, mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat())
+    let command = [&[env!("CARGO_BIN_EXE_syq")], args].concat();
+    with_mounts(t, &["--map-root-user"], mounts, &command)
 }
 
-/// The same with any command, which may change the mounts.
+/// `syq_with_mounts` as this account and without its rights in the namespace,
+/// so that it cannot read everything.
 #[cfg(target_os = "linux")]
-fn run_with_mounts(t: &Tmp, mounts: &[(&str, &str)], command: &[&str]) -> Option<Output> {
+fn plain_syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
+    if unsafe { libc::geteuid() } == 0 {
+        return None; // no directory is closed to root
+    }
+    let command = ["setpriv", "--inh-caps=-all", "--bounding-set=-all"];
+    let command = [&command[..], &[env!("CARGO_BIN_EXE_syq")], args].concat();
+    with_mounts(t, &["--map-current-user", "--keep-caps"], mounts, &command)
+}
+
+#[cfg(target_os = "linux")]
+fn with_mounts(
+    t: &Tmp,
+    user: &[&str],
+    mounts: &[(&str, &str)],
+    command: &[&str],
+) -> Option<Output> {
     let run = |mounts: &[(&str, &str)], command: &[&str]| {
         let mut unshare = Command::new("unshare");
         unshare
-            .args(["--user", "--map-root-user", "--mount"])
-            .args(["--propagation", "private", "sh", "-euc"])
+            .arg("--user")
+            .args(user)
+            .args(["--mount", "--propagation", "private", "sh", "-euc"])
             .arg("while [ \"$1\" != -- ]; do mount --bind \"$1\" \"$2\"; shift 2; done; shift; exec \"$@\"")
             .arg("sh");
         for (directory, place) in mounts {
@@ -367,6 +385,109 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
             assert!(t.path("dst/empty").is_dir(), "{mounts:?} {args:?}");
             assert_eq!(read(&t.path("dst/extra")), b"extra", "{mounts:?} {args:?}");
         }
+    }
+}
+
+/// Several directories are searched together for what to prune. If that fails in
+/// one, what was found in those before it still counts: the copy must not go on
+/// and overwrite a source.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_source_is_noticed_even_if_a_later_directory_cannot_be_searched() {
+    let t = Tmp::new();
+    let sources = [
+        "src/one/sub/file",
+        "src/two/inner/file",
+        "src/two/inner/only",
+    ];
+    for path in sources {
+        write(&t.path(path), path.as_bytes());
+    }
+    fs::create_dir_all(t.path("dst/one/sub")).unwrap();
+    let closed = t.path("dst/two/closed");
+    write(&closed, b"extra");
+    let path = std::ffi::CString::new(t.s("dst/two/closed")).unwrap();
+    // Where there are no such attributes nothing fails, and the rest holds.
+    unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"user.k".as_ptr(),
+            c"v".as_ptr().cast(),
+            1,
+            0,
+        )
+    };
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let args = [
+        "cp",
+        "--prune-before",
+        "--copy-metadata=xattrs",
+        "src/one",
+        "src/two",
+        "--into",
+        "dst",
+    ];
+    let mounts = [("src/two/inner", "dst/one/sub")];
+    let Some(out) = plain_syq_with_mounts(&t, &mounts, &args) else {
+        return;
+    };
+    assert_refused_for_a_mounted_source(&t, &out, "dst/one/sub", &sources);
+}
+
+/// Entering a directory without permissions changes them. If the same directory
+/// is mounted at a later place too, what was found there before does not hold any
+/// more, and must not keep the rest of that place from being judged.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_source_is_noticed_beside_a_directory_that_was_entered_elsewhere() {
+    let t = Tmp::new();
+    let sources = [
+        "src/a/file",
+        "src/b/sub/file",
+        "src/c/inner/file",
+        "src/c/inner/only",
+    ];
+    for path in sources {
+        write(&t.path(path), path.as_bytes());
+    }
+    write(&t.path("dst/a/closed/old"), b"extra");
+    for path in ["dst/b/sub", "dst/b/closed", "dst/c"] {
+        fs::create_dir_all(t.path(path)).unwrap();
+    }
+    let closed = t.path("dst/a/closed");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let args = [
+        "cp",
+        "--prune-before",
+        "--widen-dirs=all",
+        "src/a",
+        "src/b",
+        "src/c",
+        "--into",
+        "dst",
+    ];
+    let mounts = [
+        ("dst/a/closed", "dst/b/closed"),
+        ("src/c/inner", "dst/b/sub"),
+    ];
+    let out = plain_syq_with_mounts(&t, &mounts, &args);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(out) = out else {
+        return;
+    };
+    assert_refused_for_a_mounted_source(&t, &out, "dst/b/sub", &sources);
+    assert!(t.path("dst/a/closed/old").exists());
+}
+
+/// The copy ended before it wrote anything, because the destination shows one
+/// of its `sources` at `shown`.
+#[cfg(target_os = "linux")]
+fn assert_refused_for_a_mounted_source(t: &Tmp, out: &Output, shown: &str, sources: &[&str]) {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let message = format!("the copy also reads from {shown:?}");
+    assert!(stderr_of(out).contains(&message), "{out:?}");
+    for path in sources {
+        assert_eq!(read(&t.path(path)), path.as_bytes(), "{path}");
     }
 }
 
@@ -2929,7 +3050,12 @@ fn a_move_keeps_a_file_that_a_mount_covered_while_it_copied() {
         wait $!
     "#;
     let command = ["sh", "-euc", script, "sh", env!("CARGO_BIN_EXE_syq")];
-    let Some(output) = run_with_mounts(&t, &[("mounted", "tree/file")], &command) else {
+    let Some(output) = with_mounts(
+        &t,
+        &["--map-root-user"],
+        &[("mounted", "tree/file")],
+        &command,
+    ) else {
         return;
     };
     assert_output_ok(&output);
