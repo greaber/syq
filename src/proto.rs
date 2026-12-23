@@ -1831,6 +1831,9 @@ pub struct SnapshotLookup {
     pub plan: SnapshotPlan,
     /// Coordinate aliases across local workers before holding a donor.
     pub reserved: Option<(u64, u64)>,
+    /// Donors reserved for this file before, whose contents were not the
+    /// source's.
+    pub ruled_out: Vec<(u64, u64)>,
 }
 
 impl SnapshotLookup {

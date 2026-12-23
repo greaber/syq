@@ -13077,12 +13077,16 @@ fn snapshot_pull_tries_the_next_directory_when_a_reserved_file_has_other_content
     let mut asked = Vec::new();
     answer_instead(&dst, move |request| match request {
         Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
-            asked.push(file.reserved);
-            match asked[..] {
-                [None] => SnapshotReply::Shared((1, 7)),
-                [_, Some((1, 7))] => SnapshotReply::Shared((1, 8)),
-                [.., Some((1, 8))] => SnapshotReply::Ready { partials: false },
-                ref other => panic!("unexpected lookups {other:?}"),
+            asked.push((file.reserved, file.ruled_out.clone()));
+            match &asked[..] {
+                [(None, ruled_out)] if ruled_out.is_empty() => SnapshotReply::Shared((1, 7)),
+                [_, (Some((1, 7)), ruled_out)] if ruled_out.is_empty() => {
+                    SnapshotReply::Shared((1, 8))
+                }
+                [.., (Some((1, 8)), ruled_out)] if ruled_out[..] == [(1, 7)] => {
+                    SnapshotReply::Ready { partials: false }
+                }
+                other => panic!("unexpected lookups {other:?}"),
             }
         })),
         _ => None,

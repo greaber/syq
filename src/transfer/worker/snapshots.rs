@@ -32,6 +32,8 @@ struct Claimed {
     probe: Probe,
     /// Earlier copies may have left partials of it.
     partials: bool,
+    /// Snapshot files whose contents were not the source's.
+    ruled_out: Vec<(u64, u64)>,
     /// The source's hash, where a link needs equal contents.
     hash: Option<Digest>,
 }
@@ -109,6 +111,7 @@ impl Worker {
                 idx,
                 probe: Probe::Lookup,
                 partials: false,
+                ruled_out: Vec::new(),
                 hash: None,
             })
             .collect();
@@ -250,6 +253,7 @@ impl Worker {
                     path: job.dst(),
                     plan,
                     reserved: *reserved,
+                    ruled_out: file.ruled_out.clone(),
                 };
                 // The reply can name every file in an error.
                 bytes = bytes
@@ -280,9 +284,14 @@ impl Worker {
                         Probe::Copy
                     }
                     Ok(SnapshotReply::NeedsHash) if file.hash.is_none() => Probe::NeedsHash,
-                    // Another than the one reserved, once that one turned out
-                    // to have other contents.
-                    Ok(SnapshotReply::Shared(key)) if reserved != Some(key) => Probe::Shared(key),
+                    // Another than the one reserved, which turned out to have
+                    // other contents.
+                    Ok(SnapshotReply::Shared(key))
+                        if reserved != Some(key) && !file.ruled_out.contains(&key) =>
+                    {
+                        file.ruled_out.extend(reserved);
+                        Probe::Shared(key)
+                    }
                     // Its turn comes once the files held now are linked.
                     Ok(SnapshotReply::Full) if ready => {
                         full = true;

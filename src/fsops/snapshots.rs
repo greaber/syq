@@ -195,7 +195,7 @@ enum Turn {
     /// The worker holds this file reserved.
     Reserved((u64, u64)),
     /// It did, but the contents were not the source's. Go on to the next.
-    Rejected,
+    Rejected((u64, u64)),
 }
 
 /// What a same-name snapshot file offers.
@@ -284,7 +284,7 @@ impl FsOps {
         path: &[u8],
         plan: &SnapshotPlan,
         ahead: bool,
-        reserved: Option<(u64, u64)>,
+        (reserved, ruled_out): (Option<(u64, u64)>, &[(u64, u64)]),
     ) -> Result<SnapshotReply> {
         let snapshots = SNAPSHOTS
             .get()
@@ -328,6 +328,14 @@ impl FsOps {
             let Some(mut file) = open_donor(root, &lookup) else {
                 continue;
             };
+            // Directories often hold the same file.
+            if !ruled_out.is_empty()
+                && file
+                    .metadata()
+                    .is_ok_and(|m| ruled_out.contains(&(m.dev(), m.ino())))
+            {
+                continue;
+            }
             if self.owned.is_none() {
                 match self.match_snapshot(
                     root,
@@ -439,9 +447,12 @@ impl FsOps {
             Turn::Discover(links) if before.nlink >= links => {
                 return Ok(Some(Candidate::Shared(identity)));
             }
-            Turn::Rejected => return Ok(Some(Candidate::Shared(identity))),
-            // Another file, at a name that changed since or in a directory
-            // already ruled out. Never link it in place of the reserved one.
+            Turn::Rejected(rejected) if rejected != identity => {
+                return Ok(Some(Candidate::Shared(identity)));
+            }
+            Turn::Rejected(_) => return Ok(None),
+            // The name changed since. Never link another file in place of
+            // the reserved one.
             Turn::Reserved(reserved) if reserved != identity => return Ok(None),
             _ => {}
         }
@@ -454,7 +465,7 @@ impl FsOps {
             crate::inode_metadata::prepare_read(file, self.inode_preservation.open_noatime);
             if hash.verify_reader(file).is_err() {
                 if let Turn::Reserved(_) = *turn {
-                    *turn = Turn::Rejected;
+                    *turn = Turn::Rejected(identity);
                 }
                 return Ok(None);
             }

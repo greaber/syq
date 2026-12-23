@@ -4329,11 +4329,12 @@ impl FsOps {
                 refused,
             }),
             Request::TrySnapshot { path, plan } => self
-                .try_snapshot(path, plan, false, None)
+                .try_snapshot(path, plan, false, (None, &[]))
                 .map(Response::Snapshot),
             Request::TrySnapshots { files, .. } => {
                 Ok(Response::Snapshots(per_file(files, |file| {
-                    self.try_snapshot(&file.path, &file.plan, true, file.reserved)
+                    let reservation = (file.reserved, &file.ruled_out[..]);
+                    self.try_snapshot(&file.path, &file.plan, true, reservation)
                 })))
             }
             Request::PublishSnapshots(links) => Ok(Response::Snapshots(per_file(links, |link| {

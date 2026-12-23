@@ -393,32 +393,40 @@ fn snapshot_pull_checks_sources_in_groups_over_ssh_and_tcp() {
 #[test]
 fn snapshot_pull_compares_the_contents_of_each_snapshot_file_once() {
     let tree = Tmp::new();
-    for name in [
-        "one-name", "alias-1", "alias-2", "wrong", "second", "neither",
-    ] {
+    let names = [
+        "one-name", "alias-1", "alias-2", "wrong", "second", "neither", "repeated", "third",
+    ];
+    for name in names {
         fixture(&tree, &format!("src/{name}"), b"good");
     }
     for name in ["one-name", "alias-1"] {
-        fixture(&tree, &format!("old/{name}"), b"good");
+        fixture(&tree, &format!("new/{name}"), b"good");
     }
-    fs::hard_link(tree.path("old/alias-1"), tree.path("old/alias-2")).unwrap();
+    fs::hard_link(tree.path("new/alias-1"), tree.path("new/alias-2")).unwrap();
     // The size and time match, but not the contents. One has other names.
-    for name in ["wrong", "second", "neither"] {
-        fixture(&tree, &format!("old/{name}"), b"evil");
+    for name in ["wrong", "second", "neither", "repeated", "third"] {
+        fixture(&tree, &format!("new/{name}"), b"evil");
     }
-    fs::hard_link(tree.path("old/wrong"), tree.path("old/wrong-2")).unwrap();
-    fixture(&tree, "older/second", b"good");
-    fixture(&tree, "older/neither", b"evil");
-    let linked = [
-        ("one-name", "old/one-name"),
-        ("alias-1", "old/alias-1"),
-        ("alias-2", "old/alias-1"),
-    ];
-    for older in [false, true] {
-        let (dst, reads) = (format!("dst-{older}"), tree.path(&format!("reads-{older}")));
-        let mut command = ssh_pull_command(&tree, "--link-dest=old");
-        if older {
-            command.arg("--link-dest=older");
+    fs::hard_link(tree.path("new/wrong"), tree.path("new/wrong-2")).unwrap();
+    // Older snapshots have the right contents, or other wrong ones, or the
+    // same wrong file again.
+    fixture(&tree, "old/second", b"good");
+    for name in ["neither", "repeated", "third"] {
+        fixture(&tree, &format!("old/{name}"), b"bad!");
+    }
+    for name in ["repeated", "third"] {
+        fs::create_dir_all(tree.path("oldest")).unwrap();
+        let (new, oldest) = (format!("new/{name}"), format!("oldest/{name}"));
+        fs::hard_link(tree.path(&new), tree.path(&oldest)).unwrap();
+    }
+    fs::remove_file(tree.path("oldest/third")).unwrap();
+    fixture(&tree, "oldest/third", b"good");
+
+    for all in [false, true] {
+        let (dst, reads) = (format!("dst-{all}"), tree.path(&format!("reads-{all}")));
+        let mut command = ssh_pull_command(&tree, "--link-dest=new");
+        if all {
+            command.args(["--link-dest=old", "--link-dest=oldest"]);
         }
         let output = command
             .args(["--compare=hash", "--performance-tuning=workers=1"])
@@ -430,35 +438,33 @@ fn snapshot_pull_compares_the_contents_of_each_snapshot_file_once() {
             .run()
             .unwrap();
         assert_output_ok(&output);
-        for (name, donor) in linked
-            .into_iter()
-            .chain(older.then_some(("second", "older/second")))
-        {
-            assert_eq!(inode(&tree, &format!("{dst}/{name}")), inode(&tree, donor));
-        }
-        for name in ["wrong", "second", "neither"] {
+        // By name, the directory it is linked to, and how many snapshot
+        // files were read for it.
+        let expected = [
+            ("one-name", Some("new"), 1),
+            ("alias-1", Some("new"), 1),
+            ("alias-2", Some("new"), 1),
+            ("wrong", None, 1),
+            ("second", all.then_some("old"), if all { 2 } else { 1 }),
+            ("neither", None, if all { 2 } else { 1 }),
+            // The same file in two directories is read once.
+            ("repeated", None, if all { 2 } else { 1 }),
+            ("third", all.then_some("oldest"), if all { 3 } else { 1 }),
+        ];
+        let events = fs::read_to_string(&reads).unwrap();
+        for (name, linked, count) in expected {
             let copied = format!("{dst}/{name}");
             assert_eq!(read(&tree.path(&copied)), b"good", "{copied}");
-            assert_ne!(inode(&tree, &copied), inode(&tree, &format!("old/{name}")));
-            assert_eq!(read(&tree.path(&format!("old/{name}"))), b"evil");
+            for directory in ["new", "old", "oldest"] {
+                let donor = format!("{directory}/{name}");
+                if tree.path(&donor).exists() {
+                    let shared = inode(&tree, &copied) == inode(&tree, &donor);
+                    assert_eq!(shared, linked == Some(directory), "{copied} {donor}");
+                }
+            }
+            let read = events.lines().filter(|line| *line == name).count();
+            assert_eq!(read, count, "{copied}: {events}");
         }
-        let mut read: Vec<_> = fs::read_to_string(&reads)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        read.sort_unstable();
-        // One read in each directory that has a candidate.
-        let expected: &[&str] = if older {
-            &[
-                "alias-1", "alias-2", "neither", "neither", "one-name", "second", "second", "wrong",
-            ]
-        } else {
-            &[
-                "alias-1", "alias-2", "neither", "one-name", "second", "wrong",
-            ]
-        };
-        assert_eq!(read, expected);
     }
 }
 
