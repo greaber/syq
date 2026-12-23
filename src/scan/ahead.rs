@@ -22,6 +22,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -87,9 +88,10 @@ const SAMPLE: usize = 4;
 /// What a walk wants to know of each directory.
 #[derive(Clone)]
 pub(crate) struct Reading {
-    /// Where each start is found: beneath a directory in a root, on this
-    /// device. There is one for every start, or one for all.
-    pub bases: Vec<(Arc<Root>, PathBytes, u64)>,
+    /// Where each start is found: beneath a directory in a root, which is on
+    /// this device if that is known. There is one for every start, or one for
+    /// all.
+    pub bases: Vec<(Arc<Root>, PathBytes, Option<u64>)>,
     pub ignore: Option<Arc<Gitignore>>,
     /// Give the paths of ignored entries, not only their number.
     pub report_ignored: bool,
@@ -292,7 +294,7 @@ impl Reading {
         self.order.path(&directory.place)
     }
 
-    fn base(&self, directory: &Directory) -> &(Arc<Root>, PathBytes, u64) {
+    fn base(&self, directory: &Directory) -> &(Arc<Root>, PathBytes, Option<u64>) {
         let mut number = [0; START];
         number.copy_from_slice(&directory.place[..START]);
         let number = u32::from_be_bytes(number) as usize;
@@ -326,14 +328,18 @@ impl Reading {
     fn starts_on_network(&self) -> bool {
         let mut devices = HashSet::new();
         self.bases.iter().any(|(root, base, device)| {
-            if !devices.insert(device) {
+            if device.is_some_and(|device| devices.contains(&device)) {
                 return false;
             }
-            if *device == root.identity().dev {
+            if *device == Some(root.identity().dev) {
+                devices.insert(root.identity().dev);
                 return root.on_network_file_system();
             }
             let start = RelativePath::new(base).and_then(|path| root.open_directory(&path));
-            start.is_ok_and(|start| crate::fsops::on_network_file_system(&start, *device))
+            start.is_ok_and(|start| {
+                let device = start.metadata().map_or(0, |metadata| metadata.dev());
+                devices.insert(device) && crate::fsops::on_network_file_system(&start, device)
+            })
         })
     }
 
@@ -1423,10 +1429,10 @@ mod tests {
         reader
     }
 
-    fn base(root: &Path, path: &[u8]) -> (Arc<Root>, PathBytes, u64) {
+    fn base(root: &Path, path: &[u8]) -> (Arc<Root>, PathBytes, Option<u64>) {
         let root = Arc::new(Root::open(root).unwrap());
         let start = root.metadata(&RelativePath::new(path).unwrap()).unwrap();
-        (root, path.to_vec(), start.dev)
+        (root, path.to_vec(), Some(start.dev))
     }
 
     fn reading(root: &Path) -> Reading {
@@ -2149,8 +2155,8 @@ mod tests {
             // This is on the device of its root, which is asked instead.
             let beneath = (last.0.clone(), b"in".to_vec(), last.2);
             let bases = [base(here, b""), base(here, b""), beneath, last];
-            let network = network.map(|root| base(root, b"").2);
-            for (root, ..) in bases.iter().filter(|(.., on)| Some(*on) == network) {
+            let network = network.and_then(|root| base(root, b"").2);
+            for (root, ..) in bases.iter().filter(|(.., on)| *on == network) {
                 root.assume_network_file_system_for_test();
             }
             let reading = Reading {

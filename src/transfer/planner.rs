@@ -328,7 +328,7 @@ pub(super) fn refuse_pruning_source(
 pub(super) struct PruneWalk<'a> {
     pub(super) seen: &'a std::collections::HashMap<PathBytes, Claim>,
     pub(super) unmatched: std::collections::HashSet<&'a PathBytes>,
-    pub(super) entries: Vec<Entry>,
+    pub(super) entries: Vec<Extra>,
     pub(super) shielded: std::collections::HashSet<PathBytes>,
     pub(super) recovery_parents: std::collections::HashSet<PathBytes>,
 }
@@ -392,8 +392,17 @@ impl<'a> PruneWalk<'a> {
             }
             return;
         }
-        entry.path = full;
-        self.entries.push(entry);
+        self.entries.push(Extra {
+            path: full,
+            kind: entry.kind,
+            dev: entry.dev,
+            ino: entry.ino,
+            directory: (entry.kind == Kind::Dir).then(|| {
+                entry.path = Vec::new();
+                entry.inode_metadata = None;
+                Box::new(entry)
+            }),
+        });
     }
 
     pub(super) fn finish_scan(&mut self, root: &[u8]) {
@@ -401,6 +410,26 @@ impl<'a> PruneWalk<'a> {
         // scan order. Alias directory shields are applied after lookup.
         self.entries
             .retain(|entry| !Planner::under_any(&self.shielded, &entry.path, root));
+    }
+}
+
+/// A destination entry that no source claims. There can be very many of them, and
+/// only of a directory is more needed than this.
+pub(super) struct Extra {
+    pub(super) path: PathBytes,
+    kind: Kind,
+    dev: u64,
+    ino: u64,
+    /// The rest of a directory's entry.
+    directory: Option<Box<Entry>>,
+}
+
+impl Extra {
+    /// The path and entry of a directory that lacks some of these permissions
+    /// of its owner.
+    fn directory_without(&self, permissions: u32) -> Option<(&PathBytes, &Entry)> {
+        let entry = self.directory.as_deref()?;
+        (entry.mode & permissions != permissions).then_some((&self.path, entry))
     }
 }
 
@@ -5952,13 +5981,29 @@ impl Planner<'_> {
         // another one (`syq rsync --delete a b/ dst`: dst/a inside dst) is left
         // to its own walk, so its patterns apply and nothing is deleted twice.
         // All of them, no more than there are sources, are looked up and walked
-        // together.
-        let mut there = stat_many(&mut *self.dst, roots.clone(), false)?.into_iter();
+        // together. If one fails, those before it are judged first all the same:
+        // finding that one leads back into a source ends the copy.
+        let mut failure = None;
+        let mut there = Vec::with_capacity(roots.len());
         // Not there yet (a dry run into a new destination): nothing to delete.
-        let there = roots
-            .iter()
-            .filter(|_| there.next().is_some_and(|entry| entry.is_some()));
-        let there: Vec<_> = there.collect();
+        match stat_many(&mut *self.dst, roots.clone(), false) {
+            Ok(found) => {
+                let found = roots.iter().zip(found);
+                there.extend(found.filter_map(|(root, entry)| entry.map(|_| root)));
+            }
+            Err(error) if self.dst.is_dead() => return Err(error),
+            Err(_) => {
+                for root in &roots {
+                    match stat_one(&mut *self.dst, root, false) {
+                        Ok(entry) => there.extend(entry.map(|_| root)),
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let scans = there.iter().map(|&root| (root.clone(), None));
         self.dst.queue_scans(scans.collect(), (&ignore, true))?;
         let mut walks = Vec::with_capacity(there.len());
@@ -5966,19 +6011,27 @@ impl Planner<'_> {
             let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
             let mut walk = DeleteWalk::new(root, &roots, walk);
             let times = save_times.then_some(&mut *original_times);
-            walk.scan(
+            let scanned = walk.scan(
                 &mut *self.dst,
                 root,
                 &ignore,
                 &directories_read,
                 &mut source_paths,
                 times,
-            )?;
+            );
+            if let Err(error) = scanned {
+                if self.dst.is_dead() {
+                    return Err(error);
+                }
+                failure = Some(error);
+                break;
+            }
             let complete = !enter || walk.warnings.is_empty();
             if complete && walk.walk.entries.is_empty() {
                 // Only candidates need them, and no more will come.
                 walk.walk.unmatched = Default::default();
             }
+            walk.walk.unmatched.shrink_to_fit();
             walks.push(walk);
         }
         for mut found_beneath in walks {
@@ -5995,12 +6048,9 @@ impl Planner<'_> {
                 let unreadable: Vec<_> = walk
                     .entries
                     .iter()
-                    .filter(|entry| {
-                        entry.kind == Kind::Dir
-                            && entry.mode & 0o500 != 0o500
-                            && attempted.insert(entry.path.clone())
-                    })
-                    .map(|entry| (entry.path.clone(), directory_fingerprint(entry)))
+                    .filter_map(|extra| extra.directory_without(0o500))
+                    .filter(|(path, _)| attempted.insert((*path).clone()))
+                    .map(|(path, entry)| (path.clone(), directory_fingerprint(entry)))
                     .collect();
                 let candidates: Vec<PathBytes> =
                     unreadable.iter().map(|(path, _)| path.clone()).collect();
@@ -6063,8 +6113,8 @@ impl Planner<'_> {
                 } else {
                     walk.entries
                         .iter()
-                        .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o500 != 0o500)
-                        .map(|entry| (entry.path.as_slice(), entry))
+                        .filter_map(|extra| extra.directory_without(0o500))
+                        .map(|(path, entry)| (path.as_slice(), entry))
                         .collect()
                 };
             for (base, warning) in warnings {
@@ -6106,8 +6156,8 @@ impl Planner<'_> {
                 access_candidates.extend(
                     walk.entries
                         .iter()
-                        .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o300 != 0o300)
-                        .map(|entry| (entry.path.clone(), entry.clone())),
+                        .filter_map(|extra| extra.directory_without(0o300))
+                        .map(|(path, entry)| (path.clone(), entry.clone())),
                 );
             }
             // Destination-only directories whose entries a removal needs to
@@ -6118,15 +6168,14 @@ impl Planner<'_> {
                 if self.opts.widens_inside_copy() {
                     walk.entries
                         .iter()
-                        .filter(|entry| entry.kind == Kind::Dir && entry.mode & 0o300 != 0o300)
-                        .map(|entry| {
-                            let condition = if self.directory_restorations.contains_key(&entry.path)
-                            {
+                        .filter_map(|extra| extra.directory_without(0o300))
+                        .map(|(path, entry)| {
+                            let condition = if self.directory_restorations.contains_key(path) {
                                 target_identity(entry)
                             } else {
                                 directory_fingerprint(entry)
                             };
-                            (entry.path.clone(), condition)
+                            (path.clone(), condition)
                         })
                         .collect()
                 } else {
@@ -6239,6 +6288,9 @@ impl Planner<'_> {
                 }
             }
             self.deletes.access.extend(access);
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         if !access_candidates.is_empty() {
             // Walked directories are listable, so none is reported here as

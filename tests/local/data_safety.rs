@@ -225,6 +225,12 @@ type MountedCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
 /// mount in one, except on GitHub, whose workflows allow it.
 #[cfg(target_os = "linux")]
 fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
+    with_mounts(t, mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat())
+}
+
+/// `syq_with_mounts` for a whole command.
+#[cfg(target_os = "linux")]
+fn with_mounts(t: &Tmp, mounts: &[(&str, &str)], command: &[&str]) -> Option<Output> {
     let run = |mounts: &[(&str, &str)], command: &[&str]| {
         let mut unshare = Command::new("unshare");
         unshare
@@ -254,7 +260,7 @@ fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Ou
     if !allowed {
         return None;
     }
-    Some(run(mounts, &[&[env!("CARGO_BIN_EXE_syq")], args].concat()).unwrap())
+    Some(run(mounts, command).unwrap())
 }
 
 /// A second mount gives a source directory a path in the destination that its
@@ -361,6 +367,64 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
             assert!(t.path("dst/empty").is_dir(), "{mounts:?} {args:?}");
             assert_eq!(read(&t.path("dst/extra")), b"extra", "{mounts:?} {args:?}");
         }
+    }
+}
+
+/// Several directories are searched together for what to prune. If that fails in
+/// one, what was found in those before it still counts: the copy must not go on
+/// and overwrite a source.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_source_is_noticed_even_if_a_later_directory_cannot_be_searched() {
+    let t = Tmp::new();
+    let sources = [
+        "src/one/sub/file",
+        "src/two/inner/file",
+        "src/two/inner/only",
+    ];
+    for path in sources {
+        write(&t.path(path), path.as_bytes());
+    }
+    fs::create_dir_all(t.path("dst/one/sub")).unwrap();
+    let closed = t.path("dst/two/closed");
+    write(&closed, b"extra");
+    let path = std::ffi::CString::new(t.s("dst/two/closed")).unwrap();
+    // Where there are no such attributes nothing fails, and the rest holds.
+    unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"user.k".as_ptr(),
+            c"v".as_ptr().cast(),
+            1,
+            0,
+        )
+    };
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // Without its capabilities, root in the namespace cannot read them.
+    let command = [
+        "setpriv",
+        "--inh-caps=-all",
+        "--bounding-set=-all",
+        env!("CARGO_BIN_EXE_syq"),
+        "cp",
+        "--prune-before",
+        "--copy-metadata=xattrs",
+        "src/one",
+        "src/two",
+        "--into",
+        "dst",
+    ];
+    let mounts = [("src/two/inner", "dst/one/sub")];
+    let Some(out) = with_mounts(&t, &mounts, &command) else {
+        return;
+    };
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        stderr_of(&out).contains("the copy also reads from \"dst/one/sub\""),
+        "{out:?}"
+    );
+    for path in sources {
+        assert_eq!(read(&t.path(path)), path.as_bytes(), "{path}");
     }
 }
 

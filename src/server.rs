@@ -1101,6 +1101,8 @@ struct PendingScans {
     report_ignored: bool,
     /// All of them, if threads may be reading ahead.
     named: Option<crate::scan::NamedRoots>,
+    /// What the request takes of the connection's memory.
+    _hold: Option<crate::wire_budget::Hold>,
 }
 
 impl PendingScans {
@@ -1501,11 +1503,15 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             let named = ordinary.then(|| ops.named_roots(roots.clone(), left_out, batches));
             // What fails here fails again for the root it concerns.
             let named = named.and_then(Result::ok);
+            if let Some(hold) = &mut request_hold {
+                hold.release_expansion();
+            }
             scans = Some(PendingScans {
                 roots: roots.into(),
                 ignore,
                 report_ignored,
                 named,
+                _hold: request_hold,
             });
             continue;
         }

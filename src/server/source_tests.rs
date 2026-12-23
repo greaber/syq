@@ -366,9 +366,10 @@ fn several_scans_are_answered_in_turn_until_one_fails() {
     let next = |control: &mut Channel| control.reader.read_msg::<Response>().unwrap();
     assert!(matches!(next(&mut approved.control), Response::ScanDone));
     assert!(matches!(next(&mut approved.control), Response::Err(_)));
-    let request = scans(vec![exact], &[]);
-    assert_eq!(sizes(approved.control.request(request)), [(vec![], 4)]);
-    assert!(matches!(next(&mut approved.control), Response::ScanDone));
+    // Nothing of the third one follows.
+    let hashing = Request::ConfigureHashing(policy.hashing);
+    let answer = approved.control.request(hashing);
+    assert!(matches!(answer, Response::Ok), "{answer:?}");
     approved.control.shutdown();
 
     let (client, server) = UnixStream::pair().unwrap();

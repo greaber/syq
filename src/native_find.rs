@@ -627,7 +627,7 @@ impl<W: Sink> Walk<'_, W> {
             bases: vec![(
                 selection.root.clone(),
                 selection.relative.clone(),
-                metadata.dev,
+                Some(metadata.dev),
             )],
             ignore: self.ignore.clone(),
             report_ignored: false,

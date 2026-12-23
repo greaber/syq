@@ -1815,10 +1815,15 @@ impl Conn for RemoteConn {
                 && roots.len() <= crate::descriptor_broker::MAX_SOURCE_ROOTS,
             "invalid scan window"
         );
-        let mut bytes = 0;
+        // Many patterns fill a request by themselves.
+        let mut bytes = ignore
+            .iter()
+            .map(|pattern| pattern.len() + 8)
+            .sum::<usize>();
         let fits = |(root, source): &&ScanRoot| {
-            bytes += root.len() + source.as_ref().map_or(0, |source| source.relative().len());
-            bytes <= 1 << 20
+            let source = source.as_ref().map_or(0, |source| source.relative().len());
+            bytes += root.len() + source + 64;
+            bytes <= 2 << 20
         };
         roots.truncate(roots.iter().take_while(fits).count());
         // Avoid adding a wait for setup replies.
