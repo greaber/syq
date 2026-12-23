@@ -1,11 +1,11 @@
 //! Merge two byte-ordered entry streams. An error on either side takes
 //! precedence over any differences already emitted.
+use super::endpoint::{window_rows, REMOTE_WINDOW};
 use super::reading::{Asker, Digests, Entries, Reading};
-use super::{Entry, Value};
+use super::{batches, Entry, Value};
 use crate::s3::compare::{Answer, Details};
 use anyhow::{anyhow, ensure, Context, Result};
 use std::cmp::Ordering;
-use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
 use std::task::Poll;
 
@@ -68,11 +68,9 @@ fn difference(a: &Value, b: &Value, mode: Mode) -> Result<Option<Change>> {
     })
 }
 
-/// The entries that are sent on together, and how many such batches may wait
-/// for answers. An object that takes long to read keeps those after it from
-/// being compared, but not from being read, up to here.
-const BATCH: usize = 256;
-const AHEAD: usize = 64;
+/// How many entries may wait for answers. An object that takes long to read keeps
+/// those after it from being compared, but not from being read, up to here.
+const AHEAD: usize = 1 << 14;
 
 impl Mode {
     /// What to ask about `a` before it is compared with `b`, if that depends on
@@ -136,15 +134,28 @@ impl Asked {
         };
         Ok(Self { entry, answer })
     }
+    /// Whether nothing but its digest is still needed, or is known already.
+    fn is_file(&self) -> bool {
+        match &self.answer {
+            Some(Pending::File) => true,
+            Some(Pending::Object(_)) => false,
+            None => matches!(&self.entry.value, Value::File(file) if file.digest.is_some()),
+        }
+    }
+    fn known_digest(&mut self) -> Option<String> {
+        match &mut self.entry.value {
+            Value::File(file) => file.digest.take(),
+            _ => None,
+        }
+    }
     fn wait(self, digests: &mut Option<Digests>) -> Result<Entry> {
         let mut entry = self.entry;
         match self.answer {
             None => {}
             Some(Pending::Object(answer)) => entry.value = answer.wait()?,
             Some(Pending::File) => {
-                let digests = digests.as_mut().context("no digests were asked for")?;
                 if let Value::File(file) = &mut entry.value {
-                    file.digest = Some(digests.next()?);
+                    file.digest = Some(next_digest(digests)?);
                 }
             }
         }
@@ -152,43 +163,26 @@ impl Asked {
     }
 }
 
+fn next_digest(digests: &mut Option<Digests>) -> Result<String> {
+    let digests = digests.as_mut().context("no digests were asked for")?;
+    digests.next()
+}
+
 /// What the merge has found at a path.
 enum Found {
     Change(Change, Vec<u8>),
     /// Whether these differ depends on an answer.
     Pair(Box<[Asked; 2]>),
-}
-
-/// Collects what is sent on in batches.
-struct Batches<T> {
-    send: SyncSender<Vec<T>>,
-    batch: Vec<T>,
-}
-
-impl<T> Batches<T> {
-    fn new(send: SyncSender<Vec<T>>) -> Self {
-        let batch = Vec::new();
-        Self { send, batch }
-    }
-    /// Returns whether the batch is full, and to be flushed.
-    fn push(&mut self, item: T) -> bool {
-        self.batch.push(item);
-        self.batch.len() >= BATCH
-    }
-    fn flush(&mut self) -> Result<()> {
-        if self.batch.is_empty() {
-            return Ok(());
-        }
-        let sent = self.send.send(std::mem::take(&mut self.batch));
-        sent.map_err(|_| anyhow!("comparison ended"))
-    }
+    /// Files of one size, with the digest of each unless its tree still has to
+    /// send it. Many of these may wait for one round trip, so they are small.
+    Files(Vec<u8>, [Option<String>; 2]),
 }
 
 /// Both trees, as the merge goes through them.
 struct Sides<'scope> {
     entries: [Entries<'scope>; 2],
     askers: [Asker; 2],
-    found: Batches<Found>,
+    found: batches::Sender<Found>,
 }
 
 impl Sides<'_> {
@@ -253,9 +247,13 @@ impl Sides<'_> {
 
     fn pair(&mut self, left: Entry, right: Entry, mode: Mode) -> Result<()> {
         let asks = [mode.asks(&left, &right), mode.asks(&right, &left)];
-        let left = Asked::new(left, asks[0], &mut self.askers[0])?;
-        let right = Asked::new(right, asks[1], &mut self.askers[1])?;
+        let mut left = Asked::new(left, asks[0], &mut self.askers[0])?;
+        let mut right = Asked::new(right, asks[1], &mut self.askers[1])?;
         if left.answer.is_some() || right.answer.is_some() {
+            if left.is_file() && right.is_file() {
+                let digests = [left.known_digest(), right.known_digest()];
+                return self.found(Found::Files(left.entry.path, digests));
+            }
             return self.found(Found::Pair(Box::new([left, right])));
         }
         match difference(&left.entry.value, &right.entry.value, mode)? {
@@ -286,16 +284,25 @@ pub(super) fn compare(
     let mut digests = [left.digests, right.digests];
     let entries = [left.entries, right.entries];
     let askers = [left.asker, right.asker];
+    let objects = askers
+        .iter()
+        .any(|asker| matches!(asker, Asker::Objects(_)));
+    let ahead = if objects {
+        AHEAD
+    } else {
+        // Or this, rather than the window of a helper, would bound what is
+        // compared in a round trip.
+        window_rows(REMOTE_WINDOW)
+    };
     std::thread::scope(|scope| {
-        let (send, found) = sync_channel(AHEAD);
+        let (send, mut found) = batches::channel(ahead);
         let merging = std::thread::Builder::new()
             .name("syq-compare-merge".into())
             .spawn_scoped(scope, || {
-                let found = Batches::new(send);
                 let mut sides = Sides {
                     entries,
                     askers,
-                    found,
+                    found: send,
                 };
                 let merged = sides.merge(mode, &failed);
                 // Before the scans hear that nobody reads them any more.
@@ -303,7 +310,7 @@ pub(super) fn compare(
             })?;
         let mut settle = || -> Result<u64> {
             let mut count = 0;
-            for found in found.iter().flatten() {
+            for found in found.by_ref() {
                 let (change, path) = match found {
                     Found::Change(change, path) => (Some(change), path),
                     Found::Pair(pair) => {
@@ -311,6 +318,12 @@ pub(super) fn compare(
                         let [of_a, of_b] = &mut digests;
                         let (a, b) = (a.wait(of_a)?, b.wait(of_b)?);
                         (difference(&a.value, &b.value, mode)?, a.path)
+                    }
+                    Found::Files(path, [a, b]) => {
+                        let [of_a, of_b] = &mut digests;
+                        let a = a.map_or_else(|| next_digest(of_a), Ok)?;
+                        let b = b.map_or_else(|| next_digest(of_b), Ok)?;
+                        ((a != b).then_some(Change::Hash), path)
                     }
                 };
                 if let Some(change) = change {
@@ -358,11 +371,10 @@ pub(super) fn with_digests<'scope>(
             entries.wait().transpose()
         })));
     }
-    let (send, receive) = sync_channel(AHEAD);
+    let (mut asked, mut receive) = batches::channel(AHEAD);
     std::thread::Builder::new()
         .name("syq-compare-ask".into())
         .spawn_scoped(scope, move || {
-            let mut asked = Batches::new(send);
             loop {
                 let entry = match entries.ready() {
                     Ok(Poll::Pending) => {
@@ -396,7 +408,6 @@ pub(super) fn with_digests<'scope>(
             asked.push(Ok(None));
             let _ = asked.flush();
         })?;
-    let mut asked = receive.into_iter().flatten();
     let mut done = false;
     Ok(Box::new(std::iter::from_fn(move || {
         // The scan goes on for as long as this is read.
@@ -404,7 +415,7 @@ pub(super) fn with_digests<'scope>(
         if done {
             return None;
         }
-        let entry = match asked.next() {
+        let entry = match receive.next() {
             Some(Ok(Some(asked))) => asked.wait(&mut None),
             Some(Ok(None)) => {
                 done = true;
@@ -442,5 +453,64 @@ mod tests {
                 Some(Change::Modified)
             );
         }
+    }
+
+    /// Digests may take a round trip. All files that fit in the window of a helper
+    /// are asked for meanwhile, however the entries come.
+    #[test]
+    fn a_whole_window_of_files_is_asked_for_ahead() {
+        use super::super::{reading::Requests, reading::Source, File, HashAlgorithm};
+        use std::sync::mpsc;
+        const FILES: usize = 60_000;
+        let tree = || {
+            let (rows, receive) = tokio::sync::mpsc::channel(FILES + 1);
+            let (want, wanted) = mpsc::channel();
+            let (hashed, digests) = mpsc::channel();
+            for start in (0..FILES).step_by(7) {
+                let row = |index: usize| Entry {
+                    path: format!("{index:06}").into_bytes(),
+                    value: Value::File(File {
+                        size: 1,
+                        mtime: None,
+                        etag: None,
+                        digest: None,
+                    }),
+                    storage: None,
+                };
+                let batch = (start..FILES.min(start + 7)).map(row).collect();
+                rows.blocking_send(Ok(Some(batch))).unwrap();
+            }
+            rows.blocking_send(Ok(None)).unwrap();
+            let reading = Reading {
+                entries: Entries::new(Source::Scan(receive, None)),
+                asker: Asker::Files(Requests::new(want)),
+                digests: Some(Digests::new(digests, HashAlgorithm::Blake3)),
+                wanted: None,
+            };
+            (reading, wanted, hashed)
+        };
+        let ((left, of_left, to_left), (right, of_right, to_right)) = (tree(), tree());
+        std::thread::scope(|scope| {
+            let compared = scope.spawn(move || {
+                let mut changes = Vec::new();
+                let count = compare(left, right, Mode::Content, |change, path| {
+                    changes.push((change, path.to_vec()));
+                    Ok(())
+                });
+                (count.unwrap(), changes)
+            });
+            for (wanted, _) in [(of_left, "left"), (of_right, "right")] {
+                let asked: Vec<bool> = wanted.iter().flatten().collect();
+                assert!(asked.len() == FILES && asked.iter().all(|asked| *asked));
+            }
+            to_left.send(Ok(vec![[1; 32]; FILES])).unwrap();
+            let mut digests = vec![[1; 32]; FILES];
+            digests[41_000] = [2; 32];
+            to_right.send(Ok(digests)).unwrap();
+            drop((to_left, to_right));
+            let (count, changes) = compared.join().unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(changes, [(Change::Hash, b"041000".to_vec())]);
+        });
     }
 }

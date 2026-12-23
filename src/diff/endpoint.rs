@@ -70,7 +70,7 @@ pub(crate) const LOCAL_WINDOW: usize = 2 << 20;
 
 /// The most rows that fit in a window.
 pub(crate) fn window_rows(window: usize) -> usize {
-    window / 192
+    window / Entry::FIXED_SIZE
 }
 
 /// About what a row takes in a reply.

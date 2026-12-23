@@ -57,6 +57,7 @@ mod bytes {
     }
 }
 
+mod batches;
 mod endpoint;
 mod filesystem;
 mod manifest;

@@ -392,11 +392,14 @@ pub enum NativeRemoveErrorClass {
 }
 
 impl Entry {
+    /// What an entry takes besides its path and what not all have.
+    pub(crate) const FIXED_SIZE: usize = 192;
+
     pub(crate) fn size_hint(&self) -> usize {
         self.path.len()
             + self.link.as_ref().map_or(0, Vec::len)
             + self.inode_metadata.as_ref().map_or(0, |m| m.size_hint())
-            + 192
+            + Self::FIXED_SIZE
     }
     pub fn meta(&self) -> Meta {
         Meta {
