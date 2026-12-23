@@ -47,6 +47,9 @@ pub(in crate::s3) struct Reader {
     service_digests: bool,
     stored: Stored,
     waiting: Arc<Semaphore>,
+    /// The memory of ranges that have been hashed, for others. The allocator
+    /// would keep it for each of the many threads.
+    buffers: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 pub(in crate::s3) struct Description {
@@ -76,6 +79,7 @@ impl Reader {
             engine: Arc::new(engine),
             stored: Stored::default(),
             waiting: Arc::new(Semaphore::new(WAITING_MIB)),
+            buffers: Default::default(),
         };
         Ok((reader, note))
     }
@@ -236,10 +240,12 @@ impl Reader {
                 let offset = next * part;
                 let length = part.min(object.size - offset);
                 let (engine, object) = (self.engine.clone(), object.clone());
+                let spare = self.buffers.lock().unwrap().pop();
+                let mut bytes = spare.unwrap_or_default();
                 // Runs while this task hashes, and ends with it.
                 let mut range = JoinSet::new();
                 range.spawn(async move {
-                    let mut bytes = Vec::with_capacity(length as usize);
+                    bytes.reserve_exact(length as usize);
                     let sink = fast::DownloadSink::Buffer(&mut bytes);
                     engine
                         .download_fast_range_into(
@@ -254,7 +260,10 @@ impl Reader {
             let Some((mut range, borrowed)) = ranges.pop_front() else {
                 break;
             };
-            hash.update(&range.join_next().await.expect("one range")??);
+            let mut bytes = range.join_next().await.expect("one range")??;
+            hash.update(&bytes);
+            bytes.clear();
+            self.buffers.lock().unwrap().push(bytes);
             owned -= usize::from(borrowed.is_none());
         }
         Ok(Digest::from_hash(self.algorithm, &hash.finalize()).value)

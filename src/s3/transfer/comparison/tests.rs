@@ -77,6 +77,7 @@ fn reader(service: &Service, algorithm: HashAlgorithm, rehash: bool, waiting: us
         service_digests: false,
         stored: Stored::default(),
         waiting: Arc::new(Semaphore::new(waiting)),
+        buffers: Default::default(),
     }
 }
 
@@ -147,6 +148,7 @@ async fn objects_hashed_in_order_share_memory() {
         }
         assert_eq!(service.most.load(Relaxed), most, "{objects} in {waiting}");
         assert_eq!(reader.waiting.available_permits(), waiting);
+        assert!(reader.buffers.lock().unwrap().len() <= most);
     }
 }
 
