@@ -667,7 +667,7 @@ fn from_afar(usual: usize) -> (usize, bool) {
 }
 
 /// A download from far away starts with more requests, and adds some at a time, if
-/// most of it is in files of a few megabytes. A few larger ones do not matter.
+/// most of it is in files of up to 4 MiB. A few larger ones do not matter.
 #[test]
 fn distant_downloads_of_medium_files_start_with_more_requests() {
     crate::raise_nofile();
@@ -677,9 +677,11 @@ fn distant_downloads_of_medium_files_start_with_more_requests() {
     let few_parts = if roomy { 35 } else { 64 };
     for (count, size, other, usual, medium) in [
         (900, MIB, MIB, 32, true),
-        (900, 8 * MIB, 8 * MIB, 32, true),
+        (900, 4 * MIB, 4 * MIB, 32, true),
+        (900, 5 * MIB, 5 * MIB, 32, false),
         (900, MIB, 9 * MIB, few_parts, true),
-        (900, 3 * MIB, 1 << 30, 64, true),
+        (900, 2 * MIB, 1 << 30, 64, true),
+        (900, 3 * MIB, 1 << 30, 64, false),
         (900, MIB, 1 << 30, 64, false),
         (100, 17 * MIB, MIB, 64, false),
         (3, 1 << 30, 1 << 30, 64, false),
@@ -1352,14 +1354,16 @@ async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
         requests.set_limit(1000);
         assert_eq!(concurrency.limit(), 256);
     }
-    for (route, ms, start) in [
-        ("download", 10, initial),
-        ("download", 20, from_afar(initial).0),
-        ("download", 100, from_afar(initial).0),
-        ("upload", 100, initial),
-        ("copy", 100, initial),
+    let more = from_afar(initial).0;
+    for (route, ms, sizes, start) in [
+        ("download", 10, &[1, 2, 4, 8][..], initial),
+        ("download", 20, &[1, 2, 4], more),
+        ("download", 100, &[1, 2, 4], more),
+        ("download", 100, &[5, 8], initial),
+        ("upload", 100, &[1, 2, 4, 8], initial),
+        ("copy", 100, &[1, 2, 4, 8], initial),
     ] {
-        for size_mib in [1, 2, 4, 8] {
+        for &size_mib in sizes {
             for flags in [&[][..], &["--dry-run"][..]] {
                 let (engine, _temp) = route_engine(route, flags);
                 engine.tuning.observe_control(Duration::from_millis(ms));

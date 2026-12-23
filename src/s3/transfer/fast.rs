@@ -620,6 +620,7 @@ impl Engine {
     fn medium_from_afar(&self, mix: &Mix) -> bool {
         self.options.route == Route::Download
             && !mix.tiny()
+            && mix.bytes / mix.count <= tuning::FAR_AVERAGE
             && mix.divided.1 <= mix.bytes / 2
             && self.tuning.far()
             && tuning::part_room() >= tuning::FAR_REQUESTS
