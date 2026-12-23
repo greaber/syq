@@ -151,6 +151,22 @@
             postFixup = ''
               test "$("$out/bin/syq" --version)" = "syq ${binaryVersion}"
               test "$("$out/bin/syq" --build-identity)" = "v${binaryVersion}"
+              (
+                smoke="$(mktemp -d)"
+                trap 'rm -rf "$smoke"' EXIT
+                mkdir -p "$smoke/home" "$smoke/cache" "$smoke/config" "$smoke/state" "$smoke/src" "$smoke/dst"
+                printf 'syq-dist-smoke\n' > "$smoke/src/tiny.txt"
+                # Keep large.bin above the small-file batch limit so the smoke
+                # copy exercises both statx and copy_file_range on Linux.
+                awk 'BEGIN { s = "0123456789abcdef"; for (i = 0; i < 4; i++) s = s s; for (i = 0; i < 4096; i++) print s }' > "$smoke/src/large.bin"
+                HOME="$smoke/home" \
+                  XDG_CACHE_HOME="$smoke/cache" \
+                  XDG_CONFIG_HOME="$smoke/config" \
+                  XDG_STATE_HOME="$smoke/state" \
+                  "$out/bin/syq" cp --srcs-in "$smoke/src" --into "$smoke/dst"
+                cmp "$smoke/src/tiny.txt" "$smoke/dst/tiny.txt"
+                cmp "$smoke/src/large.bin" "$smoke/dst/large.bin"
+              )
               ${pkgs.gzip}/bin/gzip -9 -n -c "$out/bin/syq" > "$out/bin/syq.gz"
               # Single-threaded, so the archive does not depend on the zstd
               # command's default threading or ZSTD_NBTHREADS.

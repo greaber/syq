@@ -199,11 +199,13 @@ lto = "off"
 codegen-units = 16
 strip = "none"
 
-# Published executables: whole-program optimization makes them smaller, at the
-# cost of a slower final link than ordinary release builds need.
+# Published executables: single codegen unit with thin LTO optimizes across
+# crates for size and speed while avoiding an LLVM fat-LTO bug that lets std's
+# extern_weak declarations (statx, copy_file_range, ...) override strong libc
+# calls from library crates and resolve to null under static glibc (+crt-static).
 [profile.dist]
 inherits = "release"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 
 # Optimize dependencies for size, keeping hashing, compression and crypto at
