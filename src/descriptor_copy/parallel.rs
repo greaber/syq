@@ -9,7 +9,6 @@ use crate::{
     cli::Args,
     conn::{self, Conn, Endpoint},
     descriptor_broker::DescriptorTicket,
-    proto,
     proto::{Request, Response},
     tune,
 };
@@ -165,6 +164,8 @@ fn prepare(
         // With a set depth, a worker waits for replies.
         && args.transfer.tuning_options.is_none_or(|tuning| tuning.pipeline_depth.is_none())
         && length.is_none_or(|length| length <= ONE_LOGIN)
+        // The copy would have to wait for any others.
+        && endpoint.separate_logins().is_some()
     {
         1
     } else {
@@ -186,6 +187,12 @@ fn prepare(
         worker_limit,
         first,
     }))
+}
+
+fn without_worker(id: usize, error: &anyhow::Error) {
+    if crate::output::debug() {
+        crate::output::diagnostic!("syq: the stream goes on without data worker {id}: {error:#}");
+    }
 }
 
 fn say_workers(args: &Args, workers: usize) {
@@ -216,81 +223,108 @@ struct Workers {
     ready: Arc<tokio::sync::Notify>,
     upload: bool,
     runtime: tokio::runtime::Handle,
+    logins: FirstAttempt,
+    channels: FirstAttempt,
 }
-/// How a worker gets its connection.
+/// What a worker that joins the first one gets.
 enum Login {
-    /// It connects itself.
-    Connect,
     Made(Box<dyn Conn>),
-    /// It has nothing left to do, or the server refuses it.
+    Failed,
+    /// There is nothing left to do.
     Unneeded,
 }
+/// Whether the first attempt at something worked, once it has been made.
+type FirstAttempt = Arc<Mutex<Option<bool>>>;
 impl Workers {
-    /// The login of a worker that joins the one there is. The copy can end while
-    /// such a login is under way, and does not fail for want of it.
-    async fn join(&self, id: usize) -> Result<Login> {
-        let compress = self.args.compress;
-        let role = || proto::ConnectionRole::StreamWorker {
-            ticket: self.ticket.clone(),
-            settings: self.controls.settings,
-        };
-        let Some(logins) = self.session.endpoint.separate_logins() else {
-            return Ok(Login::Connect);
-        };
-        // This ends with the copy, if not before.
-        let (worker, spec) = (self.clone(), logins.clone());
-        let asks_nothing = tokio::task::spawn_blocking(move || {
-            let patience = std::time::Duration::from_secs(2);
-            spec.optional_login_asks_nothing(patience, &|| worker.none_left())
-        });
-        if !asks_nothing.await? {
-            return Ok(match self.none_left() {
-                true => Login::Unneeded,
-                false => Login::Connect,
-            });
+    /// A connection for a worker that joins the first one, if it gets one while
+    /// there is something to do. The copy neither waits for a login that it
+    /// does not need nor fails for want of one.
+    async fn join(&self, id: usize) -> Result<Option<Box<dyn Conn>>> {
+        let mut login = self.after_first(&self.logins, self.log_in(id)).await?;
+        if let Login::Failed = login {
+            let channel = self.open_channel(id);
+            login = self.after_first(&self.channels, channel).await?;
         }
+        Ok(match login {
+            Login::Made(conn) => Some(conn),
+            Login::Failed | Login::Unneeded => None,
+        })
+    }
+    /// Make `attempt` unless the first one failed, for which the others wait. A
+    /// server may refuse an address for a while after several failed logins.
+    async fn after_first(
+        &self,
+        first: &FirstAttempt,
+        attempt: impl std::future::Future<Output = Result<Login>>,
+    ) -> Result<Login> {
+        let mut worked = first.lock().await;
+        if self.none_left() {
+            return Ok(Login::Unneeded);
+        }
+        match *worked {
+            Some(false) => return Ok(Login::Failed),
+            Some(true) => {
+                drop(worked);
+                return attempt.await;
+            }
+            None => {}
+        }
+        let login = attempt.await?;
+        *worked = match login {
+            Login::Made(_) => Some(true),
+            Login::Failed => Some(false),
+            Login::Unneeded => None,
+        };
+        Ok(login)
+    }
+    /// Another session on the first login.
+    async fn open_channel(&self, id: usize) -> Result<Login> {
+        let worker = self.clone();
+        let channel = tokio::task::spawn_blocking(move || {
+            let (compress, settings) = (worker.args.compress, worker.controls.settings);
+            let endpoint = &worker.session.endpoint;
+            endpoint.connect_stream_channel(compress, worker.ticket.clone(), settings)
+        });
+        Ok(match channel.await? {
+            Ok(Some(conn)) => Login::Made(conn),
+            Ok(None) => Login::Failed,
+            Err(error) => {
+                without_worker(id, &error);
+                Login::Failed
+            }
+        })
+    }
+    async fn log_in(&self, id: usize) -> Result<Login> {
+        let Some(logins) = self.session.endpoint.separate_logins() else {
+            return Ok(Login::Failed);
+        };
+        let (compress, settings) = (self.args.compress, self.controls.settings);
+        let ticket = self.ticket.clone();
         let (made, mut login) = tokio::sync::oneshot::channel();
-        let for_login = role();
+        // It holds nothing that has to be closed before syq ends.
         std::thread::Builder::new()
             .name(format!("stream-login-{id}"))
             .spawn(move || {
-                let login = logins.optional_login(compress, for_login, None);
-                if let Err(Ok(Some(mut unneeded))) = made.send(login) {
-                    unneeded.detach();
-                }
+                let _ = made.send(logins.connect(compress, ticket, settings));
             })
             .context("start stream login")?;
-        let login = loop {
+        loop {
             tokio::select! {
-                login = &mut login => break login.context("stream login stopped")?,
+                login = &mut login => {
+                    return Ok(match login.context("stream login stopped")? {
+                        Ok(conn) => Login::Made(conn),
+                        Err(error) => {
+                            without_worker(id, &error);
+                            Login::Failed
+                        }
+                    });
+                }
                 () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
                     if self.none_left() {
                         return Ok(Login::Unneeded);
                     }
                 }
             }
-        };
-        let conn = match login {
-            Ok(None) if !self.none_left() => {
-                let (worker, role) = (self.clone(), role());
-                let channel = tokio::task::spawn_blocking(move || {
-                    let login = worker.session.endpoint.private_ssh_login();
-                    let login = login.map(|login| conn::RemoteSpec {
-                        quiet: true,
-                        ..login.clone()
-                    });
-                    login.map_or(Ok(None), |login| {
-                        login.optional_channel(compress, role, None)
-                    })
-                });
-                channel.await?
-            }
-            login => login,
-        };
-        match conn {
-            Ok(conn) => Ok(conn.map_or(Login::Unneeded, Login::Made)),
-            Err(_) if self.none_left() => Ok(Login::Unneeded),
-            Err(error) => Err(error),
         }
     }
     /// Whether all of the stream has gone to a worker, or the copy has failed.
@@ -299,23 +333,19 @@ impl Workers {
         let taken = || self.jobs.try_lock().is_ok_and(|jobs| jobs.is_empty());
         self.cancelled.load(Relaxed) || (self.draining.load(Relaxed) && taken())
     }
+    /// `joined` is the connection of a worker that joins others.
     fn run(
         &self,
         id: usize,
-        login: Login,
+        joined: Option<Box<dyn Conn>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
-        let login = match login {
-            Login::Connect => None,
-            Login::Made(login) => Some(login),
-            Login::Unneeded => return Ok(()),
-        };
         self.gate.mark_warming(id);
         let mut worker = self.session.worker(
             self.ticket.clone(),
             self.controls.settings,
             self.args.transfer.connections_default && id < 2,
-            login,
+            joined,
             &self.cancelled,
             permit,
         )?;
@@ -667,6 +697,8 @@ pub(crate) async fn execute(
         ready: ready.clone(),
         upload: input.is_some(),
         runtime: tokio::runtime::Handle::current(),
+        logins: Arc::default(),
+        channels: Arc::default(),
     };
     let mut tasks = tokio::task::JoinSet::new();
     let alone = prepared.first < prepared.workers;
@@ -687,10 +719,13 @@ pub(crate) async fn execute(
                     return Ok(());
                 };
                 started.fetch_add(1, Relaxed);
-                let login = if id < first {
-                    Login::Connect
+                let joined = if id < first {
+                    None
                 } else {
-                    worker.join(id).await?
+                    match worker.join(id).await? {
+                        Some(conn) => Some(conn),
+                        None => return Ok(()),
+                    }
                 };
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let running = worker.clone();
@@ -699,7 +734,7 @@ pub(crate) async fn execute(
                 let thread = std::thread::Builder::new()
                     .name(format!("stream-{id}"))
                     .spawn(move || {
-                        let _ = result_tx.send(running.run(id, login, permit));
+                        let _ = result_tx.send(running.run(id, joined, permit));
                     })
                     .context("start stream data worker")?;
                 let result = result_rx.await;

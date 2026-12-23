@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 
 /// Stands in for OpenSSH: logs each login and each session on one. A session
 /// waits for the file `go`. As with `ControlPersist=no`, a login ends only
-/// after its sessions. The remote command runs here. The bound address keeps
-/// syq from connecting for ssh. It waits for nothing longer than half a minute,
-/// in case its test was killed.
+/// after its sessions. The remote command runs here. It waits for nothing longer
+/// than half a minute, in case its test was killed.
 fn ssh(t: &Tmp) -> PathBuf {
     let ssh = t.path("bin/ssh");
     let script = r#"#!/bin/sh
@@ -19,7 +18,7 @@ later() {
 }
 [ -e /dev/fd/7 ] && echo "inherits the input" >> $root/log
 for argument; do
-    [ "$argument" = -G ] && printf 'hostname server\nbindaddress 10.0.0.1\n' && exit
+    [ "$argument" = -G ] && exit 255
 done
 arguments=$*
 master=no
@@ -55,6 +54,8 @@ elif [ -e "$socket" ]; then
 else
     echo login >> $root/log
     echo "$arguments" >> $root/arguments
+    # Of the terminal of a test that has one.
+    (: < /dev/tty) 2>/dev/null && : > $root/terminal
     if [ -e $root/refuses ]; then
         # The first worker is always long there.
         while ! ls $root/session-* >/dev/null 2>&1 && later; do :; done
@@ -282,49 +283,50 @@ fn a_burst_after_a_pause_gets_other_workers() {
     assert!(log.len() > 2, "{log:?}");
 }
 
-/// They go on to finish by themselves, and keep nothing of the copy's open.
+/// It goes on to finish by itself, and keeps nothing of the copy's open. The
+/// others wait for what becomes of it.
 #[test]
-fn a_copy_does_not_wait_for_logins_it_does_not_need() {
+fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
     let t = Tmp::new();
     write(&t.path("go"), b"");
     write(&t.path("hangs"), b"");
     let log = t.path("log");
     let log = upload(&t, &[], "target", move |mut pipe| {
         pipe.write_all(b"data").unwrap();
-        wait_until("the logins", || {
-            fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 9)
+        wait_until("the login", || {
+            fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 3)
         });
     });
     assert_eq!(read(&t.path("target")), b"data");
-    assert_eq!(log.len(), 9, "{log:?}");
+    assert_eq!(log, ["login", "session", "login"]);
     assert!(!t.path("finished").exists());
     assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
-    // They must neither ask anything nor wait for long.
-    let logins = fs::read_to_string(t.path("arguments")).unwrap();
-    assert_eq!(logins.lines().count(), 7);
-    for login in logins.lines() {
-        assert!(login.contains("BatchMode=yes"), "{login}");
-        assert!(login.contains("ConnectTimeout=10"), "{login}");
-    }
+    // It can neither ask anything nor wait for long.
+    let login = fs::read_to_string(t.path("arguments")).unwrap();
+    assert!(login.contains("BatchMode=yes"), "{login}");
+    assert!(login.contains("ConnectTimeout=10"), "{login}");
+    assert!(!t.path("terminal").exists());
     fs::remove_file(t.path("hangs")).unwrap();
-    wait_until("the end of the logins", || {
-        fs::read_to_string(t.path("finished")).is_ok_and(|log| log.lines().count() == 7)
-    });
+    wait_until("the end of the login", || t.path("finished").exists());
 }
 
 #[test]
-fn workers_share_the_first_login_if_the_server_refuses_more() {
+fn workers_share_the_first_login_if_the_server_refuses_another() {
     let t = Tmp::new();
     write(&t.path("refuses"), b"");
     let data = prng(5 << 20, 9);
-    let (input, go) = (data.clone(), go_at(&t, 16));
+    let (input, go) = (data.clone(), go_at(&t, 4));
+    let all = go_at(&t, 10);
     let mut log = upload(&t, &[], "target", move |mut pipe| {
         pipe.write_all(&input).unwrap();
+        // The others come once one more session works.
         go();
+        all();
     });
     assert_eq!(read(&t.path("target")), data);
     log.sort();
-    assert_eq!(log, [&["login"; 8][..], &["session"; 8]].concat());
+    // Several failed logins could make it refuse this address.
+    assert_eq!(log, [&["login"; 2][..], &["session"; 8]].concat());
 }
 
 #[test]
@@ -333,7 +335,7 @@ fn a_copy_does_not_need_more_than_its_first_login_and_session() {
     write(&t.path("refuses"), b"");
     write(&t.path("refuses-sessions"), b"");
     let data = prng(5 << 20, 10);
-    let (input, go) = (data.clone(), go_at(&t, 16));
+    let (input, go) = (data.clone(), go_at(&t, 4));
     let (ends, ended) = std::sync::mpsc::channel();
     let mut log = upload(&t, &[], "target", move |mut pipe| {
         pipe.write_all(&input).unwrap();
@@ -345,8 +347,7 @@ fn a_copy_does_not_need_more_than_its_first_login_and_session() {
     assert!(after < Duration::from_secs(5), "{after:?}");
     assert_eq!(read(&t.path("target")), data);
     log.sort();
-    let expected = [&["login"; 8][..], &["refused"; 7], &["session"]].concat();
-    assert_eq!(log, expected);
+    assert_eq!(log, ["login", "login", "refused", "session"]);
 }
 
 #[test]

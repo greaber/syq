@@ -99,15 +99,6 @@ pub(crate) struct Session {
     #[cfg(test)]
     pub connections_created: AtomicU64,
 }
-impl Drop for Session {
-    fn drop(&mut self) {
-        // They are done, and end by themselves. To wait for one after the other
-        // would take a round trip each.
-        for connection in self.connections.get_mut().unwrap() {
-            connection.detach();
-        }
-    }
-}
 impl Session {
     pub fn connect(args: &Args, location: &Location) -> Result<Arc<Self>> {
         Self::connect_shared(args, location, Resources::new(args))
