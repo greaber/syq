@@ -322,7 +322,7 @@ impl Blocks<'_> {
             writeback.start(&self.writer.file, self.writer.load, kept);
         }
         #[cfg(not(target_os = "linux"))]
-        drop(kept);
+        let _ = kept;
     }
 }
 impl Drop for Blocks<'_> {
@@ -444,6 +444,7 @@ impl Window {
         self.took += took;
     }
     /// A piece of the page cache.
+    #[cfg(any(target_os = "linux", test))]
     fn piece(&mut self, bytes: u64, took: Duration) {
         self.written(bytes, took);
         let pace = took.as_secs_f64() / bytes as f64;
