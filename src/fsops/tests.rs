@@ -12572,3 +12572,82 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
     );
     assert!(ops.destination_root.is_none());
 }
+
+/// Others wait for their end, and nobody needs what they find out. What
+/// finishes a file, or many small ones, does not end early.
+#[test]
+fn a_connection_that_was_given_up_ends_its_long_requests() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let block = crate::proto::MAX_HASH_BLOCK_BYTES;
+    // The large one takes seconds, and no space.
+    let (small, large) = (3 * block, 16 << 30);
+    for (name, len) in [("small", small), ("large", large)] {
+        let file = File::create(directory.path().join(name)).unwrap();
+        file.set_len(len).unwrap();
+    }
+    let destination = || destination_ops(directory.path());
+    let algorithm = destination().hash_policy.algorithm;
+    let digest = crate::hashing::Digest::hash_bytes(algorithm, &vec![0; small as usize]);
+    let requests = |name: &str, len| {
+        let path = path_bytes(&directory.path().join(name));
+        let copy_id = CopyId::default();
+        [
+            Request::FileHash {
+                path: path.clone(),
+                source: None,
+            },
+            Request::HashBlocks {
+                off: 0,
+                path: path.clone(),
+                source: None,
+                which: Which::Final,
+                copy_id,
+                block,
+                len,
+                attempt: 0,
+            },
+            Request::HashAndHold {
+                off: 0,
+                path: path.clone(),
+                copy_id,
+                block,
+                len,
+                condition: TargetCondition::Any,
+                update: None,
+            },
+            Request::ValidateDigest {
+                path: path.clone(),
+                expected: digest.clone().into(),
+            },
+            Request::SeedBasis {
+                path,
+                copy_id,
+                len,
+                final_ranges: Some(vec![(0, len)]),
+                block,
+                attempt: 0,
+                clone_final: false,
+            },
+        ]
+    };
+    for request in requests("small", small) {
+        let mut ops = destination();
+        let response = ops.handle(&request);
+        let failed = matches!(response, Response::Err(_) | Response::EndpointError(_));
+        assert!(!failed && !ops.stop().cut_short(), "{request:?}");
+    }
+    for request in requests("large", large) {
+        let mut ops = destination();
+        let stop = ops.stop();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                stop.set();
+            });
+            let response = ops.handle(&request);
+            let ended = matches!(&response, Response::EndpointError(error)
+                if error.message.contains("this connection was given up"));
+            assert!(ended && stop.cut_short(), "{request:?}");
+        });
+    }
+}

@@ -109,6 +109,8 @@ mod small_batch;
 pub(crate) use small_batch::{reproduces_basis, PARALLEL_WRITES};
 mod source_selection;
 mod stages;
+mod stop;
+pub(crate) use stop::Stop;
 pub(crate) mod vouch;
 #[cfg(target_os = "linux")]
 mod writeback;
@@ -713,6 +715,7 @@ pub struct FsOps {
     /// This connection's number, which the files it publishes are
     /// remembered by (`stages`).
     stage_connection: u64,
+    stop: Stop,
     /// A Finalize was answered as one that already published its file,
     /// since `take_finalize_repeated`.
     finalize_repeated: bool,
@@ -1045,6 +1048,16 @@ impl FsOps {
         self.stage_scope
     }
 
+    /// This connection's number, which no other in this process has.
+    pub(crate) fn stage_connection(&self) -> u64 {
+        self.stage_connection
+    }
+
+    /// Set this to end what this connection is doing.
+    pub(crate) fn stop(&self) -> Stop {
+        self.stop.clone()
+    }
+
     /// Whether a Finalize was answered as one that already published its
     /// file since this was last asked: it changed nothing.
     pub(crate) fn take_finalize_repeated(&mut self) -> bool {
@@ -1141,6 +1154,7 @@ impl FsOps {
             snapshot_links: Default::default(),
             stage_scope: 0,
             stage_connection: stages::new_connection(),
+            stop: Stop::default(),
             finalize_repeated: false,
             comparison_window: None,
             small_read_limit: None,
@@ -3226,6 +3240,7 @@ impl FsOps {
             | Request::CopySmallFiles(_)
             | Request::ReadStream(_)
             | Request::WriteStreamFence
+            | Request::GaveUp(_)
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::ConfigurePreservation { .. }

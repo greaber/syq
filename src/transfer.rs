@@ -4570,6 +4570,7 @@ fn run_transfer(
                         allowance_share: None,
                         lent: control.map(|lent| lent.source),
                     };
+                    worker.pair_connections();
                     #[cfg(debug_assertions)]
                     crate::fsops::record_test_event(
                         "SYQ_TEST_WORKER_EVENTS",
