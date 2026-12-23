@@ -1376,16 +1376,18 @@ fn serve(
         return;
     }
     if fault == "remove-head-limit" {
-        // Refuse whatever comes while eight others are being answered, which
-        // takes until the first refusal and a while longer.
+        // Refuse whatever comes while eight others are being answered. That
+        // takes until six were refused, which is too many of the first 32 to
+        // pass for chance, and a while longer.
         static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static REFUSED: AtomicUsize = AtomicUsize::new(0);
         assert_eq!(method, "HEAD");
         let refused = ACTIVE.fetch_add(1, Ordering::SeqCst) >= 8;
         if refused {
-            gate.0.store(true, Ordering::SeqCst);
+            REFUSED.fetch_add(1, Ordering::SeqCst);
         } else {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !gate.0.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            while REFUSED.load(Ordering::SeqCst) < 6 && std::time::Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(2));
             }
             thread::sleep(Duration::from_millis(50));

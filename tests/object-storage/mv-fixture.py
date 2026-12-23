@@ -36,8 +36,9 @@ ON_GET = {}
 # How often each key's metadata was asked for.
 HEADS = collections.Counter()
 # Metadata requests being answered, and how many the service takes at once.
-# It answers none before it has refused one, so that enough come together.
-ACTIVE = {'now': 0, 'most': None}
+# It answers none before it has refused as many, which is too many of the
+# first 32 to pass for chance.
+ACTIVE = {'now': 0, 'most': None, 'refused': 0}
 HAS_REFUSED = threading.Event()
 LOCK = threading.Lock()
 
@@ -72,11 +73,12 @@ class Handler(fake_s3.Handler):
             HEADS[key] += 1
             refused = ACTIVE['most'] is not None and ACTIVE['now'] >= ACTIVE['most']
             ACTIVE['now'] += 1
+            ACTIVE['refused'] += refused
+            if refused and ACTIVE['refused'] == ACTIVE['most']:
+                HAS_REFUSED.set()
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
-        if refused:
-            HAS_REFUSED.set()
-        elif ACTIVE['most'] is not None:
+        if ACTIVE['most'] is not None and not refused:
             HAS_REFUSED.wait(10)
             time.sleep(0.05)
         with LOCK:
