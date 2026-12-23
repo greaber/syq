@@ -2556,6 +2556,204 @@ fn draining_collapse_drops_without_waiting_and_first_files_exit_clears_local_dis
 }
 
 #[test]
+fn interrupted_first_files_cleans_up_state_and_ordinary_tuning_clears_batch_start() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct DriverStub {
+        now: Mutex<Instant>,
+        bytes: AtomicU64,
+        files: AtomicU64,
+        step: AtomicUsize,
+        limit: usize,
+        since: Instant,
+        slow_reads_on: AtomicBool,
+        drop_slow_at: usize,
+        drop_when_active: usize,
+        batch_start: AtomicUsize,
+        cleared_batch_start: AtomicBool,
+        gate: Arc<Gate>,
+    }
+    impl WorkSource for DriverStub {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: true,
+                sufficient: true,
+                scan_done: true,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            true
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            let step = self.step.fetch_add(1, Ordering::Relaxed) + 1;
+            if step == self.drop_slow_at
+                || (self.drop_when_active > 0 && self.gate.active() == self.drop_when_active)
+            {
+                self.slow_reads_on.store(false, Ordering::Relaxed);
+            }
+            let mut now = self.now.lock().unwrap();
+            *now += timeout;
+            *self.gate.simulated_now.lock().unwrap() = Some(*now);
+            self.bytes.fetch_add(1 << 20, Ordering::Relaxed);
+            self.files.fetch_add(16, Ordering::Relaxed);
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            self.step.load(Ordering::Relaxed) >= self.limit
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn take_batch_start(&self, _active: usize) -> usize {
+            if self.slow_reads_on.load(Ordering::Relaxed) {
+                self.batch_start.swap(0, Ordering::Relaxed)
+            } else {
+                0
+            }
+        }
+        fn clear_batch_start(&self) {
+            self.batch_start.store(0, Ordering::Relaxed);
+            self.cleared_batch_start.store(true, Ordering::Relaxed);
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            self.slow_reads_on
+                .load(Ordering::Relaxed)
+                .then_some(SlowReads {
+                    since: self.since,
+                    delivered: (0, 0),
+                    until: *self.now.lock().unwrap(),
+                })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    impl Meter for DriverStub {
+        fn bytes(&self) -> u64 {
+            self.bytes.load(Ordering::Relaxed)
+        }
+        fn files(&self) -> u64 {
+            self.files.load(Ordering::Relaxed)
+        }
+        fn set_active(&self, _: usize) {}
+    }
+
+    // 1. Interruption while an active first_files Explore trial is in flight
+    // rolls back to `from` in Hold instead of leaving Explore for ordinary
+    // measurement.
+    let origin = Instant::now();
+    let gate = Gate::new(8);
+    for id in 0..32 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let stub = Arc::new(DriverStub {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        limit: 12,
+        since: origin,
+        slow_reads_on: AtomicBool::new(true),
+        drop_slow_at: usize::MAX,
+        drop_when_active: 16,
+        batch_start: AtomicUsize::new(0),
+        cleared_batch_start: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let exploring = Policy::new(8, 1, 32).with_transport(TransportProfile::Local);
+    let after = run_with_interval(
+        exploring,
+        gate.clone(),
+        stub.clone(),
+        stub.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(!after.first_files);
+    assert!(
+        matches!(after.state, State::Hold),
+        "state={:?}",
+        after.state
+    );
+    assert_eq!(after.active(), 8);
+    assert_eq!(gate.active(), 8);
+
+    // 2. Interruption while still in State::Initial preserves local_discovery
+    // so ordinary tuning can still use wide downward halving.
+    let origin = Instant::now();
+    let gate = Gate::new(32);
+    for id in 0..32 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let stub = Arc::new(DriverStub {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        limit: 3,
+        since: origin,
+        slow_reads_on: AtomicBool::new(true),
+        drop_slow_at: 2,
+        drop_when_active: 0,
+        batch_start: AtomicUsize::new(0),
+        cleared_batch_start: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let initial = Policy::new(32, 1, 32).with_transport(TransportProfile::Local);
+    let after = run_with_interval(
+        initial,
+        gate.clone(),
+        stub.clone(),
+        stub.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(!after.first_files);
+    assert!(matches!(after.state, State::Initial));
+    assert!(after.local_discovery);
+
+    // 3. Ordinary sequential evidence clears any pending batch_start so a
+    // later slowdown after downward tuning cannot restore the startup target.
+    let origin = Instant::now();
+    let gate = Gate::new(32);
+    for id in 0..32 {
+        gate.mark_ready(id);
+    }
+    *gate.simulated_now.lock().unwrap() = Some(origin);
+    let stub = Arc::new(DriverStub {
+        now: Mutex::new(origin),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        step: AtomicUsize::new(0),
+        limit: 40,
+        since: origin,
+        slow_reads_on: AtomicBool::new(false),
+        drop_slow_at: usize::MAX,
+        drop_when_active: 0,
+        batch_start: AtomicUsize::new(32),
+        cleared_batch_start: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let ordinary = Policy::new(32, 1, 32).with_transport(TransportProfile::Local);
+    let _ = run_with_interval(
+        ordinary,
+        gate.clone(),
+        stub.clone(),
+        stub.clone(),
+        |_| {},
+        SAMPLE,
+    );
+    assert!(stub.cleared_batch_start.load(Ordering::Relaxed));
+    assert_eq!(stub.batch_start.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn the_first_search_ends_when_nothing_is_left_to_judge() {
     // Slow reads that never deliver anything. It lists how long the driver
     // waits each time, and can lose half of its workers.

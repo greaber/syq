@@ -2302,6 +2302,11 @@ pub fn run_with_interval<S: WorkSource>(
         let before_start = (first_files.as_ref())
             .filter(|first| first.is_settled() && gate.measurement_ready(active))
             .and_then(|first| first.before_start(gate.now(), delivered(), active));
+        // Any reduction (remembered-count rejection or ordinary downward
+        // probe) invalidates a pending startup restoration.
+        if policy.n < active {
+            sched.clear_batch_start();
+        }
         let can_restore = match &first_files {
             Some(_) => before_start.is_some(),
             None => {
@@ -2491,7 +2496,8 @@ pub fn run_with_interval<S: WorkSource>(
             // The last trial failed, or was cancelled.
             let settled =
                 |policy: &Policy| matches!(policy.state, State::Hold) && policy.n == active;
-            let mut over = settled(&policy) || sched.slow_reads().is_none();
+            let interrupted = sched.slow_reads().is_none();
+            let mut over = settled(&policy) || interrupted;
             if over {
             } else if !gate.measurement_ready(active) {
                 // Parked workers finish their reads and still slow down others.
@@ -2524,19 +2530,31 @@ pub fn run_with_interval<S: WorkSource>(
                             first.rated(active, &score);
                             policy.settle(score.speed());
                         }
-                    } else if policy.n < active {
-                        // Drop any pending startup restoration for the count we just rejected.
-                        sched.clear_batch_start();
                     }
                     apply_now = policy.n != active;
                 }
                 over |= settled(&policy);
             }
             if over {
+                if !settled(&policy) {
+                    if policy.n != active {
+                        policy.cancel_unapplied();
+                    } else if let State::Explore { from, .. } = policy.state {
+                        if interrupted {
+                            policy.set_candidate(from);
+                        }
+                        policy.state = State::Hold;
+                    }
+                    apply_now = policy.n != active;
+                }
                 first_files = None;
                 policy.first_files = false;
-                policy.local_discovery = false;
-                next_search = Some(first_files::next_search(gate.since(policy_start)));
+                if interrupted && matches!(policy.state, State::Initial) {
+                    next_search = Some(Duration::ZERO);
+                } else {
+                    policy.local_discovery = false;
+                    next_search = Some(first_files::next_search(gate.since(policy_start)));
+                }
                 observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
             }
             continue;
@@ -2569,9 +2587,6 @@ pub fn run_with_interval<S: WorkSource>(
                         rem.doubt = Some(rate);
                     }
                     let _ = trace.check_remembered(&mut policy, rate, speed);
-                    if policy.n < active {
-                        sched.clear_batch_start();
-                    }
                     first_files = Some(FirstFiles::new(gate.now(), now_deliv));
                     next_search = None;
                     apply_now = policy.n != active;
@@ -2591,9 +2606,6 @@ pub fn run_with_interval<S: WorkSource>(
                 let Some(rate) =
                     trace.check_remembered(&mut policy, score.rate, observations.scored)
                 else {
-                    if policy.n < active {
-                        sched.clear_batch_start();
-                    }
                     continue;
                 };
                 let score = evidence::Score { rate, ..score };
@@ -2625,6 +2637,8 @@ pub fn run_with_interval<S: WorkSource>(
                     congestion,
                     "sequential_evidence",
                 );
+                // Once ordinary sequential measurement has run, startup is over.
+                sched.clear_batch_start();
                 if policy.settled() == active && score.rate > 0.0 {
                     policy.settle(observations.scored);
                 }

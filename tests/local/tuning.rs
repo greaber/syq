@@ -3418,29 +3418,47 @@ fn slow_reads_tune_updates_and_mixed_trees_after_large_publication() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(ready.exists(), "large file never reached Finalize barrier");
-    // Let delayed small-file reads accumulate while the large file is still finalizing.
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    let decisions_before: i64 = rusqlite::Connection::open_with_flags(
-        &history,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()
-    .and_then(|db| {
-        db.query_row(
-            "SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='decision' AND json_extract(data,'$.data.trigger')='first_files'",
-            [],
-            |row| row.get(0),
-        )
-        .ok()
-    })
-    .unwrap_or(0);
+    // Wait until the history recorder flushes live events (after its 1 s
+    // FIRST_WRITE buffer) while the large file is still held in Finalize and
+    // delayed small-file reads keep completing, then confirm no first_files
+    // decision was recorded before release.
+    let flush_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut total_events_before = 0i64;
+    let mut decisions_before = -1i64;
+    while std::time::Instant::now() < flush_deadline && child.try_wait().unwrap().is_none() {
+        if let Ok(db) = rusqlite::Connection::open_with_flags(
+            &history,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            if let Ok(total) = db.query_row("SELECT count(*) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+                if total > 0 {
+                    total_events_before = total;
+                    decisions_before = db
+                        .query_row(
+                            "SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='decision' AND json_extract(data,'$.data.trigger')='first_files'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     write(&release, b"continue");
     let output = child.wait_with_output().unwrap();
     assert_output_ok(&output);
     assert_small_trees_copied(&t, &["mixed"], "mixed-dst");
+    assert!(
+        total_events_before > 0,
+        "history never flushed live events while Finalize barrier was held"
+    );
     assert_eq!(
         decisions_before, 0,
-        "mixed tree scored first_files before large file finalized"
+        "mixed tree scored first_files before large file finalized (total_events_before={total_events_before})"
     );
     let db = rusqlite::Connection::open(&history).unwrap();
     let decisions_after: i64 = db

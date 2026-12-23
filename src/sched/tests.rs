@@ -1549,6 +1549,78 @@ fn mixed_slow_reads_wait_for_large_work_and_ignore_early_samples() {
 }
 
 #[test]
+fn mixed_slow_reads_handle_requeue_growth_and_small_per_file_work() {
+    // 1. Source growth on requeue/requeue_probed switches an originally
+    // all-small copy to mixed mode and resets any earlier mixed slow-read
+    // window across a second large-work interval.
+    let sched = Arc::new(Sched::new(64, 128));
+    sched.set_small_file_limit(4 << 20);
+    sched.read_in_portions(true);
+    let grew = sched.push_file(test_job(b"grew", 4096));
+    let small = sched.push_file(test_job(b"small", 4096));
+    sched.scan_done();
+    let early = Instant::now();
+    sched.note_slow_read(early, (4096, 1), 1);
+    assert!(sched.slow_reads().is_some());
+
+    let Item::File(claimed) = sched.next() else {
+        panic!("expected queued file");
+    };
+    assert_eq!(claimed, grew);
+    sched.jobs.lock().unwrap()[grew].entry.size = 8 << 20;
+    sched.requeue_probed(grew);
+    assert_eq!(sched.slow_reads(), None);
+
+    // Finish the first large-work interval and record a mixed slow read.
+    let Item::File(large_again) = sched.next() else {
+        panic!("expected requeued large file");
+    };
+    assert_eq!(large_again, grew);
+    let range = sched.ranges_ready(grew, vec![(0, 8 << 20)]).unwrap();
+    let pub_guard = sched.range_done_for_publish(&range).unwrap();
+    assert_eq!(sched.slow_reads(), None);
+    drop(pub_guard);
+    let first_mixed = Instant::now();
+    sched.note_slow_read(first_mixed, (8 << 20, 1), 1);
+    assert_eq!(sched.slow_reads().map(|slow| slow.since), Some(first_mixed));
+
+    // A second requeue of a large file must reset mixed_slow_reads so the
+    // stale pre-retry baseline cannot reappear immediately when it finishes.
+    sched.requeue(grew);
+    assert_eq!(sched.slow_reads(), None);
+    let Item::File(second_large) = sched.next() else {
+        panic!("expected second large retry");
+    };
+    assert_eq!(second_large, grew);
+    sched.ranges_ready(grew, Vec::new());
+    assert_eq!(sched.slow_reads(), None);
+
+    let second_mixed = Instant::now();
+    sched.note_slow_read(second_mixed, ((16 << 20) + 4096, 2), 1);
+    assert_eq!(
+        sched.slow_reads().map(|slow| slow.since),
+        Some(second_mixed)
+    );
+
+    // 2. A small file copied per-file (e.g. --in-place=update) must not
+    // interrupt mixed slow reads while its range or publication is active.
+    let Item::File(per_file_small) = sched.next() else {
+        panic!("expected remaining small file");
+    };
+    assert_eq!(per_file_small, small);
+    assert!(sched.slow_reads().is_some());
+    let small_range = sched.ranges_ready(small, vec![(0, 4096)]).unwrap();
+    assert!(sched.slow_reads().is_some());
+    let small_guard = sched.range_done_for_publish(&small_range).unwrap();
+    assert!(sched.slow_reads().is_some());
+    drop(small_guard);
+    let direct_guard = sched.begin_publication(small);
+    assert!(sched.slow_reads().is_some());
+    drop(direct_guard);
+    assert!(sched.finished());
+}
+
+#[test]
 fn claimed_small_files_do_not_request_replacement_capacity() {
     let sched = Sched::new(64, 128);
     {

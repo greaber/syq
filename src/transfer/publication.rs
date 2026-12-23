@@ -84,7 +84,7 @@ impl Worker {
     /// an error returned means this worker's connection failed, and the
     /// file is queued to be published again.
     pub(super) fn publish(&mut self, idx: usize, matched: Option<MetadataOutcome>) -> Result<()> {
-        let guard = self.sched.begin_publication();
+        let guard = self.sched.begin_publication(idx);
         self.publish_with(idx, matched, guard)
     }
 
