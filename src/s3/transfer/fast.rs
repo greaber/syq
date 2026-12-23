@@ -741,6 +741,8 @@ impl Engine {
             let mut retry_delay = None;
             // Whether the GET failed in a way no resend can fix.
             let mut unanswerable = false;
+            // Whether a write to the file failed, which no resend can fix either.
+            let mut unwritten = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
                     if following.is_overdue() {
@@ -941,7 +943,8 @@ impl Engine {
                     self.pace(want as u64).await?;
                     let left = self.progress.bytes_left();
                     let write = blocks.write(buffer, offset + done, padded, left);
-                    buffer = following.aside(write).await?;
+                    let written = following.aside(write).await;
+                    buffer = written.inspect_err(|_| unwritten = true)?;
                     done += want as u64;
                     observe(done, waited);
                     anyhow::ensure!(!recover(done, waited), SlowRead);
@@ -978,7 +981,10 @@ impl Engine {
                     sample = None;
                     slot.go_again().await;
                 }
-                Err(e) if attempt < self.options.retries && !unanswerable && !permanent(&e) => {
+                Err(e)
+                    if attempt < self.options.retries
+                        && !(unanswerable || unwritten || permanent(&e)) =>
+                {
                     drop(following);
                     output.flush().await?;
                     self.check_cancelled()?;

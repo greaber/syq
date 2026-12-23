@@ -783,6 +783,50 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     output.finish().await.unwrap();
 }
 
+/// The bytes would not be missed if the next attempt could write them, but
+/// neither can the service do anything about it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_write_of_a_block_ends_the_range() {
+    #[derive(Debug, Clone)]
+    struct Unasked;
+    impl HttpConnector for Unasked {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            panic!("requested the range again")
+        }
+    }
+    let dir = crate::test_support::tempdir().unwrap();
+    let path = dir.path().join("object");
+    std::fs::write(&path, b"original").unwrap();
+    let read_only = || Arc::new(std::fs::File::open(&path).unwrap());
+    let size = 4 << 20;
+    let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "3"]);
+    engine.client = crate::s3::client::throttling_tests::client(Unasked);
+    let object = Object {
+        key: "object".into(),
+        size,
+        etag: "fixture".into(),
+        version: None,
+        metadata: None,
+        checksums: Default::default(),
+        mtime: 0,
+    };
+    // Through the page cache, and directly.
+    for left in [0, 2 * size] {
+        engine.progress.bytes_total.store(left, Relaxed);
+        let output = writer::Writer::with_readback(read_only(), size, false)
+            .unwrap()
+            .with_direct(read_only())
+            .with_cache_room(size);
+        let body = ByteStream::from(vec![1; size as usize]);
+        let error = engine
+            .download_fast_range(&object, &output, 0, size, Some(body), None, None, None)
+            .await
+            .unwrap_err();
+        let failed = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(failed.raw_os_error(), Some(libc::EBADF));
+    }
+}
+
 /// Other ranges finish while this one is under way, before or after its
 /// connection breaks. Every block has to end up where the last attempt put it.
 #[tokio::test(start_paused = true)]
@@ -1330,7 +1374,6 @@ async fn an_overdue_range_goes_on_where_it_was() {
         );
         file.set_len(size as u64).unwrap();
         let output = writer::Writer::with_readback(file.clone(), size as u64, false).unwrap();
-        // On a slow disk, this can change under way.
         let direct = output.direct();
         let bytes = bytes::Bytes::from(data_sized(size));
         let requests = Arc::new(Mutex::new(Vec::new()));
