@@ -2202,7 +2202,12 @@ fn first_files_score_a_count_once_they_tell_enough() {
     let rate = |files_per_second: f64| files_per_second * (1000.0 + credit);
     let mut first = FirstFiles::new(start, delivered(0));
     assert_eq!(first.work_left(), 0);
-    // Two files for each worker, and at least 32, but not in a single burst.
+    // A larger start can be judged by a file for each worker. A single burst
+    // is no score.
+    assert!(first.before_start(after(0.04), delivered(9), 4).is_none());
+    assert!(first.before_start(after(0.05), delivered(3), 4).is_none());
+    assert!(first.before_start(after(0.05), delivered(4), 4).is_some());
+    // Two files for each worker, and at least 32.
     assert!(first.score(after(0.04), delivered(999), 50, None).is_none());
     assert!(first.score(after(0.5), delivered(31), 4, None).is_none());
     assert!(first.score(after(0.5), delivered(99), 50, None).is_none());
@@ -2245,6 +2250,38 @@ fn first_files_have_to_show_a_clear_gain() {
     measure(&mut policy, 100.0);
     measure(&mut policy, 100.0);
     assert_eq!(policy.active(), 32);
+}
+
+#[test]
+fn a_count_that_became_far_slower_in_a_copy_is_searched_again_and_dropped() {
+    let speed = |bytes, files| history::Speed { bytes, files };
+    let mut policy = Policy::new(128, 1, 256).with_transport(TransportProfile::Local);
+    policy.settle(speed(4e6, 1000.));
+    // Not while a trial runs.
+    assert!(!policy.became_slow(&speed(0., 0.)));
+    policy.state = State::Hold;
+    // Other files change one of the two.
+    assert!(!policy.became_slow(&speed(1.1e6, 100.)));
+    assert!(!policy.became_slow(&speed(1e5, 260.)));
+    let slow = speed(0.9e6, 240.);
+    assert!(policy.became_slow(&slow));
+
+    // Storage that only paused is as fast as before.
+    let mut paused = policy.clone();
+    paused.search_again();
+    assert_eq!(paused.check_remembered(9., speed(3e6, 700.)), Some(9.));
+    assert_eq!(paused.n, 128);
+    // Two low scores drop the count.
+    policy.search_again();
+    for workers in [128, START_LOCAL] {
+        assert_eq!(policy.check_remembered(1., slow), None);
+        assert_eq!(policy.n, workers);
+    }
+    // The usual count is no lower than this.
+    let mut usual = Policy::new(START_LOCAL, 1, 256);
+    usual.settle(speed(4e6, 1000.));
+    usual.state = State::Hold;
+    assert!(!usual.became_slow(&slow));
 }
 
 #[test]

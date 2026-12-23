@@ -508,6 +508,22 @@ fn a_first_copy_recovers_when_storage_misled_its_first_search() {
 }
 
 #[test]
+fn a_first_copy_soon_gives_up_workers_when_storage_serves_far_less() {
+    // During the first search and after it, with 256 requests on their way.
+    // Without a search right then, these take 570 and 165 seconds.
+    for (files, change, most) in [(4000, (700_000, 4), 220.), (16000, (2_500_000, 8), 110.)] {
+        let spec = Spec {
+            contention_pct: 60,
+            change: Some(change),
+            ..first_copy(files)
+        };
+        let copy = run(&spec, 1, 0, 256, None);
+        let time = copy.elapsed_us as f64 / 1e6;
+        assert!(time < most, "{time} s: {:?}", copy.path);
+    }
+}
+
+#[test]
 fn first_files_teach_the_next_copy() {
     let tmp = crate::test_support::tempdir().unwrap();
     let path = tmp.path().join("history.sqlite");

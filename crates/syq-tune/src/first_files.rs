@@ -7,7 +7,8 @@
 //! of a few thousand files still has work left. Its scores are rough, so more
 //! workers have to be clearly faster to stay. Once a trial fails, ordinary
 //! scores take over. Storage can have paused just then, or change later, so
-//! the search repeats now and then.
+//! the search repeats now and then, and as soon as a score is far lower than
+//! before.
 
 use super::*;
 
@@ -39,7 +40,11 @@ pub(super) fn next_search(age: Duration) -> Duration {
 }
 
 pub(super) fn still_slow(now: Instant, slow: SlowReads) -> bool {
-    now.saturating_duration_since(slow.until) <= LATELY
+    slow_within(now, slow, LATELY)
+}
+
+pub(super) fn slow_within(now: Instant, slow: SlowReads, time: Duration) -> bool {
+    now.saturating_duration_since(slow.until) <= time
 }
 
 /// What the active workers have delivered since they became active.
@@ -92,6 +97,18 @@ impl FirstFiles {
             bytes: delivered.0.saturating_sub(self.before.0),
             files: delivered.1.saturating_sub(self.before.1),
         }
+    }
+
+    /// What a start with more than so many workers has to beat, once they
+    /// delivered enough to tell: a file for each.
+    pub fn before_start(
+        &self,
+        now: Instant,
+        delivered: (u64, u64),
+        workers: usize,
+    ) -> Option<Delivered> {
+        let score = self.so_far(now, delivered);
+        (score.files >= workers as u64 && score.seconds >= SHORTEST).then_some(score)
     }
 
     /// The score of so many workers, once there is enough to tell, or once

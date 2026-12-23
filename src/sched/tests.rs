@@ -1409,27 +1409,32 @@ fn slow_reads_are_only_known_for_complete_plans_read_in_portions() {
 
 #[test]
 fn the_first_slow_read_wakes_the_tuner_once() {
-    let sched = Arc::new(Sched::new(64, 128));
-    sched.push_file(test_job(b"file", 16));
-    sched.read_in_portions(true);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let tuner = {
-        let sched = sched.clone();
-        std::thread::spawn(move || {
-            sched.wait_for_tuning(Duration::from_secs(100));
-            tx.send(()).unwrap();
-        })
-    };
     let still = Duration::from_millis(20);
-    sched.note_slow_read(Instant::now(), (0, 0), 1);
-    assert!(rx.recv_timeout(still).is_err(), "the plan is not complete");
-    sched.scan_done();
-    rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    tuner.join().unwrap();
-    sched.note_slow_read(Instant::now(), (0, 0), 1);
-    let started = Instant::now();
-    sched.wait_for_tuning(still);
-    assert!(started.elapsed() >= still);
+    let slow_read = |sched: &Sched| sched.note_slow_read(Instant::now(), (0, 0), 1);
+    let plan = |sched: &Sched| sched.scan_done();
+    // Either can come first.
+    for [first, second] in [[slow_read as fn(&Sched), plan], [plan, slow_read]] {
+        let sched = Arc::new(Sched::new(64, 128));
+        sched.push_file(test_job(b"file", 16));
+        sched.read_in_portions(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tuner = {
+            let sched = sched.clone();
+            std::thread::spawn(move || {
+                sched.wait_for_tuning(Duration::from_secs(100));
+                tx.send(()).unwrap();
+            })
+        };
+        first(&sched);
+        assert!(rx.recv_timeout(still).is_err(), "one of them is missing");
+        second(&sched);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        tuner.join().unwrap();
+        slow_read(&sched);
+        let started = Instant::now();
+        sched.wait_for_tuning(still);
+        assert!(started.elapsed() >= still);
+    }
 }
 
 #[test]

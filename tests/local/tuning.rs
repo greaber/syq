@@ -3079,15 +3079,15 @@ fn copy_with_slow_reads(
 }
 
 /// Copy with a delay for every small file, as from distant storage. Returns
-/// the limit for a start, the start, and then the first other count with
-/// whether it stayed.
+/// the limit for a start, the start, what it was raised to, and whether the
+/// tuner judged a count by its first files.
 #[cfg(debug_assertions)]
 fn copy_with_delayed_reads(
     t: &Tmp,
     sources: &[&str],
     destination: &str,
     controls: &[&str],
-) -> (i64, i64, Option<(i64, bool)>) {
+) -> (i64, i64, Option<i64>, bool) {
     let history = t.path(&format!("history-of-{destination}.sqlite"));
     let mut command = history_command(t);
     command.arg("cp");
@@ -3111,21 +3111,18 @@ fn copy_with_delayed_reads(
         );
         rusqlite::OptionalExtension::optional(db.query_row(&query, [], |row| row.get(0))).unwrap()
     };
-    let raised = first(
-        "active",
-        "'transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'",
-    )
-    .map(|count: i64| {
-        let kept = first(
-            "requested",
-            "'decision' AND json_extract(data,'$.data.trigger')='first_files'",
-        );
-        (count, kept.is_some_and(|requested| requested >= count))
-    });
+    let judged: Option<i64> = first(
+        "requested",
+        "'decision' AND json_extract(data,'$.data.trigger')='first_files'",
+    );
     (
         first("workers", "'starting_count'").unwrap(),
         first("workers", "'workers_start'").unwrap(),
-        raised,
+        first(
+            "active",
+            "'transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'",
+        ),
+        judged.is_some(),
     )
 }
 
@@ -3176,12 +3173,12 @@ fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
         (&["few", "other"], "used-by-both", &[]),
         (&["many"], "new-limited", &eight),
     ] {
-        let (limit, started, raised) = copy_with_delayed_reads(&t, sources, destination, controls);
-        // More workers make up for the delay, so they stay.
+        let (limit, started, raised, judged) =
+            copy_with_delayed_reads(&t, sources, destination, controls);
         let most = limit.min(16);
         assert_eq!(
-            raised,
-            (most > started).then_some((most, true)),
+            (raised, judged),
+            ((most > started).then_some(most), true),
             "{sources:?} into {destination} from {started} of {limit}"
         );
         assert!(controls.is_empty() || limit <= 8, "{limit}");
@@ -3205,8 +3202,13 @@ fn slow_reads_leave_other_copies_as_they_were() {
 
     // Files to replace get the usual local start back, not sixteen.
     for file in 0..600 {
-        write(&t.path(&format!("copy/many{}/f{file}", file % 8)), b"old");
+        for destination in ["copy", "delayed"] {
+            let path = format!("{destination}/many{}/f{file}", file % 8);
+            write(&t.path(&path), b"old");
+        }
     }
+    let (.., judged) = copy_with_delayed_reads(&t, &["many"], "delayed", &[]);
+    assert!(!judged, "an update took scores from its first files");
     let copy = copy_with_slow_reads(&t, &["many"], "copy", &[], None);
     assert_eq!(
         copy.raised,
