@@ -1711,9 +1711,10 @@ pub(super) async fn list_limited(
             })
         }
     }
-    // One that filters does not list everything, and one that has a first page
-    // already has no use for this.
-    let mut places = seen.filter(|_| matcher.is_none() && first.is_none());
+    // One that filters does not list everything, and one whose first page is
+    // all there is has no use for this.
+    let goes_on = first.as_ref().is_none_or(|page| page.next.is_some());
+    let mut places = seen.filter(|_| matcher.is_none() && goes_on);
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
@@ -1736,10 +1737,10 @@ pub(super) async fn list_limited(
         Some(Exclusion::Subtree(boundary)) => Some(boundary.len()),
         _ => None,
     };
-    let requests = concurrency.min(LISTING_REQUESTS);
+    let concurrency = concurrency.min(LISTING_REQUESTS);
     let mut plan = places
         .and_then(|seen| seen.expected(prefix))
-        .and_then(|expected| expected.plan(&store, requests));
+        .and_then(|expected| expected.plan(&store, concurrency));
     let mut fallback = false;
     let forget = || {
         if let Some(seen) = seen {
@@ -1760,7 +1761,7 @@ pub(super) async fn list_limited(
                 objects.push(entry.key, entry.size, entry.last_modified);
                 Ok(())
             };
-            match engine::split::list_expected(&store, plan, requests, &mut emit).await {
+            match engine::split::list_expected(&store, plan, concurrency, &mut emit).await {
                 Ok(()) => {
                     objects.sort();
                     if let Some(seen) = places {
@@ -1791,7 +1792,7 @@ pub(super) async fn list_limited(
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
-            if fallback { 1 } else { requests },
+            if fallback { 1 } else { concurrency },
             prune.as_ref(),
             |entry| {
                 let directory = is_directory_marker(&entry.key, entry.size);

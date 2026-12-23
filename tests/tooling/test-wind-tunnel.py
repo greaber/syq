@@ -774,6 +774,12 @@ class Simulator(unittest.TestCase):
         for number in range(1, 200):
             simulator.find(f"random-{number}").sentence()
 
+    def test_a_case_of_new_files_starts_without_a_destination(self):
+        both = simulator.find("first-then-update")
+        self.assertEqual([copy["update"] for copy in both.cases(1, None)], [False, True])
+        self.assertIn("Copy 1: Copy 4,096 files of 4 KB. ", both.sentence())
+        self.assertIn("Copy 2: Update 4,096 files of 4 KB. ", both.sentence())
+
     def test_what_only_the_simulator_can_do_is_refused(self):
         for name, part in (("ssh-setup", "ssh"), ("scan-gap", "scan_us"),
                            ("slow-setup", "setup_us"), ("nowhere", "no case"),

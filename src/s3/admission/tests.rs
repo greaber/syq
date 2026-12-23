@@ -302,3 +302,145 @@ async fn streamed_jobs_stop_arriving_after_an_error() {
     assert!((6..=7).contains(&started), "{started} jobs started");
     assert!(feed.await.unwrap() <= started + 2);
 }
+
+fn asked<T, F>(lookups: impl Iterator<Item = F>) -> impl Stream<Item = Either<Result<T>, F>> {
+    stream::iter(lookups.map(Either::Right))
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookups_run_ahead_of_the_next_result_as_the_request_limit_allows() {
+    let requests = Arc::new(Budget::new(Some(4), None));
+    let progress = Progress::default();
+    let started = Arc::new(AtomicUsize::new(0));
+    let lookups = (0..40u64).map(|n| {
+        let (requests, progress) = (requests.clone(), progress.clone());
+        let started = started.clone();
+        async move {
+            started.fetch_add(1, SeqCst);
+            let _slot = requests.acquire().await;
+            progress.start();
+            // The earlier ones of each round take longer.
+            tokio::time::sleep(Duration::from_millis(100 - n % 4)).await;
+            progress.finish();
+            Ok(n)
+        }
+    });
+    let begun = tokio::time::Instant::now();
+    let results = in_order(asked(lookups), requests.clone(), usize::MAX);
+    let mut results = std::pin::pin!(results);
+    assert_eq!(results.next().await.unwrap().unwrap(), 0);
+    // Twice the limit: those that wait for a slot show that there is demand.
+    assert_eq!(started.load(SeqCst), 8);
+    let mut found = vec![0];
+    while let Some(result) = results.next().await {
+        found.push(result.unwrap());
+    }
+    assert_eq!(found, Vec::from_iter(0..40));
+    assert_eq!(progress.peak(), 4);
+    assert!(begun.elapsed() <= Duration::from_millis(1000));
+
+    // Fewer where each may hold much.
+    let started = AtomicUsize::new(0);
+    let lookups = (0..40).map(|_| {
+        started.fetch_add(1, SeqCst);
+        std::future::ready(Ok(()))
+    });
+    let results = in_order(asked(lookups), requests.clone(), 3);
+    let mut results = std::pin::pin!(results);
+    results.next().await.unwrap().unwrap();
+    assert_eq!(started.load(SeqCst), 3);
+}
+
+/// The caller may send requests of its own between two results. Lookups that
+/// run ahead must not keep the slots these need.
+#[tokio::test(start_paused = true)]
+async fn lookups_finish_their_requests_while_the_caller_is_busy() {
+    let requests = Arc::new(Budget::new(Some(2), None));
+    let lookups = (0..8).map(|n| {
+        let requests = requests.clone();
+        async move {
+            let _slot = requests.acquire().await;
+            tokio::time::sleep(Duration::from_millis(100 * n)).await;
+            Ok(n)
+        }
+    });
+    let results = in_order(asked(lookups), requests.clone(), usize::MAX);
+    let mut results = std::pin::pin!(results);
+    for n in 0..8 {
+        assert_eq!(results.next().await.unwrap().unwrap(), n);
+        let own = tokio::time::timeout(Duration::from_secs(5), requests.acquire());
+        drop(own.await.expect("a lookup keeps its slot"));
+    }
+    assert!(results.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn results_do_not_wait_for_lookups_still_to_come() {
+    let requests = Arc::new(Budget::new(None, None));
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    let lookups = stream::unfold(receiver, |mut receiver| async move {
+        let n: usize = receiver.recv().await?;
+        Some((Either::Right(async move { Ok(n) }), receiver))
+    });
+    let mut results = std::pin::pin!(in_order(lookups, requests, usize::MAX));
+    for n in 0..3 {
+        sender.send(n).await.unwrap();
+        assert_eq!(results.next().await.unwrap().unwrap(), n);
+    }
+    assert!(futures_util::poll!(results.next()).is_pending());
+    drop(sender);
+    assert!(results.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookups_after_a_failure_end_with_their_results() {
+    let requests = Arc::new(Budget::new(None, None));
+    let progress = Progress::default();
+    let lookups = (0..8).map(|n| {
+        let progress = progress.clone();
+        async move {
+            anyhow::ensure!(n != 1, "lookup failed");
+            if n > 1 {
+                /// Counts as finished also when it is dropped.
+                struct Running(Progress);
+                impl Drop for Running {
+                    fn drop(&mut self) {
+                        self.0.finish();
+                    }
+                }
+                progress.start();
+                let _running = Running(progress);
+                std::future::pending::<()>().await;
+            }
+            Ok(n)
+        }
+    });
+    let mut results = Box::pin(in_order(asked(lookups), requests, usize::MAX));
+    assert_eq!(results.next().await.unwrap().unwrap(), 0);
+    let error = results.next().await.unwrap().unwrap_err();
+    assert_eq!(error.to_string(), "lookup failed");
+    tokio::task::yield_now().await;
+    assert_eq!(progress.active.load(SeqCst), 6);
+    drop(results);
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(progress.active.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn known_results_wait_for_the_lookups_before_them() {
+    let requests = Arc::new(Budget::new(None, None));
+    let lookups = (0..12u64).map(|n| match n % 3 {
+        0 => Either::Right(async move {
+            tokio::time::sleep(Duration::from_millis(100 - n)).await;
+            Ok(n)
+        }),
+        _ => Either::Left(Ok(n)),
+    });
+    let begun = tokio::time::Instant::now();
+    let results = in_order(stream::iter(lookups), requests, usize::MAX);
+    let found: Vec<_> = results.map(|n| n.unwrap()).collect().await;
+    assert_eq!(found, Vec::from_iter(0..12));
+    assert!(begun.elapsed() <= Duration::from_millis(101));
+}

@@ -208,6 +208,16 @@ impl StartRule {
             self.batch_bytes,
         )
     }
+
+    /// The most workers for a same-machine copy that is planned completely
+    /// before any start. An earlier copy can have taught far more than so few
+    /// files can use, and even a worker without a file or a range has to
+    /// connect.
+    fn learned_for_small_plan(&self, files: usize, bytes: u64, min_split: u64) -> usize {
+        let ranges = usize::try_from(bytes / min_split).unwrap_or(usize::MAX);
+        let pieces = files.saturating_add(ranges);
+        self.workers.min(pieces.max(tune::start_local()))
+    }
 }
 
 /// The first fixed worker or first two automatic workers can use the
@@ -1850,10 +1860,10 @@ const CAPPED_SMALL_COPY_SECONDS: u64 = 1;
 
 fn small_blocks(
     response: Response,
-    count: usize,
+    counts: std::ops::RangeInclusive<usize>,
 ) -> Result<Vec<std::result::Result<SmallBlock, WireError>>> {
     match ok(response, "read small batch")? {
-        Response::SmallBlocks(blocks) if blocks.len() == count => Ok(blocks),
+        Response::SmallBlocks(blocks) if counts.contains(&blocks.len()) => Ok(blocks),
         other => bail!("unexpected response {other:?}"),
     }
 }
@@ -2086,7 +2096,7 @@ fn attempt_small_copy(
             } else {
                 let count = reads.len();
                 reader.send(Request::ReadSmallBatch(reads))?;
-                small_blocks(reader.recv()?, count)?
+                small_blocks(reader.recv()?, count..=count)?
             }
             .into_iter();
             let mut payloads = Vec::new();
@@ -4426,6 +4436,7 @@ fn run_transfer(
                         cached_clone_staging: false,
                         fast_batch_files,
                         batch_budget: WorkBudget::default(),
+                        sharing: None,
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
@@ -6379,6 +6390,9 @@ fn run_transfer(
                 (checked..jobs.len()).all(|idx| jobs[idx].entry.size <= streaming_batch_limit),
             );
             streaming_checked_jobs.set(jobs.len());
+            sched.read_in_portions(
+                local_batches && streaming_all_batched.get() && !streaming_replacement.get(),
+            );
         }
         let all_batched =
             streaming_all_batched.get() && anticipated.largest <= streaming_batch_limit;
@@ -6772,6 +6786,15 @@ fn run_transfer(
     }
     let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
+    // The most workers to start for a complete plan.
+    let planned_start = |files, bytes| {
+        let workers = connections.get();
+        if learned_start.get() && opts.same_host {
+            start_rule(workers).learned_for_small_plan(files, bytes, sched.min_split)
+        } else {
+            workers
+        }
+    };
     if scan_err.is_none() && !st.collision {
         match st.assess_fresh_capacity() {
             Ok(assessment) => fresh_capacity_assessment = assessment,
@@ -6800,10 +6823,11 @@ fn run_transfer(
                 if all_small && !opts.tuning.force_ranges() && bwlimit.is_none() {
                     if local_batches {
                         sched.set_batch_start(slow_first_copy);
+                        sched.read_in_portions(true);
                     }
                     start_rule(connections.get()).batched(files, bytes)
                 } else {
-                    connections.get()
+                    planned_start(files, bytes)
                 }
             })
         } else {
@@ -6936,6 +6960,7 @@ fn run_transfer(
                     // tree share one login just because the tail is small.
                     let share = streaming_all_shareable.get()
                         && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
+                    sched.read_in_portions(local_batches && share);
                     if local_batches && share {
                         // Only new files, none too large for a batch.
                         sched.set_batch_start(slow_first_copy);
@@ -6995,10 +7020,11 @@ fn run_transfer(
                             let jobs = sched.jobs.lock().unwrap();
                             jobs.len() == 1
                         };
+                    let most = planned_start(file_jobs, file_bytes);
                     let mut initial = if multiplex_small_files {
                         start_rule(connections.get()).batched(file_jobs, file_bytes)
                     } else {
-                        connections.get()
+                        most
                     };
                     if autotune
                         && fresh_destination
@@ -7141,7 +7167,7 @@ fn run_transfer(
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {
-                        sched.arm_direct_fallback(connections.get());
+                        sched.arm_direct_fallback(most);
                         initial = 1;
                     }
                     spawn_workers(

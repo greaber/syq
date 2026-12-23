@@ -224,7 +224,7 @@ type MountedCase<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str], &'a str);
 /// namespace of its own that ends with it. None where this account may not
 /// mount in one, except on GitHub, whose workflows allow it.
 #[cfg(target_os = "linux")]
-fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
+pub(super) fn syq_with_mounts(t: &Tmp, mounts: &[(&str, &str)], args: &[&str]) -> Option<Output> {
     let run = |mounts: &[(&str, &str)], command: &[&str]| {
         let mut unshare = Command::new("unshare");
         unshare
