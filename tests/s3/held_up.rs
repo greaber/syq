@@ -29,12 +29,13 @@ fn hold(gate: &(AtomicBool, AtomicBool)) {
     }
 }
 
-/// Keep the send buffers of clients smaller than a part, which looks sent once it is in
-/// there. Linux makes room for as many segments as may be in flight. That can be hundreds
-/// if packets came in another order on earlier connections, of 64 KiB each here.
-pub(super) fn take_small_segments(listener: &std::net::TcpListener) {
+/// Keep the buffers of connections smaller than a part, which looks sent once it is in
+/// there. Linux makes room to send as many segments as may be in flight. That can be
+/// hundreds if packets came in another order on earlier connections, of 64 KiB each here.
+pub(super) fn keep_buffers_small(listener: &std::net::TcpListener) {
+    let listener = socket2::SockRef::from(listener);
+    listener.set_recv_buffer_size(64 << 10).unwrap();
     if cfg!(target_os = "linux") {
-        let listener = socket2::SockRef::from(listener);
         listener.set_tcp_mss(1460).unwrap();
     }
 }
@@ -200,9 +201,9 @@ fn a_file_that_moved_does_not_go_again() {
         sparse(&format!("others/{i}"), 12 << 20);
     }
     let server = Server::with_source("held-up-moved", Some(&tree.join("nested/file")));
-    let started = std::time::Instant::now();
     let output = server
         .command_with_part_size(temp.path(), 1, false)
+        .env("SYQ_S3_DIAGNOSTICS", "1")
         .args(["--s3-endpoint", &server.address])
         .args(["--performance-tuning", "s3-part-size=64M"])
         .args([
@@ -215,8 +216,9 @@ fn a_file_that_moved_does_not_go_again() {
         ])
         .capture_output()
         .unwrap();
-    assert!(!output.status.success(), "{}", output_text(&output));
-    assert!(started.elapsed() < HELD, "{:?}", started.elapsed());
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("request_overdue"), "{text}");
     assert!(server.gate.0.load(Ordering::SeqCst), "it was not sent");
     assert!(!server.gate.1.load(Ordering::SeqCst), "it was sent again");
 }

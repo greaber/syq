@@ -292,25 +292,29 @@ fn median(of: &VecDeque<f64>) -> Option<f64> {
 impl Overdue {
     /// Forget the last batch, except for the requests it left in flight.
     pub fn restart(&mut self) {
+        let moving = std::mem::take(&mut self.moving);
         *self = Self {
-            moving: std::mem::take(&mut self.moving),
+            busiest: moving.len(),
+            moving,
             watched: self.watched,
             ..Self::default()
         };
     }
-    /// The attempt `moving` starts. What moves counts from the first one on. On a busy
-    /// machine, most may be done before anything looks at them.
+    /// The attempt `moving` starts. If it is the first one, or the first after a while,
+    /// what moves counts from now on. On a busy machine, most may be done before anything
+    /// looks at them.
     fn starts(&mut self, moving: Arc<Moving>) {
-        if self.began.is_none() {
-            self.began = Some(Instant::now());
-            let earlier = self.moving.iter().map(|moving| moving.progress().bytes);
-            let total = self.moved + earlier.sum::<u64>();
-            self.trail.0.push_back(Mark {
-                took: 0.0,
+        if !self.watched {
+            let at = Instant::now();
+            let began = *self.began.get_or_insert(at);
+            let now = at.saturating_duration_since(began).as_secs_f64();
+            let total = self.moved;
+            self.trail.0 = VecDeque::from([Mark {
+                took: now,
                 bytes: total,
-                now: 0.0,
+                now,
                 total,
-            });
+            }]);
         }
         self.moving.push(moving);
         self.busiest = self.busiest.max(self.moving.len());
@@ -367,7 +371,8 @@ impl Overdue {
             self.best = rate.max(self.best * (1.0 - fades));
             if rate > self.best / 4.0 {
                 self.rate = rate;
-                self.share = rate / flight as f64;
+                // Unless enough of them were in flight, it is that of earlier ones too.
+                self.share = rate / if busy { flight } else { self.busiest } as f64;
             }
         }
         if self.rate == 0.0 {

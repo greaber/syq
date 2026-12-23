@@ -124,11 +124,18 @@ async fn the_last_slow_requests_go_again() {
     assert_eq!(copy.overdue(), [0, 1, 2]);
 }
 
-/// On a busy machine, all others may be done before anything looks at them.
+/// On a busy machine, all others may be done before anything looks at them, also after a
+/// while without any.
 #[tokio::test(start_paused = true)]
 async fn what_moves_before_the_first_look_counts() {
-    for upload in [false, true] {
+    for (upload, pause) in [(false, 0), (true, 0), (false, 60), (true, 60)] {
         let mut copy = Fixture::new(16, 12 * 8 * MIB);
+        if pause > 0 {
+            copy.send(upload, 8 * MIB, 0).await;
+            copy.requests[0].attempt.moved(8 << 20);
+            copy.requests.pop().unwrap().attempt.succeeded();
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+        }
         for i in 0..12 {
             copy.send(upload, 8 * MIB, 0).await;
             let size = if i == 0 { MIB } else { 8 * MIB };
@@ -139,6 +146,43 @@ async fn what_moves_before_the_first_look_counts() {
         }
         copy.left.store(8 * MIB, Relaxed);
         copy.run(1.0).await;
+        assert_eq!(copy.overdue(), [0], "{upload} {pause}");
+    }
+}
+
+/// What the others moved is no measure for one alone.
+#[tokio::test(start_paused = true)]
+async fn the_last_request_stays_if_it_is_as_fast_as_each_of_the_others() {
+    let mut copy = Fixture::new(16, 4 * 64 * MIB);
+    for i in 0..4 {
+        copy.send(false, 64 * MIB, 30 * MIB).await;
+        let size = if i == 0 { MIB } else { 8 * MIB };
+        copy.requests[i].attempt.moved(size as usize);
+    }
+    copy.requests.truncate(1);
+    copy.left.store(64 * MIB, Relaxed);
+    copy.run(1.0).await;
+    assert!(copy.overdue().is_empty(), "{:?}", copy.overdue());
+}
+
+/// Requests of the last batch count for the most that were in flight.
+#[tokio::test(start_paused = true)]
+async fn one_that_is_stuck_since_the_last_batch_goes_again() {
+    for upload in [false, true] {
+        let mut copy = Fixture::new(16, 1 << 40);
+        for i in 0..12 {
+            let speed = if i == 0 { 0 } else { 64 * MIB };
+            copy.send(upload, 64 * MIB, speed).await;
+        }
+        copy.run(0.1).await;
+        copy.budget.configure(16, 256, false);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        // It only begins to move, and the others are done soon.
+        copy.requests[0].speed = MIB;
+        copy.run(0.1).await;
+        copy.requests.truncate(1);
+        copy.left.store(64 * MIB, Relaxed);
+        copy.run(2.0).await;
         assert_eq!(copy.overdue(), [0], "{upload}");
     }
 }
