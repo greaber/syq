@@ -1647,7 +1647,7 @@ fn connect_source(
             claim_workers
                 .checked_add(remote_source_handoff_workers)
                 .context("source worker count overflow")?,
-            false,
+            None,
         )?;
         let mut entries = Vec::with_capacity(sources.len());
         let entries =
@@ -4661,9 +4661,9 @@ fn run_transfer(
         && !opts.snapshots.enabled()
         && args.files_from.is_none()
         && args.mapping.input.is_none()
-        && !srcs[0].follows_root(args.follows_native_source_paths())
         // The source is looked at again before its new directory is created.
-        && args.native.target_existence != Existence::New;
+        && !(args.native.placement == Placement::Into
+            && args.native.target_existence == Existence::New);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
         None => (
@@ -4673,7 +4673,7 @@ fn run_transfer(
                 &args,
                 source_shared_workers,
                 source_independent_handoff_workers,
-                scan_at_once,
+                scan_at_once.then(|| srcs[0].follows_root(args.follows_native_source_paths())),
             )?,
             None,
         ),
@@ -7985,15 +7985,16 @@ pub(crate) fn source_context(source: &Location, args: &Args) -> String {
 }
 
 /// Register the sources of a copy. With `scan`, the only one is also scanned,
-/// without filters: that scan is the next thing the caller asks this
-/// connection for, or the connection is of no further use.
+/// without filters: that scan, which follows its root if `scan` says so, is
+/// the next thing the caller asks this connection for, or the connection is
+/// of no further use.
 pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
     args: &Args,
     shared_workers: usize,
     independent_handoff_workers: usize,
-    scan: bool,
+    scan: Option<bool>,
 ) -> Result<Vec<RegisteredSourceRoot>> {
     let (base, selections, symlink_policy) = source_registration(sources, args);
     let registered = conn.send_pending(Request::RegisterSourceRoots {
@@ -8003,11 +8004,13 @@ pub(crate) fn register_source_roots(
         shared_workers,
         independent_handoff_workers,
     })?;
-    let scan = scan && conn.scan_registered(&sources[0].path)?;
+    if let Some(follow_root) = scan {
+        conn.scan_registered(&sources[0].path, follow_root)?;
+    }
     match conn.take_reply(registered)? {
         Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => {
-            if scan {
-                conn.registered_scan_is_of(&sources[0].path, &roots[0].selection);
+            if scan.is_some() {
+                conn.registered_scan_is_of(&roots[0].selection);
             }
             Ok(roots)
         }

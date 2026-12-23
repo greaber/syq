@@ -267,6 +267,18 @@ fn a_pull_scans_its_only_source_as_it_registers_it() {
         (&["src/file"], &["--into", "dst"], true, &["file"]),
         (&["src/file"], &["--as", "dst/renamed"], true, &["renamed"]),
         (
+            &["src/file"],
+            &["--as-new", "dst/renamed"],
+            true,
+            &["renamed"],
+        ),
+        (
+            &["src/link", "--follow-src"],
+            &["--as", "dst"],
+            true,
+            &["file"],
+        ),
+        (
             &["--srcs-in", "src"],
             &["--into", "dst", "--dry-run"],
             true,
@@ -296,6 +308,10 @@ fn a_pull_scans_its_only_source_as_it_registers_it() {
         let t = Tmp::new();
         write(&t.path("src/file"), b"file");
         write(&t.path("src/nested/file"), b"nested/file");
+        if sources.contains(&"src/link") {
+            write(&t.path("linked/file"), b"file");
+            std::os::unix::fs::symlink("../linked", t.path("src/link")).unwrap();
+        }
         let mut command = named_file_pull(&t);
         for word in sources.iter().chain(options) {
             if word.starts_with("src/") || matches!(*word, "src" | "dst" | "dst/renamed") {
@@ -317,6 +333,34 @@ fn a_pull_scans_its_only_source_as_it_registers_it() {
             let expected = copied.contains(&name).then_some(contents);
             assert_eq!(fs::read(t.path("dst").join(name)).ok(), expected, "{case}");
         }
+    }
+}
+
+/// So is that of rsync, whose trailing slash follows a link to the source.
+#[cfg(debug_assertions)]
+#[test]
+fn an_rsync_pull_scans_its_only_source_as_it_registers_it() {
+    for (source, copied) in [
+        ("tree/", "dst/file"),
+        ("tree", "dst/tree/file"),
+        ("link/", "dst/file"),
+        ("tree/file", "dst/file"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        std::os::unix::fs::symlink("tree", t.path("link")).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        let out = confinement_remote_command(&t, false)
+            .arg("-a")
+            .arg(format!("fake:{}", t.s(source)))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, "registered\n", "{source}");
+        assert_eq!(read(&t.path(copied)), b"file", "{source}");
     }
 }
 
@@ -391,6 +435,7 @@ wait $!
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .env("FAKE_RSH", fake_rsh(&t))
         .env("SSH_ENDED", t.path("ended"))
+        .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
         .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
@@ -413,6 +458,10 @@ wait $!
     );
     assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
     assert!(t.path("ended").exists());
+    assert_eq!(
+        fs::read_to_string(t.path("windows")).unwrap(),
+        "registered\n"
+    );
 }
 
 #[cfg(debug_assertions)]

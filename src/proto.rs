@@ -1817,10 +1817,11 @@ pub enum WireRequest<Data> {
     /// ScanBatch and ScanDone replies. The first error ends the request.
     ScanFiles(Vec<RegisteredPath>),
     /// `Scan`, unfiltered, of the one source that the request before this one
-    /// registers, whose reference the sender does not have yet. `root` is as
+    /// registers, whose reference the sender does not have yet. The rest is as
     /// in `Scan`.
     ScanRegistered {
         root: PathBytes,
+        follow_root: bool,
     },
     /// Like TrySnapshot, on the local receiver only. Keep the other
     /// candidates of this group open, starting a new group at `first`.

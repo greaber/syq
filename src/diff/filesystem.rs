@@ -19,7 +19,7 @@ pub(super) fn scan(
         args,
         0,
         0,
-        false,
+        None,
     )?;
     let tree = Tree {
         source: roots[0].selection.clone(),

@@ -3517,7 +3517,13 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         .unwrap();
     let source = RegisteredPath::new(ticket.root_id(), b"source".to_vec()).unwrap();
     let other = RegisteredPath::new(ticket.root_id(), b"other".to_vec()).unwrap();
-    for (scanned, expected) in [(&source, true), (&other, false)] {
+    for (registered, scanned, follow_root, expected) in [
+        (true, &source, true, true),
+        (true, &other, true, false),
+        (true, &source, false, false),
+        // It belongs to no source until the registration has succeeded.
+        (false, &source, true, false),
+    ] {
         let mut conn = connection_replaying(&[
             Response::Ok,
             Response::ScanBatch(vec![entry(b"")]),
@@ -3525,15 +3531,17 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         ]);
         let sent = conn.requests_sent().unwrap();
         let registration = conn.send_pending(Request::TransportStats).unwrap();
-        assert!(conn.scan_registered(b"root").unwrap());
+        conn.scan_registered(b"root", true).unwrap();
         // Its reply comes first, and the scan waits behind it.
         assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
-        conn.registered_scan_is_of(b"root", &source);
+        if registered {
+            conn.registered_scan_is_of(&source);
+        }
         assert!(conn.send(Request::TransportStats).is_err());
         let result = conn.scan(
             b"root",
             Some(scanned),
-            false,
+            follow_root,
             &[],
             false,
             &mut |_| Ok(()),

@@ -1430,7 +1430,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             continue;
         }
         // From here on it is an ordinary scan, with every check of one.
-        if let Request::ScanRegistered { root } = req {
+        if let Request::ScanRegistered { root, follow_root } = req {
             let Some(source) = ops.only_source() else {
                 w.write_msg(&Response::Err("no single source is registered".into()))?;
                 continue;
@@ -1438,7 +1438,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             req = Request::Scan {
                 root,
                 source: Some(source),
-                follow_root: false,
+                follow_root,
                 ignore: Vec::new(),
                 report_ignored: false,
             };

@@ -263,11 +263,11 @@ pub trait Conn: Send {
     /// Start the unfiltered scan of the one source that the last request
     /// registers. Once that has succeeded the caller says which source it is
     /// (`registered_scan_is_of`) and scans it next, or abandons the
-    /// connection. False if this connection cannot.
-    fn scan_registered(&mut self, _root: &[u8]) -> Result<bool> {
-        Ok(false)
+    /// connection. A connection that cannot does nothing.
+    fn scan_registered(&mut self, _root: &[u8], _follow_root: bool) -> Result<()> {
+        Ok(())
     }
-    fn registered_scan_is_of(&mut self, _root: &[u8], _source: &RegisteredPath) {}
+    fn registered_scan_is_of(&mut self, _source: &RegisteredPath) {}
     /// Start the scans of these registered sources of this machine. The
     /// caller scans all of them, in order, with the same patterns, and may scan
     /// others in between.
@@ -547,11 +547,29 @@ enum Deferred {
     },
 }
 
+/// A scan requested before the caller asks for it.
+struct QueuedScan {
+    root: PathBytes,
+    /// None until the registration it was sent along with has succeeded.
+    source: Option<RegisteredPath>,
+    follow_root: bool,
+}
+
+impl From<(PathBytes, RegisteredPath)> for QueuedScan {
+    fn from((root, source): (PathBytes, RegisteredPath)) -> Self {
+        Self {
+            root,
+            source: Some(source),
+            follow_root: false,
+        }
+    }
+}
+
 /// Requests sent without waiting for their replies.
 #[derive(Default)]
 struct DeferredReplies {
     /// Streams consumed by scan_ahead, one ScanDone per registered root.
-    scans: VecDeque<(PathBytes, RegisteredPath)>,
+    scans: VecDeque<QueuedScan>,
     capacity: crate::resources::Capacity,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
@@ -1818,18 +1836,24 @@ impl Conn for RemoteConn {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
-    fn scan_registered(&mut self, root: &[u8]) -> Result<bool> {
+    fn scan_registered(&mut self, root: &[u8], follow_root: bool) -> Result<()> {
         self.send(Request::ScanRegistered {
             root: root.to_vec(),
+            follow_root,
         })?;
+        self.deferred.scans.push_back(QueuedScan {
+            root: root.to_vec(),
+            source: None,
+            follow_root,
+        });
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("registered"))?;
-        Ok(true)
+        Ok(())
     }
-    fn registered_scan_is_of(&mut self, root: &[u8], source: &RegisteredPath) {
-        self.deferred
-            .scans
-            .push_back((root.to_vec(), source.clone()));
+    fn registered_scan_is_of(&mut self, source: &RegisteredPath) {
+        if let Some(scan) = self.deferred.scans.front_mut() {
+            scan.source.get_or_insert_with(|| source.clone());
+        }
     }
     fn queue_file_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         anyhow::ensure!(
@@ -1844,7 +1868,7 @@ impl Conn for RemoteConn {
         ))?;
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into();
+        self.deferred.scans = roots.into_iter().map(QueuedScan::from).collect();
         Ok(())
     }
     fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
@@ -1873,7 +1897,7 @@ impl Conn for RemoteConn {
         }
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into();
+        self.deferred.scans = roots.into_iter().map(QueuedScan::from).collect();
         Ok(())
     }
     fn scan(
@@ -1912,11 +1936,12 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
-        if let Some((path, selection)) = self.deferred.scans.front() {
+        if let Some(scan) = self.deferred.scans.front() {
             anyhow::ensure!(
-                path == root
-                    && Some(selection) == source
-                    && !follow_root
+                scan.root == root
+                    && scan.source.is_some()
+                    && scan.source.as_ref() == source
+                    && scan.follow_root == follow_root
                     && ignore.is_empty()
                     && !report_ignored,
                 "source scan does not match the queued selection"
