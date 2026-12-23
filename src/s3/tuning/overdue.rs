@@ -235,7 +235,9 @@ impl Moving {
         }
         let mark = pace.mark(took, moved.bytes);
         let first = *moved.first.get_or_insert(mark);
-        let then = moved.trail.back(mark, span)?;
+        // Those from before the connection was up to speed are for `crawls`.
+        let then = moved.trail.back(mark, span);
+        let then = then.filter(|then| then.took >= RAMP * pace.round)?;
         if rest == 0 || moved.again || pace.rate == 0.0 {
             return None;
         }
@@ -430,26 +432,26 @@ impl Overdue {
 /// The copy whose requests a budget follows.
 pub(super) struct Job {
     control: Arc<ControlSamples>,
-    left: Box<dyn Fn() -> u64 + Send + Sync>,
+    left: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
 }
 
 impl Budget {
-    /// Send long requests again that hold the copy up, which has as many bytes
-    /// to move as `left` returns. Counts the user fixed stay as they are.
+    /// Send long requests again that hold the copy up. `left` returns the bytes
+    /// and the files that it has to move. Counts the user fixed stay as they are.
     pub(super) fn follow(
         &self,
         control: Arc<ControlSamples>,
-        left: impl Fn() -> u64 + Send + Sync + 'static,
+        left: impl Fn() -> (u64, u64) + Send + Sync + 'static,
     ) {
         if self.state.lock().unwrap().control.is_some() {
             let left = Box::new(left);
             let _ = self.job.set(Job { control, left });
         }
     }
-    /// Whether more requests at once would come too late to help, if nearly all are
-    /// long: those that are still to be sent will have a slot before a new
-    /// connection could come up to speed. `slots` are those in use and all, and a
-    /// request takes about as long as `response`.
+    /// Whether more requests at once would come too late to help: those that are
+    /// still to be sent will have a slot before a new connection could come up to
+    /// speed. `slots` are those in use and all, and a long request takes about as
+    /// long as `response`.
     pub(super) fn too_late(
         &self,
         overdue: &Overdue,
@@ -457,17 +459,18 @@ impl Budget {
         response: Duration,
         now: Instant,
     ) -> bool {
-        let flight = overdue.moving.len();
-        let long = flight > 0 && flight >= active - active / 8;
-        let Some(job) = self.job.get().filter(|_| long) else {
+        let flight = overdue.moving.len() as u64;
+        let Some(job) = self.job.get().filter(|_| flight > 0) else {
             return false;
         };
+        let (left, files) = (job.left)();
+        // Many small files may be waiting, whose bytes do not tell how many.
+        if left < LONG.saturating_mul(files) {
+            return false;
+        }
         let sizes: u64 = overdue.moving.iter().map(|moving| moving.size).sum();
-        let unsent = (job.left)().saturating_sub(sizes);
-        let Some(last) = unsent
-            .div_ceil((sizes / flight as u64).max(1))
-            .checked_sub(1)
-        else {
+        let unsent = left.saturating_sub(sizes).div_ceil(sizes / flight);
+        let Some(last) = unsent.checked_sub(1) else {
             return true;
         };
         // How long each slot is still taken, the first ones not at all.
@@ -495,7 +498,7 @@ impl Budget {
         let round = job.control.round_trip().unwrap_or(UNKNOWN_ROUND);
         // While the service refuses requests, how many it takes sets the pace.
         if state.pressure.is_none() {
-            let (left, slots) = ((job.left)(), (state.active, state.limit));
+            let (left, slots) = ((job.left)().0, (state.active, state.limit));
             let round = round.as_secs_f64();
             state.overdue.look(Instant::now(), round, left, slots);
         }

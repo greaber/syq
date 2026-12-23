@@ -8,6 +8,7 @@ const MIB: u64 = 1 << 20;
 struct Fixture {
     budget: Arc<Budget>,
     left: Arc<AtomicU64>,
+    files: Arc<AtomicU64>,
     requests: Vec<Request>,
 }
 struct Request {
@@ -26,11 +27,15 @@ impl Fixture {
         let control = ControlSamples::default();
         control.observe(Duration::from_millis(20));
         let left = Arc::new(AtomicU64::new(left));
-        let counter = left.clone();
-        budget.follow(Arc::new(control), move || counter.load(Relaxed));
+        let files = Arc::new(AtomicU64::new(1));
+        let count = (left.clone(), files.clone());
+        budget.follow(Arc::new(control), move || {
+            (count.0.load(Relaxed), count.1.load(Relaxed))
+        });
         Self {
             budget,
             left,
+            files,
             requests: Vec::new(),
         }
     }
@@ -627,8 +632,11 @@ async fn the_limit_does_not_grow_if_the_last_requests_soon_have_a_slot() {
     assert!(too_late(0, (16, 16)) && too_late(5, (16, 16)));
     assert!(!too_late(6, (16, 16)) && !too_late(100, (16, 16)));
     assert!(too_late(6, (16, 17)));
-    // Many short requests may wait behind a few long ones.
-    assert!(!too_late(0, (100, 100)));
+    // Other files share the last bytes. If there are many, so are their requests.
+    copy.files.store(17, Relaxed);
+    assert!(too_late(1, (16, 16)));
+    copy.files.store(35, Relaxed);
+    assert!(!too_late(1, (16, 16)));
 
     for (unsent, limit) in [(0, 16), (16, 32)] {
         let mut copy = Fixture::new(16, (32 + unsent) * 8 * MIB);
@@ -713,6 +721,20 @@ async fn the_last_download_stays_while_it_gains_speed() {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(copy.overdue().is_empty(), "{left}");
     }
+}
+
+/// That rule may no longer apply, as when no slot is free any more. Then what a
+/// connection moved before it was up to speed does not count.
+#[tokio::test(start_paused = true)]
+async fn a_download_from_the_end_of_a_copy_is_judged_as_any_other_afterwards() {
+    let mut copy = last(false, 0.0).await;
+    copy.requests[0].speed = MIB;
+    copy.run(0.05).await;
+    copy.budget.state.lock().unwrap().limit = 1;
+    copy.run(0.11).await;
+    copy.requests[0].speed = 25 * MIB;
+    copy.run(0.15).await;
+    assert!(copy.overdue().is_empty());
 }
 
 /// A wait that is given up, as when the copy fails, leaves the count right.
@@ -810,7 +832,7 @@ async fn copy(parts: usize, upload: bool, follow: bool) -> (f64, usize) {
         let control = ControlSamples::default();
         control.observe(Duration::from_millis(20));
         let left = left.clone();
-        budget.follow(Arc::new(control), move || left.load(Relaxed));
+        budget.follow(Arc::new(control), move || (left.load(Relaxed), 1));
     }
     let (sent, sharing) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let seed = std::cell::Cell::new(1u32);

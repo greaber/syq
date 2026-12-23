@@ -584,7 +584,7 @@ impl Engine {
             && args.transfer.bwlimit_bytes == 0
         {
             let progress = progress.clone();
-            tuning.follow_requests(move || progress.bytes_left());
+            tuning.follow_requests(move || (progress.bytes_left(), progress.files_left()));
         }
         super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());

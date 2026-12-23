@@ -322,9 +322,9 @@ impl Tuning {
     pub fn tigris(&self) -> bool {
         self.tigris
     }
-    /// Send long requests again that hold the copy up, which still has as many
-    /// bytes to move as `left` returns.
-    pub fn follow_requests(&self, left: impl Fn() -> u64 + Send + Sync + 'static) {
+    /// Send long requests again that hold the copy up. `left` returns the bytes
+    /// and the files that it still has to move.
+    pub fn follow_requests(&self, left: impl Fn() -> (u64, u64) + Send + Sync + 'static) {
         self.requests.follow(self.control.clone(), left);
     }
     /// Start a batch at `initial` requests, whose memory and descriptors
