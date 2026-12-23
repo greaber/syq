@@ -867,8 +867,8 @@ impl State {
         if !refused {
             self.apart.accepts(now);
         }
-        if let Some(round) = place.apart {
-            self.apart.answered(refused, round, took, jitter, now);
+        if let Some(flight) = place.apart {
+            self.apart.answered(refused, flight, took, jitter, now);
         }
         let Some(pressure) = &mut self.pressure else {
             return;
@@ -1012,10 +1012,10 @@ struct Place {
     /// The service answered it since, other than with a refusal or an error
     /// of its own.
     accepted: bool,
-    /// How often it was refused, and if that is why it is judged apart, the
-    /// round there in which it was last sent.
+    /// How often it was refused, and if that is why it is judged apart, what is
+    /// known there about the last time it was sent.
     refusals: u32,
-    apart: Option<u64>,
+    apart: Option<apart::Flight>,
     /// Retries left after the next one, how often it went again before its
     /// backoff ended, whether such a try has no answer yet, how much time they
     /// saved, and until when the service asked it to wait.

@@ -217,10 +217,6 @@ impl Pressure {
     fn open(&self, now: Instant) -> usize {
         usize::from(self.open_until.is_some_and(|until| now < until))
     }
-    /// Whether requests go one at a time with a pause in between.
-    pub fn paces(&self) -> bool {
-        !self.pause.is_zero()
-    }
     /// When to call `tick`, which is never more than a second later.
     pub fn alarm(&self, now: Instant) -> Instant {
         let later = now + QUIET;

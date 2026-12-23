@@ -18,8 +18,8 @@
 //! - When one was accepted and leaves, its place is free. The one that was
 //!   refused most often gets it, as it has the fewest retries left. At other
 //!   times the next one may be refused, and the one goes that was refused least
-//!   often. So it does if the service takes so many of them per second rather
-//!   than at once, which the pauses of `Pressure` show.
+//!   often. A service that takes so many of them per second rather than at once
+//!   has no such places. Then those that go next are refused as often as others.
 //! - If none of them is accepted for a minute, the service may refuse them for
 //!   good. Then the limit holds them back no longer. Each goes once its backoff
 //!   has ended, and runs out of retries like that. After another minute they do
@@ -54,14 +54,19 @@ const LATE: Duration = Duration::from_secs(1);
 /// unless their share is larger by as much, among so many answers at least.
 const BY_CHANCE: f64 = 0.25;
 const ENOUGH: f64 = 50.0;
+/// If more than this share is refused of those that go right after another was
+/// accepted, that one has not left a place.
+const TAKEN: f64 = 0.2;
 
 pub(super) struct Apart<T> {
     /// Those that wait, in the order in which they came.
     line: VecDeque<Waiting<T>>,
     limit: Pressure,
     in_flight: usize,
-    /// Whether an accepted one has left its place, which is free since.
+    /// Whether an accepted one has left and none was sent since, and how often
+    /// those are refused that go next.
     vacant: bool,
+    next: Share,
     /// Counts the rounds of `limit`.
     round: u64,
     /// How those fare that go early.
@@ -78,8 +83,17 @@ pub(super) struct Apart<T> {
     these: Share,
     /// Whether these were refused much more often.
     more: bool,
+    /// How many were refused in a row, of either.
+    row: u32,
     /// Whether the service has accepted any request.
     accepts: bool,
+}
+/// One in flight: the round of the limit in which it was sent, and whether that
+/// was right after another was accepted.
+#[derive(Clone, Copy)]
+pub(super) struct Flight {
+    round: u64,
+    next: bool,
 }
 struct Waiting<T> {
     request: T,
@@ -113,6 +127,7 @@ impl<T> Apart<T> {
             limit: Pressure::new(most, START, now),
             in_flight: 0,
             vacant: false,
+            next: Share::default(),
             round: 0,
             tries: Tries::new(START_EARLY),
             refused: None,
@@ -121,6 +136,7 @@ impl<T> Apart<T> {
             first: Share::default(),
             these: Share::default(),
             more: false,
+            row: 0,
             accepts: false,
         }
     }
@@ -128,7 +144,7 @@ impl<T> Apart<T> {
     pub fn restart(&mut self, most: usize, now: Instant) {
         self.tries.restart(START_EARLY);
         (self.refused, self.longest) = (None, Duration::ZERO);
-        (self.first, self.these) = Default::default();
+        (self.first, self.these, self.next) = Default::default();
         (self.more, self.accepts, self.vacant) = (false, false, false);
         self.limit = Pressure::new(most, START, now);
         self.round += 1;
@@ -141,10 +157,14 @@ impl<T> Apart<T> {
     /// A request sent for the first time was refused or not.
     pub fn first_try(&mut self, refused: bool) {
         self.first.count(refused);
+        self.row += u32::from(refused);
     }
     /// The service accepted a request, whichever it was.
     pub fn accepts(&mut self, now: Instant) {
-        // In an outage all are refused, whatever the reason was before.
+        if f64::from(std::mem::take(&mut self.row)) >= ENOUGH {
+            // In an outage, all are refused. That says nothing about these.
+            self.these = Share::default();
+        }
         if self.by_chance() && self.these.answers >= ENOUGH {
             self.more = self.these.refused > self.first.refused + BY_CHANCE;
         }
@@ -214,7 +234,7 @@ impl<T> Apart<T> {
         };
         let line = self.line.iter().enumerate();
         let line = line.filter(|(_, waiting)| goes(waiting));
-        let next = if holds && self.vacant {
+        let next = if holds && self.vacant && self.next.refused <= TAKEN {
             let last = |waiting: &Waiting<T>| (waiting.refusals, waiting.rested.is_none());
             line.rev().max_by_key(|(_, waiting)| last(waiting))
         } else {
@@ -239,11 +259,11 @@ impl<T> Apart<T> {
         }
         self.next(now, |_| false).map(|(request, _)| request)
     }
-    /// A request is in flight from now on that was refused so often. Returns the
-    /// round for `answered` if it is one of these.
-    pub fn sent(&mut self, refusals: u32, now: Instant) -> Option<u64> {
+    /// A request is in flight from now on that was refused so often. Returns what
+    /// `answered` needs to know if it is one of these.
+    pub fn sent(&mut self, refusals: u32, now: Instant) -> Option<Flight> {
         // Whichever it is, it may take the place.
-        self.vacant = false;
+        let next = std::mem::take(&mut self.vacant);
         if refusals < OFTEN {
             return None;
         }
@@ -252,18 +272,20 @@ impl<T> Apart<T> {
             self.since = now;
         }
         self.in_flight += 1;
-        Some(self.round)
+        Some(Flight {
+            round: self.round,
+            next,
+        })
     }
     /// One left the service.
     pub fn left(&mut self) {
         self.in_flight -= 1;
     }
-    /// One that left the service was sent in `round` and refused or not, after
-    /// it `took` this long.
+    /// One that left the service was refused or not, after it `took` this long.
     pub fn answered(
         &mut self,
         refused: bool,
-        round: u64,
+        flight: Flight,
         took: Duration,
         jitter: impl FnOnce() -> f64,
         now: Instant,
@@ -271,6 +293,7 @@ impl<T> Apart<T> {
         if refused {
             self.refused.get_or_insert(now);
             self.longest = self.longest.max(took);
+            self.row += 1;
         } else {
             (self.refused, self.longest) = (None, Duration::ZERO);
         }
@@ -281,11 +304,14 @@ impl<T> Apart<T> {
         if self.by_chance() {
             self.these.count(refused);
         }
-        let (current, in_flight) = (round == self.round, self.in_flight);
+        if flight.next {
+            self.next.count(refused);
+        }
+        let (current, in_flight) = (flight.round == self.round, self.in_flight);
         let change = self
             .limit
             .answered(refused, current, in_flight, took, jitter, now);
-        self.vacant = !refused && !self.limit.paces();
+        self.vacant = !refused;
         self.apply(change, now);
     }
     /// One that went early ended with a refusal or not, or with neither. No more
@@ -336,7 +362,7 @@ mod tests {
     struct Sent {
         request: u32,
         early: bool,
-        round: u64,
+        flight: Flight,
         at: Instant,
     }
 
@@ -361,7 +387,7 @@ mod tests {
         Some(Sent {
             request,
             early,
-            round: apart.sent(OFTEN, now).unwrap(),
+            flight: apart.sent(OFTEN, now).unwrap(),
             at: now,
         })
     }
@@ -374,7 +400,7 @@ mod tests {
         if sent.early {
             apart.ended(Some(refused), 4096, now);
         }
-        apart.answered(refused, sent.round, now - sent.at, || 0.5, now);
+        apart.answered(refused, sent.flight, now - sent.at, || 0.5, now);
     }
     /// So many requests are sent for the first time, and one in so many of them
     /// is refused.
@@ -459,13 +485,15 @@ mod tests {
     #[test]
     fn a_free_place_is_for_the_one_with_the_fewest_retries_left() {
         let now = Instant::now();
-        // An accepted one leaves. Then another request may take its place, or
-        // chance explains why these are refused.
+        // One was accepted and leaves, unless it is still in flight or was
+        // refused. Then another request may take its place, or chance explains
+        // why these are refused.
         for (left, taken, by_chance, first) in [
-            (false, false, false, 4),
-            (true, false, false, 8),
-            (true, true, false, 4),
-            (true, false, true, 4),
+            (None, false, false, 4),
+            (Some(true), false, false, 4),
+            (Some(false), false, false, 8),
+            (Some(false), true, false, 4),
+            (Some(false), false, true, 4),
         ] {
             let mut apart = waiting(1, now);
             let one = send_one(&mut apart, now).unwrap();
@@ -480,38 +508,46 @@ mod tests {
             }
             // Those that rest do not get it, however often they were refused.
             apart.push(9, 9, now, 2, false, now);
-            if left {
-                answer(&mut apart, &one, false, now);
+            if let Some(refused) = left {
+                answer(&mut apart, &one, refused, now);
             }
             if taken {
-                assert_eq!(apart.sent(OFTEN - 1, now), None);
+                assert!(apart.sent(OFTEN - 1, now).is_none());
             }
             let sent = send(&mut apart, now);
             let mut order = vec![4, 5, 7, 8, 80];
             order.retain(|refusals| *refusals != first);
             order.insert(0, first);
             let went: Vec<_> = sent.iter().map(|one| one.request).collect();
-            assert_eq!(went, order, "{left} {taken} {by_chance}");
+            assert_eq!(went, order, "{left:?} {taken} {by_chance}");
         }
     }
 
     /// If the service takes so many per second, none leaves a place.
     #[test]
-    fn no_place_is_free_while_there_are_pauses() {
+    fn no_place_is_free_if_those_that_go_next_are_refused() {
         let mut now = Instant::now();
-        let mut apart = waiting(1, now);
-        for _ in 0..5 {
-            now += Duration::from_secs(1);
+        let mut apart = waiting(0, now);
+        let mut went = Vec::new();
+        for refused in [true, false, true, false, false, false, false, false, false] {
+            for refusals in [4, 6, 8] {
+                apart.push(refusals, refusals, now, 0, true, now);
+            }
+            // One is accepted. The one that goes next is refused or not.
             let one = send_one(&mut apart, now).unwrap();
-            refuse(&mut apart, one, now);
+            answer(&mut apart, &one, false, now);
+            now += Duration::from_secs(1);
+            let next = send_one(&mut apart, now).unwrap();
+            answer(&mut apart, &next, refused, now);
+            now += Duration::from_secs(1);
+            went.push(next.request);
+            // Another request follows on that.
+            assert!(apart.sent(0, now).is_none());
+            apart.line.clear();
         }
-        now += Duration::from_secs(1);
-        let one = send_one(&mut apart, now).unwrap();
-        for refusals in [8, 4] {
-            apart.push(refusals, refusals, now, 0, true, now);
-        }
-        answer(&mut apart, &one, false, now);
-        assert_eq!(send_one(&mut apart, now).unwrap().request, 4);
+        assert_eq!(went, [8, 6, 6, 6, 6, 6, 6, 6, 6]);
+        // Two of ten are few.
+        assert!((TAKEN..TAKEN + 0.03).contains(&apart.next.refused));
     }
 
     #[test]
@@ -575,7 +611,10 @@ mod tests {
         // After a last attempt, a request does not come back.
         for last in [false, true] {
             let mut now = Instant::now();
-            let mut apart = waiting(400, now);
+            let mut apart = waiting(401, now);
+            // All are in line when one is accepted. The others are not.
+            let one = send_one(&mut apart, now).unwrap();
+            answer(&mut apart, &one, false, now);
             let end = now + PATIENCE + ROUND_TRIP;
             let mut refused = 0;
             while now < end {
@@ -636,27 +675,29 @@ mod tests {
         }
     }
 
-    /// If one was refused late, nothing shows that others will not be.
+    /// If one was refused late, others in flight may be so as well.
     #[test]
     fn the_minute_does_not_start_again_once_one_was_refused_late() {
-        for late in [3, 20] {
-            let start = Instant::now();
-            let mut now = start;
-            let mut apart = waiting(100, now);
-            round(&mut apart, 0, &mut now);
-            let mut in_flight: Vec<Sent> = Vec::new();
-            while in_flight.len() < 50 {
-                now += Duration::from_secs(1);
-                let ends = |one: &mut Sent| now >= one.at + Duration::from_secs(late);
-                let ended: Vec<_> = in_flight.extract_if(.., ends).collect();
-                for one in ended {
-                    refuse(&mut apart, one, now);
+        for late in [0, 3, 20] {
+            let mut now = Instant::now();
+            let mut apart = waiting(1, now);
+            let end = now + PATIENCE + Duration::from_secs(1);
+            while now < end {
+                let one = send_one(&mut apart, now).unwrap();
+                for _ in 0..late {
+                    now += Duration::from_secs(1);
+                    apart.tick(now);
                 }
-                apart.tick(now);
-                in_flight.extend(send(&mut apart, now));
+                refuse(&mut apart, one, now);
+                now += Duration::from_secs(1);
             }
-            let took = now - start;
-            assert!(took < PATIENCE + Duration::from_secs(5), "{took:?}");
+            // The next one has been in flight for almost as long.
+            send_one(&mut apart, now).unwrap();
+            now += Duration::from_secs(late);
+            assert!(!apart.patient(PATIENCE, now), "{late}");
+            // It is not refused.
+            now += LATE + Duration::from_secs(late);
+            assert!(apart.patient(PATIENCE, now), "{late}");
         }
     }
 
@@ -743,12 +784,22 @@ mod tests {
                 for (asked, one) in sent.into_iter().enumerate() {
                     answer(&mut apart, &one, asked % these == 0, now);
                     push_due(&mut apart, one.request, now);
+                    if asked % 20 == 0 && first > 1 {
+                        apart.accepts(now);
+                    }
                 }
             }
             assert_eq!(went[0], 100);
             // By chance, or in an outage, none of them waits.
             assert_eq!(went[2] <= 1, holds, "{went:?}");
             assert_eq!(went[2] == 100, !holds, "{went:?}");
+            // That does not change when others are refused as often.
+            if holds {
+                first_tries(&mut apart, 100, 1, now);
+                first_tries(&mut apart, 9, 3, now);
+                now += Duration::from_secs(2);
+                assert!(send(&mut apart, now).len() <= 1);
+            }
         }
     }
 
@@ -762,8 +813,10 @@ mod tests {
         assert_eq!(sent.len(), 100);
         for one in sent {
             refuse(&mut apart, one, now);
+            if apart.line.len() % 20 == 0 {
+                apart.accepts(now);
+            }
         }
-        apart.accepts(now);
         let limit = apart.limit.limit();
         assert!(limit < 50, "{limit}");
         assert_eq!(send(&mut apart, now).len(), limit);
@@ -788,6 +841,20 @@ mod tests {
 
     #[test]
     fn an_outage_or_a_few_answers_do_not_make_the_limit_hold() {
+        // An outage starts when some first tries are refused already.
+        let mut now = Instant::now();
+        let mut apart = waiting(100, now);
+        first_tries(&mut apart, 60, 2, now);
+        for _ in 0..2 {
+            now += ROUND_TRIP;
+            let sent = send(&mut apart, now);
+            assert_eq!(sent.len(), 100);
+            for one in sent {
+                refuse(&mut apart, one, now);
+            }
+        }
+        first_tries(&mut apart, 60, 2, now);
+        assert_eq!(send(&mut apart, now).len(), 100);
         // So many first tries are accepted before, one in so many is refused
         // then, and so many of these.
         for (before, one_in, these) in [(100, 1, 100), (0, 3, 40)] {
