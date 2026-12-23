@@ -1694,10 +1694,15 @@ fn mv_keeps_requested_hard_links_across_mounts() {
     assert_eq!(read(&t.path("dest/last")), b"linked");
 }
 
-/// When the first rename after a merge is denied, a copy of the waiting
-/// sources may still find that the destination already has them.
+/// When a rename after a merge is denied, nothing is removed. Moving the
+/// sources separately then works: a copy finds that the destination already
+/// has the file.
 #[test]
-fn mv_copies_the_waiting_sources_when_their_rename_is_denied() {
+fn mv_removes_nothing_when_a_rename_after_a_merge_is_denied() {
+    if root() {
+        eprintln!("skipped: root can write to a read-only directory");
+        return;
+    }
     let t = Tmp::new();
     write(&t.path("tree/a"), b"a");
     write(&t.path("file"), b"same");
@@ -1707,11 +1712,23 @@ fn mv_copies_the_waiting_sources_when_their_rename_is_denied() {
     let output = verb(&t, &["mv", "tree", "file", "--into", "dest"])
         .run()
         .unwrap();
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("cannot rename file to dest/file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("have not been removed"), "{stderr}");
+    assert_eq!(read(&t.path("tree/a")), b"a");
+    assert_eq!(read(&t.path("file")), b"same");
+
+    for source in ["tree", "file"] {
+        let output = verb(&t, &["mv", source, "--into", "dest"]).run().unwrap();
+        assert_output_ok(&output);
+        assert!(!t.path(source).exists());
+    }
     fs::set_permissions(t.path("dest"), fs::Permissions::from_mode(0o755)).unwrap();
-    assert_output_ok(&output);
     assert_eq!(read(&t.path("dest/tree/a")), b"a");
-    assert_eq!(read(&t.path("dest/file")), b"same");
-    assert!(!t.path("tree").exists() && !t.path("file").exists());
 }
 
 /// A rename that takes along what another source's path goes through does
@@ -1738,4 +1755,55 @@ fn mv_finds_every_copied_source_after_renames_that_move_its_path() {
             "{args:?}"
         );
     }
+}
+
+/// Where inode numbers belong to names, two names that differ in case are
+/// still two entries if the directory lists both.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_moves_between_names_that_differ_in_case_where_case_counts() {
+    let t = Tmp::new();
+    write(&t.path("d/sub/kept"), b"kept");
+    if t.path("d/SUB").exists() {
+        eprintln!("skipped: this filesystem ignores case");
+        return;
+    }
+    write(&t.path("d/Sub/file"), b"file");
+    let output = verb(&t, &["mv", "d/Sub", "--as", "d/sub"])
+        .env("SYQ_TEST_UNTRUSTED_LINK_COUNTS", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("d/sub/file")), b"file");
+    assert_eq!(read(&t.path("d/sub/kept")), b"kept");
+    assert!(!t.path("d/Sub").exists());
+}
+
+/// A source whose path goes through a symlink that is itself renamed is not
+/// left behind.
+#[test]
+fn mv_removes_a_source_whose_path_goes_through_another_source() {
+    let t = Tmp::new();
+    write(&t.path("real/x/f"), b"f");
+    fs::create_dir(t.path("s")).unwrap();
+    std::os::unix::fs::symlink("../real", t.path("s/link")).unwrap();
+    fs::create_dir_all(t.path("d/x")).unwrap();
+    let output = verb(
+        &t,
+        &[
+            "mv",
+            "--follow-src",
+            "--srcs-in",
+            "s",
+            "--src-dir",
+            "s/link/x",
+            "--into",
+            "d",
+        ],
+    )
+    .run()
+    .unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("d/x/f")), b"f");
+    assert!(!t.path("real/x").exists());
 }

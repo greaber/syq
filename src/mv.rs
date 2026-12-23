@@ -25,11 +25,9 @@
 //! Where only some sources need the copy, the others are renamed between
 //! that copy and its removal, if they are still what they were. Whether a
 //! source can be renamed is settled before anything changes, as far as that
-//! can be known. If the first rename then fails all the same, the sources
-//! waiting for theirs are copied too; the whole command does not start over,
-//! because the sources may have changed. Once one source has been renamed, a
-//! failure ends the move and says which sources are left: the paths given may
-//! lead elsewhere by then.
+//! can be known. Once a part of the move has run, a rename that fails ends
+//! it, removes nothing, and says which sources are left: no other copy
+//! starts, because the paths given may lead elsewhere by then.
 //!
 //! SIGINT, SIGTERM and SIGHUP pass on to the `syq rm` and `syq cp` it runs;
 //! once they have ended, so does `syq mv`, by the same signal.
@@ -109,7 +107,7 @@ pub(crate) fn run(argv: &[OsString]) -> Result<i32> {
         let nested = local.check_overlap()?;
         if let Some(plan) = local.plan_renames(nested, request.asks_for_metadata()) {
             if plan.copied.is_empty() {
-                if let Renamed::Ended(code) = rename(plan, copy)? {
+                if let Some(code) = rename(plan, copy)? {
                     return Ok(code);
                 }
             } else {
@@ -310,6 +308,18 @@ fn mount(directory: &File) -> Option<u64> {
     }
 }
 
+/// Whether a directory is on an overlay filesystem, as in containers.
+fn on_overlay(directory: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::fsops::file_system_of(directory)
+        .is_ok_and(|file_system| file_system.facts().kind == "overlay");
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = directory;
+        false
+    }
+}
+
 /// A local move's paths, resolved as the copy and the removal resolve them.
 struct Local<'a> {
     copy: &'a Args,
@@ -344,6 +354,8 @@ enum Landing {
     Exact {
         /// The entry there now, if any.
         entry: Option<(Id, Option<Id>, Vec<u8>)>,
+        /// The directory holding it, if it has a name there.
+        directory: Option<File>,
         /// The directories above it, nearest first.
         above: Vec<Id>,
     },
@@ -433,24 +445,25 @@ impl<'a> Local<'a> {
             ) else {
                 return Ok(None);
             };
-            let parent_entry = |parent: &File, metadata, name: &CString| {
-                let above = ancestry(parent);
-                let parent = above.first().copied();
-                (
-                    above,
-                    Some((id(metadata), parent, name.to_bytes().to_vec())),
-                )
+            let held_entry = |parent: File, metadata, name: &CString| {
+                let above = ancestry(&parent);
+                let entry = (
+                    id(metadata),
+                    above.first().copied(),
+                    name.to_bytes().to_vec(),
+                );
+                (above, Some(entry), Some(parent))
             };
-            let (above, entry) = match resolved {
+            let (above, entry, directory) = match resolved {
                 PinnedPath::Missing(missing) => {
                     let (parent, components) = missing.into_parts();
                     check_missing(&self.target_label(), &components)?;
-                    (ancestry(&parent), None)
+                    (ancestry(&parent), None, None)
                 }
                 PinnedPath::Leaf(leaf) => {
                     let metadata = leaf.metadata();
                     let (parent, name, _, _) = leaf.into_parts();
-                    parent_entry(&parent, metadata, &name)
+                    held_entry(parent, metadata, &name)
                 }
                 PinnedPath::Directory(directory) => {
                     let metadata = directory.metadata();
@@ -458,17 +471,21 @@ impl<'a> Local<'a> {
                     match entry {
                         Some(entry) => {
                             let (parent, name, _, _) = entry.into_parts();
-                            parent_entry(&parent, metadata, &name)
+                            held_entry(parent, metadata, &name)
                         }
                         None => {
                             let above = ancestry(&directory).into_iter().skip(1).collect();
-                            (above, Some((id(metadata), None, Vec::new())))
+                            (above, Some((id(metadata), None, Vec::new())), None)
                         }
                     }
                 }
                 PinnedPath::OpenFile(_) => return Ok(None),
             };
-            return Ok(Some(Landing::Exact { entry, above }));
+            return Ok(Some(Landing::Exact {
+                entry,
+                directory,
+                above,
+            }));
         }
         let Ok(resolved) = OperatorResolver::resolve_process(
             &target,
@@ -615,16 +632,21 @@ impl<'a> Local<'a> {
             .map(|(index, root)| (root.id, index))
             .collect();
 
-        let (above, entries): (_, Vec<Existing>) = match landing {
-            Landing::Exact { entry, above } => (
+        let (above, entries, directory): (_, Vec<Existing>, _) = match landing {
+            Landing::Exact {
+                entry,
+                directory,
+                above,
+            } => (
                 above,
                 entry
                     .map(|(entry, parent, name)| vec![(entry, parent, name, target.clone())])
                     .unwrap_or_default(),
+                directory,
             ),
             Landing::Inside { directory, above } => {
                 let mut entries = Vec::new();
-                if let Some(directory) = directory {
+                if let Some(directory) = &directory {
                     let parent = above.first().copied();
                     for name in &names {
                         let Ok(name) = CString::new(name.clone()) else {
@@ -641,10 +663,20 @@ impl<'a> Local<'a> {
                             ));
                         }
                     }
-                    refuse_one_entry(&directory, &target, &entries)?;
+                    refuse_one_entry(directory, &target, &entries)?;
                 }
-                (above, entries)
+                (above, entries, directory)
             }
+        };
+        // Where inode numbers belong to names, as on SSHFS, one entry shows
+        // another number under another case of its name.
+        let respelled: HashMap<_, _> = match &directory {
+            Some(directory) if !numbers_files(directory) => roots
+                .iter()
+                .enumerate()
+                .map(|(index, root)| ((root.parent, folded(&root.name)), index))
+                .collect(),
+            _ => HashMap::new(),
         };
         if let Some(root) = above.iter().find_map(|ancestor| by_id.get(ancestor)) {
             bail!(
@@ -654,7 +686,15 @@ impl<'a> Local<'a> {
             );
         }
         for (entry, parent, name, destination) in entries {
-            if let Some(root) = by_id.get(&entry).map(|index| &roots[*index]) {
+            let same = by_id.get(&entry).or_else(|| {
+                let index = respelled.get(&(parent, folded(&name)))?;
+                let root = &roots[*index];
+                let listed = directory.as_ref().and_then(|it| list_directory(it).ok());
+                let both =
+                    listed.is_some_and(|names| names.contains(&name) && names.contains(&root.name));
+                (parent.is_some() && !both).then_some(index)
+            });
+            if let Some(root) = same.map(|index| &roots[*index]) {
                 if root.contents {
                     bail!(
                         "cannot move into {}: syq mv removes what {} holds, so it would remove the copy too",
@@ -665,7 +705,7 @@ impl<'a> Local<'a> {
                 if parent.is_some()
                     && root.parent == parent
                     && root.name != name
-                    && root.name.eq_ignore_ascii_case(&name)
+                    && folded(&root.name) == folded(&name)
                 {
                     bail!(
                         "{} and {} are the same entry, because this filesystem ignores the case of names; to change only the case, rename it through another name",
@@ -692,7 +732,8 @@ impl<'a> Local<'a> {
 
     /// Whether the paths given still lead to the other sources after these
     /// renames: none takes along the directory that relative paths start
-    /// from, and no path leaves a directory it names with `..`.
+    /// from, and no path leaves a directory it names with `..`. Paths through
+    /// symlinks, which a rename could move or replace, are left out before.
     fn paths_outlast(&self, renames: &[Rename]) -> bool {
         let leaves = |path: &[u8]| {
             path.split(|byte| *byte == b'/')
@@ -703,11 +744,13 @@ impl<'a> Local<'a> {
         let native = &self.copy.native;
         let bases = native.source_cwd.iter().chain(&native.source_root);
         let mut paths = bases.chain(self.sources().iter().map(|source| &source.path));
-        if paths.any(|path| leaves(path)) {
+        if paths.any(|path| leaves(&expand(path))) {
             return false;
         }
-        let working = resolve_directory(b".", self.source_policy);
-        let starts = working.iter().chain(self.base.iter().map(|(base, _)| base));
+        let Some(working) = resolve_directory(b".", self.source_policy) else {
+            return false;
+        };
+        let starts = std::iter::once(&working).chain(self.base.iter().map(|(base, _)| base));
         let above: HashSet<Id> = starts.flat_map(ancestry).collect();
         !renames
             .iter()
@@ -827,7 +870,7 @@ impl<'a> Local<'a> {
         let mut names = HashSet::new();
         let mut renames: Vec<Rename> = Vec::new();
         let mut copied = Vec::new();
-        let mut argument_bytes = 0;
+        let mut copied_bytes = 0;
         for (parent, source_name, label, target_name, argument) in found {
             let target_name = name.clone().unwrap_or(target_name);
             // Two sources with one name: the copy refuses them.
@@ -857,25 +900,26 @@ impl<'a> Local<'a> {
                 // without --copy-metadata=specials.
                 Some(_) => None,
             };
-            // The source as an argument of its own.
-            let argument = if !argument.copies_contents() {
-                Some(argument.clone())
-            } else if source.is_dir() || source.is_file() || (source.is_symlink() && !follow) {
-                Some(Location {
-                    path: label.clone().into_os_string().into_vec(),
-                    selection: if source.is_dir() {
-                        SourceSelection::Directory
-                    } else {
-                        SourceSelection::File
-                    },
-                    ..argument.clone()
-                })
-            } else {
-                None
-            };
-            argument_bytes += label.as_os_str().len() + 32;
             let Some(replaces) = replaces else {
-                copied.push(argument?);
+                // The source as an argument of its own.
+                let argument = if !argument.copies_contents() {
+                    argument.clone()
+                } else {
+                    let selection = if source.is_dir() {
+                        SourceSelection::Directory
+                    } else if source.is_file() || (source.is_symlink() && !follow) {
+                        SourceSelection::File
+                    } else {
+                        return None;
+                    };
+                    Location {
+                        path: label.into_os_string().into_vec(),
+                        selection,
+                        ..argument.clone()
+                    }
+                };
+                copied_bytes += argument.path.len() + 32;
+                copied.push(argument);
                 continue;
             };
             renames.push(Rename {
@@ -888,20 +932,17 @@ impl<'a> Local<'a> {
                 source,
                 directory: source.is_dir(),
                 replaces,
-                argument,
             });
         }
-        let fresh = existence == Existence::New && !exact;
         // A copy of only some of the sources would not set the destination
         // directory's metadata from `--srcs-in`, widen that directory, or
-        // keep hard links between all of them. It would make the directory
-        // that --into-new requires to be new for the renames too. The renames
-        // could change what the paths of the copied sources, which are still
-        // to be removed, lead to. Where the
-        // filesystem refuses the renames that strict options need, or the
-        // first rename fails for another reason, the others are copied after
-        // all: strict options are left to one copy, and the command line for
-        // all of them must stay within what systems allow.
+        // keep hard links between all of them. The renames after it could
+        // change what the paths of the copied sources, which are still to be
+        // removed, lead to, and would have to find the directory that the
+        // copy made. They must not fail for reasons known before: strict
+        // options need renames that a filesystem may not have, and an
+        // overlay cannot rename directories of its lower layers. And the
+        // command line must stay within what systems allow.
         let contents = self.sources().iter().any(Location::copies_contents);
         let replaces = renames.iter().any(|rename| rename.replaces.is_some());
         if (metadata && contents && replaces)
@@ -909,19 +950,21 @@ impl<'a> Local<'a> {
                 && (renames.is_empty()
                     || copy.hardlinks
                     || (metadata && contents)
+                    || follow
                     || !self.paths_outlast(&renames)
                     || copy.widen_dirs != WidenDirs::None
-                    || fresh
+                    || !exists
                     || strict
-                    || argument_bytes > MOST_ARGUMENT_BYTES))
+                    || (on_overlay(&nearest) && renames.iter().any(|rename| rename.directory))
+                    || copied_bytes > MOST_ARGUMENT_BYTES))
         {
             return None;
         }
-        // A filesystem may refuse to rename files without replacing any.
-        // That shows at the first, before anything has moved.
-        if strict {
-            renames.sort_by_key(|rename| rename.directory);
-        }
+        // What a filesystem may refuse goes first, before anything has moved:
+        // with strict options files, which need a no-replace rename, and
+        // otherwise directories, which an overlay cannot move off its lower
+        // layers.
+        renames.sort_by_key(|rename| rename.directory == strict);
         Some(Plan {
             renames,
             copied,
@@ -930,13 +973,13 @@ impl<'a> Local<'a> {
             container,
             policy: self.destination_policy,
             nearest,
-            fresh,
+            fresh: existence == Existence::New && !exact,
             missing,
         })
     }
 }
 
-/// The longest list of sources in a move that copies only some of them.
+/// The longest list of sources given to a copy that takes only some of them.
 /// Linux allows a command line of 2 MiB by default and macOS 1 MiB, with
 /// the environment.
 const MOST_ARGUMENT_BYTES: usize = 512 << 10;
@@ -952,6 +995,16 @@ fn list_directory(directory: &File) -> io::Result<Vec<Vec<u8>>> {
     .and_then(crate::sys::directory_names)
 }
 
+/// Whether inode numbers belong to files here, rather than to their names.
+fn numbers_files(directory: &File) -> bool {
+    syq_rooted::fs_caps::profile(directory).link_counts_trusted
+}
+
+/// A name without its case.
+fn folded(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).to_lowercase()
+}
+
 /// Refuse sources that go to one existing entry under different spellings
 /// of its name, as on a filesystem that ignores case, because one would
 /// replace the other. `entries` are names looked up in `directory`. Such
@@ -965,10 +1018,9 @@ fn refuse_one_entry(directory: &File, target: &Path, entries: &[Existing]) -> Re
     let mut numbered = None;
     for entry in entries {
         let (entry_id, _, name, path) = entry;
-        let folded = String::from_utf8_lossy(name).to_lowercase();
         let others = [
             by_id.insert(*entry_id, entry),
-            by_name.insert(folded, entry),
+            by_name.insert(folded(name), entry),
         ];
         for (other_id, _, other, other_path) in others.into_iter().flatten() {
             // Two sources with exactly one name: the copy refuses them.
@@ -976,11 +1028,7 @@ fn refuse_one_entry(directory: &File, target: &Path, entries: &[Existing]) -> Re
                 continue;
             }
             // Two numbers are two files, where files have the numbers.
-            if other_id != entry_id
-                && *numbered.get_or_insert_with(|| {
-                    syq_rooted::fs_caps::profile(directory).link_counts_trusted
-                })
-            {
+            if other_id != entry_id && *numbered.get_or_insert_with(|| numbers_files(directory)) {
                 continue;
             }
             if listed.is_none() {
@@ -1020,9 +1068,6 @@ struct Rename {
     directory: bool,
     /// The entry that has the target name and gets replaced, if any.
     replaces: Option<Id>,
-    /// What selects it alone, for copying it after all, or None where no
-    /// argument does.
-    argument: Option<Location>,
 }
 
 /// Every rename, into one destination directory, and what to copy before.
@@ -1153,6 +1198,10 @@ impl Renamer {
         if let Err(error) = renamed {
             if claimed {
                 unsafe { libc::unlinkat(to, rename.target_name.as_ptr(), libc::AT_REMOVEDIR) };
+                // An SFTP server without `posix-rename` replaces nothing.
+                if denied(&error) && writable(&rename.parent) {
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
             }
             return Err(error);
         }
@@ -1272,19 +1321,9 @@ fn entries(count: usize) -> String {
     format!("{count} {}", if count == 1 { "entry" } else { "entries" })
 }
 
-/// How the renames of a plan ended.
-enum Renamed {
-    /// With this status: every source was renamed, or the move must stop.
-    Ended(i32),
-    /// Nothing has changed, and the copy must take every source.
-    Nothing,
-    /// No source was renamed after others were copied, and these must be
-    /// copied too.
-    Rest(Vec<Location>),
-}
-
-/// Rename every source of the plan.
-fn rename(plan: Plan, copy: &Args) -> Result<Renamed> {
+/// Rename every source of the plan. Returns the status the move ends with,
+/// or None where nothing has changed and the copy must take every source.
+fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
     let count = plan.renames.len();
     let show = |verb: &str, rename: &Rename, replaces: bool| {
         if copy.verbose > 0 && !copy.quiet {
@@ -1316,7 +1355,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Renamed> {
             .filter(|rename| rename.replaces.is_some())
             .count();
         summary("would rename", replaced, " (dry run)");
-        return Ok(Renamed::Ended(0));
+        return Ok(Some(0));
     }
     // Create the destination directory as a copy would.
     let mut directory = plan.nearest;
@@ -1340,7 +1379,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Renamed> {
                     && index + 1 == plan.missing.len() =>
             {
                 remove_created(&created);
-                return Ok(Renamed::Nothing);
+                return Ok(None);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
@@ -1368,7 +1407,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Renamed> {
             crate::output::diagnostic!(
                 "syq mv: the destination directory changed while some sources were copied, so nothing was renamed"
             );
-            return Ok(Renamed::Ended(1));
+            return Ok(Some(1));
         }
     }
     let profile = syq_rooted::fs_caps::profile(&directory);
@@ -1414,20 +1453,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Renamed> {
                 // Another mount of one filesystem, a filesystem without the
                 // rename this needs, or an entry that changed meanwhile. The
                 // copy decides.
-                return Ok(Renamed::Nothing);
-            }
-            // Filesystems have boundaries of their own that no rename
-            // crosses, such as project quotas and overlay layers.
-            if !hopeless && (error.raw_os_error() == Some(libc::EXDEV) || denied(&error)) {
-                let rest = &plan.renames;
-                let unchanged = rest
-                    .iter()
-                    .all(|rename| renamer.check_unchanged(rename).is_ok());
-                let sources: Option<_> =
-                    rest.iter().map(|rename| rename.argument.clone()).collect();
-                if let (true, Some(sources)) = (unchanged, sources) {
-                    return Ok(Renamed::Rest(sources));
-                }
+                return Ok(None);
             }
         }
         crate::output::diagnostic!(
@@ -1445,10 +1471,10 @@ fn rename(plan: Plan, copy: &Args) -> Result<Renamed> {
                 list(&plan.renames[index..])
             );
         }
-        return Ok(Renamed::Ended(1));
+        return Ok(Some(1));
     }
     summary("renamed", replaced, "");
-    Ok(Renamed::Ended(0))
+    Ok(Some(0))
 }
 
 /// What the copy's terminal result says, read from its result stream. A
@@ -1501,7 +1527,7 @@ impl Outcome {
 /// the `renames` of other sources in between.
 fn copy_then_remove(argv: &[OsString], request: &Request, renames: Option<Plan>) -> Result<i32> {
     let forwarding = signals::forward()?;
-    let result = run_children(argv, request, renames, signals::REMOVAL);
+    let result = run_children(argv, request, renames);
     // Every child has ended and been reaped.
     if let Some(signal) = signals::received() {
         drop(forwarding);
@@ -1552,25 +1578,11 @@ impl Drop for ListedRemover {
     }
 }
 
-/// `slot` is the removal's in `signals::CHILDREN`.
-fn run_children(
-    argv: &[OsString],
-    request: &Request,
-    renames: Option<Plan>,
-    slot: usize,
-) -> Result<i32> {
+fn run_children(argv: &[OsString], request: &Request, renames: Option<Plan>) -> Result<i32> {
+    // The plan leaves everything to one copy only before anything changes.
     let rename_others = |renames: Option<Plan>| match renames {
-        Some(plan) => match rename(plan, &request.copy)? {
-            Renamed::Ended(code) => Ok(code),
-            Renamed::Rest(sources) => {
-                let argv = request.arguments_for(&sources);
-                let part = crate::cli::mv::parse(&argv)?;
-                run_children(&argv, &part, None, signals::REST_REMOVAL)
-            }
-            // Only a move with --into-new, which is never split, ends so.
-            Renamed::Nothing => Ok(1),
-        },
-        None => Ok(0),
+        Some(plan) => Ok(rename(plan, &request.copy)?.unwrap_or(1)),
+        None => anyhow::Ok(0),
     };
     if request.copy.dry_run {
         if let Some(code) = copy(argv, request)? {
@@ -1579,7 +1591,7 @@ fn run_children(
         if !request.copy.quiet {
             crate::output::human_stdout!("syq mv: source removal after a successful copy");
         }
-        let status = removal(request, None, slot)?.wait()?;
+        let status = removal(request, None)?.wait()?;
         return match status.code() {
             Some(0) => rename_others(renames),
             code => Ok(code.unwrap_or(1)),
@@ -1588,7 +1600,7 @@ fn run_children(
     // List the sources before the copy starts, so that the removal takes
     // only what existed then, all of which the copy sees.
     let (ours, theirs) = crate::process::with_inheritance_guard(UnixStream::pair)?;
-    let child = removal(request, Some(theirs.as_raw_fd()), slot)?;
+    let child = removal(request, Some(theirs.as_raw_fd()))?;
     drop(theirs);
     let mut remover = ListedRemover {
         control: Some(ours),
@@ -1644,7 +1656,7 @@ fn read_word(socket: &mut UnixStream, word: &mut [u8; 1]) -> io::Result<usize> {
 
 /// Start the `syq rm` that removes the sources: with `socket`, one that
 /// lists them first and then waits there for the copy (`rm --move-fd`).
-fn removal(request: &Request, socket: Option<RawFd>, slot: usize) -> Result<signals::Running> {
+fn removal(request: &Request, socket: Option<RawFd>) -> Result<signals::Running> {
     let mut arguments = vec![OsString::from("rm")];
     if let Some(fd) = socket {
         arguments.push(OsString::from(format!("--move-fd={fd}")));
@@ -1657,7 +1669,7 @@ fn removal(request: &Request, socket: Option<RawFd>, slot: usize) -> Result<sign
             None => command.env_remove(name),
         };
     }
-    signals::Running::start(&mut command, slot).context("start syq rm")
+    signals::Running::start(&mut command, signals::REMOVAL).context("start syq rm")
 }
 
 /// Run the copy. None when it took every source; otherwise the status for
@@ -1717,14 +1729,11 @@ mod signals {
     pub(super) const REMOVAL: usize = 0;
     /// The copy's slot in `CHILDREN`.
     pub(super) const COPY: usize = 1;
-    /// The slot of the removal of sources that could not be renamed, while
-    /// the removal of those copied before still waits.
-    pub(super) const REST_REMOVAL: usize = 2;
 
     /// The first of these signals received, or 0.
     static RECEIVED: AtomicI32 = AtomicI32::new(0);
     /// The running children's process IDs, or 0.
-    static CHILDREN: [AtomicI32; 3] = [const { AtomicI32::new(0) }; 3];
+    static CHILDREN: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 
     /// Passing the signals on, until dropped. A signal this process
     /// inherited as ignored stays ignored, for it and its children.
