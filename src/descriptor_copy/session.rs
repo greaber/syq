@@ -277,6 +277,9 @@ impl Session {
         });
         Ok(worker)
     }
+    pub fn has_idle_connection(&self) -> bool {
+        !self.connections.lock().unwrap().is_empty()
+    }
     pub fn resources(&self) -> Arc<Resources> {
         self.resources.clone()
     }

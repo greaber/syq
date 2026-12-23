@@ -266,6 +266,33 @@ fn the_workers_of_a_long_stream_log_in_together() {
     assert_eq!(log[..7], ["login"; 7], "{log:?}");
 }
 
+/// Also if the first of them was refused before.
+#[test]
+fn a_stream_that_becomes_long_gets_the_workers_that_were_refused() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    write(&t.path("refuses-sessions"), b"");
+    let data = prng(5 << 20, 12);
+    let (input, log, refuses) = (data.clone(), t.path("log"), t.path("refuses"));
+    // The second worker also asks for a session before it logs in itself.
+    let go = go_at(&t, 12);
+    let small = ["--performance-tuning", "request-size=32K"];
+    let mut log = upload(&t, &small, "target", move |mut pipe| {
+        pipe.write_all(&input[..1]).unwrap();
+        wait_until("the refusals", || {
+            fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 4)
+        });
+        fs::remove_file(refuses).unwrap();
+        let written = std::thread::spawn(move || pipe.write_all(&input[1..]).unwrap());
+        go();
+        written.join().unwrap();
+    });
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    let expected = [&["login"; 9][..], &["refused"; 2], &["session"]].concat();
+    assert_eq!(log, expected);
+}
+
 /// The producer may be done before the first worker has even connected. Not all
 /// of the others have to start before there is nothing left to send.
 #[test]
@@ -343,7 +370,7 @@ fn a_copy_does_not_wait_for_a_login_it_does_not_need() {
 fn workers_share_the_first_login_if_the_server_refuses_another() {
     let t = Tmp::new();
     write(&t.path("refuses"), b"");
-    let data = prng(5 << 20, 9);
+    let data = prng((4 << 20) + 50_000, 9);
     let (input, go) = (data.clone(), go_at(&t, 4));
     let all = go_at(&t, 10);
     let mut log = upload(&t, &[], "target", move |mut pipe| {
@@ -363,7 +390,7 @@ fn a_copy_does_not_need_more_than_its_first_login_and_session() {
     let t = Tmp::new();
     write(&t.path("refuses"), b"");
     write(&t.path("refuses-sessions"), b"");
-    let data = prng(5 << 20, 10);
+    let data = prng((4 << 20) + 50_000, 10);
     let (input, go) = (data.clone(), go_at(&t, 4));
     let (ends, ended) = std::sync::mpsc::channel();
     let mut log = upload(&t, &[], "target", move |mut pipe| {

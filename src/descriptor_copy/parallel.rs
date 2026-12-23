@@ -226,13 +226,18 @@ struct Workers {
     logins: FirstAttempt,
     channels: FirstAttempt,
     /// The reader had to wait for the workers, so the stream is long.
-    full: Arc<AtomicBool>,
+    long: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The first worker that joins others, instead of starting with them.
+    first: usize,
+    /// The user knows that there are fewer workers than there should be.
+    told: Arc<AtomicBool>,
 }
 /// How a worker that joins the first one gets its connection.
 enum Joining {
     Joined(Box<dyn Conn>),
-    /// It logs in as the workers of other copies do. The copy waits for it.
-    LogsIn,
+    /// It takes an idle connection, or logs in as the workers of other copies
+    /// do. The copy waits for it.
+    Connects,
     /// It gets none, or has nothing left to do.
     Unneeded,
 }
@@ -250,10 +255,13 @@ impl Workers {
     /// fails for want of one. But that takes a first attempt alone, for which a
     /// long stream need not wait.
     async fn join(&self, id: usize) -> Result<Joining> {
+        if self.session.has_idle_connection() {
+            return Ok(Joining::Connects);
+        }
         let turn = tokio::select! {
             biased;
+            () = self.is_long() => return Ok(Joining::Connects),
             turn = self.logins.lock() => turn,
-            () = self.is_long() => return Ok(Joining::LogsIn),
         };
         let mut login = self.after_first(turn, self.log_in(id)).await?;
         if let Login::Failed = login {
@@ -262,13 +270,16 @@ impl Workers {
         }
         Ok(match login {
             Login::Made(conn) => Joining::Joined(conn),
-            Login::Failed | Login::Unneeded => Joining::Unneeded,
+            Login::Unneeded => Joining::Unneeded,
+            Login::Failed => tokio::select! {
+                () = self.is_long() => Joining::Connects,
+                () = self.has_ended() => Joining::Unneeded,
+            },
         })
     }
     async fn is_long(&self) {
-        while !self.full.load(Relaxed) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        // It holds the sender itself.
+        let _ = self.long.subscribe().wait_for(|long| *long).await;
     }
     /// Make `attempt` unless the first one failed, for which the others wait. A
     /// server may refuse an address for a while after several failed logins.
@@ -319,7 +330,7 @@ impl Workers {
         };
         let (compress, settings) = (self.args.compress, self.controls.settings);
         let ticket = self.ticket.clone();
-        let (made, mut login) = tokio::sync::oneshot::channel();
+        let (made, login) = tokio::sync::oneshot::channel();
         // It holds nothing that has to be closed before syq ends.
         let thread = std::thread::Builder::new()
             .name(format!("stream-login-{id}"))
@@ -330,23 +341,20 @@ impl Workers {
             without_worker(id, &error.into());
             return Ok(Login::Failed);
         }
-        loop {
-            tokio::select! {
-                login = &mut login => {
-                    return Ok(match login.context("stream login stopped")? {
-                        Ok(conn) => Login::Made(conn),
-                        Err(error) => {
-                            without_worker(id, &error);
-                            Login::Failed
-                        }
-                    });
+        tokio::select! {
+            login = login => Ok(match login.context("stream login stopped")? {
+                Ok(conn) => Login::Made(conn),
+                Err(error) => {
+                    without_worker(id, &error);
+                    Login::Failed
                 }
-                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
-                    if self.none_left() {
-                        return Ok(Login::Unneeded);
-                    }
-                }
-            }
+            }),
+            () = self.has_ended() => Ok(Login::Unneeded),
+        }
+    }
+    async fn has_ended(&self) {
+        while !self.none_left() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
     /// Whether all of the stream has gone to a worker, or the copy has failed.
@@ -363,14 +371,26 @@ impl Workers {
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<()> {
         self.gate.mark_warming(id);
-        let mut worker = self.session.worker(
+        let worker = self.session.worker(
             self.ticket.clone(),
             self.controls.settings,
             self.args.transfer.connections_default && id < 2,
             joined,
             &self.cancelled,
             permit,
-        )?;
+        );
+        let mut worker = match worker {
+            // The first one goes on.
+            Err(error) if id >= self.first && !self.cancelled.load(Relaxed) => {
+                if !self.args.quiet && !self.told.swap(true, Relaxed) {
+                    crate::output::diagnostic!(
+                        "syq: cannot open more SSH connections, continuing with fewer ({error:#})"
+                    );
+                }
+                return Ok(());
+            }
+            worker => worker?,
+        };
         self.gate.mark_ready(id);
         self.ready.notify_one();
         if self.args.verbose > 1 && !self.args.quiet {
@@ -705,6 +725,7 @@ pub(crate) async fn execute(
         history.event("workers_start",serde_json::json!({"workers":prepared.workers,"active":prepared.first,"automatic":args.transfer.connections_default}));
     }
     let draining = Arc::new(AtomicBool::new(false));
+    let alone = prepared.first < prepared.workers;
     let ready = Arc::new(tokio::sync::Notify::new());
     let workers = Workers {
         session: session.clone(),
@@ -721,12 +742,11 @@ pub(crate) async fn execute(
         runtime: tokio::runtime::Handle::current(),
         logins: Arc::default(),
         channels: Arc::default(),
-        full: Arc::default(),
+        long: Arc::default(),
+        first: if alone { prepared.first } else { usize::MAX },
+        told: Arc::default(),
     };
     let mut tasks = tokio::task::JoinSet::new();
-    let alone = prepared.first < prepared.workers;
-    // Later workers join the first one, if it was alone.
-    let first = if alone { prepared.first } else { usize::MAX };
     // How many workers no longer care whether the stream drains.
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let spawn = |tasks: &mut tokio::task::JoinSet<Result<()>>, id| {
@@ -742,12 +762,12 @@ pub(crate) async fn execute(
                     return Ok(());
                 };
                 started.fetch_add(1, Relaxed);
-                let joined = if id < first {
+                let joined = if id < worker.first {
                     None
                 } else {
                     match worker.join(id).await? {
                         Joining::Joined(conn) => Some(conn),
-                        Joining::LogsIn => None,
+                        Joining::Connects => None,
                         Joining::Unneeded => return Ok(()),
                     }
                 };
@@ -807,7 +827,7 @@ pub(crate) async fn execute(
                 cancelled.clone(),
             );
             let runtime = tokio::runtime::Handle::current();
-            let full = workers.full.clone();
+            let long = workers.long.clone();
             let size = tokio::task::spawn_blocking(move || -> Result<u64> {
                 let mut off = 0u64;
                 let mut check = controls.expected.start();
@@ -816,7 +836,7 @@ pub(crate) async fn execute(
                 loop {
                     let needed = controls.settings.request_size.div_ceil(GRANULE);
                     if jobs_tx.capacity() == 0 || budget.available_permits() < needed {
-                        full.store(true, Relaxed);
+                        long.send_if_modified(|long| !std::mem::replace(long, true));
                     }
                     // Reserve one request, not request-size times depth. Only
                     // bytes actually read become initialized buffer contents.
