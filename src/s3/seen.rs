@@ -389,7 +389,7 @@ pub(super) struct Listed {
     pub md5: [u8; 16],
 }
 impl Listed {
-    /// Two pages showed different objects.
+    /// Nothing to compare with, or two pages showed different objects.
     const UNSURE: Self = Self {
         size: u32::MAX,
         md5: [0; 16],
@@ -509,14 +509,18 @@ impl Seen {
             self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
         }
         if self.compares() {
-            let listed = Listed::new(entry).filter(|_| entry.size <= COMPARED);
+            // What is remembered to be a symlink is no copy of a file.
+            let kind = known.map(|index| Record::decode(self.at(index)).kind);
+            let link = same && kind == Some(ObjectKind::Symlink);
+            let listed = Listed::new(entry).filter(|_| entry.size <= COMPARED && !link);
+            let listed = listed.unwrap_or(Listed::UNSURE);
             let mut unknown = self.unknown.lock().unwrap();
-            // Here too, two pages that differ say nothing.
+            // Here too, two pages that differ say nothing, whichever is first.
             if let Some(before) = unknown.get_mut(&id) {
-                if listed != Some(*before) {
+                if listed != *before {
                     *before = Listed::UNSURE;
                 }
-            } else if let Some(listed) = listed.filter(|_| unknown.len() < UNKNOWN) {
+            } else if unknown.len() < UNKNOWN {
                 unknown.insert(id, listed);
             }
         }
@@ -745,6 +749,73 @@ mod tests {
             _: Option<&str>,
         ) -> Result<crate::s3::listing::engine::Page> {
             unreachable!()
+        }
+    }
+
+    fn sized(key: &str, size: u64, etag: &str) -> Entry {
+        Entry {
+            size,
+            ..entry(key, etag, NOW)
+        }
+    }
+
+    #[test]
+    fn pages_that_differ_leave_nothing_to_compare() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let (one, other) = ("0".repeat(32), "1".repeat(32));
+        let small = sized("k", 4, &one);
+        for second in [
+            sized("k", 4, &other),
+            sized("k", COMPARED + 1, &one),
+            sized("k", 4, "abc-2"),
+        ] {
+            for pages in [[&small, &second], [&second, &small]] {
+                let seen = Seen::open_in(temp.path(), "p/");
+                seen.listed(pages[0]);
+                assert!(seen.unknown("k").is_none(), "nothing asked for it");
+                seen.compare();
+                for page in pages {
+                    seen.listed(page);
+                }
+                assert!(seen.unknown("k").is_none());
+                seen.forget();
+                seen.listed(&small);
+                seen.listed(&small);
+                assert_eq!(seen.unknown("k").unwrap().size(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn a_remembered_symlink_is_not_compared_with_files() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let etag = "0".repeat(32);
+        let seen = Seen::open_in(temp.path(), "p/");
+        for i in 0..FEW {
+            // `metadata` is a symlink's.
+            seen.learn(&object(&format!("k{i}"), &etag, NOW), NOW + SETTLED);
+        }
+        seen.save();
+        let seen = Seen::open_in(temp.path(), "p/");
+        seen.compare();
+        assert!(seen.listed(&sized("k1", 4, &etag)));
+        assert!(seen.unknown("k1").is_none());
+        // It is, once it is another object.
+        assert!(!seen.listed(&sized("k2", 4, &"1".repeat(32))));
+        assert!(seen.unknown("k2").is_some());
+    }
+
+    #[test]
+    fn etags_that_never_match_are_not_compared_for_long() {
+        let temp = crate::test_support::tempdir().unwrap();
+        for matches in [false, true] {
+            let seen = Seen::open_in(temp.path(), "p/");
+            seen.compare();
+            seen.listed(&sized("k", 4, &"0".repeat(32)));
+            for i in 0..2 * MISSES {
+                seen.compared(matches && i == 3);
+            }
+            assert_eq!(seen.unknown("k").is_some(), matches);
         }
     }
 

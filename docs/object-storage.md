@@ -302,8 +302,8 @@ with one HEAD request for the bucket itself.
   Syq also compares files of up to 128 KiB that it doesn't remember, as on
   another machine, with the MD5 checksums that most services show in a
   listing. It does so if the files are in memory and yours, and checks the
-  others with a request each, as it does with `--copy-metadata` or
-  `--compare`. A file or object with the same contents stays as
+  others with a request each, as it does with `--copy-metadata`,
+  `--compare hash` or `--compare size`. A file or object with the same contents stays as
   it is, also when another tool uploaded the object and no file time is stored
   with it. Some checksums are not of the contents, as after a multipart upload
   or with some kinds of encryption; syq checks those objects with requests. So
