@@ -325,9 +325,11 @@ with one HEAD request for the bucket itself.
   [copies between buckets](#resume-a-copy-between-buckets). A resumed
   download needs room for a second copy of its `.syq-s3-*.partial` file; to
   start over instead, remove the partial or run
-  [`syq clean-partials`](commands/clean-partials.md) on the destination. If
-  you abandon an upload, remove its unfinished parts with provider tools or a
-  lifecycle rule.
+  [`syq clean-partials`](commands/clean-partials.md) on the destination. That
+  also removes what is left of objects that start over because syq was
+  killed, for example with `kill -9`, within 10 seconds of requesting them.
+  If you abandon an upload, remove its unfinished parts with provider tools
+  or a lifecycle rule.
 
 <a id="copy-between-buckets-or-prefixes"></a>
 
