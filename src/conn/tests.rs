@@ -1207,6 +1207,10 @@ fn kernel_tcp_stats_are_available_for_a_live_socket() {
             || server_stats.bytes_sent.is_some_and(|value| value > 0),
         "{server_stats:?}"
     );
+    // The byte went both ways. Linux counts the start and the end of each
+    // direction as another.
+    let delivered = client_stats.bytes_delivered.unwrap();
+    assert!((1..=6).contains(&delivered), "{delivered}");
     #[cfg(target_os = "linux")]
     {
         assert!(client_stats.congestion_control.is_some());

@@ -731,6 +731,9 @@ pub struct TcpSocketStats {
     pub receive_window_limited_us: Option<u64>,
     pub send_buffer_limited_us: Option<u64>,
     pub ecn_ce_delivered: Option<u64>,
+    /// Bytes that arrived, in both directions together. Only for this process.
+    #[serde(skip)]
+    pub bytes_delivered: Option<u64>,
 }
 
 impl TcpSocketStats {

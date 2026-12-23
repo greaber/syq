@@ -4573,6 +4573,11 @@ fn run_transfer(
                             worker.dst.detach();
                             gate.mark_warming(id);
                         }
+                        Ok(()) if worker.is_outdated() => {
+                            worker.src.detach();
+                            worker.dst.detach();
+                            gate.mark_warming(id);
+                        }
                         Ok(()) => {
                             gate.mark_absent(id);
                             worker.src.detach();
