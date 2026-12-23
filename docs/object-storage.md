@@ -397,11 +397,11 @@ syq copies the object again, or reports an error with
 Within one service, syq lists both sides and leaves each object as it is that
 has the size and ETag of its source and was written after it. It asks about the
 others, such as large objects that the service gave another ETag when it copied
-them. It also asks about each object with `--copy-metadata`, `--where`,
-`--compare hash`, `--auth-from`, a mapping, or any `--if-exists` other than
-`update`. If another client stored the same contents as another kind of object
-after the copy, such as a file in place of a symlink, only these options notice
-it.
+them. A later change on either side shows in the next copy. Syq also asks about
+each object with `--copy-metadata`, `--where`, `--compare hash`, `--auth-from`,
+a mapping, or any `--if-exists` other than `update`. If another client stored
+the same contents as another kind of object after the copy, such as a file in
+place of a symlink, only these options notice it.
 
 ### Large prefixes
 
