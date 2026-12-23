@@ -2571,25 +2571,16 @@ impl Planner<'_> {
             && !opts.inode_preservation.any()
     }
 
-    /// Only ordinary named copies can create several sibling trees as one
-    /// batch, as a scan of their parent does: each creation comes with the
-    /// directory's owner, group and mode, and is reported in the order of the
-    /// arguments. Keep access changes and metadata repairs on the individual
-    /// paths.
+    /// A copy can create several named sibling trees as one batch, as a scan
+    /// of their parent does: each creation comes with the directory's owner,
+    /// group and mode, and is reported in the order of the arguments. Keep
+    /// access changes on the individual paths.
     fn can_create_siblings(&self) -> bool {
-        let opts = self.opts;
         !self.stream_directories
             && !self.mapping_mode
             && self.exact_condition == TargetCondition::Any
-            && !opts.size_only
-            && !opts.existing
-            && !opts.ignore_existing
-            && !opts.update
-            && matches!(opts.if_exists, None | Some(crate::cli::IfExists::Update))
-            && !opts.delete
-            && opts.source_removals.is_none()
             && self.blocked_directory_paths.is_empty()
-            && opts.access_limited.lock().unwrap().is_empty()
+            && self.opts.access_limited.lock().unwrap().is_empty()
     }
 
     const MAX_NEW_ROOTS: usize = 64;

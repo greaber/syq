@@ -7466,9 +7466,16 @@ fn named_directories_share_requests_in_every_form() {
             &["--copy-metadata=permissions,ownership", "--into"],
             true,
         ),
+        (
+            false,
+            &["--if-exists=error", "--compare=size", "--prune", "--into"],
+            false,
+        ),
         (true, &["-a"], true),
         (true, &["-av"], true),
         (true, &["-a", "-i"], true),
+        (true, &["-au", "--delete"], true),
+        (true, &["-a", "--ignore-existing"], true),
     ] {
         let t = Tmp::new();
         for (i, name) in names.iter().enumerate() {
@@ -7524,6 +7531,31 @@ fn named_directories_share_requests_in_every_form() {
         let lists = args.iter().any(|arg| matches!(*arg, "-v" | "-av" | "-i"));
         let expected: Vec<_> = (0..70).filter(|_| lists).collect();
         assert_eq!(listed, expected, "{args:?}");
+    }
+}
+
+/// If none of them can go together, they take no more lookups for that.
+#[cfg(debug_assertions)]
+#[test]
+fn unusual_names_alone_are_looked_up_as_before() {
+    let t = Tmp::new();
+    write(&t.path("dst/extra"), b"keep");
+    let names = ["é", "è", "ê"].map(String::from);
+    for name in &names {
+        write(&t.path(&format!("src/{name}/file")), name.as_bytes());
+    }
+    let out = named_file_push(&t, &names)
+        .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(fs::read_to_string(t.path("requests")).unwrap(), "1\n1\n1\n");
+    // The destination, all names, what each new directory holds, and the later
+    // names again once something was created.
+    let lookups = fs::read_to_string(t.path("lookups")).unwrap();
+    assert_eq!(destination_lookup_count(&lookups), 7, "{lookups}");
+    for name in &names {
+        assert_eq!(read(&t.path(&format!("dst/{name}/file"))), name.as_bytes());
     }
 }
 
