@@ -37,8 +37,9 @@ Choose the comparison with `--compare`.
 
 To compare digests, syq reads the files that both sides have in the same size.
 The contents of other files can't change the result. If a server or bucket is
-involved, syq starts before it knows which files those are, and may read up to
-64 MiB of others on each side.
+involved, syq starts to read local and server files before it knows which ones
+those are, and may read up to 64 MiB of others on each side. It never does that
+in a bucket.
 
 A file that can't be read is an error only if the other side has one of the same
 size. An S3 object counts as a file here, even if it holds a symlink.
