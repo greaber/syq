@@ -268,7 +268,7 @@ impl Worker {
     /// wait in this machine's buffers before they are read, so the rate it
     /// measures may only make blocks smaller.
     fn adaptive_ceiling(&self) -> u64 {
-        let configured = self.opts.block.min(self.transfer_block());
+        let configured = self.largest_comparison_block();
         if self.opts.src_remote && !self.opts.dst_remote {
             configured.min(START_BLOCK)
         } else {
@@ -276,8 +276,16 @@ impl Worker {
         }
     }
 
+    /// The configured block, or the request size where that is smaller. A
+    /// bandwidth limit or a small `request-size` can ask for less than the
+    /// smallest block whose hash another machine may see.
+    pub(super) fn largest_comparison_block(&self) -> u64 {
+        let least = if self.opts.same_host { 0 } else { MIN_BLOCK };
+        self.opts.block.min(self.transfer_block().max(least))
+    }
+
     fn comparison_sizes(&self) -> Sizes {
-        let configured = self.opts.block.min(self.transfer_block());
+        let configured = self.largest_comparison_block();
         let src_pipelines = self.src.supports_request_pipelining();
         let dst_pipelines = self.dst.supports_request_pipelining();
         let compact = self.compact_windows;
@@ -288,7 +296,7 @@ impl Worker {
             let (configured, depth) = if compact {
                 // Both windows together retain at most 8 MiB at the
                 // receiver. Bound the request count independently, as a
-                // bandwidth cap may shrink each block to just 512 bytes.
+                // bandwidth cap may shrink each block.
                 const DEPTH: usize = (START_AHEAD / 2 / START_BLOCK) as usize;
                 const _: () = assert!(DEPTH < crate::transfer_tuning::COMPARE_REQUESTS);
                 (configured.min(START_BLOCK), DEPTH)
@@ -299,6 +307,8 @@ impl Worker {
                 .saturating_mul(depth as u64)
                 .min(crate::proto::MAX_READ_BYTES / 2)
                 .max(configured);
+            // Whole blocks: a short one inside a file is not hashed.
+            let window = window / configured * configured;
             return Sizes {
                 adaptive: false,
                 block: configured,

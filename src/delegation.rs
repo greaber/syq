@@ -319,7 +319,11 @@ impl CopyOperation {
                 "copy must authorize exactly one of source-mode preservation or receiver-managed modes"
             );
         }
-        if !crate::proto::hash_response_fits(limits.hash_block_bytes, 0) {
+        if !crate::proto::hash_response_fits(limits.hash_block_bytes, 0)
+            || !limits
+                .hash_block_bytes
+                .is_multiple_of(crate::proto::MIN_HASH_BLOCK_BYTES)
+        {
             bail!("copy hash block size is outside protocol limits");
         }
         if limits.max_connections == 0 || limits.max_connections > MAX_CONNECTIONS {
