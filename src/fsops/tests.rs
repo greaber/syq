@@ -6068,18 +6068,34 @@ fn partial_discovery_is_exact_and_directory_cache_is_bounded() {
 }
 
 #[test]
+fn partial_cache_production_limits_stay_intact() {
+    assert_eq!(PARTIAL_DIRECTORY_CACHE_MAX, 64);
+    assert_eq!(PARTIAL_CACHE_NAMES, 256 * PARTIAL_DIRECTORY_CACHE_MAX);
+    assert_eq!(
+        PartialDirectories::default().limits(),
+        (PARTIAL_DIRECTORY_CACHE_MAX, PARTIAL_CACHE_NAMES)
+    );
+}
+
+#[test]
 fn partial_cache_evicts_directories_without_truncating_discovery() {
     let dir = crate::test_support::tempdir().unwrap();
     let ops = destination_ops(dir.path());
+    let max_directories = 16;
+    let max_names = 64;
+    ops.descriptor_session
+        .partials
+        .set_limits_for_test(max_directories, max_names);
+    let per_directory = max_names / max_directories;
     for n in [
-        255,
-        256,
-        257,
-        PARTIAL_CACHE_NAMES - 1,
-        PARTIAL_CACHE_NAMES,
-        PARTIAL_CACHE_NAMES + 1,
-        PARTIAL_CACHE_NAMES * 2,
-        64,
+        per_directory - 1,
+        per_directory,
+        per_directory + 1,
+        max_names - 1,
+        max_names,
+        max_names + 1,
+        max_names * 2,
+        max_directories,
     ] {
         let folder = dir.path().join(n.to_string());
         fs::create_dir(&folder).unwrap();
@@ -6106,7 +6122,7 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
         }
         // Move on to other directories. Repeated lookups in the same
         // directory do not tell us that a neighbouring listing is idle.
-        for other in 0..PARTIAL_DIRECTORY_CACHE_MAX * 2 {
+        for other in 0..max_directories * 2 {
             let path = format!("empty-{n}-{other}");
             fs::create_dir(dir.path().join(&path)).unwrap();
             let missing = ops
@@ -6122,9 +6138,9 @@ fn partial_cache_evicts_directories_without_truncating_discovery() {
             );
         }
         let (directories, cached) = ops.descriptor_session.partials.size();
-        assert!(directories <= PARTIAL_DIRECTORY_CACHE_MAX);
-        assert!(cached <= PARTIAL_CACHE_NAMES.max(n));
-        if n > PARTIAL_CACHE_NAMES {
+        assert!(directories <= max_directories);
+        assert!(cached <= max_names.max(n));
+        if n > max_names {
             assert_eq!(cached, n);
         }
     }
@@ -6182,12 +6198,11 @@ fn interleaving_large_directories_scans_each_only_once() {
     let dir = crate::test_support::tempdir().unwrap();
     let ops = destination_ops(dir.path());
     let partials = &ops.descriptor_session.partials;
-    // Each directory individually reaches the old aggregate cache size.
-    let sizes = [
-        PARTIAL_CACHE_NAMES - 1,
-        PARTIAL_CACHE_NAMES,
-        PARTIAL_CACHE_NAMES + 1,
-    ];
+    let max_directories = 16;
+    let max_names = 64;
+    partials.set_limits_for_test(max_directories, max_names);
+    // Each directory individually reaches the aggregate cache size.
+    let sizes = [max_names - 1, max_names, max_names + 1];
     for n in sizes {
         let folder = dir.path().join(n.to_string());
         fs::create_dir(&folder).unwrap();
@@ -6195,7 +6210,7 @@ fn interleaving_large_directories_scans_each_only_once() {
             fs::write(folder.join(format!(".f{i}.syq-tmp.abcdefghijklmnop")), []).unwrap();
         }
     }
-    for i in 0..=PARTIAL_CACHE_NAMES {
+    for i in 0..=max_names {
         for n in sizes {
             let target = ops
                 .destination_mutation_target(format!("{n}/f{i}").as_bytes())

@@ -114,7 +114,10 @@ fn a_dropped_ssh_worker_reconnects_to_the_same_receiver() {
     // SSH session hands it to the same receiver, which still holds the file
     // being written.
     let t = Tmp::new();
-    let data = prng(24 << 20, 52);
+    // 12 MiB splits across both workers (>= 8 MiB split-min-size) into twelve
+    // 1 MiB requests, leaving ~1 s at 8 MiB/s after the fourth write for the
+    // dropped worker to reconnect.
+    let data = prng(12 << 20, 52);
     write(&t.path("src/big"), &data);
     let marker = t.path("dropped");
     // The bandwidth limit keeps the copy going while the dropped worker is
@@ -140,17 +143,18 @@ fn automatic_ssh_workers_stay_within_the_receivers_open_file_limit() {
     // Every SSH worker runs in the copy's receiver process and shares its
     // open-file limit, so automatic tuning starts only as many as it allows.
     let t = Tmp::new();
+    let size = 256 << 10;
     for index in 0..100 {
-        write(&t.path(&format!("src/{index}")), &prng(2 << 20, index));
+        write(&t.path(&format!("src/{index}")), &prng(size, index));
     }
-    let out = ssh_copy(&t, "copy-path=ranges")
+    let out = ssh_copy(&t, "copy-path=ranges,request-size=64K")
         .env("FAKE_REMOTE_NOFILE", "64")
         .run()
         .unwrap();
     assert_output_ok(&out);
     for index in 0..100 {
         assert!(
-            read(&t.path(&format!("dst/{index}"))) == prng(2 << 20, index),
+            read(&t.path(&format!("dst/{index}"))) == prng(size, index),
             "file {index}"
         );
     }

@@ -121,7 +121,7 @@ mod integration_tests {
     use super::*;
     use rusqlite::Connection;
     use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -398,16 +398,19 @@ mod integration_tests {
         assert_eq!(final_policy.active(), 2);
     }
 
-    #[test]
-    fn only_a_prepared_ssh_copy_can_double_before_a_full_measurement() {
+    fn assert_prepared_ssh_doubling(files: u64, tcp: bool, double: bool) {
         use crate::progress::Progress;
         use std::net::{TcpListener, TcpStream};
 
+        // Two steady readings take 1.0 s; keep ample headroom before a full
+        // sample completes while still shortening wall-clock waits.
+        let sample = Duration::from_millis(1800);
         struct Copy {
             sched: Arc<Sched>,
             gate: Arc<Gate>,
             progress: Arc<Progress>,
             start: Instant,
+            sample: Duration,
             scores: Mutex<Vec<usize>>,
         }
         impl Meter for Copy {
@@ -433,60 +436,75 @@ mod integration_tests {
             }
             fn sample_congestion(&self, n: usize) -> Option<CongestionSignal> {
                 self.scores.lock().unwrap().push(n);
-                if n == 4 || self.start.elapsed() >= SAMPLE {
+                if n == 4 || self.start.elapsed() >= self.sample {
                     self.sched.abort();
                 }
                 self.progress.sample_congestion(n)
             }
         }
 
-        // At the initial rate six seconds are left. That admits an
-        // immediate doubling, but excludes an ordinary 7.5-second probe.
-        for (files, tcp, double) in [(16, false, true), (16, true, false), (2, false, false)] {
-            let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
-            for i in 0..files {
-                sched.push_file(crate::sched::tests::test_job(
-                    format!("file{i}").as_bytes(),
-                    (48 << 20) / files - FILE_CREDIT,
-                ));
-            }
-            sched.scan_done();
-            assert_eq!(sched.work_left_for(4, 48 << 20, FILE_CREDIT), files == 16);
-            let progress = Progress::new(false, false, None);
-            let _receiver = tcp.then(|| {
-                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-                let socket = Arc::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
-                progress
-                    .observations
-                    .register_tcp_socket(0, Arc::downgrade(&socket));
-                (socket, listener.accept().unwrap())
-            });
-            assert_eq!(progress.allows_short_ssh_sample(), !tcp);
-            let gate = Gate::new(2);
-            for id in 0..4 {
-                gate.mark_ready(id);
-            }
-            let copy = Arc::new(Copy {
-                sched: sched.clone(),
-                gate: gate.clone(),
-                progress,
-                start: Instant::now(),
-                scores: Mutex::new(Vec::new()),
-            });
-            let policy = run_with_interval(
-                Policy::new(2, 1, 8).with_transport(TransportProfile::Ssh),
-                gate,
-                sched,
-                copy.clone(),
-                |_| panic!("opening another connection before evaluating the probe"),
-                SAMPLE,
-            );
-            assert_eq!(policy.peak, if double { 4 } else { 2 });
-            assert_eq!(
-                *copy.scores.lock().unwrap(),
-                if double { vec![2, 4] } else { vec![2] }
-            );
+        // At 8 MiB/s, 36 MiB is 4.5 s of work: above a 2-sample ready probe
+        // (3.6 s) so an immediate doubling is admitted, and below an ordinary
+        // 3-sample probe (5.4 s).
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        for i in 0..files {
+            sched.push_file(crate::sched::tests::test_job(
+                format!("file{i}").as_bytes(),
+                (36 << 20) / files - FILE_CREDIT,
+            ));
         }
+        sched.scan_done();
+        assert_eq!(sched.work_left_for(4, 36 << 20, FILE_CREDIT), files == 16);
+        let progress = Progress::new(false, false, None);
+        let _receiver = tcp.then(|| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let socket = Arc::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            progress
+                .observations
+                .register_tcp_socket(0, Arc::downgrade(&socket));
+            (socket, listener.accept().unwrap())
+        });
+        assert_eq!(progress.allows_short_ssh_sample(), !tcp);
+        let gate = Gate::new(2);
+        for id in 0..4 {
+            gate.mark_ready(id);
+        }
+        let copy = Arc::new(Copy {
+            sched: sched.clone(),
+            gate: gate.clone(),
+            progress,
+            start: Instant::now(),
+            sample,
+            scores: Mutex::new(Vec::new()),
+        });
+        let policy = run_with_interval(
+            Policy::new(2, 1, 8).with_transport(TransportProfile::Ssh),
+            gate,
+            sched,
+            copy.clone(),
+            |_| panic!("opening another connection before evaluating the probe"),
+            sample,
+        );
+        assert_eq!(policy.peak, if double { 4 } else { 2 });
+        assert_eq!(
+            *copy.scores.lock().unwrap(),
+            if double { vec![2, 4] } else { vec![2] }
+        );
+    }
+
+    #[test]
+    fn prepared_ssh_copy_doubles_before_a_full_measurement() {
+        assert_prepared_ssh_doubling(16, false, true);
+    }
+
+    #[test]
+    fn prepared_tcp_copy_does_not_double_before_a_full_measurement() {
+        assert_prepared_ssh_doubling(16, true, false);
+    }
+
+    #[test]
+    fn prepared_ssh_copy_with_too_few_files_does_not_double_early() {
+        assert_prepared_ssh_doubling(2, false, false);
     }
 
     #[test]
@@ -703,9 +721,8 @@ mod integration_tests {
         struct Progress {
             history: history::Recorder,
             sched: Arc<Sched>,
-            start: Instant,
+            reads: AtomicUsize,
             excess: Mutex<Option<WorkGuard>>,
-            drained: AtomicBool,
         }
         impl Meter for Progress {
             fn history(&self) -> Option<history::Recorder> {
@@ -716,14 +733,20 @@ mod integration_tests {
             }
             fn set_active(&self, _: usize) {}
             fn bytes(&self) -> u64 {
-                let elapsed = self.start.elapsed().as_secs_f64();
-                if elapsed >= 3.0 && !self.drained.swap(true, Relaxed) {
+                self.reads.load(Relaxed) as u64 * 100_000
+            }
+            fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+                let reading = self.reads.fetch_add(1, Relaxed);
+                // Sample 0 initializes Observations, 1 and 2 run while draining,
+                // 3 releases the excess writer so that interval is settled but
+                // still unusable, 4 and 5 supply a clean two-interval score.
+                if reading == 3 {
                     self.excess.lock().unwrap().take();
                 }
-                if elapsed >= 6.5 {
+                if reading >= 6 {
                     self.sched.abort();
                 }
-                (elapsed * 1_000_000.0) as u64
+                ((reading as u64 * 100_000, 0), false)
             }
         }
         let temp = crate::test_support::tempdir().unwrap();
@@ -743,13 +766,17 @@ mod integration_tests {
         let progress = Arc::new(Progress {
             history: history.clone(),
             sched: sched.clone(),
-            start: Instant::now(),
+            reads: AtomicUsize::new(0),
             excess: Mutex::new(Some(excess)),
-            drained: AtomicBool::new(false),
         });
-        run(policy, gate, sched, progress, |_| {
-            panic!("workers already ready")
-        });
+        run_with_interval(
+            policy,
+            gate,
+            sched,
+            progress,
+            |_| panic!("workers already ready"),
+            Duration::from_millis(25),
+        );
         history.complete(true, json!({}));
         let db = Connection::open(path).unwrap();
         let events: Vec<Value> = db
@@ -801,7 +828,7 @@ mod integration_tests {
         struct Progress {
             history: history::Recorder,
             sched: Arc<Sched>,
-            start: Instant,
+            reads: AtomicUsize,
         }
         impl Meter for Progress {
             fn history(&self) -> Option<history::Recorder> {
@@ -812,11 +839,19 @@ mod integration_tests {
             }
             fn set_active(&self, _: usize) {}
             fn bytes(&self) -> u64 {
-                let elapsed = self.start.elapsed().as_secs_f64();
-                if elapsed >= 5.5 {
+                self.reads.load(Relaxed) as u64 * 50_000
+            }
+            fn take_tuning_sample(&self) -> ((u64, u64), bool) {
+                let reading = self.reads.fetch_add(1, Relaxed);
+                if reading >= 5 {
                     self.sched.abort();
                 }
-                (elapsed * 100_000.0) as u64 + if elapsed < 1.0 { 1_000_000 } else { 0 }
+                let bytes = match reading {
+                    0 => 1_000_000,
+                    1 => 1_050_000,
+                    _ => reading as u64 * 50_000,
+                };
+                ((bytes, 0), false)
             }
         }
         let temp = crate::test_support::tempdir().unwrap();
@@ -830,11 +865,16 @@ mod integration_tests {
         let progress = Arc::new(Progress {
             history: history.clone(),
             sched: sched.clone(),
-            start: Instant::now(),
+            reads: AtomicUsize::new(0),
         });
-        run(Policy::new(1, 1, 1), gate, sched, progress, |_| {
-            panic!("no new workers")
-        });
+        run_with_interval(
+            Policy::new(1, 1, 1),
+            gate,
+            sched,
+            progress,
+            |_| panic!("no new workers"),
+            Duration::from_millis(25),
+        );
         history.complete(true, json!({}));
         let db = Connection::open(path).unwrap();
         let statuses: Vec<String> = db

@@ -2616,6 +2616,14 @@ pub(super) fn copy_with_the_first_worker_held(
         release_confinement_barrier(&planning);
     }
     wait_until("every file", &|| {
+        // Avoid scanning thousands of directory entries every 10 ms while the
+        // last listed file (such as the large file in the second batch) has
+        // not even been published yet.
+        if let Some(last) = list.last() {
+            if !t.path("dst").join(last).exists() {
+                return false;
+            }
+        }
         // Partial files are hidden; finished ones keep their names.
         fs::read_dir(t.path("dst")).map_or(0, |entries| {
             entries
@@ -2682,17 +2690,18 @@ fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
     for name in &list {
         write(&t.path(&format!("src/{name}")), name.as_bytes());
     }
-    let large = prng(8 << 20, 9124);
+    // Exceeds the 4 MiB small-file batch limit; at 4 MiB/s (twelve 512 KiB
+    // requests over ~1.5 s), the worker's own login is ready well before the
+    // copy ends.
+    let large = prng(6 << 20, 9124);
     write(&t.path("src/large"), &large);
     list.push("large".into());
-    // The large file takes seconds at this rate, so the worker's own login,
-    // which takes a fraction of one here, is ready before its copy ends.
     let (log, events) = copy_with_the_first_worker_held(
         &t,
         &fake_ssh(&t),
         &list,
         true,
-        &["--resource-limits", "bandwidth=2M"],
+        &["--resource-limits", "bandwidth=4M"],
     );
     assert_eq!(read(&t.path("dst/large")), large);
     assert_eq!(read(&t.path("dst/f4095")), b"f4095");
@@ -2729,7 +2738,7 @@ fn a_worker_whose_own_login_fails_leaves_the_shared_login_to_log_in() {
     for name in &list {
         write(&t.path(&format!("src/{name}")), name.as_bytes());
     }
-    let large = prng(8 << 20, 9125);
+    let large = prng(6 << 20, 9125);
     write(&t.path("src/large"), &large);
     list.push("large".into());
     // The first login of a worker's own is refused, as a helper that cannot
@@ -2760,7 +2769,7 @@ exec '{}' "$@"
         &ssh,
         &list,
         true,
-        &["--resource-limits", "bandwidth=2M"],
+        &["--resource-limits", "bandwidth=4M"],
     );
     assert_eq!(read(&t.path("dst/large")), large);
     assert_eq!(read(&t.path("dst/f4095")), b"f4095");
@@ -4678,78 +4687,118 @@ fn lost_finalize_response_is_verified_after_reconnect() {
 /// reply published it. The Finalize sent again gets the first one's answer,
 /// and the file is reported copied.
 #[cfg(debug_assertions)]
-#[test]
-fn a_lost_finalize_reply_for_a_file_written_in_place_reports_it_copied() {
-    let data = prng(3 * 1024 * 1024 + 5, 907);
-    let mut failed = Vec::new();
-    for (mode, existing) in [("new", false), ("update", true)] {
-        for tcp in [false, true] {
-            for pull in [false, true] {
-                let case = format!("--in-place={mode}, tcp {tcp}, pull {pull}");
-                let t = Tmp::new();
-                let rsh = fake_rsh(&t);
-                for name in ["a", "b"] {
-                    write(&t.path(&format!("src/{name}")), &data);
-                    if existing {
-                        write(&t.path(&format!("dst/{name}")), &prng(data.len(), 11));
-                    }
-                }
-                let marker = t.path("drop-finalize-once");
-                let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-                command.arg("cp");
-                if pull {
-                    command.args(["--from", "fake"]);
-                }
-                command.args([
-                    &format!("--in-place={mode}"),
-                    "--results",
-                    &t.s("results.ndjson"),
-                    "--srcs-in",
-                    &t.s("src"),
-                    "--into",
-                    &t.s("dst"),
-                    "--rsh",
-                    rsh.to_str().unwrap(),
-                    "--syq-path",
-                    env!("CARGO_BIN_EXE_syq"),
-                    "--tcp-ports",
-                    EPHEMERAL_TCP_PORTS,
-                    "--performance-tuning=workers=1,copy-path=ranges",
-                    "--no-progress",
-                ]);
-                if !pull {
-                    command.args(["--to", "fake"]);
-                }
-                if !tcp {
-                    command.arg("--no-tcp");
-                }
-                let out = command
-                    .env("FAKE_RSH_LOG", t.path("rsh.log"))
-                    .env("SYQ_TEST_DROP_AFTER_REQUEST", "finalize")
-                    .env("SYQ_TEST_DROP_MARKER", &marker)
-                    .run()
-                    .unwrap();
-                assert!(marker.exists(), "{case}: no Finalize reply was dropped");
-                if !out.status.success() {
-                    failed.push(format!("{case}: {}", String::from_utf8_lossy(&out.stderr)));
-                    continue;
-                }
-                for name in ["a", "b"] {
-                    assert_eq!(read(&t.path(&format!("dst/{name}"))), data, "{case}");
-                }
-                let records = fs::read_to_string(t.path("results.ndjson")).unwrap();
-                let copied = records
-                    .lines()
-                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                    .filter(|record| {
-                        record["action"] == "transfer_file" && record["disposition"] == "succeeded"
-                    })
-                    .count();
-                assert_eq!(copied, 2, "{case}: {records}");
-            }
+fn assert_lost_finalize_reply_in_place(mode: &str, existing: bool, tcp: bool, pull: bool) {
+    let data = prng(1024 * 1024 + 5, 907);
+    let case = format!("--in-place={mode}, tcp {tcp}, pull {pull}");
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    for name in ["a", "b"] {
+        write(&t.path(&format!("src/{name}")), &data);
+        if existing {
+            write(&t.path(&format!("dst/{name}")), &prng(data.len(), 11));
         }
     }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let marker = t.path("drop-finalize-once");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.arg("cp");
+    if pull {
+        command.args(["--from", "fake"]);
+    }
+    command.args([
+        &format!("--in-place={mode}"),
+        "--results",
+        &t.s("results.ndjson"),
+        "--srcs-in",
+        &t.s("src"),
+        "--into",
+        &t.s("dst"),
+        "--rsh",
+        rsh.to_str().unwrap(),
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+        "--tcp-ports",
+        EPHEMERAL_TCP_PORTS,
+        "--performance-tuning=workers=1,copy-path=ranges",
+        "--no-progress",
+    ]);
+    if !pull {
+        command.args(["--to", "fake"]);
+    }
+    if !tcp {
+        command.arg("--no-tcp");
+    }
+    let out = command
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("SYQ_TEST_DROP_AFTER_REQUEST", "finalize")
+        .env("SYQ_TEST_DROP_MARKER", &marker)
+        .run()
+        .unwrap();
+    assert!(marker.exists(), "{case}: no Finalize reply was dropped");
+    assert!(
+        out.status.success(),
+        "{case}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for name in ["a", "b"] {
+        assert_eq!(read(&t.path(&format!("dst/{name}"))), data, "{case}");
+    }
+    let records = fs::read_to_string(t.path("results.ndjson")).unwrap();
+    let copied = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| {
+            record["action"] == "transfer_file" && record["disposition"] == "succeeded"
+        })
+        .count();
+    assert_eq!(copied, 2, "{case}: {records}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_new_ssh_push_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("new", false, false, false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_new_ssh_pull_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("new", false, false, true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_new_tcp_push_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("new", false, true, false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_new_tcp_pull_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("new", false, true, true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_update_ssh_push_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("update", true, false, false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_update_ssh_pull_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("update", true, false, true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_update_tcp_push_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("update", true, true, false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_lost_finalize_reply_for_inplace_update_tcp_pull_reports_it_copied() {
+    assert_lost_finalize_reply_in_place("update", true, true, true);
 }
 
 #[test]
