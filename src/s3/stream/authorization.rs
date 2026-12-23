@@ -51,7 +51,7 @@ impl Session {
             return Ok(None);
         }
         if plan.options.route == crate::s3::Route::Download {
-            let _request = self.requests.acquire().await?;
+            let _request = self.window.requests.acquire().await;
             let head = self
                 .client
                 .head_object()
@@ -73,7 +73,7 @@ impl Session {
             return Ok(Some(Prepared::Download(Box::new(head))));
         }
         {
-            let _request = self.requests.acquire().await?;
+            let _request = self.window.requests.acquire().await;
             check_placement(&self.client, plan).await?;
         }
         if plan.controls.report.skipped() {
@@ -103,7 +103,7 @@ impl Session {
             requests.push(Unsigned::new("GET", &plan.key));
             if metadata_update_flags(plan) != 0 {
                 requests.push(Unsigned::new("HEAD", &plan.key));
-                let _request = self.requests.acquire().await?;
+                let _request = self.window.requests.acquire().await;
                 if let Some(head) =
                     client::head_output(&self.client, &self.options.bucket, &plan.key, None).await?
                 {
@@ -119,7 +119,7 @@ impl Session {
             "stream exceeds 10,000 multipart parts; choose a larger s3-part-size"
         );
         let id = if size.is_none_or(|size| size >= self.options.part_size) {
-            let _request = self.requests.acquire().await?;
+            let _request = self.window.requests.acquire().await;
             let created = self
                 .client
                 .create_multipart_upload()
@@ -157,7 +157,7 @@ impl Session {
         };
         let metadata_update = if let Some((head, fields)) = metadata_update {
             let result = async {
-                let _request = self.requests.acquire().await?;
+                let _request = self.window.requests.acquire().await;
                 super::super::metadata_copy::Prepared::prepare(
                     &self.client,
                     &self.options,
@@ -244,7 +244,7 @@ impl Session {
     }
 
     pub(crate) async fn abort(&self, key: &str, id: &str) -> Result<()> {
-        let _request = self.requests.acquire().await?;
+        let _request = self.window.requests.acquire().await;
         crate::s3::cancel::abort_upload(&self.client, &self.options.bucket, key, id)
             .await
             .map_err(|e| e.into_service_error())?;

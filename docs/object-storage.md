@@ -612,6 +612,15 @@ With `--src-fd` or `--as-fd`, `cp` streams the raw contents of one object,
 named by its exact UTF-8 key, without a local temporary file. See
 [File descriptors](commands/cp.md#file-descriptors) for examples.
 
+Syq moves a stream in several parts at once and holds them in memory: when
+uploading, until each is sent, and when downloading, until your program has
+read everything before it. It starts with 8 requests at once and adds more as
+long as that makes the stream faster and your program keeps up. The parts of
+one stream take up to 256 MiB. In a [stream mapping](stream-mappings.md), the
+limit is 256 MiB for each stream that can run at once, up to 1 GiB for all of
+them. With a larger `s3-part-size`, there is always room for four parts. To
+use less memory, set `--resource-limits s3-parts-per-object=N`.
+
 An upload of unknown length stops at 10,000 parts, which is 156.25 GiB at
 the default 16 MiB part size; set a larger
 `--performance-tuning s3-part-size=SIZE` before starting a larger upload.

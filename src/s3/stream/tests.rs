@@ -233,16 +233,21 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     let mut options = args.storage.options.unwrap();
     options.endpoint = Some(endpoint);
     options.part_size = 8; // The independent fixture accepts tiny multipart parts.
-    options.concurrency = 2;
+    (options.concurrency, options.automatic_concurrency) = (2, false);
+    options.automatic_part_size = false;
     // Uploads retry in syq's own loop; fail the 500 fixture key at once.
     options.retries = 0;
     let session = Session {
         authorization: None,
         client,
-        options,
+        options: options.clone(),
         cancellation: Arc::default(),
-        parts: Arc::new(tokio::sync::Semaphore::new(2)),
-        requests: tokio::sync::Semaphore::new(controls.s3_requests.unwrap()).into(),
+        window: Arc::new(Window::new(
+            &options,
+            3,
+            controls.s3_requests,
+            controls.s3_request_limit,
+        )),
         objects: tokio::sync::Semaphore::new(3).into(),
         bandwidth: None,
         content_md5: Default::default(),
@@ -309,7 +314,6 @@ async fn entries_share_s3_admission_and_failed_producer_does_not_cancel_client()
     assert!(state.parts.is_empty());
     assert_eq!(state.aborted, 2);
     assert_eq!(maximum.load(Relaxed), 1);
-    assert_eq!(session.parts.available_permits(), 2);
     server.abort();
 }
 
@@ -426,8 +430,7 @@ async fn accept_existing_retries_stalled_comparison_body() {
             client: client.clone(),
             options: options.clone(),
             cancellation: Arc::default(),
-            parts: Arc::new(tokio::sync::Semaphore::new(2)),
-            requests: tokio::sync::Semaphore::new(2).into(),
+            window: Arc::new(Window::new(&options, 1, None, None)),
             objects: tokio::sync::Semaphore::new(2).into(),
             bandwidth: None,
             content_md5: Default::default(),
@@ -460,4 +463,178 @@ async fn accept_existing_retries_stalled_comparison_body() {
             );
         }
     }
+}
+
+/// What requests to a `Service` have done.
+#[derive(Debug, Default)]
+struct Seen {
+    asked: AtomicUsize,
+    active: AtomicUsize,
+    most: AtomicUsize,
+    parts: Mutex<BTreeMap<usize, Vec<u8>>>,
+}
+/// A service that takes `each` for a request, or if they share a path, for each
+/// one after the other.
+#[derive(Clone, Debug)]
+struct Service {
+    object: Arc<Vec<u8>>,
+    each: Duration,
+    path: Option<Arc<tokio::sync::Mutex<()>>>,
+    seen: Arc<Seen>,
+}
+impl aws_smithy_runtime_api::client::http::HttpConnector for Service {
+    fn call(
+        &self,
+        request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+    ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+        use aws_smithy_runtime_api::client::{
+            http::HttpConnectorFuture, orchestrator::HttpResponse,
+        };
+        use aws_smithy_types::body::SdkBody;
+        let service = self.clone();
+        HttpConnectorFuture::new(async move {
+            let reply = |body: Vec<u8>, headers: &[(&'static str, String)]| {
+                let mut reply = HttpResponse::new(200.try_into().unwrap(), SdkBody::from(body));
+                for (name, value) in headers {
+                    reply.headers_mut().insert(*name, value.clone());
+                }
+                Ok(reply)
+            };
+            let etag = ("etag", "\"fixture\"".to_owned());
+            let uri = url::Url::parse(request.uri()).unwrap();
+            let query: BTreeMap<_, _> = uri.query_pairs().into_owned().collect();
+            let part = query.get("partNumber").map(|n| n.parse().unwrap());
+            match request.method() {
+                "HEAD" => {
+                    let length = service.object.len().to_string();
+                    return reply(Vec::new(), &[etag, ("content-length", length)]);
+                }
+                "POST" if query.contains_key("uploads") => {
+                    return reply(b"<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>".to_vec(), &[]);
+                }
+                "POST" => {
+                    return reply(b"<CompleteMultipartUploadResult><ETag>\"fixture\"</ETag></CompleteMultipartUploadResult>".to_vec(), &[]);
+                }
+                _ => {}
+            }
+            let seen = &service.seen;
+            seen.asked.fetch_add(1, Relaxed);
+            let active = seen.active.fetch_add(1, Relaxed) + 1;
+            seen.most.fetch_max(active, Relaxed);
+            {
+                let _turn = match &service.path {
+                    Some(path) => Some(path.lock().await),
+                    None => None,
+                };
+                tokio::time::sleep(service.each).await;
+            }
+            seen.active.fetch_sub(1, Relaxed);
+            if let Some(number) = part {
+                let body = request.body().bytes().unwrap().to_vec();
+                seen.parts.lock().unwrap().insert(number, body);
+                return reply(Vec::new(), &[etag]);
+            }
+            let range = request.headers().get("range").unwrap();
+            let (start, end) = range["bytes=".len()..].split_once('-').unwrap();
+            let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+            let body = service.object[start..=end].to_vec();
+            let range = format!("bytes {start}-{end}/{}", service.object.len());
+            let length = body.len().to_string();
+            reply(
+                body,
+                &[etag, ("content-range", range), ("content-length", length)],
+            )
+        })
+    }
+}
+fn service(parts: usize, part: usize, each: Duration, path: bool) -> (Service, Session) {
+    let object: Vec<u8> = (0..parts * part - 5).map(|i| (i / 977) as u8).collect();
+    let service = Service {
+        object: Arc::new(object),
+        each,
+        path: path.then(Arc::default),
+        seen: Arc::default(),
+    };
+    let client = super::super::upload_send::tests::client(
+        service.clone(),
+        aws_sdk_s3::config::Credentials::new("a", "b", None, None, "fixture"),
+    );
+    let mut options = arguments(false).storage.options.unwrap();
+    (options.part_size, options.automatic_part_size) = (part as u64, false);
+    let session = Session {
+        authorization: None,
+        client,
+        window: Arc::new(Window::new(&options, 1, None, None)),
+        options,
+        cancellation: Arc::default(),
+        objects: tokio::sync::Semaphore::new(1).into(),
+        bandwidth: None,
+        content_md5: Default::default(),
+    };
+    (service, session)
+}
+
+/// Where each connection is slow, a stream uses many. On a path that one part
+/// after the other fills, it goes back to about as many as it started with.
+#[tokio::test(start_paused = true)]
+async fn a_stream_uses_as_many_requests_as_pay() {
+    use std::io::Read;
+    const PART: usize = 4096;
+    for upload in [false, true] {
+        for path in [false, true] {
+            let each = Duration::from_millis(if path { 10 } else { 200 });
+            let (service, session) = service(1500, PART, each, path);
+            let mut file = input(if upload { &service.object } else { b"" });
+            let other = file.try_clone().unwrap();
+            copy(&session, "object", other, upload, None).await.unwrap();
+            let most = service.seen.most.load(Relaxed);
+            let limit = session.window.requests.limit();
+            if path {
+                assert!(most <= 16, "{most} at once, {upload}");
+                assert!(limit <= 9, "{limit} at the end, {upload}");
+            } else {
+                assert!(most > 48, "{most} at once, {upload}");
+            }
+            let mut got = Vec::new();
+            if upload {
+                let parts = std::mem::take(&mut *service.seen.parts.lock().unwrap());
+                assert!(parts.keys().copied().eq(1..=1500));
+                let (last, all) = (&parts[&1500], parts.values().rev().skip(1));
+                assert!(last.len() < PART && all.into_iter().all(|part| part.len() == PART));
+                got = parts.into_values().flatten().collect();
+            } else {
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.read_to_end(&mut got).unwrap();
+            }
+            assert!(got == *service.object, "{upload} {path}");
+        }
+    }
+}
+
+/// Parts that a reader leaves waiting take memory, so few more are asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_stalls_stops_a_stream_from_asking_for_more() {
+    use std::{io::Read, os::fd::OwnedFd};
+    // One part is more than the pipe holds, even after it was enlarged.
+    let (service, session) = service(24, 2 << 20, Duration::from_millis(5), false);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let writer = File::from(OwnedFd::from(writer));
+    let read = async {
+        let (mut before, mut asked) = (0, 0);
+        while asked == 0 || asked != before {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            before = std::mem::replace(&mut asked, service.seen.asked.load(Relaxed));
+        }
+        let got = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            got
+        });
+        (asked, got.await.unwrap())
+    };
+    let copied = copy(&session, "object", writer, false, None);
+    let (copied, (asked, got)) = tokio::join!(copied, read);
+    copied.unwrap();
+    assert!(got == *service.object);
+    assert_eq!(asked, 10);
 }

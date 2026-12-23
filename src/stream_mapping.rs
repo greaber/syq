@@ -495,6 +495,7 @@ impl Sessions {
                 let mut session = crate::s3::stream::Session::connect(
                     options,
                     &controls,
+                    args.streams.concurrency.min(manifest.callbacks.len()),
                     args.storage.authorization.clone(),
                 )
                 .await?;

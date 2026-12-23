@@ -1,6 +1,7 @@
 //! Raw S3 streams with shared client/admission and entry-scoped completion.
 //! Regular-file descriptors use the same object metadata as pathname copies.
 mod authorization;
+mod window;
 use super::{checksum::Algorithm, client, Options};
 use crate::descriptor_copy::fd::{Descriptor, Source};
 use anyhow::{bail, Context, Result};
@@ -12,14 +13,21 @@ use aws_sdk_s3::{
     Client,
 };
 use bytes::Bytes;
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{
+    future::{Fuse, FusedFuture},
+    stream::FuturesUnordered,
+    FutureExt, StreamExt, TryStreamExt,
+};
 use std::{
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc,
     },
     time::Duration,
 };
+pub(crate) use window::{most_parts, part_size};
+use window::{Part, Room, Share, Window};
 
 /// One client/discovery context and shared part/request admission for the
 /// lifetime of a batch. Entry failures do not cancel this client's other jobs.
@@ -28,17 +36,18 @@ pub(crate) struct Session {
     options: Options,
     authorization: Option<Arc<super::authorization::Authorization>>,
     cancellation: Arc<super::cancel::Cancellation>,
-    parts: Arc<tokio::sync::Semaphore>,
-    requests: Arc<tokio::sync::Semaphore>,
+    window: Arc<Window>,
     objects: Arc<tokio::sync::Semaphore>,
     bandwidth: Option<Arc<crate::bwlimit::BandwidthLimit>>,
     /// The destination rejected an upload without a checksum; send Content-MD5.
     content_md5: std::sync::atomic::AtomicBool,
 }
 impl Session {
+    /// `streams` can run at once.
     pub(crate) async fn connect(
         mut options: Options,
         controls: &crate::descriptor_copy::controls::Controls,
+        streams: usize,
         authorization: Option<Arc<super::authorization::Authorization>>,
     ) -> Result<Self> {
         let cancellation = Arc::new(super::cancel::Cancellation::default());
@@ -55,11 +64,13 @@ impl Session {
         Ok(Self {
             client,
             authorization,
-            // Keep the existing single-stream window, shared across entries
-            // instead of multiplying it by the number of concurrent producers.
-            parts: Arc::new(tokio::sync::Semaphore::new(options.concurrency)),
-            requests: Arc::new(tokio::sync::Semaphore::new(
-                controls.s3_requests.unwrap_or(options.concurrency),
+            // Shared across entries instead of multiplying it by the number of
+            // concurrent producers.
+            window: Arc::new(Window::new(
+                &options,
+                streams,
+                controls.s3_requests,
+                controls.s3_request_limit,
             )),
             objects: Arc::new(tokio::sync::Semaphore::new(controls.s3_objects)),
             options,
@@ -69,8 +80,7 @@ impl Session {
         })
     }
     pub(crate) fn share_admission(&mut self, other: &Self) {
-        self.parts = other.parts.clone();
-        self.requests = other.requests.clone();
+        self.window = other.window.clone();
         self.objects = other.objects.clone();
     }
     pub(crate) async fn check_container(
@@ -82,7 +92,7 @@ impl Session {
             return Ok(());
         }
         let key = super::local::key_path(path)?;
-        let _request = self.requests.acquire().await?;
+        let _request = self.window.requests.acquire().await;
         let exact = !key.is_empty()
             && client::head_output(&self.client, &self.options.bucket, &key, None)
                 .await?
@@ -135,6 +145,7 @@ impl Session {
         part: Option<i32>,
         algorithm: Algorithm,
         checksum: Option<&'a str>,
+        slot: &'a super::tuning::Permit,
     ) -> super::upload_send::Upload<'a> {
         super::upload_send::Upload {
             key,
@@ -146,7 +157,7 @@ impl Session {
             // A stream is one object; a failing request already ends it.
             outage: None,
             parts: None,
-            slot: None,
+            slot: Some(slot),
             cancel: None,
         }
     }
@@ -158,30 +169,19 @@ impl Session {
             }
         }
     }
-    async fn read(&self, input: Descriptor) -> Result<(Descriptor, Part)> {
+    async fn read(&self, input: Descriptor, share: &Share) -> Result<(Descriptor, Part)> {
         // Reserve before reading, so concurrent producers cannot each retain a
         // separate full multipart window. The permit travels with the bytes.
-        let credit = self.parts.clone().acquire_owned().await?;
-        let (input, bytes) = input
-            .read_chunk(usize::try_from(self.options.part_size)?)
-            .await?;
-        Ok((
-            input,
-            Part {
-                bytes,
-                _credit: credit,
-            },
-        ))
+        let room = share.room(self.options.part_size).await?;
+        let size = usize::try_from(self.options.part_size)?;
+        let (input, bytes) = input.read_chunk_reusing(size, room.buffer(size)).await?;
+        Ok((input, room.fill(bytes)))
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancellation.cancel();
     }
-}
-struct Part {
-    bytes: Bytes,
-    _credit: tokio::sync::OwnedSemaphorePermit,
 }
 
 struct Plan<'a> {
@@ -258,7 +258,7 @@ pub(crate) fn run(
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let session = tokio::select! {
-            value = Session::connect(options, controls, authorization.clone()) => value?,
+            value = Session::connect(options, controls, 1, authorization.clone()) => value?,
             value = &mut interrupt => { value?; bail!("stream cancelled"); }
         };
         let plan = Plan {
@@ -351,7 +351,7 @@ async fn execute(
             }
             if plan.options.route == crate::s3::Route::Upload {
                 {
-                    let _request = plan.session.requests.acquire().await?;
+                    let _request = plan.session.window.requests.acquire().await;
                     if prepared.is_none() {
                         check_placement(client, plan).await?;
                     }
@@ -417,7 +417,7 @@ async fn execute(
         cancelled.store(true, Relaxed);
         if let Some(id) = upload_id {
             let abort = async {
-                let _request = plan.session.requests.acquire().await?;
+                let _request = plan.session.window.requests.acquire().await;
                 super::cancel::abort_upload(client, &plan.options.bucket, &plan.key, &id).await?;
                 Ok::<_, anyhow::Error>(())
             };
@@ -633,7 +633,8 @@ async fn upload(
         Algorithm::None
     };
     let mut check = controls.expected.start();
-    let (mut input, first) = plan.session.read(input).await?;
+    let share = plan.session.window.enter();
+    let (mut input, first) = plan.session.read(input, &share).await?;
     check.add(&first.bytes)?;
     if first.bytes.len() < size {
         let length = check.finish()?;
@@ -645,10 +646,10 @@ async fn upload(
         crate::descriptor_copy::fd::await_commit(commit).await?;
         let checksum = algorithm.digest(&first.bytes);
         let comparison = comparison_digest(plan, &first.bytes);
-        let _request = plan.session.requests.acquire().await?;
+        let mut request = plan.session.window.requests.acquire().await;
         let published = plan
             .session
-            .upload_request(&plan.key, None, algorithm, checksum.as_deref())
+            .upload_request(&plan.key, None, algorithm, checksum.as_deref(), &request)
             .send(
                 async { Ok(Algorithm::Md5.digest(&first.bytes).unwrap()) },
                 |content_md5| {
@@ -680,7 +681,10 @@ async fn upload(
                 },
             )
             .await?;
-        drop(_request);
+        if published.is_ok() {
+            request.completed(length);
+        }
+        drop(request);
         if let Err(error) = published {
             if protects_existing(plan)
                 && plan.placement.existence != crate::cli::Existence::New
@@ -706,8 +710,8 @@ async fn upload(
     let id = if let Some(id) = upload_id.as_ref() {
         id.clone()
     } else {
-        let request = plan.session.requests.acquire().await?;
-        let created = client
+        let request = plan.session.window.requests.acquire().await;
+        let create = client
             .create_multipart_upload()
             .set_metadata(metadata.clone())
             .bucket(&options.bucket)
@@ -717,7 +721,9 @@ async fn upload(
                     .is_sha256()
                     .then_some(aws_sdk_s3::types::ChecksumAlgorithm::Sha256),
             )
-            .send()
+            .send();
+        let created = request
+            .run(create)
             .await
             .map_err(|e| e.into_service_error())
             .context("create multipart upload")?;
@@ -729,7 +735,7 @@ async fn upload(
         id
     };
     *upload_id = Some(id.clone());
-    let mut pending = futures_util::stream::FuturesUnordered::new();
+    let mut pending = FuturesUnordered::new();
     let mut completed = Vec::new();
     let mut number = 1;
     let mut data = first;
@@ -740,14 +746,14 @@ async fn upload(
         let last = data.bytes.len() < size;
         pending.push(upload_part(client, plan, &id, number, data, algorithm));
         number += 1;
-        if pending.len() >= options.concurrency {
-            completed.push(pending.try_next().await?.unwrap());
-        }
         if last {
             break;
         }
+        while !share.may_read(pending.len()) {
+            completed.push(pending.try_next().await?.unwrap());
+        }
         // Poll network futures while reading a possibly slow producer.
-        let read = plan.session.read(input);
+        let read = plan.session.read(input, &share);
         tokio::pin!(read);
         let next = loop {
             tokio::select! {
@@ -769,8 +775,8 @@ async fn upload(
     check.finish()?;
     completed.sort_by_key(|p| p.0.part_number());
     crate::descriptor_copy::fd::await_commit(commit).await?;
-    let _request = plan.session.requests.acquire().await?;
-    let published = client
+    let request = plan.session.window.requests.acquire().await;
+    let publish = client
         .complete_multipart_upload()
         .bucket(&options.bucket)
         .key(&plan.key)
@@ -788,9 +794,9 @@ async fn upload(
         )
         .customize()
         .config_override(client::long_response_timeouts())
-        .send()
-        .await;
-    drop(_request);
+        .send();
+    let published = request.run(publish).await;
+    drop(request);
     if let Err(error) = published {
         if protects_existing(plan)
             && plan.placement.existence != crate::cli::Existence::New
@@ -832,7 +838,7 @@ async fn accept_existing(
         "destination already exists: {} (--if-exists=error)",
         plan.key
     );
-    let _request = plan.session.requests.acquire().await?;
+    let _request = plan.session.window.requests.acquire().await;
     let expected_len: i64 = parts.iter().map(|(_, len)| *len as i64).sum();
     let mut captured_etag: Option<String> = None;
     let etag = {
@@ -931,7 +937,7 @@ async fn accept_existing(
     };
     drop(_request);
     if metadata_update_flags(plan) != 0 {
-        let _request = plan.session.requests.acquire().await?;
+        let _request = plan.session.window.requests.acquire().await;
         let head = client::head_output(client, &plan.options.bucket, &plan.key, None)
             .await?
             .context("S3 destination disappeared before metadata update")?;
@@ -971,7 +977,7 @@ async fn accept_existing(
                     client,
                     &plan.options.bucket,
                     plan.options.concurrency,
-                    || async { Ok(plan.session.requests.acquire().await?) },
+                    || async { Ok(plan.session.window.requests.acquire().await) },
                 )
                 .await;
             metadata_update.take();
@@ -1041,6 +1047,15 @@ fn metadata_update_fields(
     Ok(Some(metadata))
 }
 
+/// Hash a part on a thread of its own, as the parts of a stream share a task.
+async fn digest(algorithm: Algorithm, bytes: &Bytes) -> Result<Option<String>> {
+    if algorithm == Algorithm::None {
+        return Ok(None);
+    }
+    let bytes = bytes.clone();
+    Ok(tokio::task::spawn_blocking(move || algorithm.digest(&bytes)).await?)
+}
+
 async fn upload_part(
     client: &Client,
     plan: &Plan<'_>,
@@ -1052,14 +1067,20 @@ async fn upload_part(
     let controls = plan.controls;
     let length = data.bytes.len() as u64;
     plan.session.pace(length).await;
-    let checksum = algorithm.digest(&data.bytes);
+    let checksum = digest(algorithm, &data.bytes).await?;
     let comparison = comparison_digest(plan, &data.bytes);
-    let _request = plan.session.requests.acquire().await?;
+    let mut request = plan.session.window.requests.acquire().await;
     let output = plan
         .session
-        .upload_request(&plan.key, Some(number), algorithm, checksum.as_deref())
+        .upload_request(
+            &plan.key,
+            Some(number),
+            algorithm,
+            checksum.as_deref(),
+            &request,
+        )
         .send(
-            async { Ok(Algorithm::Md5.digest(&data.bytes).unwrap()) },
+            async { Ok(digest(Algorithm::Md5, &data.bytes).await?.unwrap()) },
             |content_md5| {
                 let checksum = &checksum;
                 let body = ByteStream::from(data.bytes.clone());
@@ -1086,6 +1107,8 @@ async fn upload_part(
         .await?
         .map_err(|e| e.into_service_error())
         .context("upload stream part")?;
+    request.completed(length);
+    drop(request);
     controls.add_bytes(length);
     Ok((
         CompletedPart::builder()
@@ -1109,16 +1132,18 @@ async fn download(
 ) -> Result<()> {
     let controls = plan.controls;
     // Read raw objects, including objects carrying another tool's metadata.
-    let request = plan.session.requests.acquire().await?;
+    let request = plan.session.window.requests.acquire().await;
     let head = if let Some(head) = prepared {
         head
     } else {
-        client
+        let head = client
             .head_object()
             .bucket(&plan.options.bucket)
             .key(&plan.key)
             .set_version_id(plan.options.source_version.clone())
-            .send()
+            .send();
+        request
+            .run(head)
             .await
             .map_err(|e| e.into_service_error())
             .context("inspect source object")?
@@ -1165,7 +1190,7 @@ async fn download(
         return Ok(());
     }
     controls.report.ready();
-    let (mut output, commit) = match callback {
+    let (output, commit) = match callback {
         Some(callback) => {
             let (output, commit) = callback.open(false, cancelled)?;
             retirements.extend(output.retirement());
@@ -1177,27 +1202,63 @@ async fn download(
     let etag = head.e_tag().context("S3 HEAD omitted ETag")?;
     // MinIO omits the header for the literal null version.
     let version = plan.options.source_version.as_deref().or(head.version_id());
-    let part_size = plan.options.part_size;
-    let mut parts = stream::iter(0..size.div_ceil(part_size))
-        .map(|index| {
-            read_part(
-                client,
-                plan,
-                etag,
-                version,
-                size,
-                index * part_size,
-                part_size.min(size - index * part_size),
-            )
-        })
-        .buffered(plan.options.concurrency);
+    let part_size = part_size(&plan.options);
+    let count = size.div_ceil(part_size);
+    let length = |index: u64| part_size.min(size - index * part_size);
     let mut check = controls.expected.start();
-    while let Some(bytes) = parts.try_next().await? {
-        check.add(&bytes.bytes)?;
-        let length = bytes.bytes.len() as u64;
-        output = output.write_chunk(bytes.bytes).await?;
-        controls.add_bytes(length);
-    }
+    let mut share = plan.session.window.enter();
+    let mut next = 0;
+    let mut room = std::pin::pin!(Fuse::terminated());
+    let mut reads = FuturesUnordered::new();
+    // The finished parts: those that came before an earlier one, and in order
+    // those that wait for the one that is being written. The requests go on
+    // meanwhile, so that a slow reader does not make them look slow.
+    let mut early = BTreeMap::new();
+    let mut ready = VecDeque::<Part>::new();
+    let mut expected = 0;
+    let mut output = Some(output);
+    let mut write = std::pin::pin!(Fuse::terminated());
+    let output = loop {
+        if !ready.is_empty() {
+            if let Some(descriptor) = output.take() {
+                let part = ready.pop_front().unwrap();
+                write.set(write_part(descriptor, part).fuse());
+            }
+        }
+        let waiting = ready.len() + usize::from(output.is_none());
+        let more = next < count && room.is_terminated();
+        if more && share.may_ask(reads.len(), early.len(), waiting) {
+            room.set(share.room(length(next)).fuse());
+        }
+        if reads.is_empty() && waiting == 0 && room.is_terminated() {
+            break output.unwrap();
+        }
+        tokio::select! {
+            room = &mut room, if !room.is_terminated() => {
+                let start = next * part_size;
+                let range = start..start + length(next);
+                let (index, room) = (next, room?);
+                let part = read_part(client, plan, etag, version, size, range, room);
+                reads.push(async move { part.await.map(|part| (index, part)) });
+                next += 1;
+            }
+            Some(part) = reads.next(), if !reads.is_empty() => {
+                let (index, part) = part?;
+                early.insert(index, part);
+                while let Some(part) = early.remove(&expected) {
+                    check.add(&part.bytes)?;
+                    ready.push_back(part);
+                    expected += 1;
+                }
+            }
+            written = &mut write, if output.is_none() => {
+                let (descriptor, length) = written?;
+                output = Some(descriptor);
+                controls.add_bytes(length);
+            }
+            () = share.changed(), if next < count => {}
+        }
+    };
     check.finish()?;
     output.apply_metadata(controls.metadata, source_meta)?;
     drop(output); // Consumers must see EOF before their success acknowledgement.
@@ -1207,22 +1268,28 @@ async fn download(
     crate::descriptor_copy::fd::await_commit(commit).await
 }
 
+/// Write one part, then give up its room in memory.
+async fn write_part(output: Descriptor, part: Part) -> Result<(Descriptor, u64)> {
+    let length = part.bytes.len() as u64;
+    Ok((output.write_chunk(part.bytes.clone()).await?, length))
+}
+
 async fn read_part(
     client: &Client,
     plan: &Plan<'_>,
     etag: &str,
     version: Option<&str>,
     size: u64,
-    offset: u64,
-    length: u64,
+    part: std::ops::Range<u64>,
+    room: Room,
 ) -> Result<Part> {
-    let credit = plan.session.parts.clone().acquire_owned().await?;
+    let length = part.end - part.start;
     plan.session.pace(length).await;
-    let _request = plan.session.requests.acquire().await?;
-    let range = format!("bytes={offset}-{}", offset + length - 1);
-    let expected = format!("bytes {offset}-{}/{size}", offset + length - 1);
+    let mut request = plan.session.window.requests.acquire().await;
+    let range = format!("bytes={}-{}", part.start, part.end - 1);
+    let expected = format!("bytes {}-{}/{size}", part.start, part.end - 1);
     for attempt in 0..=plan.options.retries {
-        let result = client
+        let get = client
             .get_object()
             .bucket(&plan.options.bucket)
             .key(&plan.key)
@@ -1230,15 +1297,17 @@ async fn read_part(
             .set_version_id(version.map(str::to_owned))
             .customize()
             .config_override(client::without_sdk_retries())
-            .send()
-            .await;
-        let mut response = match result {
+            .send();
+        let mut response = match request.run(get).await {
             Ok(response) => response,
             Err(e) if super::transfer::retryable(&e) && attempt < plan.options.retries => {
-                super::retry::after_error(attempt, &e).await;
+                request
+                    .back_off(super::retry::error_delay(attempt, &e))
+                    .await;
                 continue;
             }
             Err(e) => {
+                drop(request);
                 let error = client::archive_error(
                     client::get_error(e),
                     plan.session.authorization.is_none().then_some(client),
@@ -1257,7 +1326,7 @@ async fn read_part(
         {
             bail!("S3 object changed or returned an unexpected range");
         }
-        let mut buffer = Vec::new();
+        let mut buffer = room.buffer(usize::try_from(length)?);
         buffer
             .try_reserve_exact(usize::try_from(length)?)
             .context("allocate download part")?;
@@ -1285,15 +1354,13 @@ async fn read_part(
             }
         }
         if !failed && buffer.len() as u64 == length {
-            return Ok(Part {
-                bytes: Bytes::from(buffer),
-                _credit: credit,
-            });
+            request.completed(length);
+            return Ok(room.fill(buffer.into()));
         }
         if attempt == plan.options.retries {
             bail!("S3 range was interrupted or truncated");
         }
-        super::backoff(attempt).await;
+        request.back_off(super::retry::delay(attempt, false)).await;
     }
     unreachable!()
 }
