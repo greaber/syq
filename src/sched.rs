@@ -1158,19 +1158,6 @@ impl FileQueue {
         self.spread.as_ref().is_some_and(full)
     }
 
-    /// The directory of unread files of a batch.
-    fn group_of_unread(&self, batch: &FastBatchState, unread: &FastGroup) -> usize {
-        self.group_of[batch.files[unread.files.start].1]
-    }
-
-    /// The last unread files of a batch that another worker can take.
-    fn stealable(&self, batch: &FastBatchState) -> Option<usize> {
-        let mut groups = batch.groups.iter();
-        groups.rposition(|unread| {
-            self.spread.is_none() || !self.is_full(self.group_of_unread(batch, unread))
-        })
-    }
-
     /// The directory to take files from next, unless every one that has any
     /// is full.
     fn next_group(&self) -> Option<usize> {
@@ -1332,19 +1319,19 @@ struct Inner {
 }
 
 impl Inner {
-    /// How many workers could copy small files at once, if their directories
-    /// limit that.
-    fn room(&self) -> Option<usize> {
+    /// How many of `n` workers could take queued files at once, if those are
+    /// small and their directories limit it.
+    fn room(&self, n: usize) -> Option<usize> {
         let queue = &self.files;
         let spread = (queue.spread.as_ref()).filter(|_| !queue.next_is_large())?;
-        let queued = queue.places.iter().map(|&(_, directory)| directory);
-        let mut directories: HashSet<usize> = queued.collect();
-        for batch in &self.fast_groups {
-            let batch = batch.lock().unwrap();
-            let unread = batch.groups.iter();
-            directories.extend(unread.map(|unread| queue.group_of_unread(&batch, unread)));
+        let mut room = 0;
+        for &(_, directory) in queue.places.iter().rev() {
+            if room >= n {
+                break;
+            }
+            room += spread.most.min(queue.groups[directory].len());
         }
-        Some(spread.most.saturating_mul(directories.len()))
+        Some(room)
     }
 
     fn claim_range(
@@ -1520,7 +1507,7 @@ impl Drop for InDirectory {
         let inner = self.sched.inner.lock();
         let mut g = inner.unwrap_or_else(std::sync::PoisonError::into_inner);
         g.files.leave(self.file, Some(self.entry));
-        // A waiting worker may find room now, also for unread files.
+        // A waiting worker may find room now.
         if g.waiting_workers > 0 {
             self.sched.cv.notify_one();
         }
@@ -1662,10 +1649,8 @@ impl Sched {
         let before = spread.most;
         change(spread);
         let more = spread.most.saturating_sub(before);
-        let batches = g.fast_groups.iter();
-        let unread: usize = batches.map(|b| b.lock().unwrap().groups.len()).sum();
-        let sources = g.files.places.len() + unread;
-        self.notify_takers(g.waiting_workers, more.saturating_mul(sources));
+        let room = more.saturating_mul(g.files.places.len());
+        self.notify_takers(g.waiting_workers, room);
     }
 
     pub fn limit_jobs(&self, n: usize) {
@@ -2601,7 +2586,7 @@ impl Sched {
             || g.probing > g.fast_probing
             || g.fast_groups
                 .iter()
-                .any(|h| g.files.stealable(&h.lock().unwrap()).is_some())
+                .any(|h| !h.lock().unwrap().groups.is_empty())
             || g.inflight.iter().any(|handle| {
                 let range = handle.lock().unwrap();
                 range.pos < range.end
@@ -2772,10 +2757,9 @@ impl Sched {
     fn steal_fast_group(&self, g: &mut Inner) -> Option<usize> {
         for handle in &g.fast_groups {
             let mut batch = handle.lock().unwrap();
-            let Some(unread) = g.files.stealable(&batch) else {
+            let Some(group) = batch.groups.pop_back() else {
                 continue;
             };
-            let group = batch.groups.remove(unread).expect("an unread group");
             batch.owned[group.files.clone()].fill(false);
             let files = &batch.files[group.files];
             // All files were already counted as probes for the old owner.
@@ -2885,9 +2869,9 @@ impl Sched {
             bytes.saturating_add((available_files as u64).saturating_mul(file_credit));
         // More workers than directories have room for would only wait for small
         // files, and those are not split.
-        let (files, unsplit) = match g.room() {
+        let (files, unsplit) = match g.room(n) {
             Some(room) => (
-                available_files.min(room),
+                room + evidence.unread_batch_files,
                 g.files.bytes + evidence.unread_batch_bytes,
             ),
             None => (available_files, 0),
