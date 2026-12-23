@@ -99,7 +99,7 @@ async fn each_request_in_flight_has_a_connection_of_its_own() {
         }
     });
 
-    let client = with_trust(trust, Default::default(), false);
+    let client = with_trust(trust);
     let fetch = || async {
         let response = get(&client, &url).await.unwrap();
         let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body());
@@ -134,7 +134,7 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
             });
         }
     });
-    let connector = connector(&http_client(Default::default(), false));
+    let connector = connector(&http_client());
     // Which connection a request took, which is then given up or not.
     let send = |give_up: bool| {
         let request = http::Request::head(&url).body(SdkBody::empty()).unwrap();
@@ -165,7 +165,9 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
 /// Whether the SDK and syq try a request again depends on the kind of error.
 #[tokio::test(start_paused = true)]
 async fn errors_are_told_apart() {
-    let client = http_client(Default::default(), false);
+    // Pre-warm TLS before pausing-clock requests so `spawn_blocking` cannot
+    // race with virtual time auto-advance before the TCP/TLS handshake runs.
+    let client = http_client_for(Default::default(), Some(crate::tls::client_config()), false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
 
@@ -193,9 +195,7 @@ async fn a_connection_that_closes_without_an_answer_may_be_replaced() {
             request(&mut socket.unwrap());
         }
     });
-    let error = get(&http_client(Default::default(), false), &url)
-        .await
-        .unwrap_err();
+    let error = get(&http_client(), &url).await.unwrap_err();
     assert_eq!(
         error.as_other(),
         Some(ErrorKind::TransientError),
@@ -215,13 +215,10 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
         .unwrap();
     let mut kept = Vec::new();
     for short_of_memory in [false, true] {
-        let mut tcp = Tcp {
-            names: CoalescingDns::default(),
-            short_of_memory,
-            ahead: Weak::new(),
-            turn: None,
+        let mut connect = Connect::new(Default::default(), None, short_of_memory);
+        let MaybeHttpsStream::Http(stream) = connect.call(uri.clone()).await.unwrap() else {
+            panic!("a plain address got TLS");
         };
-        let stream = tcp.call(uri.clone()).await.unwrap();
         let (mut unsent, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
         let status = unsafe {
             libc::getsockopt(
@@ -237,4 +234,221 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
     }
     assert_eq!(kept[1], 1 << 20);
     assert_ne!(kept[0], kept[1]);
+}
+
+/// Plain HTTP S3 requests must not trigger system certificate loading, while
+/// HTTPS requests on the same client lazily load system roots, enforce trust,
+/// and negotiate HTTP/1.1.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_http_does_not_load_tls_roots_and_https_initializes_lazily() {
+    use crate::process::CommandExt as _;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const CHILD: &str = "SYQ_TEST_LAZY_S3_TLS_CHILD";
+    const HTTP_URL: &str = "SYQ_TEST_LAZY_S3_HTTP_URL";
+    const HTTPS_TRUSTED_URL: &str = "SYQ_TEST_LAZY_S3_HTTPS_TRUSTED_URL";
+    const HTTPS_TRUSTED_DER: &str = "SYQ_TEST_LAZY_S3_HTTPS_TRUSTED_DER";
+    const HTTPS_UNTRUSTED_URL: &str = "SYQ_TEST_LAZY_S3_HTTPS_UNTRUSTED_URL";
+
+    if std::env::var_os(CHILD).is_some() {
+        let http_url = std::env::var(HTTP_URL).unwrap();
+        let trusted_url = std::env::var(HTTPS_TRUSTED_URL).unwrap();
+        let trusted_der = STANDARD
+            .decode(std::env::var(HTTPS_TRUSTED_DER).unwrap())
+            .unwrap();
+        let untrusted_url = std::env::var(HTTPS_UNTRUSTED_URL).unwrap();
+
+        assert!(!crate::tls::roots_loaded(), "TLS roots loaded before start");
+        let client = http_client();
+        let _ = http_client_for(Default::default(), None, true);
+        assert!(
+            !crate::tls::roots_loaded(),
+            "creating S3 HTTP clients must not load TLS roots"
+        );
+
+        let response = get(&client, &http_url).await.unwrap();
+        let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body())
+            .collect()
+            .await
+            .unwrap()
+            .to_vec();
+        assert_eq!(body, b"plain");
+        assert!(
+            !crate::tls::roots_loaded(),
+            "plain HTTP requests must not load TLS roots"
+        );
+
+        let mut connect = Connect::new(Default::default(), None, false);
+        let plain_uri: http::Uri = http_url.parse().unwrap();
+        assert!(matches!(
+            connect.call(plain_uri).await.unwrap(),
+            MaybeHttpsStream::Http(_)
+        ));
+        assert!(
+            connect.https.get().is_none(),
+            "plain HTTP must not initialize the HTTPS connector"
+        );
+        let unsupported = connect
+            .call(http::Uri::from_static("ftp://127.0.0.1/"))
+            .await
+            .unwrap_err();
+        assert!(
+            unsupported.to_string().contains("unsupported scheme ftp"),
+            "{unsupported}"
+        );
+        assert!(
+            connect.https.get().is_none(),
+            "unsupported scheme must not initialize the HTTPS connector"
+        );
+        let missing = connect
+            .call(http::Uri::from_static("/path"))
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("missing scheme"), "{missing}");
+        assert!(
+            connect.https.get().is_none(),
+            "missing scheme must not initialize the HTTPS connector"
+        );
+        assert!(
+            !crate::tls::roots_loaded(),
+            "unsupported or missing schemes must not load TLS roots"
+        );
+
+        // Explicit trust (`with_trust`) must never
+        // load system roots.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(trusted_der))
+            .unwrap();
+        let explicit_trust = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let explicit_client = with_trust(explicit_trust);
+        let response = get(&explicit_client, &trusted_url).await.unwrap();
+        let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body())
+            .collect()
+            .await
+            .unwrap()
+            .to_vec();
+        assert_eq!(body, b"secure");
+        assert!(
+            !crate::tls::roots_loaded(),
+            "explicit TLS config must not load system TLS roots"
+        );
+
+        // First lazy HTTPS request loads system roots and speaks HTTP/1.1.
+        let response = get(&client, &trusted_url).await.unwrap();
+        let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body())
+            .collect()
+            .await
+            .unwrap()
+            .to_vec();
+        assert_eq!(body, b"secure");
+        assert!(
+            crate::tls::roots_loaded(),
+            "HTTPS request must load system TLS roots"
+        );
+
+        // Untrusted certificates are still refused.
+        assert!(
+            get(&client, &untrusted_url).await.is_err(),
+            "untrusted HTTPS certificate must be rejected"
+        );
+        return;
+    }
+
+    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_url = format!("http://{}/plain", plain_listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for socket in plain_listener.incoming() {
+            let mut socket = socket.unwrap();
+            thread::spawn(move || {
+                while request(&mut socket).is_some() {
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain";
+                    let _ = socket.write_all(answer);
+                }
+            });
+        }
+    });
+
+    let start_https = |body: &'static [u8]| {
+        let certified = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()]).unwrap();
+        let pem = certified.cert.pem();
+        let certificate = certified.cert.der().clone();
+        let der_b64 = STANDARD.encode(certificate.as_ref());
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/secure", listener.local_addr().unwrap());
+        let protocols = Arc::new(Mutex::new(Vec::new()));
+        let seen = protocols.clone();
+        let config = Arc::new(config);
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let (config, seen) = (config.clone(), seen.clone());
+                thread::spawn(move || {
+                    let session = ServerConnection::new(config).unwrap();
+                    let mut connection = StreamOwned::new(session, socket.unwrap());
+                    if request(&mut connection).is_some() {
+                        seen.lock()
+                            .unwrap()
+                            .push(connection.conn.alpn_protocol().map(<[u8]>::to_vec));
+                        let header =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        let _ = connection.write_all(header.as_bytes());
+                        let _ = connection.write_all(body);
+                    }
+                });
+            }
+        });
+        (url, pem, der_b64, protocols)
+    };
+
+    let (trusted_url, trusted_pem, trusted_der, trusted_protocols) = start_https(b"secure");
+    let (untrusted_url, _untrusted_pem, _untrusted_der, untrusted_protocols) =
+        start_https(b"wrong");
+
+    let temp = crate::test_support::tempdir().unwrap();
+    let ca = temp.path().join("ca.pem");
+    std::fs::write(&ca, trusted_pem).unwrap();
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "s3::client::transport::tests::plain_http_does_not_load_tls_roots_and_https_initializes_lazily",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env(HTTP_URL, &http_url)
+        .env(HTTPS_TRUSTED_URL, &trusted_url)
+        .env(HTTPS_TRUSTED_DER, &trusted_der)
+        .env(HTTPS_UNTRUSTED_URL, &untrusted_url)
+        .env("SSL_CERT_FILE", &ca)
+        .env_remove("SSL_CERT_DIR")
+        .capture_output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        *trusted_protocols.lock().unwrap(),
+        vec![Some(b"http/1.1".to_vec()); 2]
+    );
+    assert!(
+        untrusted_protocols.lock().unwrap().is_empty(),
+        "untrusted HTTPS server must not receive a request"
+    );
 }

@@ -522,7 +522,7 @@ pub(super) mod tests {
                 });
             }
         });
-        let http = crate::s3::client::http_client(Default::default(), false);
+        let http = crate::s3::client::http_client();
         let client = aws_sdk_s3::Client::from_conf(
             aws_sdk_s3::config::Builder::new()
                 .behavior_version_latest()

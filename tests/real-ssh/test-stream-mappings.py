@@ -113,7 +113,7 @@ def main():
     payloads = [bytes([i]) * (1024 * 1024 + i) for i in range(4)]
     with tempfile.TemporaryDirectory(prefix='syq-stream-mapping-') as temp:
         directory = Path(temp)
-        for name, transport in [('tcp', []), ('ssh', ['--no-tcp'])]:
+        for name, transport in [('tcp', ['--no-udp']), ('ssh', ['--no-tcp'])]:
             prefix = '/tmp/syq-stream-mapping-' + name
             common = ['--no-progress', '--performance-tuning=workers=2', '-vv', *transport]
             upload = ['--to', host, '--into', prefix, *common]

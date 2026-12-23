@@ -217,7 +217,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 21;
+pub const POLICY_VERSION: u32 = 22;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -287,6 +287,9 @@ pub const FILE_CREDIT: u64 = 512 * 1024;
 /// with was learned under other conditions. Speed varies a lot between copies
 /// that need the same count, so nothing less drastic is worth starting over.
 const OUTDATED: f64 = 0.25;
+/// Settled speed jump that shows storage capacity opened up. Both bytes and
+/// files must rise together so smaller or larger files do not trigger it.
+const FASTER: f64 = 1.5;
 
 /// Endpoint transport class used to scale startup defaults, pooled-history
 /// concurrency penalties, and live upward retry backoff ceilings.
@@ -677,8 +680,13 @@ pub struct Policy {
     congestion_windows: VecDeque<(usize, CongestionSignal)>,
     last_congestion_rejection: Option<(CongestionSignal, CongestionAssessment)>,
     remembered: Option<Remembered>,
-    /// What the settled count delivered in this copy, for `became_slow`.
+    /// What the settled count delivered in this copy, for `became_slow` and `became_fast`.
     found: Option<Remembered>,
+    /// Saved downward Hold schedule (`start_n`, `due_down`, `fails_down`)
+    /// across a scheduled first-files recheck, restored if the recheck settles
+    /// back at the same count so periodic rechecks cannot starve fine downward
+    /// Hold stepping.
+    recheck_down: Option<(usize, usize, u32)>,
     comparisons: usize,
     /// Counts actually activated, for --stats / debug.
     pub history: Vec<usize>,
@@ -748,6 +756,7 @@ impl Policy {
             last_congestion_rejection: None,
             remembered: None,
             found: None,
+            recheck_down: None,
             comparisons: 0,
             history: vec![n],
         }
@@ -862,6 +871,22 @@ impl Policy {
         found.is_some_and(|found| found.is_outdated(self.active, speed))
     }
 
+    /// Whether the settled count is far faster than its best earlier speed in
+    /// this copy, showing that storage capacity opened up.
+    fn became_fast(&self, speed: &history::Speed) -> bool {
+        let found = self.found.as_ref().filter(|found| {
+            matches!(self.state, State::Hold)
+                && found.workers == self.active
+                && self.active < self.max
+        });
+        found.is_some_and(|found| {
+            found.speed.bytes > 0.0
+                && found.speed.files > 0.0
+                && speed.bytes >= found.speed.bytes * FASTER
+                && speed.files >= found.speed.files * FASTER
+        })
+    }
+
     /// First files are only good enough for large steps.
     fn score_first_files(&mut self) {
         self.first_files = true;
@@ -873,6 +898,10 @@ impl Policy {
     /// doubling or halving it, or from the usual one if this one no longer
     /// delivers what it did.
     fn search_again(&mut self, became_slow: bool) {
+        self.recheck_down = (!became_slow && matches!(self.state, State::Hold)).then(|| {
+            let down = Direction::Down.index();
+            (self.n, self.due[down], self.fails[down])
+        });
         self.score_first_files();
         self.state = State::Initial;
         self.remembered = self.found.clone();
@@ -882,6 +911,47 @@ impl Policy {
         }
         self.points.clear();
         self.fails = [0; 2];
+    }
+
+    /// Start a fresh first-files search after the settled count sped up sharply.
+    fn search_after_speedup(&mut self) {
+        self.score_first_files();
+        self.state = State::Initial;
+        self.remembered = None;
+        self.found = None;
+        self.recheck_down = None;
+        self.points.clear();
+        self.fails = [0; 2];
+    }
+
+    /// Reopen upward doubling immediately when storage sped up and reads are no
+    /// longer slow enough for first-files scoring.
+    fn reopen_upward(&mut self) {
+        let up = Direction::Up.index();
+        self.found = None;
+        self.recheck_down = None;
+        self.startup_doubling = true;
+        self.points.clear();
+        self.fails[up] = 0;
+        self.due[up] = self.tick;
+    }
+
+    /// Leave first-files mode. Keep local discovery intact if an in-flight
+    /// exploration trial was interrupted by a temporary drop in queued work,
+    /// and restore a scheduled downward Hold probe if a periodic recheck
+    /// settled back at the same count.
+    fn finish_first_files(&mut self) {
+        self.first_files = false;
+        if !matches!(self.state, State::Explore { .. }) {
+            self.local_discovery = false;
+        }
+        if let Some((start, due, fails)) = self.recheck_down.take() {
+            if matches!(self.state, State::Hold) && self.n == start {
+                let down = Direction::Down.index();
+                self.due[down] = due;
+                self.fails[down] = fails;
+            }
+        }
     }
 
     pub fn refine(start: usize, min: usize, max: usize) -> Self {
@@ -2287,6 +2357,19 @@ pub fn run_with_interval<S: WorkSource>(
     // A quick search, while small files are read slowly.
     let mut first_files = None;
     let mut next_search = (policy.min < policy.max).then_some(Duration::ZERO);
+    let mut search_settled: Option<usize> = None;
+    let schedule_next_search =
+        |search_settled: &mut Option<usize>, policy: &Policy, age: Duration| {
+            let settled = policy.settled();
+            let unchanged = if matches!(policy.state, State::Hold) {
+                let same = *search_settled == Some(settled);
+                *search_settled = Some(settled);
+                same
+            } else {
+                false
+            };
+            first_files::next_search(age, unchanged, settled >= policy.max)
+        };
     let delivered = || (meter.bytes(), meter.files());
     loop {
         // A decision to grow can leave the next workers parked for a
@@ -2307,6 +2390,7 @@ pub fn run_with_interval<S: WorkSource>(
             short_ssh_probe = false;
             first_files = None;
             next_search = None;
+            search_settled = None;
             active = gate.active().min(gate.resource_limit());
             policy = Policy {
                 upward_max_backoff_ticks: policy.upward_max_backoff_ticks,
@@ -2344,7 +2428,6 @@ pub fn run_with_interval<S: WorkSource>(
 
         if first_files.is_some() && sched.slow_reads().is_none() {
             first_files = None;
-            policy.first_files = false;
             if policy.n != active {
                 policy.cancel_unapplied();
             } else if let State::Explore { from, .. } = policy.state {
@@ -2352,10 +2435,16 @@ pub fn run_with_interval<S: WorkSource>(
                 policy.state = State::Hold;
             }
             if matches!(policy.state, State::Initial) {
+                policy.first_files = false;
+                policy.recheck_down = None;
                 next_search = Some(Duration::ZERO);
             } else {
-                policy.local_discovery = false;
-                next_search = Some(first_files::next_search(gate.since(policy_start)));
+                policy.finish_first_files();
+                next_search = Some(schedule_next_search(
+                    &mut search_settled,
+                    &policy,
+                    gate.since(policy_start),
+                ));
             }
             observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
         }
@@ -2607,9 +2696,12 @@ pub fn run_with_interval<S: WorkSource>(
             }
             if over {
                 first_files = None;
-                policy.first_files = false;
-                policy.local_discovery = false;
-                next_search = Some(first_files::next_search(gate.since(policy_start)));
+                policy.finish_first_files();
+                next_search = Some(schedule_next_search(
+                    &mut search_settled,
+                    &policy,
+                    gate.since(policy_start),
+                ));
                 observations = Observations::new(meter.as_ref(), &gate, sched.as_ref(), active);
             }
             continue;
@@ -2644,6 +2736,7 @@ pub fn run_with_interval<S: WorkSource>(
                     let _ = trace.check_remembered(&mut policy, rate, speed);
                     first_files = Some(FirstFiles::new(gate.now(), now_deliv));
                     next_search = None;
+                    search_settled = None;
                     apply_now = policy.n != active;
                     continue;
                 }
@@ -2668,13 +2761,28 @@ pub fn run_with_interval<S: WorkSource>(
                 // Storage that serves far less now needs an answer soon: so many
                 // requests at once can make it slower still.
                 let time = Duration::from_secs_f64(score.seconds);
-                let slow = (sched.slow_reads())
-                    .is_some_and(|slow| first_files::slow_within(gate.now(), slow, time));
+                let slow_reads = sched.slow_reads();
+                let slow =
+                    slow_reads.is_some_and(|slow| first_files::slow_within(gate.now(), slow, time));
                 if slow && next_search.is_some() && policy.became_slow(&observations.scored) {
                     policy.search_again(true);
                     first_files = Some(FirstFiles::new(gate.now(), delivered()));
                     next_search = None;
+                    search_settled = None;
                     continue;
+                }
+                if slow_reads.is_some()
+                    && next_search.is_some()
+                    && policy.became_fast(&observations.scored)
+                {
+                    if slow {
+                        policy.search_after_speedup();
+                        first_files = Some(FirstFiles::new(gate.now(), delivered()));
+                        next_search = None;
+                        search_settled = None;
+                        continue;
+                    }
+                    policy.reopen_upward();
                 }
                 policy.defer_ssh_reduction(score.rate, sample, |workers, needed| {
                     score.seconds >= sample.as_secs_f64()

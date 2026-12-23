@@ -1,8 +1,8 @@
 use super::super::{
     super::super::dns::CoalescingDns,
-    http_client,
+    http_client_for,
     tests::{certified, get, request},
-    with_trust, Tcp,
+    Tcp,
 };
 use super::*;
 use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, SharedDnsResolver};
@@ -98,7 +98,7 @@ const ANY: Duration = Duration::ZERO;
 async fn requests_take_connections_that_were_opened_ahead() {
     for (far, connections) in [(ANY, 4), (Duration::MAX, 1)] {
         let (service, ahead) = (Service::start().await, ahead(far));
-        let client = http_client(ahead.clone(), false);
+        let client = http_client_for(ahead.clone(), None, false);
         ahead.expect(4);
         let first = get(&client, &service.url);
         let (first, ()) = tokio::join!(first, service.answer(1, connections));
@@ -119,7 +119,7 @@ async fn requests_take_connections_that_were_opened_ahead() {
 async fn connections_lead_to_where_the_last_request_went() {
     let (service, other) = (Service::start().await, Service::start().await);
     let ahead = ahead(ANY);
-    let client = http_client(ahead.clone(), false);
+    let client = http_client_for(ahead.clone(), None, false);
     ahead.expect(3);
     for service in [&service, &other] {
         let first = get(&client, &service.url);
@@ -151,7 +151,7 @@ async fn connections_that_are_of_no_use_are_not_taken() {
         kept: Duration::from_secs(1),
         ..Ahead::default()
     });
-    let client = http_client(ahead.clone(), false);
+    let client = http_client_for(ahead.clone(), None, false);
     ahead.expect(3);
     let first = get(&client, &service.url);
     tokio::join!(first, service.answer(1, 3)).0.unwrap();
@@ -203,7 +203,7 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
         }
     });
     let ahead = ahead(ANY);
-    let client = with_trust(trust, ahead.clone(), false);
+    let client = http_client_for(ahead.clone(), Some(trust), false);
     ahead.expect(CONNECTIONS);
     get(&client, &url).await.unwrap();
     assert_eq!(*ready.0.lock().unwrap(), CONNECTIONS);

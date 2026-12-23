@@ -282,13 +282,25 @@ fn an_interrupted_pull_removes_its_staged_small_files() {
 }
 
 #[test]
-fn an_interrupted_push_removes_the_remote_staged_small_files() {
+fn an_interrupted_tcp_push_removes_the_remote_staged_small_files() {
     // The coordinator dies at once, by SIGINT or SIGKILL alike; the remote
     // receiver cleans up because its control connection closes.
     for signal in [libc::SIGINT, libc::SIGKILL] {
-        for route in ["push", "push-ssh", "push-shortcut"] {
-            interrupt_staged_small_files(route, signal);
-        }
+        interrupt_staged_small_files("push", signal);
+    }
+}
+
+#[test]
+fn an_interrupted_ssh_push_removes_the_remote_staged_small_files() {
+    for signal in [libc::SIGINT, libc::SIGKILL] {
+        interrupt_staged_small_files("push-ssh", signal);
+    }
+}
+
+#[test]
+fn an_interrupted_shortcut_push_removes_the_remote_staged_small_files() {
+    for signal in [libc::SIGINT, libc::SIGKILL] {
+        interrupt_staged_small_files("push-shortcut", signal);
     }
 }
 
@@ -522,33 +534,45 @@ fn broker_directories(tmp: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn an_interrupted_receiver_ends_by_its_cap_when_cleanup_stalls() {
+fn assert_interrupted_receiver_ends_by_its_cap(route: &str) {
     // The barrier would hold the cleanup for a minute; the cap of half a
     // second (ten seconds for `local-lost`) ends the receiver long before,
     // whether a signal or a lost connection started the cleanup.
-    for route in ["local", "local-lost", "push"] {
-        let t = Tmp::new();
-        let tmp = test_support::short_tempdir().unwrap();
-        let (child, signal) = interrupt_with_stalled_cleanup(&t, route, tmp.path());
-        let (status, stderr, elapsed) = finish(child, Duration::from_secs(30));
-        assert_eq!(status.signal(), Some(signal), "{route}: {stderr}");
-        assert!(
-            elapsed < Duration::from_secs(20),
-            "{route}: took {elapsed:?}"
+    let t = Tmp::new();
+    let tmp = test_support::short_tempdir().unwrap();
+    let (child, signal) = interrupt_with_stalled_cleanup(&t, route, tmp.path());
+    let (status, stderr, elapsed) = finish(child, Duration::from_secs(30));
+    assert_eq!(status.signal(), Some(signal), "{route}: {stderr}");
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "{route}: took {elapsed:?}"
+    );
+    // It ended without removing what the stalled cleanup had not reached.
+    assert!(!own_sidecars(&t.path("dst")).is_empty(), "{route}");
+    // A killed coordinator leaves its own socket directory behind; the
+    // others, the receiver's included, are removed first.
+    if route != "push" {
+        assert_eq!(
+            broker_directories(tmp.path()),
+            Vec::<String>::new(),
+            "{route}"
         );
-        // It ended without removing what the stalled cleanup had not reached.
-        assert!(!own_sidecars(&t.path("dst")).is_empty(), "{route}");
-        // A killed coordinator leaves its own socket directory behind; the
-        // others, the receiver's included, are removed first.
-        if route != "push" {
-            assert_eq!(
-                broker_directories(tmp.path()),
-                Vec::<String>::new(),
-                "{route}"
-            );
-        }
     }
+}
+
+#[test]
+fn an_interrupted_local_receiver_ends_by_its_cap_when_cleanup_stalls() {
+    assert_interrupted_receiver_ends_by_its_cap("local");
+}
+
+#[test]
+fn a_disconnected_local_receiver_ends_by_its_cap_when_cleanup_stalls() {
+    assert_interrupted_receiver_ends_by_its_cap("local-lost");
+}
+
+#[test]
+fn a_disconnected_push_receiver_ends_by_its_cap_when_cleanup_stalls() {
+    assert_interrupted_receiver_ends_by_its_cap("push");
 }
 
 #[cfg(target_os = "linux")]

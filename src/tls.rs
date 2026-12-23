@@ -15,6 +15,11 @@ struct Trust {
 // process.
 static ROOTS: LazyLock<CertificateResult> = LazyLock::new(rustls_native_certs::load_native_certs);
 
+#[cfg(test)]
+pub(crate) fn roots_loaded() -> bool {
+    LazyLock::get(&ROOTS).is_some()
+}
+
 static TRUST: LazyLock<Trust> = LazyLock::new(|| {
     let loaded = &*ROOTS;
     let empty_store = loaded.certs.is_empty().then(|| {
