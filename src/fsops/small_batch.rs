@@ -1012,7 +1012,7 @@ impl FsOps {
         Ok(())
     }
 
-    fn hash_existing(
+    pub(super) fn hash_existing(
         &mut self,
         block: u64,
         read: &ExistingRead,

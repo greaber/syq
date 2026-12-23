@@ -678,6 +678,7 @@ pub struct Opts {
     /// context for verbose output without changing the registered paths.
     source_base: Option<PathBytes>,
     source_host: Option<String>,
+    hashed_ahead: foreseen::HashedAhead,
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
     /// What came with the listing of a small source (`early_contents`).
@@ -3828,6 +3829,7 @@ fn run_transfer(
     }
 
     let mut opts = Opts {
+        hashed_ahead: Default::default(),
         source_base: args
             .native
             .source_root
@@ -5162,6 +5164,19 @@ fn run_transfer(
         } else {
             crate::scan::Batching::Normal
         });
+        // What a worker compares by blocks before it replaces it.
+        let hashes_differing = !opts.dry_run
+            && opts.reuses_blocks()
+            && !opts.inplace
+            && opts.trusts_size_and_time()
+            && !opts.ignore_existing
+            && !opts.tuning.force_ranges()
+            && opts.flags & flags::TIMES != 0
+            && args.copy_policy.compare == crate::cli::CopyCompare::Metadata
+            && matches!(
+                args.copy_policy.if_exists,
+                None | Some(crate::cli::IfExists::Update | crate::cli::IfExists::UpdateIfOlder)
+            );
         let mut names = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
@@ -5172,6 +5187,8 @@ fn run_transfer(
                 links: opts.links,
                 specials: opts.devices,
                 compress: args.compress,
+                hash_block: hashes_differing.then(|| small_compare::patch_block(&opts)),
+                keeps_newer: opts.update,
             },
         )?;
         names.strict_metadata = looks_up_strictly(&opts);
@@ -5238,7 +5255,9 @@ fn run_transfer(
             )
             .map(|mut prepared| {
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
-                if let (Some(names), Some(found)) = (names, found) {
+                if let (Some(names), Some(mut found)) = (names, found) {
+                    let hashes = std::mem::take(&mut found.hashes);
+                    opts.hashed_ahead.keep(&names, hashes);
                     // As `Planner::other_requests` counts them.
                     let sent = if opts.dry_run {
                         Some(0)

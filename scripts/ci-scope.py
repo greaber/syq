@@ -290,7 +290,8 @@ def classify(paths, preparation_only):
             (("tests/output.rs", "tests/output/*"), "output"),
             (("tests/update.rs", "tests/update/*"), "update"),
             (("tests/return_handoff.rs", "tests/return_handoff/*"), "return_handoff"),
-            (("tests/s3.rs", "tests/s3/*"), "s3"),
+            # Plain local runs leave these tests out, so S3 code selects them too.
+            (("tests/s3.rs", "tests/s3/*", "tests/object-storage/*", "src/s3.rs", "src/s3/*"), "s3"),
             (("tests/build_identity.rs",), "build_identity"),
             (("tests/temp_paths.rs",), "temp_paths"),
             (("tests/tls.rs",), "tls"),
