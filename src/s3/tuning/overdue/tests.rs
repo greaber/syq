@@ -124,6 +124,25 @@ async fn the_last_slow_requests_go_again() {
     assert_eq!(copy.overdue(), [0, 1, 2]);
 }
 
+/// On a busy machine, all others may be done before anything looks at them.
+#[tokio::test(start_paused = true)]
+async fn what_moves_before_the_first_look_counts() {
+    for upload in [false, true] {
+        let mut copy = Fixture::new(16, 12 * 8 * MIB);
+        for i in 0..12 {
+            copy.send(upload, 8 * MIB, 0).await;
+            let size = if i == 0 { MIB } else { 8 * MIB };
+            copy.requests[i].attempt.moved(size as usize);
+        }
+        for Request { attempt, .. } in copy.requests.drain(1..) {
+            attempt.succeeded();
+        }
+        copy.left.store(8 * MIB, Relaxed);
+        copy.run(1.0).await;
+        assert_eq!(copy.overdue(), [0], "{upload}");
+    }
+}
+
 /// Neither a request that the service has not answered yet, nor one that has
 /// only just come up to speed, shows how fast its connection is.
 #[tokio::test(start_paused = true)]

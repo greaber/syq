@@ -298,6 +298,23 @@ impl Overdue {
             ..Self::default()
         };
     }
+    /// The attempt `moving` starts. What moves counts from the first one on. On a busy
+    /// machine, most may be done before anything looks at them.
+    fn starts(&mut self, moving: Arc<Moving>) {
+        if self.began.is_none() {
+            self.began = Some(Instant::now());
+            let earlier = self.moving.iter().map(|moving| moving.progress().bytes);
+            let total = self.moved + earlier.sum::<u64>();
+            self.trail.0.push_back(Mark {
+                took: 0.0,
+                bytes: total,
+                now: 0.0,
+                total,
+            });
+        }
+        self.moving.push(moving);
+        self.busiest = self.busiest.max(self.moving.len());
+    }
     /// The attempt `moving` has ended, and moved all at `speed` if it succeeded.
     fn ended(&mut self, moving: &Arc<Moving>, speed: Option<f64>) {
         self.moving.retain(|other| !Arc::ptr_eq(other, moving));
@@ -335,7 +352,6 @@ impl Overdue {
         let span = (self.end / 8.0).clamp(least, least.max(MOST));
         // The last few requests do not fill the path, least of all those that
         // are overdue. What is left may include files that will be skipped.
-        self.busiest = self.busiest.max(flight);
         let full = active + limit / 8 >= limit;
         let busy = full && left > flying || 2 * flight >= self.busiest;
         let mark = Mark {
@@ -531,7 +547,7 @@ impl Permit {
             progress: Default::default(),
             overdue: Notify::new(),
         });
-        state.overdue.moving.push(moving.clone());
+        state.overdue.starts(moving.clone());
         if !std::mem::replace(&mut state.overdue.watched, true) {
             tokio::spawn(Budget::watch(Arc::downgrade(budget)));
         }
