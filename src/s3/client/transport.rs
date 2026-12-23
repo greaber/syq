@@ -56,28 +56,38 @@ pub(in crate::s3) fn http_client_for(short_of_memory: bool) -> SharedHttpClient 
     client(crate::tls::client_config(), short_of_memory)
 }
 
-/// What the kernel takes of an upload before it can send it, where memory is
-/// short. It would otherwise keep several megabytes for each connection, of parts
-/// that are in memory already. What is on its way comes on top, so this does not
-/// limit the speed of a long path.
+/// What the kernel takes of an upload before it can send it. What is on its way
+/// comes on top, so this does not limit the speed of a long path. By default,
+/// Linux keeps less. But where its limits are raised for fast networks, a whole
+/// part can disappear in the buffer of one connection, and nothing shows then
+/// that it is stuck (`tuning::overdue`).
 #[cfg(target_os = "linux")]
-static UNSENT: libc::c_int = 1 << 20;
+static UNSENT: libc::c_int = 4 << 20;
+/// Where memory is short, several megabytes for each connection would be too
+/// many, of parts that are in memory already.
+#[cfg(target_os = "linux")]
+static LITTLE_UNSENT: libc::c_int = 1 << 20;
 
-fn keep_little_unsent(stream: &TcpStream) {
+fn limit_unsent(stream: &TcpStream, short_of_memory: bool) {
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::fd::AsRawFd;
+        let most = if short_of_memory {
+            &LITTLE_UNSENT
+        } else {
+            &UNSENT
+        };
         // Without it, the copy takes more memory, and still works.
         libc::setsockopt(
             stream.as_raw_fd(),
             libc::IPPROTO_TCP,
             libc::TCP_NOTSENT_LOWAT,
-            std::ptr::from_ref(&UNSENT).cast(),
-            size_of_val(&UNSENT) as libc::socklen_t,
+            std::ptr::from_ref(most).cast(),
+            size_of_val(most) as libc::socklen_t,
         );
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = stream;
+    let _ = (stream, short_of_memory);
 }
 
 #[cfg(test)]
@@ -207,12 +217,11 @@ impl Service<http::Uri> for Connect {
         let short_of_memory = self.short_of_memory;
         Box::pin(async move {
             let stream = connected.await.map_err(|_| ConnectTimedOut)??;
-            if short_of_memory {
-                keep_little_unsent(match &stream {
-                    MaybeHttpsStream::Http(tcp) => tcp.inner(),
-                    MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
-                });
-            }
+            let tcp = match &stream {
+                MaybeHttpsStream::Http(tcp) => tcp.inner(),
+                MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
+            };
+            limit_unsent(tcp, short_of_memory);
             Ok(stream)
         })
     }

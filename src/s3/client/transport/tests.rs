@@ -192,11 +192,11 @@ async fn a_connection_that_closes_without_an_answer_may_be_replaced() {
     );
 }
 
-/// Where memory is short, the kernel keeps little of an upload that it cannot
-/// send yet. Connections are otherwise left as they are.
+/// The kernel keeps only so much of an upload that it cannot send yet, and
+/// little where memory is short.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn connections_keep_little_unsent_only_where_memory_is_short() {
+async fn connections_keep_only_so_much_unsent() {
     use std::os::fd::AsRawFd;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri: http::Uri = format!("http://{}", listener.local_addr().unwrap())
@@ -227,6 +227,5 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
         assert_eq!(status, 0);
         kept.push(unsent);
     }
-    assert_eq!(kept[1], 1 << 20);
-    assert_ne!(kept[0], kept[1]);
+    assert_eq!(kept, [4 << 20, 1 << 20]);
 }
