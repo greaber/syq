@@ -687,6 +687,7 @@ impl Mapped {
     }
 
     fn join(&mut self, next: Mapped) {
+        debug_assert_eq!(self.dst_root, next.dst_root);
         self.directory_expression_sources
             .extend(next.directory_expression_sources);
         self.dirs.extend(next.dirs);
@@ -2642,7 +2643,6 @@ impl Planner<'_> {
                 .sum::<usize>();
             entries <= crate::scan::BATCH
                 && bytes <= SOURCE_BATCH_PATH_BYTES
-                && batch.dst_root == first.dst_root
                 && (batch.is_empty() || batch.starts_named_source())
         });
         together.count().saturating_sub(1)
