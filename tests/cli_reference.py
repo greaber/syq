@@ -154,7 +154,7 @@ def render(command, parsed, commands):
                     elif flag == "--performance-tuning" and command == ("clean-partials",):
                         body = "Filesystem removal workers: [workers=N](../tuning.md#deletion)"
                     elif flag == "--performance-tuning" and command in (("find",), ("ls",)):
-                        body = "Simultaneous S3 listing requests: [s3-requests=N](../tuning.md#listing)"
+                        body = "Simultaneous S3 requests: [s3-requests=N](../tuning.md#listing)"
             # Some management arguments have no help string. Their usage and
             # command-specific prose supply meaning; never silently omit them.
             body = body or "See the command description above."
