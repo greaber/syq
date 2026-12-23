@@ -2865,6 +2865,36 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
     assert!(!left_to_ssh());
 }
 
+/// Each has settings of its own, such as the socket of its agent.
+#[cfg(debug_assertions)]
+#[test]
+fn separate_logins_do_not_wait_for_each_others_configuration() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let released = temporary.path().join("released");
+    let slow = format!(
+        "case \"$*\" in *slow) while [ ! -e {} ]; do sleep 0.05; done ;; esac",
+        shell_words::quote(released.to_str().unwrap())
+    );
+    let ssh = ssh_with_configuration(temporary.path(), &server, &slow);
+    let connections = crate::ssh_connect::Connections::default();
+    let offered = |remote: &str| {
+        let mut login = Command::new(&ssh);
+        login.args(["--", "example", remote]);
+        let offered = connections.offer_separately(&login, &|| false);
+        offered.is_some_and(|(_, offer)| offer.is_some())
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| offered("slow"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(offered("fast"));
+        std::fs::write(&released, "").unwrap();
+        assert!(first.join().unwrap());
+    });
+    connections.leave_to_ssh();
+    assert!(!offered("fast"));
+}
+
 /// What an ssh's helper does with the offered socket.
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy, PartialEq)]

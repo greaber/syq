@@ -79,6 +79,11 @@ def running(host, command):
             stop(process)
 
 
+def syq_connected(host, options):
+    """An ssh on `host` that runs with `options` got its TCP connection from syq."""
+    run("ssh", host, "pgrep -f " + shlex.quote("^ssh .*--ssh-connect .* " + options + " "))
+
+
 def finish(process, output, label, success=True):
     """Wait up to 90 seconds for a `running` command, printing its output."""
     deadline, offset = time.monotonic() + 90, 0

@@ -216,6 +216,7 @@ pub(super) struct Login<'a> {
     pub(super) joins: Option<&'a Path>,
     /// Whether it may leave its master running.
     pub(super) leaves_master: bool,
+    pub(super) output: fn() -> Stdio,
 }
 
 /// Run `command`, which logs in, over a connection that syq makes if it can
@@ -229,6 +230,12 @@ pub(super) fn run_login(
     let relay = login.leaves_master && !stderr.is_terminal();
     let relay = relay.then_some(&mut stderr as &mut dyn Write);
     run_session(command, Some(login), cancelled, relay)
+}
+
+/// A private directory for `Connections::offer`, in a process that handles the
+/// signals that would end it.
+pub(super) fn offer_directory() -> Result<SignalCleanedDir> {
+    SignalCleanedDir::when_signals_are_handled(&std::env::temp_dir(), "syq-ssh-")
 }
 
 struct StderrRelay(ChildStderr);
@@ -293,11 +300,9 @@ fn run_session(
     let interrupted = || signals.received.load(Ordering::Acquire) != 0;
     let ended = || cancelled() || interrupted();
     let connections = crate::ssh_connect::Connections::default();
-    // Signals do not end this process, which drops the directory instead.
-    let directory = login.as_ref().and_then(|_| {
-        SignalCleanedDir::when_signals_are_handled(&std::env::temp_dir(), "syq-ssh-").ok()
-    });
+    let directory = login.as_ref().and_then(|_| offer_directory().ok());
     let offered = login
+        .as_ref()
         .zip(directory.as_ref())
         .and_then(|(login, directory)| {
             let directory = Some(directory.path());
@@ -316,8 +321,12 @@ fn run_session(
         return Ok(128 + signal);
     }
     let connects = offered.is_some();
+    let output = login.map(|login| login.output);
     let mut child = connections
         .start(offered, command, &ended, |command| {
+            if let Some(output) = output {
+                command.stdout(output());
+            }
             // OpenSSH passes these descriptors to its persistent master. Keep a
             // redirected caller's stderr private so an interrupted mux session
             // cannot hold an outer SSH command or pipeline open. Terminal

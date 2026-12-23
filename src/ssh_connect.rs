@@ -36,7 +36,11 @@ const CONFIGURATION: Duration = if cfg!(debug_assertions) {
 
 /// How long looking up the host's key and addresses may take. ssh need not
 /// look for the addresses again.
-const LOOKUP: Duration = Duration::from_secs(1);
+const LOOKUP: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(20)
+} else {
+    Duration::from_secs(1)
+};
 
 /// How long a host has to accept the connection before ssh tries instead. A
 /// first packet that is lost is sent again after a second.
@@ -141,6 +145,30 @@ impl Connections {
             };
             Some((command, Some(offer)))
         });
+        if offered.is_none() {
+            self.leave_to_ssh();
+        }
+        offered
+    }
+
+    /// As `offer`, for a login that has arguments of its own, so that it can
+    /// share no route. It does not wait for the others to find theirs.
+    pub(crate) fn offer_separately(
+        &self,
+        login: &Command,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<(Command, Option<Offer>)> {
+        let directory = {
+            let mut known = self.known();
+            if known.left_to_ssh {
+                return None;
+            }
+            known.offered += 1;
+            let name = known.offered.to_string();
+            known.own_directory()?.join(name)
+        };
+        std::fs::create_dir(&directory).ok()?;
+        let offered = Self::default().offer(login, &[], Some(&directory), cancelled);
         if offered.is_none() {
             self.leave_to_ssh();
         }
@@ -259,6 +287,16 @@ impl Ssh for std::process::Child {
     }
 }
 
+impl Ssh for crate::process_group::ProcessGroup {
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.poll(), Ok(None))
+    }
+
+    fn end(&mut self) -> Option<ExitStatus> {
+        self.close().ok()
+    }
+}
+
 impl Connections {
     /// As `offer`, for a `login` that joins the master at `control` if that is
     /// there. None if it is, and otherwise `login` is to become it.
@@ -328,6 +366,13 @@ impl Connections {
 }
 
 impl Known {
+    fn own_directory(&mut self) -> Option<&Path> {
+        if self.directory.is_none() {
+            self.directory = crate::conn::private_ssh_directory(&std::env::temp_dir()).ok();
+        }
+        self.directory.as_ref().map(|own| own.path())
+    }
+
     /// The route for `login`, and a path for the socket to fetch it from. Only
     /// None inside if ssh has to ask about the host's key. The answer may save
     /// that for the next login.
@@ -341,12 +386,10 @@ impl Known {
         if self.left_to_ssh {
             return None;
         }
-        if directory.is_none() && self.directory.is_none() {
-            self.directory = crate::conn::private_ssh_directory(&std::env::temp_dir()).ok();
-        }
-        let directory = directory
-            .or(self.directory.as_ref().map(|own| own.path()))?
-            .to_owned();
+        let directory = match directory {
+            Some(directory) => directory.to_owned(),
+            None => self.own_directory()?.to_owned(),
+        };
         let direct = self.direct(login, &directory, program, cancelled)?;
         if direct.route.addresses.is_empty() && direct.route.look_up(cancelled).is_none() {
             return direct.route.key_name.is_some().then_some(None);

@@ -3624,7 +3624,6 @@ impl RemoteSpec {
         let mut cmd = if let Some(login) = &login {
             let mut command = login.command()?;
             command.arg(self.session_command(&server_args));
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
             command
         } else if self.local_process {
             let mut command = crate::process::self_command()?;
@@ -3669,12 +3668,22 @@ impl RemoteSpec {
             .receiver_host
             .as_ref()
             .and_then(|receiver| receiver.approving.as_ref());
+        let cancelled = || setups.is_some_and(|setups| setups.cancelled());
+        let offered = if independent_approved {
+            self.connections.offer_separately(&cmd, &cancelled)
+        } else if self.local_process || answer_by.is_some() {
+            None
+        } else {
+            self.offer_connection(ssh_connection, &cmd, setups)
+        };
         let mut offer = None;
-        if !self.local_process && login.is_none() && answer_by.is_none() {
-            if let Some((command, offered)) = self.offer_connection(ssh_connection, &cmd, setups) {
-                cmd = command;
-                offer = offered;
-            }
+        if let Some((command, offered)) = offered {
+            cmd = command;
+            offer = offered;
+        }
+        if independent_approved {
+            // Its watcher ends the whole group.
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
             if matches!(
@@ -3702,7 +3711,7 @@ impl RemoteSpec {
                     format!("spawn {:?}", self.rsh[0])
                 }
             })?;
-        let approved_login = match login.map(|login| login.watch(child.id())).transpose() {
+        let mut approved_login = match login.map(|login| login.watch(child.id())).transpose() {
             Ok(guard) => guard,
             Err(error) => {
                 // No watcher owns the newly created worker's process group.
@@ -3740,12 +3749,11 @@ impl RemoteSpec {
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
         if let Some(offer) = offer {
-            let cancelled = || setups.is_some_and(|setups| setups.cancelled());
             let mut over = false;
             let served = offer.serve(&output, &cancelled, || {
                 let _ = child.kill();
-                // The copy may signal the child until the child is reaped.
-                drop(worker_setup.take());
+                // These may signal the child until the child is reaped.
+                drop((worker_setup.take(), approved_login.take()));
                 over = child.wait().is_ok_and(crate::ssh_connect::is_over);
             });
             if !served && !over {

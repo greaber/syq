@@ -170,7 +170,7 @@ def assert_copy_transports(trace, independent, *, expect_control=False):
     events = [dict(field.split("=", 1) for field in line.split("\t"))
               for line in text.splitlines()]
     starts = [event for event in events if event["phase"] == "start"
-              and event["host"] == "destination"]
+              and event["query"] == "no" and event["host"] == "destination"]
     workers = [event for event in starts if event["control_master"] == "no"
                and event["control_path"] == "none"]
     if not independent:
@@ -180,6 +180,7 @@ def assert_copy_transports(trace, independent, *, expect_control=False):
              and event["status"] == "0"}
     pids = {event["pid"] for event in workers}
     assert len(pids) >= 2 and pids <= ended, ("missing successful independent SSH workers", events)
+    assert all(event["syq_connects"] == "yes" for event in workers), events
     if expect_control:
         controls = [event for event in starts if event["control_socket"] == "present"]
         assert controls and events.index(controls[0]) < events.index(workers[0]), events
@@ -378,6 +379,7 @@ def persistent_cases(expected):
     # Losing the laptop profile also closes the reusable master, including an
     # active command. Reconnection alone must not restore that account login.
     persistent_connect()
+    lab.syq_connected("source", "-M -N -S")
     rows = json.loads(source_run(["persist", "status", "--json"]))["authorized_ssh"]
     control = rows[0]["control"]
     with tempfile.TemporaryFile() as output:
