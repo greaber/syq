@@ -303,7 +303,8 @@ fn assert_unchecked_upload(headers: &std::collections::HashMap<String, String>) 
 /// these tests cost.
 fn read_head(socket: &mut TcpStream) -> Vec<u8> {
     let mut head = Vec::new();
-    let mut chunk = [0; 4096];
+    // Not on the stack: some servers keep those of all their threads to the end.
+    let mut chunk = vec![0; 4096];
     while let Ok(ready @ 1..) = socket.peek(&mut chunk) {
         let before = head.len();
         head.extend_from_slice(&chunk[..ready]);
