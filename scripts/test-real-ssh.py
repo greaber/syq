@@ -68,10 +68,13 @@ HEAVY_CASE_WEIGHTS = {
 
 
 def default_jobs(cpu_count=None):
-    """Default parallel lab count; oversubscribes small hosts because SSH labs
-    spend most of their time waiting on I/O, timers, and bandwidth limits."""
-    cpus = os.cpu_count() if cpu_count is None else cpu_count
-    return min(6, max(2, (cpus or 2) * 3 // 2))
+    """Default parallel lab count: at most one lab per available CPU (clamped to
+    2..=6) so 4-CPU CI runners do not oversubscribe heavy SSH labs."""
+    if cpu_count is None:
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)()
+    else:
+        cpus = cpu_count
+    return min(6, max(2, cpus or 2))
 
 
 def schedule_groups(groups):

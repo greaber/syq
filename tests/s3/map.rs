@@ -34,14 +34,7 @@ impl MapServer {
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
-                let mut request = Vec::new();
-                let mut byte = [0];
-                while !request.ends_with(b"\r\n\r\n") {
-                    if socket.read(&mut byte).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    request.push(byte[0]);
-                }
+                let request = read_head(&mut socket);
                 // A copy that no longer needs an answer can close a connection
                 // before it has asked for one.
                 if !request.ends_with(b"\r\n\r\n") {

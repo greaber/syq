@@ -196,10 +196,11 @@ class GroupTests(unittest.TestCase):
 
     def test_default_jobs_scales_for_small_hosts(self):
         self.assertEqual(real_ssh.default_jobs(1), 2)
-        self.assertEqual(real_ssh.default_jobs(2), 3)
-        self.assertEqual(real_ssh.default_jobs(4), 6)
+        self.assertEqual(real_ssh.default_jobs(2), 2)
+        self.assertEqual(real_ssh.default_jobs(4), 4)
+        self.assertEqual(real_ssh.default_jobs(6), 6)
         self.assertEqual(real_ssh.default_jobs(8), 6)
-        self.assertEqual(real_ssh.default_jobs(0), 3)
+        self.assertEqual(real_ssh.default_jobs(0), 2)
 
 
 if __name__ == "__main__":

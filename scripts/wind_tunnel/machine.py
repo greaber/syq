@@ -346,6 +346,16 @@ class Copy(NamedTuple):
                    for case in self.cases for count, size in case["files"]["groups"])
 
 
+def tied_to_this_process(command):
+    """`command`, ended by the system once this process is gone, however it went.
+    That holds from when `setpriv` has asked for it, so what runs next checks
+    that this process is still the parent. It is not part of `Tunnel._command`
+    because it changes no result, and what that says decides which cached
+    results still count."""
+    return ["setpriv", "--pdeathsig", "KILL", "sh", "-c", '[ "$PPID" = "$0" ] && exec "$@"',
+            str(os.getpid()), *command]
+
+
 class Tunnel:
     """Runs copies in virtual time, or in real time on this machine."""
 
@@ -356,7 +366,7 @@ class Tunnel:
         # many run at once.
         self.jobs = jobs or (max(2, os.cpu_count() // 8) if real
                              else min(8, max(2, os.cpu_count() // 6)))
-        require("cargo", "unshare" if real else "chrt")
+        require("cargo", "setpriv", "unshare" if real else "chrt")
         if not real:
             require_guest_visible(WORK, "wind-tunnel cache")
         self.program, self.preload = guest()
@@ -409,7 +419,8 @@ class Tunnel:
             with open(directory / "console", "wb") as console, self.lock:
                 if self.stopping:
                     raise ToolError("stopped")
-                process = subprocess.Popen(self._command(directory, copy), stdout=console,
+                process = subprocess.Popen(tied_to_this_process(self._command(directory, copy)),
+                                           stdout=console,
                                            stderr=console, stdin=subprocess.DEVNULL,
                                            start_new_session=True)
                 self.processes.add(process)
