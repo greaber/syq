@@ -396,6 +396,7 @@ impl Store {
             .env(TREAT_HTTP_AS_HTTPS, "1")
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
             .env("SYQ_TEST_S3_FILES_IN_MEMORY", self.in_memory)
+            .env("SYQ_TEST_LOCAL_HASHES", self.path("hashes"))
             .current_dir(self.temp.path())
             .capture_output()
             .unwrap()
@@ -438,6 +439,13 @@ impl Store {
         let from = ["--from", "s3://bucket"];
         let into = ["--to", "s3://bucket", "--into", "copy"];
         self.cp(&[&from[..], sources, &into].concat())
+    }
+    /// How often copies have read a file to compare it, since last asked.
+    fn compared(&self) -> usize {
+        let path = self.path("hashes");
+        let hashes = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        hashes.lines().count()
     }
     fn edit(&self, key: &str, change: impl FnOnce(&mut Stored)) {
         change(self.state.objects.lock().unwrap().get_mut(key).unwrap());
@@ -717,6 +725,9 @@ fn an_empty_file_is_no_directory() {
     assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
 }
 
+/// Changes to a file show in its times after this long.
+const SETTLES: Duration = Duration::from_secs(4);
+
 /// Another tool stored these, without a time. What syq does with files of the
 /// same contents and other times depends on nothing but their contents.
 #[test]
@@ -746,6 +757,9 @@ fn equal_contents_are_left_alone_however_syq_finds_out() {
         };
         retime();
         let case = format!("in memory: {in_memory}, remembers: {remembers}");
+        if remembers {
+            thread::sleep(SETTLES);
+        }
         for _ in 0..3 {
             if !remembers {
                 store.forget();
@@ -794,13 +808,20 @@ fn equal_contents_larger_than_a_part_are_left_alone() {
     let object = Stored {
         bytes,
         modified: 1_600_000_000,
+        parts: false,
         metadata: BTreeMap::new(),
     };
     let key = "backup/tree/large".to_owned();
     store.state.objects.lock().unwrap().insert(key, object);
-    let up = store.upload(&["--performance-tuning", "s3-part-size=5M"]);
-    assert_eq!(up.keys().collect::<Vec<_>>(), ["HEAD"], "{up:?}");
-    assert_eq!(asked(&store.download(), "GET"), 0);
+    thread::sleep(SETTLES);
+    // Even by a copy of one file, it is read once.
+    for reads in [1, 0] {
+        let up = store.upload(&["--performance-tuning", "s3-part-size=5M"]);
+        assert_eq!(up.keys().collect::<Vec<_>>(), ["HEAD"], "{up:?}");
+        assert_eq!(store.compared(), reads);
+        assert_eq!(asked(&store.download(), "GET"), 0);
+        assert_eq!(store.compared(), reads);
+    }
 }
 
 /// A file with another time than its object is read again only if it changed.
@@ -810,21 +831,26 @@ fn a_comparison_is_remembered_for_the_file_it_was_about() {
     store.in_memory = "0";
     store.files(20);
     store.upload(&[]);
-    for object in store.state.objects.lock().unwrap().values_mut() {
+    // Others have the hash that syq stored.
+    for object in store.state.objects.lock().unwrap().values_mut().step_by(2) {
         object.metadata.clear();
     }
     store.wait(60);
     store.download();
-    for i in 0..20 {
-        set_time(&store.path(&format!("out/{i:05}")), 1_500_000_000);
+    for tree in ["tree", "out"] {
+        for i in 0..20 {
+            set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
+        }
     }
     store.forget();
-    // A change right after this could leave the file's times as they are.
-    thread::sleep(Duration::from_secs(5));
+    store.compared();
+    thread::sleep(SETTLES);
     let first = [store.upload(&[]), store.download()];
     assert_eq!(first.map(|counts| asked(&counts, "HEAD")), [20, 21]);
+    assert_eq!(store.compared(), 40);
     only_lists(&store.upload(&[]));
     assert_eq!(asked(&store.download(), "HEAD"), 1);
+    assert_eq!(store.compared(), 0);
     // The same size and time, and other contents.
     for tree in ["tree", "out"] {
         let path = store.path(&format!("{tree}/00003"));
@@ -854,7 +880,7 @@ fn a_match_by_contents_is_not_remembered_for_other_files() {
         }
     }
     store.upload(&[]);
-    store.wait(10);
+    store.wait(60);
     std::fs::write(store.path("other/00042"), "LINE 042\n").unwrap();
     std::fs::remove_dir_all(store.path("cache")).unwrap();
     for tree in ["tree", "other"] {
@@ -862,7 +888,9 @@ fn a_match_by_contents_is_not_remembered_for_other_files() {
             set_time(&store.path(&format!("{tree}/{i:05}")), 1_500_000_000);
         }
     }
+    thread::sleep(SETTLES);
     assert_eq!(asked(&store.upload(&[]), "PUT"), 0);
+    assert!(store.path("cache/syq/s3-seen").exists());
     let args = [
         "--srcs-in",
         "other",

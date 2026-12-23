@@ -117,13 +117,18 @@ impl Engine {
     /// Look for the objects that an upload expects to find as they were. Returns
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
-        if !self.remembers() || plan.len() < FEW {
+        let few = plan.len() < FEW;
+        if !self.remembers() || (few && plan.iter().all(|source| source.meta.len <= COMPARED)) {
             return Ok(false);
         }
         let prefix = &self.destination_prefixes()?[0];
         let seen = self
             .seen
             .get_or_init(|| self.open_seen(prefix, Some(plan.len())));
+        // For so few, it only tells which large files need not be read again.
+        if few {
+            return Ok(false);
+        }
         self.compare(seen);
         // Pruning lists the whole destination, which shows them too.
         if seen.is_empty() || self.args.delete {
@@ -183,12 +188,23 @@ impl Engine {
                 .get()
                 .is_some_and(|seen| seen.same_contents(&source.key, &source.meta, listed))
     }
+    /// Whether an earlier copy found that `file`, as it is, has the contents of
+    /// `object`, as a request reported it.
+    pub(super) fn known_same(&self, object: &Object, file: &RootMetadata) -> bool {
+        self.seen.get().is_some_and(|seen| {
+            seen.has_contents_of(&object.key, object)
+                && seen.same_contents(&object.key, file, false)
+        })
+    }
     /// Remember that a file has the contents of an object, though not its time.
-    pub(super) fn found_same(&self, key: &str, object: Option<Shown>, file: &RootMetadata) {
-        let saves = !self.args.dry_run && self.compares_contents(None);
-        let seen = self.seen.get().filter(|_| saves);
-        if let (Some(seen), Some(object)) = (seen, object) {
-            seen.found_same(key, object, file, self.tuning.service_clock());
+    pub(super) fn found_same(&self, object: &Object, file: &RootMetadata) {
+        if let Some(seen) = self.seen.get().filter(|_| !self.args.dry_run) {
+            seen.found_same(object, file, self.tuning.service_clock());
+        }
+    }
+    fn found_listed(&self, key: &str, listed: Shown, file: &RootMetadata) {
+        if let Some(seen) = self.seen.get().filter(|_| !self.args.dry_run) {
+            seen.found_listed(key, listed, file, self.tuning.service_clock());
         }
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.
@@ -296,7 +312,7 @@ impl Engine {
             _ => return None,
         };
         if source.kind() == ObjectKind::File {
-            self.found_same(&source.key, Some(listed), &source.meta);
+            self.found_listed(&source.key, listed, &source.meta);
         }
         self.progress
             .bytes_unchanged
@@ -331,7 +347,10 @@ impl Engine {
         if !is_copy(seen, &file, &listed)? {
             return None;
         }
-        self.found_same(&job.key, Some(listed), &existing);
+        // It could be another file than the one seen before.
+        if super::FileState::of(&file.metadata().ok()?) == super::FileState::from(&existing) {
+            self.found_listed(&job.key, listed, &existing);
+        }
         Some(self.kept(listed.size(), nothing, MatchBasis::StoredHash))
     }
     /// List where the objects of `plan`, which is in key order, would be, if
@@ -398,10 +417,13 @@ impl Engine {
             return Ok(());
         }
         let prefix = &self.destination_prefixes()?[0];
-        let locations = &self.args.native.locations;
-        let named: Vec<_> = locations[..locations.len() - 1]
-            .iter()
-            .map(|location| String::from_utf8_lossy(&location.path))
+        let native = &self.args.native;
+        let base = native.source_root.as_ref().or(native.source_cwd.as_ref());
+        let locations = native.locations[..native.locations.len() - 1].iter();
+        let named: Vec<_> = base
+            .into_iter()
+            .chain(locations.map(|location| &location.path))
+            .map(|path| String::from_utf8_lossy(path))
             .collect();
         let open = |endpoint: Option<&str>, bucket: &str, names: String| {
             let seen = Arc::new(Seen::open(endpoint, bucket, &names, None));
@@ -552,6 +574,7 @@ impl Engine {
             && !self.matches_metadata(None)
             && !self.args.storage.metadata.active()
             && !self.args.selection.expressions.active()
+            && self.args.mapping.input.is_none()
     }
     /// [`Listed::Copied`] instead of a present object, if that is so.
     pub(super) fn compare_listed(

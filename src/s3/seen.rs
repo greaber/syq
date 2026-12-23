@@ -61,7 +61,7 @@ const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
 const MAGIC: &[u8; 16] = b"syq s3 seen v3\n\0";
-const RECORD: usize = 96;
+const RECORD: usize = 112;
 
 const SAME: u8 = 1;
 const CHANGED: u8 = 2;
@@ -71,6 +71,14 @@ type Tag = [u8; 8];
 fn tag<const N: usize>(size: u64, etag: &str) -> [u8; N] {
     // Some services quote ETags in responses to HEAD but not in listings.
     let etag = etag.trim_matches('"');
+    let lower;
+    let etag = match can_be_md5(etag) {
+        true => {
+            lower = etag.to_ascii_lowercase();
+            &lower
+        }
+        false => etag,
+    };
     let mut hasher = blake3::Hasher::new();
     hasher.update(&size.to_le_bytes()).update(etag.as_bytes());
     first(hasher.finalize())
@@ -83,7 +91,7 @@ pub(super) fn can_be_md5(etag: &str) -> bool {
     etag.len() == 32 && etag.iter().all(u8::is_ascii_hexdigit)
 }
 /// A local file as it is now: any change gives it another time of change.
-type FileId = [u8; 32];
+type FileId = [u8; 16];
 fn file_id(file: &RootMetadata) -> FileId {
     let mut hasher = blake3::Hasher::new();
     for part in [file.ino, file.len, file.mtime as u64, file.ctime as u64] {
@@ -91,7 +99,7 @@ fn file_id(file: &RootMetadata) -> FileId {
     }
     hasher.update(&file.mtime_nsec.to_le_bytes());
     hasher.update(&file.ctime_nsec.to_le_bytes());
-    *hasher.finalize().as_bytes()
+    first(hasher.finalize())
 }
 type KeyId = [u8; 12];
 fn key_id(key: &str) -> KeyId {
@@ -126,9 +134,11 @@ struct Record {
     stored: bool,
     /// The BLAKE3 hash stored with it.
     hash: Option<[u8; 32]>,
-    /// In place of all that is stored with the object: the local file found to
-    /// have its contents, though not its time.
+    /// The local file that was found to have its contents, though not its time.
     file: Option<FileId>,
+    /// Whether only a listing has shown the object, so that what is stored with
+    /// it is unknown.
+    listed: bool,
 }
 impl Record {
     fn new(
@@ -155,6 +165,7 @@ impl Record {
                 .filter(|m| m.hash_algorithm == HashAlgorithm::Blake3)
                 .and_then(|m| Some(*blake3::Hash::from_hex(m.hash.as_deref()?).ok()?.as_bytes())),
             file: None,
+            listed: false,
         }
     }
     /// Whether a listed object is still the one recorded.
@@ -162,9 +173,11 @@ impl Record {
         let (Some(etag), Some((modified, _))) = (&entry.etag, entry.last_modified) else {
             return false;
         };
+        self.within(modified) && entry.size == self.size && tag::<8>(entry.size, etag) == self.tag
+    }
+    /// Whether the object can have this Last-Modified time.
+    fn within(&self, modified: i64) -> bool {
         (self.modified - i64::from(self.span)..=self.modified).contains(&modified)
-            && entry.size == self.size
-            && tag::<8>(entry.size, etag) == self.tag
     }
     /// The object as the request described it, without what only a request
     /// can tell: its ETag, version, and checksums. It can show whether the
@@ -200,7 +213,8 @@ impl Record {
         let flags = self.kind as u8
             | u8::from(self.stored) << 7
             | u8::from(self.hash.is_some()) << 6
-            | u8::from(self.file.is_some()) << 5;
+            | u8::from(self.file.is_some()) << 5
+            | u8::from(self.listed) << 4;
         let mut rest = &mut out[..];
         for field in [
             &self.key[..],
@@ -214,7 +228,8 @@ impl Record {
             &self.mtime.to_le_bytes(),
             &self.day.to_le_bytes(),
             &[self.span, flags],
-            &self.file.or(self.hash).unwrap_or_default(),
+            &self.hash.unwrap_or_default(),
+            &self.file.unwrap_or_default(),
         ] {
             rest.write_all(field).expect("the fields fill a record");
         }
@@ -235,14 +250,15 @@ impl Record {
             mtime: time(52),
             day: u16::from_le_bytes(bytes[60..62].try_into().unwrap()),
             span: bytes[62],
-            kind: match bytes[63] & 0x1f {
+            kind: match bytes[63] & 0xf {
                 0 => ObjectKind::File,
                 1 => ObjectKind::Dir,
                 _ => ObjectKind::Symlink,
             },
             stored: bytes[63] >> 7 != 0,
-            hash: (bytes[63] >> 6 & 1 != 0).then(|| bytes[64..].try_into().unwrap()),
-            file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[64..].try_into().unwrap()),
+            hash: (bytes[63] >> 6 & 1 != 0).then(|| bytes[64..96].try_into().unwrap()),
+            file: (bytes[63] >> 5 & 1 != 0).then(|| bytes[96..].try_into().unwrap()),
+            listed: bytes[63] >> 4 & 1 != 0,
         }
     }
 }
@@ -401,7 +417,7 @@ pub(super) struct Seen {
     current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
     /// Listed objects, where [`Self::compare`] asked for them. What comes of
-    /// comparing them is recorded only for that very file: the stored times stay
+    /// comparing them is remembered for that very file: the stored times stay
     /// unknown, and another copy can have other files of the same times.
     unknown: Mutex<HashMap<KeyId, Shown>>,
     /// Those smaller than this.
@@ -411,8 +427,9 @@ pub(super) struct Seen {
     misses: AtomicUsize,
     /// How many objects listings have shown since then.
     shown: AtomicUsize,
-    /// When this copy began to look at objects, at the latest.
-    opened: Instant,
+    /// When this copy began to look at objects, at the latest, and what the
+    /// clock said, in seconds.
+    opened: (Instant, i64),
 }
 
 /// What a listing shows of an object, to compare with what is elsewhere.
@@ -433,12 +450,12 @@ impl Shown {
         size: u32::MAX,
     };
     pub fn new(entry: &Entry) -> Option<Self> {
-        Self::of(entry.size, entry.etag.as_deref()?, entry.last_modified?.0)
-    }
-    pub fn of(size: u64, etag: &str, modified: i64) -> Option<Self> {
+        let (size, etag) = (entry.size, entry.etag.as_deref()?);
+        let (modified, _) = entry.last_modified?;
         (!etag.trim_matches('"').is_empty()).then_some(Self {
             tag: tag(size, etag),
-            modified: modified.try_into().ok()?,
+            // No service omits the time; without it there is nothing to compare.
+            modified: modified.try_into().ok().filter(|time| *time != 0)?,
             size: size.try_into().unwrap_or(u32::MAX),
         })
     }
@@ -501,7 +518,10 @@ impl Seen {
             compares: AtomicU64::new(0),
             misses: AtomicUsize::new(0),
             shown: AtomicUsize::new(0),
-            opened: Instant::now(),
+            opened: (
+                Instant::now(),
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            ),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -561,7 +581,7 @@ impl Seen {
     /// only if a listing can show that its metadata is still the same too.
     pub fn object(&self, key: &str, metadata: bool) -> Option<Object> {
         let record = Record::decode(self.at(self.find(key)?));
-        (record.file.is_none() && (!metadata || record.span == 0)).then(|| record.object(key))
+        (!record.listed && (!metadata || record.span == 0)).then(|| record.object(key))
     }
     /// Whether what a request reported at `key` has the contents of the object
     /// last seen there.
@@ -579,36 +599,50 @@ impl Seen {
         };
         self.find(key).is_some_and(same)
     }
-    /// Remember that. `clock` is the service's time now.
-    pub fn found_same(&self, key: &str, object: Shown, file: &RootMetadata, clock: i64) {
-        // Before this copy looked at anything, both had to be old enough for a
-        // later change to show in their times.
-        let elapsed = self.opened.elapsed().as_secs() as i64 + 1;
-        let began = clock.saturating_sub(elapsed);
-        let modified = i64::from(object.modified);
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        if began < modified.saturating_add(SETTLED)
-            || now - elapsed < file.ctime.saturating_add(SKEW)
-        {
-            return;
+    /// Remember that `file`, as it is, has the contents of `object`. `clock` is
+    /// the service's time now.
+    pub fn found_same(&self, object: &Object, file: &RootMetadata, clock: i64) {
+        let last = || Some(Record::decode(self.at(self.find(&object.key)?)));
+        let record = match object.etag.is_empty() {
+            // This is what is remembered.
+            true => last(),
+            false => Some(Record::new(
+                &object.key,
+                (object.size, &object.etag),
+                (object.mtime, 0),
+                object.metadata.as_ref(),
+            )),
+        };
+        if let Some(record) = record {
+            self.add_same(record, file, clock);
         }
-        self.add(Record {
-            key: key_id(key),
-            tag: *object.tag.first_chunk().unwrap(),
-            size: file.len,
-            modified,
-            mtime: 0,
-            nsec: 0,
-            mode: 0,
-            uid: 0,
-            gid: 0,
-            day: today(),
-            span: 0,
-            kind: ObjectKind::File,
-            stored: false,
-            hash: None,
-            file: Some(file_id(file)),
-        });
+    }
+    /// The same for the object that a listing shows at `key`.
+    pub fn found_listed(&self, key: &str, listed: Shown, file: &RootMetadata, clock: i64) {
+        let modified = i64::from(listed.modified);
+        let record = Record {
+            tag: *listed.tag.first_chunk().unwrap(),
+            listed: true,
+            ..Record::new(key, (file.len, ""), (modified, 0), None)
+        };
+        self.add_same(record, file, clock);
+    }
+    fn add_same(&self, record: Record, file: &RootMetadata, clock: i64) {
+        // Before this copy looked at anything, both had to be old enough for a
+        // later change to show in their times. Some filesystems have no time
+        // of change.
+        let (opened, now) = self.opened;
+        let began = clock.saturating_sub(opened.elapsed().as_secs() as i64 + 1);
+        if record.modified != 0
+            && began >= record.modified.saturating_add(SETTLED)
+            && now >= file.ctime.max(file.mtime).saturating_add(SKEW + 1)
+        {
+            self.add(Record {
+                file: Some(file_id(file)),
+                day: today(),
+                ..record
+            });
+        }
     }
     /// Note what a listing shows. Returns whether the object is still the
     /// one last seen at its key.
@@ -732,13 +766,21 @@ impl Seen {
             self.add(Record::new(key, (size, etag), when, Some(stored)));
         }
     }
-    fn add(&self, record: Record) {
+    fn add(&self, mut record: Record) {
         if self.place.is_none() {
             return;
         }
         let known = self
             .find_id(record.key)
             .map(|index| Record::decode(self.at(index)));
+        if let Some(known) = known.filter(|known| known.tag == record.tag) {
+            // The file that had these contents still has them.
+            record.file = record.file.or(known.file);
+            if record.listed && !known.listed && known.within(record.modified) {
+                let (file, day) = (record.file, record.day);
+                record = Record { file, day, ..known };
+            }
+        }
         let same = known.is_some_and(|known| {
             let day = record.day;
             !known.fading(day) && Record { day, ..known } == record
@@ -769,7 +811,11 @@ impl Seen {
         let moved = places.len() != self.places.len() || !places.iter().all(known);
         // A copy this small asks about each object anyway.
         let nowhere = places.is_empty() && self.places.is_empty();
-        let few = self.is_empty() && learned.len() < FEW && nowhere;
+        // But reading a large file again takes longer.
+        let read = learned
+            .iter()
+            .any(|record| record.file.is_some() && record.size > COMPARED);
+        let few = self.is_empty() && learned.len() < FEW && nowhere && !read;
         let nothing = few || (learned.is_empty() && !fading && !moved);
         let Some(place) = self.place.as_ref().filter(|_| !nothing) else {
             return;

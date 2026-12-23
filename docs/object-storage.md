@@ -305,8 +305,10 @@ with one HEAD request for the bucket itself.
   checksum, and with some kinds of encryption. Large files that syq uploads
   usually have no [stored hash](integrity-checking.md).
 
-  Comparing takes reading the file, sometimes in every copy. To avoid that,
-  copy once with `--copy-metadata=mtime`: after that, the times match.
+  Comparing takes reading the file. On the same machine, syq reads a large file
+  again only after it changed. Elsewhere, such as in a new container, each copy
+  reads it. To avoid that, copy once with `--copy-metadata=mtime`: after that,
+  the times match.
 
   Syq doesn't need a request for each file to find this out. It goes by the
   bucket listing, and by what earlier copies on the same machine found. This
@@ -330,7 +332,7 @@ with one HEAD request for the bucket itself.
   contents with other metadata within seconds of syq's own upload, later
   copies can miss that too. A repeated copy doesn't report an object that you
   may no longer read, and replaces it if your file changed. What syq remembers
-  is in `~/.cache/syq/s3-seen/`, which holds 96 bytes per object and the names
+  is in `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names
   of some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
@@ -392,14 +394,14 @@ syq copies the object again, or reports an error with
 `--if-exists=error-if-different`. Server-side copies do not support
 `--hash-or-copy`, payload checks, or expected hashes.
 
-When you repeat a copy within one service, syq lists both sides and leaves each
-object as it is that has the size and ETag of its source and was written after
-it. It asks about the others, such as large objects that the service gave
-another ETag when it copied them. It also asks about each object with
-`--copy-metadata`, `--where`, `--compare hash`, `--auth-from`, a mapping, or
-any `--if-exists` other than `update`. If another client stored the same
-contents as another kind of object after the copy, such as a file in place of a
-symlink, only these options notice it.
+Within one service, syq lists both sides and leaves each object as it is that
+has the size and ETag of its source and was written after it. It asks about the
+others, such as large objects that the service gave another ETag when it copied
+them. It also asks about each object with `--copy-metadata`, `--where`,
+`--compare hash`, `--auth-from`, a mapping, or any `--if-exists` other than
+`update`. If another client stored the same contents as another kind of object
+after the copy, such as a file in place of a symlink, only these options notice
+it.
 
 ### Large prefixes
 
