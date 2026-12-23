@@ -1279,13 +1279,15 @@ impl Worker {
             Some(early) => early.consume()?,
             None => std::time::Instant::now(),
         };
-        // The receiver takes this worker's requests one after another.
-        let took = completed.saturating_duration_since(self.answered);
-        self.answered = completed;
-        if let Some(turns) = turns {
-            let busy = took.saturating_sub(turns.waited);
-            self.sched
-                .note_directory_turns(sent.len(), busy, turns.held);
+        if self.sched.spreads_over_directories() {
+            // The receiver takes this worker's requests one after another.
+            let took = completed.saturating_duration_since(self.answered);
+            self.answered = completed;
+            if let Some(turns) = turns {
+                let busy = took.saturating_sub(turns.waited);
+                self.sched
+                    .note_directory_turns(sent.len(), busy, turns.held);
+            }
         }
         let valid = Self::record_small_batch_reply(&sent, response, results);
         // A valid reply can still report a full destination. Stop local
@@ -1778,7 +1780,9 @@ impl Worker {
         // drained after another group's error is still safe to requeue.
         let mut results = (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
         self.sharing = Some(shared.clone());
-        self.answered = std::time::Instant::now();
+        if self.sched.spreads_over_directories() {
+            self.answered = std::time::Instant::now();
+        }
         let result = self.transfer_small_batches(&jobs, groups, &mut results);
         self.sharing = None;
         let owned = self.sched.finish_fast_groups(&shared);

@@ -4116,7 +4116,55 @@ fn the_tuner_sees_no_work_for_workers_that_would_only_wait() {
     })
     .collect();
     assert!(!sched.needs_worker_capacity());
-    // Large files are split among any number.
-    sched.push_file(test_job(b"a/large", 1 << 20));
+    // Large files are split among any number, before a worker takes one and
+    // after.
+    let large = sched.push_file(test_job(b"a/large", 1 << 20));
     assert!(sched.work_left_for(64, 0, 1) && sched.needs_worker_capacity());
+    assert!(matches!(sched.try_next(), Some(Item::File(idx)) if idx == large));
+    let _range = sched.ranges_ready(large, vec![(0, 1 << 20)]);
+    assert!(sched.work_left_for(64, 0, 1));
+}
+
+#[test]
+fn unread_batches_of_a_directory_count_it_once() {
+    let sched = spread_over(&[("a", 48)], false);
+    sched.scan_done();
+    let mut shared = Vec::new();
+    for _ in 0..6 {
+        let Some(Item::File(first)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        let mut batch = vec![first];
+        batch.extend(sched.take_small_near(first, 4096, 7, 1 << 20));
+        sched.begin_fast_batch(1, 8);
+        sched.mark_fast(7);
+        let files = batch.into_iter().map(|idx| (4096, idx)).collect();
+        shared.push(sched.share_fast_groups(files, [0..4, 4..8].into()));
+    }
+    let held = Duration::from_secs(1);
+    sched.note_directory_turns(8, held, held);
+    assert!(sched.work_left_for(3, 0, 1) && !sched.work_left_for(4, 0, 1));
+}
+
+#[test]
+fn a_worker_finds_unread_files_behind_those_of_a_full_directory() {
+    let sched = spread_over(&[("a", 4), ("b", 4)], false);
+    let mut batch: Vec<_> = std::iter::from_fn(|| match sched.try_next()? {
+        Item::File(idx) => Some((4096, idx)),
+        _ => None,
+    })
+    .collect();
+    // Those of the directory with a worker come last.
+    batch.sort_by_key(|&(_, idx)| idx < 4);
+    let _place = sched.in_directory(0);
+    for idx in 1..8 {
+        drop(sched.in_directory(idx));
+    }
+    sched.begin_fast_batch(1, 8);
+    sched.mark_fast(7);
+    let _shared = sched.share_fast_groups(batch, [0..2, 2..4, 4..8].into());
+    let held = Duration::from_secs(1);
+    sched.note_directory_turns(8, held, held);
+    assert!(sched.needs_worker_capacity());
+    assert_eq!(enter(&sched).unwrap().0, "b");
 }
