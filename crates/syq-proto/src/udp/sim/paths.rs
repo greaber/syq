@@ -1048,3 +1048,80 @@ fn a_path_that_becomes_much_slower_is_not_flooded() {
         assert!(used > 0.6, "{case:?}: {used:.2} of the path");
     }
 }
+
+/// A network that limits what a copy sends to a small part of what the link
+/// carries is told from most others. Where the queue is short and TCP shares the
+/// path, there can be false alarms, which only have a copy try TCP.
+#[test]
+fn a_copy_notices_that_it_is_held_back() {
+    let limited = [
+        (200.0, 20.0, 40, 0.0),
+        (200.0, 20.0, 40, 0.001),
+        (200.0, 40.0, 40, 0.0),
+        (100.0, 20.0, 150, 0.002),
+        (200.0, 20.0, 60, 0.01),
+    ];
+    let mut crowds: Vec<Crowd> = Vec::new();
+    for (megabits, limit, round_trip, loss) in limited {
+        let mut crowd = crowd(megabits, (round_trip, 50), 1, 0, 0);
+        crowd.there.policer = Some((limit * 125_000.0, 128e3));
+        crowd.there.loss = loss;
+        crowds.push(crowd);
+    }
+    // Three copies on one path would each get as little as counts as held back.
+    for (copies, cubic, bbr) in [(1, 0, 0), (2, 0, 0), (1, 8, 0), (1, 0, 1)] {
+        for (megabits, times) in [(100.0, (60, 5)), (50.0, (60, 60)), (100.0, (20, 10))] {
+            for loss in [0.0, 0.01] {
+                let mut crowd = crowd(megabits, times, copies, cubic, bbr);
+                crowd.there.loss = loss;
+                crowd.back.loss = loss;
+                crowds.push(crowd);
+            }
+        }
+    }
+    for crowd in &mut crowds {
+        (crowd.time, crowd.counted) = (12 * SECOND, 5 * SECOND);
+    }
+    let shares = share_all(crowds.clone());
+    for (number, (crowd, shares)) in crowds.iter().zip(shares).enumerate() {
+        let megabits = crowd.there.rates[0].1 / 125_000.0;
+        let (copies, cubic, bbr) = (crowd.copies.len(), crowd.cubic, crowd.bbr);
+        let name = format!(
+            "{number}: {megabits} Mbit/s, {copies} copies, {cubic} Cubic, {bbr} BBR, {} lost",
+            crowd.there.loss
+        );
+        let first = shares.held.iter().flatten().min();
+        let first = first.map(|at| *at as f64 / SECOND as f64);
+        if number < limited.len() {
+            assert!(
+                first.is_some_and(|at| at < 5.0),
+                "{name}: held from {first:?} s"
+            );
+        } else {
+            assert!(first.is_none(), "{name}: held from {first:?} s");
+        }
+    }
+}
+
+/// Long bursts tell what the link carries, but one whose queue is short drops
+/// most of each. So they must stay rare.
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well() {
+    let cases = [
+        (5.0, 40, 5),
+        (10.0, 15, 5),
+        (10.0, 40, 5),
+        (20.0, 15, 2),
+        (20.0, 40, 4),
+        (50.0, 120, 2),
+    ];
+    let crowds = cases.map(|(megabits, round_trip, queue)| {
+        let mut crowd = crowd(megabits, (round_trip, queue), 1, 0, 0);
+        (crowd.time, crowd.counted) = (15 * SECOND, 5 * SECOND);
+        crowd
+    });
+    for (case, shares) in cases.iter().zip(share_all(crowds.into())) {
+        let used = shares.copies[0] / case.0;
+        assert!(used > 0.8, "{case:?}: {used:.2} of the path");
+    }
+}

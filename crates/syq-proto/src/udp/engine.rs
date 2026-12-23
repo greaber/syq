@@ -209,6 +209,12 @@ impl Engine {
         open.any(Connection::is_unanswered) && self.path().is_silent(now, long)
     }
 
+    /// Whether something on the way seems to hold back what either end sends.
+    pub(super) fn is_held_back(&self) -> bool {
+        let mut open = self.connections.iter().flatten();
+        open.any(Connection::peer_is_held) || self.path().is_held_back()
+    }
+
     /// Whether the other end may be waiting for an answer to what has arrived
     /// since the last call.
     pub(super) fn take_pause(&mut self) -> bool {
@@ -441,9 +447,10 @@ impl Engine {
             }
         }
         path.paced(now, (bytes + packets * UDP_OVERHEAD) as u64);
+        let held = path.is_held_back();
         // Other threads need not wait while this one encrypts.
         drop(path);
-        connection.fill(connection.planned(), out, keys);
+        connection.fill(connection.planned(), out, keys, held);
         Some(slot)
     }
 
