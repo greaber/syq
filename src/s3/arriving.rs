@@ -414,9 +414,11 @@ mod tests {
         // Tests in the same process can use the same pieces.
         assert!(again >= 18, "{again}");
         drop(last);
-        let pool = pool();
-        assert!(pool.free.len() <= pool.used, "more than what is in use");
-        drop(pool);
+        let bounded = {
+            let pool = pool();
+            pool.free.len() <= pool.used
+        };
+        assert!(bounded, "more are free than in use");
         let (intake, empty) = arriving(0);
         let sent = Arc::<AtomicBool>::default();
         assert!(frame(&mut empty.body(sent.clone())).unwrap().is_none());
