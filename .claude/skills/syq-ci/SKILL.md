@@ -10,23 +10,21 @@ skill holds the commands and their details.
 
 ## Dispatching suites
 
-Push useful checkpoints and run fast checks early. Review can overlap
-longer checks. An ordinary PR push refreshes the `dispatched-checks`
-status. It does not launch the expensive suites.
+Push useful checkpoints and run fast checks early. An ordinary PR push
+refreshes the `dispatched-checks` status. It does not launch the slow suites.
+Each merge to `master` runs the Rust suite and the macOS lint. Nightly and
+release certification run everything.
 
-1. Select coverage from the whole change using `AGENTS.md`. When the relevant
-   code settles, dispatch each needed suite once on the pushed branch. If
-   review fixes are already in flight, finish those first.
-2. Before another dispatch, check the branch's earlier runs. Confirm the
-   selected suites from the dispatch inputs or jobs and compare the tested
-   revision with the new head. Reuse a pass or in-flight run for unchanged
-   behavior. Repeat affected coverage for changes to code, fixtures or build
-   inputs, and cover new scenarios.
-3. Before merging, recheck the required GitHub gate at
-   the reviewed head. Once all required checks, reviews and approvals are
-   satisfied, report any pending suites and proceed. Avoid waiting on the
-   entire check list or setting a watcher solely for those suites. Honor
-   explicit requests to wait and separate release certification rules.
+1. Select coverage from the whole change using `AGENTS.md`. Dispatch each
+   needed suite once, when the first review starts, so that its result
+   arrives while reviewers work.
+2. Do not dispatch it again after review fixes, a merge from `master` or a
+   redesign. Dispatch it again only to confirm the fix for a failure it found.
+   To answer one question about another platform, use a focused check (below).
+3. Before merging, recheck the required GitHub gate at the reviewed head.
+   Once all required checks, reviews and approvals are satisfied, report any
+   pending suites and merge. Do not wait for them or set a watcher for them.
+   Honor explicit requests to wait and separate release certification rules.
 
 ```bash
 gh workflow run ci.yml --ref <task-branch> -f suites='real-ssh s3'
@@ -43,8 +41,7 @@ The macOS suite is `gh workflow run macos.yml --ref <task-branch>`. Each run
 occupies a macOS runner for half an hour or more. On a task branch it runs SDK
 packaging and the release tooling suites only when the branch changes them or
 with `-f complete=true`, and a newer dispatch on the same branch cancels the
-older run. Do not rerun it after it passed at the same commit, or after a
-passing run on the branch, unless later commits could change its result.
+older run.
 
 ## Local Docker suites (`real-ssh` and `s3`)
 
