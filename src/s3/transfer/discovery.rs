@@ -548,13 +548,14 @@ impl Walk {
     fn settle(&mut self, objects: &[listing::engine::Entry]) {
         let Segment { prefix, range } = &self.segments[0];
         for index in range.clone() {
-            let key = self.keys.get(index);
-            let size = match objects.iter().find(|entry| entry.key == key) {
-                Some(entry) => entry.size,
-                _ if key.starts_with(prefix.as_str()) => ABSENT,
-                _ => UNKNOWN,
-            };
-            self.decisions.store(index, size);
+            let below = self.keys.get(index).starts_with(prefix.as_str());
+            self.decisions
+                .store(index, if below { ABSENT } else { UNKNOWN });
+        }
+        for entry in objects {
+            if let Some(index) = self.keys.find(&entry.key) {
+                self.decisions.store(index, entry.size);
+            }
         }
         self.decided = self.keys.len();
     }
@@ -801,16 +802,15 @@ impl Discovery {
         let prefix = walk.segments[0].prefix.clone();
         // A few keys arrive as soon as one does, and show whether the files
         // of the plan are there.
-        let (first, asked) = match walk.keys.seen {
-            Some(_) => {
+        let compares = walk.keys.seen.as_ref().is_some_and(|seen| seen.compares());
+        let (first, asked) = match compares {
+            true => {
                 let page = store.request(&prefix, false, None, None, SAMPLE as i32);
                 (page.await?, SAMPLE)
             }
-            None => (store.first_key(&prefix).await?, 1),
+            false => (store.first_key(&prefix).await?, 1),
         };
         walk.keys.tell(&first);
-        // Objects that can be compared with the plan's files are listed first.
-        let waits = walk.keys.seen.as_ref().is_some_and(|seen| seen.compares());
         for entry in &first.entries {
             ensure!(
                 entry.key.starts_with(prefix.as_str()),
@@ -862,7 +862,8 @@ impl Discovery {
             later: Mutex::new(more.then(|| Box::new(start) as Later)),
             sample,
         };
-        if !waits {
+        // Objects that can be compared with the plan's files are listed first.
+        if !compares {
             discovery.follow(true);
         }
         Ok(discovery)

@@ -31,7 +31,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed},
         Mutex,
     },
     time::SystemTime,
@@ -52,6 +52,10 @@ pub(super) const FEW: usize = 12;
 /// The largest file whose contents are compared with an ETag. Hashing a larger
 /// one takes more CPU time than a request about it.
 pub(super) const COMPARED: u64 = 128 << 10;
+/// After so many files whose contents differ, and none whose do not, the ETags
+/// are taken to be something else than MD5s.
+const MISSES: usize = 16;
+const MATCHED: usize = usize::MAX;
 /// Listed objects to keep for that at the most, which take up to 35 MB.
 const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
@@ -367,22 +371,29 @@ pub(super) struct Seen {
     /// [`SAME`] or [`CHANGED`].
     current: Box<[AtomicU8]>,
     learned: Mutex<Vec<Record>>,
-    /// Listed objects without a record that shows them, where
-    /// [`Self::compare`] asked for them. What comes of comparing them is not
-    /// recorded: their stored times stay unknown, and another copy can have
-    /// other files of the same times.
+    /// Listed objects, where [`Self::compare`] asked for them. What comes of
+    /// comparing them is not recorded: their stored times stay unknown, and
+    /// another copy can have other files of the same times.
     unknown: Mutex<HashMap<KeyId, Listed>>,
     compares: AtomicBool,
+    /// Files that did not have the contents of their objects, up to [`MISSES`],
+    /// or [`MATCHED`] once one had.
+    misses: AtomicUsize,
 }
 
 /// What a listing shows of an object that is not remembered, if its ETag can
 /// be the MD5 of its contents.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Listed {
     size: u32,
     pub md5: [u8; 16],
 }
 impl Listed {
+    /// Two pages showed different objects.
+    const UNSURE: Self = Self {
+        size: u32::MAX,
+        md5: [0; 16],
+    };
     /// An ETag of any other form, as of a multipart upload, is no MD5. One of
     /// this form need not be: where a service makes it otherwise, no contents
     /// match it.
@@ -439,6 +450,7 @@ impl Seen {
             learned: Mutex::default(),
             unknown: Mutex::default(),
             compares: AtomicBool::new(false),
+            misses: AtomicUsize::new(0),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -489,25 +501,23 @@ impl Seen {
     /// Note what a listing shows. Returns whether the object is still the
     /// one last seen at its key.
     pub fn listed(&self, entry: &super::listing::engine::Entry) -> bool {
-        let known = self.find(&entry.key);
+        let id = key_id(&entry.key);
+        let known = self.find_id(id);
         let same = known.is_some_and(|index| Record::decode(self.at(index)).shows(entry));
         if let Some(index) = known {
             // Of two pages that show different objects, one is out of date.
             self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
         }
         if self.compares() {
-            // What is remembered of an object that another tool stored can only
-            // recognize a file by its time.
-            let hashed = same && known.is_some_and(|at| Record::decode(self.at(at)).hash.is_some());
-            let listed = (!hashed && entry.size <= COMPARED).then(|| Listed::new(entry));
+            let listed = Listed::new(entry).filter(|_| entry.size <= COMPARED);
             let mut unknown = self.unknown.lock().unwrap();
-            let id = key_id(&entry.key);
-            // A later page counts, also if there is nothing to compare now.
-            match listed.flatten() {
-                Some(listed) if unknown.len() < UNKNOWN || unknown.contains_key(&id) => {
-                    unknown.insert(id, listed);
+            // Here too, two pages that differ say nothing.
+            if let Some(before) = unknown.get_mut(&id) {
+                if listed != Some(*before) {
+                    *before = Listed::UNSURE;
                 }
-                _ => drop(unknown.remove(&id)),
+            } else if let Some(listed) = listed.filter(|_| unknown.len() < UNKNOWN) {
+                unknown.insert(id, listed);
             }
         }
         same
@@ -520,10 +530,21 @@ impl Seen {
         self.compares.load(Relaxed)
     }
     pub fn unknown(&self, key: &str) -> Option<Listed> {
-        if !self.compares.load(Relaxed) {
+        if !self.compares() || self.misses.load(Relaxed) == MISSES {
             return None;
         }
-        self.unknown.lock().unwrap().get(&key_id(key)).copied()
+        let listed = self.unknown.lock().unwrap().get(&key_id(key)).copied();
+        listed.filter(|listed| *listed != Listed::UNSURE)
+    }
+    /// Note whether a file has the contents of its listed object. After many
+    /// that differ, and none that does not, the ETags are probably no MD5s.
+    pub fn compared(&self, same: bool) {
+        let _ = self
+            .misses
+            .fetch_update(Relaxed, Relaxed, |misses| match same {
+                true => Some(MATCHED),
+                false => (misses < MISSES).then(|| misses + 1),
+            });
     }
     /// Take back that listings have shown objects to be as they were: one of
     /// them did not hold, and another one follows.
@@ -531,6 +552,9 @@ impl Seen {
         for current in &self.current {
             let _ = current.compare_exchange(SAME, 0, Relaxed, Relaxed);
         }
+        self.forget_unknown();
+    }
+    pub fn forget_unknown(&self) {
         self.unknown.lock().unwrap().clear();
     }
     /// [`Self::object`], if a listing has shown that it is still there.
@@ -617,7 +641,8 @@ impl Seen {
         let known = |place: &Expected| self.places.iter().any(|old| old.agrees(place));
         let moved = places.len() != self.places.len() || !places.iter().all(known);
         // A copy this small asks about each object anyway.
-        let few = self.is_empty() && learned.len() < FEW && places.is_empty();
+        let nowhere = places.is_empty() && self.places.is_empty();
+        let few = self.is_empty() && learned.len() < FEW && nowhere;
         let nothing = few || (learned.is_empty() && !fading && !moved);
         let Some(place) = self.place.as_ref().filter(|_| !nothing) else {
             return;

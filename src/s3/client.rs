@@ -1768,6 +1768,7 @@ pub(super) async fn list_limited(
                 objects.push(entry.key, entry.size, entry.last_modified);
                 Ok(())
             };
+            let noted = plan.is_some();
             let listed = match plan.take() {
                 Some(plan) => engine::split::list_expected(&store, plan, requests, &mut emit)
                     .await
@@ -1790,7 +1791,8 @@ pub(super) async fn list_limited(
                         excluded: 0,
                     });
                 }
-                Err(error) if unanswered(&error) => return Err(error),
+                // Without a note, this was only one of two ways to list.
+                Err(error) if noted && unanswered(&error) => return Err(error),
                 // The ordinary listing can still find out what is there. A
                 // service may refuse only what it does not need.
                 Err(_) => {

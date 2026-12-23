@@ -1537,6 +1537,13 @@ async fn a_listing_ahead_is_complete_or_leaves_the_first_page() {
         .unwrap()
         .is_none());
     assert_eq!((count, started.elapsed().as_millis()), (keys.len(), 2));
+    // So does one whose directories are not all on the page that names them.
+    let mut store = Fake::new(keys.clone(), Order::R2);
+    store.rewrite = Some(Box::new(|_, page| {
+        page.prefixes.retain(|name| name != "d0/")
+    }));
+    let page = list_ahead(&store, "", 32, &mut |_| panic!("emitted")).await;
+    assert_eq!(page.unwrap().unwrap().entries.len(), PAGE);
     // Where its own requests fail, the first page is still good.
     let mut store = Fake::new(tree(4, 500), Order::R2);
     store.only = Some(String::new());

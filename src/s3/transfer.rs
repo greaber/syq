@@ -729,7 +729,8 @@ impl Engine {
             // asked about at once.
             let unknown = plan
                 .iter()
-                .filter(|source| self.remembered_upload(source).is_none());
+                .filter(|source| self.remembered_upload(source).is_none())
+                .filter(|source| !self.comparable(source));
             let many = discovery::BACKGROUND_KEYS;
             if !listed || unknown.take(many).count() == many {
                 self.discover_destination(&mut plan, &prune.scopes, |source| {

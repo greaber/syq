@@ -47,7 +47,10 @@ object that is already there and unchanged.
 In copies between local files and S3, when sizes match but timestamps differ,
 syq compares the local file with the stored hash, if the object has one,
 instead of copying it. For an object without one, it uses a full-object
-checksum that S3 reports, and copies the file again if there is none. With
+checksum that S3 reports, and copies the file again if there is none. It
+compares [small files](object-storage.md#filesystem-differences) that it
+doesn't remember with the MD5 that a bucket listing shows, instead of asking
+about the object. With
 `--compare hash`, it compares every file whose size matches, downloading any
 object without a stored BLAKE3 hash. Naming another digest uses the stored
 hash only when its algorithm matches. In these copies, digest comparisons and

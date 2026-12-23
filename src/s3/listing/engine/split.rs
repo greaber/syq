@@ -656,7 +656,11 @@ pub(in crate::s3) async fn list_ahead(
             page if page.next.is_none() => return Ok(Some(page)),
             // A shortcut that fails is no reason for the copy to.
             page => match apart.await {
-                Ok(Some(found)) => found,
+                // What it shows was written, or removed, since if the page
+                // that names the directories differs.
+                Ok(Some((level, groups))) if agrees(prefix, &page.entries, &level) => {
+                    (level, groups)
+                }
                 _ => return Ok(Some(page)),
             },
         },
