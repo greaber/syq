@@ -314,7 +314,9 @@ fn look_up<T: Sync, R: Send>(
 /// `directory` itself. Climbing stops early where a parent cannot be opened.
 fn ancestry(directory: &File) -> Result<Vec<Id>> {
     let mut ids = Vec::new();
-    let mut current = directory.try_clone()?;
+    let Some(mut current) = unless_exhausted(directory.try_clone().map_err(Into::into))? else {
+        return Ok(ids);
+    };
     loop {
         let Ok(metadata) = crate::rooted::metadata_at(current.as_raw_fd(), c".") else {
             break;
@@ -356,9 +358,15 @@ struct Source {
     above: Arc<Vec<Id>>,
     /// The directory holding it, unless its contents are selected.
     parent: Option<Arc<Parent>>,
-    /// With `--srcs-in`, the directory itself and the names it holds, or
-    /// None where it cannot be read.
-    contents: Option<(Arc<Parent>, Vec<Vec<u8>>)>,
+    /// With `--srcs-in`, what it holds, or None where it cannot be read.
+    contents: Option<Contents>,
+}
+
+/// What a `--srcs-in` directory holds.
+struct Contents {
+    /// The directory itself. An empty one need not stay open.
+    directory: Option<Arc<Parent>>,
+    names: Vec<Vec<u8>>,
 }
 
 /// What the checks before a move found out, for planning it.
@@ -584,7 +592,10 @@ impl<'a> Local<'a> {
         };
         let contents = match directory.filter(|_| contents) {
             Some(directory) => unless_exhausted(list_directory(&directory).map_err(Into::into))?
-                .map(|names| (Parent::new(directory), names)),
+                .map(|names| Contents {
+                    directory: (!names.is_empty()).then(|| Parent::new(directory)),
+                    names,
+                }),
             None => None,
         };
         Ok(Some(Source {
@@ -714,8 +725,8 @@ impl<'a> Local<'a> {
                     path.display()
                 );
             }
-            if let Some((_, inside)) = &found.contents {
-                names.extend(inside.iter().cloned());
+            if let Some(inside) = &found.contents {
+                names.extend(inside.names.iter().cloned());
             }
             if !source.copies_contents() {
                 if let Some(name) = crate::cli::native_basename(&source.path) {
@@ -932,12 +943,12 @@ impl<'a> Local<'a> {
             } = source?;
             let label = label(path);
             if argument.copies_contents() {
-                let (directory, names) = contents?;
+                let Contents { directory, names } = contents?;
                 for name in names {
                     let name = CString::new(name).ok()?;
                     let child = label.join(OsStr::from_bytes(name.as_bytes()));
                     let target = name.clone();
-                    found.push((directory.clone(), name, None, child, target, argument));
+                    found.push((directory.clone()?, name, None, child, target, argument));
                 }
                 continue;
             }
@@ -959,9 +970,16 @@ impl<'a> Local<'a> {
             found.push((parent?, name, Some(metadata), label, target, argument));
         }
         // What `--srcs-in` directories hold, looked up together.
-        let sources = crate::fsops::look_up_scoped(&found, |(parent, name, metadata, ..)| {
-            metadata.or_else(|| crate::rooted::metadata_at(parent.directory.as_raw_fd(), name).ok())
+        let unknown: Vec<usize> = (0..found.len())
+            .filter(|index| found[*index].2.is_none())
+            .collect();
+        let looked = crate::fsops::look_up_scoped(&unknown, |index| {
+            let (parent, name, ..) = &found[*index];
+            crate::rooted::metadata_at(parent.directory.as_raw_fd(), name).ok()
         });
+        for (index, metadata) in unknown.into_iter().zip(looked) {
+            found[index].2 = Some(metadata?);
+        }
 
         // The directory that receives the renamed entries.
         let exact = copy.native.placement == Placement::As;
@@ -1020,9 +1038,7 @@ impl<'a> Local<'a> {
             }
             _ => None,
         };
-        for ((parent, source_name, _, label, target_name, argument), source) in
-            found.into_iter().zip(sources)
-        {
+        for (parent, source_name, source, label, target_name, argument) in found {
             let source = source?;
             let target_name = name.clone().unwrap_or(target_name);
             // Two sources with one name: the copy refuses them.
@@ -1384,17 +1400,17 @@ impl Renamer {
         Ok(replaced)
     }
 
-    /// Refuse a source that is not what it was before others were copied.
+    /// Refuse a source that is not what the move was planned with, where
+    /// that matters: after others were copied, which can take long, and where
+    /// it replaces an entry that something else must not replace.
     fn check_unchanged(&self, rename: &Rename) -> io::Result<()> {
-        if self.deferred {
+        if self.deferred || rename.replaces.is_some() {
             let now =
                 crate::rooted::metadata_at(rename.parent.directory.as_raw_fd(), &rename.name)?;
             // A long copy can outlast the numbers that SSHFS gives to names.
             let same = !self.numbered && shows(now) == shows(rename.source);
             if id(now) != id(rename.source) && !same {
-                return Err(io::Error::other(
-                    "it changed while other sources were copied",
-                ));
+                return Err(io::Error::other("it changed after the move was planned"));
             }
         }
         Ok(())
