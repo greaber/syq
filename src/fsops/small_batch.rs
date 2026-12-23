@@ -4412,8 +4412,12 @@ mod tests {
                 std::env::set_var("SYQ_TEST_NETWORK_DIRECTORY", directory);
             }
             let [mut first, mut second] = [(); 2].map(|()| receiver(temporary.path()));
-            // The tests' own directory can be on one.
-            let network = first.destination_on_network_file_system(&[b"mount/file"]);
+            // The tests' own directory can be on one, or where none are shared.
+            let network = first.destination_on_network_file_system(&[b"mount/file"])
+                && first
+                    .destination_root
+                    .as_ref()
+                    .is_some_and(|root| root.link_counts_trusted());
             first.require_whole_unit_writes();
             second.require_whole_unit_writes();
             let small = put("mount/file", b"new");
