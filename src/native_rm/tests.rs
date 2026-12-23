@@ -606,7 +606,7 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         dev,
-        lists_inodes: false,
+        file_system: FileSystem::UNKNOWN,
         emptied: Mutex::default(),
     });
     let mut names = Vec::new();
@@ -672,7 +672,7 @@ fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         dev,
-        lists_inodes: false,
+        file_system: FileSystem::UNKNOWN,
         emptied: Mutex::default(),
     })
 }
@@ -1373,10 +1373,11 @@ fn found_in(job: &Arc<DirectoryJob>) -> Arc<Contents> {
 fn a_few_workers_remove_small_files_while_any_number_free_large_ones() {
     const LARGE: usize = 8;
     let temp = crate::test_support::tempdir().unwrap();
+    let from = FileSystem::of(&File::open(temp.path()).unwrap()).large_file;
     let tree = temp.path().join("tree");
     fs::create_dir(&tree).unwrap();
     for i in 0..120 {
-        let (kind, size) = [("small", 1), ("large", LARGE_FILE)][usize::from(i % 5 == 0)];
+        let (kind, size) = [("small", from - 1), ("large", from)][usize::from(i % 5 == 0)];
         let file = File::create(tree.join(format!("{kind}{i}"))).unwrap();
         file.set_len(size).unwrap();
     }
@@ -1491,7 +1492,7 @@ fn workers_share_even_a_few_slow_entries() {
 #[test]
 fn a_large_file_is_checked_again_after_asking_others_to_join() {
     let temp = crate::test_support::tempdir().unwrap();
-    for (name, size) in [("large", LARGE_FILE), ("small", 1)] {
+    for (name, size) in [("large", FileSystem::UNKNOWN.large_file), ("small", 1)] {
         let file = File::create(temp.path().join(name)).unwrap();
         file.set_len(size).unwrap();
     }
@@ -1536,7 +1537,7 @@ fn nothing_else_is_removed_between_checking_and_removing_a_large_file() {
     let temp = crate::test_support::tempdir().unwrap();
     for i in 0..5 {
         let file = File::create(temp.path().join(format!("f{i}"))).unwrap();
-        file.set_len(LARGE_FILE).unwrap();
+        file.set_len(FileSystem::UNKNOWN.large_file).unwrap();
     }
     // This queue is always full.
     let (pool, _queued, _sent) = pool_of(0, 4);

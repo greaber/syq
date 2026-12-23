@@ -275,6 +275,12 @@ pub struct TypeFacts {
     /// lists, and overlayfs can list others when its layers are on different
     /// filesystems.
     pub listed_inodes: bool,
+    /// From this size on, many workers at once may remove files from one
+    /// directory: freeing what a file held takes time, but not the directory's
+    /// lock. On XFS, Btrfs and ZFS they wait for each other in that as well. A
+    /// few were up to a third faster there for files of 128 KiB to 8 MiB, with
+    /// 4 processors and, on XFS and ZFS, with 96.
+    pub large_to_remove: u64,
 }
 
 /// A filesystem type syq knows nothing about.
@@ -295,6 +301,7 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     bounds_replacement: true,
     quiet_close: false,
     listed_inodes: false,
+    large_to_remove: 128 << 10,
 };
 
 /// A filesystem whose rename handler refuses the flags it lacks, with
@@ -400,6 +407,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         bounds_replacement: false,
         quiet_close: true,
         listed_inodes: true,
+        large_to_remove: 16 << 20,
         ..LOCAL_TYPE
     },
     // btrfs_rename2
@@ -408,6 +416,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         kind: "btrfs",
         quiet_close: true,
         listed_inodes: true,
+        large_to_remove: 16 << 20,
         ..LOCAL_TYPE
     },
     // shmem_rename2
@@ -433,6 +442,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
         serialized_writes: false,
         quiet_close: true,
         listed_inodes: true,
+        large_to_remove: 16 << 20,
         ..LOCAL_TYPE
     },
     TypeFacts {
@@ -1647,15 +1657,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn only_types_known_to_list_real_inode_numbers_are_trusted_to() {
-        let mut trusted: Vec<_> = KNOWN_TYPES
-            .iter()
-            .filter(|facts| facts.listed_inodes)
-            .map(|facts| facts.kind)
-            .collect();
-        trusted.sort();
-        assert_eq!(trusted, ["btrfs", "ext", "f2fs", "tmpfs", "xfs", "zfs"]);
-        assert!(!type_facts(0x1234_5678).listed_inodes);
+    fn facts_about_removals_hold_only_for_the_types_they_were_checked_on() {
+        let known_for = |fact: fn(&TypeFacts) -> bool| {
+            assert!(!fact(type_facts(0x1234_5678)));
+            let known = KNOWN_TYPES.iter().filter(|facts| fact(facts));
+            let mut kinds: Vec<_> = known.map(|facts| facts.kind).collect();
+            kinds.sort();
+            kinds
+        };
+        assert_eq!(
+            known_for(|facts| facts.listed_inodes),
+            ["btrfs", "ext", "f2fs", "tmpfs", "xfs", "zfs"]
+        );
+        assert_eq!(
+            known_for(|facts| facts.large_to_remove != UNKNOWN_TYPE.large_to_remove),
+            ["btrfs", "xfs", "zfs"]
+        );
     }
 
     #[cfg(target_os = "linux")]

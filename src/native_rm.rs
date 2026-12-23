@@ -47,7 +47,8 @@ const TURN: Duration = Duration::from_micros(250);
 
 /// Entries leave a directory one at a time, under its lock. A few workers
 /// keep that lock busy while others among them check names and free what was
-/// removed; any more only wait for it.
+/// removed; any more only wait for it. A worker that is freeing a large file
+/// is not counted, and another can take its place.
 const DIRECTORY_WORKERS: usize = 4;
 /// So do two that remove the emptied directories in it. Workers that emptied
 /// others meanwhile leave those to them.
@@ -55,10 +56,6 @@ const DIRECTORY_REMOVERS: usize = 2;
 /// Each directory left to others stays open meanwhile, so no more than this
 /// many are at a time, and fewer where few descriptors are allowed.
 const WAITING_DIRECTORIES: usize = 64;
-/// Freeing the blocks of files from this size on takes longer than removing
-/// their names, and needs no lock. A worker that does it does not count as
-/// one of the few in the directory, and another can take its place.
-const LARGE_FILE: u64 = 128 << 10;
 
 /// Outcomes go to the coordinator together: waking it for each one costs
 /// more than removing a small file does. The next outcome after this long
@@ -446,9 +443,18 @@ struct DirectoryJob {
     /// Something beneath it is kept, so it stays too.
     descendant_kept: AtomicBool,
     dev: u64,
-    /// Listing it gives the inode numbers that `stat` reports for its files.
-    lists_inodes: bool,
+    file_system: FileSystem,
     emptied: Mutex<Emptied>,
+}
+
+/// What matters here about the filesystem that a directory is on.
+#[derive(Clone, Copy)]
+struct FileSystem {
+    /// Listing a directory gives the inode numbers that `stat` reports for its
+    /// files.
+    lists_inodes: bool,
+    /// Files from this size on are large: freeing what they held takes long.
+    large_file: u64,
 }
 
 impl DirectoryJob {
@@ -920,7 +926,7 @@ pub(crate) fn remove_listed(
             selector: directory.selector,
             partials_only: directory.partials_only,
             dev: directory.dev,
-            lists_inodes: lists_inodes(&directory.directory),
+            file_system: FileSystem::of(&directory.directory),
             directory: directory.directory,
             removal: directory
                 .remove_selected_directory
@@ -1034,10 +1040,10 @@ fn enter_directory(
         selector: parent.selector,
         partials_only: parent.partials_only,
         dev: opened.dev,
-        lists_inodes: if opened.dev == parent.dev {
-            parent.lists_inodes
+        file_system: if opened.dev == parent.dev {
+            parent.file_system
         } else {
-            lists_inodes(&directory)
+            FileSystem::of(&directory)
         },
         directory,
         removal: (!parent.partials_only).then(|| PinnedName {
@@ -1081,16 +1087,27 @@ fn is_mount_point(_parent: &File, _name: &CStr) -> bool {
     false
 }
 
-/// Whether listing a directory here gives the inode numbers `stat` reports.
-#[cfg(target_os = "linux")]
-fn lists_inodes(directory: &File) -> bool {
-    crate::fsops::file_system_of(directory)
-        .is_ok_and(|file_system| file_system.facts().listed_inodes)
-}
+impl FileSystem {
+    const UNKNOWN: Self = Self {
+        lists_inodes: false,
+        large_file: 128 << 10,
+    };
 
-#[cfg(not(target_os = "linux"))]
-fn lists_inodes(_directory: &File) -> bool {
-    false
+    #[cfg(target_os = "linux")]
+    fn of(directory: &File) -> Self {
+        crate::fsops::file_system_of(directory).map_or(Self::UNKNOWN, |file_system| {
+            let facts = file_system.facts();
+            Self {
+                lists_inodes: facts.listed_inodes,
+                large_file: facts.large_to_remove,
+            }
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn of(_directory: &File) -> Self {
+        Self::UNKNOWN
+    }
 }
 
 fn leaf_outcome(
@@ -1321,7 +1338,7 @@ fn remove_entries(
         };
         let mut removed = remove_entry(pool, &job.directory, name, |current, size| {
             let goes = check(current)?;
-            large = goes && size >= LARGE_FILE;
+            large = goes && size >= job.file_system.large_file;
             Ok(goes && !large)
         });
         if large {
@@ -1700,7 +1717,7 @@ fn read_directory(job: &DirectoryJob, dry_run: bool) -> Result<Listing> {
     let directory = open_directory_at(&job.directory, c".")
         .context("open independent removal directory stream")?;
     let by_inode = dry_run || job.shared.listed.is_some();
-    let vouches = job.lists_inodes;
+    let vouches = job.file_system.lists_inodes;
     let mut listing = Listing::default();
     visit_directory_entries(directory, |name, file_type, ino| {
         if file_type.is_some_and(|file_type| !job.selects(name, file_type)) {
