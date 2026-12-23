@@ -6,7 +6,7 @@ use std::{
     fs::File,
     os::unix::fs::FileExt,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -88,18 +88,24 @@ impl Writer {
     /// have to wait for that later. Nothing changes for small files, nor for
     /// files that are written in blocks.
     #[cfg(target_os = "linux")]
-    pub fn with_early_writes(mut self, progress: Arc<crate::progress::Progress>) -> Self {
+    pub fn with_early_writes(self, progress: Arc<crate::progress::Progress>) -> Self {
         let medium = self.direct.is_none() && self.size >= SMALL;
         if medium && crate::fsops::on_local_disk(&self.file) {
-            let writeback = self.writeback.get_or_insert_default().clone();
-            self.early = Some(Early {
-                progress,
-                writeback,
-                load: self.load,
-                file: self.file.clone(),
-                size: self.size,
-            });
+            self.early(progress)
+        } else {
+            self
         }
+    }
+    #[cfg(target_os = "linux")]
+    fn early(mut self, progress: Arc<crate::progress::Progress>) -> Self {
+        let writeback = self.writeback.get_or_insert_default().clone();
+        self.early = Some(Early {
+            progress,
+            writeback,
+            load: self.load,
+            file: self.file.clone(),
+            size: self.size,
+        });
         self
     }
     pub fn with_parallel_ranges(mut self, enabled: bool) -> Self {
@@ -250,7 +256,8 @@ impl Writer {
 /// Asks the disk for a medium file while it still arrives. By itself, Linux
 /// starts once a tenth of memory is unwritten, and holds writers up from 15%
 /// on. So a slow disk would have nothing to do at first, and the copy would
-/// wait for it later.
+/// wait for it later. From then on, it is left to Linux, which writes whole
+/// files one after the other. That is easier for a spinning disk.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct Early {
@@ -275,12 +282,15 @@ impl Early {
             }
         }
     }
-    /// Only if the disk has nothing better to do and is not fast. Linux writes
-    /// the last tenth of a copy by itself.
+    /// Only until Linux starts by itself, if the disk has nothing better to do
+    /// and is not fast. No copy has to wait for its last tenth.
     fn wanted(&self, left: u64) -> bool {
         static TENTH: OnceLock<u64> = OnceLock::new();
         let tenth = *TENTH.get_or_init(|| cache_room() / 5);
-        left > tenth && self.load.cached() && PIECES.available_permits() > 0
+        left > tenth
+            && self.load.unwritten.load(Relaxed) < tenth
+            && self.load.cached()
+            && PIECES.available_permits() > 0
     }
 }
 
@@ -416,6 +426,9 @@ pub(super) struct DiskLoad {
     cached: AtomicBool,
     /// Ranges under way that can go either way.
     ranges: AtomicU32,
+    /// Bytes that arrived in the page cache, without those that the disk wrote
+    /// because it was asked to.
+    unwritten: AtomicU64,
     #[cfg(target_os = "linux")]
     pieces: std::sync::Mutex<Pieces>,
     window: std::sync::Mutex<Window>,
@@ -442,8 +455,7 @@ enum Done {
 struct Window {
     began: Option<Instant>,
     last: Option<Instant>,
-    /// Bytes that arrived in the page cache or, while it is not used, that the
-    /// disk took directly.
+    /// Bytes that arrived in the page cache or that the disk took directly.
     bytes: u64,
     /// How long the direct writes took, summed up.
     took: Duration,
@@ -470,6 +482,7 @@ impl DiskLoad {
         Self {
             cached: AtomicBool::new(true),
             ranges: AtomicU32::new(0),
+            unwritten: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             pieces: std::sync::Mutex::new(Pieces::NONE),
             window: std::sync::Mutex::new(Window::NEW),
@@ -495,6 +508,8 @@ impl DiskLoad {
         let two = (two_after - two_before).as_secs_f64();
         let two = two / (ended - began).as_secs_f64().max(1e-9);
         let took = took?.mul_f64(1.0 - two / 2.0);
+        let less = |unwritten: u64| Some(unwritten.saturating_sub(bytes));
+        let _ = self.unwritten.fetch_update(Relaxed, Relaxed, less);
         // No disk is that fast. Linux had written it before.
         if took.as_secs_f64() > bytes as f64 / 40e9 {
             self.count(ended, bytes, Done::Piece(took));
@@ -513,10 +528,15 @@ impl DiskLoad {
             *window = Window::NEW;
             window.last = Some(now);
             self.cached.store(true, Relaxed);
+            self.unwritten.store(0, Relaxed);
+        }
+        if let Done::Arrived = done {
+            self.unwritten.fetch_add(bytes, Relaxed);
         }
         let cached = self.cached();
         match done {
-            Done::Arrived if cached => window.bytes += bytes,
+            // Medium files go to the page cache in any case.
+            Done::Arrived => window.bytes += bytes,
             #[cfg(any(target_os = "linux", test))]
             Done::Piece(took) if cached => window.piece(bytes, took),
             Done::Direct(took) if !cached => {
@@ -534,7 +554,7 @@ impl DiskLoad {
             return;
         }
         // With twice as many as may write at a time, enough tell.
-        let ranges = self.ranges.load(Relaxed).clamp(1, 32);
+        let ranges = self.ranges.load(Relaxed).min(32);
         let next = window.decide(now, passed.as_secs_f64(), cached, ranges);
         if next != cached {
             self.cached.store(next, Relaxed);
@@ -617,6 +637,11 @@ impl Window {
             self.wait = (self.wait * 2).min(LONG);
             return false;
         }
+        let due = self.again.is_none_or(|again| now >= again);
+        if ranges == 0 {
+            // Nothing is written directly that could be slower.
+            return due;
+        }
         if writes < 0.5 * f64::from(ranges) {
             return false;
         }
@@ -624,7 +649,7 @@ impl Window {
             self.slower = Some(now + LONG);
             return true;
         }
-        self.again.is_none_or(|again| now >= again)
+        due
     }
 }
 
@@ -1309,6 +1334,9 @@ mod tests {
         left(0);
         assert_eq!(arrived(0, size), [], "Linux writes the rest by itself");
         left(u64::MAX);
+        early.load.unwritten.store(u64::MAX, Relaxed);
+        assert_eq!(arrived(0, size), [], "Linux has started by itself");
+        early.load.unwritten.store(0, Relaxed);
         let busy = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
         assert_eq!(arrived(0, size), [], "the disk is busy");
         drop(busy);
@@ -1387,6 +1415,20 @@ mod tests {
                     (Direct(100, 60), true),
                     (Direct(100, 60), true),
                     (Cache(1200, 5000), true),
+                ],
+            ),
+            (
+                // Without large files, no direct write shows that the network
+                // has become faster.
+                "a slow disk that seemed fast, with medium files",
+                0,
+                &[
+                    (Cache(300, 500), false),
+                    (Cache(1200, 500), false),
+                    (Cache(1200, 500), false),
+                    (Cache(1200, 500), false),
+                    (Cache(1200, 500), true),
+                    (Cache(1200, 500), true),
                 ],
             ),
             (
@@ -1485,6 +1527,30 @@ mod tests {
             });
             assert_eq!(code, result.err(), "late: {late}");
         }
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_disk_error_behind_a_medium_download_fails_it() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        let writer = Writer::with_readback(file, SMALL, true).unwrap();
+        let progress = crate::progress::Progress::new(false, false, None);
+        progress.bytes_total.store(u64::MAX, Relaxed);
+        let writer = writer.with_cache_room(0).early(progress);
+        let writeback = writer.writeback.clone().unwrap();
+        let (pieces, mut asked) = mpsc::unbounded_channel();
+        let done = tokio::spawn(async move {
+            assert_eq!(asked.recv().await, Some(0..SMALL));
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        });
+        *writeback.task.lock().unwrap() = Some(WritebackTask { pieces, done });
+        writer
+            .write(vec![1; SMALL as usize].into(), 0)
+            .await
+            .unwrap();
+        let error = writer.finish().await.unwrap_err();
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.raw_os_error(), Some(libc::EIO));
     }
     /// Not even for its turn, since pieces of other files can take long.
     #[cfg(target_os = "linux")]
