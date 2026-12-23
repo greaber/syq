@@ -6808,8 +6808,8 @@ fn files_sent_with_an_offer_that_fails_are_copied_again() {
 #[cfg(debug_assertions)]
 #[test]
 fn very_small_files_go_with_their_offer_unless_a_condition_may_exclude_them() {
-    // A long destination counts too: it is in the offer several times.
-    let long = vec!["d".repeat(200); 5].join("/");
+    // A long destination counts too. macOS allows 1024 bytes in all.
+    let long = vec!["d".repeat(200); 4].join("/");
     for (size, directory, condition, with_offer, copied) in [
         (6 << 10, "dst", None, true, true),
         (13 << 9, "dst", None, false, true),
