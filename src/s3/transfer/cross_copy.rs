@@ -1393,7 +1393,8 @@ impl Engine {
         if wait_for_all {
             contents.complete().await;
         }
-        let sent = Arc::<std::sync::atomic::AtomicBool>::default();
+        // Whether the last attempt has sent all of it.
+        let mut sent = Arc::<std::sync::atomic::AtomicBool>::default();
         let mut slot = self.tuning.requests.acquire().await;
         let md5 = async { Ok(self::checksum(&contents, Algorithm::Md5).await?.unwrap()) };
         let output = self
@@ -1405,6 +1406,7 @@ impl Engine {
                 &slot,
             )
             .send(md5, |content_md5| {
+                sent = Arc::default();
                 let body = ByteStream::new(contents.body(sent.clone()));
                 let (checksum, upload_id) = (checksum.as_deref(), &upload_id);
                 // A service closes a connection on which nothing comes for a
@@ -1441,8 +1443,7 @@ impl Engine {
                 error: client::request_error("S3 UploadPart", error)
                     .context(format!("upload part {number}")),
             })?;
-        let sent = sent.load(Relaxed);
-        if !sent {
+        if !sent.load(Relaxed) {
             return Err(anyhow::anyhow!("S3 accepted a part before all of it was sent").into());
         }
         slot.completed(part.length);
