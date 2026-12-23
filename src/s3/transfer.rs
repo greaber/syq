@@ -2377,14 +2377,11 @@ impl Engine {
             let state = if recorded {
                 let state = State::open(&self.identity(&source.key, "upload"))?;
                 let saved: Option<UploadState> = state.load()?;
-                anyhow::ensure!(
-                    saved
-                        .as_ref()
-                        .is_some_and(|saved| saved.upload_id == upload.upload_id
-                            && saved.digest == upload.digest),
-                    "upload recovery changed during preparation; rerun the copy"
-                );
-                state.go_on_with(&upload)?;
+                let saved = saved.filter(|saved| {
+                    saved.upload_id == upload.upload_id && saved.digest == upload.digest
+                });
+                let changed = "upload recovery changed during preparation; rerun the copy";
+                state.go_on_with(&saved.context(changed)?)?;
                 state
             } else {
                 // This upload has never been published in the recovery cache.
