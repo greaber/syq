@@ -133,9 +133,11 @@ async fn connections_lead_to_where_the_last_request_went() {
     assert!(late.into_iter().all(|late| late.is_ok()));
     assert_eq!(unused(&ahead), 2);
     Service::settle(&other.open, 3).await;
+    let kept = Arc::downgrade(&ahead);
     drop((client, ahead));
     Service::settle(&service.open, 0).await;
     Service::settle(&other.open, 0).await;
+    assert!(kept.upgrade().is_none());
 }
 
 /// A request opens its own if the one that was opened ahead failed, or does not get
