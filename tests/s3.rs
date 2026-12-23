@@ -1674,10 +1674,9 @@ fn serve(
     if fault == "parts-unordered" || fault == "parts-prefix-policy" {
         // A preview asks about each of 12,000 objects. On a busy machine, not all
         // of as many connections would be made in time.
-        socket.set_nodelay(true).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
+        // Setting these can fail on macOS once the client has gone.
+        let _ = socket.set_nodelay(true);
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(60)));
         serve_unordered_parts(&mut socket, method, first, &probes, fault);
         while let Some((text, headers)) = next_request(&mut socket, &requests) {
             let first = text.lines().next().unwrap();
