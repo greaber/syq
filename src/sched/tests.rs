@@ -1357,6 +1357,34 @@ fn anyone_can_take_what_a_slow_read_did_not_get_to() {
 }
 
 #[test]
+fn waiting_workers_get_what_a_slow_read_did_not_get_to() {
+    let sched = Arc::new(Sched::new(64, 128));
+    sched.scan_done();
+    let (files, batch) = claimed_group(&sched, 4);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiting = [(); 2].map(|()| {
+        let (sched, tx) = (sched.clone(), tx.clone());
+        std::thread::spawn(move || tx.send(sched.next()).unwrap())
+    });
+    while sched.inner.lock().unwrap().waiting_workers < waiting.len() {
+        std::thread::yield_now();
+    }
+    sched.return_unread(&batch, 2..4);
+    let mut taken = waiting.map(|worker| {
+        let item = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        item
+    });
+    taken.sort_by_key(|item| match item {
+        Item::File(file) => *file,
+        _ => panic!("not a file"),
+    });
+    for (item, &file) in taken.iter().zip(&files[2..]) {
+        assert!(matches!(item, Item::File(taken) if *taken == file));
+    }
+}
+
+#[test]
 fn slow_reads_are_only_known_for_complete_plans_read_in_portions() {
     let started = Instant::now();
     for (read, slow) in [(SLOW_PORTION_FILES, true), (SLOW_PORTION_FILES + 1, false)] {

@@ -455,6 +455,34 @@ fn a_first_copy_leaves_a_count_that_does_not_help() {
 }
 
 #[test]
+fn a_failed_first_trial_ends_soon() {
+    let crowded = Spec {
+        read_us: 20_000,
+        read_slots: 32,
+        contention_pct: 60,
+        ..first_copy(4000)
+    };
+    // The trial with 2 follows a failed one with 8. It is much slower than 4
+    // workers, which take a quarter of a second for a file. With 8, one takes
+    // twice as long.
+    let few = Spec {
+        read_us: 250_000,
+        read_slots: 4,
+        contention_pct: 25,
+        ..first_copy(500)
+    };
+    for (spec, workers, most) in [(crowded, 64, 0.2), (few, 2, 2.)] {
+        let path = run(&spec, 1, 0, 256, None).path;
+        let time: u64 = path
+            .windows(2)
+            .filter(|pair| pair[0].1 == workers)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .sum();
+        assert!(0 < time && time as f64 / 1e6 < most, "{time}: {path:?}");
+    }
+}
+
+#[test]
 fn a_first_copy_recovers_when_storage_misled_its_first_search() {
     let lasts = |spec: &Spec| run(spec, 1, 0, 256, None).elapsed_us as f64 / 1e6;
     let paused = Spec {

@@ -2202,7 +2202,8 @@ fn first_files_score_a_count_once_they_tell_enough() {
     let rate = |files_per_second: f64| files_per_second * (1000.0 + credit);
     let mut first = FirstFiles::new(start, delivered(0));
     assert_eq!(first.work_left(), 0);
-    // Two files for each worker, and at least 32.
+    // Two files for each worker, and at least 32, but not in a single burst.
+    assert!(first.score(after(0.04), delivered(999), 50, None).is_none());
     assert!(first.score(after(0.5), delivered(31), 4, None).is_none());
     assert!(first.score(after(0.5), delivered(99), 50, None).is_none());
     let score = first.score(after(0.5), delivered(100), 50, None).unwrap();

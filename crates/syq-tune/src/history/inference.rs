@@ -1591,6 +1591,30 @@ mod tests {
     }
 
     #[test]
+    fn a_long_comparison_does_not_hide_what_short_scores_showed() {
+        let short = |workers, rate| {
+            let mut event = observation(workers, rate, true);
+            event["data"]["seconds"] = json!(0.05);
+            event["data"]["complete"] = json!(true);
+            event
+        };
+        // Every doubling helped. Then the copy went on for longer, and still
+        // more workers did no better.
+        let mut events = vec![
+            context(),
+            short(32, 100.),
+            short(64, 130.),
+            short(128, 170.),
+        ];
+        events.extend(
+            [128, 170]
+                .map(|n| [(); 4].map(|()| observation(n, 170., true)))
+                .concat(),
+        );
+        assert_eq!(infer_run(&events).map(|(workers, _)| workers), Some(128));
+    }
+
+    #[test]
     fn old_summaries_remain_inspectable_without_startup_backfill() {
         let temp = crate::test_support::tempdir().unwrap();
         let path = temp.path().join("history.sqlite");
