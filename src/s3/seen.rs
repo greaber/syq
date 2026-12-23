@@ -20,6 +20,7 @@
 //! The records are a cache. Without them, or when they cannot be read or
 //! written, a copy asks about each object as it otherwise would.
 use super::client::{Metadata, Object, ObjectKind};
+use super::listing::engine::split::Expected;
 use super::state;
 use crate::hashing::HashAlgorithm;
 use crate::rooted::{RelativePath, Root};
@@ -51,6 +52,8 @@ pub(super) const FEW: usize = 12;
 /// The largest file whose contents are compared with an ETag. Hashing it takes
 /// less time than a request about it takes this machine and the service.
 const COMPARED: u64 = 256 << 10;
+/// Prefixes to note the places of the objects under, at the most.
+const PLACES: usize = 16;
 const MAGIC: &[u8; 16] = b"syq s3 seen v2\n\0";
 const RECORD: usize = 96;
 
@@ -266,15 +269,14 @@ impl Place {
             .split_last_chunk::<32>()
             .context("incomplete record")?;
         ensure!(
-            body.starts_with(MAGIC)
-                && (body.len() - MAGIC.len()).is_multiple_of(RECORD)
-                && self.hasher().update(body).finalize().as_bytes() == check,
+            body.starts_with(MAGIC) && self.hasher().update(body).finalize().as_bytes() == check,
             "damaged record"
         );
         bytes.truncate(bytes.len() - 32);
         Ok(bytes)
     }
-    fn write(&self, records: impl Iterator<Item = Record>) -> Result<()> {
+    fn write(&self, places: &[Expected], records: impl Iterator<Item = Record>) -> Result<()> {
+        let places = serde_json::to_vec(places)?;
         let root = state::private_directory(&self.directory)?;
         // Another copy may be saving at the same time. The last one counts.
         let mut random = [0; 8];
@@ -285,8 +287,14 @@ impl Place {
         let written = (|| {
             let mut hash = self.hasher();
             let mut out = std::io::BufWriter::with_capacity(1 << 16, &file);
-            hash.update(MAGIC);
-            out.write_all(MAGIC)?;
+            for part in [
+                &MAGIC[..],
+                &u32::try_from(places.len())?.to_le_bytes(),
+                &places,
+            ] {
+                hash.update(part);
+                out.write_all(part)?;
+            }
             for record in records {
                 let record = record.encode();
                 hash.update(&record);
@@ -329,12 +337,27 @@ fn age(found: &std::fs::Metadata) -> u16 {
     })
 }
 
+/// Where the records start in what [`Place::read`] gives, and what is noted
+/// before them.
+fn places(bytes: &[u8]) -> Option<(usize, Vec<Expected>)> {
+    let rest = bytes.get(MAGIC.len()..)?;
+    let (length, rest) = rest.split_first_chunk()?;
+    let length = u32::from_le_bytes(*length) as usize;
+    let places = serde_json::from_slice(rest.get(..length)?).ok()?;
+    Some((bytes.len() - rest.len() + length, places))
+}
+
 /// The records of one prefix.
 pub(super) struct Seen {
     place: Option<Place>,
-    /// [`MAGIC`] and the encoded records, in the order of their keys'
-    /// hashes, or nothing.
+    /// [`MAGIC`], the length of [`Self::places`] and these as JSON, and the
+    /// encoded records, in the order of their keys' hashes. Or nothing.
     old: Vec<u8>,
+    /// Where the records start in `old`.
+    start: usize,
+    /// Where earlier listings found the objects under each prefix listed.
+    places: Vec<Expected>,
+    found: Mutex<Vec<Expected>>,
     /// What listings have shown of the object of each record: nothing,
     /// [`SAME`] or [`CHANGED`].
     current: Box<[AtomicU8]>,
@@ -398,20 +421,20 @@ impl Seen {
             }
             _ => Vec::new(),
         };
+        let (start, places) = places(&old).unwrap_or((old.len(), Vec::new()));
         Self {
-            current: (0..old.len().saturating_sub(MAGIC.len()) / RECORD)
+            current: (0..(old.len() - start) / RECORD)
                 .map(|_| AtomicU8::new(0))
                 .collect(),
             place,
             old,
+            start,
+            places,
+            found: Mutex::default(),
             learned: Mutex::default(),
             unknown: Mutex::default(),
             compares: AtomicBool::new(false),
         }
-    }
-    /// How many objects are remembered.
-    pub fn known(&self) -> usize {
-        self.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -420,7 +443,7 @@ impl Seen {
         self.current.len()
     }
     fn at(&self, index: usize) -> &[u8] {
-        &self.old[MAGIC.len() + index * RECORD..][..RECORD]
+        &self.old[self.start + index * RECORD..][..RECORD]
     }
     /// The position of the record about `key`.
     fn find(&self, key: &str) -> Option<usize> {
@@ -440,6 +463,15 @@ impl Seen {
             }
         }
         None
+    }
+    /// Where the last listing found the objects under `prefix`.
+    pub fn expected(&self, prefix: &str) -> Option<Expected> {
+        let mut places = self.places.iter();
+        places.find(|place| place.prefix() == prefix).cloned()
+    }
+    /// Note where a listing found the objects under `prefix`.
+    pub fn found(&self, places: Option<Expected>) {
+        self.found.lock().unwrap().extend(places);
     }
     /// The object last seen at `key` ([`Record::object`]). With `metadata`,
     /// only if a listing can show that its metadata is still the same too.
@@ -556,9 +588,19 @@ impl Seen {
         let used = |index: usize| self.current[index].load(Relaxed) == SAME;
         let fading = (0..self.len())
             .any(|index| used(index) && Record::decode(self.at(index)).fading(today));
+        // A copy that names many directories lists each a page at a time.
+        let mut found = std::mem::take(&mut *self.found.lock().unwrap());
+        let known = |place: &Expected| self.places.iter().any(|old| old.agrees(place));
+        let moved = !found.iter().all(known);
+        for place in &self.places {
+            if found.iter().all(|new| new.prefix() != place.prefix()) {
+                found.push(place.clone());
+            }
+        }
+        found.truncate(PLACES);
         // A copy this small asks about each object anyway.
         let few = self.is_empty() && learned.len() < FEW;
-        let nothing = few || (learned.is_empty() && !fading);
+        let nothing = few || (learned.is_empty() && !fading && !moved);
         let Some(place) = self.place.as_ref().filter(|_| !nothing) else {
             return;
         };
@@ -592,7 +634,7 @@ impl Seen {
                 }
             }
         });
-        if place.write(merged).is_ok() {
+        if place.write(&found, merged).is_ok() {
             place.expire();
         }
     }

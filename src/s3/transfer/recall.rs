@@ -15,7 +15,7 @@ use super::super::{
     client::Metadata,
     listing::{
         self,
-        engine::{split::Expected, Page, Store},
+        engine::{Page, Store},
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
@@ -49,10 +49,6 @@ const ROOM: usize = 20;
 /// The part of a page's keys that must be expected ones for the page after it
 /// to be worth waiting for: one in so many. The copy starts only when these pages have been read.
 const DENSE: usize = 8;
-/// Objects that are worth listing in several places at once.
-const MANY: usize = 500;
-/// How far to follow directories that hold a single one.
-const LEVELS: usize = 4;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -116,11 +112,11 @@ impl Engine {
             return Ok(false);
         }
         // Of a changed file, that its object is still there tells as much.
+        let find = |key: &str, metadata| seen.object(key, metadata);
         let mut keys: Vec<&str> = plan
             .iter()
             .filter(|source| {
-                let metadata = self.matches_metadata(source.metadata);
-                seen.object(&source.key, metadata).is_some()
+                self.upload_matches(source, find) || self.compared_upload(source, find).is_some()
             })
             .map(|source| source.key.as_str())
             .collect();
@@ -199,20 +195,33 @@ impl Engine {
         fixed.into_iter().chain(most).min()
     }
     /// The object that a listing has just shown at `source`'s key, if what is
-    /// remembered of it tells whether the file replaces it: they differ in
-    /// kind or size, or its hash can be compared. An object that only needs
-    /// other metadata is asked for, since changing it takes all it has.
+    /// remembered of it tells whether the file replaces it.
     pub(super) fn remembered_upload(&self, source: &Source) -> Option<Object> {
+        let seen = self.seen.get()?;
+        self.compared_upload(source, |key, metadata| seen.current(key, metadata))
+    }
+    /// The object that `find` gives for `source`, if it differs in size or its
+    /// hash can be compared. One that only needs other metadata is asked for,
+    /// since changing that takes all it has.
+    fn compared_upload(
+        &self,
+        source: &Source,
+        find: impl Fn(&str, bool) -> Option<Object>,
+    ) -> Option<Object> {
+        if source.kind() == ObjectKind::Dir || source.expected_hash.is_some() {
+            return None;
+        }
         let metadata = self.matches_metadata(source.metadata);
-        let object = self.seen.get()?.current(&source.key, metadata)?;
+        let object = find(&source.key, metadata)?;
         let size = source.object_size();
-        let differs = object.kind() != source.kind() || object.size != size;
+        if object.size != size {
+            return Some(object);
+        }
+        if metadata {
+            return None;
+        }
         let hashed = object.metadata.as_ref().is_some_and(|m| m.hash.is_some());
-        let settles = source.kind() != ObjectKind::Dir
-            && source.expected_hash.is_none()
-            && !self.upload_contents_match(source, size, &object)
-            && (differs || (hashed && !metadata));
-        settles.then_some(object)
+        (hashed && !self.upload_contents_match(source, size, &object)).then_some(object)
     }
     /// Whether `source` has the contents of the object that a listing shows at
     /// its key, though nothing is remembered of that object. A copy that only
@@ -220,18 +229,27 @@ impl Engine {
     pub(super) fn listed_upload(&self, source: &Source) -> Option<Outcome> {
         let seen = self.seen.get()?;
         let listed = seen.unknown(&source.key)?;
-        let compares = source.kind() == ObjectKind::File
-            && source.object_size() == listed.size
+        let compares = source.object_size() == listed.size
             && source.expected_hash.is_none()
             && !self.matches_metadata(source.metadata);
-        if !compares || !has_contents(&source.open().ok()?, &listed)? {
+        if !compares {
             return None;
         }
+        let basis = match source.kind() {
+            ObjectKind::File if has_contents(&source.open().ok()?, &listed)? => MatchBasis::Hash,
+            // An empty object with a directory's name is its marker, whatever
+            // is stored with it.
+            ObjectKind::Dir if listed.size == 0 => {
+                source.bytes().ok()?;
+                MatchBasis::quick(ObjectKind::Dir, self.args.copy_policy.compare)
+            }
+            _ => return None,
+        };
         seen.matched(&source.key, listed, &source.metadata(None));
         self.progress
             .bytes_unchanged
             .fetch_add(listed.size, Relaxed);
-        Some(Outcome::Matched(MatchBasis::Hash))
+        Some(Outcome::Matched(basis))
     }
     /// The same for a download to the file at `path`.
     pub(super) fn listed_download(
@@ -345,89 +363,18 @@ impl Engine {
             });
         }
     }
-    /// Whether an earlier copy found objects under what this download names, so
-    /// that it lists there before it knows that no object has that name.
-    pub(super) fn expects_directory(
-        &self,
-        locations: &[Location],
-        path: &str,
-        destination: Option<&Root>,
-    ) -> bool {
-        let here = || {
-            let path = RelativePath::new(path.as_bytes()).ok()?;
-            destination?.metadata_optional(&path).ok()?
-        };
+    /// Whether an earlier copy found objects under what this download names, or
+    /// left files here, so that it lists there before it knows that no object
+    /// has that name.
+    pub(super) fn expects_directory(&self, locations: &[Location], here: bool) -> bool {
         locations.len() == 1
             && self.tuning.request_limit() > 1
-            && self.seen.get().is_some_and(|seen| {
-                !seen.is_empty() || !path.is_empty() && here().is_some_and(|m| m.is_dir())
-            })
+            && self.seen.get().is_some_and(|seen| here || !seen.is_empty())
     }
-    /// Where the objects under `prefix` probably are, going by what is at
-    /// `path`, where an earlier download put them.
-    pub(super) fn expected_objects(
-        &self,
-        prefix: &str,
-        path: &str,
-        destination: Option<&Root>,
-    ) -> Option<Expected> {
-        let (root, seen) = (destination?, self.seen.get()?);
-        let place = RelativePath::new(path.as_bytes()).ok()?;
-        if root.metadata_optional(&place).ok()?.is_none() {
-            return None;
-        }
-        if !self.matches_metadata(None) {
+    /// Keep what listings show of objects to compare with the files here.
+    pub(super) fn compare_downloads(&self) {
+        if let Some(seen) = self.seen.get().filter(|_| !self.matches_metadata(None)) {
             seen.compare();
-        }
-        let known = seen.known();
-        if self.tuning.request_limit() < LEVELS + 2 {
-            return None;
-        }
-        let mut levels = vec![prefix.to_owned()];
-        let mut path = path.to_owned();
-        loop {
-            let names = root.read_directory(&RelativePath::new(path.as_bytes()).ok()?);
-            let mut children = Vec::new();
-            // A page has to name them all.
-            for name in names.ok().filter(|names| names.len() <= PAGE)? {
-                let below = local::join(&path, std::str::from_utf8(&name).ok()?);
-                let found = root.metadata_optional(&RelativePath::new(below.as_bytes()).ok()?);
-                if found.ok()?.is_some_and(|found| found.is_dir()) {
-                    children.push((below, String::from_utf8(name).ok()?));
-                }
-            }
-            let level = levels.last()?;
-            match &mut children[..] {
-                [] => return None,
-                [(below, name)] => {
-                    if levels.len() == LEVELS {
-                        return None;
-                    }
-                    path = std::mem::take(below);
-                    levels.push(format!("{level}{name}/"));
-                }
-                _ => {
-                    // A few of them show about how much is here.
-                    let few = children.iter().step_by(children.len().div_ceil(8));
-                    let counts = few.filter_map(|(below, _)| {
-                        let below = RelativePath::new(below.as_bytes()).ok()?;
-                        Some(root.read_directory(&below).ok()?.len())
-                    });
-                    let counts: Vec<_> = counts.collect();
-                    let here = counts.iter().sum::<usize>() * children.len() / counts.len().max(1);
-                    let keys = known.max(here);
-                    if keys < MANY {
-                        return None;
-                    }
-                    let child = |(_, name)| format!("{level}{name}/");
-                    let children = children.into_iter().map(child).collect();
-                    return Some(Expected {
-                        levels,
-                        children,
-                        keys,
-                    });
-                }
-            }
         }
     }
     /// The listed object of `job`, from what is remembered about it, if the
@@ -507,6 +454,15 @@ fn in_memory(file: &File, size: usize) -> bool {
         libc::munmap(start, size);
         status == 0 && resident.iter().all(|page| page & 1 != 0)
     }
+}
+
+/// Whether there are files in the directory at `path`.
+pub(super) fn holds_files(destination: Option<&Root>, path: &str) -> bool {
+    let empty = |root: &Root| {
+        let directory = root.open_directory(&RelativePath::new(path.as_bytes())?)?;
+        root.open_directory_is_empty(&directory)
+    };
+    destination.is_some_and(|root| empty(root).is_ok_and(|empty| !empty))
 }
 
 /// Pages of at most so many keys.

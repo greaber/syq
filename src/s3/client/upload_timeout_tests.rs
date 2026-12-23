@@ -294,11 +294,7 @@ async fn different_timeout_policies_share_one_hyper_connection_pool() {
         }
     }));
 
-    let raw = aws_smithy_http_client::Builder::new()
-        .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-            aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-        ))
-        .build_with_resolver(super::super::dns::CoalescingDns::default());
+    let raw = crate::s3::client::http_client();
     let transport = super::super::cancel::client(raw, Arc::default());
     let client = Client::from_conf(
         aws_sdk_s3::config::Builder::new()

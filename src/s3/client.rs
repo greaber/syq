@@ -1,14 +1,21 @@
 mod region;
+mod transport;
 
-use super::{Header, Options};
+use super::{listing::engine::split::Expected, Header, Options};
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
     Client,
 };
+use aws_smithy_http_client::{
+    proxy::ProxyConfig,
+    tls::{self, rustls_provider::CryptoMode, TlsContext, TrustStore},
+    ConnectorBuilder,
+};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
+        http::{http_client_fn, HttpClient, SharedHttpClient},
         interceptors::{
             context::{
                 BeforeDeserializationInterceptorContextRef,
@@ -24,6 +31,7 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
+pub(super) use transport::http_client;
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -636,7 +644,8 @@ async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
     if !options.ambient() {
         return isolated_config(options).await;
     }
-    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    let mut loader =
+        aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(sdk_http_client());
     if let Some(profile) = &options.profile {
         loader = loader.profile_name(profile);
     }
@@ -649,6 +658,30 @@ async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
     Ok(loader.load().await)
 }
 
+/// The SDK's own client, for services that hand out credentials or name the
+/// region. Unlike the one for S3, it follows the proxy settings in the
+/// environment. It is made once it is needed, with the same certificates, since
+/// some systems take long to load them.
+fn sdk_http_client() -> SharedHttpClient {
+    static CLIENT: std::sync::LazyLock<SharedHttpClient> = std::sync::LazyLock::new(|| {
+        let trusted = TrustStore::empty().with_pem_certificate(crate::tls::pem());
+        let context = TlsContext::builder().with_trust_store(trusted).build();
+        let context = context.expect("nothing else is set");
+        aws_smithy_http_client::Builder::new().build_with_connector_fn(
+            move |settings, components| {
+                let mut connector = ConnectorBuilder::default()
+                    .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+                    .tls_context(context.clone())
+                    .proxy_config(ProxyConfig::from_env());
+                connector.set_connector_settings(settings.cloned());
+                connector.set_sleep_impl(components.and_then(|components| components.sleep_impl()));
+                connector.build()
+            },
+        )
+    });
+    http_client_fn(|settings, components| CLIENT.http_connector(settings, components))
+}
+
 /// A prefix other than `s3` uses only its own settings: its access keys or
 /// its profile, and its region, or the profile's. Nothing comes from the AWS
 /// environment variables or the default profile, so that one service's
@@ -659,9 +692,12 @@ async fn isolated_config(options: &Options) -> Result<aws_types::SdkConfig> {
         (Some(credentials), _) => Some(credentials.provider()),
         (None, Some(profile)) => {
             check_isolated_profile(&options.prefix, profile).await?;
+            let provider = aws_config::provider_config::ProviderConfig::default()
+                .with_http_client(sdk_http_client());
             Some(
                 aws_credential_types::provider::SharedCredentialsProvider::new(
                     aws_config::profile::ProfileFileCredentialsProvider::builder()
+                        .configure(&provider)
                         .profile_name(profile)
                         .build(),
                 ),
@@ -736,13 +772,8 @@ async fn connect_with(
     outage: Option<std::sync::Arc<super::outage::Outage>>,
     fixed_region: bool,
 ) -> Result<Connection> {
-    let transport = aws_smithy_http_client::Builder::new()
-        .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-            aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-        ))
-        .build_with_resolver(super::dns::CoalescingDns::default());
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = super::cancel::client(transport, uploads);
+    let transport = super::cancel::client(http_client(), uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,
@@ -1495,6 +1526,13 @@ impl ListingObjects {
             Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
+    /// Where these objects are, once sorted.
+    fn places(&self, prefix: &str) -> Option<Expected> {
+        match self {
+            Self::Plain(objects) => Expected::new(prefix, objects.len(), |at| &objects[at].0),
+            Self::Timed(objects) => Expected::new(prefix, objects.len(), |at| &objects[at].0),
+        }
+    }
 }
 impl Listing {
     pub fn into_objects(self) -> Vec<(String, u64)> {
@@ -1576,10 +1614,11 @@ pub(super) struct ListOptions<'a> {
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The first recursive page of this prefix, read ahead of its turn.
     pub first: Option<super::listing::engine::Page>,
-    /// Told of each listed object.
+    /// Told of each listed object, and tells where a listing found them.
     pub seen: Option<&'a super::seen::Seen>,
-    /// Where the objects are expected to be.
-    pub expected: Option<super::listing::engine::split::Expected>,
+    /// Whether the prefix probably holds several directories, as when an
+    /// earlier copy made one here.
+    pub again: bool,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1606,7 +1645,7 @@ pub(super) async fn list_limited(
         slots,
         first,
         seen,
-        mut expected,
+        again,
     } = options;
     use super::listing::{
         self,
@@ -1666,6 +1705,12 @@ pub(super) async fn list_limited(
                 })
         }
     }
+    // A copy that filters does not list everything.
+    let places = seen.filter(|_| matcher.is_none());
+    let mut expected = places
+        .filter(|_| first.is_none())
+        .and_then(|seen| seen.expected(prefix));
+    let mut ahead = again && matcher.is_none() && first.is_none() && expected.is_none();
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
@@ -1694,23 +1739,46 @@ pub(super) async fn list_limited(
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times);
-        // Whatever goes wrong with this shortcut, the listing below reports
-        // or gets around.
-        if let Some(expected) = expected.take().filter(|_| matcher.is_none()) {
-            let found = engine::split::list_expected(&store, expected, concurrency).await;
-            if let Ok(Some(found)) = found {
-                for entry in found {
-                    if let Some(seen) = seen {
-                        seen.listed(&entry);
-                    }
-                    objects.push(entry.key, entry.size, entry.last_modified);
+        if expected.is_some() || ahead {
+            let mut emit = |entry: engine::Entry| {
+                if let Some(seen) = seen {
+                    seen.listed(&entry);
                 }
-                return Ok(Listing {
-                    found: !objects.is_empty(),
-                    objects,
-                    excluded: 0,
-                });
+                objects.push(entry.key, entry.size, entry.last_modified);
+                Ok(())
+            };
+            let concurrency = concurrency.min(LISTING_REQUESTS);
+            let listed = match expected.take() {
+                Some(expected) => {
+                    engine::split::list_expected(&store, &expected, concurrency, &mut emit)
+                        .await
+                        .map(|()| None)
+                }
+                None => {
+                    ahead = false;
+                    engine::split::list_ahead(&store, prefix, concurrency, &mut emit).await
+                }
+            };
+            match listed {
+                Ok(Some(page)) => *store.first.lock().unwrap() = Some(page),
+                Ok(None) => {
+                    objects.sort();
+                    if let Some(seen) = places {
+                        seen.found(objects.places(prefix));
+                    }
+                    return Ok(Listing {
+                        found: !objects.is_empty(),
+                        objects,
+                        excluded: 0,
+                    });
+                }
+                Err(error) if denied(&error) => fallback = store.discovery_denied.load(Relaxed),
+                Err(error) if error.is::<engine::split::Misplaced>() => {
+                    store.discovery_denied.store(false, Relaxed);
+                }
+                Err(error) => return Err(error),
             }
+            objects = ListingObjects::new(retain_times);
         }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
@@ -1755,6 +1823,9 @@ pub(super) async fn list_limited(
                 // Keep planning and claim order independent of the order in
                 // which concurrent subtrees complete.
                 objects.sort();
+                if let Some(seen) = places {
+                    seen.found(objects.places(prefix));
+                }
                 return Ok(Listing {
                     found: !objects.is_empty() || excluded > 0,
                     objects,
