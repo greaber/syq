@@ -2799,12 +2799,9 @@ impl Worker {
     }
 
     fn snapshot_link(&self, job: &WorkerJob) -> SnapshotLink {
-        // As in `publication_checks`: a source file this copy writes named
-        // as one of this file's partials is not an earlier copy's.
         let path = job.dst();
         SnapshotLink {
-            remove_partials: (!self.writes_partial_named_payload_for(&path))
-                .then(|| partials_beside(job)),
+            remove_partials: self.removes_partials_of(&path),
             path,
         }
     }
@@ -4477,9 +4474,17 @@ impl Worker {
         }
     }
 
+    /// Whether the receiver may remove files named as partials of the file at
+    /// `dst` once it is published: not where one can be a source of this copy,
+    /// or a source file it writes there.
+    pub(super) fn removes_partials_of(&self, dst: &[u8]) -> bool {
+        !self.progress.partials_may_be_sources.load(Relaxed)
+            && !self.writes_partial_named_payload_for(dst)
+    }
+
     /// Whether this copy writes a source file named as a partial of the
     /// file at `dst`, beside it.
-    pub(super) fn writes_partial_named_payload_for(&self, dst: &[u8]) -> bool {
+    fn writes_partial_named_payload_for(&self, dst: &[u8]) -> bool {
         let payload = self
             .progress
             .partial_named_payload
@@ -4522,7 +4527,7 @@ impl Worker {
                 job.scanned
             },
             condition: job.target_condition,
-            earlier_partials: earlier_partials.then(|| partials_beside(job)),
+            earlier_partials,
         }
     }
 
@@ -5038,12 +5043,6 @@ const UNUSED: SnapshotReply = SnapshotReply::Unused { partials: false };
 
 /// Where snapshot directories hold `job`'s file: its path in the copy's
 /// destination, or, for a file copied to an exact name, that name.
-fn partials_beside(job: &WorkerJob) -> PartialsBeside {
-    PartialsBeside {
-        source: (job.entry.dev, job.entry.ino),
-    }
-}
-
 fn snapshot_lookup(job: &WorkerJob) -> PathBytes {
     if job.rel_bytes().is_empty() {
         let dst = job.dst();

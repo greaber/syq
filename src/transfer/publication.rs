@@ -175,9 +175,7 @@ impl Worker {
             let jobs = self.sched.jobs.lock().unwrap();
             (jobs.snapshot(idx), jobs.has_earlier_partials(idx))
         };
-        // A source file this copy writes beside it, named as one of its
-        // partials, is not an earlier copy's: the receiver then removes none.
-        if earlier_partials && self.writes_partial_named_payload_for(&job.dst()) {
+        if earlier_partials && !self.removes_partials_of(&job.dst()) {
             earlier_partials = false;
         }
         if job.done().load(Relaxed) != job.entry.size {

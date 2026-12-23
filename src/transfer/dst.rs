@@ -152,9 +152,7 @@ fn copy(sim: &mut Sim) {
                 flags: flags::TIMES,
                 scanned: ScannedDestination::Absent,
                 condition: TargetCondition::Any,
-                earlier_partials: prepared
-                    .has_candidates
-                    .then_some(crate::proto::PartialsBeside { source: (0, 0) }),
+                earlier_partials: prepared.has_candidates,
             });
             assert!(
                 matches!(

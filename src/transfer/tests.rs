@@ -12,7 +12,7 @@ fn command_hints_only_supply_exact_operands() {
         let error = named_symlink_sources_error(&[name], 1).to_string();
         assert!(error.contains("name it with --src-non-dir"), "{error}");
         assert!(!error.chars().any(crate::output::terminal_control));
-        let notice = earlier_partials_notice(1, &Endpoint::local(), false, name);
+        let notice = earlier_partials_notice(1, false, &Endpoint::local(), false, name);
         assert!(notice.ends_with("with syq clean-partials"), "{notice}");
     }
     let name = "O'Brien {a,b}!";
@@ -33,7 +33,7 @@ fn command_hints_only_supply_exact_operands() {
         Some(2222),
         vec!["ssh".into()],
     ));
-    let notice = earlier_partials_notice(2, &remote, false, b"-backup's dir");
+    let notice = earlier_partials_notice(2, false, &remote, false, b"-backup's dir");
     let command = notice.split_once(" with: ").unwrap().1;
     assert!(command.contains("'alice@[fe80::1%eth0]:2222'"), "{command}");
     assert_eq!(
@@ -47,7 +47,7 @@ fn command_hints_only_supply_exact_operands() {
             "-backup's dir"
         ]
     );
-    assert!(earlier_partials_notice(2, &remote, true, b"tree").ends_with("with syq clean-partials"));
+    assert!(earlier_partials_notice(2, false, &remote, true, b"tree").ends_with("with syq clean-partials"));
 }
 
 #[test]
