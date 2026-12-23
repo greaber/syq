@@ -408,7 +408,7 @@ fn filesystem_hint(file: &File) -> Option<FilesystemHint> {
     #[cfg(target_os = "macos")]
     let (kind, network) = (
         String::from_utf8_lossy(file_system.kind()).into_owned(),
-        false,
+        file_system.is_network(),
     );
     let mut hasher = blake3::Hasher::new();
     hasher.update(kind.as_bytes());
@@ -1284,6 +1284,78 @@ impl FsOps {
         Ok((anchor, created))
     }
 
+    /// `PrepareDestination`: the steps a sender would otherwise request one
+    /// after another, up to the first whose outcome it has to decide on.
+    fn prepare_destination(
+        &mut self,
+        root: &PathBytes,
+        directory: &PathBytes,
+        symlink_policy: OperatorSymlinkPolicy,
+        require_search: bool,
+    ) -> Result<PreparedDestination> {
+        // Later requests name paths beneath the destination, not the
+        // operator's path that this looks up.
+        if self.destination_root.is_some() {
+            bail!("this connection already has a destination");
+        }
+        let entry = self
+            .prune_lookup(std::slice::from_ref(root))?
+            .pop()
+            .flatten();
+        let selected = self
+            .select_destination(
+                entry.as_ref(),
+                root == directory,
+                directory,
+                symlink_policy,
+                require_search,
+            )
+            .unwrap_or(None);
+        if selected.is_none() {
+            self.operator_selection = None;
+        }
+        Ok(PreparedDestination { entry, selected })
+    }
+
+    /// The directory a copy to a root found as `entry` writes into, or None
+    /// if that is for the sender to decide.
+    fn select_destination(
+        &mut self,
+        entry: Option<&Entry>,
+        root_is_directory: bool,
+        directory: &PathBytes,
+        symlink_policy: OperatorSymlinkPolicy,
+        require_search: bool,
+    ) -> Result<Option<SelectedDestination>> {
+        let existing_directory = entry.filter(|entry| entry.kind == Kind::Dir);
+        if root_is_directory && entry.is_some() && existing_directory.is_none() {
+            return Ok(None);
+        }
+        let selection = self.check_operator_directory(
+            directory,
+            entry.is_none(),
+            symlink_policy,
+            require_search,
+        )?;
+        let identity = selection.as_ref().map(|anchor| (anchor.dev, anchor.ino));
+        if root_is_directory && identity != entry.map(|entry| (entry.dev, entry.ino)) {
+            // It appeared, vanished or was replaced since the lookup.
+            return Ok(None);
+        }
+        let filesystem = (entry.is_none() || root_is_directory)
+            .then(|| self.destination_filesystem_info(entry.is_some(), None).ok());
+        // Beneath an exact placement's parent, the sender still inspects an
+        // existing directory before anything is registered.
+        let ticket = (identity.is_some() && (root_is_directory || existing_directory.is_none()))
+            .then(|| self.anchor_destination(identity, directory))
+            .transpose()?;
+        Ok(Some(SelectedDestination {
+            selection,
+            filesystem,
+            ticket,
+        }))
+    }
+
     fn anchor_destination(
         &mut self,
         expected: Option<(u64, u64)>,
@@ -1495,12 +1567,39 @@ impl FsOps {
             let directory = self.descriptor_session.acquire(&ticket)?;
             self.install_destination(directory, &request.request_prefix)?;
         }
+        let offered =
+            self.answer_small_offer(request, anchor.clone(), destinations, permitted, unchanged);
+        match offered {
+            // The session now holds the destination, which a plain error
+            // would not tell the sender. A restricted one is as it was.
+            Err(error) if !restricted => Ok(Response::SmallFilesCopied(SmallCopyResponse {
+                anchor,
+                outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
+            })),
+            offered => offered,
+        }
+    }
 
+    /// Say which offered files are needed, or publish them at once if their
+    /// contents came with the offer or none is needed.
+    fn answer_small_offer(
+        &mut self,
+        request: &SmallCopyRequest,
+        anchor: DirectoryAnchor,
+        destinations: Vec<Option<RootMetadata>>,
+        permitted: Vec<bool>,
+        mut unchanged: Vec<bool>,
+    ) -> Result<Response> {
+        #[cfg(debug_assertions)]
+        test_race_barrier(
+            "SYQ_TEST_SMALL_OFFER_READY_FILE",
+            "SYQ_TEST_SMALL_OFFER_CONTINUE_FILE",
+            "small-offer-ready",
+        )?;
         // An unchanged file whose metadata the receiver cannot change in
         // place is replaced from its payload, as a changed file is, and
         // only that file. The check reads the file itself, through a
         // descriptor: its own filesystem, its owner and its names.
-        let mut unchanged = unchanged;
         let mut replace = vec![false; request.files.len()];
         for (i, file) in request.files.iter().enumerate() {
             let Some(stat) = destinations[i]
@@ -1540,8 +1639,14 @@ impl FsOps {
             .iter()
             .map(|unchanged| !unchanged)
             .collect::<Vec<_>>();
+        // Only the offer itself is kept: the contents that came with it are
+        // used right away.
+        let offer = SmallCopyRequest {
+            payloads: Vec::new(),
+            ..request.clone()
+        };
         self.prepared_small_copy = Some(PreparedSmallCopy {
-            request: request.clone(),
+            request: offer,
             anchor,
             root: self.destination_root.as_ref().unwrap().clone(),
             destinations,
@@ -1549,11 +1654,19 @@ impl FsOps {
             unchanged,
             replace,
         });
-        if needed.iter().any(|needed| *needed) {
-            Ok(Response::SmallFilesPrepared(needed))
-        } else {
+        if !needed.iter().any(|needed| *needed) {
             // An all-rejected/quick-checked batch completes in this first turn.
             self.copy_small_files(&[])
+        } else if request.payloads.is_empty() {
+            Ok(Response::SmallFilesPrepared(needed))
+        } else {
+            let payloads: Vec<_> = request
+                .payloads
+                .iter()
+                .filter(|payload| needed.get(payload.index as usize) == Some(&true))
+                .cloned()
+                .collect();
+            self.copy_small_files(&payloads)
         }
     }
 
@@ -2695,6 +2808,7 @@ impl FsOps {
             | Request::RegisterSourceRoots { .. }
             | Request::CreateOperatorDirectory { .. }
             | Request::AnchorDestination { .. }
+            | Request::PrepareDestination { .. }
             | Request::DestinationFilesystemInfo { .. }
             | Request::TransportStats
             | Request::ReceiverUser
@@ -3756,8 +3870,6 @@ fn lookup_with_parent(
 
 const PAR_THREADS: usize = 32;
 const PAR_MIN: usize = 32;
-/// Largest registered stat request that stays on the calling thread.
-pub(crate) const SERIAL_STAT_LIMIT: usize = PAR_MIN - 1;
 /// Destination entries remembered as on or off a network filesystem before
 /// the record starts over.
 const NETWORK_ENTRIES_MAX: usize = 4096;
