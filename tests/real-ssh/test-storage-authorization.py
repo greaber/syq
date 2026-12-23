@@ -67,9 +67,9 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
         assert '604800 seconds' in description and 'aggregate limits do not apply' in description, description
         run('syq', 'persist', 'receive', 'approve' if allow else 'deny', pending[0]['id'])
         if allow and disconnect:
-            # Data progress proves preparation has finished without parsing a
-            # human diagnostic as the readiness protocol. Check that diagnostic
-            # separately, since it tells the person when disconnection is safe.
+            # The diagnostic tells the person when disconnection is safe. A
+            # download can move data before that. Wait for both, to disconnect
+            # while the copy is running.
             deadline = time.monotonic() + 45
             next_notice = 0
             last = 'no data transferred'
@@ -77,8 +77,9 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                 raw = run('ssh', 'source', 'cat /tmp/syq-storage-authorization/progress')
                 events = [json.loads(line) for line in raw.split('\n')[:-1] if line]
                 completed = max((e['bytes_done'] for e in events if e['type'] == 'progress'), default=0)
-                last = f'{completed} bytes completed; exit status {process.poll()}'
-                if completed > 0:
+                ready = 'storage authorization ready;' in ''.join(errors)
+                last = f'{completed} bytes completed; ready {ready}; exit status {process.poll()}'
+                if completed > 0 and ready:
                     break
                 assert process.poll() is None, (last, ''.join(errors))
                 if time.monotonic() >= next_notice:
@@ -87,7 +88,6 @@ def copy(arguments, *, allow=True, disconnect=True, interrupt=False, ok=None, re
                 time.sleep(.2)
             else:
                 raise AssertionError('authorization preparation deadline: ' + last + ''.join(errors))
-            assert 'storage authorization ready;' in ''.join(errors), ''.join(errors)
             run('syq', 'persist', 'receive', 'off')
             assert process.poll() is None, ('copy ended before disconnection check', process.returncode, ''.join(errors))
         if interrupt:

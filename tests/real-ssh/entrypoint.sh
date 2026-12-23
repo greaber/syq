@@ -90,6 +90,7 @@ runner() {
         LOGNAME=syq \
         PATH=/usr/local/bin:/usr/bin:/bin \
         USER=syq \
+        SYQ_TEST_SSH_SCRIPT=1 \
         /usr/local/libexec/syq-real-ssh-scenarios
 }
 

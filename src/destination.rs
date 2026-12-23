@@ -1899,14 +1899,26 @@ pub(crate) fn serve_background(
                 .arg(format!("{socket}:{}", broker.socket_path().display()))
                 .arg("--")
                 .arg(&spec.endpoint.host)
-                .arg(format!("{} {}", spec.program, shell_words::join(&args)))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .arg(format!("{} {}", spec.program, shell_words::join(&args)));
+            // The network may have changed since the connection before.
+            let connections = crate::ssh_connect::Connections::default();
+            let stopped = || stop.load(Ordering::Acquire);
+            let directory = broker.socket_path().parent();
+            let offered = connections.offer(&command, &[], directory, &stopped);
+            if stopped() {
+                break;
+            }
             // ssh runs in its own process group. Polling or dropping `child`
             // kills that group, including any ProxyCommand helpers, before
             // reaping ssh, so the group id cannot be reused in between.
-            let mut child = crate::process_group::ProcessGroup::spawn(&mut command)
+            let mut child = connections
+                .start(offered, &mut command, &stopped, |command| {
+                    command
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    crate::process_group::ProcessGroup::spawn(command)
+                })
                 .context("start receiving SSH connection")?;
             // A pipe takes this short line at once. If ssh has already
             // exited, the wait below reports why.
