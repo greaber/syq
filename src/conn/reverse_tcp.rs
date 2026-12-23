@@ -83,7 +83,7 @@ impl RemoteSpec {
         role: ConnectionRole,
     ) -> Result<RemoteConn> {
         let (stream, channel, key) = reverse.accept()?;
-        stream.set_nodelay(true)?;
+        set_up_data_connection(&stream)?;
         let label = format!("{} (reverse tcp {})", self.label(), stream.peer_addr()?);
         let transport = Transport {
             records: Some((Some(Cipher::new(&key, 0, 1)), Some(Cipher::new(&key, 0, 2)))),
