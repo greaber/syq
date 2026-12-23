@@ -957,7 +957,13 @@ impl Worker {
             || (!job.compared
                 && (self.compares_first(job, existing)
                     || (self.opts.reuses_blocks()
-                        && job.entry.size > self.compare_group_limits().0)));
+                        && job.entry.size > self.compare_group_limits().0)
+                    // Not compared, it is large enough that an interrupted
+                    // copy can have left a partial to resume. Only the
+                    // per-file path looks for one.
+                    || (self.opts.hardlinks
+                        && job.entry.nlink > 1
+                        && job.entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN)));
         // Publication replaces only the file the scan found under
         // `--only-existing` (`TargetCondition::Matches`), batched or not.
         existing.kind() == Kind::File

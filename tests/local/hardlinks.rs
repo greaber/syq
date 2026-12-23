@@ -1998,3 +1998,38 @@ fn a_representative_replaced_while_its_group_is_compared_ends_the_same_either_wa
         assert_eq!(together.0 == Some(0), !replaced);
     }
 }
+
+#[test]
+fn a_whole_file_update_of_a_hardlinked_file_resumes_its_partial() {
+    let t = Tmp::new();
+    let data = prng(2 << 20, 8);
+    write(&t.path("src/a"), &data);
+    set_mtime(&t.path("src/a"), 1_600_000_000);
+    fs::hard_link(t.path("src/a"), t.path("src/b")).unwrap();
+    write(&t.path("dst/a"), &prng(2 << 20, 9));
+    set_mtime(&t.path("dst/a"), 1_500_000_000);
+    let partial = t.path("dst/.a.syq-tmp.aaaaaaaaaaaaaaaa");
+    write(&partial, &data);
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+    let (src, dst) = (t.s("src/"), format!("host:{}", t.s("dst/")));
+    let args = [
+        "-aH",
+        "-W",
+        "--stats",
+        "--rsync-path",
+        env!("CARGO_BIN_EXE_syq"),
+    ];
+    let output = remote_syq_command(&t, &fake_rsh(&t), &[&args[..], &[&src, &dst]].concat())
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    let stats = String::from_utf8_lossy(&output.stdout);
+    let transferred = stats
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("bytes transferred:"))
+        .expect("bytes transferred");
+    assert_eq!(transferred.trim(), "0", "{stats}");
+    assert!(read(&t.path("dst/a")) == data);
+    assert_eq!(identity(&t.path("dst/a")), identity(&t.path("dst/b")));
+    assert_earlier_partial_removed_where_possible(&partial);
+}
