@@ -501,8 +501,6 @@ impl Engine {
                 let _ = lines.blocking_send(ended);
             })
             .context("start the mapping reader")?;
-        // Before the copy sizes the limit for its first jobs.
-        let lookups = configure_lookups(self.source_requests());
         let (sender, receiver) = mpsc::channel(QUEUE);
         let started = Arc::new(Started::default());
         let mut planner = Planner::new(self.clone(), sender, target.clone())?;
@@ -518,7 +516,7 @@ impl Engine {
             held: None,
         };
         let planned = async {
-            let result = mapping.plan(&mut planner, entries, lookups).await;
+            let result = mapping.plan(&mut planner, entries).await;
             // After a failed plan, the jobs still queued do not begin.
             let begun = result.is_err() && started.close();
             // Closing the queue lets the workers finish.
@@ -681,7 +679,6 @@ impl Mapping {
         &mut self,
         planner: &mut Planner,
         entries: mpsc::Receiver<Result<Read>>,
-        lookups: usize,
     ) -> Result<()> {
         let engine = self.engine.clone();
         let roots = Arc::new((self.base.clone(), self.target.clone()));
@@ -697,7 +694,7 @@ impl Mapping {
         let resolved = crate::s3::admission::in_order(
             reads.map(|read| engine.clone().resolve(roots.clone(), read)),
             engine.source_requests().clone(),
-            lookups,
+            lookup_room(),
         );
         let mut resolved = std::pin::pin!(resolved);
         let mut ended = false;

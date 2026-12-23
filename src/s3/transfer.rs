@@ -453,14 +453,10 @@ impl DestinationListing {
 /// Each may then hold the first page of a listing, up to 1,000 keys.
 const DIRECTORIES_AHEAD: usize = 256;
 
-/// Have `requests` start afresh for looking up sources, with at most as many
-/// at once as the open files allow, since each takes a connection. Returns
-/// that number.
-fn configure_lookups(requests: &super::tuning::Budget) -> usize {
-    let start = super::tuning::INITIAL_REQUESTS;
-    let most = super::tuning::small_object_capacity(1).unwrap_or(start);
-    requests.configure(start, most, false);
-    most
+/// The most sources that the open files leave room to look up at once. Each
+/// lookup takes a connection.
+fn lookup_room() -> usize {
+    super::tuning::small_object_capacity(1).unwrap_or(super::tuning::INITIAL_REQUESTS)
 }
 
 impl Engine {
@@ -3040,16 +3036,17 @@ impl Engine {
         // we never buffer several entire directory trees.
         let mapped = self.args.mapping.input.is_some();
         let several = locations.len() > 1 && self.options.source_version.is_none();
-        let most = configure_lookups(self.source_requests());
+        let download = self.options.route == Route::Download;
         let most = if mapped {
-            most
-        } else if locations.iter().any(|l| directory(l.selection)) {
+            lookup_room()
+        } else if download && locations.iter().all(|l| directory(l.selection)) {
             // Keep at least two rounds so the tuner can measure a response on
             // a warm connection. Counting only new TLS handshakes can turn a
             // local download into many more, smaller range requests.
-            DIRECTORIES_AHEAD.min(locations.len().div_ceil(2))
+            let half = locations.len().div_ceil(2);
+            half.min(DIRECTORIES_AHEAD).min(lookup_room())
         } else {
-            DIRECTORIES_AHEAD
+            DIRECTORIES_AHEAD.min(lookup_room())
         };
         let lookups = selectors.map(|selector| {
             let engine = self.clone();
