@@ -236,24 +236,33 @@ impl Blocks<'_> {
     ) -> Result<Aligned> {
         let writer = self.writer;
         let load = writer.load;
-        let cached = writer.cache_room > 0 && left <= writer.cache_room && load.cached();
-        let (file, turn) = match cached {
-            true => (&writer.file, Some(CACHED_WRITES.acquire().await?)),
-            false => (writer.direct.as_ref().context("no direct file")?, None),
+        let fits = writer.cache_room > 0 && left <= writer.cache_room;
+        let (asked, mut turn) = (Instant::now(), None);
+        if fits && !load.cached() {
+            turn = Some(DIRECT_WRITES.acquire().await?);
+        }
+        let waited = asked.elapsed();
+        // The copy can have changed over during that wait.
+        let cached = fits && load.cached();
+        let file = if cached {
+            turn = Some(CACHED_WRITES.acquire().await?);
+            writer.file.clone()
+        } else {
+            writer.direct.clone().context("no direct file")?
         };
-        let file = file.clone();
         let buffer = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let bytes = length as u64;
-            let (started, trace) = (Instant::now(), super::diagnostics::start());
-            file.write_all_at(&buffer.bytes()[..length], offset)?;
-            let now = Instant::now();
+            let trace = super::diagnostics::start();
+            let write = || file.write_all_at(&buffer.bytes()[..length], offset);
             if cached {
+                write()?;
                 super::diagnostics::elapsed(trace, "buffered_write", bytes);
-                load.arrived(now, bytes);
+                load.count(Instant::now(), |window| window.arrived += bytes);
             } else {
+                let took = waited + disk_time(write)?;
                 super::diagnostics::elapsed(trace, "direct_write", bytes);
-                load.written(now, bytes, now - started);
+                load.count(Instant::now(), |window| window.written(bytes, took));
             }
             Ok::<_, anyhow::Error>(buffer)
         })
@@ -292,6 +301,24 @@ impl Drop for Blocks<'_> {
     }
 }
 
+/// How long a write took, without the time in which this thread ran or waited
+/// for a processor. That can be most of it on a busy machine.
+fn disk_time(write: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Duration> {
+    let processor = || {
+        let times = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        let nanoseconds = times.split(' ').take(2).flat_map(str::parse::<u64>);
+        Duration::from_nanos(nanoseconds.sum())
+    };
+    let (started, before) = (Instant::now(), processor());
+    write()?;
+    let took = started.elapsed();
+    Ok(took.saturating_sub(processor().saturating_sub(before)))
+}
+
+/// Enough of 1 MiB each to keep a fast disk busy. The first write to the page
+/// cache of a file has to wait for all direct writes under way, so once a copy
+/// can go over to it, a slow disk may not have many of them.
+static DIRECT_WRITES: Semaphore = Semaphore::const_new(16);
 /// More threads than one get more past Linux when it slows writers down, and
 /// many only compete for the lock of the file.
 static CACHED_WRITES: Semaphore = Semaphore::const_new(4);
@@ -319,7 +346,7 @@ pub(super) struct DiskLoad {
 }
 static DISK_LOAD: DiskLoad = DiskLoad::new(true);
 
-/// What happened since the first write of a short time.
+/// What happened since the first write of a short time, and before that.
 #[derive(Clone, Copy)]
 struct Window {
     began: Option<Instant>,
@@ -328,14 +355,22 @@ struct Window {
     /// Bytes that the disk took, and how long each write took, summed up.
     written: u64,
     took: Duration,
-    /// When the page cache was last given up, and how many bytes a second had
-    /// arrived there.
-    given_up: Option<(Instant, f64)>,
+    /// How many seconds a piece from the page cache took lately for a byte.
+    pace: f64,
+    /// The most that arrived in the page cache, in bytes a second. Less
+    /// arrives while Linux holds writers up.
+    most: f64,
+    /// What the disk took directly, in bytes a second, when it last held the
+    /// ranges up.
+    direct: f64,
+    /// When to try the page cache again, and how long to wait the next time.
+    again: Option<Instant>,
+    wait: Duration,
 }
 
 impl DiskLoad {
-    /// Long enough to see past what some disks take at first, the bursts in
-    /// which ranges fill their blocks, and most short pauses of a disk.
+    /// Long enough to see past the bursts in which ranges fill their blocks,
+    /// what some slow disks take at first, and most short pauses of a disk.
     const WINDOW: Duration = Duration::from_millis(100);
 
     const fn new(cached: bool) -> Self {
@@ -347,23 +382,16 @@ impl DiskLoad {
                 arrived: 0,
                 written: 0,
                 took: Duration::ZERO,
-                given_up: None,
+                pace: f64::INFINITY,
+                most: 0.0,
+                direct: f64::INFINITY,
+                again: None,
+                wait: Duration::from_millis(400),
             }),
         }
     }
     fn cached(&self) -> bool {
         self.cached.load(Relaxed)
-    }
-    /// Data arrived in the page cache.
-    fn arrived(&self, now: Instant, bytes: u64) {
-        self.count(now, |window| window.arrived += bytes);
-    }
-    /// The disk took some data, in this time.
-    fn written(&self, now: Instant, bytes: u64, took: Duration) {
-        self.count(now, |window| {
-            window.written += bytes;
-            window.took += took;
-        });
     }
     fn count(&self, now: Instant, count: impl FnOnce(&mut Window)) {
         let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
@@ -374,7 +402,7 @@ impl DiskLoad {
             return;
         }
         let was = self.cached();
-        let ranges = self.ranges.load(Relaxed).clamp(1, 16);
+        let ranges = self.ranges.load(Relaxed).clamp(1, 32);
         let cached = window.decide(now, passed.as_secs_f64(), was, ranges);
         if cached != was {
             self.cached.store(cached, Relaxed);
@@ -389,29 +417,46 @@ impl DiskLoad {
             arrived: 0,
             written: 0,
             took: Duration::ZERO,
-            given_up: window.given_up,
+            ..*window
         };
     }
 }
 impl Window {
+    fn written(&mut self, bytes: u64, took: Duration) {
+        self.written += bytes;
+        self.took += took;
+    }
+    /// A piece of the page cache.
+    fn piece(&mut self, bytes: u64, took: Duration) {
+        self.written(bytes, took);
+        let pace = took.as_secs_f64() / bytes as f64;
+        // The last few pieces count, which tell more than a first burst.
+        let weight = (bytes as f64 / 16e6).min(1.0);
+        self.pace = match self.pace {
+            f64::INFINITY => pace,
+            before => before + weight * (pace - before),
+        };
+    }
     /// Whether to use the page cache next.
     fn decide(&mut self, now: Instant, seconds: f64, cached: bool, ranges: u32) -> bool {
-        let took = self.took.as_secs_f64();
-        if cached {
-            let arrived = self.arrived as f64 / seconds;
-            let could = self.written as f64 / took * AT_A_TIME as f64;
-            if self.written == 0 || could < 1.3 * arrived {
+        self.most = self.most.max(self.arrived as f64 / seconds);
+        // Before anything arrived there, direct writes tell whether to try it.
+        if cached && self.most > 0.0 {
+            let could = AT_A_TIME as f64 / self.pace;
+            if could < 1.3 * self.most || self.direct < 1.1 * self.most {
+                // What direct writes were like says less and less.
+                self.direct *= 1.01;
                 return true;
             }
-            self.given_up = Some((now, arrived));
+            self.again = Some(now + self.wait);
+            self.wait *= 2;
             return false;
         }
-        let waiting = took > 0.75 * seconds * f64::from(ranges);
-        let written = self.written as f64 / seconds;
-        waiting
-            && self.given_up.is_none_or(|(at, arrived)| {
-                written < 0.9 * arrived || now - at >= Duration::from_secs(1)
-            })
+        if self.took.as_secs_f64() < 0.75 * seconds * f64::from(ranges) {
+            return false;
+        }
+        self.direct = self.written as f64 / seconds;
+        self.direct < 1.1 * self.most || self.again.is_none_or(|again| now >= again)
     }
 }
 
@@ -464,8 +509,11 @@ impl Writeback {
                 tokio::task::spawn_blocking(move || {
                     let _turn = turn;
                     let bytes = piece.end - piece.start;
-                    let took = crate::fsops::write_out(&file, piece.start, bytes)?;
-                    load.written(Instant::now(), bytes, took);
+                    let took = disk_time(|| crate::fsops::write_out(&file, piece.start, bytes))?;
+                    // No disk is that fast. Linux had written it before.
+                    if took.as_secs_f64() > bytes as f64 / 40e9 {
+                        load.count(Instant::now(), |window| window.piece(bytes, took));
+                    }
                     Ok(())
                 })
                 .await?
@@ -994,41 +1042,97 @@ mod tests {
         writer.finish().await.unwrap();
     }
     #[test]
-    fn the_page_cache_is_used_while_data_gets_away_faster_there() {
+    fn the_page_cache_is_used_where_data_gets_away_faster() {
         const MB: u64 = 1_000_000;
+        enum In {
+            /// MB a second that arrive in the page cache, and that the disk
+            /// takes of it with two pieces at a time.
+            Cache(u64, u64),
+            /// MB a second that the disk takes directly, and in how many
+            /// writes at a time.
+            Direct(u64, u32),
+        }
+        use In::{Cache, Direct};
+        // What happens in tenths of a second, and whether the page cache is
+        // used next.
         let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        // In windows of 100 ms: MB that arrive in the page cache, MB that the
-        // disk takes and in how many ms, summed up over all writes at a time.
-        // Then whether the page cache is used next.
-        for (name, ranges, windows) in [
+        for (name, ranges, tenths) in [
             (
-                "a disk that takes less than arrives",
-                64,
-                &[(125, 50, 200, true), (125, 50, 200, true)][..],
-            ),
-            (
-                // Trying the page cache again shows that it still is no faster.
-                "a disk that can take more",
+                "a slow disk, also while Linux holds the writers up",
                 64,
                 &[
-                    (125, 125, 100, false),
-                    (0, 200, 6000, false),
-                    (0, 200, 6000, false),
+                    (Cache(1200, 500), true),
+                    (Cache(500, 500), true),
+                    (Cache(300, 1400), true),
+                ][..],
+            ),
+            (
+                "a fast disk, which never holds the ranges up",
+                64,
+                &[(Cache(1200, 3000), false), (Direct(2000, 20), false)],
+            ),
+            (
+                // As when the network was slow at first, or the disk is
+                // slower than it seemed.
+                "a disk that turns out to be too slow",
+                64,
+                &[
+                    (Cache(300, 500), false),
+                    (Direct(400, 60), false),
+                    (Direct(200, 60), true),
+                    // Direct writes were slower than this.
+                    (Cache(300, 500), true),
+                ],
+            ),
+            (
+                "a disk that holds a few ranges up",
+                4,
+                &[
+                    (Cache(300, 500), false),
+                    (Direct(200, 2), false),
+                    (Direct(200, 4), true),
                 ],
             ),
         ] {
             let load = DiskLoad::new(true);
             load.ranges.store(ranges, Relaxed);
-            let mut now = 0;
-            for (index, &(arrived, written, took, cached)) in windows.iter().enumerate() {
-                load.arrived(at(now), arrived * MB);
-                now += 100;
-                load.written(at(now), written * MB, Duration::from_millis(took));
-                assert_eq!(load.cached(), cached, "{name}, window {index}");
-                now += 10;
+            for (tenth, (what, cached)) in (0u32..).zip(tenths) {
+                let at = |ms: u32| start + Duration::from_millis((tenth * 110 + ms).into());
+                let took = |count: u32| Duration::from_millis(100) * count;
+                load.count(at(0), |_| ());
+                load.count(at(100), |window| match *what {
+                    Cache(arrived, takes) => {
+                        window.arrived += arrived * MB / 10;
+                        window.piece(takes * MB / 10, took(2));
+                    }
+                    Direct(takes, count) => window.written(takes * MB / 10, took(count)),
+                });
+                assert_eq!(load.cached(), *cached, "{name}, {tenth}");
             }
         }
+    }
+    /// It tries again soon at first, and then less and less often.
+    #[test]
+    fn a_page_cache_that_was_no_faster_is_rarely_tried_again() {
+        let start = Instant::now();
+        let load = DiskLoad::new(true);
+        load.ranges.store(64, Relaxed);
+        let mut tried = Vec::new();
+        for tenth in 0..64 {
+            let at = |ms: u64| start + Duration::from_millis(tenth * 101 + ms);
+            load.count(at(0), |_| ());
+            let took = Duration::from_millis(100);
+            if load.cached() {
+                tried.push(tenth);
+                load.count(at(100), |window| {
+                    window.arrived += 100_000_000;
+                    window.piece(140_000_000, took * 2);
+                });
+            } else {
+                load.count(at(100), |window| window.written(140_000_000, took * 64));
+            }
+        }
+        assert_eq!(tried, [0, 5, 14, 31]);
     }
     /// Also one that is only met after the download has asked to stop.
     #[cfg(target_os = "linux")]
