@@ -842,12 +842,11 @@ fn another_build_on_the_server_is_refused_before_anything_is_signed() {
 fn a_server_that_cannot_reach_storage_says_what_to_check() {
     let lab = Lab::start("ok");
     // An address nothing listens on: this machine signs for it without
-    // contacting it, and only the server tries to.
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    // contacting it, and only the server tries to. A port that was free a
+    // moment ago can by now belong to the server of another test.
+    let address = "http://127.0.0.1:9";
     let output = lab
-        .command_at(Path::new(env!("CARGO_BIN_EXE_syq")), &address)
+        .command_at(Path::new(env!("CARGO_BIN_EXE_syq")), address)
         .args(UPLOAD)
         .capture_output()
         .unwrap();

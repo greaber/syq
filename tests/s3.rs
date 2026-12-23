@@ -1651,8 +1651,24 @@ fn serve(
         return;
     }
     if fault == "parts-unordered" || fault == "parts-prefix-policy" {
+        // A preview asks about each of 12,000 objects. On a busy machine, not all
+        // of as many connections would be made in time.
+        socket.set_nodelay(true).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         serve_unordered_parts(&mut socket, method, first, &probes, fault);
-        return;
+        loop {
+            let raw = read_head(&mut socket);
+            if !raw.ends_with(b"\r\n\r\n") {
+                return;
+            }
+            requests.fetch_add(1, Ordering::Relaxed);
+            let text = String::from_utf8(raw).unwrap();
+            let first = text.lines().next().unwrap();
+            let method = first.split_whitespace().next().unwrap();
+            serve_unordered_parts(&mut socket, method, first, &probes, fault);
+        }
     }
     if fault.starts_with("parallel-") {
         if method == "HEAD" {
@@ -2682,7 +2698,18 @@ fn reply(
     body: &[u8],
     head: bool,
 ) {
-    let mut response = format!("HTTP/1.1 {status} Fixture\r\nConnection: close\r\n");
+    let closing = [("Connection".to_owned(), "close".to_owned())];
+    reply_and_stay(socket, status, &[&closing, fields].concat(), body, head);
+}
+/// Like `reply`, but the client can use the connection for its next request.
+fn reply_and_stay(
+    socket: &mut TcpStream,
+    status: u16,
+    fields: &[(String, String)],
+    body: &[u8],
+    head: bool,
+) {
+    let mut response = format!("HTTP/1.1 {status} Fixture\r\n");
     for (k, v) in fields {
         response.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -9139,13 +9166,13 @@ fn serve_unordered_parts(
 ) {
     if method == "HEAD" {
         if first.starts_with("HEAD /bucket/tree ") {
-            reply(socket, 404, &[], b"", true);
+            reply_and_stay(socket, 404, &[], b"", true);
         } else {
             let fields = [
                 ("Content-Length".into(), "1".into()),
                 ("ETag".into(), "\"source\"".into()),
             ];
-            reply(socket, 200, &fields, b"", true);
+            reply_and_stay(socket, 200, &fields, b"", true);
         }
         return;
     }
@@ -9156,7 +9183,7 @@ fn serve_unordered_parts(
     let prefix = query["prefix"].as_ref();
     let delimiter = query.contains_key("delimiter");
     if fault == "parts-prefix-policy" && prefix != "tree/" {
-        reply(
+        reply_and_stay(
             socket,
             403,
             &[],
@@ -9202,7 +9229,7 @@ fn serve_unordered_parts(
         next.map(|token| format!("<NextContinuationToken>{token}</NextContinuationToken>"))
             .unwrap_or_default()
     );
-    reply(socket, 200, &[], body.as_bytes(), false);
+    reply_and_stay(socket, 200, &[], body.as_bytes(), false);
 }
 
 // Release builds cannot divide a listing at a loopback endpoint.
