@@ -2198,7 +2198,7 @@ struct NativeRmCommand {
     /// Internal, for `syq mv`: the most S3 requests at once, as the copy's
     /// settings allow.
     #[arg(long, hide = true, value_name = "N")]
-    move_requests: Option<usize>,
+    move_requests: Option<std::num::NonZeroUsize>,
 }
 
 #[derive(Parser, Debug)]
@@ -3807,7 +3807,7 @@ fn parse_native_rm(argv: &[OsString]) -> Result<Args> {
     args.native.move_fd = parsed.move_fd;
     if parsed.move_requests.is_some() {
         args.transfer.resource_limits = Some(crate::advanced::ResourceLimits {
-            s3_requests: parsed.move_requests,
+            s3_requests: parsed.move_requests.map(Into::into),
             ..Default::default()
         });
     }

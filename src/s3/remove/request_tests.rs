@@ -431,9 +431,8 @@ async fn a_move_looks_up_only_what_its_copy_could_add_to() {
     let selected = before.unwrap().into_iter().map(|(key, _)| key);
     assert_eq!(selected.collect::<HashSet<_>>(), listed);
 
-    let mut keys = bucket.keys.lock().unwrap();
-    keys.extend(["named/beneath", "absent", "tree/new"].map(String::from));
-    drop(keys);
+    let added = ["named/beneath", "absent", "tree/new"].map(String::from);
+    bucket.keys.lock().unwrap().extend(added);
     bucket.log.lock().unwrap().clear();
     let (after, _) = planned(&bucket, &selectors, Some(&listed), |_| ()).await;
     assert_eq!(bucket.count("HEAD named"), 0);

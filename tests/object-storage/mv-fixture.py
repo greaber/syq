@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
@@ -33,6 +34,8 @@ UPLOADS = {}
 ON_GET = {}
 # How often each key's metadata was asked for.
 HEADS = collections.Counter()
+# Metadata requests being answered, and how many the service takes at once.
+ACTIVE = {'now': 0, 'most': None}
 LOCK = threading.Lock()
 
 
@@ -64,8 +67,17 @@ class Handler(fake_s3.Handler):
         key, _ = self.target()
         with LOCK:
             HEADS[key] += 1
+            refused = ACTIVE['most'] is not None and ACTIVE['now'] >= ACTIVE['most']
+            ACTIVE['now'] += 1
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
+        if ACTIVE['most'] is not None and not refused:
+            time.sleep(0.05)
+        with LOCK:
+            ACTIVE['now'] -= 1
+        if refused:
+            self.reply(503)
+            return
         if data is None:
             self.reply(404)
             return
@@ -203,6 +215,9 @@ class Handler(fake_s3.Handler):
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    # Lookups side by side connect at once. One that finds the default queue
+    # of five full tries again after a second.
+    request_queue_size = 128
 
 
 def run(args, data=None, success=True, timeout=60):
@@ -276,6 +291,21 @@ def mv_case(s3):
     assert all(Path(TEMP, name).read_bytes() == name.encode() for name in names)
     assert [key for key in OBJECTS if key.startswith('named/')] == ['named/0/beneath'], OBJECTS.keys()
     assert HEADS == {name: 2 for name in names}, HEADS
+    # The removal's lookups slow down when the service refuses them. Only the
+    # copy, which reports for itself, reads objects.
+    names = [f'refused/{i}' for i in range(60)]
+    OBJECTS.update({name: name.encode() for name in names})
+    ACTIVE['most'] = 4
+    ENV['SYQ_S3_DIAGNOSTICS'] = '1'
+    patient = ['--s3-retries=10' if option == '--s3-retries=1' else option for option in s3]
+    result = run(['mv', '--from', 's3://bucket', *patient, '--src-non-dirs', *names,
+                  '--into', 'refused'])
+    del ENV['SYQ_S3_DIAGNOSTICS']
+    ACTIVE['most'] = None
+    reports = [line for line in result.stderr.splitlines() if line.startswith(b'S3_DIAGNOSTICS')]
+    removal, = [line for line in reports if b'"GetObject"' not in line]
+    assert b'"request_pressure"' in removal, removal[-2000:]
+    assert not any(key.startswith('refused/') for key in OBJECTS), OBJECTS.keys()
     # A named S3 source must say whether it is a prefix, and overlapping keys
     # in one bucket are refused, before anything is copied.
     OBJECTS['keep/x'] = b'x'

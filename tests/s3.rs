@@ -1359,11 +1359,12 @@ fn serve(
         return;
     }
     if fault == "remove-late-refusal" {
-        // The first key's answer comes last. No other request may follow.
+        // The first key's answer comes after far more failures than stop a
+        // copy. They also lower the limit, so not every key is asked for.
         assert_eq!(method, "HEAD");
         if first.contains("/bucket/k00 ") {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while requests.load(Ordering::SeqCst) < 32 && std::time::Instant::now() < deadline {
+            while requests.load(Ordering::SeqCst) < 20 && std::time::Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(2));
             }
             thread::sleep(Duration::from_millis(200));
@@ -1371,6 +1372,19 @@ fn serve(
         } else {
             reply(&mut socket, 503, &[], b"", true);
         }
+        return;
+    }
+    if fault == "remove-head-limit" {
+        // Refuse whatever comes while eight others are being answered.
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        assert_eq!(method, "HEAD");
+        let refused = ACTIVE.fetch_add(1, Ordering::SeqCst) >= 8;
+        if !refused {
+            thread::sleep(Duration::from_millis(50));
+        }
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        let status = if refused { 503 } else { 200 };
+        reply(&mut socket, status, &[], b"", true);
         return;
     }
     if fault == "remove-head-throttle" {
@@ -5585,6 +5599,25 @@ fn s3_remove_retries_bodyless_head_throttling_without_decoding_copy_metadata() {
     assert_eq!(server.requests.load(Ordering::Relaxed), 2);
 }
 
+/// Lookups side by side heed a service that refuses them, as copies do.
+#[test]
+fn s3_remove_lookups_slow_down_when_the_service_refuses_them() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let server = Server::start("remove-head-limit");
+    let output = server
+        .command_for(temp.path(), "rm")
+        .args(["--s3-endpoint", &server.address])
+        .args(["--on", "s3://bucket", "--dry-run"])
+        .args((0..100).map(|i| format!("k{i:02}")))
+        .env("SYQ_S3_DIAGNOSTICS", "1")
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("100 entries"), "{text}");
+    assert!(text.contains("request_pressure"), "{text}");
+}
+
 /// Keys are looked up side by side, and one that fails late is still the
 /// error if it comes first on the command line, even once so many others
 /// have failed that a copy would stop.
@@ -5603,7 +5636,7 @@ fn s3_remove_reports_the_first_selector_that_fails_and_deletes_nothing() {
     let text = output_text(&output);
     assert!(text.contains("resolve S3 removal key"), "{text}");
     assert!(text.contains("403") && !text.contains("503"), "{text}");
-    assert!(server.requests.load(Ordering::SeqCst) >= 32);
+    assert!(server.requests.load(Ordering::SeqCst) >= 20);
     let records = std::fs::read_to_string(temp.path().join("results.ndjson")).unwrap();
     assert!(!records.contains("selection_result"), "{records}");
     assert!(!records.contains("removal_result"), "{records}");

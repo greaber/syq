@@ -524,12 +524,15 @@ fn list_for_move(args: &Args, fd: i32) -> Result<Option<HashSet<String>>> {
         let control = Arc::<super::tuning::ControlSamples>::default();
         let uploads = Arc::new(super::cancel::Cancellation::default());
         let authorization = super::authorization::connect(args, &options).await?;
+        // Through this the lookups also learn that the service refuses
+        // requests, and send fewer at a time.
+        let outage = Some(Arc::new(super::outage::Outage::not_started()));
         let (client, _, _) = client::connect_authorized(
             &mut options,
             control,
             uploads,
             authorization.clone(),
-            Some(Default::default()),
+            outage,
         )
         .await?;
         let progress = Progress::new(false, false, args.output.width);
@@ -619,8 +622,9 @@ pub(super) fn run(args: Args) -> Result<i32> {
     let result = runtime.block_on(async {
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let deleting = std::cell::Cell::new(false);
-        let planned = tokio::sync::Notify::new();
-        let outage = Arc::new(super::outage::Outage::default());
+        // The first selector that cannot be looked up ends planning, with an
+        // error of its own.
+        let outage = Arc::new(super::outage::Outage::not_started());
         let work = async {
             let mut options = args.storage.options.clone().unwrap();
             let control = Arc::<super::tuning::ControlSamples>::default();
@@ -687,7 +691,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 // Once deletion starts, drain requests already sent so their
                 // outcomes are recorded before exiting.
                 deleting.set(true);
-                planned.notify_one();
+                outage.start();
                 let split = entries.partition_point(|e| !e.marker);
                 let (data, markers) = entries.split_at(split);
                 deleter
@@ -741,12 +745,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
                 }
                 bail!("S3 removal terminated");
             },
-            // The first selector that cannot be looked up ends planning, with
-            // an error of its own.
-            _ = async {
-                planned.notified().await;
-                outage.stopped().await;
-            } => {
+            _ = outage.stopped() => {
                 cancelled.store(true, Relaxed);
                 if deleting.get() {
                     let _ = work.await;
@@ -779,6 +778,7 @@ pub(super) fn run(args: Args) -> Result<i32> {
             "S3 removal result stream could not be completed"
         );
     }
+    super::diagnostics::finish();
     kept.report(args.quiet);
     if !args.quiet {
         progress.println(&format!(

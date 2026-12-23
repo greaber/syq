@@ -72,10 +72,10 @@ syq cp data --to s3://backups --into archive \
 
 The request count includes checks for whether an object needs copying.
 Other metadata requests count only for individual objects in copies between
-buckets. When `syq mv` moves objects out of S3, the count also limits the
-requests that list and remove the sources. Each request in flight has an
-HTTP/1.1 connection of its own, also with services that offer HTTP/2. Idle
-connections don't count.
+buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
+the count, both to list the sources and to delete them. Each request in flight
+has an HTTP/1.1 connection of its own, also with services that offer HTTP/2.
+Idle connections don't count.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
