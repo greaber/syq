@@ -13987,7 +13987,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     );
     let results = finish_results(&authority, &mut reader);
     assert_eq!(results.totals.files_transferred, 3);
-    assert_eq!((results.totals.refused, results.totals.failed), (3, 0));
+    assert_eq!((results.totals.refused, results.totals.failed), (4, 0));
     for name in names {
         assert!(
             results.has("transfer_file", name.as_bytes(), "succeeded"),
