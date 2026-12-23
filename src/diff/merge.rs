@@ -1,6 +1,6 @@
 //! Merge two byte-ordered entry streams. An error on either side takes
 //! precedence over any differences already emitted.
-use super::endpoint::window_rows;
+use super::endpoint::{window_rows, SMALL_FILES};
 use super::reading::{Asker, Digests, Entries, Reading};
 use super::{batches, Entry, Value};
 use crate::s3::compare::{Answer, Details};
@@ -189,13 +189,10 @@ impl Sides<'_> {
     /// Send on all that was asked and found so far. This comes before any wait,
     /// which could be for something that depends on it, or be in vain.
     fn flush(&mut self) -> Result<()> {
-        self.flush_askers();
-        self.found.flush()
-    }
-    fn flush_askers(&mut self) {
         for asker in &mut self.askers {
             asker.flush();
         }
+        self.found.flush()
     }
 
     fn next(&mut self, side: usize) -> Result<Option<Entry>> {
@@ -252,8 +249,12 @@ impl Sides<'_> {
         let asks = [mode.asks(&left, &right), mode.asks(&right, &left)];
         let wait = |asker: &Asker| matches!(asker, Asker::Objects(questions) if questions.wait());
         if self.askers.iter().any(wait) {
-            // Files can be hashed meanwhile.
-            self.flush_askers();
+            // Files can be hashed meanwhile, but not one by one.
+            for asker in &mut self.askers {
+                if asker.pending() >= SMALL_FILES {
+                    asker.flush();
+                }
+            }
         }
         let mut left = Asked::new(left, asks[0], &mut self.askers[0])?;
         let mut right = Asked::new(right, asks[1], &mut self.askers[1])?;

@@ -35,6 +35,13 @@ pub(super) enum Asker {
 }
 
 impl Asker {
+    /// The decisions that are not on their way yet.
+    pub(super) fn pending(&self) -> usize {
+        match self {
+            Self::Files(requests) => requests.decided.len(),
+            Self::Known | Self::Objects(_) => 0,
+        }
+    }
     /// Make sure that what was asked is on its way.
     pub(super) fn flush(&mut self) {
         if let Self::Files(requests) = self {

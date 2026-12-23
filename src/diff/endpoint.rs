@@ -85,7 +85,7 @@ const AHEAD: usize = 8;
 const THREADS: usize = 16;
 /// Files below this size share a job, up to this many.
 const SMALL: u64 = 64 << 10;
-const SMALL_FILES: usize = 32;
+pub(super) const SMALL_FILES: usize = 32;
 
 /// How often a wait for digests looks whether they are still wanted.
 const ATTENTION: Duration = Duration::from_millis(100);
