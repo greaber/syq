@@ -3,6 +3,9 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::{atomic::AtomicI64, Mutex};
 
+#[path = "rechecks/early_start.rs"]
+mod early_start;
+
 #[derive(Clone)]
 struct Stored {
     bytes: Vec<u8>,
@@ -35,6 +38,8 @@ struct State {
     most: AtomicUsize,
     /// List keys in the opposite of byte order.
     reversed: bool,
+    /// List these keys first, in this order.
+    order: Mutex<Vec<&'static str>>,
     /// Milliseconds before an answer to a question.
     slow: AtomicUsize,
     /// Refuse a listing that starts after a key.
@@ -53,7 +58,20 @@ struct State {
     unlisted_key: Mutex<Option<&'static str>>,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
+    /// The keys on a page, unless it is 0. It names all directories.
+    page: AtomicUsize,
+    /// When the answer to a request may come, and after how many keys pages are
+    /// refused then.
+    held: Mutex<Option<Arc<Held>>>,
+    refused: AtomicUsize,
+    /// Refuse to list a narrower prefix than this, but not to name what is
+    /// directly in it.
+    only: Mutex<Option<&'static str>>,
 }
+
+/// Told what is requested, as in the log, and for a later page how many keys come
+/// before it.
+type Held = dyn Fn(&State, &str, Option<usize>) -> bool + Send + Sync;
 
 /// A small service that stores what it is sent.
 struct Store {
@@ -161,7 +179,6 @@ fn respond(
         i64::MIN => (START, ("X-No-Date".to_owned(), String::new())),
         now => (now, ("Date".to_owned(), http_date(now))),
     };
-    let mut objects = state.objects.lock().unwrap();
     let list = query.contains_key("list-type");
     let copied = headers.get("x-amz-copy-source");
     let operation = match (method, list, copied) {
@@ -177,11 +194,25 @@ fn respond(
         ),
         false => key.clone(),
     };
-    state
-        .log
-        .lock()
-        .unwrap()
-        .push(format!("{operation} {about}"));
+    let request = format!("{operation} {about}");
+    let held = state.held.lock().unwrap().clone();
+    if let Some(held) = held {
+        let from = query.get("continuation-token").map(|n| n.parse().unwrap());
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+        state.most.fetch_max(active, Ordering::Relaxed);
+        while !held(state, &request, from) && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        state.active.fetch_sub(1, Ordering::Relaxed);
+        let refused = from.is_some_and(|from| from >= state.refused.load(Ordering::Relaxed));
+        if refused || !held(state, &request, from) {
+            let text = b"<Error><Code>AccessDenied</Code></Error>";
+            return reply(socket, 403, &[date], text, method == "HEAD");
+        }
+    }
+    let mut objects = state.objects.lock().unwrap();
+    state.log.lock().unwrap().push(request);
     let metadata = || {
         let given = headers.iter();
         given
@@ -203,11 +234,17 @@ fn respond(
         "LIST" => {
             let text = |name: &str| query.get(name).cloned().unwrap_or_default();
             let (prefix, delimiter) = (text("prefix"), text("delimiter"));
-            let most: usize = match delimiter.is_empty() {
-                true => text("max-keys").parse().unwrap_or(1000),
+            let most: usize = match (delimiter.is_empty(), state.page.load(Ordering::Relaxed)) {
+                (true, 0) => text("max-keys").parse().unwrap_or(1000),
+                (true, page) => page,
                 // No test has a thousand directories.
-                false => 100_000,
+                (false, _) => 100_000,
             };
+            let only = *state.only.lock().unwrap();
+            if only.is_some_and(|only| only != prefix) {
+                let text = b"<Error><Code>AccessDenied</Code></Error>";
+                return reply(socket, 403, &[date], text, false);
+            }
             let hidden = *state.unlisted_key.lock().unwrap();
             let listed = |key: &&String| key.starts_with(&prefix) && hidden != Some(key.as_str());
             let mut keys: Vec<_> = objects.keys().filter(listed).collect();
@@ -230,6 +267,11 @@ fn respond(
             } else {
                 keys.retain(|key| **key > after);
             }
+            let order = state.order.lock().unwrap().clone();
+            keys.sort_by_key(|key| {
+                let at = order.iter().position(|first| first == key);
+                at.unwrap_or(order.len())
+            });
             let from: usize = text("continuation-token").parse().unwrap_or(0);
             after.clear();
             let page = keys.iter().skip(from).take(most);
@@ -349,6 +391,7 @@ impl Store {
             active: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             reversed,
+            order: Mutex::default(),
             slow: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
@@ -358,6 +401,10 @@ impl Store {
             empty_token: AtomicBool::new(false),
             unlisted_key: Mutex::default(),
             then: Mutex::default(),
+            page: AtomicUsize::new(0),
+            held: Mutex::default(),
+            refused: AtomicUsize::new(usize::MAX),
+            only: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let address = format!("http://{}", listener.local_addr().unwrap());
