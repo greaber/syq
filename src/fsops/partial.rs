@@ -805,7 +805,15 @@ impl FsOps {
         let try_open = || root.link_counts_trusted() && fat_directory(root, relative).is_none();
         #[cfg(not(target_os = "linux"))]
         let try_open = || root.link_counts_trusted();
-        if policy.new_contents_only && try_open() && !creates_foreign_owners(root.identity().dev) {
+        // Two operations of a restricted copy could both find it empty, and one
+        // fill it with bytes of the file it replaces, beside those of the other.
+        // So each creates its own, except where that costs a request.
+        let may_share = !self.whole_unit_writes || root.on_network_file_system();
+        if policy.new_contents_only
+            && may_share
+            && try_open()
+            && !creates_foreign_owners(root.identity().dev)
+        {
             match self.open_or_create_partial(root, relative, mode, write_only) {
                 Ok((file, created))
                     if as_asked(&created) && root.link_counts_trusted_on(created.dev(), &file) =>
@@ -1062,10 +1070,8 @@ impl FsOps {
                 .resume(Some(staged));
             // Another worker's stream can still be open, even empty,
             // when its retry arrives. Never adopt that descriptor by
-            // name: the old worker can still write it or discard it. Nor one
-            // that another connection of a restricted copy may fill with bytes
-            // of the file it replaces, beside those written here.
-            if !changing.streaming() && !self.whole_unit_writes {
+            // name: the old worker can still write it or discard it.
+            if !changing.streaming() {
                 policy = policy.new_contents_only();
             }
             let stage = self.open_stage(&target, copy_id, policy)?;

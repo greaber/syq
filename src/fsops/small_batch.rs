@@ -714,14 +714,11 @@ fn check_patch_layout(patch: &SmallPatch) -> Result<()> {
 /// The copy ID that names the stage of `put`. A file sent again after its
 /// connection dropped can find its first attempt still at work, and a stage
 /// both used could be written after one of them checked and published it. A
-/// file with an expected hash therefore gets a stage of its own each time. So
-/// does a small file of a restricted copy (`own`), whose stage need not be
-/// created exclusively: another connection could fill one that both found empty
-/// with bytes of the file it replaces.
-fn stage_copy_id(put: &SmallPut, own: bool) -> Result<CopyId> {
+/// file with an expected hash therefore gets a stage of its own each time.
+fn stage_copy_id(put: &SmallPut) -> Result<CopyId> {
     let mut copy_id = put.copy_id;
-    if own || put.expected_hash.is_some() {
-        getrandom::fill(&mut copy_id).context("name a stage of its own")?;
+    if put.expected_hash.is_some() {
+        getrandom::fill(&mut copy_id).context("name the stage of a checked file")?;
     }
     Ok(copy_id)
 }
@@ -2112,8 +2109,7 @@ impl FsOps {
         let mode = staged_file_mode(&put.meta, put.flags);
         let policy = written_stage(put, StagePolicy::new(Sidecar::Stage).mode(mode));
         let _writer = directory.lock().unwrap();
-        let mut stage =
-            self.open_small_stage(target, &stage_copy_id(put, self.whole_unit_writes)?, policy)?;
+        let mut stage = self.open_small_stage(target, &stage_copy_id(put)?, policy)?;
         stage.replaced = replaced;
         self.write_small_stage(put, None, &stage, None)?;
         let published = self.publish_small_stage(put, &stage)?;
@@ -2418,8 +2414,7 @@ impl FsOps {
         fresh: bool,
         reuse_clone_staging: bool,
     ) -> Result<SmallStage> {
-        // One that is `fresh` is created exclusively. A retry replaces it by name.
-        let copy_id = stage_copy_id(put, self.whole_unit_writes && !fresh)?;
+        let copy_id = stage_copy_id(put)?;
         #[cfg(not(target_os = "macos"))]
         let _ = reuse_clone_staging;
         #[cfg(target_os = "macos")]
@@ -4326,122 +4321,121 @@ mod tests {
     }
 
     /// A lost connection leaves the stage of its patch behind, also in a restricted
-    /// copy. The retry replaces it.
+    /// copy. The retry replaces it, whichever way it sends the file.
     #[test]
     fn a_retried_patch_of_a_restricted_copy_leaves_no_stage_behind() {
         let block = MIN_HASH_BLOCK_BYTES;
         let old: Vec<u8> = (0..32 * block).map(|i| (i % 241) as u8 | 1).collect();
         let mut new = old.clone();
         new[..4 * block as usize].fill(3);
-        let temporary = crate::test_support::tempdir().unwrap();
-        let directory = temporary.path();
-        fs::write(directory.join("file"), &old).unwrap();
-        for given_up in [true, false] {
-            let mut ops = receiver(directory);
-            ops.require_whole_unit_writes();
-            let algorithm = ops.hash_policy.algorithm;
-            let read = ExistingRead {
-                path: b"file".to_vec(),
-                len: new.len() as u64,
-                condition: TargetCondition::Any,
-            };
-            let hashed = ops.hash_existing_batch(block, &[read], 0);
-            let patch = patch_from("file", &new, block, hashed[0].as_ref().unwrap(), algorithm);
-            let pieces = pieces(&patch, 2);
-            let mut begin = requested(patch);
-            let data_len = std::mem::take(&mut begin.data).len() as u64;
-            let begun = ops.handle(&Request::PatchBegin {
-                patch: Box::new(begin),
-                data_len,
-                compared_in: 0,
-            });
-            assert!(matches!(begun, Response::Ok), "{begun:?}");
-            assert_eq!(sidecars(directory).len(), 1);
-            if given_up {
-                ops.stop().set();
-                continue;
-            }
-            let payload = ops.hash_policy.payload_algorithm();
-            for piece in pieces {
-                let reply = ops.handle(&Request::PatchData {
-                    hash: payload.hash(&piece),
-                    data: piece.into(),
+        for retry in ["stream", "batch", "whole"] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            fs::write(directory.join("file"), &old).unwrap();
+            for given_up in [true, false] {
+                let mut ops = receiver(directory);
+                ops.require_whole_unit_writes();
+                let algorithm = ops.hash_policy.algorithm;
+                let read = ExistingRead {
+                    path: b"file".to_vec(),
+                    len: new.len() as u64,
+                    condition: TargetCondition::Any,
+                };
+                let hashed = ops.hash_existing_batch(block, &[read], 0);
+                let patch = patch_from("file", &new, block, hashed[0].as_ref().unwrap(), algorithm);
+                if !given_up && retry != "stream" {
+                    let mut whole = put("file", &new);
+                    whole.copy_id = patch.copy_id;
+                    let failed = if retry == "batch" {
+                        let done = ops.patch_small_batch(&[patch]).unwrap();
+                        done.into_iter()
+                            .next()
+                            .unwrap()
+                            .err()
+                            .map(|failed| failed.error)
+                    } else {
+                        let done = ops.put_small_batch(&mut [whole]);
+                        done.into_iter().next().unwrap().err()
+                    };
+                    assert!(failed.is_none(), "{retry}: {failed:?}");
+                    continue;
+                }
+                let pieces = pieces(&patch, 2);
+                let mut begin = requested(patch);
+                let data_len = std::mem::take(&mut begin.data).len() as u64;
+                let begun = ops.handle(&Request::PatchBegin {
+                    patch: Box::new(begin),
+                    data_len,
+                    compared_in: 0,
                 });
-                assert!(matches!(reply, Response::Ok), "{reply:?}");
+                assert!(matches!(begun, Response::Ok), "{begun:?}");
+                assert_eq!(sidecars(directory).len(), 1);
+                if given_up {
+                    ops.stop().set();
+                    continue;
+                }
+                let payload = ops.hash_policy.payload_algorithm();
+                for piece in pieces {
+                    let reply = ops.handle(&Request::PatchData {
+                        hash: payload.hash(&piece),
+                        data: piece.into(),
+                    });
+                    assert!(matches!(reply, Response::Ok), "{reply:?}");
+                }
+                let reply = ops.handle(&Request::PatchEnd { commit: true });
+                assert!(
+                    matches!(&reply, Response::PatchedBatch(outcome) if outcome[0].is_ok()),
+                    "{reply:?}"
+                );
             }
-            let reply = ops.handle(&Request::PatchEnd { commit: true });
-            assert!(
-                matches!(&reply, Response::PatchedBatch(outcome) if outcome[0].is_ok()),
-                "{reply:?}"
-            );
+            assert!(fs::read(directory.join("file")).unwrap() == new, "{retry}");
+            assert!(sidecars(directory).is_empty(), "{retry}");
         }
-        assert!(fs::read(directory.join("file")).unwrap() == new);
-        assert!(sidecars(directory).is_empty());
     }
 
-    /// Nor does a small file of a restricted copy share one with a connection
-    /// that fills its own with a block of the file it replaces. The stage would
-    /// hold that beside the new bytes, and the sender can ask for its hash.
+    /// Two operations of a restricted copy never write the same stage, though both
+    /// find it empty. One could fill it with a block of the file it replaces,
+    /// beside the new bytes of the other, and the sender can ask for its hash.
     #[test]
-    fn a_small_file_of_a_restricted_copy_shares_no_stage() {
-        const UNIT: usize = MIN_HASH_BLOCK_BYTES as usize;
-        let temporary = crate::test_support::tempdir().unwrap();
-        let directory = temporary.path();
-        fs::write(directory.join("file"), vec![9; UNIT]).unwrap();
-        let (mut first, mut second) = (receiver(directory), receiver(directory));
-        first.require_whole_unit_writes();
-        second.require_whole_unit_writes();
-        let new = put("file", &vec![0; UNIT - 1]);
-        let path = || b"logical/file".to_vec();
-        let copy_id = new.copy_id;
-        let prepare = |size, create_if_missing| Request::Prepare {
-            path: path(),
-            size,
-            inplace: false,
-            copy_id,
-            mode: 0o600,
-            flags: 0,
-            acl: false,
-            scanned: ScannedDestination::Unknown,
-            attempt: 0,
-            create_if_missing,
-            group: None,
-            update: None,
-        };
-        let mut run = |request| {
-            let response = second.handle(&request);
-            assert!(
-                !matches!(response, Response::Err(_) | Response::EndpointError(_)),
-                "{response:?}"
-            );
-        };
-        // Both find the stage empty.
-        run(prepare(0, true));
-        let target = first.destination_mutation_target(b"file").unwrap();
-        let stage = first.create_small_stage(&new, target).unwrap();
-        run(prepare(UNIT as u64, false));
-        run(Request::HashWindow {
-            final_basis: true,
-            path: path(),
-            copy_id,
-            off: 0,
-            len: UNIT as u32,
-            block: UNIT as u64,
-            attempt: 0,
-        });
-        run(Request::ReuseComparedRange {
-            path: path(),
-            copy_id,
-            attempt: 0,
-            off: 0,
-            len: UNIT as u32,
-        });
-        first.write_small_stage(&new, None, &stage, None).unwrap();
-        for entry in fs::read_dir(directory).unwrap() {
-            let held = fs::read(entry.unwrap().path()).unwrap();
-            assert!(held.iter().all(|byte| *byte == held[0]));
+    fn operations_of_a_restricted_copy_share_no_stage() {
+        for small_first in [false, true] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            let (mut first, mut second) = (receiver(directory), receiver(directory));
+            first.require_whole_unit_writes();
+            second.require_whole_unit_writes();
+            let small = put("file", b"new");
+            let prepare = Request::Prepare {
+                path: b"logical/file".to_vec(),
+                size: 0,
+                inplace: false,
+                copy_id: small.copy_id,
+                mode: 0o600,
+                flags: 0,
+                acl: false,
+                scanned: ScannedDestination::Unknown,
+                attempt: 0,
+                create_if_missing: true,
+                group: None,
+                update: None,
+            };
+            let mut found = Vec::new();
+            let mut held = Vec::new();
+            for small_now in [small_first, !small_first] {
+                if small_now {
+                    let target = first.destination_mutation_target(b"file").unwrap();
+                    held.push(first.create_small_stage(&small, target).unwrap());
+                } else {
+                    let prepared = second.handle(&prepare);
+                    assert!(matches!(prepared, Response::Prepared(_)), "{prepared:?}");
+                }
+                assert_eq!(entries(directory), 1);
+                let entry = fs::read_dir(directory).unwrap().next().unwrap().unwrap();
+                found.push(entry.metadata().unwrap().ino());
+            }
+            // Both are still open, so no inode number was used again.
+            assert_ne!(found[0], found[1], "{small_first}");
         }
-        assert_eq!(entries(directory), 3);
     }
 
     #[test]
