@@ -146,7 +146,6 @@ impl Record {
         (metadata.dev(), metadata.ino()) == (self.dev, self.ino)
             && metadata.is_file()
             && metadata.nlink() == 1
-            && metadata.uid() == unsafe { libc::geteuid() }
     }
     fn bytes(&self) -> u64 {
         let ranges = self.blocks.keys().map(|block| self.range(*block));
@@ -190,6 +189,8 @@ impl Recovery {
             Some((name, value)) => (name.to_string(), value.to_str()?.to_owned()),
             None => Default::default(),
         };
+        // Without a place for records this is no news for each download.
+        crate::user_dirs::cache_dir().context("no directory for the record")?;
         let (parent, target) = place.target.leaf()?;
         let (dev, ino) = if parent.is_empty() {
             let root = place.root.identity();
@@ -234,16 +235,21 @@ impl Recovery {
     /// be used for `stage`.
     pub fn donor(&mut self, stage: &File) -> Option<Donor> {
         let old = self.earlier.take()?;
+        let blocks = old.size.div_ceil(old.block.max(1));
+        let owner = stage.metadata().ok().map(|stage| stage.uid());
         let same = old.schema == 1
             && old.place == self.record.place
             && (&old.version, old.size) == (&self.record.version, self.record.size)
             && old.block >= BLOCK
-            && old.block.is_multiple_of(BLOCK);
+            && old.block.is_multiple_of(BLOCK)
+            && old.blocks.keys().all(|block| *block < blocks);
         let donor = old
             .path(&self.parent)
             .and_then(|path| self.root.open_regular_read(&path));
         let donor = donor.ok().filter(|donor| {
-            same && donor.metadata().is_ok_and(|metadata| old.is(&metadata))
+            same && donor
+                .metadata()
+                .is_ok_and(|metadata| old.is(&metadata) && Some(metadata.uid()) == owner)
                 && crate::fsops::SeedAccess::new(stage).admits(donor)
         });
         let Some(file) = donor else {
@@ -323,11 +329,11 @@ impl Recovery {
 
     /// Add the blocks that are finished since the last time. The data can still
     /// be on its way to the disk. If the machine stops before it is there, the
-    /// sums show that.
-    fn save(&mut self, stage: &File, written: &Written, stop: impl Fn() -> bool) -> Result<()> {
+    /// sums show that. Returns whether there is a use in adding more later.
+    fn save(&mut self, stage: &File, written: &Written, stop: impl Fn() -> bool) -> Result<bool> {
         // The record could not be changed before, and still names that file.
         if self.earlier.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let check = self.record.check();
         let mut buffer = vec![0; BLOCK as usize];
@@ -338,7 +344,7 @@ impl Recovery {
                 continue;
             }
             if stop() {
-                break;
+                return Ok(false);
             }
             let (mut sum, mut at) = (check.sum(), range.start);
             while at < range.end {
@@ -350,14 +356,11 @@ impl Recovery {
             let sum = sum.finish();
             // What is not in the record is not kept.
             if recorded && !self.state.add(block, &sum)? {
-                break;
+                return Ok(false);
             }
             self.record.blocks.insert(block, sum);
         }
-        if !recorded && !self.record.blocks.is_empty() {
-            self.state.save(&self.record)?;
-        }
-        Ok(())
+        Ok(recorded || self.record.blocks.is_empty() || self.state.save(&self.record)?)
     }
 
     /// Record what is finished now and then while `download` runs, and at last
@@ -377,7 +380,7 @@ impl Recovery {
                 while ended.recv_timeout(worth_keeping()) == Err(RecvTimeoutError::Timeout) {
                     let written = lock(written).clone();
                     let stop = || ended.try_recv() == Err(TryRecvError::Disconnected);
-                    if recovery.save(stage, &written, stop).is_err() {
+                    if !recovery.save(stage, &written, stop).unwrap_or(false) {
                         return;
                     }
                 }

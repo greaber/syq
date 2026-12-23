@@ -72,12 +72,12 @@ class Source(BaseHTTPRequestHandler):
                 if case.down:
                     self.close_connection = True
                     return
+                time.sleep(max(0, began + start / case.pace - time.monotonic()))
                 piece = data[start:start + (1 << 16)]
                 self.wfile.write(piece)
                 with self.server.lock:
                     case.sent += len(piece)
                     case.ranged += len(piece) if status == 206 else 0
-                time.sleep(max(0, began + start / case.pace - time.monotonic()))
         except OSError:
             self.close_connection = True
 
@@ -229,6 +229,31 @@ def damaged(download):
             file.seek(block + 1000)
             file.write(b'damage')
     download.finish()
+
+
+def truncated(download):
+    """As after a crash of the machine: the file ends sooner than its record says."""
+    download.stop()
+    [partial] = download.partials()
+    os.truncate(partial, 2 * MIB)
+    _, output = download.finish()
+    assert 'cannot reuse' not in output, output
+
+
+def locked(download):
+    """The partial file cannot be read, and does not stay for ever."""
+    download.stop()
+    download.partials()[0].chmod(0)
+    download.finish()
+
+
+def homeless(download):
+    """Without a place for records it works as before, and says nothing about that."""
+    download.case.pace = 64 * MIB
+    process = download.start(HOME='', XDG_CACHE_HOME='')
+    output = process.communicate(timeout=60)[1]
+    assert process.returncode == 0 and 'warning' not in output, output
+    assert download.target.read_bytes() == CONTENT
 
 
 def removed(download):
@@ -387,12 +412,12 @@ def protected(download):
 
 def small(download):
     """Without a whole block there is nothing to keep."""
-    download.case.content = CONTENT[:MIB - 1]
-    download.case.pace = MIB // 4
-    output = download.stop(after=MIB // 8)
+    content = download.case.content = CONTENT[:MIB // 8 - 1]
+    download.case.pace = MIB // 64
+    output = download.stop(after=1)
     assert 'run the same command again' not in output, output
     assert download.partials() == [] and download.records() == []
-    download.finish(CONTENT[:MIB - 1])
+    download.finish(content)
 
 
 def quick(download):
@@ -414,7 +439,8 @@ def together(download):
 
 
 def check(binary, directory, server):
-    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, removed, replaced, whole,
+    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, truncated,
+             locked, homeless, removed, replaced, whole,
              dated, refused, flushed, resuming, full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
     if 'release' in binary.parts:
         # Only a debug build records sooner than after ten seconds, or fails on demand.

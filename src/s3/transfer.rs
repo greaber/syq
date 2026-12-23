@@ -6015,7 +6015,13 @@ pub(crate) fn seed_download_parts(
         let mut done = 0;
         while done < length {
             let piece = (length - done).min(buffer.len() as u64) as usize;
-            output.read_exact_at(&mut buffer[..piece], offset + done)?;
+            match output.read_exact_at(&mut buffer[..piece], offset + done) {
+                // The donor ends before this part does.
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(None);
+                }
+                result => result?,
+            }
             sum.update(&buffer[..piece]);
             if let Some(converted) = &mut converted {
                 converted.update(&buffer[..piece]);
