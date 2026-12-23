@@ -363,14 +363,17 @@ fn first_copy(files: usize) -> Spec {
 fn slow_reads_of_new_files_deliver_them_one_by_one() {
     let mut s = first_copy(16);
     s.jitter_pct = 0;
-    let result = run(&s, 1, 1, 32, None);
+    let result = run(&s, 1, 0, 1, None);
     assert_eq!(result.first_us, s.setup_us + s.read_us + s.write_us);
     assert_eq!(result.elapsed_us, s.setup_us + 16 * s.read_us + s.write_us);
     assert_eq!(result.peak_unacknowledged, 1);
+    // Neither a fixed count nor an update does that.
+    let fixed = run(&s, 1, 1, 32, None);
     s.new = false;
-    let update = run(&s, 1, 1, 32, None);
-    assert_eq!(update.peak_unacknowledged, 16);
-    assert_eq!(update.elapsed_us, result.elapsed_us + 15 * s.write_us);
+    for other in [fixed, run(&s, 1, 0, 1, None)] {
+        assert_eq!(other.peak_unacknowledged, 16);
+        assert_eq!(other.elapsed_us, result.elapsed_us + 15 * s.write_us);
+    }
 }
 
 #[test]
@@ -387,6 +390,41 @@ fn a_first_copy_from_slow_storage_soon_has_enough_workers() {
     };
     let time = run(&slow, 1, 0, 256, None).elapsed_us as f64 / 1e6;
     assert!(time < 11., "{time}");
+}
+
+#[test]
+fn a_first_copy_gives_up_a_count_from_better_times() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let path = tmp.path().join("history.sqlite");
+    let learned = run(&first_copy(4096), 1, 0, 256, Some(&path));
+    assert!(learned.path.last().unwrap().1 >= 128, "{learned:?}");
+    let tight = Spec {
+        read_us: 20_000,
+        read_slots: 4,
+        contention_pct: 60,
+        ..first_copy(16384)
+    };
+    let alone = run(&tight, 1, 0, 256, None);
+    let next = run(&tight, 1, 0, 256, Some(&path));
+    assert!(next.learned.is_some_and(|workers| workers >= 128));
+    assert!(next.path[0].1 > 64, "{next:?}");
+    let ratio = next.elapsed_us as f64 / alone.elapsed_us as f64;
+    assert!(ratio < 1.3, "{ratio}: {:?}, {:?}", next.path, alone.path);
+}
+
+#[test]
+fn a_start_is_restored_only_against_what_the_first_files_showed() {
+    // The first reads take longer than the usual wait for busy readers.
+    let slow = Spec {
+        read_us: 1_000_000,
+        read_slots: 2,
+        contention_pct: 60,
+        ..first_copy(300)
+    };
+    let copy = run(&slow, 1, 0, 256, None);
+    let fixed = run(&slow, 1, 3, 256, None);
+    let ratio = copy.elapsed_us as f64 / fixed.elapsed_us as f64;
+    assert!(ratio < 1.5, "{ratio}: {:?}", copy.path);
 }
 
 #[test]

@@ -2208,17 +2208,19 @@ fn first_files_score_a_count_once_they_tell_enough() {
     let score = first.score(after(0.5), delivered(100), 50, None).unwrap();
     assert!((score.rate - rate(200.0)).abs() < 1.0, "{score:?}");
     assert_eq!((score.bytes, score.files), (100_000, 100));
+    first.rated(50, &score);
     let half_a_second = rate(200.0) / 2.0;
     assert!((first.work_left() as f64 - half_a_second).abs() < 2.0);
 
     // Each worker took a quarter of a second for a file. A trial that is
-    // clearly slower ends after three times as long.
-    let base = Some(rate(200.0));
+    // hopeless ends after three times as long, once it delivered something.
+    let hopeless = Some(rate(140.0));
     let trial = |first: &mut FirstFiles, at: f64, files: u64| {
-        first.score(after(at), delivered(100 + files), 100, base)
+        first.score(after(at), delivered(100 + files), 100, hopeless)
     };
     assert!(trial(&mut first, 0.5 + 0.7, 90).is_none());
     assert!(trial(&mut first, 0.5 + 0.8, 120).is_none());
+    assert!(trial(&mut first, 0.5 + 0.8, 7).is_none());
     let score = trial(&mut first, 0.5 + 0.8, 100).unwrap();
     assert!((score.rate - rate(125.0)).abs() < 1.0, "{score:?}");
     // The next window starts there.
@@ -2295,6 +2297,7 @@ fn the_first_search_ends_when_nothing_is_left_to_judge() {
         fn slow_reads(&self) -> Option<SlowReads> {
             Some(SlowReads {
                 since: self.since,
+                delivered: (0, 0),
                 until: self.since,
             })
         }

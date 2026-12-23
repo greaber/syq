@@ -89,13 +89,13 @@ impl WorkSource for Copy {
     }
     fn take_batch_start(&self, active: usize) -> usize {
         let mut s = self.state.lock().unwrap();
-        if s.visible != s.spec.files {
+        let portions = s.portions;
+        if s.visible != s.spec.files || portions && s.slow_portion.is_none() {
             return 0;
         }
         let target = std::mem::take(&mut s.batch_start);
         if target == 0
-            || s.slow_portion.is_none()
-                && s.workers.iter().filter(|w| w.reading.is_some()).count() <= active / 2
+            || !portions && s.workers.iter().filter(|w| w.reading.is_some()).count() <= active / 2
         {
             return 0;
         }
@@ -104,10 +104,11 @@ impl WorkSource for Copy {
     }
     fn slow_reads(&self) -> Option<SlowReads> {
         let s = self.state.lock().unwrap();
-        let (since, until) = s.slow_portion.filter(|_| s.visible == s.spec.files)?;
+        let (since, delivered, until) = s.slow_portion.filter(|_| s.visible == s.spec.files)?;
         let at = |now| s.epoch + Duration::from_micros(now);
         Some(SlowReads {
             since: at(since),
+            delivered,
             until: at(until),
         })
     }
@@ -161,7 +162,8 @@ pub(super) fn run(
     } else {
         fixed
     };
-    let state = Transfer::new(spec.clone(), seed, limit, target, learned);
+    let mut state = Transfer::new(spec.clone(), seed, limit, target, learned);
+    state.portions = automatic && spec.portions();
     let initial = if automatic {
         spec.start(state.visible, target, learned.is_some())
     } else {

@@ -16,11 +16,13 @@ pub(super) const POLL: Duration = Duration::from_millis(10);
 /// Files that make a score: so many for each worker, and at least so many.
 const FOR_EACH_WORKER: u64 = 2;
 const AT_LEAST: u64 = 32;
+/// Files that a score takes even if it ends early.
+const EARLY: u64 = 8;
 /// More workers have to be so many times as fast.
 pub(super) const GAIN: f64 = 1.2;
 /// A trial slower than this share of the count before it ends early, after so
 /// many seconds and at least as long as that count took for so many files.
-const LOSS: f64 = 0.7;
+pub(super) const LOSS: f64 = 0.7;
 const PATIENCE: f64 = 0.2;
 const PATIENCE_FILES: f64 = 3.0;
 /// A trial needs so many seconds of work left at the last score.
@@ -43,7 +45,8 @@ pub(super) struct FirstFiles {
     since: Instant,
     /// Bytes and files delivered before.
     before: (u64, u64),
-    /// The last score, and the seconds a worker took for a file then.
+    /// The rate that a trial has to beat, and the seconds that a worker took
+    /// for a file then.
     last: Option<(f64, f64)>,
 }
 
@@ -53,6 +56,15 @@ pub(super) struct Delivered {
     pub seconds: f64,
     pub bytes: u64,
     pub files: u64,
+}
+
+impl Delivered {
+    pub fn speed(&self) -> history::Speed {
+        history::Speed {
+            bytes: self.bytes as f64 / self.seconds,
+            files: self.files as f64 / self.seconds,
+        }
+    }
 }
 
 impl FirstFiles {
@@ -79,27 +91,28 @@ impl FirstFiles {
     }
 
     /// The score of so many workers, once there is enough to tell, or once
-    /// they are clearly slower than `base`.
+    /// their rate is `hopeless`.
     pub fn score(
         &mut self,
         now: Instant,
         delivered: (u64, u64),
         workers: usize,
-        base: Option<f64>,
+        hopeless: Option<f64>,
     ) -> Option<Delivered> {
         let score = self.so_far(now, delivered);
         let per_file = self.last.map_or(0.0, |(_, per_file)| per_file);
         let enough = score.files >= AT_LEAST.max(FOR_EACH_WORKER * workers as u64);
-        let slower = base.is_some_and(|base| score.rate < LOSS * base)
+        let slower = hopeless.is_some_and(|rate| score.rate < rate)
+            && score.files >= EARLY
             && score.seconds >= PATIENCE.max(PATIENCE_FILES * per_file);
         if score.seconds <= 0.0 || !(enough || slower) {
             return None;
         }
-        self.rated(workers, &score);
         self.restart(now, delivered);
         Some(score)
     }
 
+    /// A count with this score is what the next trial has to beat.
     pub fn rated(&mut self, workers: usize, score: &Delivered) {
         let per_file = workers as f64 * score.seconds / score.files.max(1) as f64;
         self.last = Some((score.rate, per_file));

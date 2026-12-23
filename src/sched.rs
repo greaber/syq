@@ -1147,9 +1147,10 @@ pub struct Sched {
     slow_batch_reads: OnceLock<Instant>,
     /// Slow reads of small files stop early and hand back the rest.
     read_in_portions: AtomicBool,
-    /// When the first slow read of small files began, and how many
-    /// milliseconds later the latest one ended.
-    slow_since: OnceLock<Instant>,
+    /// When the first slow read of small files began, with the bytes and
+    /// files delivered by then, and how many milliseconds later the latest
+    /// one ended.
+    slow_since: OnceLock<(Instant, (u64, u64))>,
     slow_for: AtomicU64,
     uploading: AtomicUsize,
     /// The one file sharing an upload across the planner's channel and
@@ -1641,7 +1642,9 @@ impl Sched {
 
     pub fn take_batch_start(&self, active: usize) -> usize {
         let target = self.batch_start.load(Relaxed);
-        if target == 0 {
+        let portions = self.read_in_portions.load(Relaxed);
+        // The first slow read of new files shows what to compare with.
+        if target == 0 || portions && self.slow_since.get().is_none() {
             return 0;
         }
         let work = self.tuning_work(target, 0, 0);
@@ -1649,8 +1652,7 @@ impl Sched {
             return 0;
         }
         let target = self.batch_start.swap(0, Relaxed);
-        let slow = self.slow_since.get().is_some() || self.batch_readers.load(Relaxed) > active / 2;
-        if target == 0 || !slow {
+        if target == 0 || !portions && self.batch_readers.load(Relaxed) <= active / 2 {
             return 0;
         }
         self.slow_batch_reads.get_or_init(Instant::now);
@@ -1681,15 +1683,17 @@ impl Sched {
         Some(READ_PORTION)
     }
 
-    /// A read took at least a portion of time for so many small files. The
-    /// first slow one wakes the tuner.
-    pub fn note_slow_read(&self, started: Instant, files: usize) {
+    /// A read took at least a portion of time for so many small files. So
+    /// many bytes and files had been delivered when it began. The first slow
+    /// read wakes the tuner.
+    pub fn note_slow_read(&self, began: Instant, delivered: (u64, u64), files: usize) {
         if files > SLOW_PORTION_FILES {
             return;
         }
-        let first = self.slow_since.set(started).is_ok();
-        let since = self.slow_since.get().expect("set above").elapsed();
-        self.slow_for.store(since.as_millis() as u64, Relaxed);
+        let first = self.slow_since.set((began, delivered)).is_ok();
+        let since = self.slow_since.get().expect("set above").0;
+        self.slow_for
+            .store(since.elapsed().as_millis() as u64, Relaxed);
         if first {
             self.inner.lock().unwrap().unseen_slow_reads = true;
             self.tune_cv.notify_one();
@@ -1715,10 +1719,15 @@ impl Sched {
 
     /// Slow reads of small files, once the plan is complete.
     pub fn slow_reads(&self) -> Option<syq_tune::SlowReads> {
-        let since = *self.slow_since.get()?;
+        let &(since, delivered) = self.slow_since.get()?;
         let until = since + Duration::from_millis(self.slow_for.load(Relaxed));
-        (self.read_in_portions.load(Relaxed) && self.inner.lock().unwrap().scan_done)
-            .then_some(syq_tune::SlowReads { since, until })
+        (self.read_in_portions.load(Relaxed) && self.inner.lock().unwrap().scan_done).then_some(
+            syq_tune::SlowReads {
+                since,
+                delivered,
+                until,
+            },
+        )
     }
 
     pub fn slow_batch_reads(&self) -> bool {
@@ -1770,16 +1779,16 @@ impl Sched {
 
     pub fn wait_for_tuning(&self, timeout: Duration) {
         let mut guard = self.inner.lock().unwrap();
-        let idle = |inner: &mut Inner| {
-            self.tune_request.load(Relaxed) == 0
-                && !inner.abort
-                && !inner.finished()
-                && !(inner.scan_done && inner.unseen_slow_reads)
+        let due = |inner: &Inner| {
+            self.tune_request.load(Relaxed) != 0
+                || inner.abort
+                || inner.finished()
+                || inner.scan_done && inner.unseen_slow_reads
         };
-        if idle(&mut guard) {
+        if !due(&guard) {
             guard = self
                 .tune_cv
-                .wait_timeout_while(guard, timeout, idle)
+                .wait_timeout_while(guard, timeout, |inner| !due(inner))
                 .unwrap()
                 .0;
         }

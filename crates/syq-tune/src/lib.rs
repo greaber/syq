@@ -153,8 +153,9 @@ pub trait WorkSource: Send + Sync {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SlowReads {
-    /// When the first one began.
+    /// When the first one began, and the bytes and files delivered by then.
     pub since: Instant,
+    pub delivered: (u64, u64),
     /// When the latest one ended.
     pub until: Instant,
 }
@@ -688,6 +689,14 @@ struct Remembered {
     doubt: Option<f64>,
 }
 
+impl Remembered {
+    /// The share of the speed that so many workers have to reach. Fewer than
+    /// remembered can be slower, but only in proportion.
+    fn outdated_share(&self, active: usize) -> f64 {
+        OUTDATED * (active as f64 / self.workers as f64).min(1.0)
+    }
+}
+
 impl Policy {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_explore_down_for_test(&mut self, from: usize, base: f64) {
@@ -741,6 +750,18 @@ impl Policy {
         self
     }
 
+    /// The rate below which first files need no more evidence against the
+    /// active count.
+    fn hopeless_rate(&self) -> Option<f64> {
+        if let State::Explore { base, .. } = self.state {
+            return Some(first_files::LOSS * base);
+        }
+        let known = (self.remembered.as_ref())
+            .filter(|known| matches!(self.state, State::Initial) && self.active > known.usual)?;
+        let rate = known.speed.bytes + known.speed.files * FILE_CREDIT as f64;
+        Some(known.outdated_share(self.active) * rate)
+    }
+
     /// The score to go on with, unless the first ones at a remembered count are
     /// far too low. The second such score starts the search over. Trials would
     /// begin far above the right count for slower storage, where each has to
@@ -753,9 +774,8 @@ impl Policy {
         else {
             return Some(score);
         };
-        // Fewer workers than remembered can be slower, but only in proportion.
         // Files of another size make one of both speeds lower, not both.
-        let share = OUTDATED * (self.active as f64 / remembered.workers as f64).min(1.0);
+        let share = remembered.outdated_share(self.active);
         if speed.bytes > remembered.speed.bytes * share
             || speed.files > remembered.speed.files * share
         {
@@ -773,6 +793,7 @@ impl Policy {
                 tick: self.tick,
                 wall_clock: self.wall_clock,
                 empty_start: self.empty_start,
+                first_files: self.first_files,
                 due: [self.tick + PROBE_EVERY; 2],
                 history: std::mem::take(&mut self.history),
                 ..Self::new(remembered.usual, self.min, self.max)
@@ -1296,7 +1317,8 @@ impl Policy {
         let target = self.target(direction);
         if !self.set_candidate(target) {
             self.startup_doubling = false;
-            self.local_discovery = false;
+            // First files soon tell whether half as many are enough.
+            self.local_discovery &= self.first_files;
             // Bounds suppress probes in begin_due_probe, but the count can
             // later move away from a bound. Keep a finite retry deadline so
             // that direction can become eligible again, with normal backoff.
@@ -2116,7 +2138,7 @@ pub fn run_with_interval<S: WorkSource>(
     let mut short_ssh_probe = false;
     // A quick search, while small files are read slowly.
     let mut first_files = None;
-    let mut next_search = Some(Duration::ZERO);
+    let mut next_search = (policy.min < policy.max).then_some(Duration::ZERO);
     let delivered = || (meter.bytes(), meter.files());
     loop {
         // A decision to grow can leave the next workers parked for a
@@ -2150,10 +2172,13 @@ pub fn run_with_interval<S: WorkSource>(
         let due = next_search.is_some_and(|at| gate.since(policy_start) >= at);
         if let Some(slow) = sched.slow_reads().filter(|_| due) {
             if matches!(policy.state, State::Initial) {
-                first_files = Some(FirstFiles::new(
-                    slow.since.max(observations.start),
-                    observations.last,
-                ));
+                // Judge the count by all it did since reads became slow, unless
+                // it has changed in the meantime.
+                first_files = Some(if slow.since >= observations.start {
+                    FirstFiles::new(slow.since, slow.delivered)
+                } else {
+                    FirstFiles::new(observations.start, observations.last)
+                });
             } else if matches!(policy.state, State::Hold)
                 && gate.measurement_ready(active)
                 && first_files::still_slow(gate.now(), slow)
@@ -2178,7 +2203,11 @@ pub fn run_with_interval<S: WorkSource>(
                 gate.measurement_ready(active)
                     && first.so_far(gate.now(), delivered()).files >= active as u64
             }
-            None => observations.supplied && gate.since(policy_start) >= poll,
+            None => {
+                sched.slow_reads().is_none()
+                    && observations.supplied
+                    && gate.since(policy_start) >= poll
+            }
         };
         let batch_start = if can_restore {
             sched.take_batch_start(active).min(policy.max)
@@ -2358,14 +2387,19 @@ pub fn run_with_interval<S: WorkSource>(
                 // Parked workers finish their reads and still slow down others.
                 first.restart(gate.now(), delivered());
             } else if active == policy.n {
-                let base = policy.probe_base();
+                let hopeless = policy.hopeless_rate();
                 too_little_left = !sched.tuning_work(active, 0, FILE_CREDIT).parallel;
                 let score = (!too_little_left)
-                    .then(|| first.score(gate.now(), delivered(), active, base))
+                    .then(|| first.score(gate.now(), delivered(), active, hopeless))
                     .flatten();
                 if let Some(score) = score {
                     trace.first_files(active, &score);
-                    trace.observe(&mut policy, score.rate, "first_files");
+                    if let Some(rate) =
+                        trace.check_remembered(&mut policy, score.rate, score.speed())
+                    {
+                        first.rated(active, &score);
+                        trace.observe(&mut policy, rate, "first_files");
+                    }
                 }
             }
             if too_little_left || matches!(policy.state, State::Hold) {
@@ -2385,13 +2419,9 @@ pub fn run_with_interval<S: WorkSource>(
             sample,
         ) {
             if active == policy.n {
-                let Some(rate) = policy.check_remembered(score.rate, observations.scored) else {
-                    let reason = if policy.n == active {
-                        "remembered_count_doubted"
-                    } else {
-                        "remembered_count_dropped"
-                    };
-                    trace.decision(&policy, score.rate, reason);
+                let Some(rate) =
+                    trace.check_remembered(&mut policy, score.rate, observations.scored)
+                else {
                     continue;
                 };
                 let score = evidence::Score { rate, ..score };

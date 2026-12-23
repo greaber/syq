@@ -82,7 +82,8 @@ impl Spec {
         self.sizes.iter().all(|&size| size <= 64 << 10)
     }
 
-    // Reads of new files on one machine stop after a while (Sched::read_portion).
+    // Whether slow reads can stop after a while (Sched::read_portion). They
+    // do in automatic copies.
     fn portions(&self) -> bool {
         self.new && !self.ssh && self.small()
     }
@@ -161,6 +162,8 @@ impl Pool {
 
 struct Group {
     start: u64,
+    // Bytes and files that the copy had delivered by then.
+    delivered: (u64, u64),
     first: usize,
     next: usize,
     end: usize,
@@ -259,8 +262,10 @@ struct Transfer {
     // The most workers that slow reads can restore.
     batch_start: usize,
     slow_since: Option<u64>,
-    // When the first slow read began, and when the latest ended.
-    slow_portion: Option<(u64, u64)>,
+    portions: bool,
+    // Slow reads of new files (Sched::note_slow_read): when the first one
+    // began, what was delivered by then, and when the latest one ended.
+    slow_portion: Option<(u64, (u64, u64), u64)>,
     read: Pool,
     write: Pool,
     published: usize,
@@ -319,10 +324,11 @@ impl Transfer {
             next_setup: 0,
             busy: 0,
             visible,
-            queue: [0..visible].into(),
+            queue: std::iter::once(0..visible).collect(),
             queued: visible,
             scan_request: 0,
             slow_since: None,
+            portions: false,
             slow_portion: None,
             published: 0,
             outstanding: 0,
@@ -422,6 +428,7 @@ impl Transfer {
         }
         worker.reading = Some(Group {
             start: self.now,
+            delivered: (self.outcome.bytes, self.delivered as u64),
             first,
             next: first,
             end,
@@ -507,7 +514,7 @@ impl Transfer {
         let worker = &mut self.workers[id];
         let group = worker.reading.as_mut().unwrap();
         group.next += 1;
-        if self.spec.portions() && self.now - group.start >= 25_000 {
+        if self.portions && self.now - group.start >= 25_000 {
             worker.portion = group.next - group.first;
             if group.next < group.end {
                 let rest = group.next..group.end;
@@ -517,8 +524,9 @@ impl Transfer {
                 self.queue.push_front(rest);
             }
             if group.end - group.first <= 8 {
-                let since = self.slow_portion.map_or(group.start, |slow| slow.0);
-                self.slow_portion = Some((since, self.now));
+                let first = (group.start, group.delivered);
+                let (since, delivered) = self.slow_portion.map_or(first, |slow| (slow.0, slow.1));
+                self.slow_portion = Some((since, delivered, self.now));
             }
         }
         if group.next == group.end && self.now - group.start < 12_500 {

@@ -3065,16 +3065,7 @@ fn copy_with_slow_reads(
     );
     assert!(reading, "syq never read a file: {output:?}");
     assert_output_ok(&output);
-    for source in sources {
-        for directory in 0..8 {
-            let directory = format!("{source}{directory}");
-            let copied = t.path(destination).join(&directory);
-            for file in fs::read_dir(t.path(source).join(&directory)).unwrap() {
-                let file = file.unwrap();
-                assert_eq!(read(&file.path()), read(&copied.join(file.file_name())));
-            }
-        }
-    }
+    assert_small_trees_copied(t, sources, destination);
     let count = |kind: &str| {
         recorded(&format!("SELECT json_extract(data,'$.data.workers') FROM events WHERE json_extract(data,'$.kind')='{kind}'"))
             .unwrap()
@@ -3084,6 +3075,71 @@ fn copy_with_slow_reads(
         started: count("workers_start"),
         raised: raised(),
         considered: samples("AND json_extract(data,'$.data.work.parallel')") >= 2,
+    }
+}
+
+/// Copy with a delay for every small file, as from distant storage. Returns
+/// the limit for a start, the start, and then the first other count with
+/// whether it stayed.
+#[cfg(debug_assertions)]
+fn copy_with_delayed_reads(
+    t: &Tmp,
+    sources: &[&str],
+    destination: &str,
+    controls: &[&str],
+) -> (i64, i64, Option<(i64, bool)>) {
+    let history = t.path(&format!("history-of-{destination}.sqlite"));
+    let mut command = history_command(t);
+    command.arg("cp");
+    for source in sources {
+        command.args(["--srcs-in", &t.s(source)]);
+    }
+    let output = command
+        .args(["--into", &t.s(destination), "--no-progress"])
+        .args(controls)
+        .env("SYQ_TUNING_HISTORY", &history)
+        .env("SYQ_TEST_SMALL_READ_MS", "40")
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert_small_trees_copied(t, sources, destination);
+    let db = rusqlite::Connection::open(history).unwrap();
+    let first = |what: &str, condition: &str| {
+        let query = format!(
+            "SELECT json_extract(data,'$.data.{what}') FROM events
+             WHERE json_extract(data,'$.kind')={condition} ORDER BY sequence LIMIT 1"
+        );
+        rusqlite::OptionalExtension::optional(db.query_row(&query, [], |row| row.get(0))).unwrap()
+    };
+    let raised = first(
+        "active",
+        "'transition' AND json_extract(data,'$.data.reason')='local_batch_backlog'",
+    )
+    .map(|count: i64| {
+        let kept = first(
+            "requested",
+            "'decision' AND json_extract(data,'$.data.trigger')='first_files'",
+        );
+        (count, kept.is_some_and(|requested| requested >= count))
+    });
+    (
+        first("workers", "'starting_count'").unwrap(),
+        first("workers", "'workers_start'").unwrap(),
+        raised,
+    )
+}
+
+#[cfg(debug_assertions)]
+fn assert_small_trees_copied(t: &Tmp, sources: &[&str], destination: &str) {
+    for source in sources {
+        for directory in 0..8 {
+            let directory = format!("{source}{directory}");
+            let copied = t.path(destination).join(&directory);
+            for file in fs::read_dir(t.path(source).join(&directory)).unwrap() {
+                let file = file.unwrap();
+                assert_eq!(read(&file.path()), read(&copied.join(file.file_name())));
+            }
+        }
     }
 }
 
@@ -3102,7 +3158,6 @@ fn small_tree(t: &Tmp, root: &str, tree: &str, count: usize, seed: u64) {
 #[test]
 fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
     let t = Tmp::new();
-    // Four workers or more, so that one may be late when the tuner looks.
     small_tree(&t, "few", "few", 500, 0);
     small_tree(&t, "other", "other", 500, 1000);
     // Enough that workers start while planning continues.
@@ -3121,14 +3176,15 @@ fn slow_reads_give_copies_of_new_files_up_to_sixteen_workers() {
         (&["few", "other"], "used-by-both", &[]),
         (&["many"], "new-limited", &eight),
     ] {
-        let copy = copy_with_slow_reads(&t, sources, destination, controls, None);
-        let most = copy.limit.min(16);
+        let (limit, started, raised) = copy_with_delayed_reads(&t, sources, destination, controls);
+        // More workers make up for the delay, so they stay.
+        let most = limit.min(16);
         assert_eq!(
-            copy.raised,
-            (most > copy.started).then_some(most),
-            "{sources:?} into {destination}: {copy:?}"
+            raised,
+            (most > started).then_some((most, true)),
+            "{sources:?} into {destination} from {started} of {limit}"
         );
-        assert!(controls.is_empty() || copy.limit <= 8, "{copy:?}");
+        assert!(controls.is_empty() || limit <= 8, "{limit}");
     }
 }
 
@@ -3173,47 +3229,6 @@ fn slow_reads_leave_other_copies_as_they_were() {
     let late = || old("late");
     let copy = copy_with_slow_reads(&t, &["few", "other"], "late", &[], Some(&late));
     assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn first_files_from_slow_storage_raise_the_count_for_new_files_only() {
-    let t = Tmp::new();
-    small_tree(&t, "source", "tree", 400, 0);
-    // What the tuner made of the first files of a copy: how many scores, and
-    // how many of them kept a higher count.
-    let copy = |history: &str| {
-        let output = history_command(&t)
-            .args(["cp", "--srcs-in", &t.s("source"), "--into", &t.s("copy")])
-            .arg("--no-progress")
-            .env("SYQ_TUNING_HISTORY", t.path(history))
-            .env("SYQ_TEST_SMALL_READ_MS", "40")
-            .run()
-            .unwrap();
-        assert_output_ok(&output);
-        for file in 0..400 {
-            let name = format!("tree{}/f{file}", file % 8);
-            let copied = read(&t.path("copy").join(&name));
-            assert_eq!(copied, read(&t.path("source").join(&name)), "{name}");
-        }
-        let db = rusqlite::Connection::open(t.path(history)).unwrap();
-        let count = |condition: &str| -> i64 {
-            let query = format!("SELECT count(*) FROM events WHERE {condition}");
-            db.query_row(&query, [], |row| row.get(0)).unwrap()
-        };
-        (
-            count("json_extract(data,'$.data.disposition')='first_files'"),
-            count("json_extract(data,'$.data.trigger')='first_files' AND json_extract(data,'$.data.reason')='probe_accepted'"),
-        )
-    };
-    let (scores, raised) = copy("first.sqlite");
-    assert!(
-        scores >= 2 && raised >= 1,
-        "{scores} scores, {raised} raised"
-    );
-    // The same files again, now all to replace.
-    small_tree(&t, "source", "tree", 400, 10_000);
-    assert_eq!(copy("update.sqlite"), (0, 0));
 }
 
 #[cfg(debug_assertions)]

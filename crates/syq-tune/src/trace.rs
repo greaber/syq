@@ -193,14 +193,28 @@ impl Trace {
         self.event("decision", payload);
     }
 
-    /// A decision about the current count that did not take a trial.
-    pub fn decision(&mut self, policy: &Policy, score: f64, reason: &str) {
-        self.waiting = None;
-        self.event(
-            "decision",
-            json!({"reason":reason,"score":score,"ending_observation":self.observation,
-            "after":snapshot(policy),"active":policy.active(),"requested":policy.n}),
-        );
+    /// `Policy::check_remembered`, with a record of what it decided.
+    pub(super) fn check_remembered(
+        &mut self,
+        policy: &mut Policy,
+        score: f64,
+        speed: history::Speed,
+    ) -> Option<f64> {
+        let rate = policy.check_remembered(score, speed);
+        if rate.is_none() {
+            let reason = if policy.n == policy.active() {
+                "remembered_count_doubted"
+            } else {
+                "remembered_count_dropped"
+            };
+            self.waiting = None;
+            self.event(
+                "decision",
+                json!({"reason":reason,"score":score,"ending_observation":self.observation,
+                "after":snapshot(policy),"active":policy.active(),"requested":policy.n}),
+            );
+        }
+        rate
     }
 
     pub fn refresh_baseline_with_congestion(

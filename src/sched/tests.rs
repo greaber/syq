@@ -1313,7 +1313,8 @@ fn claimed_group(sched: &Sched, count: usize) -> (Vec<usize>, FastBatchHandle) {
     files.extend(sched.take_small(16, count - 1, u64::MAX));
     sched.mark_fast(count - 1);
     let sizes = files.iter().map(|&file| (16, file)).collect();
-    let (group, batch) = sched.share_fast_groups(sizes, [0..count].into());
+    let groups = std::iter::once(0..count).collect();
+    let (group, batch) = sched.share_fast_groups(sizes, groups);
     assert_eq!(group, 0..count);
     (files, batch)
 }
@@ -1363,12 +1364,13 @@ fn slow_reads_are_only_known_for_complete_plans_read_in_portions() {
         assert_eq!(sched.read_portion(), None);
         sched.read_in_portions(true);
         assert_eq!(sched.read_portion(), Some(READ_PORTION));
-        sched.note_slow_read(started, read);
+        sched.note_slow_read(started, (4096, 1), read);
+        sched.note_slow_read(Instant::now(), (8192, 2), read);
         assert_eq!(sched.slow_reads(), None);
         sched.scan_done();
         assert_eq!(
-            sched.slow_reads().map(|slow| slow.since),
-            slow.then_some(started)
+            sched.slow_reads().map(|slow| (slow.since, slow.delivered)),
+            slow.then_some((started, (4096, 1)))
         );
         // Something turned up that this copy replaces.
         sched.read_in_portions(false);
@@ -1391,12 +1393,12 @@ fn the_first_slow_read_wakes_the_tuner_once() {
         })
     };
     let still = Duration::from_millis(20);
-    sched.note_slow_read(Instant::now(), 1);
+    sched.note_slow_read(Instant::now(), (0, 0), 1);
     assert!(rx.recv_timeout(still).is_err(), "the plan is not complete");
     sched.scan_done();
     rx.recv_timeout(Duration::from_secs(60)).unwrap();
     tuner.join().unwrap();
-    sched.note_slow_read(Instant::now(), 1);
+    sched.note_slow_read(Instant::now(), (0, 0), 1);
     let started = Instant::now();
     sched.wait_for_tuning(still);
     assert!(started.elapsed() >= still);
@@ -1410,8 +1412,12 @@ fn a_slow_read_restores_a_start_without_busy_readers() {
     }
     sched.scan_done();
     sched.read_in_portions(true);
-    sched.note_slow_read(Instant::now(), 1);
     sched.set_batch_start(16);
+    // Busy readers alone show nothing to compare with.
+    sched.batch_read(|| {
+        sched.batch_read(|| assert_eq!(sched.take_batch_start(2), 0));
+    });
+    sched.note_slow_read(Instant::now(), (0, 0), 1);
     assert_eq!(sched.take_batch_start(2), 16);
     assert_eq!(sched.take_batch_start(2), 0);
 }
