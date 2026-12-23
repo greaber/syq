@@ -5,15 +5,14 @@ use crate::rooted::{RelativePath, Root};
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
+    fs::File,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, Mutex,
     },
-    time::Duration,
 };
-use tokio::time::Instant;
 
 // Keep the lock even after a checkpoint fails: another process must not reuse
 // an older checkpoint while this transfer is still writing the same partial.
@@ -46,7 +45,7 @@ impl State {
     fn peek_at<T: DeserializeOwned>(path: &std::path::Path, identity: &[u8]) -> Option<T> {
         check_private(path).ok()?;
         let record = RelativePath::new(format!("{}.json", record_name(identity)).as_bytes());
-        let text = read_record(&Root::open(path).ok()?, &record.ok()?).ok()??;
+        let (_, text) = read_record(&Root::open(path).ok()?, &record.ok()?).ok()??;
         serde_json::from_slice(&text).ok()
     }
     fn open_at(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
@@ -82,7 +81,7 @@ impl State {
             }
         }
     }
-    pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+    pub fn load<T: Serialize + DeserializeOwned>(&self) -> Result<Option<T>> {
         let Some(state) = self
             .persistent
             .as_ref()
@@ -110,28 +109,17 @@ impl State {
         }
         Ok(())
     }
-    /// Save the progress of a transfer if that is due, and say whether it was.
-    /// The record grows with each part, so it is rewritten a second after it
-    /// was last `saved` at the earliest. Whatever is not saved when syq is
-    /// killed is only transferred again.
-    pub fn save_progress<T: Serialize>(
-        &self,
-        saved: &mut Instant,
-        value: impl FnOnce() -> T,
-    ) -> Result<bool> {
-        static SHARE: Mutex<Share> = Mutex::new(Share { next: None });
-        if saved.elapsed() < Duration::from_secs(1) {
-            return Ok(false);
+    /// Add a finished part to the map that ends the saved or loaded record.
+    /// It replaces one of the same number.
+    pub fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
+        if let Some(state) = self
+            .persistent
+            .as_ref()
+            .filter(|_| self.writable.load(Relaxed))
+        {
+            self.optional(state.add(number, part))?;
         }
-        // If another transfer is saving now, this one would wait for it.
-        let Some(mut share) = SHARE.try_lock().ok().filter(|share| share.due()) else {
-            return Ok(false);
-        };
-        let began = Instant::now();
-        self.save(&value())?;
-        *saved = Instant::now();
-        share.spent(*saved - began);
-        Ok(true)
+        Ok(())
     }
     pub fn clear(&self) -> Result<()> {
         self.recorded.store(false, Relaxed);
@@ -148,22 +136,6 @@ impl State {
     }
     pub fn has_record(&self) -> bool {
         self.recorded.load(Relaxed)
-    }
-}
-
-/// Lets all transfers of the process together spend a twentieth of the time at
-/// most on saving progress. ext4 and Btrfs write a file out before they rename
-/// it over another, and lock the directory meanwhile. On a disk that is busy
-/// with the copy itself that takes long, and every other record waits for it.
-struct Share {
-    next: Option<Instant>,
-}
-impl Share {
-    fn due(&self) -> bool {
-        self.next.is_none_or(|next| Instant::now() >= next)
-    }
-    fn spent(&mut self, time: Duration) {
-        self.next = Some(Instant::now() + time * 20);
     }
 }
 // A recovery problem the user should resolve rather than have syq bypass.
@@ -246,22 +218,70 @@ const MAX_RECORD: u64 = 16 * 1024 * 1024;
 fn record_name(identity: &[u8]) -> String {
     blake3::hash(identity).to_hex().to_string()
 }
-/// The text of a record, `None` if there is none, or an empty one if it is
-/// too large to be a record.
-fn read_record(root: &Root, path: &RelativePath) -> Result<Option<Vec<u8>>> {
+/// The file of a record and its text, which is empty if it is too large to be
+/// a record. `None` if there is no record, or if the machine stopped before
+/// anything of it was on the disk.
+fn read_record(root: &Root, path: &RelativePath) -> Result<Option<(File, Vec<u8>)>> {
     if root.metadata_optional(path)?.is_none() {
         return Ok(None);
     }
-    let file = root.open_regular_read(path)?;
+    let file = root
+        .open_regular_read_write(path)
+        .or_else(|_| root.open_regular_read(path))?;
     let m = file.metadata()?;
     if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
         bail!("S3 recovery record is not a private file owned by this user");
     }
+    if m.len() == 0 {
+        return Ok(None);
+    }
     let mut text = Vec::new();
     if m.len() <= MAX_RECORD {
-        file.take(MAX_RECORD + 1).read_to_end(&mut text)?;
+        (&file).take(MAX_RECORD + 1).read_to_end(&mut text)?;
     }
-    Ok(Some(text))
+    Ok(Some((file, text)))
+}
+
+/// A record ends with the map of its finished parts, each on a line of its
+/// own. The next one is written over these last braces, together with new
+/// ones. So the record is complete after a single small write, and nothing is
+/// renamed over another file: ext4 and Btrfs start writing a file out then,
+/// with the directory locked, which takes long on a disk that is busy.
+const END: &[u8] = b"\n}}";
+
+/// What a record says without the part that was being added when syq was
+/// killed, the machine stopped or the disk was full.
+fn without_last_part<T: DeserializeOwned>(text: &[u8]) -> Option<T> {
+    let end = text.iter().rposition(|&byte| byte == b'\n')?;
+    serde_json::from_slice(&[&text[..end], END].concat()).ok()
+}
+
+/// The end of a record, where parts can be added.
+struct End {
+    file: File,
+    length: u64,
+    first: bool,
+}
+impl End {
+    fn of(file: File, text: &[u8]) -> Option<Self> {
+        let map = text.strip_suffix(END)?;
+        Some(Self {
+            file,
+            length: text.len() as u64,
+            first: map.ends_with(b"{"),
+        })
+    }
+    fn add(&mut self, number: u64, part: &impl Serialize) -> Result<()> {
+        let comma = if self.first { "" } else { "," };
+        let mut text = format!("{comma}\"{number}\":").into_bytes();
+        serde_json::to_writer(&mut text, part)?;
+        text.extend(END);
+        let start = self.length - 2;
+        self.file.write_all_at(&text, start)?;
+        self.length = start + text.len() as u64;
+        self.first = false;
+        Ok(())
+    }
 }
 
 struct PersistentState {
@@ -269,6 +289,7 @@ struct PersistentState {
     root: Arc<Root>,
     name: String,
     _lock: LockFile,
+    end: Mutex<Option<End>>,
 }
 impl PersistentState {
     fn open(path: std::path::PathBuf, identity: &[u8]) -> Result<Self> {
@@ -284,6 +305,7 @@ impl PersistentState {
             root,
             name,
             _lock: lock,
+            end: Mutex::new(None),
         };
         // Only the lock holder writes this file, so one found now was left by
         // an interrupted save.
@@ -299,8 +321,8 @@ impl PersistentState {
     fn path(&self) -> Result<RelativePath> {
         RelativePath::new(format!("{}.json", self.name).as_bytes())
     }
-    pub fn load<T: DeserializeOwned>(&self) -> Result<Option<T>> {
-        let Some(text) = read_record(&self.root, &self.path()?)? else {
+    pub fn load<T: Serialize + DeserializeOwned>(&self) -> Result<Option<T>> {
+        let Some((file, text)) = read_record(&self.root, &self.path()?)? else {
             return Ok(None);
         };
         let invalid = || {
@@ -309,23 +331,46 @@ impl PersistentState {
                 self.directory.join(format!("{}.json", self.name)).display()
             ))
         };
-        match serde_json::from_slice(&text) {
-            Ok(value) => Ok(Some(value)),
-            Err(error) => Err(anyhow::Error::new(error).context(invalid())),
+        let (value, end) = match serde_json::from_slice(&text) {
+            Ok(value) => (value, End::of(file, &text)),
+            Err(error) => match without_last_part(&text) {
+                Some(value) => (value, None),
+                None => return Err(anyhow::Error::new(error).context(invalid())),
+            },
+        };
+        let complete = end.is_some();
+        *self.end.lock().unwrap() = end;
+        if !complete {
+            // An earlier version wrote it, or a part is cut off. Where it
+            // cannot be replaced, what it says is still good.
+            let _ = self.save(&value);
         }
+        Ok(Some(value))
     }
     pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
         let tmp = self.temporary()?;
         let mut file = self.root.create_file(&tmp, 0o600)?;
         // One write: serializing straight to the file costs a syscall per token.
-        file.write_all(&serde_json::to_vec(value)?)?;
+        let mut text = serde_json::to_vec(value)?;
+        if text.ends_with(b"}}") {
+            text.truncate(text.len() - 2);
+            text.extend(END);
+        }
+        file.write_all(&text)?;
         // Recovery handles interrupted processes, not machine-crash durability.
         self.root.rename_regular_if_same(
             &tmp,
             &self.path()?,
             (file.metadata()?.dev(), file.metadata()?.ino()),
         )?;
+        *self.end.lock().unwrap() = End::of(file, &text);
         Ok(())
+    }
+    fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
+        let mut end = self.end.lock().unwrap();
+        let end = end.as_mut().context("S3 recovery record is read-only")?;
+        end.add(number, part)
+            .context("add a part to the S3 recovery record")
     }
     pub fn clear(&self) -> Result<()> {
         let p = self.path()?;
@@ -375,26 +420,76 @@ mod tests {
         assert_eq!(std::fs::read(blocked).unwrap(), b"not a directory");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn progress_is_saved_once_a_second_and_less_often_where_that_takes_long() {
-        use tokio::time::advance;
+    #[test]
+    fn a_record_is_complete_after_each_part() {
+        use serde_json::{json, Value};
         let temp = crate::test_support::tempdir().unwrap();
-        let state = State::open_at(temp.path().join("cache"), b"download").unwrap();
-        let mut saved = Instant::now();
-        let mut save = |value: u32| state.save_progress(&mut saved, || value).unwrap();
-        assert!(!save(1));
-        advance(Duration::from_secs(1)).await;
-        assert!(save(2));
-        assert!(!save(3));
-        assert_eq!(state.load::<u32>().unwrap(), Some(2));
+        let cache = temp.path().join("cache");
+        let path = cache.join(format!("{}.json", record_name(b"download")));
+        let written = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        let state = State::open_at(cache.clone(), b"download").unwrap();
+        state.save(&json!({"id": "a", "parts": {}})).unwrap();
+        for (part, hash, expected) in [
+            (10, "ten", json!({"10": "ten"})),
+            (2, "two", json!({"10": "ten", "2": "two"})),
+            // It was transferred again.
+            (10, "new", json!({"10": "new", "2": "two"})),
+        ] {
+            state.add(part, &hash).unwrap();
+            assert_eq!(written(), json!({"id": "a", "parts": expected}));
+        }
+        drop(state);
+        // Another run goes on with the record, also with that of an earlier
+        // version, which is all on one line.
+        for earlier in [false, true] {
+            if earlier {
+                std::fs::write(&path, r#"{"id":"a","parts":{"10":"new","2":"two"}}"#).unwrap();
+            }
+            let state = reopen(&cache, b"download").unwrap();
+            let record = json!({"id": "a", "parts": {"10": "new", "2": "two"}});
+            assert_eq!(state.load().unwrap(), Some(record));
+            state.add(3, &"three").unwrap();
+            let parts = json!({"10": "new", "2": "two", "3": "three"});
+            assert_eq!(written(), json!({"id": "a", "parts": parts}));
+        }
+    }
 
-        let mut share = Share { next: None };
-        assert!(share.due());
-        share.spent(Duration::from_millis(50));
-        advance(Duration::from_millis(999)).await;
-        assert!(!share.due());
-        advance(Duration::from_millis(1)).await;
-        assert!(share.due());
+    #[test]
+    fn a_record_whose_end_is_missing_keeps_the_parts_before_it() {
+        use serde_json::{json, Value};
+        let temp = crate::test_support::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let path = cache.join(format!("{}.json", record_name(b"upload")));
+        let state = State::open_at(cache.clone(), b"upload").unwrap();
+        state.save(&json!({"id": "a", "parts": {}})).unwrap();
+        for part in 0..3 {
+            state
+                .add(part, &json!({"etag": "\"a\\n,{b}\"", "length": 5}))
+                .unwrap();
+        }
+        let text = std::fs::read(&path).unwrap();
+        let lines = |text: &[u8]| text.iter().filter(|&&byte| byte == b'\n').count();
+        // Each part ends with a line break, and so does what comes before them.
+        assert_eq!(lines(&text), 4);
+        for length in (0..=text.len()).filter(|&length| lines(&text[..length]) > 0) {
+            // A machine that stopped can leave zeros where more was written.
+            for zeros in [0, 7] {
+                let mut left = text[..length].to_vec();
+                left.resize(length + zeros, 0);
+                std::fs::write(&path, left).unwrap();
+                let parts = |state: &State| {
+                    let record: Value = state.load().unwrap().unwrap();
+                    record["parts"].as_object().unwrap().len()
+                };
+                assert_eq!(parts(&state), lines(&text[..length]) - 1, "{length}");
+                state.add(9, &"next").unwrap();
+                assert_eq!(parts(&state), lines(&text[..length]), "{length}");
+            }
+        }
+        // Nothing of it was on the disk yet: there is nothing to go on with.
+        std::fs::write(&path, b"").unwrap();
+        assert!(state.load::<Value>().unwrap().is_none());
+        assert!(!state.has_record());
     }
 
     #[test]
