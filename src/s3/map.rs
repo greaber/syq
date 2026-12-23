@@ -469,8 +469,7 @@ impl<W: Write> Mapping<'_, W> {
                 object_time,
                 marker,
             };
-            let lookup =
-                (details || selected.is_none()).then_some((entry.key, selected.is_none()));
+            let lookup = (details || selected.is_none()).then_some((entry.key, selected.is_none()));
             Ok::<_, anyhow::Error>(Some((record, lookup)))
         };
         // A key that cannot be a mapping path, or that the selection fails on,
