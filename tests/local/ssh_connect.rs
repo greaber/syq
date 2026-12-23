@@ -294,7 +294,7 @@ fn an_ssh_session_uses_such_a_connection() {
 fn the_login_to_an_authorization_provider_uses_such_a_connection() {
     let t = Tmp::new();
     let (_server, port) = listen();
-    fake_ssh(&t, port, "");
+    fake_ssh(&t, port, "user alice");
     fs::create_dir_all(t.runtime()).unwrap();
     let _off = PersistenceOff(&t);
     let log = |set: &[(&str, &str)]| {
@@ -305,7 +305,7 @@ fn the_login_to_an_authorization_provider_uses_such_a_connection() {
             .unwrap();
         assert!(!output.status.success());
         let log = logged(&t);
-        fs::remove_file(t.path("rsh.log")).unwrap();
+        let _ = fs::remove_file(t.path("rsh.log"));
         log
     };
     assert_eq!(log(&[]), [format!("syq connected to {port} nodelay True")]);
