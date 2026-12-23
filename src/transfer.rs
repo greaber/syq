@@ -6422,14 +6422,6 @@ fn run_transfer(
                 && src.path != b"~"
                 && !matches!(src.basename().as_slice(), b"" | b"." | b".." | b"/")
         });
-    // Exact files cannot cover another selection, even across parents.
-    // Scan them afresh here: native validation was before destination
-    // setup and its observations can already be stale.
-    let file_scans = named && !opts.inode_preservation.any();
-    let sibling_scans = named && {
-        let parent = parent_path(&srcs[0].path);
-        srcs.iter().all(|src| parent_path(&src.path) == parent)
-    };
     let mut queued_until = 0;
     for (source_index, src) in srcs
         .iter()
@@ -6451,38 +6443,19 @@ fn run_transfer(
                 scan_err = Some(error);
                 break;
             }
-        } else if source_index >= queued_until && (file_scans || sibling_scans) {
-            // Take the longer window.
-            let files = if file_scans {
-                (source_index..srcs.len())
-                    .take(MAX_FILE_SCANS)
-                    .take_while(|&i| fits_file_batch(&srcs[i], &roots[i], MAX_FILE_SCANS))
-                    .count()
-            } else {
-                0
-            };
-            let siblings = if sibling_scans {
-                MAX_SCANS.min(srcs.len() - source_index)
-            } else {
-                0
-            };
-            let window = files.max(siblings);
+        } else if source_index >= queued_until && named {
+            // Scan them all afresh here: native validation was before
+            // destination setup and its observations can already be stale.
+            let window = MAX_SCANS.min(srcs.len() - source_index);
             queued_until = source_index + window;
-            if window > 1 {
-                let scans = srcs[source_index..queued_until]
-                    .iter()
-                    .zip(&roots[source_index..queued_until])
-                    .map(|(src, registered)| (src.path.clone(), registered.selection.clone()))
-                    .collect();
-                let queued = if files >= siblings {
-                    src_ctl.queue_file_scans(scans)
-                } else {
-                    src_ctl.queue_scans(scans)
-                };
-                if let Err(error) = queued {
-                    scan_err = Some(error);
-                    break;
-                }
+            let scans = srcs[source_index..queued_until]
+                .iter()
+                .zip(&roots[source_index..queued_until])
+                .map(|(src, registered)| (src.path.clone(), registered.selection.clone()))
+                .collect();
+            if let Err(error) = src_ctl.queue_scans(scans) {
+                scan_err = Some(error);
+                break;
             }
         }
         st.active_source = Some(roots[source_index].selection.clone());
@@ -7607,14 +7580,6 @@ fn inspect_placement_target(conn: &mut dyn Conn, path: &[u8]) -> Result<Option<E
     )
 }
 
-fn fits_file_batch(source: &Location, root: &RegisteredSourceRoot, limit: usize) -> bool {
-    root.expected_leaf
-        .as_ref()
-        .is_some_and(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
-        && source_request_bytes(&source.path, Some(&root.selection))
-            <= SOURCE_BATCH_PATH_BYTES / limit
-}
-
 /// Look the sources up together, and again one by one if any fails: the first
 /// problem in argument order can be one that only shows once the entry is
 /// known, as with a selector for another type.
@@ -7626,14 +7591,7 @@ fn stat_native_selectors<'a>(
     opts: &Opts,
     mut visit: impl FnMut(&'a Location, Result<Option<Entry>>) -> Result<()>,
 ) -> Result<()> {
-    // Keep the control helper's thread budget available for transfer
-    // workers. Larger requests start a persistent metadata pool.
     let local = !opts.src_remote;
-    let most = if local {
-        MAX_NAMED_SCANS
-    } else {
-        crate::fsops::SERIAL_STAT_LIMIT
-    };
     let batch = args.native.interface == Interface::NativeCp
         && (local || !opts.dst_remote && !opts.restricted_source)
         && !opts.inode_preservation.any()
@@ -7644,14 +7602,15 @@ fn stat_native_selectors<'a>(
     }
     while !sources.is_empty() {
         let mut bytes = 0;
-        let fitting = sources
-            .iter()
-            .zip(roots)
-            .take(most)
-            .take_while(|(source, root)| {
-                bytes += source_request_bytes(&source.path, Some(&root.selection));
-                bytes <= SOURCE_BATCH_PATH_BYTES
-            });
+        let fitting =
+            sources
+                .iter()
+                .zip(roots)
+                .take(MAX_NAMED_SCANS)
+                .take_while(|(source, root)| {
+                    bytes += source_request_bytes(&source.path, Some(&root.selection));
+                    bytes <= SOURCE_BATCH_PATH_BYTES
+                });
         let window = fitting.count().max(1);
         let (group, rest) = sources.split_at(window);
         let (registered, rest_roots) = roots.split_at(window);

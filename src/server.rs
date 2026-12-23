@@ -1400,11 +1400,26 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // What `NativeRemoveListing` requests have named for the next
     // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
-    // What is left of a `Scans` request, which comes before the next one.
+    // What is left of a `Scans` request, which comes before the next one, and
+    // the sources among it, which threads may be reading.
     let mut scans = std::collections::VecDeque::new();
+    let mut named: Option<crate::scan::NamedSources> = None;
+    // The batches of a source's scan.
+    let scan_batches = if cfg!(target_os = "linux")
+        && checker.is_none()
+        && source_permit.is_none()
+        && capacity.is_some_and(|c| c.compact_scan())
+    {
+        crate::scan::Batching::Compact
+    } else {
+        crate::scan::Batching::Normal
+    };
     loop {
         if std::mem::take(&mut w.refused) {
             scans.clear();
+        }
+        if scans.is_empty() {
+            named = None;
         }
         let (mut req, mut request_hold) = match scans.pop_front() {
             Some(scan) => (scan, None),
@@ -1458,6 +1473,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&Response::Err("invalid scan batch".into()))?;
                 continue;
             }
+            let sources = roots.iter().map(|(_, source)| source.clone());
+            let sources = sources.collect::<Option<Vec<_>>>();
+            // A restricted session looks at nothing before it is authorized.
+            let ordinary = checker.is_none() && source_permit.is_none();
+            named = sources
+                .filter(|_| ordinary && !report_ignored)
+                // What fails here fails again for the source it concerns.
+                .and_then(|sources| ops.named_sources(sources, &ignore, scan_batches).ok());
             scans = roots
                 .into_iter()
                 .map(|(root, source)| Request::Scan {
@@ -1844,31 +1867,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     Some(std::sync::Arc::new(listing)),
                 )?
             }
-            Request::ScanFiles(sources) => {
-                if authority.is_some()
-                    || source_permit.is_some()
-                    || ops.preserving_inode_metadata()
-                    || !(1..=MAX_FILE_SCANS).contains(&sources.len())
-                {
-                    w.write_msg(&Response::Err("invalid file scan batch".into()))?;
-                    continue;
-                }
-                // Keep the normal per-root streams. An error in a later
-                // lookup must not discard an earlier result, and a slow
-                // lookup must not hold up an earlier error.
-                for source in sources {
-                    match ops.scan_registered_file(&source) {
-                        Ok(entry) => {
-                            w.write_owned(Response::ScanBatch(vec![entry]))?;
-                            w.write_msg(&Response::ScanDone)?;
-                        }
-                        Err(error) => {
-                            w.write_msg(&Response::Err(format!("{error:#}")))?;
-                            break;
-                        }
-                    }
-                }
-            }
             Request::Scan {
                 root,
                 source,
@@ -1909,15 +1907,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 // writer borrow suffices.
                 let warns = std::cell::RefCell::new(Vec::new());
                 let wref = std::cell::RefCell::new((&mut w, Vec::new()));
-                let batches = if cfg!(target_os = "linux")
-                    && source_scan.is_some()
-                    && checker.is_none()
-                    && source_permit.is_none()
-                    && capacity.is_some_and(|c| c.compact_scan())
-                {
-                    crate::scan::Batching::Compact
-                } else {
-                    crate::scan::Batching::Normal
+                let batches = match source_scan {
+                    Some(_) => scan_batches,
+                    None => crate::scan::Batching::Normal,
                 };
                 let mut sink = |mut batch: Vec<crate::proto::Entry>| {
                     if let Some(permit) = &source_permit {
@@ -1956,7 +1948,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     w.write_ignored_paths(paths)?;
                     Ok(())
                 };
-                let res = if let Some(source) = source_scan {
+                let next = source.as_ref().filter(|_| !report_ignored);
+                let next =
+                    next.filter(|next| named.as_ref().is_some_and(|n| n.is_next(next, &ignore)));
+                let res = if let (Some(_), Some(named)) = (next, &mut named) {
+                    named.scan_next(&mut sink, None, &mut |msg| warns.borrow_mut().push(msg))
+                } else if let Some(source) = source_scan {
                     crate::scan::scan_descriptor_ahead(
                         source.root,
                         &source.relative,

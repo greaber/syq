@@ -4652,7 +4652,6 @@ impl FsOps {
             Request::BindStream(_)
             | Request::Hello { .. }
             | Request::Scan { .. }
-            | Request::ScanFiles(_)
             | Request::Scans { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)

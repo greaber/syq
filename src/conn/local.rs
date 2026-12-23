@@ -303,18 +303,7 @@ impl Conn for LocalConn {
             "SYQ_TEST_SCAN_WINDOWS",
             format_args!("{}", sources.len()),
         )?;
-        let sources = sources
-            .into_iter()
-            .map(|source| {
-                let scan = self.ops.source_scan_root(Some(&source))?;
-                Ok((source, scan.context("a named source is not registered")?))
-            })
-            .collect::<Result<_>>()?;
-        self.named = Some(crate::scan::NamedSources::look_up(
-            sources,
-            ignore,
-            self.batches,
-        )?);
+        self.named = Some(self.ops.named_sources(sources, ignore, self.batches)?);
         Ok(())
     }
 

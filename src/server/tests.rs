@@ -12,6 +12,7 @@ fn metadata_writer() -> super::ObservedWriter<Vec<u8>> {
         socket: None,
         source_authority: None,
         destination_results: None,
+        refused: false,
     }
 }
 

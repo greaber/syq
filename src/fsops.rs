@@ -2251,20 +2251,21 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
-    /// Require an exact regular file at registration and recheck its
-    /// identity at scan time, as for an individual scan.
-    pub(crate) fn scan_registered_file(&self, source: &RegisteredPath) -> Result<Entry> {
-        let scan = self
-            .source_scan_root(Some(source))?
-            .context("file scan requires a registered source")?;
-        let expected = scan
-            .expected_leaf
-            .as_ref()
-            .filter(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
-            .context("file scan requires an exact regular file selection")?;
-        let (_, entry) =
-            crate::scan::read_selected_root(&scan.root, &scan.relative, Some(expected))?;
-        Ok(entry)
+    /// Look registered sources up together, to scan them in order.
+    pub(crate) fn named_sources(
+        &self,
+        sources: Vec<RegisteredPath>,
+        ignore: &[String],
+        batches: crate::scan::Batching,
+    ) -> Result<crate::scan::NamedSources> {
+        let sources = sources
+            .into_iter()
+            .map(|source| {
+                let scan = self.source_scan_root(Some(&source))?;
+                Ok((source, scan.context("a named source is not registered")?))
+            })
+            .collect::<Result<_>>()?;
+        crate::scan::NamedSources::look_up(sources, ignore, batches)
     }
 
     /// A destination mutation needs an authority before it may touch the
@@ -2590,7 +2591,6 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
-            Request::ScanFiles(_) => bail!("file scans require a source session"),
             Request::Scans { .. } => bail!("several scans are mapped one by one"),
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
@@ -3757,8 +3757,6 @@ fn lookup_with_parent(
 
 const PAR_THREADS: usize = 32;
 const PAR_MIN: usize = 32;
-/// Largest registered stat request that stays on the calling thread.
-pub(crate) const SERIAL_STAT_LIMIT: usize = PAR_MIN - 1;
 /// Destination entries remembered as on or off a network filesystem before
 /// the record starts over.
 const NETWORK_ENTRIES_MAX: usize = 4096;

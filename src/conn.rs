@@ -280,10 +280,6 @@ pub trait Conn: Send {
     ) -> Result<()> {
         Ok(())
     }
-    /// As `queue_scans`, for exact regular files in one request.
-    fn queue_file_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
-        Ok(())
-    }
     /// Streamed scan; `sink` gets batches, `warn` gets non-fatal messages,
     /// `ignored` gets the paths the patterns pruned (only if `report_ignored`).
     /// Returns the number of ignored entries/subtrees.
@@ -1822,24 +1818,6 @@ impl Conn for RemoteConn {
     }
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
-    }
-    fn queue_file_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
-        anyhow::ensure!(
-            self.deferred.scans.is_empty() && roots.len() <= MAX_FILE_SCANS,
-            "invalid file scan window"
-        );
-        if roots.len() < 2 || !self.deferred.pending.is_empty() || self.deferred.failed.is_some() {
-            return Ok(());
-        }
-        self.send(Request::ScanFiles(
-            roots.iter().map(|(_, source)| source.clone()).collect(),
-        ))?;
-        #[cfg(debug_assertions)]
-        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        let scans = roots.into_iter().map(|(root, source)| (root, Some(source)));
-        self.deferred.scans = scans.collect();
-        self.deferred.scans_ignore = Default::default();
-        Ok(())
     }
     fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         // Avoid adding a wait for setup replies.
