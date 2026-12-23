@@ -270,6 +270,34 @@ ln -s message.txt "$root/link"
 EOF
 }
 
+receive_root=/tmp/syq-real-ssh-receive
+
+# receive_on_laptop
+# Unless this lab did so before: a tree on the source at return-source, and
+# this machine receiving there as @laptop below $receive_root, once approved.
+receive_on_laptop() {
+    if [ -d "$receive_root" ]; then return; fi
+    mkdir -p "$receive_root" /tmp/syq-real-ssh-receive-other
+    make_tree source /tmp/syq-real-ssh/return-source return
+    syq persist connect source
+    syq persist receive on --name laptop --root "$receive_root"
+    # Connecting also has this machine receive as its host name.
+    syq persist receive remove "$(hostname)"
+    syq persist receive wait source --timeout 30
+    ssh source 'syq persist destinations wait laptop --timeout 30'
+}
+
+# receive_unattended
+# The same, with copies below $receive_root approved automatically from the
+# first call on.
+receive_unattended() {
+    if [ -n "${receives_unattended:-}" ]; then return; fi
+    receives_unattended=yes
+    receive_on_laptop
+    syq persist receive on --auto-approve-root "$receive_root"
+    syq persist receive wait source --timeout 30
+}
+
 printf 'real-SSH environment: profile %s; %s; %s\n' \
     "${SYQ_REAL_SSH_PROFILE:-default}" "$(syq --build-identity)" "$(ssh -V 2>&1)"
 # The suite exercises constrained agent forwarding, which docs/install.md
@@ -421,6 +449,7 @@ python3 /usr/local/libexec/syq-test-receiver-old-openssh.py
 printf 'case: enrollment and restricted copies on an RSA-only destination\n'
 python3 /usr/local/libexec/syq-test-receiver-old-openssh.py --rsa-only
 
+# The cases from here on run in another lab.
 printf 'case: restricted SSH worker handshake, revocation, and resume\n'
 python3 /usr/local/libexec/syq-test-receiver-revoke.py --no-tcp
 
@@ -671,7 +700,6 @@ syq persist off --pscope "$switch_scope"
 switch_scope=
 
 printf 'case: named return destination works from independent server shells without agent forwarding\n'
-receive_root=/tmp/syq-real-ssh-receive
 mkdir -p "$receive_root" /tmp/syq-real-ssh-receive-other
 make_tree source /tmp/syq-real-ssh/return-source return
 # A failed receiving setup is an error from connect, and another connect repairs
@@ -734,6 +762,7 @@ for entry in os.listdir("/proc"):
     registering += b"--destination-register\0" in arguments
 assert registering, "no registration process was found"
 PY_RETURN_SECRET
+# The cases from here on run in another lab.
 printf 'case: hardlinks survive SSH and TCP copies, updates, reruns, and pulls\n'
 python3 - <<'PY_HARDLINKS'
 import os
@@ -762,7 +791,9 @@ PY_HARDLINKS
 
 python3 /usr/local/libexec/syq-test-metadata.py
 
+# The cases from here on run in another lab.
 printf 'case: return copies await local approval and denial leaves no destination\n'
+receive_on_laptop
 timeout 20 ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as denied' &
 return_copy_pid=$!
 syq persist receive pending --wait --timeout 10 --json > /tmp/syq-pending.json
@@ -787,6 +818,7 @@ test ! -e "$receive_root/denied"
 if syq persist receive approve "$request_id"; then echo 'denied approval ID was reused' >&2; exit 1; fi
 
 printf 'case: approval allows the pending 128-worker copy once\n'
+receive_on_laptop
 timeout 20 ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as approved --performance-tuning workers=128' &
 return_copy_pid=$!
 syq persist receive pending --wait --timeout 10 --json > /tmp/syq-pending.json
@@ -799,6 +831,7 @@ printf 'return\n' | cmp - "$receive_root/approved"
 if syq persist receive approve "$request_id"; then echo 'used approval ID was reused' >&2; exit 1; fi
 
 printf 'case: the server paces a capped copy to the laptop on the bytes it sends\n'
+receive_on_laptop
 ssh source python3 - <<'PY_PACED_SOURCE'
 import os
 from pathlib import Path
@@ -854,6 +887,7 @@ for label, environment, transport in [("tcp", ["env", "SYQ_TEST_REQUIRE_TCP=1"],
 PY_PACED_RETURN
 
 printf 'case: disconnected requests cannot be approved later\n'
+receive_on_laptop
 ssh source 'timeout 2 syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as disconnected' &
 return_copy_pid=$!
 syq persist receive pending --wait --timeout 10 --json > /tmp/syq-pending.json
@@ -873,6 +907,7 @@ if syq persist receive approve "$request_id"; then echo 'disconnected request wa
 test ! -e "$receive_root/disconnected"
 
 printf 'case: changing policy cancels a pending request\n'
+receive_on_laptop
 max_entries=$(syq persist receive status --json | python3 -c 'import json,sys; value=json.load(sys.stdin)["settings"]["max_entries"]; assert value > 1; print(value)')
 timeout 20 ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as cancelled-policy' &
 return_copy_pid=$!
@@ -889,27 +924,37 @@ syq persist receive on --max-entries "$max_entries"
 syq persist receive wait source --timeout 30
 
 printf 'case: native Linux notification actions control return copies\n'
+receive_on_laptop
 dbus-run-session -- python3 /usr/local/libexec/syq-test-receive-notifications.py
 
 printf 'case: return copies hand off between server PATH builds\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-return-handoff.py
 ssh source 'python3 /usr/local/libexec/syq-test-handoff-timing.py syq-other-build syq'
 
+# The cases from here on run in another lab.
 printf 'case: forward copies authorized through the return connection\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-forward-copy.py
 
+# The cases from here on run in another lab.
 printf 'case: remote commands run through the return connection\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-return-exec.py
 
 printf 'case: downloads from another server read through its enrolled receiver\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-pull-copy.py
 
+# The cases from here on run in another lab.
 printf 'case: servers copy files from the laptop it approves\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-send-copy.py
 
 printf 'case: direct SSH sessions authorized through the return connection\n'
 python3 /usr/local/libexec/syq-test-return-ssh.py
 
+# The cases from here on run in another lab.
 printf 'case: native tools reuse laptop-approved account connections\n'
 python3 /usr/local/libexec/syq-test-ssh-tools.py
 
@@ -917,23 +962,31 @@ printf 'case: ordinary SSH provider account access without agent forwarding\n'
 python3 /usr/local/libexec/syq-test-provider-ssh.py
 
 printf 'case: receiving switches to a new build once an approved account connection is idle\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-account-switch.py
 
+# The cases from here on run in another lab.
 printf 'case: copies between two other servers run on the enrolled source\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-between-servers.py
 
+# The cases from here on run in another lab.
 printf 'case: an SSH provider approves copies between two other servers\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-provider-between-servers.py
 
+# The cases from here on run in another lab.
 printf 'case: storage authorization through the return connection\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-storage-authorization.py
 
+# The cases from here on run in another lab.
 printf 'case: copies between a server and a bucket signed by the invoking machine\n'
+receive_on_laptop
 python3 /usr/local/libexec/syq-test-server-storage.py
 
 printf 'case: explicit automatic approval supports unattended copies\n'
-syq persist receive on --auto-approve-root "$receive_root"
-syq persist receive wait source --timeout 30
+receive_unattended
 ssh source 'test -z "${SSH_AUTH_SOCK:-}"; SYQ_TEST_REQUIRE_TCP=1 syq cp --performance-tuning workers=2 --copy-metadata permissions --srcs-in /tmp/syq-real-ssh/return-source --to @laptop --into first'
 remote_manifest source /tmp/syq-real-ssh/return-source /tmp/syq-return-source.manifest
 local_manifest "$receive_root/first" > /tmp/syq-return-local.manifest
@@ -958,6 +1011,7 @@ ssh source 'syq cp --if-exists=keep /tmp/syq-real-ssh/return-source/message.txt 
 ssh source 'python3 /usr/local/libexec/syq-test-restricted-mapping.py named'
 
 printf 'case: a restricted receiver on a network filesystem gets files while it creates directories\n'
+receive_unattended
 # The laptop's receiving service, which serves the restricted receivers of
 # the copies servers send it, counts its destination as a network filesystem
 # (a debug-build hook). The server's copy then creates each batch's
@@ -1085,6 +1139,7 @@ ssh source 'syq cp --if-exists=keep --copy-metadata permissions --srcs-in /tmp/s
 local_manifest "$receive_root/local-deep-keep" | diff -u /tmp/syq-network-deep-source.manifest -
 
 printf 'case: a restricted receiver answers lookups sent ahead of their scan batches\n'
+receive_unattended
 # A copy plans its source in batches and asks the destination about several
 # of them ahead of their turn. When an earlier batch changes the destination
 # it drops those replies and asks again. The laptop's receiver, keeping
@@ -1186,6 +1241,7 @@ syq persist connect source
 syq persist receive wait source --timeout 30
 ssh source 'syq persist destinations wait laptop --timeout 30'
 printf 'case: a restricted receiver gets the final metadata of 4,300 directories in requests sent together\n'
+receive_unattended
 # The directories' final metadata takes two requests, and the server sends
 # the second before the first is answered: this debug build records each
 # request's directories and the requests still unanswered when it went. The
@@ -1220,6 +1276,7 @@ if [ "$many_times" != 981173106 ]; then
 fi
 
 printf 'case: named return rejects traversal and receiver symlink escape\n'
+receive_unattended
 ln -s /tmp/syq-real-ssh-receive-other "$receive_root/escape"
 if ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as escape/escaped'; then
     echo 'named destination followed an escaping destination symlink' >&2
@@ -1232,6 +1289,7 @@ if ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop -
 fi
 
 printf 'case: a copied receiver identity cannot displace a responsive laptop\n'
+receive_unattended
 (
     original_receiver_identity=$HOME/.syq-receiver-identity
     export HOME=/tmp/syq-duplicate-home XDG_RUNTIME_DIR=/tmp/syq-duplicate-runtime XDG_CONFIG_HOME=/tmp/syq-duplicate-config
@@ -1250,6 +1308,7 @@ printf 'case: a copied receiver identity cannot displace a responsive laptop\n'
 ssh source 'syq persist destinations wait laptop --timeout 5'
 
 printf 'case: interrupted named copy fails, laptop reconnects, and retry resumes\n'
+receive_unattended
 ssh source 'dd if=/dev/urandom of=/tmp/syq-real-ssh/return-source/resume.bin bs=1M count=16 status=none'
 source_prefix=$(ssh source 'dd if=/tmp/syq-real-ssh/return-source/resume.bin bs=1M count=4 status=none | sha256sum')
 # One worker writes the file from its start, so its first 4 MiB arrive
@@ -1286,7 +1345,9 @@ ssh source 'cat /tmp/syq-real-ssh/return-source/resume.bin' | cmp - "$receive_ro
 test "$(find "$receive_root" -maxdepth 1 -type f -name '.interrupted.syq-tmp.*' | wc -l)" -eq 1
 ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as after-reconnect'
 printf 'return\n' | cmp - "$receive_root/after-reconnect"
+# The cases from here on run in another lab.
 printf 'case: return heartbeat timeout reconnects without toggling persistence\n'
+receive_unattended
 python3 - <<'PYTEST'
 import json
 import os
@@ -1323,6 +1384,7 @@ PYTEST
 ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as after-heartbeat-timeout'
 printf 'return\n' | cmp - "$receive_root/after-heartbeat-timeout"
 printf 'case: cwd permits destinations outside its starting directory\n'
+receive_unattended
 syq persist receive on --cwd "$receive_root" --no-root --auto-approve-root /tmp
 syq persist receive wait source --timeout 30
 ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as ../syq-return-outside'
@@ -1331,6 +1393,7 @@ ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as
 printf 'return\n' | cmp - /tmp/syq-return-absolute
 python3 /usr/local/libexec/syq-test-receive-profiles.py
 printf 'case: persist receive off/on keeps ordinary persistence and restarts receiving\n'
+receive_unattended
 syq persist receive off
 syq persist connect source
 syq persist status --json | python3 -c 'import json,sys; s=json.load(sys.stdin); c=next(c for c in s["connections"] if c["endpoint"] == "source"); assert c["state"]=="ready" and c["receiving_enabled"] is False and c["receiving"] is None,c'
@@ -1343,6 +1406,7 @@ syq persist receive wait source --timeout 30
 ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as reenabled'
 printf 'return\n' | cmp - "$receive_root/reenabled"
 printf 'case: persistence off stops background receiving\n'
+receive_unattended
 syq persist off
 if ssh source 'syq cp /tmp/syq-real-ssh/return-source/message.txt --to @laptop --as after-stop'; then
     echo 'stopped receiver unexpectedly accepted a transfer' >&2
@@ -1351,6 +1415,7 @@ fi
 test ! -e "$receive_root/after-stop"
 ssh source 'test ! -e ~/.syq-destinations-v3/laptop.json'
 printf 'case: offline names require the original receiver identity or explicit replacement\n'
+receive_unattended
 python3 /usr/local/libexec/syq-test-receiver-identity.py
 # Unrelated pooling scenarios count SSH commands; explicitly disable receiving.
 syq persist receive off
@@ -1554,6 +1619,7 @@ for small_case in unchanged updated; do
     fi
 done
 
+# The cases from here on run in another lab.
 printf 'case: restricted copies refuse an SSH control-plane destination\n'
 make_tree source /tmp/syq-real-ssh/protected-source protected
 # A refused destination leaves no enrollment on either machine.
@@ -1848,9 +1914,11 @@ syq persist off --pscope "$limits_scope" >/dev/null
 assert_same_tree source /tmp/syq-real-ssh/pscope-source \
     destination /tmp/syq-real-ssh/pscope-destination pscope
 
+# The cases from here on run in another lab.
 printf 'case: login keys sign restricted copies\n'
 python3 /usr/local/libexec/syq-test-receiver-keys.py
 
+# The cases from here on run in another lab.
 printf 'case: a copy refused by a receiver of another build updates it on the next copy\n'
 # The laptop's record says the destination's receiver runs this build, as
 # after restoring the laptop's state from a backup, but the lab's second
@@ -1992,6 +2060,7 @@ python3 /usr/local/libexec/syq-test-receiver-revoke.py
 printf 'case: ending the requesting syq stops its server-to-server copy\n'
 python3 /usr/local/libexec/syq-test-requester-loss.py
 
+# The cases from here on run in another lab.
 printf 'case: a detached restricted copy outlives the command that started it\n'
 python3 /usr/local/libexec/syq-test-requester-loss.py detached
 
@@ -2132,6 +2201,7 @@ syq cp --prune --no-progress --performance-tuning workers=2 \
     --to destination --into-existing /tmp/syq-real-ssh/prune-destination
 ssh destination 'cd /tmp/syq-real-ssh/prune-destination && test ! -e extra && test ! -e other && test "$(cat kept)" = kept'
 
+# The cases from here on run in another lab.
 printf 'case: restricted receiver stages an --as-new file under --in-place=new\n'
 ssh source 'mkdir -p /tmp/syq-real-ssh/inplace-policy-source && printf new > /tmp/syq-real-ssh/inplace-policy-source/b'
 ssh destination 'mkdir -p /tmp/syq-real-ssh/inplace-policy'
@@ -2593,6 +2663,7 @@ ssh source 'rm -f /tmp/syq-real-ssh-block-restricted-workers /tmp/syq-real-ssh-b
 test "$route_status" -ne 0
 ssh destination 'test ! -e /tmp/syq-real-ssh/no-route-destination'
 
+# The cases from here on run in another lab.
 printf 'case: destination coordinator with the reversed constrained-agent edge\n'
 make_tree source /tmp/syq-real-ssh/pull-source pull
 syq cp --no-progress --no-tcp --performance-tuning workers=2 --copy-metadata=permissions \

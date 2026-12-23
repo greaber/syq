@@ -4,7 +4,7 @@
 Usage: scripts/test-real-ssh.py [--profile max-sessions-1]
        [--suite core|benchmark|storage|metadata] [--image NAME]
        [--case TEXT]... [--cases-from FILE]
-       [--skip-case TEXT]... [--skip-cases-from FILE]
+       [--skip-case TEXT]... [--skip-cases-from FILE] [--jobs N]
        scripts/test-real-ssh.py --list-cases
 
 --image uses an already loaded lab image built from this checkout instead of
@@ -16,15 +16,21 @@ whose names contain TEXT (ignoring case); repeat it to add cases. --skip-case
 runs every selected case except those whose names contain TEXT. --cases-from
 and --skip-cases-from read one TEXT per line, ignoring blank lines and lines
 starting with #. Each TEXT must match at least one case. --list-cases prints
-the core suite's case names. Subsets are for iteration: cases share lab state,
-so run the whole suite when it is relevant to a change.
+the core suite's case names. Subsets are for iteration: run the whole suite
+when it is relevant to a change.
+
+The core suite's cases form groups that need nothing from each other. Each group
+gets a lab of its own, and --jobs sets how many run at once (default: 6, or
+fewer on a small machine). A failed case ends only its own group.
 """
 import re
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 from tooling import ForwardSignals
@@ -32,9 +38,11 @@ from tooling import ForwardSignals
 USAGE = ("usage: scripts/test-real-ssh.py [--profile max-sessions-1] "
          "[--suite core|benchmark|storage|metadata] [--image NAME] "
          "[--case TEXT]... [--cases-from FILE] [--skip-case TEXT]... "
-         "[--skip-cases-from FILE] | --list-cases")
+         "[--skip-cases-from FILE] [--jobs N] | --list-cases")
 SCENARIOS = "tests/real-ssh/scenarios.sh"
 CASE_HEADER = re.compile(r"^printf 'case: (.*)\\n'$")
+# Ends a group: the cases after it need nothing from those before it.
+NEW_GROUP = "# The cases from here on run in another lab."
 FINAL_CHECKS = "# Final checks after every selected case."
 # The entrypoint runs these checks as root before the scenarios.
 ROOT_SECURITY = "privileged copies keep root security checks"
@@ -65,6 +73,18 @@ def scenario_parts(text):
     return setup, cases, final
 
 
+def case_groups(text):
+    """The names of the core cases, by the lab they share."""
+    groups = [[ROOT_SECURITY]]
+    for line in text.splitlines():
+        header = CASE_HEADER.match(line)
+        if header:
+            groups[-1].append(header.group(1))
+        elif line == NEW_GROUP:
+            groups.append([])
+    return groups
+
+
 def matching_cases(names, patterns):
     matched = set()
     for pattern in patterns:
@@ -81,6 +101,65 @@ def select_cases(names, includes, skips):
     if not selected:
         raise Die("no real-SSH cases remain selected")
     return selected
+
+
+def run_groups(groups, jobs, profile, image):
+    """Run each group of cases with this script in a lab of its own, `jobs` at a
+    time. Each group's output is printed when it ends."""
+    waiting = list(groups)
+    running = []
+    failed = []
+    received = []
+
+    def forward(signum, frame):
+        received.append(signum)
+        for child, *_ in running:
+            if child.poll() is None:
+                child.send_signal(signum)
+
+    for signum in ForwardSignals.SIGNALS:
+        signal.signal(signum, forward)
+    started = next_report = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="syq-real-ssh-groups-") as directory:
+        while running or (waiting and not received):
+            while waiting and len(running) < jobs and not received:
+                cases = waiting.pop(0)
+                path = f"{directory}/{len(waiting)}"
+                with open(f"{path}.cases", "w") as listed:
+                    listed.write("\n".join(cases))
+                with open(f"{path}.log", "w") as log:
+                    # Its own session: a terminal's Ctrl-C reaches it once, from here.
+                    child = subprocess.Popen(
+                        [sys.executable, os.path.abspath(__file__), "--profile", profile,
+                         "--image", image, "--jobs", "1", "--cases-from", f"{path}.cases"],
+                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                running.append((child, cases, path, time.monotonic()))
+            for entry in running[:]:
+                child, cases, path, began = entry
+                if child.poll() is None:
+                    continue
+                running.remove(entry)
+                with open(f"{path}.log", errors="replace") as log:
+                    shutil.copyfileobj(log, sys.stdout)
+                if child.returncode:
+                    failed.append(cases)
+                print(f"real-SSH group {'failed' if child.returncode else 'passed'} in "
+                      f"{time.monotonic() - began:.0f}s; {len(running)} running, "
+                      f"{len(waiting)} waiting: {cases[0]}", flush=True)
+            if time.monotonic() >= next_report:
+                next_report += 30
+                print(f"{time.monotonic() - started:.0f}s: {len(waiting)} groups waiting, running:",
+                      *(cases[0] for _, cases, _, _ in running), sep="\n  ", flush=True)
+            time.sleep(0.2)
+    if received:
+        raise SystemExit(128 + received[0])
+    if failed:
+        print("failed real-SSH groups, by their first case (a failed case ends its group):",
+              *(cases[0] for cases in failed), sep="\n  ")
+        return 1
+    print(f"real-SSH suite passed in {time.monotonic() - started:.0f}s: {len(groups)} groups, "
+          f"{jobs} at a time (profile {profile})")
+    return 0
 
 
 def read_patterns(path):
@@ -113,12 +192,13 @@ def lab():
     image = None
     includes = []
     skips = []
+    jobs = min(6, max(2, os.cpu_count() or 2))
     arguments = sys.argv[1:]
     if arguments == ["--list-cases"]:
         return list_cases()
     while arguments:
         if arguments[0] not in ("--profile", "--suite", "--image", "--case", "--cases-from",
-                                "--skip-case", "--skip-cases-from"):
+                                "--skip-case", "--skip-cases-from", "--jobs"):
             raise Die(USAGE)
         if len(arguments) < 2:
             raise Die(f"missing value for {arguments[0]}")
@@ -134,6 +214,10 @@ def lab():
             includes += read_patterns(arguments[1])
         elif arguments[0] == "--skip-case":
             skips.append(arguments[1])
+        elif arguments[0] == "--jobs":
+            if not arguments[1].isdecimal() or int(arguments[1]) < 1:
+                raise Die(f"--jobs needs a positive number, not {arguments[1]}")
+            jobs = int(arguments[1])
         else:
             skips += read_patterns(arguments[1])
         arguments = arguments[2:]
@@ -164,9 +248,12 @@ def lab():
         compose_files += ["--file", f"{root}/tests/real-ssh/compose.max-sessions-1.yaml"]
     elif profile != "default":
         raise Die(f"unknown real-SSH test profile: {profile}")
-    if subset:
-        setup, cases, final = scenario_parts(open(f"{root}/{SCENARIOS}").read())
-        selected = select_cases([ROOT_SECURITY, *(name for name, _ in cases)], includes, skips)
+    scenarios = open(f"{root}/{SCENARIOS}").read()
+    setup, cases, final = scenario_parts(scenarios)
+    selected = select_cases([ROOT_SECURITY, *(name for name, _ in cases)], includes, skips)
+    groups = [[name for name in group if name in selected] for group in case_groups(scenarios)]
+    groups = [group for group in groups if group]
+    split = suite == "core" and jobs > 1 and len(groups) > 1
     os.makedirs(f"{root}/target", exist_ok=True)
     # Docker Compose project names allow only lowercase letters, digits,
     # hyphens, and underscores; a hexadecimal token keeps the name valid.
@@ -179,7 +266,7 @@ def lab():
     os.environ["SYQ_REAL_SSH_SUITE"] = suite
     compose = ["docker", "compose", "--project-name", project, *compose_files]
     mount = []
-    if subset:
+    if subset and not split:
         os.environ["SYQ_REAL_SSH_ROOT_SECURITY"] = "1" if ROOT_SECURITY in selected else "0"
         script = f"{state}/scenarios.sh"
         with open(script, "w") as filtered:
@@ -219,9 +306,13 @@ def lab():
         if image is None:
             build_started = time.monotonic()
             run(*compose, "build", "runner")
-            print(f"real-SSH build: {time.monotonic() - build_started:.0f}s")
+            print(f"real-SSH build: {time.monotonic() - build_started:.0f}s", flush=True)
         else:
             print(f"real-SSH lab image: {image}")
+        if split:
+            status = run_groups(groups, jobs, profile, os.environ["SYQ_REAL_SSH_IMAGE"])
+            passed = status == 0
+            return status
         execution_started = time.monotonic()
         run(*compose, "up", "--detach", "--wait", "--wait-timeout", "60", "source", "destination")
         run(*compose, "run", "--rm", "--no-deps", *mount, "runner")
