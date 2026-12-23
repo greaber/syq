@@ -318,9 +318,21 @@ fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
     ] {
         for include in [&[][..], &["--include", "size,s3_last_modified"][..]] {
             let ends = Ends::new(Route::Relay, temp.path(), &seeds(&objects), &[]);
-            ends.source.faults.lock().unwrap().page_size = page;
+            {
+                // How far a long listing is divided depends on when it learns
+                // the directories: here, while most of it is still ahead.
+                let mut faults = ends.source.faults.lock().unwrap();
+                faults.page_size = page;
+                faults.directories_before_third_page =
+                    (objects.len() == 12_000).then(Default::default);
+            }
             let arguments = [selector, include].concat();
             let ordered = ends.map(&arguments);
+            ends.source
+                .faults
+                .lock()
+                .unwrap()
+                .directories_before_third_page = None;
             assert!(ordered.status.success(), "{}", output_text(&ordered));
             let starts: Vec<String> = ends
                 .asked_of_source()
@@ -349,15 +361,14 @@ fn map_lists_a_documented_order_in_ranges_and_writes_the_same_mapping() {
             let entries = ordered.stdout.iter().filter(|&&b| b == b'\n').count();
             assert_eq!(entries, objects.len(), "{selector:?}");
             // The listing goes on with its first page's continuation
-            // token, and a long one starts at least one range ahead: how many
-            // depends on the order in which its pages arrive. Each starts
-            // after a directory's name, never after a key it has read.
+            // token, and a long one starts ranges ahead, each after a
+            // directory's name: never after a key it has read.
             assert!(
                 starts.iter().all(|start| start.ends_with('/')),
                 "{starts:?}"
             );
             if objects.len() == 12_000 {
-                assert!(!starts.is_empty());
+                assert!(starts.len() >= 2, "{starts:?}");
             }
         }
     }
