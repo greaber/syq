@@ -12,8 +12,18 @@ fn options(upload: bool) -> Options {
     let args = crate::cli::Args::parse_args(&argv).unwrap();
     args.storage.options.unwrap()
 }
+/// As if there were no lack of memory, whatever the machine has.
+const PLENTY: u64 = 1 << 40;
+fn with_requests(
+    options: &Options,
+    streams: usize,
+    fixed: Option<usize>,
+    ceiling: Option<usize>,
+) -> Window {
+    Window::with_memory(options, streams, fixed, ceiling, PLENTY)
+}
 fn window(options: &Options, streams: usize) -> Arc<Window> {
-    Arc::new(Window::new(options, streams, None, None))
+    Arc::new(with_requests(options, streams, None, None))
 }
 /// How many parts a stream asks for before any is done.
 fn count(share: &Share, may: impl Fn(usize) -> bool) -> usize {
@@ -34,8 +44,8 @@ fn read(share: &Share) -> usize {
 fn streams_share_the_limit_and_the_memory() {
     assert_eq!(part_size(&options(false)), 4 * MIB);
     assert_eq!(part_size(&options(true)), 16 * MIB);
-    assert_eq!(most_parts(&options(false)), 64);
-    assert_eq!(most_parts(&options(true)), 16);
+    assert_eq!(most_parts_in(&options(false), PLENTY), 64);
+    assert_eq!(most_parts_in(&options(true), PLENTY), 16);
     let one = window(&options(false), 1);
     assert_eq!((one.requests.limit(), one.requests.capacity()), (8, 64));
     assert_eq!(one.free(), 256 * MIB);
@@ -48,6 +58,14 @@ fn streams_share_the_limit_and_the_memory() {
     // A small download takes one request.
     assert_eq!(download_part(&options(false), 8 * MIB), 8 * MIB);
     assert_eq!(download_part(&options(false), 8 * MIB + 1), 4 * MIB);
+    // It does with a larger part size as well, but not with a smaller one.
+    let mut chosen = options(false);
+    chosen.automatic_part_size = false;
+    for (part, small) in [(1024 * MIB, 8 * MIB), (5 * MIB, 5 * MIB)] {
+        chosen.part_size = part;
+        assert_eq!(download_part(&chosen, 6 * MIB), small);
+        assert_eq!(download_part(&chosen, 9 * MIB), part);
+    }
     one.requests.set_limit(64);
     assert_eq!((asked(&share), read(&share)), (64, 64));
 
@@ -84,7 +102,7 @@ fn settings_of_the_user_keep_their_meaning() {
     (large.part_size, large.automatic_part_size) = (128 * MIB, false);
     assert_eq!(part_size(&large), 128 * MIB);
     assert_eq!(window(&large, 1).free(), 512 * MIB);
-    assert_eq!(most_parts(&large), 4);
+    assert_eq!(most_parts_in(&large, PLENTY), 4);
     // Four for each stream, one of them its own, but no more than 64.
     assert_eq!(window(&large, 8).free(), (32 - 8) * 128 * MIB);
     assert_eq!(window(&large, 32).free(), (64 - 32) * 128 * MIB);
@@ -110,10 +128,10 @@ fn settings_of_the_user_keep_their_meaning() {
     fixed.concurrency = 32;
     // A smaller count of requests still holds, whether fixed or capped.
     for (fixed_requests, ceiling) in [(Some(3), None), (None, Some(3)), (Some(9), Some(3))] {
-        let window = Window::new(&fixed, 1, fixed_requests, ceiling);
+        let window = with_requests(&fixed, 1, fixed_requests, ceiling);
         assert_eq!(window.requests.capacity(), 3);
     }
-    let capped = Window::new(&options(true), 1, None, Some(1));
+    let capped = with_requests(&options(true), 1, None, Some(1));
     assert_eq!(
         (capped.requests.limit(), capped.requests.capacity()),
         (1, 1)
@@ -134,7 +152,10 @@ fn settings_of_the_user_keep_their_meaning() {
     let mut few = options(false);
     for (most, part) in [(1, 16), (2, 16), (4, 16), (5, 13), (8, 8), (16, 4), (32, 4)] {
         few.concurrency = most;
-        assert_eq!((part_size(&few), most_parts(&few)), (part * MIB, most));
+        assert_eq!(
+            (part_size(&few), most_parts_in(&few, PLENTY)),
+            (part * MIB, most)
+        );
     }
     few.concurrency = 2;
     let share = window(&few, 1).enter();
@@ -213,4 +234,35 @@ async fn buffers_that_are_left_make_way_for_other_parts() {
             assert!(window.buffers.lock().unwrap().len() >= count);
         }
     }
+}
+
+/// The hash of a part can go on after its stream has failed. The stream that
+/// comes next takes no room beside it.
+#[tokio::test]
+async fn a_part_that_outlives_its_stream_keeps_its_room() {
+    use futures_util::FutureExt;
+    let mut options = options(true);
+    (options.part_size, options.automatic_part_size) = (64 * MIB, false);
+    let window = window(&options, 2);
+    let all = window.free() / (64 * MIB);
+    let failed = window.enter();
+    let room = failed.room(64 * MIB).now_or_never().unwrap().unwrap();
+    let hashed = room.fill(vec![1]);
+    drop(failed);
+    let streams = [window.enter(), window.enter()];
+    // Until neither stream gets any more.
+    let take = |held: &mut Vec<Room>| {
+        let mut before = usize::MAX;
+        while held.len() != before {
+            before = held.len();
+            let rooms = streams.iter().map(|share| share.room(64 * MIB));
+            held.extend(rooms.filter_map(|room| room.now_or_never()?.ok()));
+        }
+    };
+    let mut held = Vec::new();
+    take(&mut held);
+    assert_eq!(held.len() as u64, all + 1);
+    drop(hashed);
+    take(&mut held);
+    assert_eq!(held.len() as u64, all + 2);
 }

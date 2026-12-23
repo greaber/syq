@@ -618,10 +618,11 @@ read everything before it. It starts with 8 requests at once and adds more as
 long as that makes the stream faster and your program keeps up. The parts of
 one stream take up to 256 MiB. The streams of a
 [stream mapping](stream-mappings.md) share 256 MiB for each that
-`--stream-concurrency` allows, up to 1 GiB in all. If you set a larger
-`s3-part-size`, there is room for four parts of each stream, up to 64 in all,
-even if they take more. To use less memory, set
-`--resource-limits s3-parts-per-object=N`.
+`--stream-concurrency` allows, up to 1 GiB in all. They can take more if you
+use `--performance-tuning` to set a larger `s3-part-size`, or a number of
+`s3-parts-per-object`: there is room for that many parts of each stream, or
+four, up to 64 in all or the number you set if it is larger. To use less
+memory, set `--resource-limits s3-parts-per-object=N`.
 
 An upload of unknown length stops at 10,000 parts, which is 156.25 GiB at
 the default 16 MiB part size; set a larger

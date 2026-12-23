@@ -22,7 +22,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, AcquireError, OwnedSemaphorePermit, Semaphore};
 
 /// The most bytes in parts that a session holds for each stream it can run at
 /// once, up to `STREAMS` of them. It holds more only for larger parts that the
@@ -60,12 +60,14 @@ fn part_size_of(options: &Options, download: bool) -> u64 {
 
 /// The same for a download of `size` bytes. A small one takes a single request,
 /// as a file does. That one can use the connection that has shown the size,
-/// where another would first have to be opened.
+/// where another would first have to be opened. Nor does it need the room of a
+/// much larger part that the user chose.
 pub(super) fn download_part(options: &Options, size: u64) -> u64 {
-    if options.automatic_part_size && size <= DOWNLOAD_PART {
+    let part = part_size(options);
+    if size <= DOWNLOAD_PART && (options.automatic_part_size || part > DOWNLOAD_PART) {
         DOWNLOAD_PART
     } else {
-        part_size(options)
+        part
     }
 }
 
@@ -85,7 +87,10 @@ fn memory(options: &Options, streams: usize, available: u64) -> u64 {
 }
 /// The most parts that a single stream holds.
 pub(crate) fn most_parts(options: &Options) -> usize {
-    let room = memory(options, 1, initial_memory()) / part_size(options);
+    most_parts_in(options, initial_memory())
+}
+fn most_parts_in(options: &Options, available: u64) -> usize {
+    let room = memory(options, 1, available) / part_size(options);
     options.concurrency.min(room as usize)
 }
 
@@ -95,7 +100,8 @@ pub(super) struct Window {
     /// itself where that leaves enough. Streams whose readers have stopped could
     /// otherwise take all of it, while a reader waits for another stream.
     memory: Arc<Semaphore>,
-    own: bool,
+    /// The rooms that streams have for themselves, or none.
+    own: Arc<Semaphore>,
     /// The streams that share them, and the parts for which they have asked for
     /// a request that is not done.
     streams: AtomicUsize,
@@ -115,9 +121,18 @@ impl Window {
         fixed: Option<usize>,
         ceiling: Option<usize>,
     ) -> Self {
+        Self::with_memory(options, streams, fixed, ceiling, initial_memory())
+    }
+    fn with_memory(
+        options: &Options,
+        streams: usize,
+        fixed: Option<usize>,
+        ceiling: Option<usize>,
+        available: u64,
+    ) -> Self {
         let fixed = fixed.map(|fixed| fixed.min(ceiling.unwrap_or(usize::MAX)));
         let requests = Budget::new(fixed, ceiling).retries(options.retries);
-        let memory = memory(options, streams, initial_memory());
+        let memory = memory(options, streams, available);
         // Within one service, streams can go both ways.
         let part = part_size_of(options, options.route != Route::Upload);
         // Streams start with a number of parts that the user set.
@@ -132,11 +147,15 @@ impl Window {
         let each = part_size(options).max(DOWNLOAD_PART);
         let each = each.saturating_mul(streams as u64);
         let own = streams > 1 && each <= memory / 2;
-        let shared = if own { memory - each } else { memory };
+        let (own, shared) = if own {
+            (streams, memory - each)
+        } else {
+            (0, memory)
+        };
         Self {
             requests: Arc::new(requests),
             memory: Arc::new(Semaphore::new(shared.div_ceil(UNIT) as usize)),
-            own,
+            own: Arc::new(Semaphore::new(own)),
             streams: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             parts: options.concurrency,
@@ -148,7 +167,7 @@ impl Window {
         self.streams.fetch_add(1, Relaxed);
         Share {
             limit: self.requests.subscribe(),
-            own: Arc::new(Semaphore::new(self.own.into())),
+            own: Arc::new(Semaphore::new(1)),
             window: self.clone(),
         }
     }
@@ -173,7 +192,7 @@ impl Window {
 pub(super) struct Share {
     window: Arc<Window>,
     limit: watch::Receiver<usize>,
-    /// Room for one part that no other stream can take.
+    /// Lets the stream take one of the window's rooms for single parts.
     own: Arc<Semaphore>,
 }
 impl Drop for Share {
@@ -231,16 +250,23 @@ impl Share {
         let (window, own) = (self.window.clone(), self.own.clone());
         async move {
             let units = u32::try_from(bytes.div_ceil(UNIT).max(1))?;
-            let _permit = tokio::select! {
+            // There is one for each stream, unless something still uses the last
+            // part of a stream that failed.
+            let own = async {
+                let one = own.acquire_owned().await?;
+                let room = window.own.clone().acquire_owned().await?;
+                Ok::<_, AcquireError>((room, Some(one)))
+            };
+            let _permits = tokio::select! {
                 biased;
-                own = own.acquire_owned() => own?,
-                shared = window.memory.clone().acquire_many_owned(units) => shared?,
+                own = own => own?,
+                shared = window.memory.clone().acquire_many_owned(units) => (shared?, None),
             };
             let size = usize::try_from(bytes)?;
             Ok(Room {
                 window,
                 size,
-                _permit,
+                _permits,
             })
         }
     }
@@ -250,7 +276,7 @@ impl Share {
 pub(super) struct Room {
     window: Arc<Window>,
     size: usize,
-    _permit: OwnedSemaphorePermit,
+    _permits: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 }
 impl Room {
     /// An empty buffer with space for the part, if possible one that another part
