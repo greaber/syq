@@ -177,8 +177,6 @@ impl Opts {
 /// became of each, in order. If two of them are one entry, by paths spelled
 /// differently, either can be the one that is no longer there.
 fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal>> {
-    let network = roots.iter().any(|root| root.root.on_network_file_system());
-    let minimum = crate::fsops::parallel_minimum(network);
     let remove = |batch: &mut DirectoryBatch, file: &Settled| {
         if file.same_file {
             return Err(Refusal::SameFile);
@@ -190,7 +188,7 @@ fn remove_all(roots: &[PinnedRoot], files: &[Settled]) -> Vec<Result<(), Refusal
             ))),
         }
     };
-    let mut results = crate::fsops::share_from(minimum, files, DirectoryBatch::default, remove);
+    let mut results = crate::fsops::look_up_each_with(files, DirectoryBatch::default, remove);
     for (file, result) in files.iter().zip(&mut results) {
         // Each thread holds a directory, so together they can need more
         // descriptors than there are.
@@ -435,10 +433,7 @@ mod tests {
         std::fs::remove_file(path(14)).unwrap();
         std::fs::rename(base.join("d3"), base.join("moved")).unwrap();
         symlink("moved", base.join("d3")).unwrap();
-        for network in [false, true] {
-            if network {
-                roots[0].root.assume_network_file_system_for_test();
-            }
+        for again in [false, true] {
             let results = remove_all(&roots, &files);
             assert_eq!(results.len(), files.len());
             for (index, result) in results.iter().enumerate() {
@@ -448,12 +443,12 @@ mod tests {
                     (7 | 11..=13 | 120..160, _) => false,
                     // These were removed the first time, or had gone before.
                     (_, Err(Refusal::Io(error))) => {
-                        (network || index == 14) && error.kind() == io::ErrorKind::NotFound
+                        (again || index == 14) && error.kind() == io::ErrorKind::NotFound
                     }
-                    (_, Ok(())) => !network && index != 14,
+                    (_, Ok(())) => !again && index != 14,
                     _ => false,
                 };
-                assert!(as_expected, "{network} {index}: {result:?}");
+                assert!(as_expected, "{again} {index}: {result:?}");
             }
         }
         let left = |path: &str| std::fs::read_dir(base.join(path)).unwrap().count();

@@ -4003,24 +4003,24 @@ pub(crate) fn look_up_from<T: Sync, R: Send>(
     parallel_map_init_in(lookups, minimum, items, || (), |_, item| f(item))
 }
 
-/// `f` for each of `items`, in order, with what `init` gives for each thread's
-/// share, on the metadata pool as `look_up_from` does.
-pub(crate) fn share_from<T: Sync, R: Send, S>(
-    minimum: usize,
-    items: &[T],
-    init: impl Fn() -> S + Sync,
-    f: impl Fn(&mut S, &T) -> R + Sync,
-) -> Vec<R> {
-    parallel_map_init_in(Parallelism::PoolForLookups, minimum, items, init, f)
-}
-
 /// `f`, which looks an item up, for each of `items`, in order. When that takes
 /// a while, the metadata pool does the rest.
 pub(crate) fn look_up_each<T: Send, R: Send>(
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     f: impl Fn(T) -> R + Sync,
 ) -> Vec<R> {
+    look_up_each_with(items, || (), |(), item| f(item))
+}
+
+/// The same for an `f` that keeps something, which `init` gives, from one item
+/// for the next. Items that a thread takes one after another share it.
+pub(crate) fn look_up_each_with<T: Send, R: Send, S>(
+    items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, T) -> R + Sync,
+) -> Vec<R> {
     let mut items = items.into_iter();
+    let mut kept = init();
     let mut results = Vec::with_capacity(items.len());
     let before = Duration::from_nanos(LOOKED_UP_ALONE.load(Relaxed));
     let started = Instant::now();
@@ -4033,17 +4033,19 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
             LOOKED_UP_ALONE.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
             return results;
         };
-        results.push(f(item));
+        results.push(f(&mut kept, item));
     };
     let Some(pool) = pool else {
-        results.extend(items.map(f));
+        results.extend(items.map(|item| f(&mut kept, item)));
         return results;
     };
+    drop(kept);
     use rayon::prelude::*;
     let rest: Vec<T> = items.collect();
     let share = lookup_share(spent, results.len(), rest.len());
     let rest = rest.into_par_iter().with_min_len(share);
-    pool.install(|| results.par_extend(rest.map(&f)));
+    let rest = rest.map_init(&init, &f);
+    pool.install(|| results.par_extend(rest));
     results
 }
 
