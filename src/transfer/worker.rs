@@ -1481,7 +1481,7 @@ impl Worker {
                             continue;
                         }
                     };
-                    if source_changed(&job.entry, source.as_ref()) {
+                    if self.opts.source_changed(&job.entry, source.as_ref()) {
                         results[idx] = Some(Ok(SmallPutResult::SourceChanged(Box::new(source))));
                         continue;
                     }
@@ -1801,7 +1801,8 @@ impl Worker {
                     self.opts.expected_for(j.rel_bytes()),
                 );
             }
-            self.opts.settled_source_job(j, j.dst_entry.as_deref());
+            self.opts
+                .settled_source_job(&self.progress, j, j.dst_entry.as_deref());
             self.report_completion(j, None);
         }
         result
@@ -2214,7 +2215,7 @@ impl Worker {
                         return self.finish_matched_basis(idx, &job).map(Plan::Matched);
                     }
                 }
-                let reply = self.try_snapshot(&job)?;
+                let reply = self.try_snapshot(idx, &job)?;
                 if self.snapshot_linked(idx, &job, reply)? {
                     return Ok(Plan::Linked);
                 }
@@ -2542,7 +2543,7 @@ impl Worker {
         Ok(())
     }
 
-    fn snapshot_plan(&self, job: &WorkerJob) -> SnapshotPlan {
+    fn snapshot_plan(&self, idx: usize, job: &WorkerJob) -> SnapshotPlan {
         let mut meta = self.opts.metadata_for(job.rel_bytes(), &job.entry);
         meta.mode = self.create_mode(job);
         SnapshotPlan {
@@ -2557,7 +2558,8 @@ impl Worker {
             // replaced only by a donor with the same contents.
             hash_required: self.opts.checksum
                 || self.opts.hash_or_copy
-                || (self.opts.protects_existing_contents() && job.dst_entry.is_some()),
+                || (self.opts.protects_existing_contents() && job.dst_entry.is_some())
+                || self.sched.jobs.lock().unwrap().has_changed_snapshot(idx),
             hash: None,
             source: (!self.opts.src_remote).then_some((job.entry.dev, job.entry.ino)),
         }
@@ -2584,41 +2586,82 @@ impl Worker {
         Ok((size == job.entry.size).then(|| crate::hashing::Digest::from_hash(algorithm, &hash)))
     }
 
-    /// Link a matching snapshot file. Hash the source only when a candidate
-    /// has passed the metadata checks and the copy requires equal contents.
-    fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
-        let mut plan = self.snapshot_plan(job);
-        let mut reply = self.snapshot_request(Request::TrySnapshot {
+    /// Link a matching snapshot file, in the steps of a group of files
+    /// (`link_snapshots`). Hash the source only when a candidate has passed
+    /// the metadata checks and the copy requires equal contents.
+    fn try_snapshot(&mut self, idx: usize, job: &WorkerJob) -> Result<SnapshotReply> {
+        let mut file = SnapshotLookup {
             path: job.dst(),
-            plan: Box::new(plan.clone()),
-        })?;
-        if reply == SnapshotReply::NeedsHash {
-            let response = self.src.call(self.snapshot_hash_request(job))?;
-            let Some(hash) = self.snapshot_source_hash(job, response)? else {
-                return Ok(UNUSED);
+            plan: self.snapshot_plan(idx, job),
+            reserved: None,
+            ruled_out: Vec::new(),
+        };
+        // A snapshot file with several names is held reserved from choosing
+        // it through linking it.
+        let mut turn = None;
+        let mut changes = 0;
+        loop {
+            let request = Request::TrySnapshots {
+                files: vec![file.clone()],
+                first: true,
             };
-            plan.hash = Some(hash);
-            reply = self.snapshot_request(Request::TrySnapshot {
-                path: job.dst(),
-                plan: Box::new(plan),
-            })?;
-            ensure!(
-                reply != SnapshotReply::NeedsHash,
-                "receiver asked again for the source hash"
-            );
+            let mut replies = self.snapshot_requests(request, 1)?;
+            let mut reply = replies.pop().expect("one reply")?;
+            let ready = matches!(reply, SnapshotReply::Ready { .. });
+            if ready {
+                reply = self.link_ready_snapshot(job)?;
+            }
+            let key = match reply {
+                SnapshotReply::NeedsHash if file.plan.hash.is_none() => {
+                    let response = self.src.call(self.snapshot_hash_request(job))?;
+                    let Some(hash) = self.snapshot_source_hash(job, response)? else {
+                        return Ok(UNUSED);
+                    };
+                    file.plan.hash = Some(hash);
+                    continue;
+                }
+                SnapshotReply::Shared(key)
+                    if file.reserved != Some(key) && !file.ruled_out.contains(&key) =>
+                {
+                    file.ruled_out.extend(file.reserved);
+                    key
+                }
+                SnapshotReply::Changed => {
+                    changes += 1;
+                    if changes > snapshots::SNAPSHOT_RETRIES {
+                        return Ok(UNUSED);
+                    }
+                    self.sched.jobs.lock().unwrap().snapshot_changed(idx);
+                    file.plan.hash_required = true;
+                    // The name can lead to another file now.
+                    turn = None;
+                    file.reserved = None;
+                    continue;
+                }
+                reply if ready => return Ok(reply),
+                reply @ SnapshotReply::Unused { .. } => return Ok(reply),
+                other => bail!("unexpected snapshot lookup reply {other:?}"),
+            };
+            // Wait for another worker only while holding nothing.
+            drop(turn.take());
+            turn = self.sched.reserve_donor(key, true);
+            if turn.is_none() {
+                return Ok(UNUSED);
+            }
+            file.reserved = Some(key);
         }
-        if !matches!(reply, SnapshotReply::Ready { .. }) {
-            return Ok(reply);
-        }
-        let request = super::publication::source_recheck_request(std::slice::from_ref(job));
-        let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
-        if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
-            return Ok(UNUSED);
-        }
-        self.publish_snapshot(job)
     }
 
-    fn publish_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+    /// Link the snapshot file that is held for `job` if the source has not
+    /// changed.
+    fn link_ready_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+        #[cfg(debug_assertions)]
+        snapshots::hold_with_snapshot_files_for_test()?;
+        let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+        let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
+        if self.sched.is_aborted() || self.opts.source_changed(&job.entry, now.as_ref()) {
+            return Ok(UNUSED);
+        }
         let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
         let mut replies = self.snapshot_requests(request, 1)?;
         replies.pop().expect("one reply")
@@ -2634,14 +2677,7 @@ impl Worker {
         }
     }
 
-    fn snapshot_request(&mut self, request: Request) -> Result<SnapshotReply> {
-        match change_ok(self.dst.call(request)?, SNAPSHOT_REQUEST)? {
-            Response::Snapshot(reply) => Ok(reply),
-            other => bail!("unexpected snapshot response {other:?}"),
-        }
-    }
-
-    /// The same for a request about `count` files, each with its own result.
+    /// Send a request about `count` files, each with its own result.
     fn snapshot_requests(
         &mut self,
         request: Request,
@@ -4477,7 +4513,7 @@ impl Worker {
         now: Option<Entry>,
     ) -> Result<bool> {
         let destination_completed = !matches!(destination, DestinationAtRecheck::Unpublished);
-        let changed = source_changed(&job.entry, now.as_ref());
+        let changed = self.opts.source_changed(&job.entry, now.as_ref());
         if changed {
             // A retry is held to the same condition, which a file this
             // attempt already completed at the destination would fail.
@@ -4517,7 +4553,8 @@ impl Worker {
         job: WorkerJob,
         matched: Option<MetadataOutcome>,
     ) -> Result<()> {
-        self.opts.settled_source_job(&job, job.dst_entry.as_deref());
+        self.opts
+            .settled_source_job(&self.progress, &job, job.dst_entry.as_deref());
         // A retry can match the bytes this copy already wrote. Count the
         // transfer once, including its successful operation record.
         let matched = matched.filter(|_| !job.wrote_in_place);

@@ -4561,12 +4561,10 @@ impl FsOps {
                 len,
                 refused,
             }),
-            Request::TrySnapshot { path, plan } => {
-                self.try_snapshot(path, plan, None).map(Response::Snapshot)
-            }
             Request::TrySnapshots { files, .. } => {
+                let mut nearby = snapshots::Nearby::default();
                 Ok(Response::Snapshots(per_file(files, |file| {
-                    self.try_snapshot(&file.path, &file.plan, Some(file))
+                    self.try_snapshot(file, &mut nearby)
                 })))
             }
             Request::PublishSnapshots(links) => Ok(Response::Snapshots(per_file(links, |link| {

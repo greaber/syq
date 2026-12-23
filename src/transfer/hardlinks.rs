@@ -123,6 +123,14 @@ impl Linked {
         }
     }
 
+    /// Its source's device, inode and change time.
+    fn source_identity(&self) -> (u64, u64, i64, u32) {
+        match self {
+            Self::Job(job) => job.entry.identity(),
+            Self::Kept(kept) => kept.leaf.e.identity(),
+        }
+    }
+
     /// Whether `current` is the source file the scan found (`same_source`).
     fn same_source(&self, current: Option<&Entry>) -> bool {
         match self {
@@ -774,7 +782,8 @@ impl Planner<'_> {
             }
         };
         for (&group, now) in groups.iter().zip(current) {
-            if !source_changed(&self.hardlinks.kept_leaf(group).e, now.as_ref()) {
+            let kept = &self.hardlinks.kept_leaf(group).e;
+            if !self.opts.source_changed(kept, now.as_ref()) {
                 continue;
             }
             let kept = self.hardlinks.groups[group].kept.as_ref().unwrap();
@@ -1121,6 +1130,11 @@ impl Planner<'_> {
     ) -> Result<()> {
         let errors = self.applied(response, links.len())?;
         for (&(group, follower), error) in links.iter().zip(errors) {
+            if error.is_none() {
+                // Its source was just the representative's (`same_source`).
+                let source = group.representative.source_identity();
+                super::source_removal::moved_file(self.progress, &follower.src, source);
+            }
             if self.kept_by_policy(&follower.dst, follower.condition, error.as_ref()) {
                 self.progress.files_excluded.fetch_add(1, Relaxed);
                 if !self.opts.quiet {

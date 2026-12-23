@@ -197,7 +197,9 @@ pub(crate) use entry::*;
 pub(crate) use fs_caps::override_profiles_for_test;
 #[cfg(all(target_os = "linux", not(test)))]
 pub(crate) use fs_caps::profile;
-pub(crate) use fs_caps::{kind_has_two_second_mtimes, kind_sets_symlink_times, Profile};
+pub(crate) use fs_caps::{
+    kind_has_two_second_mtimes, kind_numbers_files, kind_sets_symlink_times, Profile,
+};
 pub(crate) use limits::*;
 pub(crate) use operator::*;
 pub(crate) use partial::*;
@@ -764,7 +766,7 @@ pub struct FsOps {
     /// One final-file descriptor retained between the hash response and the
     /// controller's decision to repair or accept that exact inode.
     held_basis: Option<HeldBasis>,
-    snapshot_links: Vec<snapshots::PendingLink>,
+    snapshot_links: std::collections::VecDeque<snapshots::PendingLink>,
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
     stage_scope: u64,
@@ -822,6 +824,9 @@ pub struct FsOps {
     /// there. A helper leaves its threads to transfer workers, each of which
     /// can be a process of its own.
     pub(crate) shares_lookups: bool,
+    /// This serves one of the workers that read the sources, which all look
+    /// some up at once.
+    one_of_readers: bool,
     destination_root: Option<Arc<Root>>,
     destination_prefix: Option<PathBytes>,
     /// The output may use the same memory that would start the metadata pool.
@@ -1242,7 +1247,7 @@ impl FsOps {
             fds: HashMap::new(),
             fd_order: Vec::new(),
             held_basis: None,
-            snapshot_links: Vec::new(),
+            snapshot_links: Default::default(),
             stage_scope: 0,
             whole_unit_writes: false,
             stage_connection: stages::new_connection(),
@@ -1269,6 +1274,7 @@ impl FsOps {
             descriptor_session,
             source_roots: SourceRoots::default(),
             shares_lookups: false,
+            one_of_readers: false,
             destination_root: None,
             create_missing_parents: true,
             destination_prefix: None,
@@ -2359,6 +2365,7 @@ impl FsOps {
                     source.expected_leaf,
                     filesystem,
                     directory_mode,
+                    source.followed_link,
                 ),
             ))
         });
@@ -2371,21 +2378,22 @@ impl FsOps {
         let registered: Vec<_> = tickets
             .into_iter()
             .zip(registrations)
-            .map(
-                |((ticket, leaf_ticket), (relative, expected_leaf, filesystem, directory_mode))| {
-                    let selection = RegisteredPath::new(ticket.root_id(), relative)?;
-                    Ok(RegisteredSourceRoot {
-                        filesystem,
-                        ticket,
-                        leaf_ticket,
-                        selection,
-                        expected_leaf,
-                        directory_mode,
-                    })
-                },
-            )
+            .map(|((ticket, leaf_ticket), registration)| {
+                let (relative, expected_leaf, filesystem, directory_mode, followed_link) =
+                    registration;
+                let selection = RegisteredPath::new(ticket.root_id(), relative)?;
+                Ok(RegisteredSourceRoot {
+                    filesystem,
+                    ticket,
+                    leaf_ticket,
+                    selection,
+                    expected_leaf,
+                    directory_mode,
+                    followed_link,
+                })
+            })
             .collect::<Result<_>>()?;
-        self.initialize_sources(&registered)?;
+        self.initialize_source_capabilities(&registered, false)?;
         #[cfg(debug_assertions)]
         test_race_barrier(
             "SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE",
@@ -2401,6 +2409,7 @@ impl FsOps {
     /// Build the new table off to the side so a bad ticket cannot leave a
     /// partially initialized worker.
     pub(crate) fn initialize_sources(&mut self, sources: &[RegisteredSourceRoot]) -> Result<()> {
+        self.one_of_readers = true;
         self.initialize_source_capabilities(sources, false)
     }
 
@@ -2675,7 +2684,6 @@ impl FsOps {
                 | Request::StageBasis { .. }
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
-                | Request::TrySnapshot { .. }
                 | Request::TrySnapshots { .. }
                 | Request::PublishSnapshots(_)
                 | Request::WriteRange { .. }
@@ -3028,7 +3036,6 @@ impl FsOps {
             | Request::Prepare { path, .. }
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
-            | Request::TrySnapshot { path, .. }
             | Request::SeedBasis { path, .. }
             | Request::StageBasis { path, .. }
             | Request::ReuseComparedRange { path, .. }
@@ -3497,16 +3504,19 @@ impl FsOps {
             // on it too. Every worker rechecks its batches at once, so the
             // pool's threads would mostly look for work, at several times the
             // cost of the stats: a file just read usually still has its
-            // attributes cached, on a network filesystem as well.
+            // attributes cached, on a network filesystem as well. On a local
+            // one the same goes for a worker's other sources, which the scan
+            // has read.
             let on_network = || {
                 let first = targets.first();
                 first.is_some_and(|(.., target)| target.root.on_network_file_system())
             };
-            let minimum = if read_here {
+            let long = self.shares_lookups || targets.len() >= PAR_MIN;
+            let on_network = !read_here && long && on_network();
+            let minimum = if read_here || self.one_of_readers && !on_network {
                 usize::MAX
             } else {
-                let long = self.shares_lookups || targets.len() >= PAR_MIN;
-                parallel_minimum(long && on_network())
+                parallel_minimum(on_network)
             };
             let results = parallel_map_init_in(
                 Parallelism::PoolForLookups,
