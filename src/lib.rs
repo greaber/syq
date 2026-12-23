@@ -11,6 +11,9 @@
 pub use syq_expr as expr;
 pub use syq_rooted as rooted;
 
+#[doc(hidden)]
+pub use identity::BuildInfo;
+
 // Cargo attaches `build.rs` native link directives (`syq_macos_link_speed` and
 // its Apple frameworks) to the package's library target when both `[lib]` and
 // `[[bin]]` exist; keeping the FFI shim in the library ensures the binary links them.
@@ -282,9 +285,11 @@ fn reaches_ssh(args: &cli::Args) -> bool {
 ///
 /// Must be called once at process startup before any other threads exist:
 /// startup mutates process-wide state including environment variables
-/// (`std::env::remove_var`) and the C allocator (`libc::mallopt`).
+/// (`std::env::remove_var`, `std::env::set_var`), the process umask, and
+/// the C allocator (`libc::mallopt`).
 #[doc(hidden)]
-pub unsafe fn cli_main() {
+pub unsafe fn cli_main(build_info: BuildInfo) {
+    identity::init(build_info);
     run();
     // A command that returned normally succeeds, unless its output could
     // not all be written (crate::output::exit).
