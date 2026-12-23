@@ -605,9 +605,10 @@ impl Pool {
         if self.drop_ended() {
             // An SSH process can start and then refuse the session.
             self.last_failure = Some(Instant::now());
-            if self.login.is_some() && !self.spares.is_empty() {
+            if let Some(login) = &self.login {
                 // There may be no room for as many.
-                self.depth = self.spares.len();
+                let waits = usize::from(login.waits.is_some());
+                self.depth = self.spares.len().max(waits);
             }
             let ready = |login: &Login| crate::persistence::socket_is_ready(&login.path);
             if (self.login.as_ref()).is_some_and(|login| matches!(ready(login), Ok(false))) {
@@ -785,6 +786,14 @@ impl Pool {
                     format_args!("made room"),
                 );
             }
+            if let (Some(_), Some(waits)) = (&self.login, &request.waits) {
+                // A pool that came too late can pass on a place that a command
+                // has taken it from since.
+                if fs::symlink_metadata(waits).is_err() {
+                    self.reply(&stream, "waiting", &[]);
+                    return Verdict::Continue;
+                }
+            }
             if let (Some(login), Some(waits)) = (&mut self.login, request.waits) {
                 login.waits = Some(waits);
                 // What the server refused beside that command it may allow now.
@@ -882,7 +891,8 @@ impl Pool {
         send_message(stream.as_raw_fd(), &payload, descriptors).is_ok()
     }
 
-    /// Drop the spares whose sessions have ended, and say whether any had.
+    /// Drop the spares whose sessions have ended, and say whether any had. The
+    /// server may have had no room for them beside those of a command.
     fn drop_ended(&mut self) -> bool {
         let before = self.spares.len();
         self.spares.retain_mut(|spare| {
@@ -893,7 +903,9 @@ impl Pool {
             }
             !ended
         });
-        self.spares.len() < before
+        let ended = self.spares.len() < before;
+        self.crowded |= ended;
+        ended
     }
 
     fn end_spares(&mut self) {
