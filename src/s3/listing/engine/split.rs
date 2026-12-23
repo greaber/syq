@@ -210,13 +210,13 @@ async fn probe(store: &impl Store, prefix: &str) -> Result<Option<Page>> {
 
 /// Whether the delimiter page of `level` agrees with the held page about
 /// every key under `level` that the held page shows: each object is on the
-/// delimiter page, and each directory is one of its common prefixes.
+/// delimiter page, at least as often where a listing of versions repeats its
+/// key, and each directory is one of its common prefixes.
 fn agrees(level: &str, held: &[Entry], delimited: &Page) -> bool {
-    let objects: std::collections::HashSet<&str> = delimited
-        .entries
-        .iter()
-        .map(|entry| entry.key.as_str())
-        .collect();
+    let mut objects: HashMap<&str, usize> = HashMap::new();
+    for entry in &delimited.entries {
+        *objects.entry(&entry.key).or_default() += 1;
+    }
     let children: std::collections::HashSet<&str> =
         delimited.prefixes.iter().map(String::as_str).collect();
     held.iter().all(|entry| {
@@ -225,7 +225,10 @@ fn agrees(level: &str, held: &[Entry], delimited: &Page) -> bool {
         };
         match rest.find('/') {
             Some(slash) => children.contains(&entry.key[..level.len() + slash + 1]),
-            None => objects.contains(entry.key.as_str()),
+            None => objects
+                .get_mut(entry.key.as_str())
+                .and_then(|left| left.checked_sub(1).map(|fewer| *left = fewer))
+                .is_some(),
         }
     })
 }

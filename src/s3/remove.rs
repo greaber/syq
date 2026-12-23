@@ -22,7 +22,10 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{
+    hash_map::Entry::{Occupied, Vacant},
+    HashMap, HashSet,
+};
 use std::sync::{atomic::Ordering::Relaxed, Arc, Mutex};
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -135,6 +138,8 @@ impl Versions<'_> {
             .set_delimiter(delimiter.then(|| "/".to_owned()))
             .set_key_marker(key_marker)
             .set_version_id_marker(version_marker.flatten())
+            // Some servers send longer pages unless asked not to.
+            .max_keys(1000)
             .send();
         // The slot is free again before the page is read.
         let output = self.requests.acquire().await.run(page).await;
@@ -172,8 +177,11 @@ impl Versions<'_> {
         let prefixes = output
             .common_prefixes()
             .iter()
-            .filter_map(|p| p.prefix().map(str::to_owned))
-            .collect();
+            .map(|p| {
+                let prefix = p.prefix().map(str::to_owned);
+                prefix.context("S3 version listing omitted common prefix")
+            })
+            .collect::<Result<_>>()?;
         let next = if output.is_truncated() == Some(true) {
             Some(Markers {
                 key: output
@@ -540,8 +548,8 @@ async fn plan(
     progress: &Progress,
     summary: &mut RmResultRecord,
 ) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen = HashMap::new();
     let locations = &lookup.args.native.locations;
     let resolved = stream::iter(locations)
         .map(|location| lookup.resolve(location))
@@ -567,9 +575,15 @@ async fn plan(
             });
         }
         for mut entry in selected {
-            if seen.insert((entry.key.clone(), entry.version.clone())) {
-                entry.selector = index as u64;
-                entries.push(entry);
+            match seen.entry((entry.key.clone(), entry.version.clone())) {
+                Vacant(vacant) => {
+                    vacant.insert(entries.len());
+                    entry.selector = index as u64;
+                    entries.push(entry);
+                }
+                // While versioning is suspended, a delete marker can take the
+                // place of the version `null` between two listings.
+                Occupied(at) => entries[*at.get()].marker |= entry.marker,
             }
         }
     }

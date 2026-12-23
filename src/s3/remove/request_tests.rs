@@ -229,6 +229,11 @@ struct Bucket {
     delimiter: Option<u16>,
     /// The only prefix that a policy allows listing, if there is one.
     allowed: Option<&'static str>,
+    /// What listings by directory leave out.
+    omitted: Vec<String>,
+    /// A listing by directory comes from before versioning was suspended and
+    /// a deletion replaced each version `null` with a delete marker.
+    suspended: bool,
     log: Mutex<Vec<String>>,
     /// Requests being answered, and the most there were at once.
     active: std::sync::atomic::AtomicUsize,
@@ -271,11 +276,22 @@ impl Bucket {
                 return (403, String::new());
             }
             let every = keys.iter().map(|key| (key.clone(), "v".to_owned(), false));
-            let history = match &self.history[..] {
+            let mut history = match &self.history[..] {
                 [] => every.collect(),
                 history => history.to_vec(),
             };
-            return (200, versions_page(&history, &name, field));
+            if self.suspended && query.contains_key("delimiter") {
+                for (_, version, marker) in &mut history {
+                    *marker &= version != "null";
+                }
+            }
+            let mut page = versions_page(&history, &name, field);
+            for part in &self.omitted {
+                if query.contains_key("delimiter") {
+                    page = page.replace(part, "");
+                }
+            }
+            return (200, page);
         }
         let found = keys.iter().filter(|key| key.starts_with(&name));
         let found = found
@@ -601,4 +617,97 @@ async fn version_histories_are_listed_by_directory_and_whole() {
             assert_eq!(bucket.most.load(Relaxed), most);
         }
     }
+}
+
+/// The keys, versions and kinds that purging `tree/` selects, and the bucket.
+async fn purged(bucket: Bucket) -> (Vec<(String, String, bool)>, Arc<Bucket>) {
+    let bucket = Arc::new(bucket);
+    let purge = |args: &mut Args| args.storage.remove.s3_all_versions = true;
+    let (entries, _) = planned_entries(&bucket, &["--src-dir=tree"], None, purge).await;
+    let entries = entries.unwrap().into_iter();
+    let entries = entries.map(|entry| (entry.key, entry.version.unwrap(), entry.marker));
+    (entries.collect(), bucket)
+}
+
+/// With many directories, neighbors are listed together, by the start of
+/// their names. The objects beside them can share it.
+#[tokio::test(start_paused = true)]
+async fn version_histories_are_complete_when_directories_are_listed_together() {
+    let mut history = Vec::new();
+    for directory in 0..90 {
+        for i in 0..200 {
+            let key = format!("tree/d{directory:02}/k{:03}", i / 2);
+            history.push((key, format!("v{}", i % 2), i % 2 == 0));
+        }
+    }
+    for object in ["tree/d1", "tree/d15", "tree/d1x", "tree/d8"] {
+        for (version, marker) in [("v2", true), ("v1", false), ("v0", false)] {
+            history.push((object.to_owned(), version.to_owned(), marker));
+        }
+    }
+    history.sort_by(|a, b| a.0.cmp(&b.0));
+    let (markers, data): (Vec<_>, Vec<_>) = history.iter().cloned().partition(|entry| entry.2);
+    let (entries, bucket) = purged(Bucket {
+        history,
+        ..Default::default()
+    })
+    .await;
+    assert!(entries == [data, markers].concat());
+    assert!(bucket.most.load(Relaxed) > 8, "{:?}", bucket.most);
+    let log = bucket.log.lock().unwrap();
+    let grouped = |request: &&String| !request.ends_with('/');
+    assert!(log.iter().any(|request| grouped(&request)), "{log:?}");
+}
+
+/// A listing by directory that shows itself incomplete is not relied on.
+#[tokio::test(start_paused = true)]
+async fn version_histories_are_complete_where_listings_by_directory_are_not() {
+    let files = |directory: &'static str| {
+        (0..1500).map(move |i| (format!("tree/{directory}/k{i:04}"), "v".to_owned(), false))
+    };
+    let object =
+        |key: &str| ["new", "old"].map(|version| (key.to_owned(), version.to_owned(), false));
+    let mut history = object("tree/0").to_vec();
+    history.extend(files("a").chain(files("b")).chain(files("c")));
+    history.extend(object("tree/z"));
+    let older = |key| format!("<Version><Key>{key}</Key><VersionId>old</VersionId></Version>");
+    for omitted in [
+        // The name of a directory that the first page does not show.
+        vec!["<Prefix>tree/c/</Prefix>".to_owned()],
+        // Older versions, of which the first page shows one.
+        vec![older("tree/0"), older("tree/z")],
+    ] {
+        let (entries, bucket) = purged(Bucket {
+            history: history.clone(),
+            omitted,
+            ..Default::default()
+        })
+        .await;
+        assert!(entries == history);
+        // The page by directory was in vain.
+        assert_eq!(bucket.log.lock().unwrap().len(), 5 + 1);
+    }
+}
+
+/// While versioning is suspended, a deletion replaces the version `null` with
+/// a delete marker. A purge that saw both treats it as the marker it is now.
+#[tokio::test(start_paused = true)]
+async fn a_version_that_became_a_delete_marker_goes_with_the_markers() {
+    let files = (0..1500).map(|i| (format!("tree/a/k{i:04}"), "v".to_owned(), false));
+    let mut history: Vec<_> = files.collect();
+    let old = ("tree/last".to_owned(), "old".to_owned(), false);
+    let marker = ("tree/last".to_owned(), "null".to_owned(), true);
+    history.extend([marker.clone(), old.clone()]);
+    // One directory is not worth dividing, so the listing goes on after the
+    // one by directory, which still showed a version.
+    let (entries, bucket) = purged(Bucket {
+        history: history.clone(),
+        suspended: true,
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(bucket.log.lock().unwrap().len(), 3);
+    history.truncate(1500);
+    history.extend([old, marker]);
+    assert!(entries == history);
 }
