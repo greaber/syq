@@ -97,31 +97,37 @@ fn an_object_whose_read_fails_starts_over() {
 }
 
 /// While the source is stuck, the destination may close the connection. The
-/// part is not sent again before all of it is there.
+/// part is not sent again before all of it is there. If its read fails instead,
+/// that starts over, whatever retries are left for the write.
 #[test]
 fn a_write_that_is_cut_off_waits_for_the_whole_part() {
-    let temp = crate::test_support::tempdir().unwrap();
     let big = big();
-    let source = source_store(&big);
-    let destination = Store::start("destination-key", &[]);
-    let released = halt_second_part(&source);
-    destination.faults.lock().unwrap().drop_part_once = Some(2);
-    let mut copy = big_copy(temp.path(), &source, &destination)
-        .env("SYQ_S3_RETRIES", "src=0|dst=1")
-        .spawn_guarded()
-        .unwrap();
-    let attempts = || {
-        let state = destination.state.lock().unwrap();
-        state.arriving.iter().filter(|&&part| part == 2).count()
-    };
-    wait_until("the second part is not written", || attempts() > 0);
-    // Longer than it takes to send it again.
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(attempts(), 1);
-    released.store(true, Ordering::SeqCst);
-    assert!(copy.wait().unwrap().success());
-    assert_eq!(attempts(), 2);
-    assert!(destination.object("backup", "big.bin").unwrap().body == big);
+    for (breaks_off, retries) in [(false, "src=0|dst=1"), (true, "src=1|dst=0")] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let source = source_store(&big);
+        let destination = Store::start("destination-key", &[]);
+        let released = halt_second_part(&source);
+        if breaks_off {
+            source.faults.lock().unwrap().wrong_get_once = Some((PART, WrongGet::BreaksOff));
+        }
+        destination.faults.lock().unwrap().drop_part_once = Some(2);
+        let mut copy = big_copy(temp.path(), &source, &destination)
+            .env("SYQ_S3_RETRIES", retries)
+            .spawn_guarded()
+            .unwrap();
+        let attempts = || {
+            let state = destination.state.lock().unwrap();
+            state.arriving.iter().filter(|&&part| part == 2).count()
+        };
+        wait_until("the second part is not written", || attempts() > 0);
+        // Longer than it takes to send it again.
+        thread::sleep(Duration::from_secs(2));
+        assert_eq!(attempts(), 1, "{retries}");
+        released.store(true, Ordering::SeqCst);
+        assert!(copy.wait().unwrap().success(), "{retries}");
+        assert_eq!(attempts(), 2, "{retries}");
+        assert!(destination.object("backup", "big.bin").unwrap().body == big);
+    }
 }
 
 /// A service cannot have stored a part that it accepts before all of it was

@@ -837,7 +837,8 @@ fn serve_store(
                 if wrong == WrongGet::BreaksOff {
                     bytes.truncate(bytes.len() / 2);
                 }
-                return reply(&mut socket, status, &fields, &bytes, false);
+                reply(&mut socket, status, &fields, &bytes, false);
+                return wait_for_release(halt.map(|(_, released)| released));
             }
             if let Some((_, released)) = halt {
                 fields.push(("Content-Length".into(), bytes.len().to_string()));

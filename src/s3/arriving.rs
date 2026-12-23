@@ -199,17 +199,27 @@ impl Arriving {
         let end = poll_fn(|cx| self.poll_piece(after_all, cx)).await.err();
         (end == Some(End::Complete)).then(|| self.state().pieces.clone())
     }
-    /// A body that sends the contents from the first byte on, as they arrive,
-    /// and sets `sent` with the last. If they will not all arrive, it fails for
-    /// good, which ends its request.
-    pub fn body(&self, sent: Arc<AtomicBool>) -> SdkBody {
-        sent.store(self.0.length == 0, Relaxed);
-        SdkBody::from_body_1_x(Sending {
+    /// A body that sends the contents from the first byte on, as they arrive. If
+    /// they will not all arrive, it fails for good, which ends its request.
+    pub fn body(&self) -> (SdkBody, Sent) {
+        let sent = Sent(Arc::new((self.0.length == 0).into()));
+        let body = Sending {
             contents: self.clone(),
             next: 0,
             left: self.0.length,
-            sent,
-        })
+            sent: sent.clone(),
+        };
+        (SdkBody::from_body_1_x(body), sent)
+    }
+}
+
+/// Whether one body has been sent to its end. That of an earlier attempt can
+/// still be under way when the next one has begun, and says nothing about it.
+#[derive(Clone, Default)]
+pub(super) struct Sent(Arc<AtomicBool>);
+impl Sent {
+    pub fn all(&self) -> bool {
+        self.0.load(Relaxed)
     }
 }
 
@@ -217,7 +227,7 @@ struct Sending {
     contents: Arriving,
     next: usize,
     left: u64,
-    sent: Arc<AtomicBool>,
+    sent: Sent,
 }
 impl http_body::Body for Sending {
     type Data = Bytes;
@@ -235,7 +245,7 @@ impl http_body::Body for Sending {
                 self.next += 1;
                 self.left -= piece.len() as u64;
                 if self.left == 0 {
-                    self.sent.store(true, Relaxed);
+                    self.sent.0.store(true, Relaxed);
                 }
                 Ok(http_body::Frame::data(piece))
             }
@@ -313,30 +323,32 @@ mod tests {
                 .unwrap();
             settle()
         };
-        let sent = Arc::<AtomicBool>::default();
-        let mut body = contents.body(sent.clone());
-        assert_eq!(body.content_length(), Some(LENGTH as u64));
+        let (mut first, first_sent) = contents.body();
+        assert_eq!(first.content_length(), Some(LENGTH as u64));
         // Less than a piece waits for more, and a full one for what follows.
         arrives(0..PIECE).await;
-        assert!(frame(&mut body).is_none());
+        assert!(frame(&mut first).is_none());
         arrives(PIECE..PIECE + 7).await;
-        assert_eq!(frame(&mut body).unwrap().unwrap().unwrap(), all[..PIECE]);
-        assert!(frame(&mut body).is_none());
+        assert_eq!(frame(&mut first).unwrap().unwrap().unwrap(), all[..PIECE]);
+        assert!(frame(&mut first).is_none());
 
         // A second attempt begins while the rest still arrives. It gets the last
         // piece only when nothing follows.
-        drop(body);
-        let mut body = contents.body(sent.clone());
+        let (mut body, sent) = contents.body();
         arrives(PIECE + 7..LENGTH).await;
         let mut received = Vec::new();
         while let Some(piece) = frame(&mut body) {
             received.extend_from_slice(&piece.unwrap().unwrap());
         }
-        assert!(received == all[..2 * PIECE] && !sent.load(Relaxed));
+        assert!(received == all[..2 * PIECE] && !sent.all());
         drop(source);
         filled.await.unwrap().unwrap();
+        // The first attempt comes to its end after all, which is not that of the
+        // second.
+        while frame(&mut first).unwrap().is_some() {}
+        assert!(first_sent.all() && !sent.all());
         received.extend_from_slice(&frame(&mut body).unwrap().unwrap().unwrap());
-        assert!(received == all && sent.load(Relaxed));
+        assert!(received == all && sent.all());
         assert!(frame(&mut body).unwrap().is_none());
         assert!(contents.complete().await.unwrap().concat() == all);
     }
@@ -362,8 +374,7 @@ mod tests {
                 source.send(Err(error)).unwrap();
             }
             drop(source);
-            let sent = Arc::<AtomicBool>::default();
-            let mut body_sent = contents.body(sent.clone());
+            let (mut body_sent, sent) = contents.body();
             let failed = format!("{:#}", intake.fill(body).await.unwrap_err());
             assert!(failed.contains(reason), "{failed}");
             let mut pieces = 0;
@@ -376,7 +387,7 @@ mod tests {
             assert_eq!(pieces, arrives.div_ceil(PIECE) - 1, "{reason}");
             let ended = ended.unwrap().unwrap_err();
             assert!(ended.contains("did not send all of it"), "{ended}");
-            assert!(!sent.load(Relaxed));
+            assert!(!sent.all());
             assert!(contents.complete().await.is_none());
         }
     }
@@ -385,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn cleared_contents_are_gone_whoever_holds_them() {
         let (intake, contents) = arriving(LENGTH as u64);
-        let mut body = contents.body(Default::default());
+        let (mut body, _) = contents.body();
         intake.fill(self::contents().into()).await.unwrap();
         assert!(frame(&mut body).unwrap().unwrap().is_ok());
         let piece = Arc::downgrade(&contents.0);
@@ -420,9 +431,8 @@ mod tests {
         };
         assert!(bounded, "more are free than in use");
         let (intake, empty) = arriving(0);
-        let sent = Arc::<AtomicBool>::default();
-        assert!(frame(&mut empty.body(sent.clone())).unwrap().is_none());
-        assert!(sent.load(Relaxed));
+        let (mut body, sent) = empty.body();
+        assert!(frame(&mut body).unwrap().is_none() && sent.all());
         intake.fill(ByteStream::from_static(b"")).await.unwrap();
         assert!(empty.complete().await.unwrap().is_empty());
     }

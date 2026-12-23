@@ -558,7 +558,8 @@ impl Engine {
                     // Smaller ones only take longer if memory has room for all
                     // that may be in flight anyway.
                     let fits = cross_copy::BUFFER_BYTES / tuning::UPLOAD_PART;
-                    if self.part_workers() as u64 > fits {
+                    let most = self.part_workers().min(self.tuning.request_capacity());
+                    if most as u64 > fits {
                         part.min(tuning::RELAY_PART)
                     } else {
                         part
@@ -660,6 +661,17 @@ impl Engine {
             }
         };
         self.cap_part_workers(workers)
+    }
+
+    /// How many parts of an object are copied between services at a time. Each
+    /// takes a request at both, largely one after the other.
+    pub(super) fn relay_workers(&self) -> usize {
+        let workers = self.part_workers();
+        if self.options.automatic_concurrency {
+            self.cap_part_workers(2 * workers)
+        } else {
+            workers
+        }
     }
 
     fn cap_part_workers(&self, workers: usize) -> usize {

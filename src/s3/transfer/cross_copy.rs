@@ -26,7 +26,7 @@
 //! object does not start again while its old upload cannot be aborted.
 use super::checkpoint::Checkpoints;
 use super::*;
-use crate::s3::arriving::{arriving, Arriving};
+use crate::s3::arriving::{arriving, Arriving, Sent};
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, head_object::HeadObjectOutput};
 
 /// A service cannot have stored what it accepts before all of it was sent.
@@ -715,7 +715,7 @@ impl Engine {
         .await??;
         *kind = stored;
         let headers = Arc::new(self.relay_headers(&head, relay.tags.as_deref()));
-        let sent = Arc::<std::sync::atomic::AtomicBool>::default();
+        let mut sent = Sent::default();
         let mut slot = self.tuning.requests.acquire().await;
         let md5 = async {
             Ok(self::checksum(&held.contents, Algorithm::Md5)
@@ -724,7 +724,8 @@ impl Engine {
         };
         self.upload_request(&relay.key, None, algorithm, checksum.as_deref(), &slot)
             .send(md5, |content_md5| {
-                let body = ByteStream::new(held.contents.body(sent.clone()));
+                let body;
+                (body, sent) = held.contents.body();
                 let (headers, relay) = (headers.clone(), &relay);
                 let checksum = checksum.as_deref();
                 async move {
@@ -735,7 +736,7 @@ impl Engine {
                         .put_object()
                         .bucket(&self.options.bucket)
                         .key(&relay.key)
-                        .body(body)
+                        .body(ByteStream::new(body))
                         .content_length(size as i64)
                         .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
                         .set_content_md5(content_md5)
@@ -754,7 +755,7 @@ impl Engine {
             })
             .await?
             .map_err(client::put_error)?;
-        anyhow::ensure!(sent.load(Relaxed), ACCEPTED_EARLY);
+        anyhow::ensure!(sent.all(), ACCEPTED_EARLY);
         slot.completed(size);
         self.progress.add_bytes(size);
         Ok(size)
@@ -1206,10 +1207,10 @@ impl Engine {
         let mut hashed = 0;
         let mut unhashed = BTreeMap::<u64, Held>::new();
         let mut hashing = None::<tokio::task::JoinHandle<crate::hashing::Hasher>>;
-        let workers = self.part_workers().max(1);
+        let workers = self.relay_workers().max(1);
         // Parts after a slow one stay in memory until they can be hashed. That
         // leaves room for other objects.
-        let ahead = (buffer_bytes() / 2 / part_size).max(1) as usize;
+        let ahead = (buffer_bytes() / 2 / part_size).max(1);
         // Parts take their room in memory one at a time and in order, so
         // the earliest part an object waits for never waits behind its later
         // ones. Each is written while it is read, and gives up its room as soon
@@ -1256,7 +1257,7 @@ impl Engine {
                 parts.push(done);
                 next += 1;
             }
-            let admits = copying.len() < workers && unhashed.len() < ahead;
+            let admits = copying.len() < workers && (check.is_none() || next - hashed < ahead);
             if room.is_none() && failure.is_none() && next < count && admits {
                 let index = next;
                 next += 1;
@@ -1418,6 +1419,11 @@ impl Engine {
             let write = async {
                 let Some(stored) = &part.stored else {
                     let written = self.write_part(&part, &held.contents).await;
+                    // If a stuck source has cost the last attempt, and its answer
+                    // then fails, both start over.
+                    if written.as_ref().is_err_and(|stopped| stopped.transient) {
+                        held.contents.complete().await;
+                    }
                     return written.map_err(Failed::Write);
                 };
                 Ok(stored.clone())
@@ -1435,9 +1441,9 @@ impl Engine {
                 Err(Failed::Write(stopped)) => return Err(stopped),
                 Err(Failed::Read(failure)) => failure,
             };
+            held.contents.clear();
             self.broke_off(source, relay, reading.as_mut().unwrap(), failure)
                 .await?;
-            held.contents.clear();
             (intake, held.contents) = arriving(part.length);
         }
     }
@@ -1462,8 +1468,8 @@ impl Engine {
         if wait_for_all {
             contents.complete().await;
         }
-        // Whether the last attempt has sent all of it.
-        let sent = Arc::<std::sync::atomic::AtomicBool>::default();
+        // Of the last attempt.
+        let mut sent = Sent::default();
         let mut slot = self.tuning.requests.acquire().await;
         let md5 = async { Ok(self::checksum(contents, Algorithm::Md5).await?.unwrap()) };
         let output = self
@@ -1475,7 +1481,8 @@ impl Engine {
                 &slot,
             )
             .send(md5, |content_md5| {
-                let body = ByteStream::new(contents.body(sent.clone()));
+                let body;
+                (body, sent) = contents.body();
                 let (checksum, upload_id) = (checksum.as_deref(), &upload_id);
                 // A service closes a connection on which nothing comes for a
                 // while, as when the source is stuck. That costs one attempt.
@@ -1493,7 +1500,7 @@ impl Engine {
                         .key(&relay.key)
                         .upload_id(&**upload_id)
                         .part_number(number)
-                        .body(body)
+                        .body(ByteStream::new(body))
                         .content_length(part.length as i64)
                         .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
                         .set_content_md5(content_md5)
@@ -1510,7 +1517,7 @@ impl Engine {
                 error: client::request_error("S3 UploadPart", error)
                     .context(format!("upload part {number}")),
             })?;
-        if !sent.load(Relaxed) {
+        if !sent.all() {
             return Err(anyhow::anyhow!(ACCEPTED_EARLY).into());
         }
         slot.completed(part.length);

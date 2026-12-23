@@ -177,16 +177,25 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&relay, &files), (74, 37, 254));
     assert_eq!(relay.part_size(20 * MIB), 5 * MIB);
     assert_eq!(relay.part_size(16 * MIB), 16 * MIB);
-    // Where few may be in flight, smaller parts would only take more of them.
-    for limit in [
-        "--resource-limits=s3-requests=64",
-        "--performance-tuning=s3-requests=64",
-        "--resource-limits=s3-parts-per-object=64",
-        "--performance-tuning=s3-parts-per-object=64",
+    // Where few may be in flight, smaller parts would only take more of them. It
+    // takes twice as many parts to keep both services busy.
+    for (parts, limits) in [
+        (128, &["--resource-limits=s3-requests=64"][..]),
+        (8, &["--performance-tuning=s3-requests=4"]),
+        (64, &["--resource-limits=s3-parts-per-object=64"]),
+        (64, &["--performance-tuning=s3-parts-per-object=64"]),
+        (
+            128,
+            &[
+                "--resource-limits=s3-requests=4",
+                "--performance-tuning=s3-parts-per-object=128",
+            ],
+        ),
     ] {
-        let few = relay_engine(u64::MAX, &[limit]);
+        let few = relay_engine(u64::MAX, limits);
         plan(&few, &[17 * MIB; 1000]);
-        assert_eq!(few.part_size(17 * MIB), 16 * MIB, "{limit}");
+        let planned = (few.relay_workers(), few.part_size(17 * MIB));
+        assert_eq!(planned, (parts, 16 * MIB), "{limits:?}");
     }
 
     // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
