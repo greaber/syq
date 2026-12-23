@@ -27,7 +27,8 @@ def remote(command):
 def enrollment():
     records = [json.loads(path.read_bytes()) for path in
                (Path.home() / ".local/state/syq/enrollments").glob("*/enrollment.json")]
-    matches = [record for record in records if record["host"] == "destination"]
+    matches = [record for record in records
+               if (record["target_login"], record["host"]) == ("syq", "destination")]
     assert len(matches) == 1, matches
     return matches[0]
 
