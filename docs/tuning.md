@@ -23,7 +23,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 | Key | Default | Accepted values |
 |---|---|---|
 | `workers` | Automatic | 1 through 65536 filesystem workers, fewer when there is less work |
-| `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB. Larger blocks can use more memory per worker |
+| `comparison-block-size` | 4 MiB; 64 KiB for replaced files up to 64 MiB; automatic for larger files between machines (see [Scattered edits](#scattered-edits-in-existing-files)) | 64 KiB through 64 MiB, rounded down to a multiple of 64 KiB. Larger blocks can use more memory per worker |
 | `request-size` | Automatic, normally up to 4 MiB. Up to 1 MiB for ordinary upload ranges and 2 MiB for streaming | 512 bytes through 64 MiB |
 | `pipeline-depth` | Normally 4. Automatic for uploads, large comparisons and copies with limited memory | 1 through 64 outstanding range requests per endpoint per worker |
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
@@ -44,7 +44,9 @@ ranges. The two streaming modes conflict with `pipeline-depth`.
 
 A [bandwidth limit](resource-limits.md#bandwidth) can reduce `request-size`
 for local copies and filesystem descriptor copies. It caps the setting at
-one eighth of the per-second rate, with a minimum of 512 bytes.
+one eighth of the per-second rate, with a minimum of 512 bytes. Requests that
+compare or reuse existing contents, and all writes to a restricted receiver,
+stay at 64 KiB or more.
 
 Syq adds workers while that makes a copy clearly faster. When it copies
 small files from slow storage, such as a network mount, to a disk of

@@ -706,12 +706,18 @@ pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
         && patch.reuse.iter().all(Option::is_some)
 }
 
-/// Refuse a patch that reuses a short last block of a file, `len` bytes long,
-/// which does not end there: whether the block's hash is right would show part
-/// of a unit (`proto::covers_whole_units`). A comparison gives no hash for it.
+/// Refuse a patch that reuses a last block shorter than a unit
+/// (`proto::MIN_HASH_BLOCK_BYTES`) unless the file it takes the block from,
+/// `len` bytes long, ends there too, as well as the one it was compared with,
+/// whose lease can make that the file the stage is seeded from (`seed_from`).
+/// Otherwise the block is part of a unit, and whether the patch gave its hash
+/// right, or the hash of the new file, would show what the file holds there. A
+/// comparison gives no hash for such a block.
 fn reuses_own_end(patch: &SmallPatch, len: u64) -> Result<()> {
     anyhow::ensure!(
-        patch.reuse.last().is_none_or(Option::is_none) || covers_whole_units(0, patch.len, len),
+        patch.reuse.last().is_none_or(Option::is_none)
+            || patch.len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
+            || (len == patch.len && patch.basis.is_none_or(|basis| basis.len == len)),
         "the destination changed after it was compared"
     );
     Ok(())

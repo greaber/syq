@@ -1640,7 +1640,7 @@ impl FsOps {
             'ranges: for &(start, end) in ranges {
                 for off in (start..end).step_by(block as usize) {
                     let bytes = &mut buffer[..(len - off).min(block) as usize];
-                    if !covers_whole_units(off, bytes.len() as u64, old_len)
+                    if !hashes_whole_blocks(off, bytes.len() as u64, block, old_len)
                         || reader.read_exact_at(bytes, off).is_err()
                     {
                         // An absent trailing hash means the controller must transfer
@@ -2963,8 +2963,8 @@ impl FsOps {
     }
 
     /// The hashes of `len` bytes of `file` at `off`, block by block. A short
-    /// last block that splits a unit has none (`covers_whole_units`), and
-    /// counts as different.
+    /// last block has none unless the file ends there (`hashes_whole_blocks`),
+    /// and counts as different.
     fn hash_file_blocks(
         &mut self,
         file: &File,
@@ -2972,8 +2972,9 @@ impl FsOps {
         block: u64,
         len: u64,
     ) -> Result<Vec<ContentDigest>> {
-        let len = if len.is_multiple_of(MIN_HASH_BLOCK_BYTES)
-            || covers_whole_units(off, len, file.metadata()?.len())
+        // Whole blocks need no metadata lookup.
+        let len = if len.is_multiple_of(block)
+            || hashes_whole_blocks(off, len, block, file.metadata()?.len())
         {
             len
         } else {
@@ -3059,7 +3060,7 @@ impl FsOps {
             let mut pos = off;
             while pos < end {
                 let n = (end - pos).min(block) as usize;
-                if !covers_whole_units(pos, n as u64, metadata.len()) {
+                if !hashes_whole_blocks(pos, n as u64, block, metadata.len()) {
                     // As for missing bytes, below.
                     hashes.push(self.hash_policy.algorithm.hash(&[]));
                     break;
@@ -3106,7 +3107,7 @@ impl FsOps {
         })?;
         let end = off + u64::from(len);
         anyhow::ensure!(
-            covers_whole_units(off, u64::from(len), file.metadata()?.len()),
+            hashes_whole_blocks(off, u64::from(len), block, file.metadata()?.len()),
             "invalid hash window"
         );
         let mut buffer = vec![0; block.min(u64::from(len)) as usize];

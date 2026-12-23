@@ -9467,14 +9467,16 @@ fn comparison_window_reads_staged_bytes_after_donor_changes() {
         path: path_bytes(&path),
         copy_id: id,
         off: 3,
-        len: 13,
+        len: 16,
         block: 8,
         attempt: 0,
     });
     assert!(
-        matches!(reply, Response::Hashes(h) if h == vec![ops.hash_policy.algorithm.hash(&[17; 8]), ops.hash_policy.algorithm.hash(&[17; 5])])
+        matches!(reply, Response::Hashes(h) if h == vec![ops.hash_policy.algorithm.hash(&[17; 8]); 2])
     );
     for (off, len, block) in [
+        // A short last block that the file goes on after.
+        (3, 13, 8),
         (0, 1, 0),
         (0, 1025, 1),
         (u64::MAX, 2, 1),

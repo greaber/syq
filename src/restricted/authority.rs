@@ -2604,6 +2604,11 @@ impl RestrictedAuthority {
     /// A grouped comparison may use any block the protocol allows, as a
     /// `HashWindow` may. The grant's block applies to the per-file comparison.
     pub(super) fn check_comparison_request(&self, block: u64, len: u64) -> Result<()> {
+        if !(proto::MIN_HASH_BLOCK_BYTES..=proto::MAX_HASH_BLOCK_BYTES).contains(&block)
+            || !block.is_multiple_of(proto::MIN_HASH_BLOCK_BYTES)
+        {
+            bail!("comparison block size is outside protocol limits");
+        }
         if len > self.rules.copy.limits.max_file_bytes {
             bail!("signed grant per-file byte limit exceeded");
         }
@@ -3768,8 +3773,11 @@ impl RestrictedAuthority {
                 block,
                 ..
             } => {
+                // Whole units only: see `proto::MIN_HASH_BLOCK_BYTES`.
                 anyhow::ensure!(
-                    crate::proto::hash_window_fits(*off, *len, *block),
+                    crate::proto::hash_window_fits(*off, *len, *block)
+                        && off.is_multiple_of(proto::MIN_HASH_BLOCK_BYTES)
+                        && block.is_multiple_of(proto::MIN_HASH_BLOCK_BYTES),
                     "invalid hash window"
                 );
                 self.check_observation_path(path)?;

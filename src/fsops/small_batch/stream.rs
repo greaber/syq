@@ -284,6 +284,7 @@ impl FsOps {
                 stream.stale = true;
                 return Err(error);
             }
+            reuses_own_end(patch, old.metadata()?.len())?;
             stream.old = Some(old);
         }
         let reused = patch.len - stream.data_len;
