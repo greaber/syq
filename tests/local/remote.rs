@@ -245,6 +245,268 @@ fn a_named_file_pull_refuses_its_only_source_once_replaced() {
     }
 }
 
+/// The one source of a pull is listed in the round trip that registers it,
+/// unless something else has to come first or can make that needless.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_scans_its_only_source_as_it_registers_it() {
+    let tree = &["file", "nested/file"][..];
+    for (sources, options, at_once, copied) in [
+        (
+            &["--srcs-in", "src"][..],
+            &["--into", "dst"][..],
+            true,
+            tree,
+        ),
+        (
+            &["src/nested"],
+            &["--into", "dst"],
+            true,
+            &["nested/file"][..],
+        ),
+        (&["src/file"], &["--into", "dst"], true, &["file"]),
+        (&["src/file"], &["--as", "dst/renamed"], true, &["renamed"]),
+        (
+            &["src/file"],
+            &["--as-new", "dst/renamed"],
+            true,
+            &["renamed"],
+        ),
+        (
+            &["src/link", "--follow-src"],
+            &["--as", "dst"],
+            true,
+            &["file"],
+        ),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--dry-run"],
+            true,
+            &[],
+        ),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--prune"],
+            true,
+            tree,
+        ),
+        (&["src/file", "src/nested"], &["--into", "dst"], false, tree),
+        (&["src/file"], &["--into-new", "dst"], false, &["file"]),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--resource-limits", "bandwidth=1G"],
+            false,
+            tree,
+        ),
+        (
+            &["--srcs-in", "src"],
+            &["--into", "dst", "--where", "src.size < 1MiB"],
+            false,
+            tree,
+        ),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        write(&t.path("src/nested/file"), b"nested/file");
+        if sources.contains(&"src/link") {
+            write(&t.path("linked/file"), b"file");
+            std::os::unix::fs::symlink("../linked", t.path("src/link")).unwrap();
+        }
+        let mut command = named_file_pull(&t);
+        for word in sources.iter().chain(options) {
+            if word.starts_with("src/") || matches!(*word, "src" | "dst" | "dst/renamed") {
+                command.arg(t.path(word));
+            } else {
+                command.arg(word);
+            }
+        }
+        let case = format!("{sources:?} {options:?}");
+        let out = command
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert!(out.status.success(), "{case}: {out:?}");
+        let windows = fs::read_to_string(t.path("windows")).unwrap_or_default();
+        assert_eq!(windows == "registered\n", at_once, "{case}: {windows}");
+        for name in ["file", "nested/file", "renamed"] {
+            let contents = name.replace("renamed", "file").into_bytes();
+            let expected = copied.contains(&name).then_some(contents);
+            assert_eq!(fs::read(t.path("dst").join(name)).ok(), expected, "{case}");
+        }
+    }
+}
+
+/// So is that of rsync, whose trailing slash follows a link to the source.
+#[cfg(debug_assertions)]
+#[test]
+fn an_rsync_pull_scans_its_only_source_as_it_registers_it() {
+    for (source, copied) in [
+        ("tree/", "dst/file"),
+        ("tree", "dst/tree/file"),
+        ("link/", "dst/file"),
+        ("tree/file", "dst/file"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        std::os::unix::fs::symlink("tree", t.path("link")).unwrap();
+        fs::create_dir(t.path("dst")).unwrap();
+        let out = confinement_remote_command(&t, false)
+            .arg("-a")
+            .arg(format!("fake:{}", t.s(source)))
+            .arg(t.s("dst/"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let windows = fs::read_to_string(t.path("windows")).unwrap();
+        assert_eq!(windows, "registered\n", "{source}");
+        assert_eq!(read(&t.path(copied)), b"file", "{source}");
+    }
+}
+
+/// The data port is requested right behind the registration of the source,
+/// which counts the files that the server has open. A setting that the server
+/// refuses there still stops the copy.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_pull_asks_for_its_data_port_along_with_its_source() {
+    for refused in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"file");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--from", "fake", "--srcs-in", &t.s("src")])
+            .args(["--into", &t.s("dst"), "--no-progress"])
+            .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+            .arg("--rsh")
+            .arg(fake_rsh(&t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")]);
+        if refused {
+            command.args(["--tcp-congestion", "syq_missing_cc"]);
+        }
+        let out = command
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("SYQ_TEST_SOURCE_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.success(), !refused, "{out:?}");
+        // It is the source that refuses, not the receiver on this side.
+        assert_eq!(
+            stderr_of(&out).contains("fake could not apply --tcp-congestion"),
+            refused,
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(t.path("requests")).unwrap(),
+            "register\nlisten\nscan\n"
+        );
+        assert_eq!(t.path("dst/file").exists(), !refused);
+    }
+}
+
+/// Nothing in a directory that the selector refuses is read.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_of_a_non_directory_reads_nothing_in_a_directory() {
+    for (selector, reads) in [("--src-non-dir", false), ("--src-dir", true)] {
+        let t = Tmp::new();
+        write(&t.path("src/nested/file"), b"nested");
+        let out = named_file_pull(&t)
+            .args([selector, &t.s("src"), "--into", &t.s("dst")])
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("read"))
+            .run()
+            .unwrap();
+        assert_eq!(out.status.success(), reads, "{out:?}");
+        assert_eq!(t.path("read").exists(), reads, "{selector}");
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "registered\n"
+        );
+    }
+}
+
+/// A copy that stops before it reads that listing does not wait for it. It
+/// ends the ssh that would keep its standard error open, except one whose
+/// connection the user's options may share with other commands.
+#[cfg(debug_assertions)]
+#[test]
+fn a_pull_that_stops_early_leaves_a_slow_source_scan_behind() {
+    for (options, ends) in [("", true), (" -o ControlMaster=auto", false)] {
+        let t = Tmp::new();
+        write(&t.path("src/nested/file"), b"nested");
+        write(&t.path("dst"), b"in the way");
+        // As ssh, this ends when it is told to, whatever the remote syq does,
+        // and only it has this command's standard error.
+        let ssh = t.path("like-ssh");
+        executable(
+            &ssh,
+            br#"#!/bin/sh
+trap 'echo ended > "$SSH_ENDED"; exit 143' TERM
+for last; do :; done
+exec 3<&0
+"$FAKE_RSH" fake "$last" <&3 2>/dev/null 3<&- &
+exec 3<&- 0<&-
+wait $!
+echo finished > "$SSH_ENDED"
+"#,
+        );
+        let started = std::time::Instant::now();
+        let status = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--from", "fake", "--no-tcp", "--no-progress"])
+            .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
+            .args(["--rsh", &format!("{}{options}", ssh.display())])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .env("FAKE_RSH", fake_rsh(&t))
+            .env("SSH_ENDED", t.path("ended"))
+            .env("SYQ_TEST_SCAN_WINDOWS", t.path("windows"))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("ready"))
+            .env(
+                "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                t.path("continue"),
+            )
+            .stderr(fs::File::create(t.path("errors")).unwrap())
+            .status()
+            .unwrap();
+        // The scan would have been held for a minute.
+        let elapsed = started.elapsed();
+        if !ends {
+            release_confinement_barrier(&t.path("continue"));
+        }
+        // It writes how it ended, by the signal or with the remote syq.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let ended = loop {
+            let ended = fs::read_to_string(t.path("ended")).unwrap_or_default();
+            if !ended.is_empty() || std::time::Instant::now() > deadline {
+                break ended;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        if ends {
+            release_confinement_barrier(&t.path("continue"));
+        }
+        let errors = fs::read_to_string(t.path("errors")).unwrap();
+        assert!(!status.success());
+        assert!(errors.contains("exists but is not a directory"), "{errors}");
+        assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
+        let expected = if ends { "ended\n" } else { "finished\n" };
+        assert_eq!(ended, expected, "{options}");
+        assert_eq!(
+            fs::read_to_string(t.path("windows")).unwrap(),
+            "registered\n"
+        );
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn pull_scans_queue_only_independent_selected_roots() {

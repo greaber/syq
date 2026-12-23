@@ -272,6 +272,20 @@ pub trait Conn: Send {
     fn queue_scans(&mut self, _roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         Ok(())
     }
+    /// Start the unfiltered scan of the one source that a request before
+    /// registers, unless it is a directory and the caller `refuses_directory`.
+    /// Once it is registered the caller says which source it is
+    /// (`registered_scan_is_of`) and scans it next, or abandons the
+    /// connection. A connection that cannot does nothing.
+    fn scan_registered(
+        &mut self,
+        _root: &[u8],
+        _follow_root: bool,
+        _refuses_directory: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn registered_scan_is_of(&mut self, _source: &RegisteredPath) {}
     /// Start the scans of these registered sources of this machine. The
     /// caller scans all of them, in order, with the same patterns, and may scan
     /// others in between.
@@ -551,11 +565,29 @@ enum Deferred {
     },
 }
 
+/// A scan requested before the caller asks for it.
+struct QueuedScan {
+    root: PathBytes,
+    /// None until the registration it was sent along with has succeeded.
+    source: Option<RegisteredPath>,
+    follow_root: bool,
+}
+
+impl From<(PathBytes, RegisteredPath)> for QueuedScan {
+    fn from((root, source): (PathBytes, RegisteredPath)) -> Self {
+        Self {
+            root,
+            source: Some(source),
+            follow_root: false,
+        }
+    }
+}
+
 /// Requests sent without waiting for their replies.
 #[derive(Default)]
 struct DeferredReplies {
     /// Streams consumed by scan_ahead, one ScanDone per registered root.
-    scans: VecDeque<(PathBytes, RegisteredPath)>,
+    scans: VecDeque<QueuedScan>,
     capacity: crate::resources::Capacity,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
@@ -944,6 +976,9 @@ pub struct RemoteConn {
     udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
+    /// The child is an ssh whose connection no other command can share
+    /// without syq knowing.
+    own_ssh: bool,
     /// A session taken from the session pool: no child of ours to wait for,
     /// and a reader that ends when the remote closes the pipe.
     detached: bool,
@@ -1203,6 +1238,7 @@ impl RemoteConn {
             udp: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             detached: true,
         })
     }
@@ -1856,6 +1892,31 @@ impl Conn for RemoteConn {
     fn transport_stats(&mut self) -> Option<TcpPairStats> {
         self.transport_stats_with_timeout(TRANSPORT_STATS_TIMEOUT)
     }
+    fn scan_registered(
+        &mut self,
+        root: &[u8],
+        follow_root: bool,
+        refuses_directory: bool,
+    ) -> Result<()> {
+        self.send(Request::ScanRegistered {
+            root: root.to_vec(),
+            follow_root,
+            refuses_directory,
+        })?;
+        self.deferred.scans.push_back(QueuedScan {
+            root: root.to_vec(),
+            source: None,
+            follow_root,
+        });
+        #[cfg(debug_assertions)]
+        crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("registered"))?;
+        Ok(())
+    }
+    fn registered_scan_is_of(&mut self, source: &RegisteredPath) {
+        if let Some(scan) = self.deferred.scans.front_mut() {
+            scan.source.get_or_insert_with(|| source.clone());
+        }
+    }
     fn queue_file_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
         anyhow::ensure!(
             self.deferred.scans.is_empty() && roots.len() <= MAX_FILE_SCANS,
@@ -1869,7 +1930,7 @@ impl Conn for RemoteConn {
         ))?;
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into();
+        self.deferred.scans = roots.into_iter().map(QueuedScan::from).collect();
         Ok(())
     }
     fn queue_scans(&mut self, roots: Vec<(PathBytes, RegisteredPath)>) -> Result<()> {
@@ -1898,7 +1959,7 @@ impl Conn for RemoteConn {
         }
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event("SYQ_TEST_SCAN_WINDOWS", format_args!("{}", roots.len()))?;
-        self.deferred.scans = roots.into();
+        self.deferred.scans = roots.into_iter().map(QueuedScan::from).collect();
         Ok(())
     }
     fn scan(
@@ -1937,11 +1998,12 @@ impl Conn for RemoteConn {
         ignored: &mut dyn FnMut(Vec<PathBytes>) -> Result<()>,
         warn: &mut dyn FnMut(crate::proto::ScanWarning),
     ) -> Result<u64> {
-        if let Some((path, selection)) = self.deferred.scans.front() {
+        if let Some(scan) = self.deferred.scans.front() {
             anyhow::ensure!(
-                path == root
-                    && Some(selection) == source
-                    && !follow_root
+                scan.root == root
+                    && scan.source.is_some()
+                    && scan.source.as_ref() == source
+                    && scan.follow_root == follow_root
                     && ignore.is_empty()
                     && !report_ignored,
                 "source scan does not match the queued selection"
@@ -2144,7 +2206,17 @@ impl Drop for RemoteConn {
         // Shutdown, such as an incompatible helper still reading a frame,
         // exits on EOF; while ssh's stdin stays open, waiting for it hangs.
         self.w = FrameWriter::new(Box::new(std::io::sink()), false);
-        if self.detached {
+        // A scan that nobody reads can be waiting for a slow filesystem. Until
+        // it ends, ssh would keep this command's standard error open too.
+        let abandoned = !self.deferred.scans.is_empty();
+        let ends_ssh = abandoned && self.own_ssh;
+        if let Some(child) = self.child.as_mut().filter(|_| ends_ssh) {
+            // Once it has been reaped, its PID can be another process's.
+            if matches!(child.try_wait(), Ok(None)) {
+                end_login(child.id() as libc::pid_t, false);
+            }
+        }
+        if self.detached || abandoned {
             // Its watcher may signal the child until the child is reaped.
             self.approved_login.take();
             // Closing the pipes is the whole teardown: the remote exits on
@@ -3581,6 +3653,7 @@ impl RemoteSpec {
                 ssh_connection,
                 SshConnection::Worker | SshConnection::OptionalChannel
             ),
+            own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
             ..Transport::new(output, input, self.label(), pacing)
         };
@@ -4153,6 +4226,7 @@ struct Transport<R, W> {
     udp: Option<std::sync::Arc<UdpRoute>>,
     named_socket: Option<std::os::unix::net::UnixStream>,
     multiplexed_ssh: bool,
+    own_ssh: bool,
     /// What an enrolled receiver reads before the preamble.
     admission: Vec<u8>,
     /// The data listener's token, which the Hello carries.
@@ -4174,6 +4248,7 @@ impl<R, W> Transport<R, W> {
             udp: None,
             named_socket: None,
             multiplexed_ssh: false,
+            own_ssh: false,
             admission: Vec::new(),
             token: Vec::new(),
         }
@@ -4278,6 +4353,7 @@ impl RemoteSpec {
             udp: transport.udp,
             named_socket: transport.named_socket,
             multiplexed_ssh: transport.multiplexed_ssh,
+            own_ssh: transport.own_ssh,
             detached: false,
         };
         let conn = finish(hello(conn, compress, transport.token, role))?;

@@ -4677,6 +4677,7 @@ impl FsOps {
             | Request::Hello { .. }
             | Request::Scan { .. }
             | Request::ScanFiles(_)
+            | Request::ScanRegistered { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
             | Request::ReadTree(_)
