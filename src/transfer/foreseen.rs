@@ -177,10 +177,7 @@ impl HashedAhead {
         &self,
         jobs: &[WorkerJob],
         files: &mut Vec<usize>,
-    ) -> Option<(
-        Vec<usize>,
-        Vec<std::result::Result<ExistingHashes, WireError>>,
-    )> {
+    ) -> Option<(Vec<usize>, Response)> {
         let mut kept = self.0.lock().unwrap();
         if kept.is_empty() {
             return None;
@@ -219,7 +216,7 @@ impl HashedAhead {
             "SYQ_TEST_HASHED_AHEAD_CONTINUE_FILE",
             "comparison with hashes that came early",
         );
-        Some((known, replies))
+        Some((known, Response::ExistingHashes(replies)))
     }
 }
 

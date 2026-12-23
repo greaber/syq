@@ -908,8 +908,8 @@ impl Worker {
                         break;
                     };
                     let ahead = self.opts.hashed_ahead.take(&jobs, &mut files);
-                    if let Some((hashed, replies)) = ahead {
-                        known.push_back((groups.len(), Response::ExistingHashes(replies)));
+                    if let Some((hashed, reply)) = ahead {
+                        known.push_back((groups.len(), reply));
                         groups.push(Group {
                             files: hashed,
                             ..Default::default()
