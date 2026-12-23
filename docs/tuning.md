@@ -75,7 +75,10 @@ syq cp data --to s3://backups --into archive \
   --performance-tuning s3-objects=4,s3-parts-per-object=8,s3-requests=16
 ```
 
-The request count includes checks for whether an object needs copying.
+The request count includes checks for whether an object needs copying. It also
+limits how many of the sources you name, on the command line or in a mapping,
+syq looks up at once. Listing a directory takes at most 32 requests at a time.
+Where syq lists the sources before it copies, a lower count lowers that too.
 Other metadata requests count only for individual objects in copies between
 buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
 the count, both to list the sources and to delete them. Each request in flight
