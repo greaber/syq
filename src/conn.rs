@@ -26,6 +26,7 @@ mod replies;
 mod reverse_tcp;
 pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
+mod blocked_port;
 mod ssh_multiplexer;
 mod tcp_socket;
 pub(crate) use replies::Replies;
@@ -2490,6 +2491,8 @@ pub(crate) struct PendingTcpSetup {
     congestion_control: Option<String>,
     remote_congestion_control: Option<String>,
     probe: std::thread::JoinHandle<Result<ProbedRoutes>>,
+    /// Told what the probes found.
+    blocked: blocked_port::BlockedPort,
     /// Dropped with a setup that is not finished.
     _lookup: Option<RouteLookup>,
 }
@@ -3743,7 +3746,9 @@ impl RemoteSpec {
             TcpListenReply::Pending(reply) => reply,
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
-        let wait = self.route_probe_wait(Some(arrived.saturating_duration_since(sent)));
+        let round_trip = Some(arrived.saturating_duration_since(sent));
+        let blocked = blocked_port::BlockedPort::look_up(&self.host, self.port, ports);
+        let wait = blocked.wait(round_trip, self.route_probe_wait(round_trip));
         let (port, advertised, remote_congestion_control) = match reply {
             Response::TcpCongestionRejected(error) => return Err(TcpCongestionError(error).into()),
             response => match ok(response, "tcp listen")? {
@@ -3796,6 +3801,7 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
             _lookup: Some(lookup),
         })
     }
@@ -3879,6 +3885,7 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control,
             probe,
+            blocked,
             _lookup,
         } = pending;
         let ProbedRoutes {
@@ -3900,8 +3907,13 @@ impl RemoteSpec {
             .map(|candidate| candidate.address.clone())
             .collect();
         if addrs.is_empty() {
+            // A refusal comes back at once and costs a copy no time.
+            if unanswered_after.is_some() {
+                blocked.did_not_answer();
+            }
             return Err(NoTcpRoute { unanswered_after }.into());
         }
+        blocked.answered();
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",

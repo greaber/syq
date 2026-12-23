@@ -2975,6 +2975,54 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
     }
 }
 
+/// A firewall that drops packets makes the first copy wait to be sure.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("src/file"), &prng(100 << 10, 5));
+    let copy = |name: &str| {
+        let out = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["-a", "--stats", "--no-progress"])
+            .arg(format!("{}/", t.s("src")))
+            .arg(format!("setup.invalid:{}/", t.s(name)))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let stderr = stderr_of(&out);
+        let waited = stderr
+            .split_once("no answer over TCP within ")
+            .map(|(_, rest)| rest.split_once("s;").unwrap().0.parse::<f64>().unwrap());
+        waited
+    };
+    let remembered = || fs::read_dir(t.path("cache/syq/no-tcp")).map_or(0, Iterator::count);
+    // Where the test runs, this address may be refused, which takes no time.
+    let Some(first) = copy("first") else {
+        assert_eq!(remembered(), 0);
+        return;
+    };
+    assert!(first >= 0.2, "{first}");
+    assert_eq!(remembered(), 1);
+    // On a busy machine a round trip can take longer than usual.
+    let shortest = (0..5)
+        .filter_map(|number| copy(&format!("next{number}")))
+        .fold(first, f64::min);
+    assert!(shortest < 0.2, "{shortest}");
+    assert_eq!(remembered(), 1);
+}
+
 /// `ssh -G` runs `Match exec` commands, which can take a while. A copy that
 /// needs no data route still waits for them, and then connects nowhere.
 #[cfg(debug_assertions)]

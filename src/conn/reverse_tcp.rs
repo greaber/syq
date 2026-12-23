@@ -66,6 +66,7 @@ impl RemoteSpec {
             congestion_control,
             remote_congestion_control: effective,
             probe,
+            blocked: Default::default(),
             _lookup: None,
         })
     }

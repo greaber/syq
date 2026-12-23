@@ -55,6 +55,7 @@ shell itself, run `eval "$(tmux show-environment -s SSH_AUTH_SOCK)"`.
 |---|---|
 | `~/.cache/syq/tuning.history-v1.sqlite` | Tuning timelines and filesystem startup hints |
 | `~/.cache/syq/completion-endpoints.json` | Hosts offered by completion |
+| `~/.cache/syq/no-tcp/` | Which servers' [data ports](server-tuning.md#make-tcp-reachable) did not answer in the last day |
 | `~/.cache/syq/s3/` | Records of interrupted [object storage](object-storage.md#filesystem-differences) uploads, downloads and bucket copies, which a rerun resumes from |
 | `~/.cache/syq/s3-seen/` | What the last copies saw of objects in [object storage](object-storage.md#filesystem-differences), so that a rerun needn't ask about unchanged ones |
 | `~/.config/syq/persistence.json`, `receive.json` | Persistence setting and receiving profiles |
