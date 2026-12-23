@@ -1151,7 +1151,7 @@ fn named_local_sources_share_their_requests() {
     for name in &directories {
         write(&t.path(&format!("src/{name}/sub/file")), name.as_bytes());
     }
-    for (names, requests) in [(&files, ""), (&directories, "128\n6\n")] {
+    for (names, requests) in [(&files, ""), (&directories, "134\n")] {
         let dst = format!("dst{}", names.len());
         write(&t.path(&format!("{dst}/extra")), b"keep");
         for again in [false, true] {

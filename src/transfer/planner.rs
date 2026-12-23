@@ -511,8 +511,8 @@ struct NewDirectories {
 /// (`Planner::create_directories`).
 struct DirectoryStream {
     queue: super::directory_stream::DirectoryQueue,
-    /// Where each additional source starts in a combined creation batch.
-    root_starts: Vec<usize>,
+    /// Where the directories of each further source start in a joined batch.
+    source_starts: Vec<usize>,
     /// Each new directory's creation, until it is sent.
     mkdirs: Vec<Option<Op>>,
     /// Each new directory's early metadata, sent in the same request.
@@ -581,30 +581,26 @@ impl Mapped {
         directories.chain(self.others.iter().map(|planned| &planned.dst))
     }
 
-    // Only the start of a scan can stand on its own. A continuation
-    // may contain leaves below a directory blocked by an earlier batch.
-    fn plain_root(&self) -> bool {
-        match (self.dirs.first(), self.others.as_slice()) {
-            (None, []) => true,
-            (None, [file]) => file.e.kind == Kind::File && file.e.path.is_empty(),
-            (Some((_, _, root)), others) => {
-                let plain = |p: &Planned| matches!(p.e.kind, Kind::File | Kind::Symlink);
-                root.path.is_empty() && others.iter().all(plain)
-            }
-            _ => false,
-        }
+    fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.others.is_empty()
     }
 
-    fn use_leaf_stats(&mut self, stats: &mut impl Iterator<Item = Option<Entry>>) {
-        if !self.others.is_empty() {
-            self.other_stats = Some(
-                self.others
-                    .iter()
-                    .map(|p| p.dst.clone())
-                    .zip(stats)
-                    .collect(),
-            );
-        }
+    /// Whether this starts the scan of a source that has a name of its own
+    /// right in the destination.
+    fn starts_named_source(&self) -> bool {
+        let (name, entry) = match (self.dirs.first(), self.others.first()) {
+            (Some((_, relative, entry)), _) => (relative, entry),
+            (None, Some(leaf)) => (&leaf.dst_rel, &leaf.e),
+            (None, None) => return false,
+        };
+        entry.path.is_empty() && !name.is_empty() && !name.contains(&b'/')
+    }
+
+    fn join(&mut self, next: Mapped) {
+        self.directory_expression_sources
+            .extend(next.directory_expression_sources);
+        self.dirs.extend(next.dirs);
+        self.others.extend(next.others);
     }
 }
 
@@ -2519,27 +2515,15 @@ impl Planner<'_> {
         }
         before_apply();
         let mut buffered = buffered.into_iter();
-        // An initially empty container establishes absence only for the
-        // first request. A later sibling could appear during that request.
-        // Only switch to fresh lookups if that saves requests: large later
-        // trees each cost two more, and the first group may save fewer.
-        if self.destination_children_known_missing
-            && buffered.len() >= 2
-            && self.can_replay_plain()
-            && self.can_create_siblings()
-            && self.combining_saves_requests(buffered.as_slice())
-        {
-            self.replay_empty_prefix(&mut buffered)?;
-        }
-        while !buffered.as_slice().is_empty() {
-            if buffered.len() >= 2 && self.can_share_lookups() {
-                let count = Self::replay_lookup_len(buffered.as_slice());
-                if count > 1 {
-                    self.replay_group(&mut buffered, count)?;
-                    continue;
-                }
+        while let Some(mut batch) = buffered.next() {
+            let joined = self.joinable(&batch, buffered.as_slice());
+            for next in buffered.by_ref().take(joined) {
+                batch.join(next);
             }
-            self.apply_mapped(buffered.next().unwrap())?;
+            if self.combines_lookups() {
+                self.look_batch_up(&mut batch, None)?;
+            }
+            self.apply_mapped_group(batch, joined > 0)?;
         }
         if !self.collision {
             self.finish_hardlink_planning()?;
@@ -2548,16 +2532,40 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Share a plain destination lookup across consecutive scans, without
-    /// combining their claims, creation policies or application order. Strict
-    /// and rich lookups can fail on a later path before an earlier one's turn.
-    fn can_share_lookups(&self) -> bool {
-        !self.destination_children_known_missing && self.can_replay_plain()
+    /// How many of the `next` batches are applied together with `first`: those
+    /// of further sources with names of their own, which no two share. They
+    /// are looked up, created and planned as the scan of one directory with
+    /// all of them would be, in a few requests however many there are. A batch
+    /// that continues a scan stays by itself, since what blocks a directory
+    /// above it is known only once the start of the scan has been applied.
+    fn joinable(&self, first: &Mapped, next: &[Mapped]) -> usize {
+        // A preview lists one source after the other.
+        if self.opts.dry_run || self.mapping_mode {
+            return 0;
+        }
+        let (mut entries, mut bytes) = (0, 0);
+        let together = std::iter::once(first).chain(next).take_while(|batch| {
+            entries += batch.dirs.len() + batch.others.len();
+            bytes += batch
+                .destinations()
+                .map(|path| source_request_bytes(path, None))
+                .sum::<usize>();
+            entries <= crate::scan::BATCH
+                && bytes <= SOURCE_BATCH_PATH_BYTES
+                && batch.dst_root == first.dst_root
+                && (batch.is_empty() || batch.starts_named_source())
+        });
+        together.count().saturating_sub(1)
     }
 
-    fn can_replay_plain(&self) -> bool {
+    /// Whether files of several short walks share a destination lookup,
+    /// without combining their claims, creation policies or application
+    /// order. Strict and rich lookups can fail on a later path before an
+    /// earlier one's turn.
+    fn can_share_lookups(&self) -> bool {
         let opts = self.opts;
-        !opts.dry_run
+        !self.destination_children_known_missing
+            && !opts.dry_run
             && self.buffer.is_none()
             && self.container_access.is_none()
             && self.dst.requests_sent().is_some()
@@ -2571,338 +2579,14 @@ impl Planner<'_> {
             && !opts.inode_preservation.any()
     }
 
-    /// A copy can create several named sibling trees as one batch, as a scan
-    /// of their parent does: each creation comes with the directory's owner,
-    /// group and mode, and is reported in the order of the arguments. Keep
-    /// access changes on the individual paths.
-    fn can_create_siblings(&self) -> bool {
-        !self.stream_directories
-            && !self.mapping_mode
-            && self.exact_condition == TargetCondition::Any
-            && self.blocked_directory_paths.is_empty()
-            && self.opts.access_limited.lock().unwrap().is_empty()
-    }
-
-    const MAX_NEW_ROOTS: usize = 64;
-
-    /// Planning leading files in an empty container normally sends nothing.
-    /// Keep the initial observation until the first request, so even a
-    /// file-first list can create its first trees without sending leaf paths.
-    fn replay_empty_prefix(&mut self, buffered: &mut std::vec::IntoIter<Mapped>) -> Result<()> {
-        let observed = self.dst.requests_sent();
-        while !buffered.as_slice().is_empty() && self.dst.requests_sent() == observed {
-            let count = self.new_roots(buffered.as_slice()).max(1);
-            self.apply_new_roots(buffered, count)?;
-        }
-        self.destination_children_known_missing = false;
-        Ok(())
-    }
-
-    /// An empty container normally costs just one mkdir request per tree.
-    /// Only give up lookup-free replay when we expect to save requests even
-    /// after rechecking the remaining names, group by group.
-    fn combining_saves_requests(&self, buffered: &[Mapped]) -> bool {
-        if self.new_roots(buffered) == buffered.len() {
-            return true;
-        }
-        let mut trees = 0;
-        let mut requests = 0;
-        let mut rest = buffered;
-        while !rest.is_empty() {
-            let (group, later) = rest.split_at(Self::replay_lookup_len(rest));
-            rest = later;
-            if group
-                .iter()
-                .any(|m| m.dirs.is_empty() && m.others.is_empty())
-            {
-                return false;
-            }
-            requests += 1; // Initial lookup of the remaining group.
-            let kinds: Vec<_> = group
-                .iter()
-                .map(|m| (!m.dirs.is_empty()).then(|| self.combines(m)))
-                .collect();
-            for run in kinds.chunk_by(|a, b| a == b) {
-                // Directory lookup, creation and leaf lookup. Charge even the
-                // leading batch for both lookups it can skip.
-                requests += match run[0] {
-                    None => 1, // One lookup for consecutive standalone files.
-                    Some(true) => 3 * run.len().div_ceil(Self::MAX_NEW_ROOTS),
-                    Some(false) => 3 * run.len(),
-                };
-                trees += run.iter().flatten().count();
-            }
-        }
-        trees > requests
-    }
-
-    fn replay_lookup_len(buffered: &[Mapped]) -> usize {
-        // Bound both the paths we clone and the results held for replay.
-        let mut entries = 0;
-        let mut bytes = 0;
-        let mut count = 0;
-        for mapped in buffered {
-            entries += mapped.dirs.len() + mapped.others.len();
-            if entries > crate::scan::BATCH || !mapped.plain_root() {
-                break;
-            }
-            for path in mapped.destinations() {
-                bytes += source_request_bytes(path, None);
-            }
-            if bytes > SOURCE_BATCH_PATH_BYTES {
-                break;
-            }
-            count += 1;
-        }
-        count.max(1)
-    }
-
-    /// How many of the leading trees one request can create together. That
-    /// can start parallel creation at any depth, so require distinct directory
-    /// paths even on case-insensitive volumes. The next tree is looked up after
-    /// the request, which finds an alias of what it created. Bound the failure
-    /// reply as well as the request so all the mkdirs can fit in one Apply.
-    fn new_roots(&self, buffered: &[Mapped]) -> usize {
-        let mut names = std::collections::HashSet::new();
-        let mut reply_bytes = 0;
-        let mut fits = |(path, relative, _): &(PathBytes, PathBytes, Entry)| {
-            reply_bytes += crate::proto::failed_path_hint(path);
-            reply_bytes <= crate::proto::METADATA_REPLY_BYTES
-                && names.insert(relative.to_ascii_lowercase())
-        };
-        buffered
-            .iter()
-            .take(Self::MAX_NEW_ROOTS)
-            .take_while(|mapped| self.combines(mapped) && mapped.dirs.iter().all(&mut fits))
-            .count()
-    }
-
-    /// Whether a tree can be created together with others. Keep spellings that
-    /// can name one directory in two ways (Unicode normalization, short name
-    /// aliases, and what a Windows server reads as a separator, a stream or
-    /// nothing) on the ordered path, and directories their owner cannot fill.
-    fn combines(&self, mapped: &Mapped) -> bool {
-        let Some((path, name, _)) = mapped.dirs.first() else {
-            return false;
-        };
-        let plain = |component: &[u8]| {
-            !matches!(component.last(), None | Some(b'.' | b' '))
-                && component
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || b" !#$%&'()+,-.;=@[]^_`{}".contains(b))
-        };
-        mapped.dst_root == self.dst_root
-            && !name.contains(&b'/')
-            && !self.created_dirs.contains(path)
-            && mapped.dirs.iter().all(|(_, relative, entry)| {
-                entry.mode & 0o700 == 0o700 && relative.split(|b| *b == b'/').all(plain)
-            })
-    }
-
-    /// The claims are settled and all of these directories were absent
-    /// together. Use the same creation and post-creation leaf lookup as
-    /// one parent scan. As with that scan, an in-flight request may create
-    /// other siblings even if one creation fails or the copy is cancelled.
-    fn apply_new_roots(
-        &mut self,
-        buffered: &mut std::vec::IntoIter<Mapped>,
-        count: usize,
-    ) -> Result<()> {
-        let mut batch = buffered.next().unwrap();
-        let mut root_starts = Vec::new();
-        for next in buffered.by_ref().take(count - 1) {
-            root_starts.push(batch.dirs.len());
-            batch.dirs.extend(next.dirs);
-            batch.others.extend(next.others);
-        }
-        if !self.destination_children_known_missing {
-            batch.dir_stats = Some(vec![None; batch.dirs.len()]);
-        }
-        self.apply_mapped_group(batch, root_starts)
-    }
-
-    fn inspect_replay(&mut self, group: &[Mapped]) -> Result<Option<BatchStats>> {
-        let directories: Vec<_> = group
-            .iter()
-            .flat_map(|m| &m.dirs)
-            .map(|(path, _, _)| path.clone())
-            .collect();
-        Ok(if directories.is_empty() {
-            None
-        } else {
-            let others: Vec<_> = group
-                .iter()
-                .flat_map(|m| &m.others)
-                .map(|p| p.dst.clone())
-                .collect();
-            if let Some(request) = Request::plan_batch(&directories, &others, false) {
-                let response = self.dst.call(request)?;
-                self.batch_stats(response, directories.len(), others.len())?
-            } else {
-                None
-            }
-        })
-    }
-
-    fn replay_group(
-        &mut self,
-        buffered: &mut std::vec::IntoIter<Mapped>,
-        count: usize,
-    ) -> Result<()> {
-        let group = &buffered.as_slice()[..count];
-        let stats = self.inspect_replay(group)?;
-        let Some(BatchStats { dirs, others: None }) = &stats else {
-            return self.replay_observed(buffered, count, stats);
-        };
-        if !self.can_create_siblings() {
-            return self.replay_observed(buffered, count, stats);
-        }
-
-        // The receiver withheld the leaves. Partition once, keeping only
-        // wholly absent sibling trees together. After a creation these
-        // boundaries are hints only: each run needs fresh observations.
-        let mut rest = dirs.as_slice();
-        let mut missing = Vec::with_capacity(count);
-        let mut broken = false;
-        for mapped in group {
-            let (part, tail) = rest.split_at(mapped.dirs.len());
-            rest = tail;
-            // A standalone file breaks a creation run. Replay it in order
-            // with any ready trees, never as part of a directory creation.
-            let absent = !part.is_empty() && part.iter().all(Option::is_none);
-            if !absent
-                && !part.iter().all(|e| {
-                    e.as_ref()
-                        .is_some_and(|e| e.kind == Kind::Dir && e.mode & 0o700 == 0o700)
-                })
-            {
-                // A conflict, access check or partially populated tree.
-                return self.replay_observed(buffered, count, stats);
-            }
-            // So does a tree that cannot be created together with others.
-            let combines = absent && self.combines(mapped);
-            broken |= part.is_empty() || absent && !combines;
-            missing.push(combines);
-        }
-        // Keep the original mixed replay when there's nothing to combine.
-        if broken && !missing.windows(2).any(|pair| pair == [true, true]) {
-            return self.replay_observed(buffered, count, stats);
-        }
-        let observed = self.dst.requests_sent();
-        for run in missing.chunk_by(|a, b| a == b) {
-            let absent = run[0];
-            let mut left = run.len();
-            while left > 0 {
-                let part = &buffered.as_slice()[..left];
-                let n = if absent {
-                    self.new_roots(part).max(1)
-                } else {
-                    left
-                };
-                left -= n;
-                let part = &part[..n];
-                if self.dst.requests_sent() == observed {
-                    if absent {
-                        self.apply_new_roots(buffered, n)?;
-                        continue;
-                    }
-                    if part.iter().all(|m| m.others.is_empty()) {
-                        // A leading run of empty, ready directories needs no request.
-                        let len = part.iter().map(|m| m.dirs.len()).sum::<usize>();
-                        self.replay_observed(
-                            buffered,
-                            n,
-                            Some(BatchStats {
-                                dirs: dirs[..len].to_vec(),
-                                others: None,
-                            }),
-                        )?;
-                        continue;
-                    }
-                }
-                let current = self.inspect_replay(part)?;
-                if absent
-                    && current
-                        .as_ref()
-                        .is_some_and(|s| s.dirs.iter().all(Option::is_none))
-                {
-                    self.apply_new_roots(buffered, n)?;
-                } else {
-                    self.replay_observed(buffered, n, current)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Fall back to the original batches after a mutation inside a run.
-    /// Never repeat a combined lookup for an ever-shrinking suffix.
-    fn replay_observed(
-        &mut self,
-        buffered: &mut std::vec::IntoIter<Mapped>,
-        count: usize,
-        stats: Option<BatchStats>,
-    ) -> Result<()> {
-        let mut observed = self.dst.requests_sent();
-        let mut stats =
-            stats.map(|stats| (stats.dirs.into_iter(), stats.others.map(Vec::into_iter)));
-        let mut remaining = count;
-        while remaining != 0 {
-            // Access changes, creation and metadata repairs all go through
-            // this connection. Forget even observations of unrelated paths.
-            if self.dst.requests_sent() != observed {
-                stats = None;
-            }
-            if stats.as_ref().is_none_or(|(_, leaves)| leaves.is_none()) {
-                let plain = buffered.as_slice()[..remaining]
-                    .iter()
-                    .take_while(|m| m.dirs.is_empty())
-                    .count();
-                if plain > 0 {
-                    let paths: Vec<_> = buffered.as_slice()[..plain]
-                        .iter()
-                        .flat_map(|m| &m.others)
-                        .map(|p| p.dst.clone())
-                        .collect();
-                    let expected = paths.len();
-                    let mut files = self.stat_many(paths)?.into_iter();
-                    anyhow::ensure!(files.len() == expected, "destination stat count changed");
-                    // This lookup alone cannot invalidate the directories.
-                    observed = self.dst.requests_sent();
-                    for mut mapped in buffered.by_ref().take(plain) {
-                        if self.dst.requests_sent() == observed {
-                            mapped.use_leaf_stats(&mut files);
-                        }
-                        self.apply_mapped(mapped)?;
-                    }
-                    remaining -= plain;
-                    continue;
-                }
-            }
-            let mut mapped = buffered.next().unwrap();
-            if let Some((dirs, leaves)) = &mut stats {
-                mapped.dir_stats = Some(dirs.by_ref().take(mapped.dirs.len()).collect());
-                if let Some(leaves) = leaves {
-                    mapped.use_leaf_stats(leaves);
-                }
-            } else {
-                // A previous repair invalidated this directory. Look up
-                // just its own batch as in an unbuffered scan.
-                self.inspect_destination_batch(&mut mapped, None)?;
-            }
-            self.apply_mapped(mapped)?;
-            remaining -= 1;
-        }
-        Ok(())
-    }
-
     /// Everything after the mapping loop: stat, create directories, filter,
     /// enqueue.
     pub(super) fn apply_mapped(&mut self, mapped: Mapped) -> Result<()> {
-        self.apply_mapped_group(mapped, Vec::new())
+        self.apply_mapped_group(mapped, false)
     }
 
-    fn apply_mapped_group(&mut self, mapped: Mapped, root_starts: Vec<usize>) -> Result<()> {
+    /// `apply_mapped` for a batch that may hold several sources, `joined`.
+    fn apply_mapped_group(&mut self, mapped: Mapped, joined: bool) -> Result<()> {
         if self.opts.inode_preservation.xattrs {
             for entry in mapped
                 .dirs
@@ -3021,13 +2705,7 @@ impl Planner<'_> {
                 let leaves =
                     self.leaf_entries(others, other_stats, root_entry.as_ref(), dst_root)?;
                 let mut leaf_ops = LeafOps::default();
-                if !self.create_directories(
-                    &planned,
-                    dst_root,
-                    leaves,
-                    &mut leaf_ops,
-                    root_starts,
-                )? {
+                if !self.create_directories(&planned, dst_root, leaves, &mut leaf_ops, joined)? {
                     return Ok(());
                 }
                 self.itemize_existing_directories(&planned, dst_root);
@@ -3041,7 +2719,7 @@ impl Planner<'_> {
                     dst_root,
                     Vec::new(),
                     &mut LeafOps::default(),
-                    root_starts,
+                    joined,
                 )? {
                     return Ok(());
                 }
@@ -4229,7 +3907,7 @@ impl Planner<'_> {
         dst_root: &[u8],
         leaves: Vec<(Planned, Option<Entry>)>,
         leaf_ops: &mut LeafOps,
-        root_starts: Vec<usize>,
+        joined: bool,
     ) -> Result<bool> {
         let Some(NewDirectories {
             mkdirs,
@@ -4314,12 +3992,18 @@ impl Planner<'_> {
                 .collect();
             super::directory_stream::DirectoryQueue::new(&paths, &no_replace)
         };
-        // Combined runs contain only new directories, all claimed and
-        // eligible for creation. Their indices still refer to the mkdirs.
-        debug_assert!(root_starts.is_empty() || mkdirs.len() == planned.len());
+        let source_starts = if joined {
+            let below = |i: usize| destination_entry(apply_path(&mkdirs[i]), dst_root);
+            let source = |i: usize| below(i).split(|&byte| byte == b'/').next();
+            (1..mkdirs.len())
+                .filter(|&i| source(i) != source(i - 1))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut stream = DirectoryStream {
             queue,
-            root_starts,
+            source_starts,
             mkdirs: mkdirs.into_iter().map(Some).collect(),
             own_metadata,
             last_metadata,
@@ -4414,8 +4098,8 @@ impl Planner<'_> {
             // Keep that order within each tree, but put the trees back in
             // argument order so failures (including ENOSPC) are reported
             // in the same order as for separate requests.
-            if !stream.root_starts.is_empty() {
-                chosen.sort_by_key(|i| stream.root_starts.partition_point(|start| start <= i));
+            if !stream.source_starts.is_empty() {
+                chosen.sort_by_key(|i| stream.source_starts.partition_point(|start| start <= i));
             }
             // Nothing at or beneath a directory whose no-replace creation
             // failed is created: it holds what was there.
@@ -5285,14 +4969,8 @@ impl Planner<'_> {
     /// Whether this copy looks each batch's destinations up in one request
     /// as the batch arrives (`inspect_destination_batch`).
     pub(super) fn batch_lookups_configured(&self) -> bool {
-        // With both options stat_many compares the strict observation's
-        // identity and ctime against a second, rich snapshot.
-        if self.opts.inode_preservation.any()
-            && (self.opts.expressions.update.is_some() || self.early_lookups.rich_batch_deferred)
-        {
-            return false;
-        }
         self.opts.dst_remote
+            && !self.compares_two_lookups()
             && self.buffer.is_none()
             && !self.opts.dry_run
             && !self.destination_children_known_missing
@@ -5320,6 +4998,30 @@ impl Planner<'_> {
             }
             return Ok(());
         }
+        self.look_batch_up(mapped, early)
+    }
+
+    /// Whether one request can look up both the directories and the leaves of
+    /// a buffered batch.
+    fn combines_lookups(&self) -> bool {
+        !self.opts.dry_run
+            && !self.destination_children_known_missing
+            && self.container_access.is_none()
+            && !self.compares_two_lookups()
+    }
+
+    /// With both options stat_many compares the strict observation's
+    /// identity and ctime against a second, rich snapshot.
+    fn compares_two_lookups(&self) -> bool {
+        self.opts.inode_preservation.any()
+            && (self.opts.expressions.update.is_some() || self.early_lookups.rich_batch_deferred)
+    }
+
+    fn look_batch_up(
+        &mut self,
+        mapped: &mut Mapped,
+        early: Option<super::early_lookups::EarlyLookup>,
+    ) -> Result<()> {
         let (directories, others, response) =
             match early.and_then(|early| self.early_reply(early, mapped)) {
                 Some(answered) => answered,
