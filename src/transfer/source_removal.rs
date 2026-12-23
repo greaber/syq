@@ -153,8 +153,9 @@ impl Opts {
     ///
     /// What was there with the file's inode number can be the file itself, even if
     /// `is_itself` said no: something can have changed the file before that was
-    /// looked at, as the copy does by replacing a link of it, or an NFS client can
-    /// still have shown an older change time. So look again at the end.
+    /// looked at, as the copy does by replacing a link of it. So look again at the
+    /// end. An NFS client that then shows the present state helps as well, but it
+    /// can show the old one for a minute.
     pub(super) fn moved_file(
         &self,
         progress: &crate::progress::Progress,
@@ -174,8 +175,6 @@ impl Opts {
     }
 
     /// Tell of those of the `doubtful` files that are not their own destinations.
-    /// Each was read since it was first looked for there, so that the end shows its
-    /// present state by now.
     pub(super) fn tell_of_doubtful_files(
         &self,
         progress: &crate::progress::Progress,
