@@ -225,8 +225,18 @@ struct Workers {
     runtime: tokio::runtime::Handle,
     logins: FirstAttempt,
     channels: FirstAttempt,
+    /// The queue has been full, so the stream is long.
+    full: Arc<AtomicBool>,
 }
-/// What a worker that joins the first one gets.
+/// How a worker that joins the first one gets its connection.
+enum Joining {
+    Joined(Box<dyn Conn>),
+    /// It logs in as the workers of other copies do. The copy waits for it.
+    LogsIn,
+    /// It gets none, or has nothing left to do.
+    Unneeded,
+}
+/// What became of an attempt that the copy can do without.
 enum Login {
     Made(Box<dyn Conn>),
     Failed,
@@ -236,28 +246,37 @@ enum Login {
 /// Whether the first attempt at something worked, once it has been made.
 type FirstAttempt = Arc<Mutex<Option<bool>>>;
 impl Workers {
-    /// A connection for a worker that joins the first one, if it gets one while
-    /// there is something to do. The copy neither waits for a login that it
-    /// does not need nor fails for want of one.
-    async fn join(&self, id: usize) -> Result<Option<Box<dyn Conn>>> {
-        let mut login = self.after_first(&self.logins, self.log_in(id)).await?;
+    /// The copy neither waits for a login that it turns out not to need nor
+    /// fails for want of one. But that takes a first attempt alone, for which a
+    /// long stream need not wait.
+    async fn join(&self, id: usize) -> Result<Joining> {
+        let turn = tokio::select! {
+            biased;
+            turn = self.logins.lock() => turn,
+            () = self.is_long() => return Ok(Joining::LogsIn),
+        };
+        let mut login = self.after_first(turn, self.log_in(id)).await?;
         if let Login::Failed = login {
-            let channel = self.open_channel(id);
-            login = self.after_first(&self.channels, channel).await?;
+            let turn = self.channels.lock().await;
+            login = self.after_first(turn, self.open_channel(id)).await?;
         }
         Ok(match login {
-            Login::Made(conn) => Some(conn),
-            Login::Failed | Login::Unneeded => None,
+            Login::Made(conn) => Joining::Joined(conn),
+            Login::Failed | Login::Unneeded => Joining::Unneeded,
         })
+    }
+    async fn is_long(&self) {
+        while !self.full.load(Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
     /// Make `attempt` unless the first one failed, for which the others wait. A
     /// server may refuse an address for a while after several failed logins.
     async fn after_first(
         &self,
-        first: &FirstAttempt,
+        mut worked: tokio::sync::MutexGuard<'_, Option<bool>>,
         attempt: impl std::future::Future<Output = Result<Login>>,
     ) -> Result<Login> {
-        let mut worked = first.lock().await;
         if self.none_left() {
             return Ok(Login::Unneeded);
         }
@@ -699,6 +718,7 @@ pub(crate) async fn execute(
         runtime: tokio::runtime::Handle::current(),
         logins: Arc::default(),
         channels: Arc::default(),
+        full: Arc::default(),
     };
     let mut tasks = tokio::task::JoinSet::new();
     let alone = prepared.first < prepared.workers;
@@ -723,8 +743,9 @@ pub(crate) async fn execute(
                     None
                 } else {
                     match worker.join(id).await? {
-                        Some(conn) => Some(conn),
-                        None => return Ok(()),
+                        Joining::Joined(conn) => Some(conn),
+                        Joining::LogsIn => None,
+                        Joining::Unneeded => return Ok(()),
                     }
                 };
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -783,6 +804,7 @@ pub(crate) async fn execute(
                 cancelled.clone(),
             );
             let runtime = tokio::runtime::Handle::current();
+            let full = workers.full.clone();
             let size = tokio::task::spawn_blocking(move || -> Result<u64> {
                 let mut off = 0u64;
                 let mut check = controls.expected.start();
@@ -822,6 +844,9 @@ pub(crate) async fn execute(
                     if alone && unsent(len) > one_login {
                         alone = false;
                         first_is_behind.notify_one();
+                    }
+                    if jobs_tx.capacity() == 0 {
+                        full.store(true, Relaxed);
                     }
                     check.add(&data)?;
                     jobs_tx

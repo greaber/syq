@@ -245,6 +245,26 @@ fn a_stream_that_one_worker_cannot_keep_up_with_gets_others() {
     }
 }
 
+#[test]
+fn the_workers_of_a_long_stream_log_in_together() {
+    let t = Tmp::new();
+    write(&t.path("hangs"), b"");
+    let data = prng(5 << 20, 11);
+    let (input, go, hangs) = (data.clone(), go_at(&t, 9), t.path("hangs"));
+    // So few bytes fit into the queue.
+    let small = ["--performance-tuning", "request-size=32K"];
+    let mut log = upload(&t, &small, "target", move |mut pipe| {
+        let written = std::thread::spawn(move || pipe.write_all(&input).unwrap());
+        // They do not wait for the first of them.
+        go();
+        fs::remove_file(hangs).unwrap();
+        written.join().unwrap();
+    });
+    assert_eq!(read(&t.path("target")), data);
+    log.sort();
+    assert_eq!(log[..7], ["login"; 7], "{log:?}");
+}
+
 /// The producer may be done before the first worker has even connected. Not all
 /// of the others have to start before there is nothing left to send.
 #[test]
