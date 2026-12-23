@@ -365,7 +365,7 @@ impl Workers {
             }
             conn::tighten_connect_limit();
             tokio::select! {
-                () = self.has_ended() => {}
+                () = self.has_ended() => return Ok(Joining::Unneeded),
                 () = tokio::time::sleep(wait) => wait *= 2,
             }
             if self.trial_is_over(id) {
