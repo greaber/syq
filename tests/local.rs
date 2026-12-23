@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use std::fs::{self, File, OpenOptions};
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use std::os::unix::ffi::OsStringExt;
 
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use std::process::{Command, Output, Stdio};
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use std::sync::OnceLock;
 
@@ -304,11 +304,13 @@ fn write(p: &Path, data: &[u8]) {
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    if let Ok(md) = fs::symlink_metadata(p) {
-        if md.is_file() && is_cached_bootstrap_inode(&md) {
-            // Break the hard link before creating a private replacement so a
-            // test overwriting a bootstrap archive never mutates the shared cache.
-            fs::remove_file(p).unwrap();
+    if BOOTSTRAP_ARCHIVE_LINKED.load(Ordering::Acquire) {
+        if let Ok(md) = fs::symlink_metadata(p) {
+            if md.is_file() && is_cached_bootstrap_inode(&md) {
+                // Break the hard link before creating a private replacement so a
+                // test overwriting a bootstrap archive never mutates the shared cache.
+                fs::remove_file(p).unwrap();
+            }
         }
     }
     File::create(p).unwrap().write_all(data).unwrap();
@@ -905,6 +907,9 @@ struct ReleaseBootstrapFixture {
 }
 
 fn is_cached_bootstrap_inode(md: &fs::Metadata) -> bool {
+    if !BOOTSTRAP_ARCHIVE_LINKED.load(Ordering::Acquire) {
+        return false;
+    }
     RELEASE_BOOTSTRAP_FIXTURE.get().is_some_and(|fixture| {
         let id = (md.dev(), md.ino());
         id == fixture.archive_id || id == fixture.zstd_archive_id
@@ -922,6 +927,7 @@ fn sign_release_document(signing: &SigningKey, mut document: serde_json::Value) 
 }
 
 static RELEASE_BOOTSTRAP_FIXTURE: OnceLock<ReleaseBootstrapFixture> = OnceLock::new();
+static BOOTSTRAP_ARCHIVE_LINKED: AtomicBool = AtomicBool::new(false);
 
 /// The release key of `release_bootstrap_fixture`.
 const RELEASE_BOOTSTRAP_KEY: [u8; 32] = [19; 32];
@@ -929,16 +935,20 @@ const RELEASE_BOOTSTRAP_KEY: [u8; 32] = [19; 32];
 /// A zstd listing for this build's release that names `archive` as the
 /// archive of `asset`, signed with the fixture release's key.
 fn signed_zstd_listing(asset: &str, archive: &[u8]) -> Vec<u8> {
+    signed_zstd_listing_for_digest(asset, helper_target(), &sha256_hex(archive), archive.len())
+}
+
+fn signed_zstd_listing_for_digest(asset: &str, target: &str, sha256: &str, size: usize) -> Vec<u8> {
     let listing = serde_json::json!({
         "schema": 1,
         "repository": "https://github.com/greaber/syq",
         "version": env!("CARGO_PKG_VERSION"),
         "tag": format!("v{}", env!("CARGO_PKG_VERSION")),
         "archives": {
-            (helper_target()): {
+            (target): {
                 "name": format!("{asset}.zst"),
-                "sha256": sha256_hex(archive),
-                "size": archive.len()
+                "sha256": sha256,
+                "size": size
             }
         },
         "signature_scheme": "ed25519-jcs-v1"
@@ -946,38 +956,79 @@ fn signed_zstd_listing(asset: &str, archive: &[u8]) -> Vec<u8> {
     sign_release_document(&SigningKey::from_bytes(&RELEASE_BOOTSTRAP_KEY), listing)
 }
 
+fn signed_release_manifest_for_digests(
+    target: &str,
+    asset: &str,
+    binary_sha: &str,
+    binary_size: u64,
+    archive_sha: &str,
+    archive_size: u64,
+) -> (Vec<u8>, String) {
+    let manifest_doc = serde_json::json!({
+        "schema": 1,
+        "repository": "https://github.com/greaber/syq",
+        "version": env!("CARGO_PKG_VERSION"),
+        "tag": format!("v{}", env!("CARGO_PKG_VERSION")),
+        "artifacts": {
+            (target): {
+                "binary": {
+                    "name": asset,
+                    "sha256": binary_sha,
+                    "size": binary_size
+                },
+                "archive": {
+                    "name": format!("{asset}.gz"),
+                    "sha256": archive_sha,
+                    "size": archive_size
+                }
+            }
+        },
+        "installer": {"name": "install.sh", "sha256": "1".repeat(64), "size": 1},
+        "homebrew_formula": {"name": "syq.rb", "sha256": "2".repeat(64), "size": 1},
+        "signature_scheme": "ed25519-jcs-v1"
+    });
+    let signing = SigningKey::from_bytes(&RELEASE_BOOTSTRAP_KEY);
+    let manifest = sign_release_document(&signing, manifest_doc);
+    let public_key =
+        base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+    (manifest, public_key)
+}
+
+fn ensure_private_cache_dir(dir: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::DirBuilderExt;
+    let _ = fs::DirBuilder::new().mode(0o700).create(dir);
+    fs::symlink_metadata(dir)
+        .is_ok_and(|md| md.is_dir() && md.uid() == uid && (md.mode() & 0o077) == 0)
+}
+
 /// Directory holding on-disk cached release bootstrap archives shared across
 /// separate nextest processes. Kept under `temp_dir()` so hard links into
 /// `Tmp` stay on the same filesystem, falling back next to the built binary
 /// if the temporary root cannot hold a private owner-only cache directory.
 fn release_bootstrap_cache_root() -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt;
     let uid = unsafe { libc::geteuid() };
     let candidate = temp_dir().join(format!("syq-test-bootstrap-cache-{uid}"));
-    let _ = fs::DirBuilder::new().mode(0o700).create(&candidate);
-    if let Ok(md) = fs::symlink_metadata(&candidate) {
-        if md.is_dir() && md.uid() == uid && (md.mode() & 0o077) == 0 {
-            return candidate;
-        }
+    if ensure_private_cache_dir(&candidate, uid) {
+        return candidate;
     }
-    let fallback = Path::new(env!("CARGO_BIN_EXE_syq"))
+    let parent = Path::new(env!("CARGO_BIN_EXE_syq"))
         .parent()
         .unwrap()
-        .join("test-fixtures")
-        .join("bootstrap-cache");
-    fs::create_dir_all(&fallback).unwrap();
+        .join("test-fixtures");
+    fs::create_dir_all(&parent).unwrap();
+    let fallback = parent.join(format!("bootstrap-cache-{uid}"));
+    assert!(
+        ensure_private_cache_dir(&fallback, uid),
+        "unable to create private owner-only bootstrap cache dir at {}",
+        fallback.display()
+    );
     fallback
 }
 
-fn release_bootstrap_stat_key(binary: &Path, target: &str) -> String {
-    let md = fs::metadata(binary).unwrap();
+fn release_bootstrap_stat_key(md: &fs::Metadata, target: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"syq-bootstrap-stat-v1\0");
+    hasher.update(b"syq-bootstrap-stat-v2\0");
     hasher.update(target.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(RELEASE_BOOTSTRAP_KEY);
     for value in [
         md.dev(),
         md.ino(),
@@ -997,16 +1048,12 @@ fn release_bootstrap_stat_key(binary: &Path, target: &str) -> String {
         .collect()
 }
 
-fn release_bootstrap_content_key(binary: &Path, target: &str) -> String {
-    let mut file = File::open(binary).unwrap();
+fn release_bootstrap_content_key(binary_file: &mut File, target: &str) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"syq-bootstrap-fixture-v1\0");
+    hasher.update(b"syq-bootstrap-fixture-v2\0");
     hasher.update(target.as_bytes());
     hasher.update(b"\0");
-    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(&RELEASE_BOOTSTRAP_KEY);
-    hasher.update_reader(&mut file).unwrap();
+    hasher.update_reader(binary_file).unwrap();
     let digest: String = hasher
         .finalize()
         .as_bytes()
@@ -1014,61 +1061,124 @@ fn release_bootstrap_content_key(binary: &Path, target: &str) -> String {
         .take(12)
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    format!("{target}-{}-{digest}", env!("CARGO_PKG_VERSION"))
+    format!("{target}-{digest}")
 }
 
 fn write_stat_hint(cache_root: &Path, stat_name: &str, content_key: &str) {
+    let target = cache_root.join(stat_name);
+    if fs::read_to_string(&target)
+        .ok()
+        .is_some_and(|existing| existing.trim() == content_key)
+    {
+        return;
+    }
     let tmp = cache_root.join(format!(
-        "{stat_name}.tmp.{}.{}",
+        ".tmp.{stat_name}.{}.{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
-    if fs::write(&tmp, content_key.as_bytes()).is_ok()
-        && fs::rename(&tmp, cache_root.join(stat_name)).is_err()
-    {
+    if fs::write(&tmp, content_key.as_bytes()).is_ok() && fs::rename(&tmp, &target).is_err() {
         let _ = fs::remove_file(&tmp);
     }
 }
 
+fn remove_cache_dir_atomically(cache_root: &Path, path: &Path) {
+    let stale = cache_root.join(format!(
+        ".stale.{}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let target = if fs::rename(path, &stale).is_ok() {
+        stale
+    } else {
+        path.to_path_buf()
+    };
+    // Ensure the directory itself is removable without touching file modes on
+    // shared hard-linked archives (unlinking only requires parent dir write).
+    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
+    let _ = fs::remove_dir_all(&target);
+}
+
+const BOOTSTRAP_CACHE_LOCK: &str = "cache.lock";
+const BOOTSTRAP_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
+const BOOTSTRAP_CACHE_GRACE_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const BOOTSTRAP_CACHE_REFRESH_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const BOOTSTRAP_CACHE_MAX_ENTRIES: usize = 6;
+
+/// Prune expired and excess bootstrap cache entries while holding `cache.lock`.
+/// Never removes `cache.lock` or modifies permissions of hard-linked archive files.
 fn prune_stale_bootstrap_caches(cache_root: &Path, keep_key: &str, keep_stat: &str) {
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(24 * 60 * 60))
+    let now = std::time::SystemTime::now();
+    let expiry_cutoff = now
+        .checked_sub(BOOTSTRAP_CACHE_MAX_AGE)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let grace_cutoff = now
+        .checked_sub(BOOTSTRAP_CACHE_GRACE_AGE)
         .unwrap_or(std::time::UNIX_EPOCH);
     let Ok(entries) = fs::read_dir(cache_root) else {
         return;
     };
+
+    let mut live_dirs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut stat_hints: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == keep_key || name == format!("{keep_key}.lock") || name == keep_stat {
+        if name == BOOTSTRAP_CACHE_LOCK || name == keep_key || name == keep_stat {
             continue;
         }
         let path = entry.path();
         let Ok(md) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let modified = if md.is_dir() {
-            fs::metadata(path.join("ready"))
+        if md.is_dir() {
+            let modified = fs::metadata(path.join("ready"))
                 .and_then(|ready| ready.modified())
                 .or_else(|_| md.modified())
-        } else {
-            md.modified()
-        };
-        let Ok(modified) = modified else {
-            continue;
-        };
-        if modified >= cutoff {
-            continue;
-        }
-        if md.is_dir() {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
-            if let Ok(files) = fs::read_dir(&path) {
-                for file in files.flatten() {
-                    let _ = fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600));
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if name.starts_with(".tmp.") || name.starts_with(".stale.") {
+                if modified < grace_cutoff {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+                    let _ = fs::remove_dir_all(&path);
                 }
+                continue;
             }
-            let _ = fs::remove_dir_all(&path);
+            if modified < expiry_cutoff
+                || (!path.join("ready").is_file() && modified < grace_cutoff)
+            {
+                remove_cache_dir_atomically(cache_root, &path);
+            } else {
+                live_dirs.push((modified, path));
+            }
         } else {
+            let modified = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if name.starts_with("by-stat-") {
+                stat_hints.push((modified, path));
+            } else if modified < grace_cutoff {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    // Keep at most `BOOTSTRAP_CACHE_MAX_ENTRIES` live entries (including
+    // `keep_key`), evicting older excess entries past the grace window.
+    live_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (modified, path) in live_dirs
+        .into_iter()
+        .skip(BOOTSTRAP_CACHE_MAX_ENTRIES.saturating_sub(1))
+    {
+        if modified < grace_cutoff {
+            remove_cache_dir_atomically(cache_root, &path);
+        }
+    }
+
+    for (modified, path) in stat_hints {
+        let target_missing = fs::read_to_string(&path).ok().is_none_or(|hint| {
+            let hint = hint.trim();
+            hint.is_empty() || hint.contains('/') || !cache_root.join(hint).join("ready").is_file()
+        });
+        if modified < expiry_cutoff || (target_missing && modified < grace_cutoff) {
             let _ = fs::remove_file(&path);
         }
     }
@@ -1076,28 +1186,57 @@ fn prune_stale_bootstrap_caches(cache_root: &Path, keep_key: &str, keep_stat: &s
 
 fn load_cached_bootstrap_fixture(
     entry_dir: &Path,
+    target: &str,
     asset: &'static str,
 ) -> Option<ReleaseBootstrapFixture> {
     let ready = entry_dir.join("ready");
-    let ready_md = fs::metadata(&ready).ok()?;
+    let ready_md = fs::symlink_metadata(&ready).ok()?;
     if !ready_md.is_file() {
+        return None;
+    }
+    let archive_path = entry_dir.join("release.gz");
+    let zstd_archive_path = entry_dir.join("release.zst");
+    let archive_md = fs::symlink_metadata(&archive_path).ok()?;
+    let zstd_md = fs::symlink_metadata(&zstd_archive_path).ok()?;
+    if !archive_md.is_file() || !zstd_md.is_file() {
+        return None;
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(entry_dir.join("meta.json")).ok()?).ok()?;
+    let binary_sha = meta["binary_sha256"].as_str()?;
+    let binary_size = meta["binary_size"].as_u64()?;
+    let archive_sha = meta["archive_sha256"].as_str()?;
+    let archive_size = meta["archive_size"].as_u64()?;
+    let zstd_sha = meta["zstd_sha256"].as_str()?;
+    let zstd_size = meta["zstd_size"].as_u64()?;
+    if binary_sha.len() != 64
+        || archive_sha.len() != 64
+        || zstd_sha.len() != 64
+        || archive_md.len() != archive_size
+        || zstd_md.len() != zstd_size
+    {
         return None;
     }
     if ready_md
         .modified()
         .ok()
         .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > std::time::Duration::from_secs(60 * 60))
+        .is_some_and(|age| age > BOOTSTRAP_CACHE_REFRESH_AGE)
     {
-        let _ = fs::write(&ready, b"ok");
+        if let Ok(file) = OpenOptions::new().write(true).open(&ready) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
     }
-    let archive_path = entry_dir.join("release.gz");
-    let zstd_archive_path = entry_dir.join("release.zst");
-    let archive_md = fs::metadata(&archive_path).ok()?;
-    let zstd_md = fs::metadata(&zstd_archive_path).ok()?;
-    let manifest = fs::read(entry_dir.join("manifest.json")).ok()?;
-    let zstd_manifest = fs::read(entry_dir.join("zstd-manifest.json")).ok()?;
-    let public_key = fs::read_to_string(entry_dir.join("public-key")).ok()?;
+    let (manifest, public_key) = signed_release_manifest_for_digests(
+        target,
+        asset,
+        binary_sha,
+        binary_size,
+        archive_sha,
+        archive_size,
+    );
+    let zstd_manifest =
+        signed_zstd_listing_for_digest(asset, target, zstd_sha, usize::try_from(zstd_size).ok()?);
     Some(ReleaseBootstrapFixture {
         archive_path,
         archive_id: (archive_md.dev(), archive_md.ino()),
@@ -1122,12 +1261,18 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
             "macos-arm64" => "syq-macos-arm64",
             other => panic!("unsupported release target {other}"),
         };
+        // Keep one open handle to the binary so stat, content hashing, and
+        // compression on a cache miss all read the exact same inode.
+        let mut binary_file = File::open(binary).unwrap();
+        let binary_md = binary_file.metadata().unwrap();
         let cache_root = release_bootstrap_cache_root();
-        let stat_name = format!("by-stat-{}", release_bootstrap_stat_key(binary, target));
+        let stat_name = format!("by-stat-{}", release_bootstrap_stat_key(&binary_md, target));
         if let Ok(hint) = fs::read_to_string(cache_root.join(&stat_name)) {
             let hint = hint.trim();
             if !hint.is_empty() && !hint.contains('/') && hint != "." && hint != ".." {
-                if let Some(loaded) = load_cached_bootstrap_fixture(&cache_root.join(hint), asset) {
+                if let Some(loaded) =
+                    load_cached_bootstrap_fixture(&cache_root.join(hint), target, asset)
+                {
                     return loaded;
                 }
             }
@@ -1136,14 +1281,14 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
         // Content-key the fixture so repeated test runs reuse it even when
         // Cargo re-copies `CARGO_BIN_EXE_syq` across filesystems (changing its
         // inode and mtime without changing its contents).
-        let key = release_bootstrap_content_key(binary, target);
+        let key = release_bootstrap_content_key(&mut binary_file, target);
         let entry_dir = cache_root.join(&key);
-        if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, asset) {
+        if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, target, asset) {
             write_stat_hint(&cache_root, &stat_name, &key);
             return loaded;
         }
 
-        let lock_path = cache_root.join(format!("{key}.lock"));
+        let lock_path = cache_root.join(BOOTSTRAP_CACHE_LOCK);
         let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1153,80 +1298,77 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
             .open(&lock_path)
             .unwrap();
         lock_file.lock().unwrap();
-        if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, asset) {
+        if let Some(loaded) = load_cached_bootstrap_fixture(&entry_dir, target, asset) {
             write_stat_hint(&cache_root, &stat_name, &key);
             return loaded;
         }
 
-        let binary_bytes = fs::read(binary).unwrap();
+        // Remove any partial or corrupt entry at `entry_dir` before publishing.
+        if let Ok(md) = fs::symlink_metadata(&entry_dir) {
+            if md.is_dir() {
+                remove_cache_dir_atomically(&cache_root, &entry_dir);
+            } else {
+                let _ = fs::remove_file(&entry_dir);
+            }
+        }
+
+        binary_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut binary_bytes = Vec::with_capacity(binary_md.len() as usize);
+        binary_file.read_to_end(&mut binary_bytes).unwrap();
         // Compression level is not part of the bootstrap contract. Compress
         // gzip and zstd in parallel once per built binary and share the
         // resulting files across separate nextest test processes on disk.
-        let (binary_sha, (archive, archive_sha), zstd_archive) = std::thread::scope(|scope| {
-            let gz = scope.spawn(|| {
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                encoder.write_all(&binary_bytes).unwrap();
-                let archive = encoder.finish().unwrap();
-                let sha = sha256_hex(&archive);
-                (archive, sha)
+        let (binary_sha, (archive, archive_sha), (zstd_archive, zstd_sha)) =
+            std::thread::scope(|scope| {
+                let gz = scope.spawn(|| {
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                    encoder.write_all(&binary_bytes).unwrap();
+                    let archive = encoder.finish().unwrap();
+                    let sha = sha256_hex(&archive);
+                    (archive, sha)
+                });
+                let zst = scope.spawn(|| {
+                    let archive = zstd::bulk::compress(&binary_bytes, 1).unwrap();
+                    let sha = sha256_hex(&archive);
+                    (archive, sha)
+                });
+                let binary_sha = sha256_hex(&binary_bytes);
+                (binary_sha, gz.join().unwrap(), zst.join().unwrap())
             });
-            let zst = scope.spawn(|| zstd::bulk::compress(&binary_bytes, 1).unwrap());
-            let binary_sha = sha256_hex(&binary_bytes);
-            (binary_sha, gz.join().unwrap(), zst.join().unwrap())
+        let meta = serde_json::json!({
+            "binary_sha256": binary_sha,
+            "binary_size": binary_bytes.len(),
+            "archive_sha256": archive_sha,
+            "archive_size": archive.len(),
+            "zstd_sha256": zstd_sha,
+            "zstd_size": zstd_archive.len(),
         });
-        let manifest_doc = serde_json::json!({
-            "schema": 1,
-            "repository": "https://github.com/greaber/syq",
-            "version": env!("CARGO_PKG_VERSION"),
-            "tag": format!("v{}", env!("CARGO_PKG_VERSION")),
-            "artifacts": {
-                (target): {
-                    "binary": {
-                        "name": asset,
-                        "sha256": binary_sha,
-                        "size": binary_bytes.len()
-                    },
-                    "archive": {
-                        "name": format!("{asset}.gz"),
-                        "sha256": archive_sha,
-                        "size": archive.len()
-                    }
-                }
-            },
-            "installer": {"name": "install.sh", "sha256": "1".repeat(64), "size": 1},
-            "homebrew_formula": {"name": "syq.rb", "sha256": "2".repeat(64), "size": 1},
-            "signature_scheme": "ed25519-jcs-v1"
-        });
-        let signing = SigningKey::from_bytes(&RELEASE_BOOTSTRAP_KEY);
-        let manifest = sign_release_document(&signing, manifest_doc);
-        let zstd_manifest = signed_zstd_listing(asset, &zstd_archive);
-        let public_key =
-            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
 
         let staging = cache_root.join(format!(
-            "{key}.tmp.{}.{}",
+            ".tmp.{key}.{}.{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = fs::remove_dir_all(&staging);
-        fs::create_dir_all(&staging).unwrap();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&staging).unwrap();
+        }
         let staged_gz = staging.join("release.gz");
         let staged_zst = staging.join("release.zst");
+        let staged_meta = staging.join("meta.json");
         fs::write(&staged_gz, &archive).unwrap();
         fs::write(&staged_zst, &zstd_archive).unwrap();
+        fs::write(&staged_meta, serde_json::to_vec(&meta).unwrap()).unwrap();
         // Keep shared hard-linked archives read-only so accidental in-place
         // writes fail loudly instead of corrupting other concurrent tests.
         fs::set_permissions(&staged_gz, fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(&staged_zst, fs::Permissions::from_mode(0o444)).unwrap();
-        fs::write(staging.join("manifest.json"), &manifest).unwrap();
-        fs::write(staging.join("zstd-manifest.json"), &zstd_manifest).unwrap();
-        fs::write(staging.join("public-key"), public_key.as_bytes()).unwrap();
+        fs::set_permissions(&staged_meta, fs::Permissions::from_mode(0o444)).unwrap();
         fs::write(staging.join("ready"), b"ok").unwrap();
 
         if let Err(error) = fs::rename(&staging, &entry_dir) {
-            if entry_dir.join("ready").is_file() {
-                let _ = fs::set_permissions(&staged_gz, fs::Permissions::from_mode(0o600));
-                let _ = fs::set_permissions(&staged_zst, fs::Permissions::from_mode(0o600));
+            if load_cached_bootstrap_fixture(&entry_dir, target, asset).is_some() {
                 let _ = fs::remove_dir_all(&staging);
             } else {
                 panic!(
@@ -1237,7 +1379,7 @@ fn release_bootstrap_fixture() -> &'static ReleaseBootstrapFixture {
         }
         write_stat_hint(&cache_root, &stat_name, &key);
         prune_stale_bootstrap_caches(&cache_root, &key, &stat_name);
-        load_cached_bootstrap_fixture(&entry_dir, asset)
+        load_cached_bootstrap_fixture(&entry_dir, target, asset)
             .expect("cached release bootstrap fixture present after publish")
     })
 }
@@ -1247,7 +1389,9 @@ fn link_or_copy_cached_archive(src: &Path, dst: &Path) {
         fs::create_dir_all(parent).unwrap();
     }
     let _ = fs::remove_file(dst);
-    if fs::hard_link(src, dst).is_err() {
+    if fs::hard_link(src, dst).is_ok() {
+        BOOTSTRAP_ARCHIVE_LINKED.store(true, Ordering::Release);
+    } else {
         fs::copy(src, dst).unwrap();
         let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o644));
     }

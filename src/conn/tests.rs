@@ -4760,8 +4760,14 @@ fn closing_a_copys_setups_ends_a_login_left_behind() {
     let login = setups.begin().unwrap();
     // Even one that takes longer to start than the wait for it is not
     // forgotten, and gets as much time as any other from then on.
+    let setups_for_start = setups.clone();
     let starting = std::thread::spawn(move || {
-        std::thread::sleep(patience + std::time::Duration::from_millis(100));
+        let state = setups_for_start.state.lock().unwrap();
+        let state = setups_for_start
+            .wake
+            .wait_while(state, |state| state.ending_rounds == 0)
+            .unwrap();
+        drop(state);
         login.started(pid, false);
         login
     });

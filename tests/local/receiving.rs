@@ -6668,7 +6668,7 @@ fn commands_retry_a_rejected_login_no_more_than_once_a_while() {
             .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
             .env("FAKE_RSH_LOG", t.path("rsh.log"))
             .env("FAKE_FORWARD_LOG", t.path("forward.log"))
-            .env("SYQ_TEST_COMMAND_RETRY_MS", "3000")
+            .env("SYQ_TEST_COMMAND_RETRY_MS", "5000")
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", t.path("refusing-bin").display()),
@@ -6743,7 +6743,7 @@ fn commands_retry_a_rejected_login_no_more_than_once_a_while() {
     // Once the interval has passed, a copy wakes the connection, which
     // tries at once and then waits longer than it did before.
     if let Some(remaining) =
-        std::time::Duration::from_millis(3200).checked_sub(after_second_connect.elapsed())
+        std::time::Duration::from_millis(5200).checked_sub(after_second_connect.elapsed())
     {
         std::thread::sleep(remaining);
     }

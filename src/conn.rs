@@ -2458,6 +2458,8 @@ struct SetupState {
     next: u64,
     /// A thread will terminate the logins that outlast `login_patience`.
     ending: bool,
+    #[cfg(test)]
+    ending_rounds: u64,
     /// Unreaped login processes and whether each leads its own process group;
     /// None for one that is about to start.
     logins: std::collections::HashMap<u64, Option<(libc::pid_t, bool)>>,
@@ -2544,6 +2546,10 @@ impl WorkerSetups {
                     state.end_logins();
                 }
                 state.ending = false;
+                #[cfg(test)]
+                {
+                    state.ending_rounds += 1;
+                }
                 drop(state);
                 setups.wake.notify_all();
             })

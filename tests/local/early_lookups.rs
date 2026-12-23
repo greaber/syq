@@ -22,6 +22,15 @@ const SCAN_BATCH_ENV: &str = "64";
 const FILES: usize = 150;
 const _: () = assert!(FILES.is_multiple_of(5));
 
+/// Representative wide-directory size above `scan::FIRST_BATCH` (1,000) paired
+/// with a >1,000 batch cap so ordinary early lookups still exercise stepped
+/// wide-directory reads (`Contents::Wide` / `read_directory_in_steps`) and
+/// multi-chunk batch assembly (two 1,000-entry chunks per batch, yielding 3
+/// batches across `2 * WIDE_FILES` entries).
+const WIDE_FILES: usize = 2100;
+const _: () = assert!(WIDE_FILES.is_multiple_of(5));
+const WIDE_SCAN_BATCH_ENV: &str = "1024";
+
 /// Format a file count with thousands separators as syq's summary lines do.
 fn count_text(n: usize) -> String {
     let digits = n.to_string();
@@ -139,9 +148,9 @@ fn stdout(output: &Output) -> String {
 const FIFTH: &str = r#"src.name matches "[05]$""#;
 
 /// Whether the destination holds exactly the files `FIFTH` selects.
-fn holds_the_fifth(t: &Tmp) -> bool {
+fn holds_the_fifth(t: &Tmp, files: usize) -> bool {
     [("a", "f"), ("b", "g")].iter().all(|(directory, prefix)| {
-        (0..FILES).all(|index| {
+        (0..files).all(|index| {
             t.path(&format!("dst/{directory}/{prefix}{index:05}"))
                 .exists()
                 == index.is_multiple_of(5)
@@ -379,26 +388,34 @@ fn a_failed_batch_leaves_no_early_reply_unread() {
 /// others, so every early reply is used.
 #[test]
 fn a_filtered_rerun_uses_every_lookup_it_sent_early() {
-    let selected = 2 * FILES / 5;
-    let last_selected = format!("dst/b/g{:05}", FILES - 5);
+    let files = WIDE_FILES;
+    let selected = 2 * files / 5;
+    let last_selected = format!("dst/b/g{:05}", files - 5);
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    fill(&t.path("src/a"), "f", FILES);
-    fill(&t.path("src/b"), "g", FILES);
-    let output = batched_copy(&t, &rsh, &["--where", FIFTH]);
+    fill(&t.path("src/a"), "f", files);
+    fill(&t.path("src/b"), "g", files);
+    let output = copy_with_batch(
+        &t,
+        &rsh,
+        &["--where", FIFTH],
+        &[],
+        Some(WIDE_SCAN_BATCH_ENV),
+    );
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(
         out.contains(&format!("transferred {} files", count_text(selected))),
         "{out}"
     );
-    assert!(holds_the_fifth(&t));
+    assert!(holds_the_fifth(&t, files));
 
-    let output = batched_copy_with(
+    let output = copy_with_batch(
         &t,
         &rsh,
         &["--where", FIFTH],
         &[("SYQ_TEST_SCANNED_SELECTION", &t.s("selection"))],
+        Some(WIDE_SCAN_BATCH_ENV),
     );
     assert_output_ok(&output);
     assert_eq!(
@@ -406,7 +423,7 @@ fn a_filtered_rerun_uses_every_lookup_it_sent_early() {
             .unwrap()
             .lines()
             .count(),
-        2 * FILES
+        2 * files
     );
     let out = stdout(&output);
     assert!(out.contains("transferred 0 files"), "{out}");
@@ -428,7 +445,13 @@ fn a_filtered_rerun_uses_every_lookup_it_sent_early() {
     fs::remove_file(t.path(&last_selected)).unwrap();
     fs::write(t.path("dst/b/g00001"), b"kept").unwrap();
     fs::write(t.path("dst/b/extra"), b"extra").unwrap();
-    let output = batched_copy(&t, &rsh, &["--where", FIFTH, "--prune"]);
+    let output = copy_with_batch(
+        &t,
+        &rsh,
+        &["--where", FIFTH, "--prune"],
+        &[],
+        Some(WIDE_SCAN_BATCH_ENV),
+    );
     assert_output_ok(&output);
     let out = stdout(&output);
     assert!(out.contains("transferred 2 files"), "{out}");
@@ -477,7 +500,7 @@ fn an_early_lookup_naming_unselected_entries_is_repeated() {
     );
     assert_eq!(read(&t.path("dst/b/g00001")), b"kept");
     fs::remove_file(t.path("dst/b/g00001")).unwrap();
-    assert!(holds_the_fifth(&t));
+    assert!(holds_the_fifth(&t, FILES));
     let [sent, used, repeated, withdrawn, discarded] = fates(&t);
     assert!(sent >= 2, "{sent} lookups were sent early");
     assert_eq!((used, repeated, withdrawn, discarded), (0, sent, 0, 0));

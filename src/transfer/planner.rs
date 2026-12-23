@@ -2170,7 +2170,7 @@ impl Planner<'_> {
                     // out the root or any directories already selected.
                     let short = files.is_some()
                         && !shown
-                        && batch.len() < crate::scan::FIRST_BATCH
+                        && batch.len() < crate::scan::FIRST_BATCH.min(crate::scan::batch_entries())
                         && batch
                             .first()
                             .is_some_and(|e| e.path.is_empty() && e.kind == Kind::Dir)
@@ -2850,10 +2850,11 @@ impl Planner<'_> {
         if self.mapping_mode {
             return 1;
         }
+        let max_entries = crate::scan::batch_entries();
         let (mut entries, mut bytes) = (0, 0);
         let together = batches.iter().take_while(|batch| {
             entries += batch.dirs.len() + batch.others.len();
-            if entries > crate::scan::batch_entries() || !batch.starts_named_source() {
+            if entries > max_entries || !batch.starts_named_source() {
                 return false;
             }
             let paths = batch.destinations();
