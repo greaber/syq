@@ -16,6 +16,7 @@ mod file_body;
 pub(crate) mod find;
 pub(crate) mod listing;
 mod local;
+mod lookups;
 pub(crate) mod map;
 mod metadata_copy;
 pub(crate) mod metadata_fields;
