@@ -18,7 +18,7 @@ wait for them or set a watcher for them. This does not apply to retries of a
 known failure, explicit requests to wait, or release certification.
 
 ```bash
-gh workflow run ci.yml --ref <task-branch> -f suites='rust real-ssh'
+gh workflow run ci.yml --ref <task-branch> -f suites=rust
 ```
 
 `suites` takes the names listed in `SUITES` in `scripts/ci-scope.py`. Runs
