@@ -1913,7 +1913,9 @@ if [ -n "$independent" ]; then
     # The shell sets $! as it starts the timer, before it runs the trap for
     # a SIGTERM that came meanwhile. A variable set on the next line could
     # still be empty then, leaving the timer to hold the login's output open.
-    trap 'if [ -n "$!" ]; then kill "$!"; fi; exit 143' TERM
+    # A second SIGTERM can find the timer gone, which must not add to syq's
+    # output.
+    trap 'if [ -n "$!" ]; then kill "$!" 2>/dev/null; fi; exit 143' TERM
     sleep "$FAKE_WORKER_LOGIN_SECONDS" &
     printf '%s %s\n' "$$" "$!" >> "$FAKE_WORKER_LOGINS"
     wait "$!"
