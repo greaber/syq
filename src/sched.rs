@@ -1652,6 +1652,8 @@ impl Sched {
             return None;
         }
         debug_assert!(g.fast_groups.is_empty() && g.outstanding.is_empty());
+        // Copies to a network filesystem keep their jobs (`limit_jobs`).
+        debug_assert!(g.files.spread.is_none());
         g.files = FileQueue::default();
         g.failed.clear();
         g.unannounced_files = 0;
