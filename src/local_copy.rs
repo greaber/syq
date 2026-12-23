@@ -30,17 +30,14 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
 /// many bytes it found shared or shared itself. The kernel alone decides what
 /// is equal. After a difference, the rest of that 16 MiB is left as it is.
 pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io::Result<u64> {
-    // OCFS2 shares whole clusters, even if the range that the kernel compared
-    // ends inside one. The rest of that cluster would be replaced unseen. An
-    // overlay does not show whether its files are on OCFS2. So let each range
-    // end at a multiple of the largest cluster, or where a file ends.
-    const FIRST: u64 = 1 << 20;
     const MAX_RANGE: u64 = 16 << 20;
     let donor_length = source.metadata()?.len();
     let length = length.min(donor_length);
     if length == 0 {
         return Ok(0);
     }
+    // OCFS2 shares whole clusters, even if the range that the kernel compared
+    // ends inside one. The rest of that cluster would be replaced unseen.
     let filesystem = file_system_of(destination)?.magic();
     if filesystem == libc::OCFS2_SUPER_MAGIC as u32 {
         return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
@@ -50,7 +47,7 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     // No filesystem shares a single byte, so that is invalid at best. Btrfs
     // would first write out the start of a new file by itself. An empty range
     // does not get that far. An overlay also says invalid if the filesystem
-    // below cannot share. There, read nothing ahead for the first comparison.
+    // below cannot share, so there only a match shows that it can.
     let overlay = filesystem == libc::OVERLAYFS_SUPER_MAGIC as u32;
     if !overlay {
         let trial = u64::from(filesystem != BTRFS_SUPER_MAGIC);
@@ -61,9 +58,14 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
     }
     // Others may not say which device a place is on.
     let exact_places = [XFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC].contains(&filesystem);
+    // An overlay does not show whether its files are on OCFS2. Files that
+    // change meanwhile could then lose data where one comparison ends and the
+    // next begins, so use as few as possible.
+    let first = if overlay { MAX_RANGE } else { 1 << 20 };
     let mut off = 0;
     let mut shared = 0;
-    let mut next = FIRST;
+    let mut next = first;
+    let mut ahead = !overlay;
     let mut looked = 0;
     while off < length {
         let end = length.min((off / MAX_RANGE + 1) * MAX_RANGE);
@@ -75,14 +77,14 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
             if share_extents(source, destination, off, end - off) {
                 shared += end - off;
                 off = end;
-                next = FIRST;
+                next = first;
                 continue;
             }
         }
         // What is read past a difference is wasted, so start small. But each
         // call also waits until its part of a new file is on disk.
         let n = next.min(end - off);
-        if off > 0 || !overlay {
+        if ahead {
             read_ahead(source, off, n);
             read_ahead(destination, off, n);
         }
@@ -95,9 +97,11 @@ pub(crate) fn dedupe(source: &File, destination: &File, length: u64) -> std::io:
             off += bytes;
             shared += bytes;
             next = (next * 4).min(MAX_RANGE);
+            ahead = true;
         } else {
             off = end;
-            next = FIRST;
+            next = first;
+            ahead = !overlay;
         }
     }
     Ok(shared)
@@ -310,10 +314,17 @@ mod tests {
         assert_eq!(original, [37]);
     }
 
+    fn on_overlay(file: &File) -> bool {
+        file_system_of(file).unwrap().magic() == libc::OVERLAYFS_SUPER_MAGIC as u32
+    }
+
     /// The bytes that `dedupe` shared, or None where the filesystem cannot.
-    fn shared(result: std::io::Result<u64>) -> Option<u64> {
+    fn shared(target: &File, result: std::io::Result<u64>) -> Option<u64> {
         match result {
-            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY)) => {
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOTTY))
+                    || on_overlay(target) && error.raw_os_error() == Some(libc::EINVAL) =>
+            {
                 eprintln!("skipped: filesystem does not support FIDEDUPERANGE: {error}");
                 None
             }
@@ -350,12 +361,13 @@ mod tests {
         changed[22 * MIB] ^= 1;
         donor.write_all_at(&bytes, 0).unwrap();
         target.write_all_at(&changed, 0).unwrap();
-        let Some(shared) = shared(dedupe(&donor, &target, bytes.len() as u64)) else {
+        let Some(shared) = shared(&target, dedupe(&donor, &target, bytes.len() as u64)) else {
             return;
         };
         // The differences are met after 1 MiB, and after 1 + 4 MiB. The rest
-        // of their 16 MiB is not compared.
-        assert_eq!(shared as usize, (1 + 5 + 17) * MIB);
+        // of their 16 MiB is not compared. An overlay takes 16 MiB at once.
+        let before = if on_overlay(&target) { 0 } else { 1 + 5 };
+        assert_eq!(shared as usize, (before + 17) * MIB);
         assert!(holds(&donor, &bytes));
         assert!(holds(&target, &changed));
     }
@@ -372,7 +384,7 @@ mod tests {
             return;
         }
         // ZFS clones files but does not support FIDEDUPERANGE.
-        let Some(whole) = shared(dedupe(&donor, &target, size)) else {
+        let Some(whole) = shared(&target, dedupe(&donor, &target, size)) else {
             return;
         };
         assert_eq!(whole, size);
