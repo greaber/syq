@@ -236,6 +236,37 @@ async fn connections_keep_little_unsent_only_where_memory_is_short() {
     assert_ne!(kept[0], kept[1]);
 }
 
+/// While nothing is sent, the system asks the other end for signs of life.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn connections_ask_for_signs_of_life() {
+    use std::os::fd::AsRawFd;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let connection = Connect::new(Default::default(), None, false)
+        .call(uri.parse().unwrap())
+        .await;
+    let MaybeHttpsStream::Http(stream) = connection.unwrap() else {
+        panic!("a plain address got TLS");
+    };
+    let option = |level, name| {
+        let socket = stream.inner().as_raw_fd();
+        let (mut value, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
+        let to = std::ptr::from_mut(&mut value).cast();
+        let status = unsafe { libc::getsockopt(socket, level, name, to, &mut length) };
+        assert_eq!(status, 0);
+        value
+    };
+    assert_ne!(option(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+    #[cfg(target_os = "linux")]
+    let after = libc::TCP_KEEPIDLE;
+    #[cfg(target_os = "macos")]
+    let after = libc::TCP_KEEPALIVE;
+    let options = [after, libc::TCP_KEEPINTVL, libc::TCP_KEEPCNT];
+    let options = options.map(|name| option(libc::IPPROTO_TCP, name));
+    assert_eq!(options, [30, 30, 30]);
+}
+
 /// Plain HTTP S3 requests must not trigger system certificate loading, while
 /// HTTPS requests on the same client lazily load system roots, enforce trust,
 /// and negotiate HTTP/1.1.
