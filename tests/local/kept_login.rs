@@ -81,13 +81,19 @@ elif master == 'yes':
         null = os.open('/dev/null', os.O_RDWR)
         for descriptor in range(3):
             os.dup2(null, descriptor)
-        listener.settimeout(int(persist))
+        listener.settimeout(0.2)
         silent = []
+        until = time.monotonic() + int(persist)
         while True:
             try:
                 connection = listener.accept()[0]
             except TimeoutError:
-                os._exit(0)
+                # The test may have ended before.
+                if time.monotonic() > until or not os.path.exists(root + '/config'):
+                    os._exit(0)
+                continue
+            connection.settimeout(None)
+            until = time.monotonic() + int(persist)
             request = connection.recv(64)
             try:
                 answer = open(root + '/answers').read()
@@ -100,9 +106,11 @@ elif master == 'yes':
                     os._exit(0)
             if answer == 'never':
                 silent.append(connection)
-                listener.settimeout(60)
-            elif request == b'session' and answer:
-                connection.sendall(answer.encode())
+                until += 60
+            else:
+                if request == b'session':
+                    connection.sendall(answer.encode())
+                connection.close()
 else:
     log('another login')
 os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
@@ -110,7 +118,7 @@ os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
 
 struct Server {
     t: Tmp,
-    _listener: TcpListener,
+    listener: TcpListener,
 }
 
 impl Server {
@@ -118,10 +126,7 @@ impl Server {
         let t = Tmp::new();
         executable(&t.path("bin/ssh"), SSH.as_bytes());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = Self {
-            t,
-            _listener: listener,
-        };
+        let server = Self { t, listener };
         server.configure("");
         server
     }
@@ -140,7 +145,7 @@ tcpkeepalive true
 connectionattempts 1
 connecttimeout none
 {line}",
-            self._listener.local_addr().unwrap().port()
+            self.listener.local_addr().unwrap().port()
         );
         write(&self.t.path("config"), config.as_bytes());
     }
@@ -157,6 +162,7 @@ connecttimeout none
             .env("FAKE_ROOT", self.t.path(""))
             .env("SYQ_NO_UPDATE_CHECK", "1")
             .env("SYQ_TEST_SSH_SCRIPT", "1")
+            .env("SYQ_TEST_KEPT_LOGIN_SECONDS", "60")
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("DISPLAY")
             .current_dir(self.t.path(""));
@@ -191,7 +197,7 @@ connecttimeout none
     }
 }
 
-const KEPT: &str = "logs in 5 /";
+const KEPT: &str = "logs in 60 /";
 const OWN: &str = "logs in no";
 
 #[test]
@@ -217,7 +223,7 @@ fn a_command_with_other_settings_logs_in_itself() {
     let server = Server::new();
     assert_eq!(server.copy(|_| ()), [KEPT]);
     // Agent forwarding is a setting like any other.
-    assert_eq!(server.rsh("ssh -A"), ["logs in 5 /"]);
+    assert_eq!(server.rsh("ssh -A"), [KEPT]);
     assert_eq!(server.rsh("ssh -A"), ["joins -A"]);
     assert_eq!(server.rsh("ssh"), ["joins"]);
     let agent = |path: &str| {
@@ -377,11 +383,16 @@ fn interrupt(server: &Server, ready: &str) {
 }
 
 #[test]
-fn a_login_nobody_uses_ends_by_itself() {
+fn a_login_nobody_uses_ends_after_five_seconds() {
     let server = Server::new();
-    assert_eq!(server.copy(|_| ()), [KEPT]);
+    let copy = || {
+        server.copy(|syq| {
+            syq.env_remove("SYQ_TEST_KEPT_LOGIN_SECONDS");
+        })
+    };
+    assert_eq!(copy(), ["logs in 5 /"]);
     std::thread::sleep(Duration::from_millis(5500));
-    assert_eq!(server.copy(|_| ()), [KEPT]);
+    assert_eq!(copy(), ["logs in 5 /"]);
 }
 
 /// Where commands' own logins are. macOS has no short temporary directory.

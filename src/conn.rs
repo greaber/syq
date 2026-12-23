@@ -2923,10 +2923,10 @@ impl RemoteSpec {
             .kept
             .as_ref()
             .filter(|_| connection == SshConnection::Control);
-        let options = kept.map_or(&[][..], |kept| kept.options());
+        let options = kept.map(|kept| kept.options()).unwrap_or_default();
         let offered = mux
             .connections
-            .offer(login, options, &self.host, directory, &cancelled);
+            .offer(login, &options, &self.host, directory, &cancelled);
         let Some((mut command, offer)) = offered else {
             // `login` is without these options.
             if let Some(kept) = kept {

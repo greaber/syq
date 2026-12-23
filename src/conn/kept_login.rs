@@ -22,6 +22,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How long a login stays open for the next command.
 const KEPT: Duration = Duration::from_secs(5);
 
+/// [`KEPT`], or longer in a test whose commands may be slow to start.
+fn kept() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("SYQ_TEST_KEPT_LOGIN_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    KEPT
+}
+
 /// How old a login may be when the next command takes it over. In a long loop,
 /// the host's name may lead to another machine after a while, or the account
 /// may have changed there.
@@ -36,10 +48,6 @@ pub(super) const ANSWER: Duration = Duration::from_secs(20);
 /// How long ending a login may take. It usually takes a few milliseconds, and
 /// an interrupted command has little time.
 const END: Duration = Duration::from_millis(200);
-
-/// The options of a login that may go on to another command: it stays open for
-/// `KEPT`. OpenSSH moves it to the background once it has logged in.
-const OPTIONS: &[&str] = &["-o", "ControlPersist=5"];
 
 #[derive(Debug)]
 pub(super) struct KeptLogin {
@@ -98,7 +106,7 @@ impl KeptLogin {
             .waiting()
             .filter(|login| {
                 login.key == key
-                    && login.since.abs_diff(now) < KEPT
+                    && login.since.abs_diff(now) < kept()
                     && login.made.abs_diff(now) < OLDEST
             })
             .collect();
@@ -118,12 +126,14 @@ impl KeptLogin {
         self.state().key = None;
     }
 
-    /// The options for this command's own login.
-    pub(super) fn options(&self) -> &'static [&'static str] {
+    /// The options for this command's own login. One that may go on to another
+    /// command stays open. OpenSSH moves it to the background once it has
+    /// logged in.
+    pub(super) fn options(&self) -> Vec<String> {
         if self.state().key.is_some() {
-            OPTIONS
+            vec!["-o".into(), format!("ControlPersist={}", kept().as_secs())]
         } else {
-            &[]
+            Vec::new()
         }
     }
 
@@ -161,7 +171,7 @@ impl KeptLogin {
         let _ = std::fs::rename(socket, self.waiting.join(name));
         // OpenSSH cannot remove a socket that was moved.
         for login in self.waiting() {
-            if login.since.abs_diff(now) > 2 * KEPT {
+            if login.since.abs_diff(now) > 2 * kept() {
                 let _ = std::fs::remove_file(login.path);
             }
         }
@@ -327,6 +337,7 @@ fn can_outlast_command(
                     .iter()
                     .find_map(|kind| value.strip_prefix(kind))
                     .or((!value.contains(':')).then_some(&*value)),
+                "KRB5_CONFIG" => value.split(':').find(|file| !file.starts_with('/')),
                 // Without a `/` it is not looked for in this directory.
                 "SSH_ASKPASS" | SECURITY_KEYS => value.contains('/').then_some(&*value),
                 _ => Some(&*value),
@@ -343,6 +354,7 @@ fn can_outlast_command(
             "SSH_SK_HELPER",
             "SSH_PKCS11_HELPER",
             "KRB5CCNAME",
+            "KRB5_CONFIG",
             SECURITY_KEYS,
         ]
         .iter()
@@ -422,6 +434,8 @@ mod tests {
         (KeptLogin::new(parent), directory.join("socket"))
     }
 
+    const OPTIONS: [&str; 2] = ["-o", "ControlPersist=5"];
+
     fn some(key: &str) -> Option<String> {
         Some(key.to_owned())
     }
@@ -431,11 +445,6 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect()
-    }
-
-    #[test]
-    fn openssh_keeps_a_login_as_long_as_syq_looks_for_it() {
-        assert_eq!(OPTIONS[1], format!("ControlPersist={}", KEPT.as_secs()));
     }
 
     #[test]
@@ -632,6 +641,7 @@ sendenv LANG
             ("KRB5CCNAME", "FILE:/tmp/krb5cc"),
             ("KRB5CCNAME", "/tmp/krb5cc"),
             ("KRB5CCNAME", "KEYRING:persistent:1000"),
+            ("KRB5_CONFIG", "/etc/krb5.conf:/etc/other.conf"),
         ] {
             assert!(kept("ssh", "", set), "{set:?}");
         }
@@ -675,6 +685,7 @@ sendenv LANG
             ("KRB5CCNAME", "krb5cc"),
             ("KRB5CCNAME", "FILE:krb5cc"),
             ("KRB5CCNAME", "DIR:cache"),
+            ("KRB5_CONFIG", "/etc/krb5.conf:krb5.conf"),
         ] {
             assert!(!kept("ssh", "", set), "{set:?}");
         }

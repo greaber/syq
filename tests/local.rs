@@ -1299,6 +1299,7 @@ mod hardlinks;
 mod hashing;
 #[path = "local/input_fds.rs"]
 mod input_fds;
+#[cfg(debug_assertions)]
 #[path = "local/kept_login.rs"]
 mod kept_login;
 #[cfg(debug_assertions)]

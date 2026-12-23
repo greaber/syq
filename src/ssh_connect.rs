@@ -108,7 +108,7 @@ impl Connections {
     pub(crate) fn offer(
         &self,
         login: &Command,
-        options: &[&str],
+        options: &[String],
         host: &str,
         directory: Option<&Path>,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -276,7 +276,7 @@ impl Known {
 fn with_connection_from(
     socket: &Path,
     program: &str,
-    options: &[&str],
+    options: &[String],
     login: &Command,
 ) -> Option<Command> {
     let socket = socket.to_str().filter(|path| plain(path))?;
