@@ -120,7 +120,7 @@ impl PartSum {
 pub(super) struct Keyed {
     key: LessSafeKey,
     /// The random nonce of the first piece, of 96 bits. Each piece has the next
-    /// one, which is how NIST SP 800-38D wants it.
+    /// one, which is one of the ways in NIST SP 800-38D.
     nonce: u128,
     tagged: u128,
     /// The beginning of the next piece.

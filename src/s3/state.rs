@@ -500,8 +500,8 @@ mod tests {
             .unwrap();
         assert!(allowed.success());
         state.save(&serde_json::json!({"parts": {}})).unwrap();
-        let record = temp.path().join("s3").join(format!("{}.json", state.name));
-        let record = File::open(record).unwrap();
+        let record = format!("{}.json", record_name(b"download"));
+        let record = File::open(temp.path().join("s3").join(record)).unwrap();
         assert!(crate::inode_metadata::staging_acl_is_empty(&record).unwrap());
     }
 
