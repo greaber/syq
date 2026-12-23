@@ -1034,8 +1034,13 @@ impl Planner<'_> {
         }
         let mut metadata = one_change_each(self.deferred.clone());
         metadata.retain(|(_, _, flags, _, _)| *flags != 0);
+        // `syq mv` can have to look at files there again (`tell_of_doubtful_files`).
+        let searchable = |(_, meta, flags, ..): &DirectoryMetadata| {
+            flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || meta.mode & 0o100 != 0
+        };
         let (batch, ops) = DirectoryMetadataRequests::new(&metadata).next()?;
-        (batch.len() == metadata.len()).then_some(Request::ApplyAfterFiles { ops })
+        (batch.len() == metadata.len() && metadata.iter().all(searchable))
+            .then_some(Request::ApplyAfterFiles { ops })
     }
 
     /// The reply to `metadata_behind_files`, if that was sent and applied, and

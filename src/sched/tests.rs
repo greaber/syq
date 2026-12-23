@@ -1171,7 +1171,8 @@ fn held_connections_wait_for_a_small_plan_and_open_for_a_larger_one() {
         let mut job = test_job(b"replacing", second);
         job.dst_entry = Some(job.entry.to_entry());
         sched.push_file(job);
-        assert_eq!(rx.recv_timeout(short).is_err(), fits, "{first} {second}");
+        let patience = if fits { short } else { soon };
+        assert_eq!(rx.recv_timeout(patience).is_err(), fits, "{first} {second}");
         assert_eq!(sched.plan_fits_control(), fits, "{first} {second}");
         sched.scan_done();
     }

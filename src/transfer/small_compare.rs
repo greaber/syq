@@ -971,12 +971,18 @@ impl Worker {
                         .iter()
                         .filter(|outcome| !matches!(outcome, Some(Compared::Completed)))
                         .count();
-                    let publishing: usize = destination
-                        .iter()
-                        .filter(|(_, stage, _)| matches!(stage, Stage::Patch))
-                        .map(|&(group, ..)| groups[group].published.len())
-                        .sum();
-                    if publishing > 0 && publishing == unsettled {
+                    let publishing = || {
+                        destination
+                            .iter()
+                            .filter(|(_, stage, _)| matches!(stage, Stage::Patch))
+                            .flat_map(|&(group, ..)| &groups[group].published)
+                    };
+                    let count = publishing().count();
+                    if count > 0
+                        && count == unsettled
+                        // One of these can still be copied again if it is kept.
+                        && !publishing().any(|&(i, ..)| self.rechecks_kept(batch[i]))
+                    {
                         self.close_behind_files(batch.len());
                     }
                 }

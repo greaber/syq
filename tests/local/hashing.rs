@@ -609,6 +609,58 @@ fn grouped_expected_hashes_notice_a_source_edited_while_its_match_is_kept() {
     }
 }
 
+/// Such a file is copied again if its source has only got another time since.
+/// Its directory takes that until then, whatever its own mode will be.
+#[cfg(debug_assertions)]
+#[test]
+fn a_directory_stays_open_for_a_kept_file_that_is_checked_again() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    write(&t.path("dst/dir/file"), b"contents");
+    fs::create_dir(t.path("src/closed")).unwrap();
+    fs::set_permissions(t.path("src/closed"), fs::Permissions::from_mode(0o500)).unwrap();
+    set_mtime(&t.path("src/file"), 1_700_000_000);
+    set_mtime(&t.path("dst/dir/file"), 1_600_000_000);
+    let mut entry: serde_json::Value =
+        serde_json::from_str(&entry_line("file", "dir/file", Some("file"))).unwrap();
+    let value = blake3::hash(b"contents").to_hex().to_string();
+    entry["expected_hash"] = serde_json::json!({"algorithm": "blake3", "value": value});
+    let directory = entry_line("closed", "dir", Some("dir"));
+    write(
+        &t.path("mapping"),
+        format!("{directory}\n{entry}\n").as_bytes(),
+    );
+    let (ready, continuation) = (t.path("compared"), t.path("continue"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    let mut child = command
+        .args(["cp", "--no-progress", "--mapping", &t.s("mapping")])
+        .arg("--copy-metadata=permissions,mtime")
+        .args(["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
+        .arg(fake_rsh(&t))
+        .args(["-C", &t.s("src"), "--to", "fake", "--into", &t.s("dst")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_METADATA_BEHIND_FILES", t.path("behind"))
+        .env("SYQ_TEST_SMALL_COMPARED_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_COMPARED_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "small-file comparison");
+    set_mtime(&t.path("src/file"), 1_700_000_001);
+    release_confinement_barrier(&continuation);
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    assert!(!t.path("behind").exists());
+    let of = |path: &str| fs::metadata(t.path(path)).unwrap();
+    assert_eq!(of("dst/dir").mode() & 0o777, 0o500);
+    fs::set_permissions(t.path("dst/dir"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(of("dst/dir/file").mtime(), 1_700_000_001);
+}
+
 #[test]
 fn hash_policy_expected_empty_file_is_checked_before_publication() {
     let t = Tmp::new();

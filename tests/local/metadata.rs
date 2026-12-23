@@ -2401,6 +2401,46 @@ fn directories_get_their_metadata_right_behind_a_few_files() {
     fs::set_permissions(t.path("src/c"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// `syq mv` can have to look at files again at the end.
+#[cfg(debug_assertions)]
+#[test]
+fn a_directory_stays_searchable_until_the_end() {
+    for (mode, behind) in [(0o500, "used\n"), (0o600, "")] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"contents");
+        fs::create_dir(t.path("src/closed")).unwrap();
+        fs::set_permissions(t.path("src/closed"), fs::Permissions::from_mode(mode)).unwrap();
+        let mapping = [
+            entry_line("closed", "directory", Some("dir")),
+            entry_line("file", "directory/file", Some("file")),
+        ];
+        write(&t.path("mapping"), (mapping.join("\n") + "\n").as_bytes());
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--mapping", &t.s("mapping")])
+            .args(["--copy-metadata=permissions", "--no-tcp", "--rsh"])
+            .arg(fake_rsh(&t))
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "-C", &t.s("src")])
+            .args(["--to", "fake", "--into", &t.s("dst")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_METADATA_BEHIND_FILES", t.path("behind"))
+            .run()
+            .unwrap();
+        assert_output_ok(&output);
+        assert_eq!(
+            fs::read_to_string(t.path("behind")).unwrap_or_default(),
+            behind,
+            "{mode:o}"
+        );
+        let directory = t.path("dst/directory");
+        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, mode);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read(&directory.join("file")), b"contents");
+    }
+}
+
 /// `count` empty directories `dNNNNN` below `root`, each with its own time.
 #[cfg(debug_assertions)]
 fn timed_directories(t: &Tmp, root: &str, count: i64, first_time: i64) {

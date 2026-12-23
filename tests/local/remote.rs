@@ -3089,16 +3089,23 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
 #[test]
 fn a_small_plan_needs_no_tcp_workers() {
     // One worker receives what several would send.
-    for (pull, size, on_control) in [
-        (false, 32 << 10, true),
-        (false, 33 << 10, false),
-        (true, 64 << 10, true),
-        (true, 65 << 10, false),
+    for (pull, size, replaced, on_control) in [
+        (false, 32 << 10, false, true),
+        (false, 33 << 10, false, false),
+        (false, 8 << 10, true, true),
+        (false, 9 << 10, true, false),
+        (true, 64 << 10, false, true),
+        (true, 65 << 10, false, false),
     ] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         for i in 0..4 {
             write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
+            if replaced {
+                let there = t.path(&format!("dst/d{i}/file"));
+                write(&there, &prng(size, i + 4));
+                set_mtime(&there, 1_600_000_000);
+            }
         }
         let (src, dst) = if pull {
             ("127.0.0.1:", "")

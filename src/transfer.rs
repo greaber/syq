@@ -6733,7 +6733,13 @@ fn run_transfer(
                 .bytes_total
                 .load(Relaxed)
                 .saturating_add(anticipated.as_ref().map_or(0, |more| more.bytes));
-            planned > control_copy_bytes(opts.src_remote, true, false) || sched.outgrew_control()
+            let exceeds = |replaces| planned > control_copy_bytes(opts.src_remote, true, replaces);
+            exceeds(false)
+                || sched.outgrew_control()
+                || (exceeds(true) && {
+                    let jobs = sched.jobs.lock().unwrap();
+                    (0..jobs.len()).any(|idx| jobs.destination(idx).is_some())
+                })
         };
         if small_before_route
             && transport_setup.get().is_none()
