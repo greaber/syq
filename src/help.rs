@@ -191,10 +191,10 @@ Local moves need --into or --as. Preview with -nv.
   syq mv report.txt --as final.txt        → final.txt
   syq mv project --to nas --into backup
 
-On one local filesystem, syq renames each source if its
-destination is absent. Otherwise it copies first and
-removes sources only after the whole copy succeeds.
-By default, syq updates files whose contents differ.
+On one local filesystem, syq renames each source, and
+replaces existing files. To merge directories, or move
+elsewhere, it copies first and removes the sources only
+after that whole copy succeeds.
 
   -n, --dry-run      Preview. Remote setup may install syq.
   -v, --verbose      List paths.

@@ -1,5 +1,6 @@
 //! Record observations for startup inference and decisions for diagnosis.
 use super::*;
+use crate::history::Verdict;
 use serde_json::{json, Value};
 
 pub struct Trace {
@@ -61,6 +62,41 @@ impl Trace {
             }
             self.event("sequential_evidence", payload);
         }
+    }
+
+    /// The score of the active count from its first files, and what becomes of
+    /// the count. A score that is far too low says that storage changed, but not
+    /// how fast the count is.
+    pub(super) fn first_files(&mut self, policy: &Policy, score: &first_files::Delivered) {
+        let verdict = if !policy.keeps(score.rate) {
+            Verdict::GivenUp
+        } else if policy.came_down() {
+            Verdict::CameDown
+        } else {
+            Verdict::Stayed
+        };
+        self.score(policy.active(), score, !policy.doubts(score), verdict);
+    }
+
+    /// The same for the count before a larger start.
+    pub(super) fn first_files_before(&mut self, active: usize, score: &first_files::Delivered) {
+        self.score(active, score, true, Verdict::Stayed);
+    }
+
+    fn score(
+        &mut self,
+        active: usize,
+        score: &first_files::Delivered,
+        usable: bool,
+        verdict: Verdict,
+    ) {
+        self.observation += 1;
+        self.event(
+            "observation",
+            json!({"observation":self.observation,"active":active,"seconds":score.seconds,
+            "bytes":score.bytes,"files":score.files,"rate":score.rate,
+            "usable":usable,"verdict":verdict.name(),"disposition":"first_files"}),
+        );
     }
 
     // Keep the observed counters, elapsed time, policy and gate at the call site.
@@ -158,10 +194,11 @@ impl Trace {
             "hold"
         };
         self.waiting = None;
+        let observed = matches!(trigger, "sequential_evidence" | "first_files");
         let mut payload = json!({
             "reason":reason,"trigger":trigger,"score":score,
-            "ending_observation":(trigger == "sequential_evidence").then_some(self.observation),
-            "sample_ids":if trigger == "sequential_evidence" { Vec::new() } else {self.recent_samples.iter().copied().collect::<Vec<_>>()},
+            "ending_observation":observed.then_some(self.observation),
+            "sample_ids":if observed { Vec::new() } else {self.recent_samples.iter().copied().collect::<Vec<_>>()},
             "before":before,"after":snapshot(policy),
             "active":policy.active(),"requested":policy.n
         });
@@ -181,14 +218,28 @@ impl Trace {
         self.event("decision", payload);
     }
 
-    /// A decision about the current count that did not take a trial.
-    pub fn decision(&mut self, policy: &Policy, score: f64, reason: &str) {
-        self.waiting = None;
-        self.event(
-            "decision",
-            json!({"reason":reason,"score":score,"ending_observation":self.observation,
-            "after":snapshot(policy),"active":policy.active(),"requested":policy.n}),
-        );
+    /// `Policy::check_remembered`, with a record of what it decided.
+    pub(super) fn check_remembered(
+        &mut self,
+        policy: &mut Policy,
+        score: f64,
+        speed: history::Speed,
+    ) -> Option<f64> {
+        let rate = policy.check_remembered(score, speed);
+        if rate.is_none() {
+            let reason = if policy.n == policy.active() {
+                "remembered_count_doubted"
+            } else {
+                "remembered_count_dropped"
+            };
+            self.waiting = None;
+            self.event(
+                "decision",
+                json!({"reason":reason,"score":score,"ending_observation":self.observation,
+                "after":snapshot(policy),"active":policy.active(),"requested":policy.n}),
+            );
+        }
+        rate
     }
 
     pub fn refresh_baseline_with_congestion(
