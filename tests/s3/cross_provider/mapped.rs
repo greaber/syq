@@ -1077,6 +1077,27 @@ fn many(count: usize) -> String {
         .collect()
 }
 
+/// Entries are looked up ahead of the plan while earlier ones are copied, and
+/// both need the source's request slots. With more entries than the job queue
+/// holds, the plan waits for the workers. The lookups must not keep the slots
+/// that these need, or the copy never ends.
+#[test]
+fn lookups_ahead_of_a_long_mapping_leave_the_copy_its_request_slots() {
+    // More than the jobs the copy sizes itself from and those that queue.
+    const ENTRIES: usize = 2600;
+    let temp = crate::test_support::tempdir().unwrap();
+    let ends = Ends::new(Route::Server, temp.path(), FILES, &[]);
+    // A kind to check takes a lookup.
+    let mapping = many(ENTRIES).replace("\"size\":4", "\"kind\":\"file\"");
+    std::fs::write(temp.path().join("mapping.ndjson"), &mapping).unwrap();
+    let limit = "--performance-tuning=s3-requests=2";
+    let mut command = ends.copy(Some("mapping.ndjson"), &[limit]);
+    let output = command.env(WINDOW, "8").capture_output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(planned_as_it_read(&output), "{}", output_text(&output));
+    assert_eq!(ends.copied().len(), ENTRIES);
+}
+
 #[test]
 fn a_mapping_is_checked_before_anything_is_copied_as_far_as_it_can_be() {
     let temp = crate::test_support::tempdir().unwrap();

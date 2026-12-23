@@ -129,7 +129,8 @@
       "internal": [
         "results-fd",
         "any-kind",
-        "move-fd"
+        "move-fd",
+        "move-requests"
       ],
       "aliases": {
         "srcs": "src",

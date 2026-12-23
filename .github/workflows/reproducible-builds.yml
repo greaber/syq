@@ -38,9 +38,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target/syq-package-debug
-          key: cargo-source-crate-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-source-crate-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-source-crate-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            cargo-source-crate-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Install pinned tools without a cache
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
