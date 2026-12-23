@@ -1353,7 +1353,10 @@ impl Budget {
     /// Go on with the batch under another `ceiling`, and with up to `objects` in
     /// progress: it turned out to hold others than it began with.
     pub fn fit(&self, ceiling: usize, objects: usize) {
-        self.objects.store(objects.max(1), Relaxed);
+        if objects.max(1) != self.objects.swap(objects.max(1), Relaxed) {
+            // Admission looks again, also where the limit stays.
+            self.room.send_modify(|_| {});
+        }
         let mut state = self.state.lock().unwrap();
         let (now, before) = (Instant::now(), state.limit);
         let Some(control) = &mut state.control else {

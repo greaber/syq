@@ -34,8 +34,10 @@ pub(super) struct EarlyStart {
     pub claims: BTreeMap<String, bool>,
     pub excluded: u64,
     mix: Mix,
-    /// How many small objects the open files left room for.
-    room: usize,
+    /// Those moved in parts when the limits were fitted last.
+    divided: (usize, u64),
+    /// How many small objects the open files left room for, if for any.
+    room: Option<usize>,
 }
 
 /// Where [`EarlyStart`] sends them.
@@ -101,7 +103,8 @@ impl EarlyStart {
             claims: BTreeMap::new(),
             excluded: 0,
             mix: Mix::default(),
-            room: crate::s3::tuning::small_object_capacity(0).unwrap_or(256),
+            divided: Default::default(),
+            room: crate::s3::tuning::small_object_capacity(0).ok(),
         };
         let arriving = Arriving {
             jobs: planned,
@@ -178,13 +181,34 @@ impl EarlyStart {
         let largest = size > self.mix.largest;
         engine.count(&mut self.mix, size);
         if largest || self.mix.count.is_multiple_of(OFTEN) {
-            engine.go_on_with(&self.mix, self.room);
+            self.fit(engine);
         }
         engine.progress.files_total.fetch_add(1, Relaxed);
         engine.progress.bytes_total.fetch_add(size, Relaxed);
-        // It is closed only once the copy has ended, which says why.
-        let sent = self.jobs.try_send(planned);
-        sent.map_err(|_| anyhow::anyhow!("S3 copy cancelled"))
+        self.jobs.try_send(planned).map_err(|_| Ended.into())
+    }
+    fn fit(&mut self, engine: &Engine) {
+        let before = std::mem::replace(&mut self.divided, self.mix.divided);
+        engine.go_on_with(&self.mix, self.room, before != self.divided);
+    }
+}
+
+/// The copy has ended, so nothing more can be planned for it.
+#[derive(Debug)]
+struct Ended;
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the S3 copy has ended")
+    }
+}
+impl std::error::Error for Ended {}
+
+/// How a copy ended that was planned at the same time. Whichever of the two
+/// failed first says why.
+pub(super) fn ended(planning: Result<()>, copying: Result<()>) -> Result<()> {
+    match (planning, copying) {
+        (Err(planning), Err(copying)) if planning.is::<Ended>() => Err(copying),
+        (planning, copying) => planning.and(copying),
     }
 }
 
@@ -257,6 +281,8 @@ impl Engine {
         for job in plan.jobs {
             start.send(self, (job, service_times.next().flatten()))?;
         }
+        // However many the last page showed.
+        start.fit(self);
         self.progress.scan_done.store(true, Relaxed);
         Ok(())
     }

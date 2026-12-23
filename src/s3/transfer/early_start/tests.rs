@@ -1,5 +1,6 @@
 use super::*;
 use crate::s3::transfer::tests::engine;
+use futures_util::FutureExt as _;
 
 const MIB: u64 = 1 << 20;
 
@@ -52,8 +53,20 @@ fn limits_follow_what_is_listed() {
             "one large one is first",
             vec![mixed(1024, 10 << 30), page(1024)],
         ),
+        (
+            "the last page is short",
+            vec![mixed(1024, 100 * MIB), vec![100 * MIB; 999]],
+        ),
+        (
+            "the last page is short and tiny",
+            vec![page(9 * MIB), vec![1; 9999]],
+        ),
     ] {
-        for options in [&[][..], &["--resource-limits=s3-objects=100"]] {
+        for options in [
+            &[][..],
+            &["--resource-limits=s3-objects=100"],
+            &["--performance-tuning=s3-objects=100"],
+        ] {
             let known = download(options);
             let all = pages.concat();
             let planned = known.object_workers(all.iter().copied()).unwrap();
@@ -70,18 +83,28 @@ fn limits_follow_what_is_listed() {
             let first = arrived();
             assert_eq!(first, pages[0]);
             let workers = follows.object_workers(first.into_iter()).unwrap();
-            let requests = workers.requests.clone().unwrap();
+            let requests = follows.tuning.requests.clone();
             requests.set_limit(77);
             for size in pages[1..].concat() {
                 start.send(&follows, job(size)).unwrap();
             }
+            let plan = DownloadPlan {
+                start: Some(start),
+                ..DownloadPlan::default()
+            };
+            let rest = follows.plan_rest(std::future::ready(Ok(plan)));
+            rest.now_or_never().unwrap().unwrap();
 
             let capacity = |engine: &Engine| engine.tuning.request_capacity();
             assert_eq!(capacity(&follows), capacity(&known), "{case}");
             assert_eq!(requests.objects(), Some(planned.objects), "{case}");
             assert_eq!(requests.limit(), 77, "{case}");
             // More objects are not in progress than the lower of both limits.
-            assert_eq!(workers.limit(), planned.objects.min(2 * 77), "{case}");
+            let most = match workers.requests {
+                Some(_) => 2 * 77,
+                None => usize::MAX,
+            };
+            assert_eq!(workers.limit(), planned.objects.min(most), "{case}");
             let parts = |engine: &Engine| engine.tuning.object_parts();
             assert_eq!(parts(&follows), parts(&known), "{case}");
             assert_eq!(arrived().len(), all.len() - pages[0].len());
@@ -93,7 +116,6 @@ fn limits_follow_what_is_listed() {
 /// nothing that was planned early is lost, unless the source is an object.
 #[test]
 fn a_copy_begins_with_what_is_planned_once_its_source_is_confirmed() {
-    use futures_util::FutureExt as _;
     let engine = download(&[]);
     let sizes = |plan: &DownloadPlan| plan.jobs.iter().map(|job| job.size).collect::<Vec<_>>();
     for confirmed in [true, false] {
@@ -131,4 +153,26 @@ fn a_copy_begins_with_what_is_planned_once_its_source_is_confirmed() {
             assert_eq!(begun, expected, "{case}");
         }
     }
+}
+
+/// Whichever of the two sides fails first says why.
+#[test]
+fn a_copy_that_ends_first_says_why() {
+    let fails = |text: &'static str| Err(anyhow::anyhow!(text));
+    let text = |result: Result<()>| result.map_err(|error| error.to_string());
+    let late = || Err(Ended.into());
+    assert_eq!(text(ended(Ok(()), Ok(()))), Ok(()));
+    assert_eq!(text(ended(late(), fails("copy"))), Err("copy".into()));
+    assert_eq!(
+        text(ended(fails("list"), fails("copy"))),
+        Err("list".into())
+    );
+    assert_eq!(text(ended(Ok(()), fails("copy"))), Err("copy".into()));
+    assert!(ended(late(), Ok(())).is_err());
+
+    // The plan learns that by its next object.
+    let engine = download(&[]);
+    let (mut start, arriving) = EarlyStart::new();
+    drop(arriving);
+    assert!(start.send(&engine, job(1)).unwrap_err().is::<Ended>());
 }

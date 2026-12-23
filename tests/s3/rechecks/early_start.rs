@@ -246,6 +246,29 @@ fn a_directory_is_never_more_open_than_its_marker_on_a_later_page() {
     store.holds("out", &["d/a", "d/b", "d/c", "d/p/f", "d/p/g", "d/p/h"]);
 }
 
+/// A marker can still come after what is in its directory: from a store that only
+/// sorts within a page, or if its name ends in more than one slash. Then its
+/// directory gets what the marker asks for as well, and is private from then on.
+#[test]
+fn a_marker_that_comes_late_still_counts() {
+    for (order, page) in [
+        (&["d/a", "d/p/f", "d/p/", "d/z"][..], 2),
+        (&["d/p/!f", "d/p//", "d/p/g"], 1),
+    ] {
+        let store = listed(order, page);
+        let marker = order.iter().find(|key| key.ends_with('/')).unwrap();
+        store.put(marker, b"", &PRIVATE);
+        *store.state.order.lock().unwrap() = order.to_vec();
+        store.hold(read);
+        store.cp(&["--from", "s3://bucket", "d", "--as", "out"]);
+        let found = std::fs::metadata(store.path("out/p")).unwrap();
+        assert_eq!(found.mode() & 0o777, 0o700, "{order:?}");
+        assert_eq!(found.mtime(), 1_700_000_000, "{order:?}");
+        let files = order.iter().filter(|key| !key.ends_with('/'));
+        store.holds("out", &files.copied().collect::<Vec<_>>());
+    }
+}
+
 /// Where a store lists in another order than bytes, a marker could come after
 /// what is in its directory. Then the copy waits for the whole listing.
 #[test]
@@ -286,6 +309,53 @@ fn a_listing_that_starts_over_copies_nothing_twice() {
     store.holds("out", &copied);
     let said = store.said.lock().unwrap().clone();
     assert!(said.contains("3,191"), "{said}");
+}
+
+/// So does a listing of several directories at once, those included that began
+/// before the first object was copied.
+#[test]
+fn a_request_limit_holds_for_listings_of_directories_beside_copies() {
+    let directories = (0..40).flat_map(|d| (0..80).map(move |f| format!("d/e{d:02}/{f:02}")));
+    let keys: Vec<_> = directories.collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let store = listed(&keys, 0);
+    store.state.slow.store(10, Ordering::Relaxed);
+    // The first few of each directory.
+    let some = "--where=src.path glob '**/0[0-7]'";
+    let limit = "--resource-limits=s3-requests=4";
+    let counts = store.cp(&["--from", "s3://bucket", "d", some, limit, "--as", "out"]);
+    assert_eq!(asked(&counts, "GET"), 40 * 8);
+    let log = store.log();
+    let apart = |entry: &&String| entry.starts_with("LIST d/e");
+    assert!(log.iter().filter(apart).count() > 3, "not by directory");
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 4);
+}
+
+/// A copy that knows its directories from an earlier one begins before it has
+/// listed them all, too.
+#[test]
+fn a_download_that_knows_its_directories_begins_before_they_are_listed() {
+    let directories = (0..3).flat_map(|d| (0..700).map(move |f| format!("d/e{d}/{f:03}")));
+    let keys: Vec<_> = directories.collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let store = listed(&keys, 500);
+    let some = "--where=src.path glob '**/[0-6]00'";
+    let copy = |out| store.cp(&["--from", "s3://bucket", "d", some, "--as", out]);
+    copy("one");
+    // The first page of each directory shows five of these.
+    store.hold(|state, _| {
+        let log = state.log.lock().unwrap();
+        log.iter().filter(|entry| entry.starts_with("GET")).count() >= 5
+    });
+    assert_eq!(asked(&copy("two"), "GET"), 21);
+    let log = store.log();
+    assert!(log[..3].contains(&"LIST d/".to_owned()), "{log:?}");
+    let copied: Vec<_> = keys
+        .iter()
+        .filter(|key| key.ends_with("00"))
+        .copied()
+        .collect();
+    store.holds("two", &copied);
 }
 
 /// Pages after the first count against a limit that the user sets.

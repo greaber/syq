@@ -38,6 +38,8 @@ struct State {
     most: AtomicUsize,
     /// List keys in the opposite of byte order.
     reversed: bool,
+    /// List these keys first, in this order.
+    order: Mutex<Vec<&'static str>>,
     /// Milliseconds before an answer to a question.
     slow: AtomicUsize,
     /// Refuse a listing that starts after a key.
@@ -265,6 +267,11 @@ fn respond(
             } else {
                 keys.retain(|key| **key > after);
             }
+            let order = state.order.lock().unwrap().clone();
+            keys.sort_by_key(|key| {
+                let at = order.iter().position(|first| first == key);
+                at.unwrap_or(order.len())
+            });
             let from: usize = text("continuation-token").parse().unwrap_or(0);
             after.clear();
             let page = keys.iter().skip(from).take(most);
@@ -384,6 +391,7 @@ impl Store {
             active: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             reversed,
+            order: Mutex::default(),
             slow: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),

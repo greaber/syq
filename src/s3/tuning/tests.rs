@@ -224,6 +224,13 @@ async fn a_batch_goes_on_from_what_it_measured_under_another_ceiling() {
     budget.fit(512, 64);
     assert_eq!((budget.limit(), budget.capacity()), (256, 512));
     drop((requests, last));
+    // Admission hears of room for more objects also where the limit stays.
+    let mut room = budget.subscribe();
+    room.mark_unchanged();
+    budget.fit(512, 64);
+    assert!(!room.has_changed().unwrap());
+    budget.fit(512, 65);
+    assert!(room.has_changed().unwrap());
     // The next batch begins afresh.
     budget.configure(32, 128, false);
     assert_eq!((budget.limit(), budget.objects()), (32, None));

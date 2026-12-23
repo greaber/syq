@@ -212,7 +212,7 @@ pub(super) struct Mix {
     /// The requests that move data, at least one for each object.
     requests: u64,
     /// Objects moved in several parts, and the bytes they hold.
-    divided: (usize, u64),
+    pub divided: (usize, u64),
 }
 
 impl Mix {
@@ -550,24 +550,31 @@ impl Engine {
     /// Fit the limits of a download that has begun to the objects it is known to
     /// hold by now, as if it had begun with all of them. Only the requests in
     /// flight go on from what has been measured. The open files left `room` for
-    /// so many small objects when it began.
-    pub(super) fn go_on_with(&self, mix: &Mix, room: usize) {
+    /// so many small objects when it began, if for any. `divided` tells whether
+    /// more of them are moved in parts than when this was called last.
+    pub(super) fn go_on_with(&self, mix: &Mix, room: Option<usize>, divided: bool) {
         let single = self.single_requests(mix.largest);
-        let capacity = if single && mix.largest < 1024 * 1024 {
-            room.min(tuning::small_object_room(mix.largest))
-        } else {
-            256
+        let capacity = match room {
+            Some(room) if single && mix.largest < 1024 * 1024 => {
+                room.min(tuning::small_object_room(mix.largest))
+            }
+            _ => 256,
         };
         let objects = if single {
             capacity
         } else {
-            let more_objects = self.more_objects(mix) && room >= PARTS_IN_PROGRESS;
-            self.objects_in_parts(mix, more_objects)
+            let roomy = room.is_some_and(|room| room >= PARTS_IN_PROGRESS);
+            self.objects_in_parts(mix, self.more_objects(mix) && roomy)
         };
-        let objects = objects.min(self.object_limit().unwrap_or(usize::MAX));
+        let options = self.args.transfer.tuning_options;
+        let fixed = options.and_then(|options| options.s3_object_workers);
+        let most = self.object_limit().unwrap_or(usize::MAX);
+        let objects = fixed.unwrap_or(objects).min(most);
         self.tuning.requests.fit(capacity, objects);
-        self.tuning.usual_parts();
-        self.divide(mix, objects);
+        if divided {
+            self.tuning.usual_parts();
+            self.divide(mix, objects);
+        }
     }
 
     /// Wait for a turn to read a whole file, as an upload does that needs its

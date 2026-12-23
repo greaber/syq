@@ -107,14 +107,18 @@ struct Directories {
     /// private until then.
     markers: RwLock<HashSet<Vec<u8>>>,
     /// Marker directories this download created, recorded before creating
-    /// them so a marker job never mistakes one for an existing directory.
+    /// them so a marker job never mistakes one for an existing directory. Lock
+    /// before `markers`.
     created: std::sync::Mutex<HashSet<Vec<u8>>>,
+    /// The others it created, where markers can still turn up.
+    unmarked: Option<std::sync::Mutex<HashSet<Vec<u8>>>>,
     /// The markers that have been copied, or left out on purpose.
     settled: std::sync::Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Directories {
-    fn new(plan: &[Download], args: &Args, report: bool) -> Result<Self> {
+    /// For a `whole` plan, or for one of which more is to come (`expect`).
+    fn new(plan: &[Download], whole: bool, args: &Args, report: bool) -> Result<Self> {
         let directories = Self {
             original_times: Default::default(),
             reports_times: report && !args.dry_run,
@@ -122,17 +126,21 @@ impl Directories {
             metadata: Mutex::new(Vec::new()),
             markers: Default::default(),
             created: Default::default(),
+            unmarked: (!whole).then(Default::default),
             settled: Default::default(),
         };
-        plan.iter()
-            .try_for_each(|job| directories.expect(job, args))?;
+        for job in plan {
+            directories.expect(job, args)?;
+        }
         Ok(directories)
     }
 
-    /// Note a planned `job`, before anything is copied into its directory.
-    fn expect(&self, job: &Download, args: &Args) -> Result<()> {
+    /// Note a planned `job`, before anything that is planned later is copied.
+    /// Returns the directory of a marker if this download has created it without
+    /// knowing of the marker. That is new to its marker like others.
+    fn expect(&self, job: &Download, args: &Args) -> Result<Option<RelativePath>> {
         if job.kind != ObjectKind::Dir {
-            return Ok(());
+            return Ok(None);
         }
         if self.reports_times
             && (args.copy_policy.copy_mtime_metadata
@@ -141,9 +149,30 @@ impl Directories {
             let mut times = self.original_times.write().unwrap();
             times.entry(job.path.as_bytes().to_vec()).or_default();
         }
-        if !job.path.is_empty() {
-            let key = directory_key(&RelativePath::new(job.path.as_bytes())?);
-            self.markers.write().unwrap().insert(key);
+        if job.path.is_empty() {
+            return Ok(None);
+        }
+        let path = RelativePath::new(job.path.as_bytes())?;
+        let key = directory_key(&path);
+        let mut created = self.created.lock().unwrap();
+        self.markers.write().unwrap().insert(key.clone());
+        let unmarked = self.unmarked.as_ref();
+        let late = unmarked.is_some_and(|unmarked| unmarked.lock().unwrap().remove(&key));
+        if late {
+            created.insert(key);
+        }
+        Ok(late.then_some(path))
+    }
+
+    /// [`Self::expect`] a job that turns up while others are copied. If it is a
+    /// marker that comes after what is in its directory, that is private from
+    /// here on.
+    fn meet(&self, root: &Root, job: &Download, args: &Args) -> Result<()> {
+        if let Some(late) = self.expect(job, args)? {
+            // It may be about to be created. It gets its own mode in the end.
+            if let Ok(directory) = root.open_directory(&late) {
+                crate::fsops::set_mode_handle(&directory, 0o700)?;
+            }
         }
         Ok(())
     }
@@ -201,11 +230,15 @@ impl Directories {
 
     /// The creation mode for a missing directory at `path`.
     fn creation_mode(&self, path: &[u8]) -> u32 {
-        if !self.has_marker(path) {
-            return 0o777;
+        let mut created = self.created.lock().unwrap();
+        if self.has_marker(path) {
+            created.insert(path.to_vec());
+            return 0o700;
         }
-        self.created.lock().unwrap().insert(path.to_vec());
-        0o700
+        if let Some(unmarked) = &self.unmarked {
+            unmarked.lock().unwrap().insert(path.to_vec());
+        }
+        0o777
     }
 
     fn created(&self, path: &[u8]) -> bool {
@@ -1028,7 +1061,7 @@ impl Engine {
                 .store(plan.iter().map(|s| s.size).sum(), Relaxed);
             self.progress.scan_done.store(whole, Relaxed);
             let report = !self.args.quiet || self.progress.results_writer().is_some();
-            let directories = Arc::new(Directories::new(&plan, &self.args, report)?);
+            let directories = Arc::new(Directories::new(&plan, whole, &self.args, report)?);
             let overlaps = self.copies_during_lookups();
             if self.authorization.is_some() {
                 // Each object is looked up first, and shows its time itself.
@@ -1081,11 +1114,11 @@ impl Engine {
                     // needs no lock shared by the running file transfers.
                     let prepared = self
                         .check_cancelled()
-                        .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)))
                         .and_then(|()| match whole {
                             true => Ok(()),
-                            false => dirs.expect(&job, &engine.args),
-                        });
+                            false => dirs.meet(&dst.root, &job, &engine.args),
+                        })
+                        .and_then(|()| directory_access.prepare(&dst, std::slice::from_ref(&job)));
                     async move {
                         engine.check_cancelled()?;
                         let result = match prepared {
@@ -1176,7 +1209,7 @@ impl Engine {
                     let copying =
                         super::admission::parallel_stream(arriving.jobs, first, workers, copy);
                     let (planning, copying) = tokio::join!(planning, copying);
-                    planning.and(copying)?;
+                    early_start::ended(planning, copying)?;
                 } else {
                     parallel(plan, workers, |job| copy(timed(job))).await?;
                 }
