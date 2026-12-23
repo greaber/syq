@@ -147,7 +147,6 @@ pub(crate) fn leases_trusted_on(file: &File) -> bool {
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use stages::new_scope as new_stage_scope;
-pub(crate) use stages::MAX_HELD as MAX_HELD_STAGES;
 
 /// Let go of what the copy `scope` holds in this process when its control
 /// ends: the files it is writing, and the files it created that hard links
@@ -2400,8 +2399,8 @@ impl FsOps {
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::TrySnapshot { .. }
-                | Request::TrySnapshotAhead { .. }
-                | Request::PublishSnapshot { .. }
+                | Request::TrySnapshots { .. }
+                | Request::PublishSnapshots(_)
                 | Request::WriteRange { .. }
                 | Request::WriteSparseRange { .. }
                 | Request::Finalize { .. }
@@ -2751,8 +2750,6 @@ impl FsOps {
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
             | Request::TrySnapshot { path, .. }
-            | Request::TrySnapshotAhead { path, .. }
-            | Request::PublishSnapshot { path, .. }
             | Request::SeedBasis { path, .. }
             | Request::StageBasis { path, .. }
             | Request::ReuseComparedRange { path, .. }
@@ -2786,6 +2783,16 @@ impl FsOps {
             Request::HashExistingBatch { files, .. } => {
                 for file in files {
                     map(&mut file.path)?;
+                }
+            }
+            Request::TrySnapshots { files, .. } => {
+                for file in files {
+                    map(&mut file.path)?;
+                }
+            }
+            Request::PublishSnapshots(links) => {
+                for link in links {
+                    map(&mut link.path)?;
                 }
             }
             Request::PutSmallBatch(puts) => {

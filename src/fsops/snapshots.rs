@@ -1,8 +1,9 @@
 //! Optional bases on the receiving machine. Only the local child process's
 //! command line can register a snapshot root. Requests carry destination names.
 use super::*;
+use crate::proto::MAX_HELD_SNAPSHOTS;
 use clap::Parser;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Default, Parser)]
 pub(crate) struct Options {
@@ -131,7 +132,38 @@ pub(crate) fn configure(argv: &[OsString]) -> Result<()> {
         .map_err(|_| anyhow!("snapshot directories already configured"))
 }
 
+/// Candidates that the connections of this receiver hold open beyond the
+/// `FD_CACHE_MAX` that each may keep in place of its other cached files.
+static EXTRA_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// One of `EXTRA_HELD`.
+struct ExtraHeld;
+
+impl ExtraHeld {
+    /// `Descriptors::workers` leaves these descriptors out of its estimate.
+    /// Hold none unless the limit is well above what the workers and stages
+    /// of an ordinary copy can use, and then only a small share of it.
+    fn take() -> Option<Self> {
+        static LIMIT: OnceLock<usize> = OnceLock::new();
+        let limit = *LIMIT.get_or_init(|| {
+            let descriptors = nofile_limits().map_or(0, |limits| limits.rlim_cur);
+            usize::try_from(descriptors.saturating_sub(4096) / 8).unwrap_or(usize::MAX)
+        });
+        EXTRA_HELD
+            .fetch_update(Relaxed, Relaxed, |held| (held < limit).then_some(held + 1))
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ExtraHeld {
+    fn drop(&mut self) {
+        EXTRA_HELD.fetch_sub(1, Relaxed);
+    }
+}
+
 pub(super) struct PendingLink {
+    _extra: Option<ExtraHeld>,
     root: &'static Root,
     /// The donor's path in `root`, which macOS links by name.
     donor: RelativePath,
@@ -150,6 +182,20 @@ impl PendingLink {
         self.target.root.identity() == target.root.identity()
             && self.target.relative == target.relative
     }
+}
+
+/// Whether other workers may be linking other names of a snapshot file.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// They may not: the worker looks up and links one file at a time.
+    Alone,
+    /// Tell the worker the identity of a file with this many links or more,
+    /// to reserve it.
+    Discover(u64),
+    /// The worker holds this file reserved.
+    Reserved((u64, u64)),
+    /// It did, but the contents were not the source's. Go on to the next.
+    Rejected((u64, u64)),
 }
 
 /// What a same-name snapshot file offers.
@@ -171,7 +217,7 @@ impl FsOps {
         &mut self,
         path: &[u8],
         remove_partials: bool,
-    ) -> Result<Response> {
+    ) -> Result<SnapshotReply> {
         let target = self.destination_mutation_target(path)?;
         let index = self
             .snapshot_links
@@ -182,7 +228,7 @@ impl FsOps {
         // Whatever stops the link, the file is copied instead.
         let unused = |raised: u8| {
             notice(pending.passed_over | raised);
-            Ok(Response::Snapshot(SnapshotReply::Unused))
+            Ok(SnapshotReply::Unused { partials: false })
         };
         // The source was rechecked while we kept this exact candidate open.
         // Fall back to copying if the candidate changed during that round trip.
@@ -203,11 +249,11 @@ impl FsOps {
         let Err(error) = linked else {
             let partials_remain =
                 remove_partials && self.remove_earlier_partials(&target) == Some(true);
-            return Ok(Response::Snapshot(SnapshotReply::Linked {
+            return Ok(SnapshotReply::Linked {
                 dev: identity.0,
                 ino: identity.1,
                 partials_remain,
-            }));
+            });
         };
         let cause = error
             .chain()
@@ -233,35 +279,50 @@ impl FsOps {
         Err(error)
     }
 
+    /// Find a snapshot file to link for `path`. With `ahead`, the lookup of
+    /// one file among others, keep it open next to theirs.
     pub(super) fn try_snapshot(
         &mut self,
         path: &[u8],
         plan: &SnapshotPlan,
-        ahead: bool,
-        reserved: Option<(u64, u64)>,
-    ) -> Result<Response> {
+        ahead: Option<&SnapshotLookup>,
+    ) -> Result<SnapshotReply> {
         let snapshots = SNAPSHOTS
             .get()
             .context("snapshot lookup requires a configured local receiver")?;
         let target = self.destination_mutation_target(path)?;
-        if ahead {
-            // A miss can overlap its read with other misses only if there is
-            // nothing to resume or clean up. An unknown scan proves nothing.
-            if self.descriptor_session.partials.contains(&target) != Some(false)
-                || self.snapshot_links.len() >= FD_CACHE_MAX
+        let mut extra = None;
+        let mut partials = false;
+        if ahead.is_some() {
+            // An unknown scan does not show that there are none.
+            partials = self.descriptor_session.partials.contains(&target) != Some(false);
+            let held = self.snapshot_links.len();
+            if held >= MAX_HELD_SNAPSHOTS
                 || self.snapshot_links.iter().any(|link| link.targets(&target))
             {
-                return Ok(Response::Snapshot(SnapshotReply::TryAlone));
+                return Ok(SnapshotReply::Full);
             }
-            // Charge the held files to this connection's existing descriptor
-            // cache. No range reads or writes interleave with a group.
-            self.make_cache_room();
+            if held < FD_CACHE_MAX {
+                // Charge the held files to this connection's existing
+                // descriptor cache. No range reads or writes interleave with
+                // a group.
+                self.make_cache_room();
+            } else {
+                extra = ExtraHeld::take();
+                if extra.is_none() {
+                    return Ok(SnapshotReply::Full);
+                }
+            }
         }
         let lookup = snapshot_path(snapshots, &target, &plan.lookup);
-        // With overlapping snapshot roots even a single name can be
-        // reached by two different relative paths.
-        let reserve_from_nlink =
-            (ahead && reserved.is_none()).then_some(if snapshots.roots.len() > 1 { 1 } else { 2 });
+        let ruled_out = ahead.map_or(&[][..], |lookup| &lookup.ruled_out);
+        let mut turn = match ahead.map(|lookup| lookup.reserved) {
+            Some(Some(identity)) => Turn::Reserved(identity),
+            // With overlapping snapshot roots even a single name can be
+            // reached by two different relative paths.
+            Some(None) => Turn::Discover(if snapshots.roots.len() > 1 { 1 } else { 2 }),
+            None => Turn::Alone,
+        };
         // Notices for directories passed over, raised only if no later one
         // gives the link.
         let mut passed_over = 0;
@@ -269,6 +330,14 @@ impl FsOps {
             let Some(mut file) = open_donor(root, &lookup) else {
                 continue;
             };
+            // Directories often hold the same file.
+            if !ruled_out.is_empty()
+                && file
+                    .metadata()
+                    .is_ok_and(|m| ruled_out.contains(&(m.dev(), m.ino())))
+            {
+                continue;
+            }
             if self.owned.is_none() {
                 match self.match_snapshot(
                     root,
@@ -276,20 +345,14 @@ impl FsOps {
                     &mut file,
                     plan,
                     &mut passed_over,
-                    reserve_from_nlink,
+                    &mut turn,
                 ) {
                     Ok(Some(Candidate::Shared(key))) => {
-                        return Ok(Response::Snapshot(SnapshotReply::Shared(key)));
+                        return Ok(SnapshotReply::Shared(key));
                     }
                     Ok(Some(Candidate::Link(checked))) => {
-                        let key = (checked.dev, checked.ino);
-                        if reserved.is_some_and(|expected| key != expected) {
-                            // The old name changed while waiting for a peer.
-                            // Do not link the replacement.
-                            notice(passed_over);
-                            return Ok(Response::Snapshot(SnapshotReply::Unused));
-                        }
                         self.snapshot_links.push(PendingLink {
+                            _extra: extra,
                             root,
                             donor: lookup,
                             file,
@@ -303,18 +366,18 @@ impl FsOps {
                                 .is_some_and(|m| m.atime.is_some()),
                             passed_over,
                         });
-                        return Ok(Response::Snapshot(SnapshotReply::Ready));
+                        return Ok(SnapshotReply::Ready { partials });
                     }
                     // Asked again with the hash, the lookup raises them again.
                     Ok(Some(Candidate::NeedsHash)) => {
-                        return Ok(Response::Snapshot(SnapshotReply::NeedsHash));
+                        return Ok(SnapshotReply::NeedsHash);
                     }
                     Ok(None) | Err(_) => {}
                 }
             }
         }
         notice(passed_over);
-        Ok(Response::Snapshot(SnapshotReply::Unused))
+        Ok(SnapshotReply::Unused { partials })
     }
 
     fn match_snapshot(
@@ -324,7 +387,7 @@ impl FsOps {
         file: &mut File,
         plan: &SnapshotPlan,
         passed_over: &mut u8,
-        reserve_from_nlink: Option<u64>,
+        turn: &mut Turn,
     ) -> Result<Option<Candidate>> {
         let metadata = file.metadata()?;
         let before = root_metadata_from_std(&metadata)?;
@@ -374,20 +437,40 @@ impl FsOps {
         {
             return Ok(None);
         }
-        if plan.hash_required {
-            let Some(hash) = &plan.hash else {
-                return Ok(Some(Candidate::NeedsHash));
-            };
+        if plan.hash_required && plan.hash.is_none() {
+            return Ok(Some(Candidate::NeedsHash));
+        }
+        let identity = (before.dev, before.ino);
+        match *turn {
+            // This is only discovery: a peer may already have linked the
+            // file while we inspected its metadata. Repeat the entire
+            // lookup under the reservation before holding a donor, and
+            // read the contents only then.
+            Turn::Discover(links) if before.nlink >= links => {
+                return Ok(Some(Candidate::Shared(identity)));
+            }
+            Turn::Rejected(rejected) if rejected != identity => {
+                return Ok(Some(Candidate::Shared(identity)));
+            }
+            Turn::Rejected(_) => return Ok(None),
+            // The name changed since. Never link another file in place of
+            // the reserved one.
+            Turn::Reserved(reserved) if reserved != identity => return Ok(None),
+            _ => {}
+        }
+        if let (true, Some(hash)) = (plan.hash_required, &plan.hash) {
+            #[cfg(debug_assertions)]
+            record_test_event(
+                "SYQ_TEST_SNAPSHOT_READS",
+                format_args!("{}", String::from_utf8_lossy(target.relative.as_bytes())),
+            )?;
             crate::inode_metadata::prepare_read(file, self.inode_preservation.open_noatime);
             if hash.verify_reader(file).is_err() {
+                if let Turn::Reserved(_) = *turn {
+                    *turn = Turn::Rejected(identity);
+                }
                 return Ok(None);
             }
-        }
-        // A peer may already have linked the same inode while we inspected
-        // its metadata. This is only discovery. Repeat the entire lookup and
-        // both metadata checks under the reservation before holding a donor.
-        if reserve_from_nlink.is_some_and(|minimum| before.nlink >= minimum) {
-            return Ok(Some(Candidate::Shared((before.dev, before.ino))));
         }
         let after = root_metadata_from_std(&file.metadata()?)?;
         if !before.same_except_access_time(after)
