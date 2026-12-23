@@ -4827,6 +4827,24 @@ fn local_candidate() -> TcpCandidate {
     }
 }
 
+#[test]
+fn route_probes_tell_who_accepts_from_who_refuses() {
+    let wait = std::time::Duration::from_secs(20);
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        let Ok(listener) = std::net::TcpListener::bind(address) else {
+            continue; // Without IPv6.
+        };
+        let address = listener.local_addr().unwrap();
+        for again in [false, true] {
+            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Accepted);
+        }
+        drop(listener);
+        for again in [false, true] {
+            assert_eq!(probe_address(address, wait, again), ProbeAnswer::Failed);
+        }
+    }
+}
+
 /// The system sends what was dropped again only after a second.
 #[cfg(target_os = "linux")]
 #[test]
@@ -4853,8 +4871,8 @@ fn route_probes_ask_again_when_a_packet_was_lost() {
     makes_room.join().unwrap();
 }
 
-/// Probes give up on such an address after their bound, not the old fixed
-/// second.
+/// Probes give up on an address that never answers after their bound, not the
+/// old fixed second.
 #[cfg(target_os = "linux")]
 #[test]
 fn route_probes_give_up_on_a_silent_address_after_their_bound() {

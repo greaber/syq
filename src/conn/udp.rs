@@ -486,7 +486,7 @@ mod tests {
                 })
                 .collect();
             let wait = Duration::from_millis(500);
-            probe_candidates(candidates, self.port, wait, Some(listener)).unwrap()
+            probe_candidates(candidates, self.port, wait, true, Some(listener)).unwrap()
         }
     }
 

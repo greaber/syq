@@ -4070,6 +4070,8 @@ impl RemoteSpec {
         };
         let usual_wait = self.route_probe_wait(Some(round_trip));
         let wait = blocked.wait(Some(round_trip), usual_wait);
+        // A shorter wait has no time for that.
+        let again = wait == usual_wait;
         let spec = self.clone();
         let (looking, over) = std::sync::mpsc::channel::<()>();
         let abandoned = std::sync::Arc::new(AtomicBool::new(false));
@@ -4094,7 +4096,7 @@ impl RemoteSpec {
                     "route probe",
                 )?;
                 let result =
-                    candidates.and_then(|candidates| probe_candidates(candidates, port, wait, udp));
+                    candidates.and_then(|found| probe_candidates(found, port, wait, again, udp));
                 diagnostics.lock().unwrap().tcp_probe_time =
                     Some((start, std::time::Instant::now()));
                 result
@@ -4130,7 +4132,7 @@ impl RemoteSpec {
         port: u16,
         wait: std::time::Duration,
     ) -> Result<ProbedRoutes> {
-        probe_candidates(self.route_candidates(advertised)?, port, wait, None)
+        probe_candidates(self.route_candidates(advertised)?, port, wait, true, None)
     }
 
     /// The addresses to probe, best first.
@@ -4607,12 +4609,14 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
 
-/// Whether each of these addresses answers on `port` within `wait`, and which
-/// ones answer over UDP as well if there is a listener.
+/// Whether each of these addresses answers on `port` within `wait`, if it is
+/// asked `again` when no answer comes (`probe_address`), and which ones answer
+/// over UDP as well if there is a listener.
 fn probe_candidates(
     mut candidates: Vec<TcpCandidate>,
     port: u16,
     wait: std::time::Duration,
+    again: bool,
     udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
@@ -4620,7 +4624,7 @@ fn probe_candidates(
         let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
         Some((listener, probes))
     });
-    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait)?;
+    let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again)?;
     let udp = udp.and_then(|(listener, probes)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
@@ -4657,7 +4661,7 @@ fn await_late_answer(
         let _ = std::thread::Builder::new()
             .name("syq-late-answer".into())
             .spawn(move || {
-                let answers = probe_candidates(vec![candidate], port, usual, None);
+                let answers = probe_candidates(vec![candidate], port, usual, true, None);
                 if answers.is_ok_and(|found| found.candidates[0].reachable == Some(true)) {
                     blocked.answered();
                 }
@@ -4746,8 +4750,8 @@ enum ProbeAnswer {
 
 /// Whether `address` accepts a connection within `wait`. The system sends a lost
 /// packet again only after a second, which is longer than probes wait. So they
-/// ask again themselves once an answer is overdue, and then once more.
-fn probe_address(address: SocketAddr, wait: std::time::Duration) -> ProbeAnswer {
+/// ask `again` themselves once an answer is overdue, and then once more.
+fn probe_address(address: SocketAddr, wait: std::time::Duration, again: bool) -> ProbeAnswer {
     use socket2::{Domain, Protocol, Socket, Type};
     let ask = || -> std::io::Result<Socket> {
         let domain = Domain::for_address(address);
@@ -4762,7 +4766,9 @@ fn probe_address(address: SocketAddr, wait: std::time::Duration) -> ProbeAnswer 
     };
     let begun = std::time::Instant::now();
     let mut asked = Vec::new();
-    for until in [wait.mul_f64(0.4), wait.mul_f64(0.7), wait] {
+    let parts: &[f64] = if again { &[0.4, 0.7, 1.0] } else { &[1.0] };
+    for part in parts {
+        let until = wait.mul_f64(*part);
         if !asked.is_empty() && begun.elapsed() >= until {
             // A busy machine can hold this up. It is too late for more.
             continue;
@@ -4793,9 +4799,9 @@ fn probe_address(address: SocketAddr, wait: std::time::Duration) -> ProbeAnswer 
             let mut accepted = false;
             let mut states = waiting.iter();
             asked.retain(|socket| {
-                let answered = states.next().is_some_and(|state| state.revents != 0);
-                accepted |= answered && matches!(socket.take_error(), Ok(None));
-                !answered
+                let events = states.next().map_or(0, |state| state.revents);
+                accepted |= events == libc::POLLOUT && matches!(socket.take_error(), Ok(None));
+                events == 0
             });
             if accepted {
                 return ProbeAnswer::Accepted;
@@ -4837,7 +4843,7 @@ fn probe_reachable_with(
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
     let resolved = resolve_candidates(candidates, port, wait, resolve)?;
-    Ok(probe_resolved(candidates, &resolved, wait)?.0)
+    Ok(probe_resolved(candidates, &resolved, wait, true)?.0)
 }
 
 /// The socket addresses of each candidate, looking names up with `resolve`.
@@ -4900,6 +4906,7 @@ fn probe_resolved(
     candidates: &mut [TcpCandidate],
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
+    again: bool,
 ) -> Result<(bool, Vec<SocketAddr>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
@@ -4930,7 +4937,7 @@ fn probe_resolved(
         let accepted = accepted.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let answer = probe_address(addr, wait);
+                let answer = probe_address(addr, wait, again);
                 if answer == ProbeAnswer::Accepted {
                     accepted.lock().unwrap().push(addr);
                 }
