@@ -4356,7 +4356,6 @@ impl Engine {
                             )
                             .await?;
                         output.flush().await?;
-                        output.write_back(offset, length);
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
                     let result = if parallel {
