@@ -1844,6 +1844,15 @@ fn replace_other(
 /// decides, even when nobody waits for the answer any more, so giving up
 /// sooner could leave nothing receiving. `endpoint` is its server.
 fn stop_when_idle(control: &Path, endpoint: &str) -> Result<bool> {
+    stop_when_idle_with_timeout(control, endpoint, STOP_TIMEOUT, SLOW_ANSWER_NOTE)
+}
+
+fn stop_when_idle_with_timeout(
+    control: &Path,
+    endpoint: &str,
+    timeout: Duration,
+    slow_answer_note: Duration,
+) -> Result<bool> {
     let request = LocalRequest {
         version: VERSION,
         stop: false,
@@ -1856,11 +1865,11 @@ fn stop_when_idle(control: &Path, endpoint: &str) -> Result<bool> {
         // Only the owner of the socket is checked, as in `send`.
         let mut socket = crate::service::connect(
             &suffixed(control, SOCKET),
-            STOP_TIMEOUT - SLOW_ANSWER_NOTE,
+            timeout.saturating_sub(slow_answer_note),
             false,
         )?;
         crate::destination::write_message(&mut socket, &request)?;
-        if !crate::sys::readable_within(socket.as_raw_fd(), SLOW_ANSWER_NOTE) {
+        if !crate::sys::readable_within(socket.as_raw_fd(), slow_answer_note) {
             crate::output::diagnostic!(
                 "syq: waiting for the old receiving service through {endpoint} to answer whether it is idle"
             );
@@ -4088,7 +4097,16 @@ mod tests {
             // Hold the connection, unanswered, past the client's timeout.
             let _ = client.read(&mut [0; 1]);
         });
-        let error = format!("{:#}", stop_when_idle(&control, "example").unwrap_err());
+        let error = format!(
+            "{:#}",
+            stop_when_idle_with_timeout(
+                &control,
+                "example",
+                Duration::from_millis(100),
+                Duration::from_millis(20),
+            )
+            .unwrap_err()
+        );
         service.join().unwrap();
         assert!(
             error.starts_with(&format!(

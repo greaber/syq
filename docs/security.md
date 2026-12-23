@@ -42,11 +42,12 @@ In particular:
 - **A directory becomes a symlink during copying.** Syq either continues
   through the directory it already opened or refuses to traverse the link. It
   does not write into the link's target.
-- **A new destination is swapped.** When a local copy, or one over your own SSH
-  login, creates the directory that `--into` names, it checks who owns the one
-  it then opens. If that is another account, the copy stops. On a network drive
-  syq knows only the owner that the drive shows, and goes on if that does not
-  settle it.
+- **A new destination is swapped.** When a local copy, one over your own SSH
+  login, or a download from S3 creates the directory that `--into` names, it
+  checks who owns the one it then opens. If that is another account, the copy
+  stops. On a network drive syq knows only the owner that the drive shows, and
+  goes on if that does not settle it. Once open, that directory gets the whole
+  copy, whatever happens to its name.
 - **An entry changes during removal.** If a file selected for removal becomes
   a symlink, removing it leaves the link's target alone. If it becomes a
   directory, syq does not delete that directory's contents.

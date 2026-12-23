@@ -55,7 +55,11 @@ Each CPU can hold back up to twice the CPU count in pages, so on a 96-CPU
 Linux host a reading can be about 768 KiB low for each CPU the process ran on,
 and few-run medians jump between values that far apart with no real change.
 Read `VmHWM` and `VmRSS` from `/proc/PID/status`, or `/proc/PID/smaps_rollup`,
-before the process exits, or compare enough samples to see the clusters.
+before the process exits, or compare enough samples to see the clusters. Avoid
+scanning all of `/proc` in tight polling loops or leaving non-daemon watcher
+threads without timeouts and `try`/`finally` cleanup; read only known child PIDs
+or capture `VmHWM` at exit via an `LD_PRELOAD` `.fini_array` hook (as
+`tests/wind-tunnel/src/preload.rs` does).
 
 When new code replaces or bypasses an existing path, first list what the
 existing path does for performance and resource use: preallocation, cloning

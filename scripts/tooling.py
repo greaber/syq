@@ -107,7 +107,7 @@ class ForwardSignals:
         if self.received is not None:
             raise SystemExit(128 + self.received)
 
-    def run(self, *args, capture=False, stop=True, **kwargs):
+    def run(self, *args, capture=False, stop=True, timeout=None, **kwargs):
         """Run a command and return (exit status, captured stdout or None).
         With stop=False, a signal during the command is left for the caller's
         next `check()`, so it can record what the command created first."""
@@ -120,7 +120,15 @@ class ForwardSignals:
         if self.received is not None:
             self.child.send_signal(self.received)
         try:
-            captured, _ = self.child.communicate()
+            captured, _ = self.child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.child.terminate()
+            try:
+                self.child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.communicate()
+            raise
         finally:
             status = self.child.wait()
             self.child = None
