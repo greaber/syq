@@ -50,6 +50,7 @@ use tower_service::Service;
 
 mod ahead;
 pub(in crate::s3) use ahead::Ahead;
+use ahead::Turn;
 
 /// Requests take the connections that are opened `ahead` of them.
 pub(in crate::s3) fn http_client(ahead: Arc<Ahead>) -> SharedHttpClient {
@@ -58,13 +59,21 @@ pub(in crate::s3) fn http_client(ahead: Arc<Ahead>) -> SharedHttpClient {
 
 fn with_trust(mut config: rustls::ClientConfig, ahead: Arc<Ahead>) -> SharedHttpClient {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = Arc::new(config);
     let tcp = Tcp {
         names: CoalescingDns::default(),
         ahead: Arc::downgrade(&ahead),
+        turn: None,
     };
-    let connector = HttpsConnector::from((tcp, config));
-    let opener = connector.clone();
-    ahead.opens_with(move |to| within_time(opener.clone().call(to)));
+    let connector = HttpsConnector::from((tcp.clone(), config.clone()));
+    ahead.opens_with(move |to, turn| {
+        let turn = Some(turn);
+        let tcp = Tcp {
+            turn,
+            ..tcp.clone()
+        };
+        within_time(HttpsConnector::from((tcp, config.clone())).call(to))
+    });
     let connect = Connect {
         connector,
         ahead: ahead.clone(),
@@ -222,6 +231,7 @@ fn is_open(stream: &mut Stream) -> bool {
 struct Tcp {
     names: CoalescingDns,
     ahead: Weak<Ahead>,
+    turn: Option<Turn>,
 }
 /// When the name of the service was known.
 type LookedUp = Arc<OnceLock<Instant>>;
@@ -240,8 +250,13 @@ impl Service<http::Uri> for Tcp {
         // The TLS connector handles both kinds of addresses.
         connector.enforce_http(false);
         let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
+        let turn = self.turn.clone();
         Box::pin(async move {
             let stream = connected.await?;
+            if let Some(turn) = turn {
+                turn.comes().await;
+                return Ok(stream);
+            }
             if let Some(ahead) = ahead.upgrade() {
                 let began = looked_up.get().copied().unwrap_or(began);
                 ahead.connected(&uri, began.elapsed());

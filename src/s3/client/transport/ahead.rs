@@ -5,6 +5,12 @@
 //! files at once, each on a connection of its own. So those can be opened while it
 //! waits for the answers to its questions. That is only worth it if the service is
 //! some way off, which the first connection shows.
+//!
+//! On a slow path, those answers would wait behind the certificates that the service
+//! sends to each new connection. So all connections are opened at once, which takes
+//! only a few bytes, but no more than `FEW` go on to TLS. If the others are there so
+//! soon after each other that all handshakes fit into the time that they save, they go
+//! on as well. Otherwise each waits until requests need it.
 use super::{Connecting, Stream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Parts, PathAndQuery};
@@ -17,10 +23,14 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{task::JoinHandle, time::Instant};
+use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
 /// A round trip from which it is worth it.
 const FAR: Duration = Duration::from_millis(5);
+/// The connections that go on to TLS in any case.
+const FEW: usize = 32;
+/// About how much more a TLS handshake sends than it takes to connect.
+const HANDSHAKE: u32 = 60;
 /// How long an unused connection may wait for a request, or a request for one that is
 /// still being opened. The service would close it sooner or later.
 const KEPT: Duration = Duration::from_secs(5);
@@ -31,8 +41,8 @@ pub(in crate::s3) struct Ahead {
     open: OnceLock<Open>,
     state: Mutex<State>,
 }
-/// Opens a connection to an address.
-type Open = Box<dyn Fn(http::Uri) -> Connecting<Stream> + Send + Sync>;
+/// Opens a connection to an address, in its turn.
+type Open = Box<dyn Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync>;
 impl Default for Ahead {
     fn default() -> Self {
         Self {
@@ -63,8 +73,62 @@ struct State {
     unused: VecDeque<(Instant, Opening)>,
 }
 
+/// Connections that are opened together.
+struct Together {
+    /// When each was there, in the order in which they were opened.
+    there: Mutex<Vec<Option<Instant>>>,
+    /// How many may go on to TLS. Closed if all may.
+    go: Semaphore,
+    round: Duration,
+}
+/// The place of one of them.
+#[derive(Clone)]
+pub(super) struct Turn(Arc<Together>, usize);
+impl fmt::Debug for Turn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Turn({})", self.1)
+    }
+}
+impl Turn {
+    /// The connection is there. Returns when it may go on to TLS.
+    pub async fn comes(self) {
+        let Self(together, place) = self;
+        together.comes(place);
+        if let Ok(may) = { together }.go.acquire().await {
+            may.forget();
+        }
+    }
+}
+impl Together {
+    fn comes(&self, place: usize) {
+        let mut there = self.there.lock().unwrap();
+        there[place] = Some(Instant::now());
+        let all = there.len();
+        if there.iter().flatten().count() != all.div_ceil(4) * 3 {
+            return;
+        }
+        let handshakes = spread(&there).map(|each| each * all as u32 * HANDSHAKE);
+        if handshakes.is_some_and(|took| took <= 2 * self.round) {
+            self.go.close();
+        }
+    }
+}
+/// How much later each of these was than the one before, if most have a time. Whatever
+/// holds them up delays the later half by more than the first. They take different
+/// times in any case, but that does not depend on their order.
+fn spread(times: &[Option<Instant>]) -> Option<Duration> {
+    let middle = |some: &[Option<Instant>]| {
+        let mut some = some.to_vec();
+        some.sort_unstable_by_key(|time| (time.is_none(), *time));
+        *some.get(some.len() / 2)?
+    };
+    let (first, last) = times.split_at(times.len() / 2);
+    let later = middle(last)?.saturating_duration_since(middle(first)?);
+    Some(2 * later / times.len() as u32)
+}
+
 /// A connection that is being opened for as long as this is kept. `None` if that failed.
-pub(super) struct Opening(JoinHandle<Result<Stream, BoxError>>);
+pub(super) struct Opening(JoinHandle<Result<Stream, BoxError>>, Arc<Together>);
 impl Drop for Opening {
     fn drop(&mut self) {
         self.0.abort();
@@ -81,7 +145,7 @@ impl Future for Opening {
 impl Ahead {
     pub(super) fn opens_with(
         &self,
-        open: impl Fn(http::Uri) -> Connecting<Stream> + Send + Sync + 'static,
+        open: impl Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync + 'static,
     ) {
         let _ = self.open.set(Box::new(open));
     }
@@ -114,23 +178,35 @@ impl Ahead {
         if !state.leads(to) {
             return None;
         }
-        let unused = state.unused.pop_front();
-        state.opened += usize::from(unused.is_none());
-        unused.map(|(_, opening)| opening)
+        let Some((_, opening)) = state.unused.pop_front() else {
+            state.opened += 1;
+            return None;
+        };
+        // One more is needed than before.
+        opening.1.go.add_permits(1);
+        Some(opening)
     }
     /// Open the connections that are missing, if that is worth it.
     fn open(self: &Arc<Self>, state: &mut State) {
-        let far = state.round.is_some_and(|round| round >= self.far);
         let missing = state.wanted.saturating_sub(state.opened);
         let (Some(open), Some(to)) = (self.open.get(), &state.to) else {
             return;
         };
-        if !far || missing == 0 {
+        let Some(round) = state
+            .round
+            .filter(|round| *round >= self.far && missing > 0)
+        else {
             return;
-        }
+        };
         state.opened += missing;
-        for _ in 0..missing {
-            let opening = Opening(tokio::spawn(open(to.clone())));
+        let together = Arc::new(Together {
+            there: Mutex::new(vec![None; missing]),
+            go: Semaphore::new(FEW),
+            round,
+        });
+        for place in 0..missing {
+            let opening = tokio::spawn(open(to.clone(), Turn(together.clone(), place)));
+            let opening = Opening(opening, together.clone());
             state.unused.push_back((Instant::now(), opening));
         }
         // The copy may turn out not to need them.

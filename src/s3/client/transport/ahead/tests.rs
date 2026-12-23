@@ -158,9 +158,14 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     Service::settle(&service.open, 0).await;
     let failed = tokio::spawn(async { Err("no connection".into()) });
     let stalled = tokio::spawn(std::future::pending());
+    let together = Arc::new(Together {
+        there: Mutex::default(),
+        go: Semaphore::new(0),
+        round: ANY,
+    });
     for one in [failed, stalled] {
         let unused = &mut ahead.state.lock().unwrap().unused;
-        unused.push_back((Instant::now(), Opening(one)));
+        unused.push_back((Instant::now(), Opening(one, together.clone())));
     }
     let others = futures_util::future::join_all((0..4).map(|_| get(&client, &service.url)));
     let (others, ()) = tokio::join!(others, service.answer(4, 7));
@@ -216,7 +221,7 @@ async fn connections_opened_ahead_have_finished_the_tls_handshake() {
 fn counted(ahead: &Ahead) -> Arc<()> {
     let count = Arc::new(());
     let one = count.clone();
-    ahead.opens_with(move |_| {
+    ahead.opens_with(move |_, _| {
         let one = one.clone();
         Box::pin(async move {
             let _one = one;
@@ -273,6 +278,7 @@ async fn looking_up_a_name_does_not_count() {
     let mut tcp = Tcp {
         names: CoalescingDns::new(SharedDnsResolver::new(Slow)),
         ahead: Arc::downgrade(&ahead),
+        turn: None,
     };
     tower_service::Service::call(&mut tcp, uri).await.unwrap();
     assert!(ahead.state.lock().unwrap().round.unwrap() < TOOK);
@@ -295,4 +301,51 @@ async fn unused_connections_close_after_a_while() {
     ahead.asked(&uri);
     assert_eq!(unused(&ahead), 0);
     assert!(ahead.take(&uri).is_none());
+}
+
+/// On a slow path, the handshakes of all connections would hold up the answers that the
+/// copy waits for.
+#[tokio::test(start_paused = true)]
+async fn few_connections_go_on_to_tls_on_a_slow_path() {
+    const ALL: u32 = 255;
+    let uri: http::Uri = "https://storage.example/".parse().unwrap();
+    // The clock counts milliseconds.
+    let round = Duration::from_secs(10);
+    // That many handshakes fit into two round trips if each connection comes so soon after
+    // the one before.
+    let fits = 2 * round / (ALL * HANDSHAKE);
+    for (each, varies, go_on) in [
+        (fits - fits / 10, 0, ALL as usize),
+        (fits + fits / 10, 0, FEW),
+        (Duration::ZERO, 20, ALL as usize),
+        (2 * fits, 20, FEW),
+    ] {
+        let kept = 10 * round;
+        let usual = Ahead::default();
+        let ahead = Arc::new(Ahead { kept, ..usual });
+        let gone_on = Arc::new(AtomicUsize::new(0));
+        let (opened, count) = (AtomicUsize::new(0), gone_on.clone());
+        ahead.opens_with(move |_, turn| {
+            let place = opened.fetch_add(1, Relaxed) as u32;
+            // Some take longer than others, whenever they were opened.
+            let comes = round + place * each + place * 7 % 10 * varies * fits;
+            let gone_on = count.clone();
+            Box::pin(async move {
+                tokio::time::sleep(comes).await;
+                turn.comes().await;
+                gone_on.fetch_add(1, Relaxed);
+                std::future::pending().await
+            })
+        });
+        ahead.expect(ALL as usize + 1);
+        ahead.asked(&uri);
+        assert!(ahead.take(&uri).is_none());
+        ahead.connected(&uri, round);
+        tokio::time::sleep(kept / 2).await;
+        assert_eq!(gone_on.load(Relaxed), go_on, "{each:?} {varies}");
+        // One more goes on for each that a request takes.
+        let _taken = [ahead.take(&uri).unwrap(), ahead.take(&uri).unwrap()];
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(gone_on.load(Relaxed), (go_on + 2).min(ALL as usize));
+    }
 }
