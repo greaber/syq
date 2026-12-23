@@ -96,10 +96,18 @@ impl Opts {
     /// itself. A copy must not write that on one machine. A move would go on to
     /// remove it, so it also has to notice another view of the same storage.
     pub(super) fn is_itself(&self, source: &Entry, destination: &Entry) -> bool {
-        if self.moving {
-            return same_file(self.same_host, source, destination);
+        if self.same_host && (destination.dev, destination.ino) == (source.dev, source.ino) {
+            return true;
         }
-        self.same_host && (destination.dev, destination.ino) == (source.dev, source.ino)
+        // Two local filesystems hold nothing together. But they can number what
+        // they hold alike, and two directories can have been made at one time.
+        let local = |entry: &Entry| {
+            let devices = self.local_devices.get();
+            devices.is_some_and(|devices| devices.contains(&entry.dev))
+        };
+        self.moving
+            && !(local(source) && local(destination))
+            && same_file(self.same_host, source, destination)
     }
 
     /// `settled_source_file` for a queued file job, whose source paths are
@@ -111,12 +119,16 @@ impl Opts {
         destination: Option<&impl ScannedFile>,
     ) {
         if self.moving {
-            // A file can be its own destination although the planner did not leave
-            // it out as that: something may have changed it in between, and the copy
-            // itself changes its time by replacing a link of it. The same inode
-            // number is reason enough to keep it.
+            // The planner cannot tell that a file is its own destination if
+            // something changed it before that was looked at. The copy finds out
+            // about that and starts again, or a link of the file was made or
+            // removed, as by the copy itself. Then the inode number is reason
+            // enough to keep the file.
             let source = job.entry.identity();
-            if destination.is_none_or(|found| found.identity().1 != source.1) {
+            let unsure = |found: u64| job.attempt > 0 || found != job.entry.nlink();
+            let itself =
+                destination.is_some_and(|it| it.identity().1 == source.1 && unsure(it.nlink()));
+            if !itself {
                 moved_file(progress, &job.src(), source);
             }
         }
@@ -306,6 +318,9 @@ fn same_file(same_host: bool, source: &impl ScannedFile, destination: &impl Scan
     if same_host && (destination_dev, destination_ino) == (dev, ino) {
         return true;
     }
+    if (source.link(), source.rdev()) != (destination.link(), destination.rdev()) {
+        return false;
+    }
     let source_ctime = (ctime, ctime_nsec);
     let destination_ctime = (destination_ctime, destination_ctime_nsec);
     let step = |(seconds, nanoseconds): (i64, u32)| (seconds, nanoseconds / 100);
@@ -476,6 +491,14 @@ mod tests {
         let mut directory = file(1, 42, 10, (100, 5), (90, 1));
         directory.kind = Kind::Dir;
         assert!(!same_file(true, &source, &directory));
+        // Two symlinks can be as old and have one number on two machines.
+        let link = |target: &str| Entry {
+            kind: Kind::Symlink,
+            link: Some(target.as_bytes().to_vec()),
+            ..source.clone()
+        };
+        assert!(same_file(false, &link("a"), &link("a")));
+        assert!(!same_file(false, &link("a"), &link("b")));
         // What a queued job keeps of a source file decides as its scanned
         // entry does.
         let destinations = [

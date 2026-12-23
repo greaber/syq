@@ -3347,8 +3347,12 @@ impl Planner<'_> {
     /// (`Opts::is_itself`). A move that leaves anything out removes nothing.
     fn skip_itself(&self, rel: &str, source: &Entry, found: &Entry) {
         if !self.opts.quiet {
-            let certain = self.opts.same_host && (found.dev, found.ino) == (source.dev, source.ino);
-            let are = if certain { "are" } else { "look like" };
+            let same = (found.dev, found.ino) == (source.dev, source.ino);
+            let are = if self.opts.same_host && same {
+                "are"
+            } else {
+                "look like"
+            };
             let what = match source.kind {
                 Kind::File => "file",
                 Kind::Dir => "directory",
