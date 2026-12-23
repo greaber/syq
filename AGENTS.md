@@ -22,7 +22,7 @@ Cutting a release, creating/pushing a release tag, approving a publication deplo
 - `README.md` (brief front door) and `docs/` (`docs/copy-files.md` carries detail) are the user-facing contract describing current `master` only—no plans, roadmaps, or internal notes; state limitations as facts. Keep CLI behavior, help text, docs, and integration tests in sync, following `.claude/skills/syq-docs-writing/SKILL.md`.
 - Minimize new CLI flags/options; explain any new user-facing API or option in plain English before merge.
 - Reconsider costly or incidental requirements early, and present technical reasons and alternatives before changing them.
-- **Tooling languages:** Write repo tooling in stdlib-only Python (run via `scripts/setup.sh`'s pinned interpreter; `tests/real-ssh/*.py` must work on the Debian image's `python3`). Use portable shell only for user/host scripts (`generate-installer`, `scripts/try-benchmark.sh`), `scripts/setup.sh`, real-SSH container scripts, and thin wrappers (no Bash 3.2 effort for dev scripts).
+- **Tooling languages:** Write repo tooling in stdlib-only Python (run via `scripts/setup.sh`'s pinned interpreter; `tests/real-ssh/*.py` must work on the Debian image's `python3`). Use portable shell only for user/host scripts (the installer that `scripts/generate-installer.py` writes, `scripts/try-benchmark.sh`), `scripts/setup.sh`, real-SSH container scripts, and thin wrappers (no Bash 3.2 effort for dev scripts).
 - Exercise copy, resume, verify, and removal in disposable temp dirs; treat `syq --rm`, remote destinations, bootstrap install, and real user data as destructive.
 - Rely on exit status or structured output rather than parsing prose.
 
