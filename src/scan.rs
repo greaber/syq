@@ -1697,7 +1697,8 @@ mod tests {
         }
     }
 
-    /// Named sources give what a scan of each by itself does.
+    /// Named sources give what a scan of each by itself does, also what the
+    /// patterns left out.
     #[test]
     fn named_sources_are_scanned_like_each_by_itself() {
         let temp = crate::test_support::tempdir().unwrap();
@@ -1725,6 +1726,7 @@ mod tests {
         let (ops, sources, _session) = crate::fsops::registered_source_worker(&paths);
         fs::remove_file(temp.path().join("gone")).unwrap();
         type Sink<'a> = &'a mut dyn FnMut(Vec<Entry>) -> Result<()>;
+        type Ignored<'a> = &'a mut dyn FnMut(Vec<PathBytes>) -> Result<()>;
         let root = |source: &RegisteredPath| ops.source_scan_root(Some(source)).unwrap().unwrap();
         let queue = || {
             let named =
@@ -1737,30 +1739,37 @@ mod tests {
             Batching::Compact,
             Batching::Minimal,
         ];
-        for (batches, ignore) in modes.into_iter().flat_map(|batches| {
+        for (batches, ignore, report) in modes.into_iter().flat_map(|batches| {
             let patterns = [Vec::new(), vec!["*.tmp".to_owned()]];
-            patterns.map(|ignore| (batches, ignore))
+            let cases = patterns.map(|ignore| [(ignore.clone(), false), (ignore, true)]);
+            let cases = cases.into_iter().flatten();
+            cases.map(move |(ignore, report)| (batches, ignore, report))
         }) {
-            let left_out = (&*ignore, false);
+            let left_out = (&*ignore, report);
             let mut named = NamedRoots::look_up(queue(), left_out, batches).unwrap();
             for (name, source) in names.iter().zip(&sources) {
                 assert!(named.is_next(b"", Some(source), left_out));
                 assert!(!named.is_next(b"other", Some(source), left_out));
                 assert!(!named.is_next(b"", None, left_out));
-                assert!(!named.is_next(b"", Some(source), (&ignore, true)));
-                assert!(!named.is_next(b"", Some(source), (&["other".to_owned()], false)));
-                let run = |scan: &mut dyn FnMut(Sink<'_>) -> Result<u64>| {
-                    let mut paths = Vec::new();
-                    let left_out = scan(&mut |batch| {
+                assert!(!named.is_next(b"", Some(source), (&ignore, !report)));
+                assert!(!named.is_next(b"", Some(source), (&["other".to_owned()], report)));
+                let run = |scan: &mut dyn FnMut(Sink<'_>, Ignored<'_>) -> Result<u64>| {
+                    let (mut paths, mut ignored) = (Vec::new(), Vec::new());
+                    let mut sink = |batch: Vec<Entry>| {
                         paths.extend(batch.into_iter().map(|entry| (entry.path, entry.link)));
                         Ok(())
+                    };
+                    let left_out = scan(&mut sink, &mut |left| {
+                        ignored.extend(left);
+                        Ok(())
                     });
-                    (paths, left_out.map_err(|error| format!("{error:#}")))
+                    let left_out = left_out.map_err(|error| format!("{error:#}"));
+                    (paths, left_out, ignored)
                 };
                 let mut warn = |warning: ScanWarning| panic!("{warning}");
                 let found =
-                    run(&mut |sink| named.scan_next(sink, None, &mut |_| Ok(()), &mut warn));
-                let alone = run(&mut |sink| {
+                    run(&mut |sink, ignored| named.scan_next(sink, None, ignored, &mut warn));
+                let alone = run(&mut |sink, ignored| {
                     let root = root(source);
                     scan_descriptor_ahead(
                         root.root,
@@ -1769,20 +1778,19 @@ mod tests {
                         false,
                         false,
                         &ignore,
-                        false,
+                        report,
                         sink,
                         batches,
                         None,
-                        &mut |_| Ok(()),
+                        ignored,
                         &mut warn,
                     )
                 });
                 assert_eq!(found, alone, "{name}");
                 assert_eq!(found.1.is_err(), *name == "gone");
-                assert_eq!(
-                    found.1 == Ok(30),
-                    !ignore.is_empty() && name.ends_with("st")
-                );
+                let some = !ignore.is_empty() && name.ends_with("st");
+                assert_eq!(found.1 == Ok(30), some);
+                assert_eq!(found.2.len(), 30 * usize::from(some && report));
             }
             let next = |source| named.is_next(b"", Some(source), left_out);
             assert!(!sources.iter().any(next));
