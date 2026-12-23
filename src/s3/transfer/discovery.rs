@@ -20,6 +20,7 @@ use super::super::listing::{
     self,
     engine::{Page, Store},
 };
+use super::super::seen::Seen;
 use crate::cli::{Args, IfExists};
 use crate::progress::Progress;
 use anyhow::{ensure, Result};
@@ -148,6 +149,8 @@ const ABSENT: u64 = u64::MAX - 1;
 pub(super) struct Keys {
     text: String,
     ends: Vec<usize>,
+    /// Told of the objects that listings show.
+    seen: Option<Arc<Seen>>,
 }
 impl Keys {
     pub fn new<'a>(keys: impl Iterator<Item = Cow<'a, str>>) -> Self {
@@ -157,7 +160,21 @@ impl Keys {
             text.push_str(&key);
             ends.push(text.len());
         }
-        Self { text, ends }
+        Self {
+            text,
+            ends,
+            seen: None,
+        }
+    }
+    pub fn telling(self, seen: Option<Arc<Seen>>) -> Self {
+        Self { seen, ..self }
+    }
+    fn tell(&self, page: &Page) {
+        if let Some(seen) = &self.seen {
+            page.entries.iter().for_each(|entry| {
+                seen.listed(entry);
+            });
+        }
     }
     fn len(&self) -> usize {
         self.ends.len()
@@ -461,6 +478,7 @@ impl Walk {
                 "S3 listing returned a key outside the requested prefix"
             );
         }
+        self.keys.tell(&page);
         if !in_key_order(&page, after) {
             self.decisions.withdrawn.store(true, Relaxed);
             return Ok(false);
@@ -552,6 +570,7 @@ impl Walk {
             // Never spend as many LIST requests as checking each key with HEAD.
             for _ in 0..range.len().saturating_sub(1).min(pages) {
                 let page = store.page(prefix, false, token.as_deref(), None).await?;
+                self.keys.tell(&page);
                 for entry in &page.entries {
                     ensure!(
                         entry.key.starts_with(prefix.as_str()),
@@ -768,6 +787,7 @@ impl Discovery {
         // request lists it completely.
         let prefix = walk.segments[0].prefix.clone();
         let first = store.first_key(&prefix).await?;
+        walk.keys.tell(&first);
         for entry in &first.entries {
             ensure!(
                 entry.key.starts_with(prefix.as_str()),
