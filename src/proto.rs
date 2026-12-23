@@ -323,8 +323,8 @@ pub(crate) struct NativeRemoveOutcome {
     pub failure: Option<NativeRemoveFailure>,
     /// A dry run's `WouldRemove` entry as the endpoint saw it, by
     /// `native_rm::listed_key`, for limiting a later `NativeRemoveListed` to
-    /// that same entry.
-    pub listed_key: Option<[u8; 16]>,
+    /// that same entry, and by `native_rm::lookalike_key` where it needs one.
+    pub listed_keys: Option<([u8; 16], Option<[u8; 16]>)>,
 }
 
 impl NativeRemoveOutcome {
@@ -1853,7 +1853,7 @@ pub(crate) enum WireRequest<Data> {
         extents: Vec<SparseExtent>,
     },
     /// Add entries to the listing that the next `NativeRemoveListed` is
-    /// limited to, each by the `listed_key` of a dry run's outcome. A
+    /// limited to, each by the `listed_keys` of a dry run's outcome. A
     /// large listing can span multiple requests.
     NativeRemoveListing(Vec<[u8; 16]>),
     /// `NativeRemove` without a dry run, limited to the entries that the

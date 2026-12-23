@@ -1315,6 +1315,8 @@ struct Renamer {
     trusted: bool,
     /// Whether two names of one file show one inode number.
     numbered: bool,
+    /// Whether a file can get another one while nobody has it open.
+    renumbered: bool,
     /// Whether no rename may replace an entry that was not planned for.
     strict: bool,
     /// Whether each planned replacement must still have one to replace.
@@ -1408,10 +1410,11 @@ impl Renamer {
         if self.deferred || rename.replaces.is_some() {
             let now =
                 crate::rooted::metadata_at(rename.parent.directory.as_raw_fd(), &rename.name)?;
-            // A long copy can outlast the numbers that SSHFS gives to names,
-            // and a new entry can get the number of one just removed.
+            // A long copy can outlast the numbers that SSHFS gives to names, and
+            // Linux to files on a memory card. A new entry can get the number of
+            // one just removed.
             let same = id(now) == id(rename.source)
-                || (!self.numbered && shows(now) == shows(rename.source));
+                || ((!self.numbered || self.renumbered) && shows(now) == shows(rename.source));
             if !same || now.file_type() != rename.source.file_type() {
                 return Err(io::Error::other("it changed after the move was planned"));
             }
@@ -1456,7 +1459,7 @@ impl Renamer {
     }
 }
 
-/// What tells a file apart where inode numbers belong to names.
+/// What tells a file apart where inode numbers belong to names or do not last.
 fn shows(file: RootMetadata) -> (u32, u64, i64, u32) {
     (file.mode, file.len, file.mtime, file.mtime_nsec)
 }
@@ -1608,6 +1611,7 @@ fn rename(plan: Plan, copy: &Args) -> Result<Option<i32>> {
     let mut renamer = Renamer {
         trusted: profile.atomic_no_replace_rename,
         numbered: profile.link_counts_trusted,
+        renumbered: syq_rooted::fs_caps::renumbers_files(&directory),
         directory,
         no_replace: true,
         strict: plan.strict,
