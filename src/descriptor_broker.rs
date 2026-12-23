@@ -170,7 +170,7 @@ impl RegisteredRootRegistry {
         &self,
         handles: Vec<(File, Option<File>)>,
     ) -> Result<Vec<RegisteredRootId>> {
-        for (directory, source_leaf) in &handles {
+        crate::fsops::look_up_each(&handles, |(directory, source_leaf)| {
             let metadata = directory
                 .metadata()
                 .context("inspect source directory registered with descriptor session")?;
@@ -185,7 +185,10 @@ impl RegisteredRootRegistry {
                     bail!("exact source objects must not be directories");
                 }
             }
-        }
+            Ok(())
+        })
+        .into_iter()
+        .collect::<Result<()>>()?;
         self.register_entries(
             handles
                 .into_iter()
@@ -501,6 +504,8 @@ pub(crate) struct DescriptorSessionSlot {
     bandwidth: Arc<Mutex<Option<SendBudget>>>,
     /// Directory snapshots belong to this copy, shared by its local workers.
     pub(crate) partials: Arc<crate::fsops::PartialDirectories>,
+    /// So do its opened sources.
+    pub(crate) sources: Arc<crate::fsops::SharedSources>,
     closed: Arc<AtomicBool>,
     /// Serves connections other processes hand to this one; without it the
     /// broker refuses them.
@@ -515,6 +520,7 @@ impl Default for DescriptorSessionSlot {
             session: Arc::new(Mutex::new(None)),
             bandwidth: Arc::new(Mutex::new(None)),
             partials: Arc::default(),
+            sources: Arc::default(),
             closed: Arc::new(AtomicBool::new(false)),
             connections: HandlerCell::default(),
             max_roots: DEFAULT_MAX_ROOTS,
@@ -767,6 +773,7 @@ impl DescriptorSessionSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         drop(session);
+        self.sources.clear();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -787,6 +794,7 @@ impl DescriptorSessionSlot {
 /// Claim a registered root from an independent process. The returned
 /// descriptor refers to the exact registered object even if its original
 /// pathname has been renamed or replaced.
+#[cfg(test)]
 pub(crate) fn acquire_descriptor(ticket: &DescriptorTicket) -> Result<File> {
     Ok(acquire_descriptors(&[ticket])?.remove(0))
 }

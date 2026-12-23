@@ -6,12 +6,14 @@ mod directory_permissions;
 mod discovery;
 mod fast;
 mod pruning;
+mod recall;
 mod selection;
 mod server_copy;
 mod streaming;
 mod subtrees;
 mod upload_hashes;
 
+use super::seen::Seen;
 use super::{
     admission::parallel,
     checksum::{Algorithm, ComparisonAlgorithm, ComparisonDigest},
@@ -36,13 +38,17 @@ use aws_sdk_s3::{
     Client,
 };
 use discovery::{Discovery, Listed};
-use futures_util::{stream, StreamExt};
+use futures_util::{
+    future::{select, Either},
+    stream, StreamExt,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt},
+    pin::pin,
     sync::{atomic::Ordering::Relaxed, Arc},
     time::Duration,
 };
@@ -209,6 +215,8 @@ pub(super) struct Engine {
     empty_destination: OnceLock<String>,
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
+    /// What earlier copies learned about the objects this one lists.
+    seen: OnceLock<Seen>,
     checksum_unsupported: std::sync::atomic::AtomicBool,
     first_upload_checksum_head: tokio::sync::OnceCell<()>,
     comparison_buffers: OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -570,6 +578,14 @@ impl Engine {
             tuning.requests.share(shared.clone());
             source.tuning.requests.share(shared);
         }
+        // With a bandwidth limit, requests wait for each other.
+        if matches!(options.route, Route::Upload | Route::Download)
+            && options.retries > 0
+            && args.transfer.bwlimit_bytes == 0
+        {
+            let progress = progress.clone();
+            tuning.follow_requests(move || progress.bytes_left());
+        }
         super::diagnostics::elapsed(setup, "client_setup", 0);
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Arc::new(Self {
@@ -588,6 +604,7 @@ impl Engine {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            seen: OnceLock::new(),
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),
             comparison_buffers: Default::default(),
@@ -603,7 +620,15 @@ impl Engine {
         }))
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        let work = self.clone().copy();
+        let engine = self.clone();
+        let work = async move {
+            let result = engine.clone().copy().await;
+            // What was learned holds however the copy ended.
+            if let Some(seen) = engine.seen.get().filter(|_| !engine.args.dry_run) {
+                seen.save();
+            }
+            result
+        };
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, terminate) = &mut *signals;
         tokio::pin!(work);
@@ -689,19 +714,45 @@ impl Engine {
                 self.display().directory.store(true, Relaxed);
             }
             self.check_upload_placement(single_object).await?;
-            self.discover_destination(&mut plan, &prune.scopes, |source| {
-                source.key.as_str().into()
-            })
-            .await?;
-            let workers = self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
-                self.known(i, &plan[i].key)
-            })?;
-            self.progress.files_total.store(plan.len() as u64, Relaxed);
+            let listed = self.recall_uploads(&plan).await?;
+            let mut unchanged = Vec::new();
+            if !self.args.delete {
+                unchanged = self.take_unchanged(&mut plan);
+            }
+            // The listing that follows the plan first makes sure that there is
+            // something to list. After the one above, a few files are sooner
+            // asked about at once.
+            if !listed || plan.len() >= discovery::BACKGROUND_KEYS {
+                self.discover_destination(&mut plan, &prune.scopes, |source| {
+                    source.key.as_str().into()
+                })
+                .await?;
+            }
+            // The complete listing that pruning needs shows these too.
+            if self.args.delete {
+                unchanged = self.take_unchanged(&mut plan);
+            }
+            // With nothing left to copy, a worker count that the files would
+            // not allow is still refused, before anything is pruned.
+            let workers = if plan.is_empty() {
+                self.batch_workers(unchanged.iter().map(|s| s.meta.len), |_| None)?
+            } else {
+                self.batch_workers(plan.iter().map(|s| s.meta.len), |i| {
+                    self.known(i, &plan[i].key)
+                })?
+            };
+            self.progress
+                .files_total
+                .store((plan.len() + unchanged.len()) as u64, Relaxed);
             // Only multipart sources can retain a file. Count them while
             // totaling bytes so small neighbors need no reserved slots.
             let mut largest = 0;
             let mut multipart_files = 0;
-            let mut bytes = 0;
+            let mut bytes = unchanged
+                .iter()
+                .filter(|source| source.kind() == ObjectKind::File)
+                .map(|source| source.meta.len)
+                .sum();
             for source in &plan {
                 largest = largest.max(source.meta.len);
                 if source.kind() == ObjectKind::File {
@@ -804,7 +855,7 @@ impl Engine {
                     self.prune(std::mem::take(&mut prune), None).await?;
                 }
                 let mut position = 0..;
-                parallel(plan, workers, |source| {
+                let copied = parallel(plan, workers, |source| {
                     let index = position.next().unwrap();
                     let listed = self.listed(index, &source.key);
                     let engine = self.clone();
@@ -821,8 +872,17 @@ impl Engine {
                         engine.settle(&label, &key, kind, &result, expected.as_ref());
                         Ok(())
                     }
-                })
-                .await?;
+                });
+                let settled = self.settle_unchanged(unchanged);
+                if self.object_limit().is_some() {
+                    settled.await?;
+                    copied.await?;
+                } else {
+                    // Changed files need not wait for the others to be opened.
+                    let (settled, copied) = tokio::join!(settled, copied);
+                    settled?;
+                    copied?;
+                }
             }
             self.progress.finish_transfer();
             if !self.args.copy_policy.prune_before {
@@ -946,6 +1006,9 @@ impl Engine {
                             }
                             error
                         });
+                        if matches!(result, Ok(Outcome::Skipped(_))) {
+                            engine.progress.bytes_skipped.fetch_add(job.size, Relaxed);
+                        }
                         engine.settle(
                             job.key.as_bytes(),
                             &job.path,
@@ -1695,20 +1758,7 @@ impl Engine {
         } else {
             (object, head)
         };
-        let mut metadata = object.metadata.clone().unwrap_or(Metadata {
-            kind: object.kind(),
-            mode: if object.kind() == ObjectKind::Dir {
-                0o777
-            } else {
-                0o666
-            },
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
-            mtime: object.mtime,
-            nsec: 0,
-            hash: None,
-            hash_algorithm: HashAlgorithm::Blake3,
-        });
+        let mut metadata = object.metadata_or_plain();
         if flags & crate::proto::flags::TIMES != 0 {
             metadata.mtime = desired.mtime;
             metadata.nsec = desired.nsec;
@@ -1823,6 +1873,7 @@ impl Engine {
                 &self.args,
             )));
         }
+        let mut clock = i64::MIN;
         let expected_hash = source.expected_hash.as_ref().filter(|_| !self.args.dry_run);
         // Under --if-exists=keep, only a complete listing or an empty prefix
         // reports a key absent (`discovery::listed`).
@@ -1845,6 +1896,7 @@ impl Engine {
                     && self.args.native.target_existence == Existence::Any
                     && discovery::trusts_absence(&self.args)
             });
+            clock = self.tuning.service_clock();
             self.upload_head(&source.key, ask_checksums, unresolved)
                 .await?
         };
@@ -1852,6 +1904,9 @@ impl Engine {
             .as_ref()
             .map(|head| client::from_head(&source.key, head))
             .transpose()?;
+        if let Some(object) = &existing {
+            self.learn(object, clock);
+        }
         if (self.args.ignore_existing && existing.is_some())
             || (self.args.existing && existing.is_none())
         {
@@ -1898,11 +1953,7 @@ impl Engine {
                 "destination is newer",
             )));
         }
-        let size = if source.kind() == ObjectKind::Dir {
-            0
-        } else {
-            source.meta.len
-        };
+        let size = source.object_size();
         let protected_existing = self.args.protects_existing_contents()
             && existing.is_some()
             && source.kind() != ObjectKind::Dir;
@@ -2230,47 +2281,57 @@ impl Engine {
             metadata_update: _,
         } = prepared;
         let _interval = self.progress.copying_interval();
-        if size <= part_size || source.kind() != ObjectKind::File {
+        // The service's time just before the request that stores the object.
+        let sending;
+        let etag = if size <= part_size || source.kind() != ObjectKind::File {
             let checksum = checksums.first().map(String::as_str);
             let mut slot = self.tuning.requests.acquire().await;
-            self.upload_request(&source.key, None, algorithm, checksum, &slot)
+            sending = self.tuning.service_clock();
+            let sent = self
+                .upload_request(&source.key, None, algorithm, checksum, &slot)
                 .send(
                     async {
                         let body = request_payload(payload.as_ref(), &source).await?;
                         content_md5(&body, 0, size, self.go_on(None)).await
                     },
-                    |content_md5| {
+                    |content_md5: Option<String>| {
                         let (source, payload, metadata) = (&source, &payload, &metadata);
-                        async move {
-                            self.check_cancelled()?;
-                            // A streamed PUT must still name the selected file on every attempt.
-                            let payload = request_payload(payload.as_ref(), source).await?;
-                            let body = upload_body(&payload, 0, size, None);
-                            self.pace(size).await?;
-                            let result = self
-                                .client
-                                .put_object()
-                                .bucket(&self.options.bucket)
-                                .key(&source.key)
-                                .body(body)
-                                .content_length(size as i64)
-                                .set_checksum_sha256(algorithm.header(Algorithm::Sha256, checksum))
-                                .set_content_md5(content_md5)
-                                .set_metadata(Some(metadata.encode()))
-                                .set_if_none_match(must_be_new.then(|| "*".into()))
-                                .customize()
-                                .config_override(super::client::upload_config())
-                                .disable_payload_signing()
-                                .send()
-                                .await;
-                            Ok(result)
-                        }
+                        slot.upload(size, None, move |report| {
+                            let content_md5 = content_md5.clone();
+                            async move {
+                                self.check_cancelled()?;
+                                // A streamed PUT must still name the selected file on every attempt.
+                                let payload = request_payload(payload.as_ref(), source).await?;
+                                let body = report.on(upload_body(&payload, 0, size, None));
+                                self.pace(size).await?;
+                                let result = self
+                                    .client
+                                    .put_object()
+                                    .bucket(&self.options.bucket)
+                                    .key(&source.key)
+                                    .body(body)
+                                    .content_length(size as i64)
+                                    .set_checksum_sha256(
+                                        algorithm.header(Algorithm::Sha256, checksum),
+                                    )
+                                    .set_content_md5(content_md5)
+                                    .set_metadata(Some(metadata.encode()))
+                                    .set_if_none_match(must_be_new.then(|| "*".into()))
+                                    .customize()
+                                    .config_override(super::client::upload_config())
+                                    .disable_payload_signing()
+                                    .send()
+                                    .await;
+                                Ok(result)
+                            }
+                        })
                     },
                 )
                 .await?
                 .map_err(client::put_error)?;
             slot.completed(size);
             self.progress.add_bytes(size);
+            sent.e_tag
         } else {
             let PreparedMultipart {
                 recorded,
@@ -2293,7 +2354,7 @@ impl Engine {
                 // Its in-memory ID suffices; no process can resume it from disk.
                 State::without_cache()
             };
-            let result: Result<()> = async {
+            let result: Result<(Option<String>, i64)> = async {
                 // Storage-authorized files reopen after preparation. A reopen failure
                 // here must abort the upload when no recovery record can keep it.
                 let payload = if self.authorization.is_some() {
@@ -2396,7 +2457,7 @@ impl Engine {
                         let slot = self.tuning.requests.acquire();
                         let mut slot = self.unless_failed(failed, slot).await?;
                         let payload = request_payload(payload.as_ref(), source).await?;
-                        let payload = &payload;
+                        let (payload, held) = (&payload, &slot);
                         // The body would start with this chunk anyway.
                         let first = length.min(super::file_body::CHUNK as u64);
                         let started = std::time::Instant::now();
@@ -2417,38 +2478,50 @@ impl Engine {
                         let (output, sent) = request
                             .send(
                                 content_md5(payload, offset, length, self.go_on(Some(failed))),
-                                |content_md5| async move {
-                                    // Another part may have failed since the last attempt.
-                                    self.go_on(Some(failed))()?;
-                                    if read_first.load(Relaxed) {
-                                        self.read_part_ahead(payload, (offset, length), failed)
-                                            .await?;
-                                    }
-                                    let sent = unread.then(super::file_body::SentHash::default);
-                                    let body = upload_body(payload, offset, length, sent.clone());
-                                    self.pace(length).await?;
-                                    let started = std::time::Instant::now();
-                                    let result = self
-                                        .client
-                                        .upload_part()
-                                        .bucket(&self.options.bucket)
-                                        .key(&source.key)
-                                        .upload_id(&upload.upload_id)
-                                        .part_number(number)
-                                        .body(body)
-                                        .content_length(length as i64)
-                                        .set_checksum_sha256(
-                                            algorithm.header(Algorithm::Sha256, checksum),
-                                        )
-                                        .set_content_md5(content_md5)
-                                        .customize()
-                                        .config_override(super::client::upload_config())
-                                        .disable_payload_signing()
-                                        .send()
-                                        .await;
-                                    // If it failed, that may be why.
-                                    read_first.store(slow(started.elapsed()), Relaxed);
-                                    Ok(result.map(|output| (output, sent)))
+                                |content_md5: Option<String>| {
+                                    held.upload(length, Some(failed), move |report| {
+                                        let content_md5 = content_md5.clone();
+                                        async move {
+                                            // Another part may have failed since the last attempt.
+                                            self.go_on(Some(failed))()?;
+                                            if read_first.load(Relaxed) {
+                                                self.read_part_ahead(
+                                                    payload,
+                                                    (offset, length),
+                                                    failed,
+                                                )
+                                                .await?;
+                                            }
+                                            let sent =
+                                                unread.then(super::file_body::SentHash::default);
+                                            let body =
+                                                upload_body(payload, offset, length, sent.clone());
+                                            let body = report.on(body);
+                                            self.pace(length).await?;
+                                            let started = std::time::Instant::now();
+                                            let result = self
+                                                .client
+                                                .upload_part()
+                                                .bucket(&self.options.bucket)
+                                                .key(&source.key)
+                                                .upload_id(&upload.upload_id)
+                                                .part_number(number)
+                                                .body(body)
+                                                .content_length(length as i64)
+                                                .set_checksum_sha256(
+                                                    algorithm.header(Algorithm::Sha256, checksum),
+                                                )
+                                                .set_content_md5(content_md5)
+                                                .customize()
+                                                .config_override(super::client::upload_config())
+                                                .disable_payload_signing()
+                                                .send()
+                                                .await;
+                                            // If it failed, that may be why.
+                                            read_first.store(slow(started.elapsed()), Relaxed);
+                                            Ok(result.map(|output| (output, sent)))
+                                        }
+                                    })
                                 },
                             )
                             .await?
@@ -2523,7 +2596,9 @@ impl Engine {
                 source.open()?;
                 let mut completed = completed;
                 completed.sort_by_key(|p| p.part_number());
-                self.client
+                let completing = self.tuning.service_clock();
+                let answer = self
+                    .client
                     .complete_multipart_upload()
                     .bucket(&self.options.bucket)
                     .key(&source.key)
@@ -2540,18 +2615,24 @@ impl Engine {
                     .await
                     .map_err(|e| client::request_error("S3 CompleteMultipartUpload", e))
                     .context("complete multipart upload; rerun the command to recover")?;
-                Ok(())
+                Ok((answer.e_tag, completing))
             }
             .await;
             if result.is_err() && !state.has_record() {
                 self.abort_unrecorded_upload(&source.key, &upload.upload_id)
                     .await;
             }
-            result?;
+            let (etag, completing) = result?;
             state.clear()?;
-        }
+            sending = completing;
+            etag
+        };
         if source.kind() == ObjectKind::File {
             source.open()?;
+        }
+        if let Some(seen) = self.seen.get() {
+            let sent = sending..=self.tuning.service_clock();
+            seen.uploaded(&source.key, size, etag.as_deref(), &metadata, sent);
         }
         Ok(Outcome::Copied(size))
     }
@@ -2953,7 +3034,12 @@ impl Engine {
             }
             Ok(())
         };
+        // One name may be a directory's. Several are listed, or not, in turn.
+        if locations.len() == 1 {
+            self.recall_downloads(&base, locations);
+        }
         let list = async |prefix: &str, first| {
+            self.recall_downloads(&base, locations);
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
@@ -2965,6 +3051,7 @@ impl Engine {
                     retain_times: self.args.selection.expressions.uses_source_s3_time(),
                     slots: None,
                     first,
+                    seen: self.seen.get(),
                 },
             )
             .await
@@ -2984,12 +3071,35 @@ impl Engine {
             }
             let mut copy_source = None;
             let mut exact = None;
+            let mut first = None;
             if !selector.0.is_empty() && !prefix {
                 // A download compares the exact source with an existing
                 // file; a server copy reads its checksums later if needed.
                 let ask_checksums =
                     !self.options.route.between_buckets() && self.uses_provider_checksums();
-                let mut source = self.source_head(&selector.0, ask_checksums).await?;
+                let head = self.source_head(&selector.0, ask_checksums);
+                // An earlier copy found a directory of this name.
+                let path = prefix_for(&selector.0);
+                let maybe = selector.2 != SourceSelection::File;
+                let page = async {
+                    match maybe {
+                        true => self.expected_page(&path, locations).await,
+                        false => None,
+                    }
+                };
+                let mut source = match select(pin!(head), pin!(page)).await {
+                    Either::Left((source, page)) => {
+                        // An object, or a failure, decides by itself.
+                        if matches!(source, Ok(None)) {
+                            first = page.await;
+                        }
+                        source?
+                    }
+                    Either::Right((page, head)) => {
+                        first = page;
+                        head.await?
+                    }
+                };
                 if source.is_none() && self.args.mapping.input.is_some() {
                     source = self.source_head(&format!("{}/", selector.0), false).await?;
                 }
@@ -3000,7 +3110,7 @@ impl Engine {
                     exact = source.map(|(object, _)| object);
                 }
             }
-            Ok::<_, anyhow::Error>((selector, exact, copy_source, None))
+            Ok::<_, anyhow::Error>((selector, exact, copy_source, first))
         });
         let selectors = if ahead.is_some() {
             directory_checks(checks, pairs).left_stream()
@@ -3014,7 +3124,7 @@ impl Engine {
                 (key, path, selection, declared_kind, expected_hash, metadata),
                 exact,
                 mut copy_source,
-                first,
+                mut first,
             ) = selector?;
             let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
@@ -3024,7 +3134,7 @@ impl Engine {
             let contents = selection == SourceSelection::Contents;
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
-                if let Some(first) = first {
+                if let Some(first) = first.take() {
                     Some(list(&prefix, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
@@ -3094,7 +3204,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, None).await?,
+                        None => list(&prefix, first.take()).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");
@@ -3383,6 +3493,17 @@ impl Engine {
         out.retain(|_| iter.next().unwrap());
         Ok(())
     }
+    /// The outcome of keeping a file of `size` that has the object's contents.
+    fn kept(&self, size: u64, change: local::MetadataChange, basis: MatchBasis) -> Outcome {
+        self.progress.bytes_unchanged.fetch_add(size, Relaxed);
+        match change {
+            local::MetadataChange::None => Outcome::Matched(basis),
+            local::MetadataChange::Updated => Outcome::Metadata(None),
+            local::MetadataChange::ConditionalGroup => Outcome::ConditionalGroup(None),
+            local::MetadataChange::OwnershipKept => Outcome::OwnershipKept(None),
+        }
+    }
+
     async fn download(
         self: &Arc<Self>,
         job: &mut Download,
@@ -3515,7 +3636,28 @@ impl Engine {
         } else {
             None
         };
+        // A condition on stored metadata is judged by the object itself.
+        let mut marker = (selected == Some(true) && permitted == Some(true))
+            .then(|| self.unchanged_download(job, existing))
+            .flatten();
+        if let Some(object) = marker.take_if(|object| object.kind() == ObjectKind::File) {
+            let metadata = object.metadata_or_plain();
+            let (args, preview) = (&self.args, self.args.dry_run);
+            // One that must be replaced for its metadata needs the object.
+            if let Some(change) = local::keep_unchanged_file(
+                root,
+                &path,
+                &metadata,
+                args,
+                Default::default(),
+                preview,
+            )? {
+                let basis = MatchBasis::quick(ObjectKind::File, args.copy_policy.compare);
+                return Ok(self.kept(object.size, change, basis));
+            }
+        }
         let mut initial_slot = None;
+        let clock = self.tuning.service_clock();
         let initial = if get_first {
             let slot = initial_slot.insert(self.tuning.requests.acquire().await);
             let get = self
@@ -3548,9 +3690,12 @@ impl Engine {
                     Permanent("S3 response length, range, or ETag differs".into())
                 );
             }
+            self.learn(&object, clock);
             object
         } else if let Some(object) = job.source_object.as_deref() {
             object.clone()
+        } else if let Some(marker) = marker {
+            marker
         } else {
             // The check is a request like any other, within the same limit;
             // its slot is free again before a transfer takes one.
@@ -3559,6 +3704,7 @@ impl Engine {
             self.source_head(&job.key, ask_checksums)
                 .await?
                 .map(|(object, _)| object)
+                .inspect(|object| self.learn(object, clock))
                 .ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -3599,20 +3745,7 @@ impl Engine {
             }
         }
         let mut initial = initial.map(|output| output.body);
-        let mut metadata = object.metadata.clone().unwrap_or(Metadata {
-            kind: object.kind(),
-            mode: if object.kind() == ObjectKind::Dir {
-                0o777
-            } else {
-                0o666
-            },
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
-            mtime: object.mtime,
-            nsec: 0,
-            hash: None,
-            hash_algorithm: HashAlgorithm::Blake3,
-        });
+        let mut metadata = object.metadata_or_plain();
         let source_time = (metadata.mtime, metadata.nsec);
         let explicit = job.metadata().unwrap_or_default();
         explicit.validate_kind(match object.kind() {
@@ -3855,15 +3988,7 @@ impl Engine {
             }
         }
         if let Some(change) = kept {
-            self.progress
-                .bytes_unchanged
-                .fetch_add(object.size, Relaxed);
-            return Ok(match change {
-                local::MetadataChange::None => Outcome::Matched(basis),
-                local::MetadataChange::Updated => Outcome::Metadata(None),
-                local::MetadataChange::ConditionalGroup => Outcome::ConditionalGroup(None),
-                local::MetadataChange::OwnershipKept => Outcome::OwnershipKept(None),
-            });
+            return Ok(self.kept(object.size, change, basis));
         }
         if self.args.dry_run {
             self.progress.add_bytes(object.size);
@@ -4084,9 +4209,10 @@ impl Engine {
                 .iter()
                 .any(|digest| digest.algorithm == HashAlgorithm::Blake3);
         let workers = self.part_workers();
-        let output = match super::writer::Writer::with_readback(
+        let output = match self.download_writer(
             file.clone(),
             object.size,
+            Some(part_size),
             !part_size.is_multiple_of(4096)
                 || digests
                     .iter()
@@ -4170,6 +4296,7 @@ impl Engine {
                             )
                             .await?;
                         output.flush().await?;
+                        output.write_back(offset, length);
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
                     let result = if parallel {
@@ -4295,6 +4422,24 @@ impl Engine {
         }
         state.clear()?;
         Ok(downloaded(object.size))
+    }
+    fn download_writer(
+        &self,
+        file: Arc<std::fs::File>,
+        size: u64,
+        part_size: Option<u64>,
+        readback: bool,
+    ) -> Result<super::writer::Writer> {
+        let writer = super::writer::Writer::with_readback(file, size, readback)?;
+        // Ranges that are written in different ways may not share a page.
+        let shared = part_size.is_some_and(|size| !size.is_multiple_of(super::writer::page()));
+        // A move removes the source next. Do not leave more of what is then
+        // the only copy unwritten than necessary.
+        Ok(if shared || self.args.copy_policy.moving {
+            writer.without_page_cache()
+        } else {
+            writer
+        })
     }
     fn download_digests(&self, metadata: &Metadata, expected: Option<&Digest>) -> Vec<Digest> {
         let mut digests = expected.cloned().into_iter().collect::<Vec<_>>();
@@ -4495,8 +4640,7 @@ impl Engine {
         let m = file.metadata()?;
         let identity = (m.dev(), m.ino());
         let mut cleanup = PartialCleanup::new(root, partial.clone(), identity);
-        let output =
-            super::writer::Writer::with_readback(file.clone(), object.size, digests.len() > 1)?;
+        let output = self.download_writer(file.clone(), object.size, None, digests.len() > 1)?;
         let copied = self
             .download_fast_range(
                 object,
@@ -5537,6 +5681,7 @@ mod tests {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            seen: OnceLock::new(),
             authorization: None,
             checksum_unsupported: Default::default(),
             first_upload_checksum_head: Default::default(),

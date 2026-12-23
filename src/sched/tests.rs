@@ -1089,7 +1089,7 @@ fn eager_connections_wait_for_a_planned_file_and_skip_empty_scans() {
         let sched = with_file.clone();
         std::thread::spawn(move || sched.wait_for_anticipated_file_work())
     };
-    with_file.anticipate_file_work();
+    with_file.anticipate_file_work(1, 1);
     assert!(waiter.join().unwrap());
 
     let empty = Arc::new(Sched::new(64, 128));
@@ -1115,6 +1115,72 @@ fn eager_connections_wait_for_a_planned_file_and_skip_empty_scans() {
 }
 
 #[test]
+fn held_connections_wait_for_a_small_plan_and_open_for_a_larger_one() {
+    let waiter = |sched: &Arc<Sched>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sched = sched.clone();
+        std::thread::spawn(move || tx.send(sched.wait_for_anticipated_file_work()));
+        rx
+    };
+    let long = Duration::from_secs(60);
+    let short = Duration::from_millis(20);
+    let soon = Duration::from_secs(5);
+
+    // A small plan keeps its worker waiting until the control is lent.
+    let small = Arc::new(Sched::new(64, 128));
+    small.hold_early_connections(long, 2, 100);
+    let rx = waiter(&small);
+    small.anticipate_file_work(2, 100);
+    small.push_file(test_job(b"one", 50));
+    small.push_file(test_job(b"two", 50));
+    assert!(rx.recv_timeout(short).is_err());
+    assert!(small.plan_fits_control());
+    assert!(rx.recv_timeout(short).is_err());
+    small.scan_done();
+    assert!(rx.recv_timeout(soon).unwrap());
+
+    // Too many files or bytes, queued or anticipated, open connections.
+    let outgrow: [fn(&Sched); 4] = [
+        |sched| sched.anticipate_file_work(3, 1),
+        |sched| sched.anticipate_file_work(1, 101),
+        |sched| {
+            for name in [b"a", b"b", b"c"] {
+                sched.push_file(test_job(name, 1));
+            }
+        },
+        |sched| {
+            sched.push_file(test_job(b"a", 60));
+            sched.push_file(test_job(b"b", 60));
+        },
+    ];
+    for grow in outgrow {
+        let sched = Arc::new(Sched::new(64, 128));
+        sched.hold_early_connections(long, 2, 100);
+        let rx = waiter(&sched);
+        grow(&sched);
+        assert!(rx.recv_timeout(soon).unwrap());
+        assert!(!sched.plan_fits_control());
+    }
+
+    // So does planning that takes longer than the workers wait.
+    let slow = Arc::new(Sched::new(64, 128));
+    slow.hold_early_connections(Duration::from_millis(1), 2, 100);
+    let rx = waiter(&slow);
+    slow.push_file(test_job(b"one", 50));
+    assert!(rx.recv_timeout(soon).unwrap());
+    assert!(!slow.plan_fits_control());
+
+    // Nothing is held back unless asked for, nor once the copy has failed.
+    assert!(!Sched::new(64, 128).plan_fits_control());
+    let failed = Arc::new(Sched::new(64, 128));
+    failed.hold_early_connections(long, 2, 100);
+    let rx = waiter(&failed);
+    failed.push_file(test_job(b"one", 50));
+    failed.abort();
+    assert!(rx.recv_timeout(soon).unwrap());
+}
+
+#[test]
 fn queued_files_wait_for_planning_and_wake_on_completion_or_abort() {
     for abort in [false, true] {
         let sched = Arc::new(Sched::new(64, 128));
@@ -1123,9 +1189,9 @@ fn queued_files_wait_for_planning_and_wake_on_completion_or_abort() {
             let sched = sched.clone();
             std::thread::spawn(move || tx.send(sched.next()).unwrap())
         };
-        sched.anticipate_file_work();
+        sched.anticipate_file_work(1, 1);
         let idx = sched.push_file(test_job(b"source", 4096));
-        sched.anticipate_file_work();
+        sched.anticipate_file_work(1, 1);
         assert!(matches!(
             rx.recv_timeout(Duration::from_millis(20)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -1670,7 +1736,7 @@ impl HoldingWorkers {
     fn start(sched: &Arc<Sched>, workers: usize) -> Self {
         // The copy's first file wakes everyone, whoever waits to learn of
         // file work included. These tests are about the files after it.
-        sched.anticipate_file_work();
+        sched.anticipate_file_work(1, 1);
         let (tx, taken) = std::sync::mpsc::channel();
         let threads = (0..workers)
             .map(|_| {
@@ -1931,7 +1997,7 @@ fn waiting_workers_divide_a_burst_into_whole_batches() {
     // then; woken when the burst ends, each takes a quarter.
     let workers = 4;
     let sched = Arc::new(Sched::new(4096, 8192));
-    sched.anticipate_file_work();
+    sched.anticipate_file_work(1, 1);
     sched.release_preflighted_work();
     let (tx, batches) = std::sync::mpsc::channel();
     let hold = Arc::new(std::sync::Barrier::new(workers + 1));
@@ -2000,7 +2066,7 @@ fn trickled_bursts_and_returned_work_leave_nothing_queued_while_workers_wait() {
     const FILES: usize = 4000;
     let workers = 6;
     let sched = Arc::new(Sched::new(4096, 8192));
-    sched.anticipate_file_work();
+    sched.anticipate_file_work(1, 1);
     sched.release_preflighted_work();
     let finished = Arc::new(AtomicUsize::new(0));
     let threads: Vec<_> = (0..workers)

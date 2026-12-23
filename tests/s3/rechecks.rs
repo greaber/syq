@@ -1,0 +1,861 @@
+//! What a rerun asks about files that have not changed, and what it notices.
+use super::*;
+use std::collections::BTreeMap;
+use std::sync::{atomic::AtomicI64, Mutex};
+
+#[derive(Clone)]
+struct Stored {
+    bytes: Vec<u8>,
+    /// When it was written, in seconds, by the service's clock.
+    modified: i64,
+    metadata: BTreeMap<String, String>,
+}
+impl Stored {
+    fn etag(&self) -> String {
+        use md5::Digest as _;
+        let digest = md5::Md5::digest(&self.bytes);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("\"{hex}\"")
+    }
+}
+
+struct State {
+    objects: Mutex<BTreeMap<String, Stored>>,
+    /// The service's clock, which only the test moves.
+    clock: AtomicI64,
+    log: Mutex<Vec<String>>,
+    /// Requests being answered now, and the most there were at once.
+    active: AtomicUsize,
+    most: AtomicUsize,
+    /// List keys in the opposite of byte order.
+    reversed: bool,
+    /// Milliseconds before an answer to a question.
+    slow: AtomicUsize,
+    /// Refuse a listing that starts after a key.
+    from_start_only: AtomicBool,
+}
+
+/// A small service that stores what it is sent.
+struct Store {
+    address: String,
+    state: Arc<State>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+    temp: tempfile::TempDir,
+    /// Whether syq takes the service to list in byte order, in debug builds.
+    divides: &'static str,
+    /// What the last copy printed.
+    said: Mutex<String>,
+}
+
+const START: i64 = 1_790_000_000;
+
+fn http_date(seconds: i64) -> String {
+    aws_smithy_types::DateTime::from_secs(seconds)
+        .fmt(aws_smithy_types::date_time::Format::HttpDate)
+        .unwrap()
+}
+
+fn answer(mut socket: TcpStream, state: &State) {
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        if socket.read(&mut byte).unwrap_or(0) == 0 {
+            return;
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap().split(' ');
+    let (method, target) = (first.next().unwrap(), first.next().unwrap());
+    let headers: BTreeMap<String, String> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let decode = |text: &str| {
+        percent_encoding::percent_decode_str(text)
+            .decode_utf8()
+            .unwrap()
+            .into_owned()
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query: BTreeMap<String, String> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (decode(name), decode(value)))
+        .collect();
+    let key = decode(path.strip_prefix("/bucket").unwrap());
+    let key = key.trim_start_matches('/').to_owned();
+    let mut body = vec![
+        0;
+        headers
+            .get("content-length")
+            .map_or(0, |n| n.parse().unwrap())
+    ];
+    if headers.contains_key("expect") {
+        socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+    }
+    if method == "PUT" {
+        socket.read_exact(&mut body).unwrap();
+    }
+    let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
+    state.most.fetch_max(active, Ordering::Relaxed);
+    // Long enough for others to arrive.
+    if method != "PUT" {
+        thread::sleep(Duration::from_millis(
+            state.slow.load(Ordering::Relaxed) as u64
+        ));
+    }
+    respond(
+        &mut socket,
+        state,
+        (method, target),
+        &headers,
+        &query,
+        key,
+        body,
+    );
+    state.active.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn respond(
+    socket: &mut TcpStream,
+    state: &State,
+    (method, target): (&str, &str),
+    headers: &BTreeMap<String, String>,
+    query: &BTreeMap<String, String>,
+    key: String,
+    body: Vec<u8>,
+) {
+    let now = state.clock.load(Ordering::Relaxed);
+    // Without a clock, objects are from its start and responses have no date.
+    let (now, date) = match now {
+        i64::MIN => (START, ("X-No-Date".to_owned(), String::new())),
+        now => (now, ("Date".to_owned(), http_date(now))),
+    };
+    let mut objects = state.objects.lock().unwrap();
+    let list = query.contains_key("list-type");
+    let copied = headers.get("x-amz-copy-source");
+    let operation = match (method, list, copied) {
+        ("GET", true, _) => "LIST",
+        ("PUT", _, Some(_)) => "COPY",
+        _ => method,
+    };
+    state.log.lock().unwrap().push(format!("{operation} {key}"));
+    let metadata = || {
+        let given = headers.iter();
+        given
+            .filter_map(|(name, value)| Some((name.strip_prefix("x-amz-meta-")?, value)))
+            .map(|(name, value)| (name.to_owned(), value.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    match operation {
+        "LIST" => {
+            let text = |name: &str| query.get(name).cloned().unwrap_or_default();
+            let (prefix, delimiter) = (text("prefix"), text("delimiter"));
+            let most: usize = text("max-keys").parse().unwrap_or(1000);
+            let mut keys: Vec<_> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
+            let mut after = text("start-after");
+            if !after.is_empty() && state.from_start_only.load(Ordering::Relaxed) {
+                let text = b"<Error><Code>InvalidArgument</Code></Error>";
+                return reply(socket, 400, &[date], text, false);
+            }
+            if state.reversed {
+                keys.reverse();
+            } else {
+                keys.retain(|key| **key > after);
+            }
+            let from: usize = text("continuation-token").parse().unwrap_or(0);
+            after.clear();
+            let page = keys.iter().skip(from).take(most);
+            let mut out = String::new();
+            for key in page {
+                let rest = &key[prefix.len()..];
+                if let Some(at) = rest.find('/').filter(|_| !delimiter.is_empty()) {
+                    let common = format!("{prefix}{}", &rest[..=at]);
+                    if after != common {
+                        out +=
+                            &format!("<CommonPrefixes><Prefix>{common}</Prefix></CommonPrefixes>");
+                        after = common;
+                    }
+                    continue;
+                }
+                let object = &objects[*key];
+                let time = aws_smithy_types::DateTime::from_secs(object.modified)
+                    .fmt(aws_smithy_types::date_time::Format::DateTime)
+                    .unwrap();
+                out += &format!(
+                    "<Contents><Key>{key}</Key><Size>{}</Size><ETag>{}</ETag><LastModified>{time}</LastModified></Contents>",
+                    object.bytes.len(),
+                    object.etag().replace('"', "&quot;"),
+                );
+            }
+            let more = from + most < keys.len();
+            let next = if more {
+                format!(
+                    "<NextContinuationToken>{}</NextContinuationToken>",
+                    from + most
+                )
+            } else {
+                String::new()
+            };
+            let text = format!(
+                "<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{out}</ListBucketResult>"
+            );
+            reply(socket, 200, &[date], text.as_bytes(), false);
+        }
+        "COPY" => {
+            let object = objects.get_mut(&key).unwrap();
+            object.modified = now;
+            object.metadata = metadata();
+            let text = format!(
+                "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                object.etag()
+            );
+            reply(socket, 200, &[date], text.as_bytes(), false);
+        }
+        "PUT" => {
+            let object = Stored {
+                bytes: body,
+                modified: now,
+                metadata: metadata(),
+            };
+            let etag = object.etag();
+            objects.insert(key, object);
+            reply(socket, 200, &[date, ("ETag".into(), etag)], b"", false);
+        }
+        "HEAD" | "GET" => {
+            let Some(object) = objects.get(&key).cloned() else {
+                return reply(socket, 404, &[date], b"", method == "HEAD");
+            };
+            let size = object.bytes.len();
+            let range = headers.get("range").map(|range| {
+                let (from, to) = range["bytes=".len()..].split_once('-').unwrap();
+                from.parse().unwrap()..to.parse::<usize>().unwrap() + 1
+            });
+            let mut fields = vec![
+                date,
+                ("ETag".into(), object.etag()),
+                ("Last-Modified".into(), http_date(object.modified)),
+            ];
+            if let Some(range) = &range {
+                let shown = format!("bytes {}-{}/{size}", range.start, range.end - 1);
+                fields.push(("Content-Range".into(), shown));
+            }
+            for (name, value) in &object.metadata {
+                fields.push((format!("x-amz-meta-{name}"), value.clone()));
+            }
+            let status = if range.is_some() { 206 } else { 200 };
+            let body = &object.bytes[range.unwrap_or(0..size)];
+            reply(socket, status, &fields, body, method == "HEAD");
+        }
+        _ => panic!("unexpected {method} {target}"),
+    }
+}
+
+impl Store {
+    fn new() -> Self {
+        Self::listing(false)
+    }
+    fn listing(reversed: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = Arc::new(State {
+            objects: Mutex::default(),
+            clock: START.into(),
+            log: Mutex::default(),
+            active: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            reversed,
+            slow: AtomicUsize::new(0),
+            from_start_only: AtomicBool::new(false),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (stopping, serving) = (stop.clone(), state.clone());
+        let worker = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stopping.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        let state = serving.clone();
+                        workers.push(thread::spawn(move || answer(socket, &state)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        Self {
+            address,
+            state,
+            stop,
+            worker: Some(worker),
+            temp: test_support::tempdir().unwrap(),
+            divides: "0",
+            said: Mutex::default(),
+        }
+    }
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.temp.path().join(name)
+    }
+    /// Files under `tree`, each with its own contents and time.
+    fn files(&self, count: usize) {
+        std::fs::create_dir(self.path("tree")).unwrap();
+        for i in 0..count {
+            let path = self.path(&format!("tree/{i:05}"));
+            std::fs::write(&path, format!("contents {i}")).unwrap();
+            set_time(&path, 1_700_000_000 + i as i64);
+        }
+    }
+    fn wait(&self, seconds: i64) {
+        self.state.clock.fetch_add(seconds, Ordering::Relaxed);
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--s3-region", "us-east-1"])
+            .args(["--s3-endpoint", &self.address])
+            .args(args)
+            .env("AWS_ACCESS_KEY_ID", "test-access")
+            .env("AWS_SECRET_ACCESS_KEY", "test-secret")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("AWS_PROFILE")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_CONFIG_FILE", self.path("no-config"))
+            .env("AWS_SHARED_CREDENTIALS_FILE", self.path("no-credentials"))
+            .env("XDG_CACHE_HOME", self.path("cache"))
+            .env(TREAT_HTTP_AS_HTTPS, "1")
+            .env("SYQ_TEST_S3_DIVIDE_LISTINGS", self.divides)
+            .current_dir(self.temp.path())
+            .capture_output()
+            .unwrap()
+    }
+    /// Run a copy that must succeed, and count its requests by kind.
+    fn cp(&self, args: &[&str]) -> BTreeMap<String, usize> {
+        self.state.log.lock().unwrap().clear();
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "{}\n{:?}",
+            output_text(&output),
+            self.state.log.lock().unwrap()
+        );
+        *self.said.lock().unwrap() = output_text(&output);
+        let mut counts = BTreeMap::new();
+        for request in self.state.log.lock().unwrap().iter() {
+            let kind = request.split(' ').next().unwrap().to_owned();
+            *counts.entry(kind).or_default() += 1;
+        }
+        counts
+    }
+    fn upload(&self, options: &[&str]) -> BTreeMap<String, usize> {
+        let args = ["tree", "--to", "s3://bucket", "--into", "backup"];
+        let markers = ["--s3-directory-markers", "none"];
+        self.cp(&[&args[..], &markers, options].concat())
+    }
+    fn download(&self) -> BTreeMap<String, usize> {
+        self.cp(&[
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "backup/tree",
+            "--as",
+            "out",
+        ])
+    }
+    fn edit(&self, key: &str, change: impl FnOnce(&mut Stored)) {
+        change(self.state.objects.lock().unwrap().get_mut(key).unwrap());
+    }
+    fn stored(&self, key: &str, name: &str) -> String {
+        self.state.objects.lock().unwrap()[key].metadata[name].clone()
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let ended = self.worker.take().unwrap().join();
+        if !thread::panicking() {
+            ended.unwrap();
+        }
+    }
+}
+
+fn set_time(path: &Path, seconds: i64) {
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds as u64);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+fn time(path: &Path) -> i64 {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).unwrap().mtime()
+}
+fn asked(counts: &BTreeMap<String, usize>, kind: &str) -> usize {
+    counts.get(kind).copied().unwrap_or(0)
+}
+
+const TIMES: [&str; 1] = ["--copy-metadata=mtime"];
+
+/// Upload `count` files.
+fn uploaded(count: usize) -> Store {
+    let store = Store::new();
+    store.files(count);
+    assert_eq!(asked(&store.upload(&[]), "PUT"), count);
+    store
+}
+fn only_lists(counts: &BTreeMap<String, usize>) {
+    assert_eq!(counts.keys().collect::<Vec<_>>(), ["LIST"], "{counts:?}");
+}
+/// Another client replaces an object's metadata, which leaves its contents,
+/// size and ETag alone, and another object's contents.
+fn replace_two(store: &Store) {
+    let now = store.state.clock.load(Ordering::Relaxed);
+    store.edit("backup/tree/00007", |object| {
+        object.modified = now;
+        object.metadata.insert("syq-mtime".into(), "5".into());
+    });
+    store.edit("backup/tree/00008", |object| {
+        object.modified = now;
+        object.bytes[0] = b'X';
+        object.metadata.insert("syq-mtime".into(), "6".into());
+        object.metadata.remove("syq-blake3");
+    });
+}
+
+#[test]
+fn a_rerun_of_an_upload_needs_only_the_listing() {
+    for (count, divides) in [(12, "0"), (100, "0"), (2100, "0"), (12, "1"), (2100, "1")] {
+        let mut store = uploaded(count);
+        store.divides = divides;
+        for _ in 0..2 {
+            let again = store.upload(&[]);
+            only_lists(&again);
+            assert!(asked(&again, "LIST") <= 1 + count / 200, "{again:?}");
+        }
+        // Many new files are checked as in any other copy: where the order of
+        // a listing is known, it shows them absent.
+        for i in 0..100 {
+            std::fs::write(store.path(&format!("tree/new{i}")), "new").unwrap();
+        }
+        let again = store.upload(&[]);
+        assert_eq!(asked(&again, "PUT"), 100, "{again:?}");
+        assert!(divides == "0" || asked(&again, "HEAD") == 0, "{again:?}");
+    }
+}
+
+/// Directories have marker objects, and a symlink is stored as its target.
+#[test]
+fn a_rerun_of_a_whole_tree_needs_only_the_listing() {
+    let store = Store::new();
+    store.files(20);
+    for name in ["tree/a", "tree/a/empty", "tree/b"] {
+        std::fs::create_dir(store.path(name)).unwrap();
+    }
+    std::os::unix::fs::symlink("00001", store.path("tree/a/link")).unwrap();
+    let args = ["tree", "--to", "s3://bucket", "--into", "backup"];
+    assert_eq!(asked(&store.cp(&args), "PUT"), 25);
+    only_lists(&store.cp(&args));
+    store.wait(10);
+    assert_eq!(asked(&store.download(), "GET"), 21);
+    let again = store.download();
+    // The symlink is read, and one asks about the directory's own name.
+    let (heads, gets) = (asked(&again, "HEAD"), asked(&again, "GET"));
+    assert!(heads <= 2 && gets <= 1, "{again:?}");
+    // The object with a symlink's target for its contents becomes a file.
+    std::fs::remove_file(store.path("tree/a/link")).unwrap();
+    std::fs::write(store.path("tree/a/link"), "00001").unwrap();
+    assert_eq!(asked(&store.cp(&args), "PUT"), 1);
+}
+
+/// Where a complete listing of a small prefix shows most files to be new, as
+/// in a first copy, what is remembered about the others must not change that.
+/// A few files are asked about before the listing answers.
+#[test]
+fn new_files_beside_remembered_ones_need_no_request_each() {
+    for (known, new) in [(12, 939), (12, 2100), (600, 700)] {
+        let store = uploaded(known);
+        for i in 0..new {
+            std::fs::write(store.path(&format!("tree/new{i:05}")), "new").unwrap();
+        }
+        let again = store.upload(&["--dry-run"]);
+        assert!(asked(&again, "HEAD") < new / 2, "{known} {new} {again:?}");
+    }
+}
+
+/// Only what a listing shows is relied on, so its order does not matter.
+#[test]
+fn an_unordered_listing_costs_requests_and_nothing_else() {
+    let store = Store::listing(true);
+    store.files(2100);
+    store.upload(&[]);
+    std::fs::write(store.path("tree/00500"), "changed").unwrap();
+    std::fs::write(store.path("tree/99999"), "new").unwrap();
+    let again = store.upload(&[]);
+    assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
+    // Every page shows the same last keys.
+    assert!(asked(&again, "HEAD") < 2000, "{again:?}");
+}
+
+/// Listing where expected files are is only a shortcut.
+#[test]
+fn a_service_that_refuses_the_shortcut_gets_a_request_for_each_file() {
+    let store = uploaded(1000);
+    store.state.from_start_only.store(true, Ordering::Relaxed);
+    let again = store.upload(&[]);
+    assert_eq!(asked(&again, "HEAD"), 1000, "{again:?}");
+    assert_eq!(asked(&again, "PUT"), 0, "{again:?}");
+}
+
+/// A few files among many others.
+#[test]
+fn a_small_upload_into_a_large_prefix_reads_one_page() {
+    let store = uploaded(20);
+    let other = store.state.objects.lock().unwrap()["backup/tree/00001"].clone();
+    let others = (0..3000).map(|i| (format!("backup/a{i:05}"), other.clone()));
+    store.state.objects.lock().unwrap().extend(others);
+    let again = store.upload(&[]);
+    only_lists(&again);
+    assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
+}
+
+/// Another client stores the same bytes without syq's metadata.
+#[test]
+fn an_upload_restores_metadata_that_another_client_dropped() {
+    let store = uploaded(100);
+    store.wait(10);
+    let now = store.state.clock.load(Ordering::Relaxed);
+    store.edit("backup/tree/00007", |object| {
+        object.modified = now;
+        object.metadata.clear();
+    });
+    assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+    assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), "1700000007");
+}
+
+#[test]
+fn an_upload_notices_what_changed_on_either_side() {
+    let store = uploaded(100);
+    store.wait(10);
+    replace_two(&store);
+    std::fs::write(store.path("tree/00003"), "changed").unwrap();
+    // The same contents at another time are compared, and need nothing.
+    set_time(&store.path("tree/00004"), 1_600_000_000);
+    let again = store.upload(&[]);
+    assert_eq!(asked(&again, "HEAD"), 4, "{again:?}");
+    assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
+    assert_eq!(asked(&again, "COPY"), 0, "{again:?}");
+    assert_eq!(store.stored("backup/tree/00008", "syq-mtime"), "1700000008");
+}
+
+/// The page that shows most files unchanged is the only listing.
+#[test]
+fn a_few_changed_files_need_no_second_listing() {
+    let store = uploaded(100);
+    for i in 0..10 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), "changed").unwrap();
+    }
+    let again = store.upload(&[]);
+    assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
+    assert_eq!(asked(&again, "HEAD"), 10, "{again:?}");
+    assert_eq!(asked(&again, "PUT"), 10, "{again:?}");
+}
+
+/// A tool can change a file and set its old time again.
+#[test]
+fn a_changed_size_is_noticed_at_an_unchanged_time() {
+    for option in [&[][..], &["--compare", "size"], &TIMES] {
+        let store = uploaded(20);
+        store.wait(60);
+        store.upload(option);
+        store.download();
+        let (source, copy) = (store.path("tree/00003"), store.path("out/00004"));
+        std::fs::write(&source, "longer contents than before").unwrap();
+        set_time(&source, 1_700_000_003);
+        assert_eq!(asked(&store.upload(option), "PUT"), 1, "{option:?}");
+        std::fs::write(&copy, "longer contents than before").unwrap();
+        set_time(&copy, 1_700_000_004);
+        let args = [
+            "--from",
+            "s3://bucket",
+            "--src-dir",
+            "backup/tree",
+            "--as",
+            "out",
+        ];
+        store.cp(&[&args[..], option].concat());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"contents 4", "{option:?}");
+    }
+}
+
+/// A request count or worker count that a copy of these files refuses is
+/// refused before pruning, also when none of them has changed.
+#[test]
+fn an_impossible_worker_count_is_refused_before_pruning() {
+    let store = uploaded(20);
+    let extra = store.state.objects.lock().unwrap()["backup/tree/00001"].clone();
+    let key = "backup/tree/extra".to_owned();
+    store.state.objects.lock().unwrap().insert(key, extra);
+    let args = ["--srcs-in", "tree", "--to", "s3://bucket", "--into"];
+    let prune = ["backup/tree", "--prune-before", "--prune"];
+    let workers = ["--performance-tuning", "s3-objects=4097"];
+    let output = store.run(&[&args[..], &prune, &workers].concat());
+    let text = output_text(&output);
+    assert!(
+        text.contains("exceeds the available small-upload capacity"),
+        "{text}"
+    );
+    assert!(!store
+        .state
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|asked| asked.starts_with("POST")));
+}
+
+#[test]
+fn a_request_limit_holds_for_the_first_listing_too() {
+    let store = uploaded(1000);
+    store.state.slow.store(5, Ordering::Relaxed);
+    for option in ["--resource-limits", "--performance-tuning"] {
+        store.state.most.store(0, Ordering::Relaxed);
+        only_lists(&store.upload(&[option, "s3-requests=1"]));
+        assert_eq!(store.state.most.load(Ordering::Relaxed), 1, "{option}");
+    }
+}
+
+/// Without a `Date`, nothing tells how old an object is.
+#[test]
+fn a_service_without_a_clock_is_asked_about_each_file() {
+    let store = Store::new();
+    store.state.clock.store(i64::MIN, Ordering::Relaxed);
+    store.files(20);
+    store.upload(&[]);
+    for _ in 0..2 {
+        assert_eq!(asked(&store.upload(&[]), "HEAD"), 20);
+    }
+}
+
+/// Matching metadata opens each file, as it does without the records.
+#[test]
+fn a_download_that_matches_times_reports_a_file_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let store = uploaded(20);
+    store.wait(10);
+    store.download();
+    let closed = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(store.path("out/00004"), closed).unwrap();
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--src-dir",
+        "backup/tree",
+        "--as",
+        "out",
+    ];
+    let output = store.run(&[&args[..], &TIMES].concat());
+    assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+}
+
+/// An upload that also matches times needs the stored one, which can change
+/// without the contents.
+#[test]
+fn an_upload_that_matches_times_notices_a_replaced_time() {
+    let store = uploaded(100);
+    // The response to an upload does not say when the object was written.
+    store.wait(60);
+    assert_eq!(asked(&store.upload(&TIMES), "HEAD"), 100);
+    only_lists(&store.upload(&TIMES));
+    replace_two(&store);
+    set_time(&store.path("tree/00003"), 1_600_000_000);
+    let again = store.upload(&TIMES);
+    assert_eq!(asked(&again, "COPY"), 2, "{again:?}");
+    assert_eq!(asked(&again, "PUT"), 1, "{again:?}");
+    assert_eq!(store.stored("backup/tree/00003", "syq-mtime"), "1600000000");
+    assert_eq!(store.stored("backup/tree/00007", "syq-mtime"), "1700000007");
+}
+
+/// An object written again within the second it was read in looks the same in
+/// a listing, though its stored time may differ.
+#[test]
+fn a_stored_time_just_written_is_asked_for_again() {
+    let store = uploaded(100);
+    store.wait(2);
+    for _ in 0..2 {
+        assert_eq!(asked(&store.upload(&TIMES), "HEAD"), 100);
+    }
+    store.edit("backup/tree/00001", |object| {
+        object.metadata.insert("syq-mtime".into(), "5".into());
+    });
+    assert_eq!(asked(&store.upload(&TIMES), "COPY"), 1);
+}
+
+#[test]
+fn stricter_uploads_still_ask_about_each_object() {
+    let store = uploaded(100);
+    for option in [
+        &["--compare", "hash"][..],
+        &["--if-exists", "error-if-different"],
+        &["--if-exists", "update-if-older"],
+    ] {
+        let again = store.upload(option);
+        assert_eq!(asked(&again, "HEAD"), 100, "{option:?} {again:?}");
+    }
+}
+
+#[test]
+fn a_damaged_or_missing_cache_costs_only_requests() {
+    let store = uploaded(100);
+    store.wait(10);
+    let directory = store.path("cache/syq/s3-seen");
+    let record = || {
+        let entry = std::fs::read_dir(&directory).unwrap().next().unwrap();
+        entry.unwrap().path()
+    };
+    let good = std::fs::read(record()).unwrap();
+    let mut flipped = good.clone();
+    flipped[40] ^= 1;
+    for damaged in [&b""[..], &good[..good.len() - 1], &flipped] {
+        std::fs::write(record(), damaged).unwrap();
+        assert_eq!(asked(&store.upload(&[]), "HEAD"), 100);
+        only_lists(&store.upload(&[]));
+    }
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    std::fs::write(store.path("cache"), "not a directory").unwrap();
+    assert_eq!(asked(&store.upload(&[]), "HEAD"), 100);
+}
+
+#[test]
+fn an_upload_that_prunes_uses_its_complete_listing() {
+    let store = uploaded(100);
+    store.wait(10);
+    let args = ["--srcs-in", "tree", "--to", "s3://bucket", "--into"];
+    let prune = [&args[..], &["backup/tree", "--prune"]].concat();
+    // The first run knows nothing of this destination.
+    store.cp(&prune);
+    only_lists(&store.cp(&prune));
+}
+
+#[test]
+fn a_rerun_of_a_download_needs_only_the_listing() {
+    let store = uploaded(100);
+    store.wait(10);
+    assert_eq!(asked(&store.download(), "GET"), 100);
+    let again = store.download();
+    assert_eq!(asked(&again, "GET"), 0, "{again:?}");
+    // One asks whether an object has the directory's own name.
+    assert_eq!(asked(&again, "HEAD"), 1, "{again:?}");
+    assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
+
+    store.wait(5);
+    replace_two(&store);
+    std::fs::write(store.path("out/00009"), "changed").unwrap();
+    let again = store.download();
+    assert!(asked(&again, "HEAD") <= 4, "{again:?}");
+    assert_eq!(time(&store.path("out/00007")), 1_700_000_007);
+    assert_eq!(time(&store.path("out/00008")), 6);
+    assert_eq!(std::fs::read(store.path("out/00008")).unwrap()[0], b'X');
+    let restored = std::fs::read_to_string(store.path("out/00009")).unwrap();
+    assert_eq!(restored, "contents 9");
+}
+
+/// A repeated download of a name lists it before knowing that it is still a
+/// directory's.
+#[test]
+fn a_directory_that_became_an_object_is_downloaded_as_one() {
+    let store = uploaded(20);
+    store.wait(10);
+    let args = ["--from", "s3://bucket", "backup/tree", "--into", "copies"];
+    assert_eq!(asked(&store.cp(&args), "GET"), 20);
+    store.state.slow.store(100, Ordering::Relaxed);
+    store.state.most.store(0, Ordering::Relaxed);
+    let again = store.cp(&args);
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "LIST")), (1, 1));
+    assert_eq!(store.state.most.load(Ordering::Relaxed), 2, "at once");
+    let mut objects = store.state.objects.lock().unwrap();
+    let mut object = objects["backup/tree/00001"].clone();
+    objects.clear();
+    object.metadata.clear();
+    objects.insert("backup/tree".into(), object);
+    drop(objects);
+    std::fs::remove_dir_all(store.path("copies")).unwrap();
+    store.cp(&args);
+    let copied = std::fs::read(store.path("copies/tree")).unwrap();
+    assert_eq!(copied, b"contents 1");
+}
+
+/// Nothing lists objects named one by one, so nothing would use a record.
+#[test]
+fn objects_named_one_by_one_leave_no_records() {
+    let store = uploaded(20);
+    store.wait(10);
+    std::fs::remove_dir_all(store.path("cache")).unwrap();
+    let names: Vec<_> = (0..20).map(|i| format!("backup/tree/{i:05}")).collect();
+    let names = names.iter().map(String::as_str);
+    let mut args = vec!["--from", "s3://bucket"];
+    args.extend(names.chain(["--into", "copies"]));
+    assert_eq!(asked(&store.cp(&args), "LIST"), 0);
+    assert!(!store.path("cache/syq/s3-seen").exists());
+}
+
+/// Objects from other tools have no stored time: a download gives them their
+/// Last-Modified time.
+#[test]
+fn a_rerun_recognizes_what_other_tools_uploaded() {
+    let store = uploaded(100);
+    for object in store.state.objects.lock().unwrap().values_mut() {
+        object.metadata.clear();
+    }
+    store.wait(10);
+    store.download();
+    assert_eq!(time(&store.path("out/00001")), START);
+    let again = store.download();
+    assert_eq!(asked(&again, "GET"), 0, "{again:?}");
+    assert_eq!(asked(&again, "HEAD"), 1, "{again:?}");
+}
+
+/// A condition on the service's time means that time, also where nothing is
+/// asked.
+#[test]
+fn a_rerun_filters_by_the_time_of_the_object() {
+    let store = uploaded(100);
+    store.wait(10);
+    let args = [
+        "--from",
+        "s3://bucket",
+        "--src-dir",
+        "backup/tree",
+        "--as",
+        "out",
+    ];
+    // The files are from 2023, the objects from 2026.
+    let filter = [
+        "--where",
+        "src.s3_last_modified > timestamp('2025-01-01T00:00:00Z')",
+    ];
+    let stored = [&args[..], &["--where", "src.mode >= 0"]].concat();
+    let args = [&args[..], &filter].concat();
+    assert_eq!(asked(&store.cp(&args), "GET"), 100);
+    // A condition on what is stored with an object asks for it.
+    assert_eq!(asked(&store.cp(&stored), "HEAD"), 101);
+    let again = store.cp(&args);
+    assert!(asked(&again, "HEAD") <= 1, "{again:?}");
+    let said = store.said.lock().unwrap();
+    assert!(said.contains("100 matched"), "{said}");
+}

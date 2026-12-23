@@ -783,6 +783,142 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
     output.finish().await.unwrap();
 }
 
+/// Other ranges finish while this one is under way, before or after its
+/// connection breaks. Every block has to end up where the last attempt put it.
+#[tokio::test(start_paused = true)]
+async fn a_range_moves_to_the_page_cache_between_blocks_and_after_a_retry() {
+    const MIB: usize = 1 << 20;
+    enum Step {
+        Data(bytes::Bytes),
+        Fail,
+        Others(Arc<crate::progress::Progress>),
+    }
+    struct Steps(VecDeque<Step>);
+    impl http_body::Body for Steps {
+        type Data = bytes::Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            loop {
+                return Poll::Ready(match self.0.pop_front() {
+                    Some(Step::Data(data)) => Some(Ok(http_body::Frame::data(data))),
+                    Some(Step::Fail) => Some(Err(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionReset,
+                    ))),
+                    Some(Step::Others(progress)) => {
+                        progress.add_bytes(10 * MIB as u64);
+                        continue;
+                    }
+                    None => None,
+                });
+            }
+        }
+    }
+    let bytes: Vec<u8> = (0..4 * MIB).map(|i| (i / 1024 % 251) as u8 + 1).collect();
+    let block = |i: usize| {
+        Step::Data(bytes::Bytes::copy_from_slice(
+            &bytes[i * MIB..(i + 1) * MIB],
+        ))
+    };
+    #[derive(Clone)]
+    struct Retried(Arc<Mutex<Option<Steps>>>);
+    impl std::fmt::Debug for Retried {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Retried")
+        }
+    }
+    impl HttpConnector for Retried {
+        fn call(&self, _: HttpRequest) -> HttpConnectorFuture {
+            let body = self.0.lock().unwrap().take().expect("one retry");
+            let mut response =
+                HttpResponse::new(206.try_into().unwrap(), SdkBody::from_body_1_x(body));
+            let headers = response.headers_mut();
+            headers.insert("etag", "fixture");
+            headers.insert("content-length", "4194304");
+            headers.insert("content-range", "bytes 0-4194303/4194304");
+            HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+    for broken_after_the_move in [false, true] {
+        let dir = crate::test_support::tempdir().unwrap();
+        let create = |name| Arc::new(std::fs::File::create_new(dir.path().join(name)).unwrap());
+        let size = bytes.len() as u64;
+        let output = writer::Writer::with_readback(create("cached"), size, false)
+            .unwrap()
+            .with_direct(create("direct"))
+            .with_cache_room(8 * MIB as u64);
+        let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "1"]);
+        engine
+            .progress
+            .bytes_total
+            .store(size + 10 * MIB as u64, Relaxed);
+        let others = || Step::Others(engine.progress.clone());
+        let (first, retried) = if broken_after_the_move {
+            (
+                vec![block(0), others(), block(1), Step::Fail],
+                vec![block(0), block(1), block(2), block(3)],
+            )
+        } else {
+            (
+                vec![block(0), Step::Fail],
+                vec![block(0), block(1), others(), block(2), block(3)],
+            )
+        };
+        let connector = Retried(Arc::new(Mutex::new(Some(Steps(retried.into())))));
+        engine.client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "fixture",
+                ))
+                .http_client(http_client_fn(move |_, _| {
+                    SharedHttpConnector::new(connector.clone())
+                }))
+                .build(),
+        );
+        let object = Object {
+            key: "object".into(),
+            size,
+            etag: "fixture".into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 0,
+        };
+        let first = Steps(first.into());
+        let hash = engine
+            .download_fast_range(
+                &object,
+                &output,
+                0,
+                size,
+                Some(ByteStream::new(SdkBody::from_body_1_x(first))),
+                None,
+                Some(HashAlgorithm::Blake3),
+                None,
+            )
+            .await
+            .unwrap();
+        output.finish().await.unwrap();
+        assert_eq!(
+            hash,
+            Digest::hash_bytes(HashAlgorithm::Blake3, &bytes).value
+        );
+        let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+        let (direct, cached) = (read("direct"), read("cached"));
+        let moved = if broken_after_the_move { MIB } else { 2 * MIB };
+        assert!(direct == bytes[..moved]);
+        if broken_after_the_move {
+            assert!(cached == bytes);
+        } else {
+            assert!(cached[..moved].iter().all(|&b| b == 0) && cached[moved..] == bytes[moved..]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn response_read_errors_are_distinct_from_file_and_request_errors() {
     use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
@@ -1119,4 +1255,137 @@ async fn a_compared_download_holds_its_request_slot_while_paced() {
         std::fs::read(dir.path().join("destination")).unwrap(),
         b"target-bytes"
     );
+}
+
+/// Serves ranges of `object`. The first request for the range at `slow` gets
+/// 128 KiB a second and all others 100 times that. The second request for it
+/// breaks off.
+#[derive(Debug, Clone)]
+struct SlowRange {
+    object: bytes::Bytes,
+    slow: usize,
+    requests: Arc<Mutex<Vec<usize>>>,
+}
+impl HttpConnector for SlowRange {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let range = request.headers().get("range").unwrap();
+        let (start, last) = range
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        let (start, last): (usize, usize) = (start.parse().unwrap(), last.parse().unwrap());
+        self.requests.lock().unwrap().push(start);
+        let of_slow = |start: &&usize| (self.slow..self.slow + (4 << 20)).contains(*start);
+        let requests = self.requests.lock().unwrap();
+        let earlier = requests.iter().filter(of_slow).count() - usize::from(of_slow(&&start));
+        let mut bytes = self.object.slice(start..=last);
+        if of_slow(&&start) && earlier == 1 {
+            bytes.truncate(bytes.len() / 2);
+        }
+        let slow = of_slow(&&start) && earlier == 0;
+        let delay = Duration::from_millis(if slow { 500 } else { 5 });
+        let chunks = (0..bytes.len()).step_by(64 << 10);
+        let chunks = chunks.map(|at| bytes.slice(at..bytes.len().min(at + (64 << 10))));
+        let body = Body {
+            chunks: chunks.collect(),
+            delay,
+            ready: Box::pin(tokio::time::sleep(delay)),
+            dropped: None,
+        };
+        let mut response = HttpResponse::new(206.try_into().unwrap(), SdkBody::from_body_1_x(body));
+        let headers = response.headers_mut();
+        headers.insert("etag", "\"fixture-v1\"");
+        headers.insert("content-length", (last + 1 - start).to_string());
+        let total = self.object.len();
+        headers.insert("content-range", format!("bytes {start}-{last}/{total}"));
+        HttpConnectorFuture::ready(Ok(response))
+    }
+}
+
+/// One range gets hardly any of the path. It goes on where it was, on another
+/// connection, so the copy does not wait half a minute for it. That is none of
+/// its retries.
+#[tokio::test(start_paused = true)]
+async fn an_overdue_range_goes_on_where_it_was() {
+    const PART: usize = 4 << 20;
+    // From 256 MiB on, ranges are written directly where the filesystem can.
+    for size in [12 * PART, 64 * PART] {
+        let dir = crate::test_support::tempdir().unwrap();
+        let path = dir.path().join("object");
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap(),
+        );
+        file.set_len(size as u64).unwrap();
+        let output = writer::Writer::with_readback(file.clone(), size as u64, false).unwrap();
+        // On a slow disk, this can change under way.
+        let direct = output.direct(0);
+        let bytes = bytes::Bytes::from(data_sized(size));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let connector = SlowRange {
+            object: bytes.clone(),
+            slow: 5 * PART,
+            requests: requests.clone(),
+        };
+        let mut engine = super::buffer_tests::planning_engine(&["--s3-retries", "1"]);
+        engine.client = crate::s3::client::throttling_tests::client(connector);
+        engine.tuning.observe_control(Duration::from_millis(20));
+        engine.tuning.configure(12, 64, false);
+        let progress = engine.progress.clone();
+        progress.bytes_total.store(12 * PART as u64, Relaxed);
+        let left = progress.clone();
+        engine.tuning.follow_requests(move || left.bytes_left());
+        let object = Object {
+            key: "object".into(),
+            size: size as u64,
+            etag: "\"fixture-v1\"".into(),
+            version: None,
+            metadata: None,
+            checksums: Default::default(),
+            mtime: 0,
+        };
+        let started = Instant::now();
+        let ranges = (0..12).map(|i| {
+            let hash = Some(HashAlgorithm::Blake3);
+            engine.download_fast_range(
+                &object,
+                &output,
+                (i * PART) as u64,
+                PART as u64,
+                None,
+                None,
+                hash,
+                None,
+            )
+        });
+        let hashes = futures_util::future::try_join_all(ranges).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        output.finish().await.unwrap();
+        let written = std::fs::read(&path).unwrap();
+        for (i, hash) in hashes.into_iter().enumerate() {
+            let part = i * PART..(i + 1) * PART;
+            assert!(written[part.clone()] == bytes[part.clone()], "{i}");
+            let expected = Digest::hash_bytes(HashAlgorithm::Blake3, &bytes[part]);
+            assert_eq!(hash, expected.value, "{i}");
+        }
+        let requests = requests.lock().unwrap();
+        let slow: Vec<_> = requests
+            .iter()
+            .filter(|start| (5 * PART..6 * PART).contains(*start))
+            .collect();
+        // It goes on, and starts over once the answer has broken off.
+        assert_eq!((requests.len(), slow.len()), (14, 3), "{requests:?}");
+        assert_eq!((*slow[0], *slow[2]), (5 * PART, 5 * PART));
+        assert!(*slow[1] > 5 * PART || direct, "{requests:?}");
+        assert_eq!(engine.progress.bytes_left(), 0);
+    }
 }

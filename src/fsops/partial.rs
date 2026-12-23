@@ -4129,11 +4129,10 @@ impl FsOps {
                 .create_operator_directory(*mode, *require_absent)
                 .map(|(anchor, created)| Response::OperatorDirectoryCreated { anchor, created }),
             Request::AnchorDestination {
-                expected_dev,
-                expected_ino,
+                expected,
                 request_prefix,
             } => self
-                .anchor_destination(*expected_dev, *expected_ino, request_prefix)
+                .anchor_destination(*expected, request_prefix)
                 .map(Response::DestinationRegistered),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
             Request::CopySmallFiles(payloads) => self.copy_small_files(payloads),
