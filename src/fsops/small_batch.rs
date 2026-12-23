@@ -1487,14 +1487,15 @@ impl FsOps {
         guard: Option<Guard>,
     ) -> Result<(SmallPut, Option<PatchSource<'a>>)> {
         self.check_payload(&patch.data, patch.hash)?;
-        if let Some(old) = &old {
-            reuses_own_end(patch, old.metadata()?.len())?;
-        }
         // The patch's new data was checked above, and its put is published
         // without another check, so it carries no payload hash.
         // The file it replaces is open here, so its mode is known.
         let scanned = match &old {
-            Some(old) => ScannedDestination::File(old.metadata()?.mode() & 0o7777),
+            Some(old) => {
+                let metadata = old.metadata()?;
+                reuses_own_end(patch, metadata.len())?;
+                ScannedDestination::File(metadata.mode() & 0o7777)
+            }
             None => ScannedDestination::Unknown,
         };
         let put = |data: Vec<u8>| SmallPut {

@@ -284,7 +284,8 @@ syq cp --srcs-in source --to host --into destination \
 Set `request-size` too, since it otherwise follows the comparison block size.
 In `syq rsync`, `-B` / `--block-size` sets the comparison block size. Setting
 `request-size`, `pipeline-depth` or `split-min-size` also fixes the block:
-4 MiB unless you set another, or `request-size` if that is smaller.
+4 MiB unless you set another, or `request-size` if that is smaller, but never
+less than 64 KiB.
 
 ### Batch size and splitting
 

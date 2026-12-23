@@ -3954,7 +3954,7 @@ impl Worker {
             return Ok(());
         }
         let job = self.job(idx);
-        let block = self.write_size(
+        let block = self.opts.write_size(
             self.opts
                 .tuning
                 .streaming_request_size(self.opts.block, self.bwlimit.as_deref()),
@@ -4159,21 +4159,11 @@ impl Worker {
     }
 
     pub(super) fn transfer_block(&self) -> u64 {
-        self.write_size(
+        self.opts.write_size(
             self.opts
                 .tuning
                 .request_size(self.opts.block, self.bwlimit.as_deref()),
         )
-    }
-
-    /// The bytes one request writes, given the configured size: a restricted
-    /// receiver takes only whole units (`FsOps::require_whole_unit_writes`).
-    fn write_size(&self, configured: u64) -> u64 {
-        if self.opts.restricted_receiver {
-            crate::proto::whole_units(configured)
-        } else {
-            configured
-        }
     }
 
     /// Pace `bytes` under `--bwlimit`, as `BandwidthLimit::wait` does, but

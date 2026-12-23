@@ -1556,7 +1556,9 @@ impl FsOps {
                 "staged comparison basis",
             )?;
             // Never replace an existing partial with an older final-file donor.
-            clear_cut_unit(&output, old_len, len)?;
+            if !compare_final {
+                clear_cut_unit(&output, old_len, len)?;
+            }
             ensure_copy_length(&output, len)?;
             let in_use = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, false),
@@ -1670,7 +1672,10 @@ impl FsOps {
                 }
             }
         }
-        clear_cut_unit(&output, old_len, len)?;
+        // What was copied block by block is whole blocks only.
+        if cloned || own {
+            clear_cut_unit(&output, old_len, len)?;
+        }
         ensure_copy_length(&output, len)?;
         #[cfg(target_os = "linux")]
         if let Some(mut pending) = copied {
@@ -3107,7 +3112,8 @@ impl FsOps {
         })?;
         let end = off + u64::from(len);
         anyhow::ensure!(
-            hashes_whole_blocks(off, u64::from(len), block, file.metadata()?.len()),
+            u64::from(len).is_multiple_of(block)
+                || hashes_whole_blocks(off, u64::from(len), block, file.metadata()?.len()),
             "invalid hash window"
         );
         let mut buffer = vec![0; block.min(u64::from(len)) as usize];

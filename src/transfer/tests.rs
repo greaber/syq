@@ -12869,9 +12869,10 @@ fn adaptive_comparison(
 
 #[test]
 fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
-    // At 512 bytes per request a fixed 4 MiB window would ask for
-    // 8192 hashes and could overrun both endpoints' reply queues.
-    let size = 1025 * 512;
+    // The limit asks for less than the smallest comparison block, and leaves
+    // that one. The windows still hold few enough blocks for both endpoints'
+    // reply queues.
+    let size = 40 * crate::proto::MIN_HASH_BLOCK_BYTES + 512;
     let (mut worker, handle, job, src, dst) = adaptive_comparison(
         size,
         true,

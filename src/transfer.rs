@@ -811,6 +811,16 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// The bytes one request writes, given the configured size: a restricted
+    /// receiver takes only whole units (`FsOps::require_whole_unit_writes`).
+    fn write_size(&self, configured: u64) -> u64 {
+        if self.restricted_receiver {
+            crate::proto::whole_units(configured)
+        } else {
+            configured
+        }
+    }
+
     /// Only ordinary pulls use the source control connection exclusively for
     /// scans between their roots.
     fn can_queue_scans(&self) -> bool {
@@ -3917,9 +3927,9 @@ fn run_transfer(
     if opts.benchmark.is_some() {
         crate::output::diagnostic!(
             "syq: tuning before transport selection: request-size={} bytes (ordinary ceiling, after logical pacing), adaptive-ordinary-requests={}, streaming-block-size={} bytes, pipeline-depth={}, hash-block-size={} bytes, copy-path={}, transfer-strategy={} (block reuse {}), batch-files={}, batch-bytes={}, split-min-size={}",
-            opts.tuning.request_size(block, bwlimit.as_deref()),
+            opts.write_size(opts.tuning.request_size(block, bwlimit.as_deref())),
             opts.adaptive_ranges(),
-            opts.tuning.streaming_request_size(block, bwlimit.as_deref()),
+            opts.write_size(opts.tuning.streaming_request_size(block, bwlimit.as_deref())),
             opts.tuning.pipeline_label(opts.same_host, opts.tuning.request_size(block, bwlimit.as_deref())), block,
             opts.tuning.copy_path.unwrap_or_default(),
             opts.transfer_strategy.as_str(),
@@ -4458,8 +4468,8 @@ fn run_transfer(
                     if transport_paced && id == 0 && opts.verbose > 0 {
                         crate::output::diagnostic!(
                             "syq: Sender bandwidth cap counts compressed transport bytes: request-size={}, streaming-block-size={}; normal batching applies",
-                            opts.tuning.request_size(opts.block, None),
-                            opts.tuning.streaming_request_size(opts.block, None),
+                            opts.write_size(opts.tuning.request_size(opts.block, None)),
+                            opts.write_size(opts.tuning.streaming_request_size(opts.block, None)),
                         );
                     }
                     // A worker sharing the login can move to its own

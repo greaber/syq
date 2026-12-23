@@ -176,16 +176,18 @@ dry runs and `--if-exists=keep` too.
 
 To show the server nothing about your files, copy to a place that has none:
 
-- **Into a new or empty directory.** Look for hidden files too: an interrupted
+- **Into a new directory,** with `--into-new DIR`, which refuses one that exists.
+  An empty directory is as good, but look for hidden files too: an interrupted
   copy can leave a partial file named like `.FILENAME.syq-tmp.RANDOM`, which a
   later copy of the same file compares and resumes from.
-- **Or to an exact path where nothing exists,** with `--as PATH`, and with no
-  such partial file beside it. The server then learns nothing about the other
+- **Or to an exact path where nothing exists,** with `--as-new PATH`, and with
+  no such partial file beside it. The server then learns nothing about the other
   files in that directory.
 
+Leave out `--link-dest`, which compares the copy with an earlier one.
+
 ```sh
-mkdir incoming
-syq cp server:project --into incoming
+syq cp --from server project --into-new incoming
 ```
 
 Then check what arrived before you move it. An empty destination protects the
