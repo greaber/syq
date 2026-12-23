@@ -2593,7 +2593,9 @@ pub struct SelectedDestination {
 /// Destinations to look up as `PlanBatch` does.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlannedNames {
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
     pub directories: Vec<PathBytes>,
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
     pub others: Vec<PathBytes>,
     pub strict_metadata: bool,
 }
@@ -2963,6 +2965,9 @@ impl SizeHint for Request {
                 prefix,
                 ..
             } => directory.len() + confined_root.as_ref().map_or(0, Vec::len) + prefix.len() + 32,
+            Request::PrepareDestination {
+                names: Some(names), ..
+            } => plan_batch_size_hint(&names.directories, &names.others) + 256,
             _ => 256,
         }
     }
@@ -3111,6 +3116,13 @@ impl SizeHint for Response {
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
             Response::DestinationResults(v) => v.len() + 16,
+            Response::DestinationPrepared(prepared) => {
+                let found = prepared.selected.as_ref().and_then(|s| s.found.as_ref());
+                let entries = found.map_or(0, |found| {
+                    found.directories.len() + found.others.as_ref().map_or(0, Vec::len)
+                });
+                entries * 96 + 256
+            }
             _ => 256,
         }
     }

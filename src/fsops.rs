@@ -1378,7 +1378,8 @@ impl FsOps {
     }
 
     /// Look up `names` in the destination just selected, unless nothing can
-    /// be there. None leaves the sender to ask, which reports any error.
+    /// be there. None leaves the sender to ask, which reports any error, and
+    /// which can take what is found, such as very long links, in parts.
     fn look_up_in_root(
         &mut self,
         names: &PlannedNames,
@@ -1401,10 +1402,14 @@ impl FsOps {
             Ok(Response::BatchPlan {
                 directories,
                 others,
-            }) => Some(FoundEntries {
-                directories,
-                others,
-            }),
+            }) => {
+                let found = directories.iter().chain(others.iter().flatten());
+                let bytes: usize = found.flatten().map(Entry::size_hint).sum();
+                (bytes <= METADATA_REPLY_BYTES).then_some(FoundEntries {
+                    directories,
+                    others,
+                })
+            }
             _ => None,
         }
     }

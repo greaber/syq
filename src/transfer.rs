@@ -5038,16 +5038,18 @@ fn run_transfer(
     let mut created_destination = None;
     let mut prepared_destination = None;
     let mut foreseen = None;
-    // One source that is copied entirely, from a filesystem that lists it at
-    // once. The paths are a guess where the destination's type decides them.
+    // One source directory that is copied entirely, from a filesystem that
+    // lists it at once. The paths are a guess where the destination's type
+    // decides them. The receiver is told no names for a copy that will not
+    // take place, or that leaves some of them out.
     let foreseen_names = || {
         let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
             return None;
         };
         if !opts.recursive
-            || !opts.ignore.is_empty()
-            || opts.rsync_filter.is_some()
-            || opts.expressions.selection.is_some()
+            || !opts.takes_whole_sources()
+            || check_native_sources(&args, srcs, source_roots.get()?).is_err()
+            || args.native.target_existence == Existence::New
             || opts.inode_preservation.any()
             || defer_destination_mutations
             || args.files_from.is_some()
@@ -5067,13 +5069,18 @@ fn run_transfer(
             join(&operator_dst_root, &source.basename())
         };
         let directory = descriptor_session.acquire(&root.ticket).ok()?;
-        let mut names = foreseen::list(directory, &base, opts.links)?;
+        let mut names = foreseen::list(directory, &base, (opts.links, opts.devices))?;
         names.strict_metadata = looks_up_strictly(&opts);
         if opts.dry_run {
             // As in `batch_lookup`.
             names.directories.append(&mut names.others);
             names.directories.sort_unstable();
         }
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_FORESEEN_LOOKUPS",
+            format_args!("told {}", names.directories.len() + names.others.len()),
+        );
         Some(names)
     };
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
@@ -5132,8 +5139,13 @@ fn run_transfer(
             .map(|mut prepared| {
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
                 if let (Some(names), Some(found)) = (names, found) {
-                    let sent = dst_ctl.requests_sent().filter(|_| !opts.dry_run);
-                    foreseen = foreseen::Foreseen::new(names, found, sent.unwrap_or(0));
+                    // As `Planner::other_requests` counts them.
+                    let sent = if opts.dry_run {
+                        Some(0)
+                    } else {
+                        dst_ctl.requests_sent()
+                    };
+                    foreseen = sent.and_then(|sent| foreseen::Foreseen::new(names, found, sent));
                 }
                 prepared_destination = prepared.selected;
                 prepared.entry

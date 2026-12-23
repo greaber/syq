@@ -22,36 +22,55 @@ use syq_rooted::sys::{MODE_DIRECTORY, MODE_REGULAR, MODE_SYMLINK};
 const ENTRIES: usize = 2048;
 const PATH_BYTES: usize = 64 << 10;
 
+/// The most directories that are listed, one after the other. Opening one
+/// takes several microseconds, and all of them together must not take longer
+/// than a short round trip.
+const DIRECTORIES: usize = 128;
+
 /// Where the copy of `source` to `base` puts each entry, each list sorted as a
-/// scan reports it. None if there are too many or not all can be listed.
-pub(super) fn list(source: std::fs::File, base: &[u8], links: bool) -> Option<PlannedNames> {
+/// scan reports it. None if there are too many, if not all can be listed at
+/// once, or if there are special files and the copy takes those: only the
+/// planner knows which of them the receiver can create.
+pub(super) fn list(
+    source: std::fs::File,
+    base: &[u8],
+    (links, specials): (bool, bool),
+) -> Option<PlannedNames> {
+    let filesystem = source.metadata().ok()?.dev();
     let root = Root::from_directory(source).ok()?;
     let most = ENTRIES.min(crate::scan::batch_entries());
     let mut names = PlannedNames::default();
     let mut room = PATH_BYTES.checked_sub(base.len())?;
     names.directories.push(base.to_vec());
-    // How many of the directories have been read.
-    let mut read = 0;
-    while let Some(target) = names.directories.get(read).cloned() {
-        read += 1;
-        let path = target[base.len()..].strip_prefix(b"/").unwrap_or_default();
-        let directory = root.open_directory(&RelativePath::new(path).ok()?).ok()?;
+    let mut unread = vec![Vec::new()];
+    while let Some(path) = unread.pop() {
+        let directory = root.open_directory(&RelativePath::new(&path).ok()?).ok()?;
+        // Another one may be slow to answer.
+        if directory.metadata().ok()?.dev() != filesystem {
+            return None;
+        }
         let left = most.checked_sub(names.directories.len() + names.others.len())?;
         let listing = root.start_listing(&directory, left + 1).ok()?;
         if !listing.is_finished() || listing.count() > left {
             return None;
         }
         for entry in root.finish_listing(listing).ok()? {
-            // Nothing is said about what the copy leaves out.
-            let list = match entry.file_type? {
-                MODE_DIRECTORY => &mut names.directories,
-                MODE_REGULAR => &mut names.others,
-                MODE_SYMLINK if links => &mut names.others,
-                _ => continue,
-            };
-            let target = join(&target, &entry.name);
+            let path = join(&path, &entry.name);
+            let target = join(base, &path);
             room = room.checked_sub(target.len())?;
-            list.push(target);
+            // Nothing is said about what the copy leaves out.
+            match entry.file_type? {
+                MODE_DIRECTORY if names.directories.len() < DIRECTORIES => {
+                    names.directories.push(target);
+                    unread.push(path);
+                }
+                MODE_DIRECTORY => return None,
+                MODE_REGULAR => names.others.push(target),
+                MODE_SYMLINK if links => names.others.push(target),
+                MODE_SYMLINK => {}
+                _ if specials => return None,
+                _ => {}
+            }
         }
     }
     names.directories.sort_unstable();
@@ -89,7 +108,7 @@ impl Answers {
     }
 }
 
-/// What was found at them, for the planner to take.
+/// What was found at the names, for the planner to take.
 pub(super) struct Foreseen {
     /// `Planner::other_requests` then.
     after: u64,
@@ -150,7 +169,11 @@ impl Planner<'_> {
             Some(answers) => Some(answers.take(&others)?),
             // This batch has no answer either only if one of its own
             // directories is the reason.
-            None if found.iter().all(|found| can_be_entered(found.as_ref())) => return None,
+            None if !others.is_empty()
+                && found.iter().all(|found| can_be_entered(found.as_ref())) =>
+            {
+                return None
+            }
             None => None,
         };
         let response = Response::BatchPlan {
@@ -180,12 +203,9 @@ mod tests {
             std::fs::write(at(file), b"").unwrap();
         }
         std::os::unix::fs::symlink("one", at("link")).unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
-        let listed = |links| {
+        let listed = |base: &str, links, specials| {
             let source = std::fs::File::open(source.path()).unwrap();
-            let mut names = list(source, b"/to/dst", links)?;
-            names.directories.sort();
-            names.others.sort();
+            let names = list(source, base.as_bytes(), (links, specials))?;
             let text = |paths: Vec<PathBytes>| {
                 let paths = paths
                     .into_iter()
@@ -194,34 +214,50 @@ mod tests {
             };
             Some((text(names.directories), text(names.others)))
         };
-        let directories = "/to/dst /to/dst/a /to/dst/a/b".to_owned();
-        let files = "/to/dst/a/b/three /to/dst/a/two";
-        assert_eq!(
-            listed(true),
-            Some((
-                directories.clone(),
-                format!("{files} /to/dst/link /to/dst/one")
-            ))
-        );
-        assert_eq!(
-            listed(false),
-            Some((directories, format!("{files} /to/dst/one")))
-        );
+        // A base can end with the separator, or be the directory itself.
+        for (base, before) in [("/to/dst", "/to/dst/"), ("/", "/"), ("", "")] {
+            let under = |names: &str| {
+                let names = names.split(' ').map(|name| format!("{before}{name}"));
+                names.collect::<Vec<_>>().join(" ")
+            };
+            let directories = format!("{base} {}", under("a a/b"));
+            assert_eq!(
+                listed(base, true, true),
+                Some((directories.clone(), under("a/b/three a/two link one")))
+            );
+            assert_eq!(
+                listed(base, false, true),
+                Some((directories, under("a/b/three a/two one")))
+            );
+        }
+        // Whether a special file is copied is for the planner to say.
+        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        assert!(listed("/to", true, true).is_none());
+        assert!(listed("/to", true, false).unwrap().1.ends_with("/to/one"));
+
         // As many as may be asked about, and one more.
+        let fits = || listed("/to", true, false).is_some();
         for index in 8..=ENTRIES {
             std::fs::write(at(&format!("a/b/{index}")), b"").unwrap();
         }
-        assert!(listed(true).is_some());
+        assert!(fits());
         std::fs::write(at("last"), b"").unwrap();
-        assert!(listed(true).is_none());
-        // Fewer with long names.
+        assert!(!fits());
         for index in 8..=ENTRIES {
             std::fs::remove_file(at(&format!("a/b/{index}"))).unwrap();
         }
-        assert!(listed(true).is_some());
+        // The same for directories.
+        for index in 3..DIRECTORIES {
+            std::fs::create_dir(at(&format!("a/{index}"))).unwrap();
+        }
+        assert!(fits());
+        std::fs::create_dir(at("a/last")).unwrap();
+        assert!(!fits());
+        std::fs::remove_dir(at("a/last")).unwrap();
+        // And fewer with long names.
         for index in 0..PATH_BYTES / 200 {
             std::fs::write(at(&format!("{index:0200}")), b"").unwrap();
         }
-        assert!(listed(true).is_none());
+        assert!(!fits());
     }
 }
