@@ -297,6 +297,75 @@ fn assert_unchecked_upload(headers: &std::collections::HashMap<String, String>) 
     assert_eq!(headers["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
 }
 
+/// What a client sent up to the end of its headers, and nothing of the body
+/// after them. It is cut short if the connection ends or fails first. Taking
+/// them byte by byte would need a system call for each, which was most of what
+/// these tests cost.
+fn read_head(socket: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    // Not on the stack: some servers keep those of all their threads to the end.
+    let mut chunk = vec![0; 4096];
+    while let Ok(ready @ 1..) = socket.peek(&mut chunk) {
+        let before = head.len();
+        head.extend_from_slice(&chunk[..ready]);
+        // The end can have begun in what came before.
+        let from = before.saturating_sub(3);
+        let end = head[from..].windows(4).position(|four| four == b"\r\n\r\n");
+        if let Some(at) = end {
+            head.truncate(from + at + 4);
+        }
+        let taken = head.len() - before;
+        if socket.read_exact(&mut chunk[..taken]).is_err() {
+            head.truncate(before);
+            break;
+        }
+        if end.is_some() {
+            break;
+        }
+    }
+    head
+}
+
+#[test]
+fn read_head_takes_the_headers_and_leaves_the_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The pieces that arrive one after another, and the headers to expect. A
+    // look at the socket shows 4 KiB, so longer headers take several.
+    let mut cases = Vec::new();
+    let body = b"\r\n\r\n\0\xffbody\r\n\r\n";
+    for filler in [0, 4070, 4096, 70_000] {
+        let head = format!("PUT /k HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(filler)).into_bytes();
+        for cut in head.len() - 4..=head.len() {
+            let sent = [&head[..], body].concat();
+            cases.push((
+                vec![sent[..cut].to_vec(), sent[cut..].to_vec()],
+                head.clone(),
+            ));
+        }
+        cases.push((vec![[&head[..], body].concat()], head.clone()));
+        // The connection ends in the middle of the headers.
+        let part = head[..head.len() - 1].to_vec();
+        cases.push((vec![part.clone()], part));
+    }
+    for (pieces, expected) in cases {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nodelay(true).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        let whole = expected.ends_with(b"\r\n\r\n");
+        let sending = thread::spawn(move || {
+            for piece in pieces {
+                client.write_all(&piece).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert!(read_head(&mut server) == expected);
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, if whole { &body[..] } else { b"" });
+        sending.join().unwrap();
+    }
+}
+
 /// An AWS bucket with an Object Lock default retention period rejects
 /// uploads without Content-MD5 or a checksum.
 fn reply_checksum_required(socket: &mut TcpStream) {
@@ -326,16 +395,9 @@ fn serve(
     socket
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut raw = Vec::new();
-    let mut byte = [0];
-    while !raw.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        raw.push(byte[0]);
-        if raw.len() > 65536 {
-            return;
-        }
+    let raw = read_head(&mut socket);
+    if !raw.ends_with(b"\r\n\r\n") || raw.len() > 65536 {
+        return;
     }
     requests.fetch_add(1, Ordering::Relaxed);
     let text = String::from_utf8(raw).unwrap();

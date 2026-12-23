@@ -155,13 +155,9 @@ fn serve_bucket(
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut request = Vec::new();
-    let mut byte = [0];
-    while !request.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        request.push(byte[0]);
+    let request = read_head(&mut socket);
+    if !request.ends_with(b"\r\n\r\n") {
+        return;
     }
     let request = String::from_utf8(request).unwrap();
     let mut words = request.split_whitespace();

@@ -106,13 +106,9 @@ fn answer(mut socket: TcpStream, state: &State) {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut head = Vec::new();
-    let mut byte = [0];
-    while !head.ends_with(b"\r\n\r\n") {
-        if socket.read(&mut byte).unwrap_or(0) == 0 {
-            return;
-        }
-        head.push(byte[0]);
+    let head = read_head(&mut socket);
+    if !head.ends_with(b"\r\n\r\n") {
+        return;
     }
     let head = String::from_utf8(head).unwrap();
     let mut lines = head.lines();
