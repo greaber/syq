@@ -270,6 +270,26 @@ pub(super) fn key(rsh: &[String], host: &str, config: &str) -> Option<String> {
         add(&device.to_be_bytes());
         add(&inode.to_be_bytes());
     }
+    // The same goes for the keys.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let keys = crate::ssh_config::entries(config)
+        .filter(|(name, _)| matches!(*name, "identityfile" | "certificatefile"))
+        .map(|(_, path)| match path.strip_prefix("~/") {
+            Some(path) => home.as_ref().map(|home| home.join(path)),
+            None => Some(PathBuf::from(path)),
+        });
+    for key in keys {
+        let found = key
+            .filter(|key| key.is_absolute())
+            .and_then(|key| std::fs::metadata(key).ok());
+        let of = |key: std::fs::Metadata| {
+            let changed = [key.mtime() as u64, key.mtime_nsec() as u64];
+            [key.dev(), key.ino(), changed[0], changed[1]]
+        };
+        for number in found.map_or([0; 4], of) {
+            add(&number.to_be_bytes());
+        }
+    }
     // The same address can lead to another machine in another container, and the
     // same path to another key.
     #[cfg(target_os = "linux")]
@@ -316,11 +336,16 @@ fn can_outlast_command(
         "xauthlocation",
     ];
     const FILES: &[&str] = &["globalknownhostsfile", "userknownhostsfile"];
-    let absolute = |path: &str| {
-        path.starts_with(['/', '~'])
-            || path.starts_with("%d/")
-            || matches!(path, "none" | "yes" | "no" | "internal" | "SSH_AUTH_SOCK")
-            || path.strip_prefix('$') == Some(SECURITY_KEYS)
+    let absolute =
+        |path: &str| path.starts_with(['/', '~']) || path.starts_with("%d/") || path == "none";
+    // Only this setting knows such a value. For another one it is a file.
+    let special = |name: &str, value: &str| match name {
+        "forwardagent" => matches!(value, "yes" | "no"),
+        "identityagent" => value == "SSH_AUTH_SOCK",
+        "securitykeyprovider" => {
+            value == "internal" || value.strip_prefix('$') == Some(SECURITY_KEYS)
+        }
+        _ => false,
     };
     let program_is_absolute = if program.contains('/') {
         program.starts_with('/')
@@ -355,6 +380,7 @@ fn can_outlast_command(
             "SSH_PKCS11_HELPER",
             "KRB5CCNAME",
             "KRB5_CONFIG",
+            "XAUTHORITY",
             SECURITY_KEYS,
         ]
         .iter()
@@ -367,7 +393,7 @@ fn can_outlast_command(
             // The output would end when the login goes to the background.
             "loglevel" => !value.starts_with("DEBUG") && value != "VERBOSE",
             "logverbose" => value == "none",
-            name if FILE.contains(&name) => absolute(value),
+            name if FILE.contains(&name) => absolute(value) || special(name, value),
             name if FILES.contains(&name) => value.split(' ').all(absolute),
             _ => true,
         })
@@ -656,6 +682,11 @@ sendenv LANG
         for line in [
             "identityfile key",
             "identityfile %h/key",
+            "identityfile internal",
+            "identityfile yes",
+            "identityagent internal",
+            "certificatefile SSH_AUTH_SOCK",
+            "securitykeyprovider no",
             "identityfile /keys/${KEY}",
             "identityagent $AGENT",
             "certificatefile key-cert.pub",
@@ -686,6 +717,7 @@ sendenv LANG
             ("KRB5CCNAME", "FILE:krb5cc"),
             ("KRB5CCNAME", "DIR:cache"),
             ("KRB5_CONFIG", "/etc/krb5.conf:krb5.conf"),
+            ("XAUTHORITY", "xauth"),
         ] {
             assert!(!kept("ssh", "", set), "{set:?}");
         }

@@ -453,8 +453,11 @@ remote_hangs() {
     ssh destination 'test -e /tmp/syq-real-ssh/hanging'
 }
 wait_until 20 'the remote helper' remote_hangs
+# Other processes can end while grep looks at them, which makes it fail.
 login_in_background() {
-    grep -alE '^ssh: .*/syq-ssh-[^/]*/socket \[mux\]' /proc/[0-9]*/cmdline 2>/dev/null
+    logins=$(grep -alE '^ssh: .*/syq-ssh-[^/]*/socket \[mux\]' /proc/[0-9]*/cmdline 2>/dev/null || true)
+    echo "logins in the background: $logins"
+    [ -n "$logins" ]
 }
 login_in_background
 kill -TERM "$interrupted_pid"
