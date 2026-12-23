@@ -178,6 +178,7 @@ impl<'a> SourceSelections<'a> {
 /// Resolve each of `selections` beneath `base`, in order. Each keeps its own
 /// failure, so registration reports the first one as it would have found it.
 /// This stays on the calling thread, which may yet confine itself.
+#[cfg(target_os = "linux")]
 pub(crate) fn resolve_source_selections(
     base: &SourceRootBase,
     outer_root: Option<&[u8]>,

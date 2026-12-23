@@ -4984,7 +4984,7 @@ fn run_transfer(
     let mut prepared_anchor = None;
     // The destination directory itself, where the receiver holds the one it
     // has just created open: every request reaches that very directory.
-    let mut held_root = None;
+    let mut new_root = None;
     let mut prepared_filesystem = None;
     let mut directory_selection = if prepare_existing {
         let (selection, filesystem, anchor) = prepare_existing_destination(
@@ -5554,7 +5554,7 @@ fn run_transfer(
             }
             directory_selection = Some(selection);
             prepared_anchor = Some(anchor);
-            held_root = Some(entry).filter(|_| dst_is_dir);
+            new_root = Some(entry).filter(|_| dst_is_dir);
         }
         if let Some(selection) = directory_selection.take() {
             let anchor = match prepared_anchor.take() {
@@ -6292,7 +6292,8 @@ fn run_transfer(
         selected_root_metadata: false,
         exact_condition,
         mutation_root_condition,
-        held_root,
+        root_is_held: new_root.is_some(),
+        new_root,
         buffer: if defer_destination_mutations {
             Some(Vec::new())
         } else {
@@ -7931,25 +7932,6 @@ fn selected_container_access(
     })
 }
 
-/// Create the checked operator directory, returning it and whether the
-/// receiver created it rather than finding a directory at its name.
-fn create_operator_directory(
-    conn: &mut dyn Conn,
-    condition: TargetCondition,
-    mode: u32,
-) -> Result<(DirectoryAnchor, bool)> {
-    match ok(
-        conn.call(Request::CreateOperatorDirectory {
-            mode,
-            require_absent: condition == TargetCondition::Absent,
-        })?,
-        "create destination directory",
-    )? {
-        Response::OperatorDirectoryCreated { anchor, created } => Ok((anchor, created)),
-        other => bail!("unexpected response {other:?}"),
-    }
-}
-
 fn destination_filesystem_info(
     conn: &mut dyn Conn,
     check_empty: bool,
@@ -7967,9 +7949,10 @@ fn destination_filesystem_info(
     }
 }
 
-/// `create_operator_directory`, then `activate_control_destination` for it
-/// and a look at it, all in one round trip. The receiver anchors the
-/// directory it created, which it still holds open.
+/// Create the checked operator directory, `activate_control_destination` for
+/// it and look at it, all in one round trip. The receiver anchors the directory
+/// it created, which it still holds open. The flag says whether it did create
+/// it, rather than finding a directory at its name.
 fn create_anchored_directory(
     conn: &mut dyn Conn,
     condition: TargetCondition,

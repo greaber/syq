@@ -135,9 +135,9 @@ pub(crate) use sidecars::{
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use small_batch::with_coarse_change_times;
-pub(crate) use source_selection::{
-    resolve_source_selections, PinnedSource, SourceSelections, SourceSelector,
-};
+#[cfg(target_os = "linux")]
+pub(crate) use source_selection::resolve_source_selections;
+pub(crate) use source_selection::{PinnedSource, SourceSelections, SourceSelector};
 
 /// Whether this receiver trusts read leases on the filesystem of `file`
 /// (`leases`), for tests outside these modules.
@@ -3901,9 +3901,10 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
     let mut results = Vec::with_capacity(items.len());
     let before = Duration::from_nanos(LOOKED_UP_ALONE.load(Relaxed));
     let started = Instant::now();
-    let pool = loop {
-        if starts_pool(before, started.elapsed(), results.len(), items.len()) {
-            break metadata_pool();
+    let (spent, pool) = loop {
+        let spent = started.elapsed();
+        if starts_pool(before, spent, results.len(), items.len()) {
+            break (spent, metadata_pool());
         }
         let Some(item) = items.next() else {
             LOOKED_UP_ALONE.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
@@ -3917,7 +3918,7 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
     };
     use rayon::prelude::*;
     let rest: Vec<T> = items.collect();
-    let share = lookup_share(started.elapsed(), results.len(), rest.len());
+    let share = lookup_share(spent, results.len(), rest.len());
     let rest = rest.into_par_iter().with_min_len(share);
     pool.install(|| results.par_extend(rest.map(&f)));
     results
