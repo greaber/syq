@@ -585,6 +585,25 @@ async fn one_that_is_too_large_for_a_second_try_stands_in_nobodys_way() {
     assert_eq!((copy.late(), copy.overdue()), (vec![1], vec![0]));
 }
 
+/// Uploads that only wait for their answers leave the path to the others.
+#[tokio::test(start_paused = true)]
+async fn the_last_slow_upload_does_not_wait_until_the_others_are_answered() {
+    let mut copy = Fixture::new(17, 16 * 64 * MIB);
+    copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+    for i in 0..16 {
+        copy.send(true, 64 * MIB, if i == 0 { MIB } else { 20 * MIB })
+            .await;
+    }
+    copy.run(3.0).await;
+    assert!(copy.last(true).is_empty(), "{:?}", copy.late());
+    for request in &mut copy.requests[1..] {
+        request.attempt.moved(5 << 20);
+        request.speed = 0;
+    }
+    copy.run(0.4).await;
+    assert_eq!(copy.last(true), [0]);
+}
+
 /// One of both tries of an upload is in vain.
 #[tokio::test(start_paused = true)]
 async fn second_tries_count_as_sent_in_vain() {

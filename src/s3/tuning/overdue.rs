@@ -386,12 +386,14 @@ impl Overdue {
         let now = at.saturating_duration_since(began).as_secs_f64();
         let flight = self.moving.len();
         let (mut total, mut flying, mut there) = (self.moved, 0, 0);
-        let mut second_tries = 0;
+        // The service may take long to answer once a connection has taken an upload.
+        let (mut second_tries, mut unfinished) = (0, 0);
         for moving in &self.moving {
             let progress = moving.progress();
             total += progress.bytes;
             flying += moving.size;
             there += moving.done + progress.bytes;
+            unfinished += usize::from(moving.done + progress.bytes < moving.size);
             second_tries += usize::from(progress.second_try && !progress.alone);
         }
         let least = LEAST.max(LEAST_ROUNDS * round);
@@ -399,7 +401,7 @@ impl Overdue {
         // The last few requests do not fill the path, least of all those that
         // are overdue. What is left may include files that will be skipped.
         let full = active + limit / 8 >= limit;
-        let busy = full && left > flying || 2 * flight >= self.busiest;
+        let busy = full && left > flying || 2 * unfinished >= self.busiest;
         let mark = Mark {
             took: now,
             bytes: total,
