@@ -1196,16 +1196,18 @@ fn look_at(directory: &File, name: &CStr) -> io::Result<RootMetadata> {
 
 /// Look at an entry when it is its turn. Nothing happens between that and what
 /// is done about it, so it does not matter what had its name when the directory
-/// was listed. Returns `None` if there is nothing to do: it is gone or not to
-/// go, or it was reported that it cannot be looked up or that `syq mv` has not
-/// copied it.
+/// was listed. `prepare` can do something before a file goes, and tells whether
+/// that took a moment. Returns `None` if there is nothing to do: it is gone or
+/// not to go, or it was reported that it cannot be looked up or that `syq mv`
+/// has not copied it.
 fn look_up(
     worker: &mut Worker,
     job: &DirectoryJob,
     name: &CStr,
     label: &[u8],
+    mut prepare: impl FnMut(&mut Worker, &RootMetadata) -> bool,
 ) -> Option<RootMetadata> {
-    let mut copied = None;
+    let mut prepared = None;
     loop {
         let metadata = match look_at(&job.directory, name) {
             Ok(metadata) => metadata,
@@ -1217,11 +1219,11 @@ fn look_up(
             }
         };
         let current = identity_from_root(metadata);
+        if prepared == Some(current) {
+            return Some(metadata);
+        }
         if !current.is_dir() && !job.selects(name.to_bytes(), current.file_type) {
             return None;
-        }
-        if job.shared.listed.is_none() || copied == Some(current) {
-            return Some(metadata);
         }
         if !job.copied(current, label) {
             worker.report_kept(job, label.to_vec(), current.kind());
@@ -1231,10 +1233,15 @@ fn look_up(
             // It is checked again once it is open.
             return Some(metadata);
         }
-        // Finding that out takes a moment. Is it still the same?
-        copied = Some(current);
+        // To find out whether `syq mv` has copied it takes a moment as well.
+        if !prepare(worker, &metadata) && job.shared.listed.is_none() {
+            return Some(metadata);
+        }
+        prepared = Some(current);
         #[cfg(test)]
-        tests::before_unlink(job.directory.as_raw_fd(), name);
+        if job.shared.listed.is_some() {
+            tests::before_unlink(job.directory.as_raw_fd(), name);
+        }
     }
 }
 
@@ -1265,7 +1272,7 @@ fn remove_entry(
 /// since it was listed, and opening a mount point can give another one.
 fn enter_directory(worker: &mut Worker, parent: Arc<DirectoryJob>, name: CString) {
     let label = join_label(&parent.label, name.as_bytes());
-    let Some(metadata) = look_up(worker, &parent, &name, &label) else {
+    let Some(metadata) = look_up(worker, &parent, &name, &label, |_, _| false) else {
         return parts_done(worker, parent, 1);
     };
     let found = identity_from_root(metadata);
@@ -1415,7 +1422,27 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, name: &CStr) -> bool
     let job = &contents.job;
     let label = join_label(&job.label, name.to_bytes());
     let mut stepped_out = false;
-    while let Some(metadata) = look_up(worker, job, name, &label) {
+    let found = look_up(worker, job, name, &label, |worker, metadata| {
+        let size = metadata.len.min(HUGE_FILE as u64) as usize;
+        if size < SIZE_PER_WORKER || stepped_out || pool.dry_run {
+            return false;
+        }
+        contents.size.fetch_add(size, Ordering::Relaxed);
+        if size < HUGE_FILE {
+            return false;
+        }
+        // Neither what is there to report nor the other entries need wait until
+        // it is freed.
+        let reports = !worker.outcomes.is_empty();
+        worker.send();
+        if contents.left() > 0 {
+            contents.step_out();
+            contents.share(pool, TURN);
+            stepped_out = true;
+        }
+        reports || stepped_out
+    });
+    if let Some(metadata) = found {
         let current = identity_from_root(metadata);
         if current.is_dir() {
             job.remaining.fetch_add(1, Ordering::SeqCst);
@@ -1424,26 +1451,9 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, name: &CStr) -> bool
                 name: name.to_owned(),
             };
             worker.later.extend(pool.submit(directory).err());
-            break;
+        } else {
+            remove_entry(worker, job, name, label, current);
         }
-        let size = metadata.len.min(HUGE_FILE as u64) as usize;
-        if size >= SIZE_PER_WORKER && !stepped_out && !pool.dry_run {
-            contents.size.fetch_add(size, Ordering::Relaxed);
-            let others_wait = contents.left() > 0 || !worker.outcomes.is_empty();
-            if size == HUGE_FILE && others_wait {
-                // Neither the other entries nor what is there to report need wait
-                // until it is freed. Seeing to that takes a moment.
-                worker.send();
-                if contents.left() > 0 {
-                    contents.step_out();
-                    contents.share(pool, TURN);
-                    stepped_out = true;
-                }
-                continue;
-            }
-        }
-        remove_entry(worker, job, name, label, current);
-        break;
     }
     stepped_out
 }

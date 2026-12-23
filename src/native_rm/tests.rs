@@ -1554,75 +1554,80 @@ fn found_in(job: &Arc<DirectoryJob>) -> Arc<Contents> {
     Contents::new(job.clone(), Arc::new(listing.names), listing.others)
 }
 
-/// Small files leave a directory one at a time, so a few workers do for them.
-/// Huge ones are freed outside its lock: any number of workers can do that
-/// meanwhile, and they are asked to before the first is removed.
-#[test]
-fn a_few_workers_remove_small_files_while_any_number_free_huge_ones() {
-    const LARGE: usize = 8;
-    let temp = crate::test_support::tempdir().unwrap();
-    let tree = temp.path().join("tree");
-    fs::create_dir(&tree).unwrap();
-    // So few that those seen first are hardly ever large on average.
-    for i in 0..408 {
-        let huge = usize::from(i % (408 / LARGE) == 0);
-        let (kind, size) = [("small", 1), ("large", HUGE_FILE)][huge];
-        let file = File::create(tree.join(format!("{kind}{i}"))).unwrap();
-        file.set_len(size as u64).unwrap();
-    }
-    // Large files wait until so many of them are being removed at once.
-    #[derive(Default)]
-    struct State {
-        small: usize,
-        large: usize,
-        most_small: usize,
-        met: bool,
-        late: bool,
-    }
-    let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
-    let inside = shared.clone();
-    let _hook = hook_unlinks_in(&tree, move |name| {
-        let mut state = inside.0.lock().unwrap();
-        if name.to_bytes().starts_with(b"small") {
-            state.small += 1;
-            state.most_small = state.most_small.max(state.small);
-            drop(state);
-            std::thread::sleep(4 * TURN);
-            inside.0.lock().unwrap().small -= 1;
-            return;
-        }
-        state.large += 1;
-        if state.large == LARGE {
-            state.met = true;
-            inside.1.notify_all();
-        }
-        let waits = Duration::from_secs(10);
-        let waited = inside
-            .1
-            .wait_timeout_while(state, waits, |state| !state.met);
-        let (mut state, timeout) = waited.unwrap();
-        state.large -= 1;
-        if timeout.timed_out() {
-            // Do not wait again for each of the others.
-            (state.met, state.late) = (true, true);
-        }
-    });
+/// Remove `tree` in `directory` with so many workers.
+fn remove_tree(directory: &std::path::Path, workers: usize) {
     remove(
-        Some(temp.path().as_os_str().as_bytes()),
+        Some(directory.as_os_str().as_bytes()),
         None,
         &[selector(b"tree", NativeRemoveKind::Directory)],
         false,
         false,
-        LARGE + 2 * DIRECTORY_WORKERS,
+        workers,
         &mut |_| Ok(()),
         &mut |_| Ok(()),
     )
     .unwrap();
-    assert!(!tree.exists());
-    let state = shared.0.lock().unwrap();
-    assert!(!state.late, "too few workers were on the large files");
-    let most = state.most_small;
+    assert!(!directory.join("tree").exists());
+}
+
+/// Small files leave a directory one at a time, so a few workers do for them.
+#[test]
+fn a_few_workers_remove_small_files() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let tree = tree_of_200_files(temp.path());
+    // How many are at it, and the most there were.
+    let workers = Arc::new(Mutex::new((0, 0)));
+    let inside = workers.clone();
+    let _hook = hook_unlinks_in(&tree, move |_| {
+        {
+            let mut workers = inside.lock().unwrap();
+            workers.0 += 1;
+            workers.1 = workers.0.max(workers.1);
+        }
+        std::thread::sleep(4 * TURN);
+        inside.lock().unwrap().0 -= 1;
+    });
+    remove_tree(temp.path(), 4 * DIRECTORY_WORKERS);
+    let most = workers.lock().unwrap().1;
     assert!((2..=DIRECTORY_WORKERS).contains(&most), "{most} at once");
+}
+
+/// Huge files are freed outside of their directory's lock. Any number of
+/// workers can do that at once, also where nearly all files are small, and they
+/// are asked to before the first is removed.
+#[test]
+fn any_number_of_workers_free_huge_files_among_small_ones() {
+    const HUGE: usize = 8;
+    let temp = crate::test_support::tempdir().unwrap();
+    let tree = temp.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    for i in 0..408 {
+        let huge = usize::from(i % (408 / HUGE) == 0);
+        let (kind, size) = [("small", 1), ("huge", HUGE_FILE)][huge];
+        let file = File::create(tree.join(format!("{kind}{i}"))).unwrap();
+        file.set_len(size as u64).unwrap();
+    }
+    // Each waits until all of them are being removed.
+    let together = Arc::new((Mutex::new((0, false)), Condvar::new()));
+    let inside = together.clone();
+    let _hook = hook_unlinks_in(&tree, move |name| {
+        if name.to_bytes().starts_with(b"small") {
+            return;
+        }
+        let mut state = inside.0.lock().unwrap();
+        state.0 += 1;
+        inside.1.notify_all();
+        let waits = Duration::from_secs(10);
+        let waited = inside
+            .1
+            .wait_timeout_while(state, waits, |(huge, late)| *huge < HUGE && !*late);
+        let (mut state, timeout) = waited.unwrap();
+        // Do not wait again for each of the others.
+        state.1 |= timeout.timed_out();
+    });
+    remove_tree(temp.path(), HUGE + 2 * DIRECTORY_WORKERS);
+    let late = together.0.lock().unwrap().1;
+    assert!(!late, "too few workers were on the huge files");
 }
 
 /// Workers begin in different parts of a directory. Together they take each
