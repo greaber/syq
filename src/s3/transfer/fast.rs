@@ -646,6 +646,10 @@ impl Engine {
             // reaches what its requests show pays.
             return tuning::small_object_requests(true);
         }
+        if self.options.route == Route::Download && self.tuning.far() {
+            // Doubling these would be too many at once.
+            return (tuning::FAR_REQUESTS, true);
+        }
         if single_request && !tiny {
             // Objects of a megabyte or more fill a path with fewer requests.
             (tuning::INITIAL_REQUESTS, false)

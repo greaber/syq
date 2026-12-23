@@ -136,6 +136,11 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
+/// Requests in flight when a download of other objects starts from a far
+/// endpoint. A new connection is slow until its data has gone back and forth
+/// many times, so at first more of them move more. Too many overflow the
+/// queues of a path at the same moment, and lose more than they gain.
+pub(super) const FAR_REQUESTS: usize = 96;
 /// With fewer retries, the limit does not go back soon after an outage. It may
 /// have been a quota that was used up, and then many requests are refused again.
 const ENOUGH_RETRIES: u32 = 4;

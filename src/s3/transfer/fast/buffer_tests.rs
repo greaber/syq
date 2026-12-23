@@ -665,9 +665,10 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
     const FAR: u64 = 100;
     let example = "https://storage.example";
     let tigris = "https://t3.storage.dev";
-    // Part size and parts per object for 32 GiB objects; requests in flight
-    // when a batch of such objects starts, and when 512 small ones start
-    // (`None`: as many as the batch's memory and descriptors allow).
+    // Part size and parts per object for 32 GiB objects, of which a batch starts
+    // with 96 requests in flight if it downloads from far away, and otherwise with
+    // 64; requests in flight when 512 small ones start (`None`: as many as the
+    // batch's memory and descriptors allow).
     for (route, endpoint, ms, parts, small) in [
         ("upload", example, LOCAL, (16 * MIB, 64), Some(64)),
         ("upload", example, FAR, (16 * MIB, 64), None),
@@ -709,7 +710,13 @@ fn transfers_start_by_route_endpoint_and_explicit_limits() {
                     (parts.0, workers),
                     "{count} × {case}"
                 );
-                assert_eq!(engine.tuning.request_limit(), fixed.unwrap_or(64), "{case}");
+                let start = if (route, ms) == ("download", FAR) {
+                    96
+                } else {
+                    64
+                };
+                let limit = engine.tuning.request_limit();
+                assert_eq!(limit, fixed.unwrap_or(start), "{case}");
             }
             engine.object_workers([1024u64; 512].into_iter()).unwrap();
             let capacity = engine.tuning.request_capacity();
@@ -1293,7 +1300,7 @@ fn files_get_ready_ahead_of_their_requests_only_as_far_as_upload_buffers_hold() 
 }
 
 #[tokio::test]
-async fn whole_object_batches_start_conservatively_and_can_tune_higher() {
+async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
     let initial = crate::s3::tuning::INITIAL_REQUESTS;
     for count in [16, 32, 33, 128, 4096] {
         let engine = planning_engine(&[]);
@@ -1308,16 +1315,26 @@ async fn whole_object_batches_start_conservatively_and_can_tune_higher() {
         requests.set_limit(1000);
         assert_eq!(concurrency.limit(), 256);
     }
-    for size_mib in [1, 2, 4, 8] {
-        for flags in [&[][..], &["--dry-run"][..]] {
-            let engine = planning_engine(flags);
-            engine.tuning.observe_control(Duration::from_millis(100));
-            let concurrency = engine
-                .object_workers(std::iter::repeat_n(size_mib * 1024 * 1024, 512))
-                .unwrap();
-            assert_eq!(concurrency.limit(), 2 * initial);
-            assert_eq!(engine.tuning.request_limit(), initial);
-            assert_eq!(concurrency.objects, 256);
+    for (route, ms, start) in [
+        ("download", 10, initial),
+        ("download", 20, 96),
+        ("download", 100, 96),
+        ("upload", 100, initial),
+        ("copy", 100, initial),
+    ] {
+        for size_mib in [1, 2, 4, 8] {
+            for flags in [&[][..], &["--dry-run"][..]] {
+                let (engine, _temp) = route_engine(route, flags);
+                engine.tuning.observe_control(Duration::from_millis(ms));
+                let objects = std::iter::repeat_n(size_mib * 1024 * 1024, 512);
+                let concurrency = engine.object_workers(objects).unwrap();
+                let case = format!("{route} {ms} ms {size_mib} MiB {flags:?}");
+                assert_eq!(engine.tuning.request_limit(), start, "{case}");
+                if route == "download" {
+                    assert_eq!(concurrency.limit(), 2 * start, "{case}");
+                    assert_eq!(concurrency.objects, 256, "{case}");
+                }
+            }
         }
     }
     let engine = planning_engine(&["--performance-tuning", "s3-requests=64"]);
