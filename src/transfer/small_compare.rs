@@ -966,6 +966,27 @@ impl Worker {
                 // that has arrived, as an in-process source's has, so that
                 // the data it holds moves on at once; otherwise wait for the
                 // reply whose request went out first.
+                if self.closes_behind_files() {
+                    // Each file is complete, or on its way to be.
+                    let unsettled = outcomes
+                        .iter()
+                        .filter(|outcome| !matches!(outcome, Some(Compared::Completed)))
+                        .count();
+                    let publishing = || {
+                        destination
+                            .iter()
+                            .filter(|(_, stage, _)| matches!(stage, Stage::Patch))
+                            .flat_map(|&(group, ..)| &groups[group].published)
+                    };
+                    let count = publishing().count();
+                    if count > 0
+                        && count == unsettled
+                        // One of these can still be copied again if it is kept.
+                        && !publishing().any(|&(i, ..)| self.rechecks_kept(batch[i]))
+                    {
+                        self.close_behind_files(batch.len());
+                    }
+                }
                 let arrived = if destination.is_empty() {
                     None
                 } else {
@@ -1055,6 +1076,7 @@ impl Worker {
         };
         let source_end = drain(&mut self.src, source, &mut groups, &mut outcomes);
         let destination_end = drain(&mut self.dst, destination, &mut groups, &mut outcomes);
+        self.take_closing_reply(destination_end.is_ok());
         // The files the drained replies kept or published are complete too.
         let settled = self.complete_settled(batch, 0..batch.len(), &mut outcomes);
         let result = result.and(source_end).and(destination_end).and(settled);

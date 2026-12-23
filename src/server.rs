@@ -1470,6 +1470,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
     let mut scans: Option<PendingScans> = None;
+    // A file of a batch could not be written (`ApplyAfterFiles`).
+    let mut file_failed = false;
     // A restricted session looks at nothing before it is authorized.
     let ordinary = checker.is_none() && source_permit.is_none();
     loop {
@@ -1516,6 +1518,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 "request is allowed only on the control connection".into(),
             ))?;
             continue;
+        }
+        // From here on it is an ordinary request, with every check of one.
+        if let Request::ApplyAfterFiles { ops: changes } = req {
+            if file_failed {
+                w.write_msg(&Response::NotApplied)?;
+                continue;
+            }
+            req = Request::Apply { ops: changes };
         }
         // From here on it is an ordinary scan, with every check of one.
         let mut contents = None;
@@ -1617,6 +1627,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             Some(gate) => match gate.authorize(&mut req, over_ssh) {
                 Ok(settlement) => Some(settlement),
                 Err(error) => {
+                    file_failed |= req.writes_small_files();
                     let error = format!("{error:#}");
                     // A refused piece fails its patch, whose end reports it;
                     // a refused end abandons the patch.
@@ -2244,6 +2255,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         None => execute(&mut ops),
                     }
                 };
+                file_failed |= other.writes_small_files() && !resp.wrote_every_file();
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
                 }

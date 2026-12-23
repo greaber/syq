@@ -5024,6 +5024,7 @@ impl FsOps {
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }
+            | Request::ApplyAfterFiles { .. }
             | Request::StopReadStream => Err(anyhow!("unexpected request")),
         };
         let mut response = r.unwrap_or_else(|error| Response::EndpointError(wire_error(&error)));

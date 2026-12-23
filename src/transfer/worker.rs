@@ -148,6 +148,9 @@ pub(super) struct Worker {
     /// Set if one side is the control connection, lent after planning:
     /// whether that is the source.
     pub(super) lent: Option<bool>,
+    /// `close_behind_files` has sent its request, whose reply is still to be
+    /// read.
+    pub(super) closing: bool,
     /// That login failed: the worker ends its shared sessions and logs in
     /// again through the worker loop, as every later connection does.
     pub(super) leaving_shared_login: bool,
@@ -1403,6 +1406,7 @@ impl Worker {
             Vec<Option<std::result::Result<SmallBlock, WireError>>>,
         )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
+        let mut files_sent = 0;
         let result = (|| -> Result<()> {
             'issuing: loop {
                 // A retired worker finishes its issued groups, but leaves the
@@ -1601,7 +1605,11 @@ impl Worker {
                         scope.mark_next_initial();
                     }
                     self.dst.send(Request::PutSmallBatch(puts))?;
+                    files_sent += sent.len();
                     writes.push_back((sent, started));
+                    if files_sent == jobs.len() && self.closes_behind_files() {
+                        self.close_behind_files(files_sent);
+                    }
                 }
                 if writes.len() >= write_window
                     && !self.receive_small_batch(
@@ -1638,7 +1646,43 @@ impl Worker {
             }
             Ok(())
         })();
+        drop(early);
+        self.take_closing_reply(destination_end.is_ok());
         result.and(source_end).and(destination_end)
+    }
+
+    /// Whether this worker may still have to `close_behind_files`.
+    pub(super) fn closes_behind_files(&self) -> bool {
+        self.lent == Some(false) && !self.closing
+    }
+
+    /// Send the final metadata of the directories, if the `last` files that this
+    /// worker has are all that is left. It has sent them all, and only the
+    /// replies are missing. The caller sends nothing else until
+    /// `take_closing_reply`.
+    pub(super) fn close_behind_files(&mut self, last: usize) {
+        if !self.sched.has_only(last) {
+            return;
+        }
+        let lent = self.opts.ssh_channels.worker_control(self.id);
+        let request = lent.and_then(|lent| lent.closing.lock().unwrap().take());
+        // The replies to the files say if the connection is lost.
+        self.closing = request.is_some_and(|request| self.dst.send(request).is_ok());
+    }
+
+    /// If the replies to the files have all been read, take the one to
+    /// `close_behind_files`. Without it, the planner sends its own request, and
+    /// finds out if the connection is lost.
+    pub(super) fn take_closing_reply(&mut self, is_next: bool) {
+        if !std::mem::take(&mut self.closing) || !is_next {
+            return;
+        }
+        let lent = self.opts.ssh_channels.worker_control(self.id);
+        let response = self.dst.recv().ok();
+        let applied = response.filter(|response| !matches!(response, Response::NotApplied));
+        if let Some(lent) = lent {
+            *lent.closed.lock().unwrap() = self.dst.requests_sent().zip(applied);
+        }
     }
 
     pub(super) fn minimum_download_buffers(&self) -> bool {

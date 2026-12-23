@@ -493,7 +493,7 @@ fn reply_shape(req: &Request) -> Option<(&'static str, usize)> {
         Request::WidenDirectories { directories, .. } => {
             Some(("widen directories", directories.len()))
         }
-        Request::Apply { ops, .. } => Some(("apply", ops.len())),
+        Request::Apply { ops } | Request::ApplyAfterFiles { ops } => Some(("apply", ops.len())),
         _ => None,
     }
 }

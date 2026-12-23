@@ -979,7 +979,7 @@ impl Planner<'_> {
         }
         let control = self.dst.0.take().expect("planning owns the control");
         opts.ssh_channels
-            .lend_control(CONTROL_WORKER, false, control);
+            .lend_control(CONTROL_WORKER, false, control, None);
         Some(idx)
     }
 
@@ -998,14 +998,64 @@ impl Planner<'_> {
             return false;
         }
         let opts = self.opts;
+        let closing = if opts.src_remote {
+            None
+        } else {
+            self.metadata_behind_files()
+        };
         let control = if opts.src_remote {
             &mut *source.0
         } else {
             &mut *self.dst.0
         };
         let control = control.take().expect("planning owns the control");
-        opts.ssh_channels.lend_control(0, opts.src_remote, control);
+        opts.ssh_channels
+            .lend_control(0, opts.src_remote, control, closing);
         true
+    }
+
+    /// The final metadata of the directories, if one request holds it. Sent
+    /// right behind the last files, it saves a round trip: the receiver knows
+    /// whether it has written all files. Nothing else should be sent after
+    /// that, but if it is, `apply_deferred` applies the metadata again.
+    fn metadata_behind_files(&self) -> Option<Request> {
+        // Tests wait for the request that comes after the files.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_DIRECTORY_METADATA_READY_FILE").is_some() {
+            return None;
+        }
+        // Pruning changes directories once the files are there, and a root that
+        // has to be looked at again is (`assert_mutation_root`).
+        if self.opts.delete
+            || self.deferred.is_empty()
+            || self.deferred.len() > directories_per_request()
+            || !(self.mutation_root_condition == TargetCondition::Any || self.root_is_held)
+        {
+            return None;
+        }
+        let mut metadata = one_change_each(self.deferred.clone());
+        metadata.retain(|(_, _, flags, _, _)| *flags != 0);
+        // `syq mv` can have to look at files there again (`tell_of_doubtful_files`).
+        let searchable = |(_, meta, flags, ..): &DirectoryMetadata| {
+            flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || meta.mode & 0o100 != 0
+        };
+        let (batch, ops) = DirectoryMetadataRequests::new(&metadata).next()?;
+        (batch.len() == metadata.len() && metadata.iter().all(searchable))
+            .then_some(Request::ApplyAfterFiles { ops })
+    }
+
+    /// The reply to `metadata_behind_files`, if that was sent and applied, and
+    /// nothing sent after it.
+    fn applied_behind_files(&self) -> Option<Response> {
+        let lent = self.opts.ssh_channels.lent_control.get()?;
+        let (sent, response) = lent.closed.lock().unwrap().take()?;
+        let last = self.dst.requests_sent() == Some(sent);
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event(
+            "SYQ_TEST_METADATA_BEHIND_FILES",
+            format_args!("{}", if last { "used" } else { "repeated" }),
+        );
+        last.then_some(response)
     }
 
     /// All workers have joined. Only a clean return permits finalization.
@@ -7572,16 +7622,7 @@ impl Planner<'_> {
         } else {
             std::mem::take(&mut self.deferred)
         };
-        // Several sources can give one directory metadata, in source order.
-        // The receiver applies a batch in parallel, so each directory gets one
-        // change that leaves it as applying them in turn would.
-        d.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-        d.dedup_by(|later, earlier| {
-            later.0 == earlier.0 && {
-                merge_directory_metadata(earlier, later);
-                true
-            }
-        });
+        d = one_change_each(d);
         // Without -p the receiver restores the modes of the directories it
         // widened itself.
         let restoration_flags = if self.opts.perms {
@@ -7648,6 +7689,14 @@ impl Planner<'_> {
         });
         let mut requests = DirectoryMetadataRequests::new(&d);
         let mut in_flight = std::collections::VecDeque::new();
+        if !aborted {
+            // It is one request then.
+            if let Some(response) = self.applied_behind_files() {
+                if let Some((directories, _)) = requests.next() {
+                    in_flight.push_back((crate::conn::PendingReply::Ready(response), directories));
+                }
+            }
+        }
         // What ends the pass early. Nothing more is sent, and the requests
         // already sent are still answered: they have changed the directories
         // they name.
@@ -8044,6 +8093,21 @@ pub(super) fn metadata_requests(ops: Vec<Op>) -> Vec<Vec<Op>> {
         .into_iter()
         .flat_map(request_sized)
         .collect()
+}
+
+/// The final metadata as one change for each directory. Several sources can give
+/// one directory metadata, in source order. The receiver applies a batch in
+/// parallel, so each directory gets one change that leaves it as applying them
+/// in turn would.
+fn one_change_each(mut metadata: Vec<DirectoryMetadata>) -> Vec<DirectoryMetadata> {
+    metadata.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    metadata.dedup_by(|later, earlier| {
+        later.0 == earlier.0 && {
+            merge_directory_metadata(earlier, later);
+            true
+        }
+    });
+    metadata
 }
 
 /// The final directory metadata still to send, deepest first, as the
