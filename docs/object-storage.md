@@ -299,6 +299,16 @@ with one HEAD request for the bucket itself.
   doesn't remember. With `--copy-metadata`, the first repeat after an upload
   checks every object once.
 
+  On another machine, syq remembers nothing yet. It then compares files of up
+  to 256 KiB with the MD5 checksums that most services show in a listing, if
+  the files are in memory, and checks the others with a request each. It
+  leaves a file or object with the same contents as it is, also when another
+  tool uploaded the object and no file time is stored with it. Some checksums
+  are not of the contents, as after a multipart upload or with some kinds of
+  encryption; syq checks those objects with requests. A file under 4 KiB that
+  has only one line, without a line break, also gets a request, since it could
+  be the target of a symlink.
+
   A repeated copy therefore doesn't notice an object that someone else
   replaces after syq has listed it, or that the listing doesn't show as
   replaced yet; the next copy does. If someone else stores the same contents

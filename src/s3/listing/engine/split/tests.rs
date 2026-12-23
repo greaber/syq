@@ -69,6 +69,8 @@ struct Fake {
     /// can. Keys are returned as stored.
     normalizes: bool,
     divides: bool,
+    /// A prefix whose own listing seems empty.
+    empty: Option<String>,
     /// Change each first delimiter page, given its prefix.
     rewrite: Option<Rewrite>,
     /// Change each page listed in byte order without a delimiter.
@@ -89,6 +91,7 @@ impl Fake {
             only: None,
             normalizes: false,
             divides: false,
+            empty: None,
             rewrite: None,
             rewrite_flat: None,
             calls: RefCell::default(),
@@ -181,6 +184,12 @@ impl Store for Fake {
             || self.only.as_deref().is_some_and(|only| only != prefix)
         {
             return Err(denied());
+        }
+        if !delimiter && self.empty.as_deref() == Some(prefix) {
+            return Ok(Page {
+                complete: true,
+                ..Page::default()
+            });
         }
         let marker = format!("{}:{prefix}:", u8::from(delimiter));
         let start = token.map_or(0, |token| {
@@ -1078,6 +1087,7 @@ async fn held_pages_beyond_the_listings_go_on_at_once() {
         // Enough keys listed to afford many delimiter requests.
         keys: 1_000_000,
         held: 0,
+        awaited: None,
         unproven: 0,
         pruned: Vec::new(),
         pending: VecDeque::new(),
@@ -1328,6 +1338,19 @@ async fn an_expected_listing_needs_whole_pages_that_agree() {
         }
     }));
     assert!(list_at(&store, &expected, 32).await.unwrap().is_none());
+    // One that was found inside a large one.
+    let inside: Vec<_> = (0..1500)
+        .map(|i| format!("t/d/z/{i:04}"))
+        .chain(["t/d/more/1".to_owned(), "t/e/1".to_owned()])
+        .collect();
+    let places = place(&inside, "");
+    let store = Fake::new(inside.clone(), Order::Reversed);
+    let found = list_at(&store, &places, 32).await.unwrap().unwrap();
+    exact(found, &inside, "inside");
+    assert!(store.listed().contains("t/d/more/"));
+    let mut store = Fake::new(inside, Order::Reversed);
+    store.empty = Some("t/d/more/".to_owned());
+    assert!(list_at(&store, &places, 32).await.unwrap().is_none());
     // Nor a later one, also of a directory that was not expected.
     let large: Vec<_> = tree(2, 1500).collect();
     for expected in [place(&large, ""), place(&keys, "")] {

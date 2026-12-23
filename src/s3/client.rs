@@ -1660,11 +1660,11 @@ pub(super) async fn list_limited(
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    /// Whether the service could not be reached or failed, however it was asked.
+    /// Whether the service could not answer, however it was asked.
     fn unanswered(error: &anyhow::Error) -> bool {
         error
             .downcast_ref::<RequestFailure>()
-            .is_some_and(|failure| failure.status.is_none_or(|status| status >= 500))
+            .is_some_and(|failure| failure.status.is_none_or(super::outage::transient_status))
     }
     fn denied(error: &anyhow::Error) -> bool {
         error
@@ -1748,6 +1748,11 @@ pub(super) async fn list_limited(
         .and_then(|expected| expected.plan(&store, requests));
     let mut ahead = again && places.is_some() && plan.is_none();
     let mut fallback = false;
+    let forget = || {
+        if let Some(seen) = seen {
+            seen.forget();
+        }
+    };
     loop {
         let prune = matcher.map(|_| Prune {
             subtree: &subtree,
@@ -1792,8 +1797,8 @@ pub(super) async fn list_limited(
                     places = None;
                     if let Some(seen) = seen {
                         seen.found(prefix, None);
-                        seen.forget();
                     }
+                    forget();
                 }
             }
             objects = ListingObjects::new(retain_times);
@@ -1854,11 +1859,13 @@ pub(super) async fn list_limited(
             // plan yet.
             Err(error) if !fallback && store.discovery_denied.load(Relaxed) && denied(&error) => {
                 fallback = true;
+                forget();
             }
             // The engine relies on key order only when it lists a prefix in
             // parts. List it whole instead.
             Err(error) if !fallback && error.is::<engine::Unordered>() => {
                 fallback = true;
+                forget();
             }
             Err(error) => return Err(error),
         }
