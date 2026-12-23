@@ -2601,13 +2601,21 @@ pub(crate) struct PlannedNames {
     /// Look all of them up as directories, as a preview does in order not to
     /// miss the others if a directory is missing.
     pub preview: bool,
+    /// The size and modification time of the source of each of the others
+    /// that is a file, for a copy that compares the blocks of those that
+    /// differ in either. Otherwise empty.
+    pub files: Vec<Option<(u64, i64, u32)>>,
+    /// The size of these blocks (`HashExistingBatch`).
+    pub hash_block: u64,
 }
 
-/// What `BatchPlan` says of them.
+/// What `BatchPlan` says of them, and what `HashExistingBatch` would say of
+/// some that differ from their source, by their place among the others.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct FoundEntries {
     pub directories: Vec<Option<Entry>>,
     pub others: Option<Vec<Option<Entry>>>,
+    pub hashes: Vec<(u32, ExistingHashes)>,
 }
 
 /// A destination directory that was missing, now registered.

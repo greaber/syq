@@ -90,6 +90,20 @@ use crate::transfer_tuning::COMPARE_WINDOW;
 /// (`Request::HashExistingBatch::batch`).
 static NEXT_COMPARE_BATCH: AtomicU64 = AtomicU64::new(1);
 
+/// The size of the blocks that grouped comparisons hash. An explicit
+/// comparison block size applies here too.
+pub(super) fn patch_block(opts: &Opts) -> u64 {
+    if opts.block_explicit || opts.tuning.comparison_block_size.is_some() {
+        opts.block
+    } else if opts.restricted_source && !opts.reuses_blocks() {
+        // One comparison block covers any whole file that fits in the reply,
+        // so a change sends the entire file exactly once.
+        crate::proto::MAX_DIFFERING_FILE_BYTES
+    } else {
+        opts.block.min(PATCH_BLOCK)
+    }
+}
+
 /// Most piece data a worker reads ahead of sending it while streaming a
 /// patch: as much as a group's patches hold.
 const STREAM_BUFFER_BYTES: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
@@ -391,17 +405,8 @@ impl Worker {
         }
     }
 
-    /// An explicit comparison block size applies here too.
     pub(super) fn patch_block(&self) -> u64 {
-        if self.opts.block_explicit || self.opts.tuning.comparison_block_size.is_some() {
-            self.opts.block
-        } else if self.opts.restricted_source && !self.opts.reuses_blocks() {
-            // One comparison block covers any whole file that fits in
-            // the reply, so a change sends the entire file exactly once.
-            crate::proto::MAX_DIFFERING_FILE_BYTES
-        } else {
-            self.opts.block.min(PATCH_BLOCK)
-        }
+        patch_block(&self.opts)
     }
 
     /// Whether the grouped comparison hashes `job`'s destination: always for
@@ -859,6 +864,9 @@ impl Worker {
         type Pending = std::collections::VecDeque<(usize, Stage, std::time::Instant)>;
         let mut source = Pending::new();
         let mut destination = Pending::new();
+        // Groups whose hashes came along with the preparation of the
+        // destination (`HashedAhead`): replies that wait for nothing.
+        let mut known = std::collections::VecDeque::new();
         let result = (|| -> Result<()> {
             loop {
                 // Once the copy is aborted, the groups in flight send nothing
@@ -899,6 +907,15 @@ impl Worker {
                     let Some(files) = unissued.pop_front() else {
                         break;
                     };
+                    if let Some(hashes) = self.opts.hashed_ahead.take(&jobs, &files) {
+                        known.push_back((groups.len(), Response::ExistingHashes(hashes)));
+                        groups.push(Group {
+                            files,
+                            ..Default::default()
+                        });
+                        in_flight += 1;
+                        continue;
+                    }
                     let existing = files
                         .iter()
                         .map(|&i| {
@@ -943,12 +960,15 @@ impl Worker {
                 // in-process source's has, so that the data it holds moves
                 // on at once; otherwise wait for the reply whose request went
                 // out first.
-                let arrived = if destination.is_empty() {
+                let known = known.pop_front();
+                let arrived = if destination.is_empty() || known.is_some() {
                     None
                 } else {
                     self.arrived_reply()?
                 };
-                let (group, stage, response) = if let Some(response) = arrived {
+                let (group, stage, response) = if let Some((group, response)) = known {
+                    (group, Stage::Hash, response)
+                } else if let Some(response) = arrived {
                     let (group, stage, _) = destination.pop_front().expect("pending reply");
                     (group, stage, response)
                 } else {

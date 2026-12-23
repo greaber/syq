@@ -1136,3 +1136,107 @@ fn a_slow_scan_holds_up_neither_the_destination_nor_its_refusal() {
         }
     }
 }
+
+/// The files of a small source that differ in size or time are hashed at the
+/// destination as it is prepared, so that a worker can compare them at once.
+#[cfg(debug_assertions)]
+#[test]
+fn differing_files_are_hashed_as_the_destination_is_prepared() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    fill(&t.path("src"), "f", 30);
+    let large = prng(3 << 20, 1431);
+    let medium = prng(700 << 10, 1432);
+    for (name, contents) in [
+        ("large", &large),
+        ("sub/medium", &medium),
+        ("sub/moved", &medium),
+    ] {
+        write(&t.path(&format!("src/{name}")), contents);
+    }
+    let run = |extra: &[&str], env: &[(&str, &str)]| {
+        let _ = fs::remove_file(t.path("foreseen"));
+        let log = t.s("foreseen");
+        let hashes = t.s("hashes");
+        let _ = fs::remove_file(&hashes);
+        let ours = [
+            ("SYQ_TEST_FORESEEN_LOOKUPS", &log[..]),
+            ("SYQ_TEST_DESTINATION_HASHES", &hashes[..]),
+        ];
+        let output = copy_with_batch(&t, &rsh, extra, &[&ours, env].concat(), None);
+        assert_output_ok(&output);
+        assert_eq!(read(&t.path("dst/large")), read(&t.path("src/large")));
+        for name in ["sub/medium", "sub/moved", "f00003", "f00004", "f00005"] {
+            let name = |side: &str| t.path(&format!("{side}/{name}"));
+            assert_eq!(read(&name("dst")), read(&name("src")));
+        }
+        let count = |log: &str, start: &str| {
+            let log = fs::read_to_string(log).unwrap_or_default();
+            log.lines().filter(|line| line.starts_with(start)).count()
+        };
+        // How many groups needed no request, and how many files were hashed.
+        (count(&log, "hashed "), count(&hashes, "existing "))
+    };
+    assert_eq!(run(&[], &[]).0, 0);
+    assert_eq!(run(&[], &[]), (0, 0));
+
+    // One block of a file that keeps its size, another size, the same
+    // contents with another time, and a new file.
+    let change = |seed: u64| {
+        let mut medium = medium.clone();
+        medium[300 << 10..][..100].copy_from_slice(&prng(100, seed));
+        fs::write(t.path("src/sub/medium"), &medium).unwrap();
+        fs::write(t.path("src/f00003"), format!("longer {seed}")).unwrap();
+        set_mtime(&t.path("src/f00004"), 1_500_000_000 + seed as i64);
+        for name in ["sub/medium", "f00003"] {
+            set_mtime(&t.path(&format!("src/{name}")), 1_600_000_000 + seed as i64);
+        }
+    };
+    change(1);
+    fs::remove_file(t.path("dst/f00005")).unwrap();
+    let kept = fs::metadata(t.path("dst/f00004")).unwrap().ino();
+    let (groups, hashed) = run(&[], &[]);
+    assert!(groups > 0);
+    assert_eq!(hashed, 3);
+    // It holds the same, so it stays, with its own time: it is compared again.
+    assert_eq!(fs::metadata(t.path("dst/f00004")).unwrap().ino(), kept);
+    assert_eq!(run(&[], &[]), (1, 1));
+
+    // A large one is compared as before, and so are copies that compare in
+    // another way.
+    let mut changed = large.clone();
+    changed[5] ^= 1;
+    fs::write(t.path("src/large"), &changed).unwrap();
+    set_mtime(&t.path("src/large"), 1_600_000_009);
+    // The other one that differs is done with first.
+    fs::copy(t.path("src/f00004"), t.path("dst/f00004")).unwrap();
+    set_mtime(&t.path("dst/f00004"), 1_500_000_001);
+    assert_eq!(run(&[], &[]).0, 0);
+    for options in [["--compare=hash"], ["--in-place=update"]] {
+        change(options[0].len() as u64);
+        assert_eq!(run(&options, &[]).0, 0, "{options:?}");
+    }
+
+    // A block that is reused, and was changed after it was hashed.
+    change(100);
+    let (ready, resume) = (t.s("ready"), t.s("continue"));
+    let interfere = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for("the hashes", std::time::Duration::from_secs(30), || {
+                t.path("ready").exists()
+            });
+            let file = fs::File::options();
+            let file = file.clone().write(true).open(t.path("dst/sub/medium"));
+            std::os::unix::fs::FileExt::write_all_at(&file.unwrap(), b"other", 10).unwrap();
+            release_confinement_barrier(&t.path("continue"));
+        });
+        run(
+            &[],
+            &[
+                ("SYQ_TEST_HASHED_AHEAD_READY_FILE", &ready),
+                ("SYQ_TEST_HASHED_AHEAD_CONTINUE_FILE", &resume),
+            ],
+        )
+    });
+    assert!(interfere.0 > 0);
+}
