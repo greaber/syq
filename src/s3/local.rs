@@ -493,8 +493,11 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                 }
                 continue;
             }
-            let meta = &source.meta;
-            find(&source.label, (meta.dev, meta.ino, meta.mode));
+            // As in `Planner::scan_source`.
+            if !contents {
+                let meta = &source.meta;
+                find(&source.label, (meta.dev, meta.ino, meta.mode));
+            }
             if source.kind() == ObjectKind::File && !source.meta.is_file() {
                 bail!(
                     "special files cannot be uploaded to S3: {:?}",
@@ -1081,6 +1084,54 @@ mod tests {
             _pin: None,
         }
         .bytes()
+    }
+
+    /// The copy of a move tells of all that it uploads, and of a directory only
+    /// if that is among it: not if just its contents are.
+    #[test]
+    fn a_move_hears_of_what_is_uploaded() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("sub/file"), b"x").unwrap();
+        std::os::unix::fs::symlink("sub", tree.join("link")).unwrap();
+        let tree = tree.to_str().unwrap();
+        let plan = |options: &[&str]| {
+            let words = [
+                &["cp"],
+                options,
+                &["--to", "s3://bucket", "--into", "there"],
+            ]
+            .concat();
+            let args = Args::parse_args(
+                &words
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            );
+            upload_plan(&args.unwrap()).unwrap().found
+        };
+        let key = |relative: &str| {
+            let path = Path::new(tree).join(relative);
+            let label = if relative.is_empty() {
+                tree
+            } else {
+                path.to_str().unwrap()
+            };
+            let meta = std::fs::symlink_metadata(label).unwrap();
+            let identity = (meta.dev(), meta.ino(), meta.mode());
+            crate::native_rm::source_key(label.as_bytes(), b"", identity)
+        };
+        let within = ["sub", "sub/file", "link"].map(key);
+        for (selector, with_root) in [("--src-dir", true), ("--srcs-in", false)] {
+            let mut found = plan(&["--compare-contents", selector, tree]);
+            let mut expected = within.to_vec();
+            expected.extend(with_root.then(|| key("")));
+            found.sort();
+            expected.sort();
+            assert_eq!(found, expected, "{selector}");
+            assert!(plan(&[selector, tree]).is_empty(), "not a move: {selector}");
+        }
     }
 
     #[test]

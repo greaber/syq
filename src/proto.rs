@@ -1019,6 +1019,9 @@ pub(crate) struct RegisteredSourceRoot {
     /// The device and inode of the symlink that the source path named, if that
     /// was followed. A move removes it, and not what it leads to.
     pub followed_link: Option<(u64, u64)>,
+    /// The source's device, if inode numbers can be relied on there
+    /// (`Profile::inode_numbers_trusted`).
+    pub numbered_device: Option<u64>,
 }
 
 impl RegisteredSourceRoot {

@@ -682,6 +682,7 @@ fn pipeline_worker(
         itemize_root_name: Vec::new(),
         source_removals: None,
         moving: false,
+        numbered_devices: Default::default(),
         inplace_update: false,
     });
     Worker {
@@ -757,13 +758,20 @@ fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
     let unused = Arc::new(Mutex::new(PipelineState::default()));
     let mut worker = pipeline_worker(&sched, &unused, &unused, true);
     let found = Entry {
+        dev: 7,
         ino: 8,
         ctime: 1_700_000_001,
         ctime_nsec: 9,
         ..pipeline_job(b"source", 4096).entry.to_entry()
     };
-    for moving in [false, true] {
-        Arc::get_mut(&mut worker.opts).unwrap().moving = moving;
+    for (moving, numbered) in [(false, false), (true, false), (true, true)] {
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.moving = moving;
+        // Some filesystems, such as exFAT, can number a file anew.
+        opts.numbered_devices = [if numbered { 7 } else { 6 }]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .into();
         type Change = fn(&mut Entry);
         let changes: [(Change, bool); 6] = [
             (|_| {}, false),
@@ -771,14 +779,13 @@ fn a_move_takes_a_source_that_was_renamed_for_a_changed_one() {
             (|e| e.mtime += 1, true),
             (|e| e.ctime += 1, moving),
             (|e| e.ctime_nsec += 1, moving),
-            // Some filesystems, such as exFAT, number a file anew at times.
-            (|e| e.ino += 1, false),
+            (|e| e.ino += 1, numbered),
         ];
         for (index, (change, changed)) in changes.into_iter().enumerate() {
             let mut now = found.clone();
             change(&mut now);
             let judged = worker.opts.source_changed(&found, Some(&now));
-            assert_eq!(judged, changed, "moving={moving}: change {index}");
+            assert_eq!(judged, changed, "{moving} {numbered}: change {index}");
         }
         assert!(worker.opts.source_changed(&found, None));
     }
@@ -5110,6 +5117,7 @@ fn startup_stats_pipeline_in_argument_order_with_individual_errors_and_follow_fl
         expected_leaf: None,
         directory_mode: None,
         followed_link: None,
+        numbered_device: None,
     });
     for strict in [true, false] {
         let state = Arc::new(Mutex::new(PipelineState {

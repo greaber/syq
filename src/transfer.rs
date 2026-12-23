@@ -811,6 +811,9 @@ pub struct Opts {
     pub source_removals: Option<source_removal::SourceRemovals>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
     pub moving: bool,
+    /// The devices of a move's sources on which another inode number is another
+    /// file (`RegisteredSourceRoot::numbered_device`).
+    pub numbered_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
 }
 
 impl Opts {
@@ -1120,12 +1123,25 @@ impl Opts {
     /// A move goes on to remove the file, so what was read has to be the file's
     /// own contents. Another one can stand in for it for a while, and be just as
     /// large and old. But renaming a file, as anything that is done to it, gives
-    /// it a new change time. Renaming its directory does not, so this misses
-    /// another directory that stands in for that just while the file is read.
+    /// it a new change time, and only what happens within one tick of the clock
+    /// can give two files the same. Renaming its directory does not, so this
+    /// misses another directory that stands in for that just while the file is
+    /// read.
     fn source_changed(&self, before: &impl ScannedFile, now: Option<&Entry>) -> bool {
-        let (.., changed, changed_nsec) = before.identity();
-        let renamed = |now: &Entry| (now.ctime, now.ctime_nsec) != (changed, changed_nsec);
-        source_changed(before, now) || (self.moving && now.is_some_and(renamed))
+        let (dev, ino, changed, changed_nsec) = before.identity();
+        let another = |now: &Entry| {
+            (now.ctime, now.ctime_nsec) != (changed, changed_nsec)
+                || ((now.dev, now.ino) != (dev, ino) && self.numbers_files(dev))
+        };
+        source_changed(before, now) || (self.moving && now.is_some_and(another))
+    }
+
+    /// Whether another inode number is another file on `device`. Elsewhere, as on
+    /// a FAT memory card, a file that is not in use can get a new one.
+    fn numbers_files(&self, device: u64) -> bool {
+        self.numbered_devices
+            .get()
+            .is_some_and(|devices| devices.contains(&device))
     }
 
     pub(crate) fn two_second_mtimes(&self) -> bool {
@@ -3907,6 +3923,7 @@ fn run_transfer(
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
         moving: args.copy_policy.moving,
+        numbered_devices: Default::default(),
     };
     // A private upload control may become a destination worker. Its reader
     // is created before planning, so allow the full comparison queue in case
@@ -4810,6 +4827,14 @@ fn run_transfer(
                 .iter()
                 .all(|root| root.filesystem.as_ref() == Some(first))
         });
+    if opts.moving {
+        let devices = registered_sources
+            .iter()
+            .filter_map(|root| root.numbered_device);
+        opts.numbered_devices
+            .set(devices.collect())
+            .expect("source devices set once");
+    }
     source_roots
         .set(registered_sources)
         .expect("source roots set once");

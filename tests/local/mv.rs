@@ -829,6 +829,50 @@ fn mv_keeps_entries_that_the_copy_has_not_copied() {
     }
 }
 
+/// A directory whose contents a source selects stays where it is. If another
+/// source selects the directory as well, that has to have found it.
+#[cfg(debug_assertions)]
+#[test]
+fn mv_keeps_a_directory_that_only_its_contents_were_copied_from() {
+    for away in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        write(&t.path("tree/sub/inside"), b"inside");
+        // It exists already, so the move has to copy.
+        fs::create_dir_all(t.path("dest/tree")).unwrap();
+        let args = ["mv", "--src-dir", "tree", "--srcs-in", "tree/sub"];
+        let resolved = (t.path("resolved-ready"), t.path("resolved-continue"));
+        let copied = (t.path("copied-ready"), t.path("copied-continue"));
+        let mut child = verb(&t, &[&args[..], &["--into", "dest"]].concat())
+            .env("SYQ_TEST_SOURCE_ROOTS_REGISTERED_FILE", &resolved.0)
+            .env("SYQ_TEST_SOURCE_ROOTS_CONTINUE_FILE", &resolved.1)
+            .env("SYQ_TEST_FINALIZATION_READY_FILE", &copied.0)
+            .env("SYQ_TEST_FINALIZATION_CONTINUE_FILE", &copied.1)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &resolved.0, "opening of the sources");
+        if away {
+            fs::rename(t.path("tree/sub"), t.path("aside")).unwrap();
+        }
+        release_confinement_barrier(&resolved.1);
+        wait_for_confinement_marker(&mut child, &copied.0, "end of the copy");
+        if away {
+            fs::rename(t.path("aside"), t.path("tree/sub")).unwrap();
+        }
+        release_confinement_barrier(&copied.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+
+        assert_eq!(read(&t.path("dest/tree/file")), b"file");
+        assert_eq!(read(&t.path("dest/inside")), b"inside");
+        assert_eq!(t.path("dest/tree/sub").exists(), !away);
+        assert!(!t.path("tree/file").exists());
+        assert_eq!(t.path("tree/sub").exists(), away, "{}", stderr_of(&output));
+    }
+}
+
 /// A link that the copy follows is removed as the copy found it. If another one
 /// stood in for it then, what it leads to was not copied, and it stays.
 #[cfg(debug_assertions)]

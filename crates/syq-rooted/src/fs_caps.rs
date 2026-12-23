@@ -670,6 +670,12 @@ pub enum Refusal {
 }
 
 impl Profile {
+    /// Whether an inode number stays with its file, also while that is not in
+    /// use. Linux FAT and exFAT, which have no hard links, then forget it.
+    pub const fn inode_numbers_trusted(self) -> bool {
+        self.link_counts_trusted && self.hard_links
+    }
+
     /// The profile as bits, for an atomic cache.
     pub const fn to_bits(self) -> u8 {
         self.exchange as u8
