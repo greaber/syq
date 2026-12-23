@@ -29,7 +29,10 @@ fn run(each: &[(Duration, bool)], limit: Option<Duration>) -> (Option<u16>, usiz
         std::thread::sleep(wait);
         answers.then_some(()).ok_or_else(refused)
     });
-    let won = won.ok().flatten().map(|(address, ())| address.port());
+    let won = won.ok().flatten().map(|((), address, lost)| {
+        assert_eq!(lost.len() + 1, usize::from(address.port()));
+        address.port()
+    });
     (won, asked.load(Ordering::SeqCst), began.elapsed())
 }
 
@@ -75,6 +78,27 @@ fn both_kinds_of_addresses_take_turns() {
     assert_eq!(alternate(&[a, b, c, d, e]), [a, d, b, e, c]);
     assert_eq!(alternate(&[d, a, e]), [d, a, e]);
     assert_eq!(alternate(&[a, b]), [a, b]);
+}
+
+/// The system often gives another order each time, to spread connections over
+/// several servers.
+#[test]
+fn only_what_lost_is_avoided() {
+    let [a, b, c] = [1, 2, 3].map(|n| address(n, true));
+    let [d, e] = [4, 5].map(|n| address(n, false));
+    let mut seen = Seen::default();
+    assert_eq!(seen.order(&[a, b, d]), None);
+    seen.answered.push(a);
+    assert_eq!(seen.order(&[b, c, a, d]).unwrap(), [b, c, a, d]);
+    // Another host.
+    assert_eq!(seen.order(&[c, e]), None);
+    let mut seen = Seen {
+        answered: vec![d],
+        lost: vec![a],
+    };
+    assert_eq!(seen.order(&[a, b, e, d]).unwrap(), [e, d, b, a]);
+    seen.lost.push(e);
+    assert_eq!(seen.order(&[a, b, e, d]).unwrap(), [b, d, a, e]);
 }
 
 #[derive(Debug)]
