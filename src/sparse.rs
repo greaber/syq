@@ -205,7 +205,7 @@ fn collect_data_extents_with(
     }
 }
 
-pub(crate) fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Result<()> {
+fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Result<()> {
     while remaining > 0 {
         let n = remaining.min(ZEROS.len() as u64) as usize;
         file.write_all_at(&ZEROS[..n], offset)?;
@@ -283,7 +283,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn before_request() {
+pub(crate) fn before_request() {
     BEFORE_REQUEST.with_borrow_mut(|hook| {
         if let Some(hook) = hook {
             hook()
@@ -416,6 +416,26 @@ impl RangeWriter<'_> {
         plan.apply_with(self, |data, offset| file.write_all_at(data, offset))
     }
 
+    /// As `write_plan`, but all the data goes in one request, zeros included,
+    /// and the holes are punched in it afterwards. Between two requests the file
+    /// never holds old bytes beside new ones, or zeros in place of either, so a
+    /// write that is repeated changes nothing.
+    pub(crate) fn write_plan_at_once(&mut self, plan: &Planned<'_>) -> io::Result<u64> {
+        if plan.requests.len() < 2 {
+            return self.write_plan(plan);
+        }
+        self.write_data(plan.data, plan.offset)?;
+        for request in &plan.requests {
+            if let Request::Punch(range) = request {
+                #[cfg(test)]
+                before_request();
+                let start = plan.offset + range.start as u64;
+                self.clear(start, start + range.len() as u64)?;
+            }
+        }
+        Ok(plan.data.len() as u64)
+    }
+
     pub(crate) fn write_data(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
         #[cfg(test)]
         before_request();
@@ -525,22 +545,6 @@ pub(crate) fn plan<'a>(
 }
 
 impl Planned<'_> {
-    /// Whether it takes several requests, between which the file holds old
-    /// bytes beside new ones.
-    pub(crate) fn takes_steps(&self) -> bool {
-        self.requests.len() > 1
-    }
-
-    /// Clear the whole range before `apply`, if that takes several requests.
-    pub(crate) fn clear_first(&self, file: &File) -> io::Result<()> {
-        if self.takes_steps() {
-            HoleWrite::Punch
-                .writer(file)
-                .gap(self.offset, self.data.len() as u64)?;
-        }
-        Ok(())
-    }
-
     /// Make the planned requests, in order.
     pub(crate) fn apply(&self, file: &File) -> io::Result<()> {
         self.apply_counted(file).map(|_| ())

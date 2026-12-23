@@ -1207,6 +1207,38 @@ pub(crate) struct Preparation {
 
 pub(crate) use syq_proto::payload::SparseExtent;
 
+/// `extents`, of a range of `len` bytes that starts where a unit does, grown to
+/// whole units (`MIN_HASH_BLOCK_BYTES`) with the zeros around them. A unit that
+/// the range ends in is one of them. What is left of the gaps is whole units.
+pub(crate) fn whole_unit_extents(len: u64, extents: &[SparseExtent]) -> Vec<SparseExtent> {
+    let mut units: Vec<SparseExtent> = Vec::with_capacity(extents.len() + 1);
+    let end = SparseExtent {
+        off: len as u32,
+        data: Vec::new(),
+    };
+    let ends_in_unit = !len.is_multiple_of(MIN_HASH_BLOCK_BYTES);
+    for extent in extents.iter().chain(ends_in_unit.then_some(&end)) {
+        let start = unit_start(u64::from(extent.off));
+        let stop = u64::from(extent.off) + extent.data.len() as u64;
+        let stop = stop.next_multiple_of(MIN_HASH_BLOCK_BYTES).min(len);
+        // The last unit of one extent can be the first of the next.
+        let shared = units
+            .last()
+            .is_some_and(|last| u64::from(last.off) + last.data.len() as u64 > start);
+        if !shared {
+            units.push(SparseExtent {
+                off: start as u32,
+                data: Vec::new(),
+            });
+        }
+        let unit = units.last_mut().expect("an extent to grow");
+        unit.data.resize((stop - u64::from(unit.off)) as usize, 0);
+        let at = (extent.off - unit.off) as usize;
+        unit.data[at..at + extent.data.len()].copy_from_slice(&extent.data);
+    }
+    units
+}
+
 /// Validate sparse extents against their declared logical length `len`.
 pub(crate) fn validate_sparse_extents(len: u32, extents: &[SparseExtent]) -> io::Result<()> {
     if u64::from(len) > MAX_READ_BYTES {

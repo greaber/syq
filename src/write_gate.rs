@@ -107,11 +107,8 @@ pub(crate) struct Length(RwLock<Declared>);
 #[derive(Debug, Default)]
 pub(crate) struct Declared {
     pub(crate) size: u64,
-    /// The end, inside a unit, that the sender last wrote in place, once it has.
+    /// The end, inside a unit, that the sender last wrote, once it has.
     pub(crate) written_end: Option<u64>,
-    /// A write of the file's end has emptied it and not filled it yet, or has
-    /// failed to.
-    pub(crate) end_missing: bool,
 }
 
 impl Declared {
@@ -278,15 +275,6 @@ impl CachedFile {
         self._in_use.as_ref().and_then(|in_use| in_use.length())
     }
 
-    /// Whether this is the file whose use count is `in_use`, as their length
-    /// shows. It can be held again meanwhile, with another count.
-    pub(crate) fn is_held_as(&self, in_use: &InUse) -> bool {
-        match (self.length(), in_use.length()) {
-            (Some(ours), Some(theirs)) => std::ptr::eq(ours, theirs),
-            _ => false,
-        }
-    }
-
     pub(crate) fn file(&self) -> &File {
         &self.file
     }
@@ -314,15 +302,15 @@ impl CachedFile {
         Ok(self.gate.get_or_init(|| gate).as_ref())
     }
 
-    /// With `clear_first`, the range holds no old byte beside a new one between
-    /// two requests, as a restricted receiver's may not: old ones all go before
-    /// a write that takes several.
+    /// With `whole_units`, as for a restricted receiver, each unit
+    /// (`proto::MIN_HASH_BLOCK_BYTES`) changes in one request, so that it never
+    /// holds old bytes beside new ones in between.
     pub(crate) fn write_range_at(
         &self,
         data: &[u8],
         offset: u64,
         sparse: bool,
-        clear_first: bool,
+        whole_units: bool,
     ) -> io::Result<()> {
         // Scanned for zeros before the gate is taken, so that other workers'
         // writes to this file wait only for requests.
@@ -337,14 +325,12 @@ impl CachedFile {
         let gate = self.write_gate()?;
         #[cfg(any(target_os = "linux", test))]
         let _writer = gate.map(|gate| gate.lock().unwrap());
-        if let Some(planned) = planned.as_ref().filter(|_| clear_first) {
-            planned.clear_first(&self.file)?;
-        }
         self.write_request(
             crate::sparse::HoleWrite::Punch,
             offset,
             data.len() as u64,
             |writer| match planned {
+                Some(planned) if whole_units => writer.write_plan_at_once(&planned).map(drop),
                 Some(planned) => writer.write_plan(&planned).map(drop),
                 None => writer.write_data(data, offset),
             },
@@ -381,7 +367,7 @@ impl CachedFile {
     }
 
     /// Count data and explicit zero writes, excluding gaps cleared by allocation.
-    /// `clear_first` is as for `write_range_at`.
+    /// `whole_units` is as for `write_range_at`, for a range that starts with one.
     pub(crate) fn write_sparse_range_at(
         &self,
         offset: u64,
@@ -389,12 +375,14 @@ impl CachedFile {
         extents: &[crate::proto::SparseExtent],
         sparse: bool,
         _inplace: bool,
-        clear_first: bool,
+        whole_units: bool,
     ) -> io::Result<u64> {
         offset
             .checked_add(len)
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
+        let grown = whole_units.then(|| crate::proto::whole_unit_extents(len, extents));
+        let extents = grown.as_deref().unwrap_or(extents);
         // Scan data extents for zero blocks before taking the write gate.
         let planned = if sparse {
             let mut plans = Vec::with_capacity(extents.len());
@@ -443,36 +431,16 @@ impl CachedFile {
             }
             return Ok(dirty);
         }
-        let one_step = match (extents, &planned) {
-            ([], _) => true,
-            ([only], plans) => {
-                only.data.len() as u64 == len
-                    && !plans.as_ref().is_some_and(|plans| plans[0].takes_steps())
-            }
-            _ => false,
-        };
-        let clear_first = clear_first && !one_step;
-        if clear_first && sparse {
-            // The holes are punched again between the data, as APFS needs.
-            hole_mode.writer(&self.file).gap(offset, len)?;
-        }
         self.write_request(hole_mode, offset, len, |writer| {
             let mut dirty = 0;
             let mut cursor = 0u64;
-            if clear_first && !sparse {
-                dirty += writer.gap(offset, len)?;
-                for extent in extents {
-                    writer.write_data(&extent.data, offset + u64::from(extent.off))?;
-                    dirty += extent.data.len() as u64;
-                }
-                return Ok(dirty.min(len));
-            }
             for (index, extent) in extents.iter().enumerate() {
                 let start = u64::from(extent.off);
                 if start > cursor {
                     dirty += writer.gap(offset + cursor, start - cursor)?;
                 }
                 dirty += match &planned {
+                    Some(plans) if whole_units => writer.write_plan_at_once(&plans[index])?,
                     Some(plans) => writer.write_plan(&plans[index])?,
                     None => {
                         writer.write_data(&extent.data, offset + start)?;
@@ -605,43 +573,51 @@ mod tests {
         );
     }
 
-    /// A restricted receiver's file holds no old byte in a unit that a write has
-    /// begun, however many requests the write takes.
+    /// Between two requests of a restricted receiver's write, no unit holds old
+    /// bytes beside new ones, and the same write made again changes nothing.
     #[test]
-    fn a_write_that_clears_first_leaves_no_old_byte_beside_its_own() {
+    fn whole_units_change_in_one_request() {
         use crate::proto::SparseExtent;
         use crate::sparse::{HoleWrite, BEFORE_REQUEST};
+        use std::cell::Cell;
+        use std::rc::Rc;
         const UNIT: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
         let dir = crate::test_support::tempdir().unwrap();
         let path = dir.path().join("data");
-        let extent = |off: usize, len: usize| SparseExtent {
+        let extent = |off: usize, end: usize| SparseExtent {
             off: off as u32,
-            data: vec![1; len],
+            data: vec![1; end - off],
         };
-        let mut holes = extent(0, 3 * UNIT);
-        holes.data[4096..UNIT + 8192].fill(0);
-        let shapes = [
-            vec![extent(4096, 100)],
-            vec![
-                extent(0, 1),
-                extent(3, 7),
-                extent(UNIT + 8192, 2 * UNIT - 8192),
-            ],
-            vec![extent(4096, 3 * UNIT - 4096)],
-            vec![holes],
-        ];
         let modes = [(true, None), (false, Some(HoleWrite::WriteZeros))].into_iter();
         #[cfg(target_os = "linux")]
         let modes =
             modes.chain([false, true].map(|xfs| (false, Some(HoleWrite::AllocateZeros { xfs }))));
         let mut mixed_otherwise = 0;
-        for (sparse, mode) in modes {
+        // The range starts at the second unit, and ends with one or inside one.
+        for ((sparse, mode), len) in
+            modes.flat_map(|mode| [(mode, 4 * UNIT), (mode, 4 * UNIT - 5000)])
+        {
+            let mut holes = extent(0, len);
+            holes.data[4096..UNIT + 8192].fill(0);
+            holes.data[3 * UNIT..].fill(0);
+            let shapes = [
+                vec![],
+                vec![extent(4096, 4196)],
+                vec![
+                    extent(0, 1),
+                    extent(3, 10),
+                    extent(UNIT + 8192, 2 * UNIT + 1),
+                ],
+                vec![extent(4096, len)],
+                vec![holes],
+            ];
             for (shape, extents) in shapes.iter().enumerate() {
-                for (whole, clear_first) in [(false, false), (false, true), (true, true)] {
-                    let old = vec![9u8; 5 * UNIT];
-                    std::fs::write(&path, &old).unwrap();
-                    let mut expected = old.clone();
-                    expected[UNIT..4 * UNIT].fill(0);
+                for (dense_request, whole_units) in [(false, false), (false, true), (true, true)] {
+                    let case = format!("{sparse} {len} {shape} {dense_request} {whole_units}");
+                    // The first unit stays as it is.
+                    let mut expected = vec![9u8; UNIT + len];
+                    std::fs::write(&path, &expected).unwrap();
+                    expected[UNIT..].fill(0);
                     for extent in extents {
                         let at = UNIT + extent.off as usize;
                         expected[at..at + extent.data.len()].copy_from_slice(&extent.data);
@@ -651,7 +627,25 @@ mod tests {
                     if let Some(mode) = mode {
                         assert!(file.dense_holes.set(mode).is_ok());
                     }
-                    let mixed = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let write = || {
+                        let off = UNIT as u64;
+                        if dense_request {
+                            file.write_range_at(&expected[UNIT..], off, sparse, whole_units)
+                                .unwrap();
+                        } else {
+                            file.write_sparse_range_at(
+                                off,
+                                len as u64,
+                                extents,
+                                sparse,
+                                true,
+                                whole_units,
+                            )
+                            .unwrap();
+                        }
+                        assert!(std::fs::read(&path).unwrap() == expected, "{case}");
+                    };
+                    let mixed = Rc::new(Cell::new(false));
                     let (seen, read) = (mixed.clone(), path.clone());
                     BEFORE_REQUEST.set(Some(Box::new(move || {
                         let now = std::fs::read(&read).unwrap();
@@ -660,37 +654,24 @@ mod tests {
                             .any(|unit| unit.contains(&9) && unit.iter().any(|byte| *byte != 9));
                         seen.set(seen.get() || mixes);
                     })));
-                    if whole {
-                        let data = &expected[UNIT..4 * UNIT];
-                        file.write_range_at(data, UNIT as u64, sparse, clear_first)
-                            .unwrap();
-                    } else {
-                        let len = 3 * UNIT as u64;
-                        file.write_sparse_range_at(
-                            UNIT as u64,
-                            len,
-                            extents,
-                            sparse,
-                            true,
-                            clear_first,
-                        )
-                        .unwrap();
-                    }
-                    BEFORE_REQUEST.set(None);
-                    assert!(
-                        std::fs::read(&path).unwrap() == expected,
-                        "{shape} {sparse}"
-                    );
-                    if clear_first {
-                        assert!(!mixed.get(), "{shape} {sparse} {whole}");
-                    } else {
+                    write();
+                    if !whole_units {
+                        BEFORE_REQUEST.set(None);
                         mixed_otherwise += u32::from(mixed.get());
+                        continue;
                     }
+                    assert!(!mixed.get(), "{case}");
+                    let (read, right) = (path.clone(), expected.clone());
+                    BEFORE_REQUEST.set(Some(Box::new(move || {
+                        assert!(std::fs::read(&read).unwrap() == right);
+                    })));
+                    write();
+                    BEFORE_REQUEST.set(None);
                 }
             }
         }
         // The check sees what it looks for.
-        assert!(mixed_otherwise > 3, "{mixed_otherwise}");
+        assert!(mixed_otherwise > 6, "{mixed_otherwise}");
     }
 
     #[cfg(target_os = "linux")]

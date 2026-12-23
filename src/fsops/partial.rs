@@ -3461,9 +3461,10 @@ impl FsOps {
             "sparse write offset overflow"
         );
         self.check_sparse_payload(len, extents, hash)?;
-        let (sparse, clear_first) = (self.sparse, self.whole_unit_writes);
-        self.write_held_range(target, inplace, attempt, off, len, |file| {
-            file.write_sparse_range_at(off, len, extents, sparse, inplace, clear_first)
+        let (sparse, whole_units) = (self.sparse, self.whole_unit_writes);
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            let len = len + padding as u64;
+            file.write_sparse_range_at(off, len, extents, sparse, inplace, whole_units)
         })
     }
 
@@ -3476,10 +3477,12 @@ impl FsOps {
         data: &[u8],
         sparse: bool,
     ) -> Result<()> {
-        let clear_first = self.whole_unit_writes;
-        self.write_held_range(target, inplace, attempt, off, data.len() as u64, |file| {
-            file.write_range_at(data, off, sparse, clear_first)?;
-            Ok(data.len() as u64)
+        let (len, whole_units) = (data.len() as u64, self.whole_unit_writes);
+        self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
+            write_padded(data, off, padding, |data, off| {
+                file.write_range_at(data, off, sparse, whole_units)
+            })?;
+            Ok(len)
         })
     }
 
@@ -3490,7 +3493,7 @@ impl FsOps {
         attempt: u32,
         off: u64,
         len: u64,
-        apply: impl Fn(&CachedFile) -> io::Result<u64>,
+        apply: impl Fn(&CachedFile, usize) -> io::Result<u64>,
     ) -> Result<()> {
         let operation = self.operation.clone();
         let rooted = self.destination_mutation_target(target.path)?;
@@ -3550,33 +3553,21 @@ impl FsOps {
                     )));
                 }
             }
-            // An in-place request whose name held another file writes a stage
-            // (`create_inplace_output`).
-            let in_place = match end.is_some().then(|| stages::name_of(held, file)) {
-                None => false,
-                Some(Some(name)) => inplace && name == rooted.relative,
-                // Published since. Its end is not to be written any more.
-                Some(None) => return Ok(Err(stages::not_held(label))),
+            // Only a file updated in place is longer than its new contents.
+            let padding = match &end {
+                Some(end) => match end_padding(&rooted, file.file(), end.size) {
+                    Ok(padding) => padding,
+                    Err(error) => return Ok(Err(error)),
+                },
+                None => 0,
             };
-            if let Some(end) = &mut end {
-                // What the file holds in that unit goes first.
-                end.end_missing = true;
-                let cut = if in_place {
-                    clear_end_in_place(&rooted, file.file(), end.size)
-                } else {
-                    empty_end(file.file(), end.size).map_err(Into::into)
-                };
-                if let Err(error) = cut {
-                    return Ok(Err(error));
-                }
-            }
             let writing = operation.span(crate::transfer_observations::Stage::DestinationWrite);
             #[cfg(debug_assertions)]
             record_test_event(
                 "SYQ_TEST_DESTINATION_WRITES",
                 format_args!("write {off} {len}"),
             )?;
-            let result = apply(file);
+            let result = apply(file, padding);
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
                 if staged_dense {
@@ -3590,10 +3581,7 @@ impl FsOps {
             if result.is_ok() {
                 writing.bytes(len);
                 if let Some(end) = &mut end {
-                    end.end_missing = false;
-                    if in_place {
-                        end.written_end = Some(end.size);
-                    }
+                    end.written_end = Some(end.size);
                 }
             }
             // Keep a write error inside the successful access result: only
@@ -3745,12 +3733,6 @@ impl FsOps {
         let in_place = inplace && held.relative == target.relative;
         // What is known of its length outlives an attempt that fails.
         let length = self.guarded_length(&held.file, held.opened.as_ref())?;
-        // A write of the file's end that was sent again can still be at work,
-        // between emptying that end and filling it. Wait for it. No other
-        // begins: the file is not held any more (`write_held_range`).
-        let end_missing = length
-            .as_ref()
-            .is_some_and(|length| length.alone().end_missing);
         let kept = (
             held.file.try_clone()?,
             held.opened.clone(),
@@ -3758,16 +3740,9 @@ impl FsOps {
             held.created,
             held.declared,
         );
-        let result = if end_missing {
-            Err(anyhow!(
-                "the end of {} was not written",
-                target.label.display()
-            ))
-        } else {
-            self.finalize_held(
-                target, held, in_place, meta, flags, scanned, condition, expected,
-            )
-        };
+        let result = self.finalize_held(
+            target, held, in_place, meta, flags, scanned, condition, expected,
+        );
         if let Ok(identity) = &result {
             finalizing.published(self.stage_connection, *identity);
         }

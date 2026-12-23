@@ -93,33 +93,38 @@ fn keep_reusable(file: &File, len: u64, whole_units: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Before new bytes end at `len`, inside a unit of a stage: empty what the
-/// stage has of that unit at once. The write that follows can take several
-/// steps, and none of them leaves old bytes beside new ones.
-fn empty_end(file: &File, len: u64) -> io::Result<()> {
+/// How many bytes the existing file at `target`, which is updated in place, holds
+/// after `len` in the unit that the new one ends in. Zeros replace them together
+/// with that unit's new bytes (`write_padded`). A file that has another name, or
+/// that its own no longer leads to, is not the copy's to clear.
+fn end_padding(target: &RootedTarget, file: &File, len: u64) -> Result<usize> {
     let start = unit_start(len);
-    if start < len && file.metadata()?.len() > start {
-        file.set_len(start)?;
-        file.set_len(len)?;
+    let current = file.metadata()?;
+    if start == len || current.len() <= len {
+        return Ok(0);
     }
-    Ok(())
+    require_only_name(target, &current)?;
+    Ok((current.len().min(start + MIN_HASH_BLOCK_BYTES) - len) as usize)
 }
 
-/// The same for the existing file at `target`, which is updated in place: the
-/// unit is cleared in one write. What the file holds after it stays until the
-/// update is finished, which shows an unfinished one by its length. A file that
-/// has another name, or that its own no longer leads to, is not the copy's to
-/// clear.
-fn clear_end_in_place(target: &RootedTarget, file: &File, len: u64) -> Result<()> {
-    let current = file.metadata()?;
-    let start = unit_start(len);
-    if start < len && current.len() > start {
-        require_only_name(target, &current)?;
-        let end = current.len().min(start + MIN_HASH_BLOCK_BYTES);
-        crate::sparse::write_zeros_at(file, start, end - start)
-            .with_context(|| format!("write {} @{start}", target.label.display()))?;
+/// `write` the bytes `data` at `off`, where a unit starts, and `padding` zeros
+/// after them, in one request with what the last unit has of `data`.
+fn write_padded(
+    data: &[u8],
+    off: u64,
+    padding: usize,
+    write: impl Fn(&[u8], u64) -> io::Result<()>,
+) -> io::Result<()> {
+    if padding == 0 {
+        return write(data, off);
     }
-    Ok(())
+    let (whole, end) = data.split_at(unit_start(data.len() as u64) as usize);
+    if !whole.is_empty() {
+        write(whole, off)?;
+    }
+    let mut end = end.to_vec();
+    end.resize(end.len() + padding, 0);
+    write(&end, off + whole.len() as u64)
 }
 
 /// Fail unless `target` names the file updated in place that has the metadata

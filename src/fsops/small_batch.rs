@@ -355,32 +355,37 @@ enum Updated {
 }
 
 /// Write `data` at `off` over old bytes, which zeros must replace too, with
-/// `clear_first` as for `CachedFile::write_range_at`.
+/// `whole_units` as for `CachedFile::write_range_at`.
 fn write_over(
     file: &File,
     data: &[u8],
     off: u64,
     sparse: bool,
-    clear_first: bool,
+    whole_units: bool,
 ) -> io::Result<()> {
+    let mut writer = crate::sparse::HoleWrite::Punch.writer(file);
     if !sparse {
-        return file.write_all_at(data, off);
+        return writer.write_data(data, off);
     }
     let planned = crate::sparse::plan(file, data, off, true)?;
-    if clear_first {
-        planned.clear_first(file)?;
+    if whole_units {
+        writer.write_plan_at_once(&planned)?;
+    } else {
+        writer.write_plan(&planned)?;
     }
-    planned.apply(file)
+    Ok(())
 }
 
 /// Write each run of a patch's new blocks into `file` at its offset, over
 /// whatever old bytes lie there, calling `each` with its offset and length
-/// once it is written. Returns the bytes written. `label` names the file.
+/// once it is written. Returns the bytes written. `label` names the file, and
+/// `padding` zeros follow the patch's end (`write_padded`).
 fn write_new_blocks(
     file: &File,
     patch: &SmallPatch,
     sparse: bool,
-    clear_first: bool,
+    whole_units: bool,
+    padding: usize,
     label: &Path,
     mut each: impl FnMut(u64, usize) -> Result<()>,
 ) -> Result<u64> {
@@ -400,8 +405,15 @@ fn write_new_blocks(
             .data
             .get(taken..taken + len)
             .context("patch contents end early")?;
-        write_over(file, bytes, off, sparse, clear_first)
-            .with_context(|| format!("write {} @{off}", label.display()))?;
+        let padding = if index == patch.reuse.len() {
+            padding
+        } else {
+            0
+        };
+        write_padded(bytes, off, padding, |bytes, off| {
+            write_over(file, bytes, off, sparse, whole_units)
+        })
+        .with_context(|| format!("write {} @{off}", label.display()))?;
         each(off, len)?;
         taken += len;
     }
@@ -1459,9 +1471,10 @@ impl FsOps {
         if let Some(declared) = &mut declared {
             declared.declare(patch.len);
         }
+        let mut padding = 0;
         if self.whole_unit_writes {
             if writes_end(patch) {
-                clear_end_in_place(target, file, patch.len)?;
+                padding = end_padding(target, file, patch.len)?;
             } else {
                 // The file may have grown since its blocks were checked.
                 reuses_own_end(patch, file.metadata()?.len())?;
@@ -1472,6 +1485,7 @@ impl FsOps {
             patch,
             self.sparse,
             self.whole_unit_writes,
+            padding,
             &target.label,
             |_off, _len| {
                 #[cfg(debug_assertions)]
@@ -1668,6 +1682,7 @@ impl FsOps {
             patch,
             self.sparse,
             self.whole_unit_writes,
+            0,
             &stage.label,
             |_, _| Ok(()),
         )?;
@@ -1717,9 +1732,6 @@ impl FsOps {
         if stage.cloned && self.whole_unit_writes {
             // It is the whole old file, before any new block is written.
             keep_reusable(&stage.file, patch.len, true)?;
-            if writes_end(patch) {
-                empty_end(&stage.file, patch.len)?;
-            }
         }
         let unchanged =
             || -> Result<bool> { Ok(fingerprint(&source.old.metadata()?) == source.basis) };
@@ -1776,12 +1788,7 @@ impl FsOps {
             // The blocks an ordinary patch reuses can end past the last whole
             // unit. Nothing hashes its stage.
             let len = if self.whole_unit_writes {
-                let reusable = reusable_len(source.basis.len, patch.len, true);
-                if writes_end(patch) {
-                    reusable.min(unit_start(patch.len))
-                } else {
-                    reusable
-                }
+                reusable_len(source.basis.len, patch.len, true)
             } else {
                 let reusable = patch
                     .len

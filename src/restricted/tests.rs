@@ -16587,7 +16587,7 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
     }
 
     // Nor does the stage of a streamed patch hold a unit of both before the
-    // patch ends, or the old end that the patch replaces. It has a name that
+    // patch ends, or the end of a file of another length. It has a name that
     // other connections can ask about.
     for (old_len, len) in [
         (32 * UNIT, 18 * UNIT - 1),
@@ -16628,7 +16628,8 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
             // Pieces can wait in the receiver, so the unit may be missing.
             let held = fs::read(&stage).unwrap();
             assert!(held[..17 * UNIT] == long[..17 * UNIT]);
-            assert!(held[17 * UNIT..].iter().all(|byte| *byte == 0));
+            let own_end = old_len == len && held[17 * UNIT..] == long[17 * UNIT..];
+            assert!(own_end || held[17 * UNIT..].iter().all(|byte| *byte == 0));
         };
         check();
         let data = vec![0; len - 17 * UNIT];
@@ -17094,179 +17095,193 @@ fn an_unfinished_file_is_not_updated_in_place_by_its_name() {
     assert_ne!(fs::metadata(&path).unwrap().ino(), before);
 }
 
-/// A file is not published while its end is being written. The write may be one
-/// sent again after its reply was lost, and has emptied the end by then.
+/// A write sent again after its reply was lost can still be at work when the
+/// file is finished, or fail with no one to hear of it. At no point does it take
+/// back what the first one wrote. Nor does any write leave old bytes in a unit
+/// beside new ones.
 #[test]
-fn a_file_is_published_only_after_a_write_of_its_end() {
+fn a_write_sent_again_takes_nothing_back() {
+    use crate::sparse::BEFORE_REQUEST;
     const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
     let temporary = crate::test_support::tempdir().unwrap();
     let root = temporary.path().join("root");
     let target = root.join("target");
     fs::create_dir_all(&target).unwrap();
-    let path = target.join("file");
-    fs::write(&path, b"old").unwrap();
-    let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
-    set_hash_block(&mut authority, UNIT as u64);
-    let mut ops = authority.test_ops();
-    let mut run = |mut request: Request| {
-        let settlement = authority.authorize(&mut request, false).unwrap();
-        let response = ops.handle(&request);
-        authority.settle(settlement, &response);
-        assert!(
-            !matches!(
-                response,
-                proto::Response::Err(_) | proto::Response::EndpointError(_)
-            ),
-            "{response:?}"
-        );
-    };
-    let new = vec![1; UNIT + 100];
-    run(Request::StageBasis {
-        path: path_bytes(&path),
-        copy_id: [1; 16],
-        len: new.len() as u64,
-        block: UNIT as u64,
-        allow_final: false,
-        attempt: 0,
-    });
-    run(Request::WriteRange {
-        path: path_bytes(&path),
-        inplace: false,
-        copy_id: [1; 16],
-        attempt: 0,
-        off: 0,
-        hash: crate::fsops::content_digest(&new),
-        data: new.clone().into(),
-    });
-    let stage = fs::read_dir(&target)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|found| *found != path)
-        .unwrap();
-    let stage = fs::File::open(stage).unwrap();
-    let length = crate::write_gate::length_of(&stage, None).unwrap();
-    let writing = length.alone();
-    std::thread::scope(|scope| {
-        let publishing = scope.spawn(|| run(finalize_request(&path, proto::TargetCondition::Any)));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(fs::read(&path).unwrap(), b"old");
-        drop(writing);
-        publishing.join().unwrap();
-    });
-    assert!(fs::read(&path).unwrap() == new);
-}
-
-/// Nor is it published when such a write failed after it had emptied the end.
-#[test]
-fn a_file_whose_end_was_emptied_is_not_published() {
-    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
-    let temporary = crate::test_support::tempdir().unwrap();
-    let root = temporary.path().join("root");
-    let target = root.join("target");
-    fs::create_dir_all(&target).unwrap();
-    let path = target.join("file");
-    fs::write(&path, b"old").unwrap();
-    let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
-    set_hash_block(&mut authority, UNIT as u64);
-    let mut ops = authority.test_ops();
-    let mut run = |mut request: Request| {
-        let settlement = authority.authorize(&mut request, false).unwrap();
-        let response = ops.handle(&request);
-        authority.settle(settlement, &response);
-        response
-    };
-    let new = vec![1; UNIT + 100];
-    run(Request::StageBasis {
-        path: path_bytes(&path),
-        copy_id: [1; 16],
-        len: new.len() as u64,
-        block: UNIT as u64,
-        allow_final: false,
-        attempt: 0,
-    });
-    let write = Request::WriteRange {
-        path: path_bytes(&path),
-        inplace: false,
-        copy_id: [1; 16],
-        attempt: 0,
-        off: 0,
-        hash: crate::fsops::content_digest(&new),
-        data: new.clone().into(),
-    };
-    run(write.clone());
-    let stage = fs::read_dir(&target)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|found| *found != path)
-        .unwrap();
-    let stage = fs::File::open(stage).unwrap();
-    let length = crate::write_gate::length_of(&stage, None).unwrap();
-    length.alone().end_missing = true;
-    let refused = run(finalize_request(&path, proto::TargetCondition::Any));
-    assert!(
-        matches!(
-            refused,
-            proto::Response::Err(_) | proto::Response::EndpointError(_)
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(fs::read(&path).unwrap(), b"old");
-    // Written again, it is complete.
-    run(write);
-    run(finalize_request(&path, proto::TargetCondition::Any));
-    assert!(fs::read(&path).unwrap() == new);
-}
-
-/// A connection that still has a published file open writes no end of it, as it
-/// would one of the file that is staged for the same name since.
-#[test]
-fn a_published_file_gets_no_new_end_from_a_connection_left_behind() {
-    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
-    let temporary = crate::test_support::tempdir().unwrap();
-    let root = temporary.path().join("root");
-    let target = root.join("target");
-    fs::create_dir_all(&target).unwrap();
-    let path = target.join("file");
-    let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
-    set_hash_block(&mut authority, UNIT as u64);
-    let run = |ops: &mut crate::fsops::FsOps, mut request: Request| {
+    let run = |authority: &RestrictedAuthority,
+               ops: &mut crate::fsops::FsOps,
+               mut request: Request| {
         let settlement = authority.authorize(&mut request, false).unwrap();
         let response = ops.handle(&request);
         authority.settle(settlement, &response);
         match response {
-            proto::Response::Err(error) => Err(error),
-            proto::Response::EndpointError(error) => Err(error.message),
-            _ => Ok(()),
+            proto::Response::Err(error) => panic!("{error}"),
+            proto::Response::EndpointError(error) => panic!("{}", error.message),
+            proto::Response::PatchedBatch(outcomes) => assert!(outcomes[0].is_ok(), "{outcomes:?}"),
+            _ => {}
         }
     };
-    let len = UNIT + 100;
-    let stage = Request::StageBasis {
-        path: path_bytes(&path),
-        copy_id: [1; 16],
-        len: len as u64,
-        block: UNIT as u64,
-        allow_final: false,
-        attempt: 0,
-    };
-    let write = |byte: u8| {
-        let data = vec![byte; len];
-        Request::WriteRange {
-            path: path_bytes(&path),
-            inplace: false,
-            copy_id: [1; 16],
-            attempt: 0,
-            off: 0,
-            hash: crate::fsops::content_digest(&data),
-            data: data.into(),
+    let lengths = [
+        (2 * UNIT + 9000, UNIT + 20_000),
+        (UNIT + 20_000, UNIT + 20_000),
+        (UNIT + 100, 2 * UNIT + 20_000),
+        (UNIT + 100, 2 * UNIT),
+    ];
+    let mut requests = 0;
+    for (case, ((in_place, sparse), (old_len, len))) in [false, true]
+        .into_iter()
+        .flat_map(|in_place| [(in_place, false), (in_place, true)])
+        .flat_map(|how| lengths.map(|lengths| (how, lengths)))
+        .enumerate()
+    {
+        // Data, a hole and data again in each unit.
+        let new: Vec<u8> = (0..len)
+            .map(|at| u8::from(!(4096..16_384).contains(&(at % UNIT))))
+            .collect();
+        for route in 0..3 {
+            let label = format!("in_place={in_place} sparse={sparse} {old_len} {len} {route}");
+            if route == 2 && !in_place {
+                // Such a patch has a stage of its own each time.
+                continue;
+            }
+            let path = target.join(format!("file{case}-{route}"));
+            fs::write(&path, vec![9; old_len]).unwrap();
+            let mut authority = if in_place {
+                in_place_update_test_authority_for(&root, 100)
+            } else {
+                test_authority(&root, DeletionPolicy::Forbid, 64 << 20)
+            };
+            set_hash_block(&mut authority, UNIT as u64);
+            authority.rules.copy.options.sparse = sparse;
+            let [mut lost, mut ops] = [(); 2].map(|()| {
+                let mut ops = authority.test_ops();
+                let configure = Request::ConfigurePreservation {
+                    selection: Default::default(),
+                    sparse,
+                    destination: true,
+                    narrow_new_directories: false,
+                    own_links: false,
+                    skips_unmet_conditions: false,
+                    unchecked_keep: false,
+                };
+                assert!(matches!(ops.handle(&configure), proto::Response::Ok));
+                ops
+            });
+            let write = match route {
+                0 => Request::WriteRange {
+                    path: path_bytes(&path),
+                    inplace: in_place,
+                    copy_id: [1; 16],
+                    attempt: 0,
+                    off: 0,
+                    hash: crate::fsops::content_digest(&new),
+                    data: new.clone().into(),
+                },
+                1 => {
+                    let extents: Vec<_> = (0..len)
+                        .step_by(UNIT)
+                        .flat_map(|unit| [(unit, unit + 4096), (unit + 16_384, unit + UNIT)])
+                        .map(|(start, end)| proto::SparseExtent {
+                            off: start as u32,
+                            data: new[start..end.min(len)].to_vec(),
+                        })
+                        .collect();
+                    Request::WriteSparseRange {
+                        path: path_bytes(&path),
+                        inplace: in_place,
+                        copy_id: [1; 16],
+                        attempt: 0,
+                        off: 0,
+                        len: len as u32,
+                        hash: authority
+                            .hash_policy()
+                            .payload_algorithm()
+                            .hash_sparse(len as u64, &extents),
+                        extents,
+                    }
+                }
+                _ => {
+                    let blocks = len.div_ceil(UNIT);
+                    let mut patch =
+                        small_patch(&path, len as u64, UNIT as u64, vec![None; blocks], &new);
+                    patch.update_in_place = true;
+                    Request::PatchSmallBatch(vec![patch])
+                }
+            };
+            if route < 2 {
+                let prepare = if in_place {
+                    Request::Prepare {
+                        path: path_bytes(&path),
+                        size: len as u64,
+                        inplace: true,
+                        copy_id: [1; 16],
+                        mode: 0o600,
+                        flags: 0,
+                        acl: false,
+                        scanned: proto::ScannedDestination::Unknown,
+                        attempt: 0,
+                        create_if_missing: true,
+                        group: None,
+                        update: Some(Box::new(proto::InPlaceUpdate {
+                            meta: plain_meta(),
+                            flags: 0,
+                            only: None,
+                        })),
+                    }
+                } else {
+                    Request::StageBasis {
+                        path: path_bytes(&path),
+                        copy_id: [1; 16],
+                        len: len as u64,
+                        block: UNIT as u64,
+                        allow_final: true,
+                        attempt: 0,
+                    }
+                };
+                run(&authority, &mut lost, prepare);
+            }
+            let written = if in_place {
+                path.clone()
+            } else {
+                fs::read_dir(&target)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.to_str().unwrap().contains(".syq-tmp."))
+                    .unwrap()
+            };
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (counted, read) = (count.clone(), written.clone());
+            BEFORE_REQUEST.set(Some(Box::new(move || {
+                counted.set(counted.get() + 1);
+                let mixes = fs::read(&read)
+                    .unwrap()
+                    .chunks(UNIT)
+                    .any(|unit| unit.contains(&9) && unit.contains(&1));
+                assert!(!mixes);
+            })));
+            run(&authority, &mut lost, write.clone());
+            // Again, before the file is finished and after.
+            for finished in [false, true] {
+                let (counted, right) = (count.clone(), new.clone());
+                let read = if finished { &path } else { &written }.clone();
+                BEFORE_REQUEST.set(Some(Box::new(move || {
+                    counted.set(counted.get() + 1);
+                    assert!(fs::read(&read).unwrap()[..right.len()] == right);
+                })));
+                run(&authority, &mut lost, write.clone());
+                if !finished && route < 2 {
+                    let mut finalize = finalize_request(&path, proto::TargetCondition::Any);
+                    if let Request::Finalize { inplace, .. } = &mut finalize {
+                        *inplace = in_place;
+                    }
+                    run(&authority, &mut ops, finalize);
+                }
+                if finished || route == 2 {
+                    assert!(fs::read(&path).unwrap() == new, "{label}");
+                }
+            }
+            BEFORE_REQUEST.set(None);
+            requests += count.get();
         }
-    };
-    let (mut behind, mut ahead) = (authority.test_ops(), authority.test_ops());
-    run(&mut behind, stage.clone()).unwrap();
-    run(&mut behind, write(1)).unwrap();
-    let publish = finalize_request(&path, proto::TargetCondition::Any);
-    run(&mut ahead, publish).unwrap();
-    run(&mut ahead, stage).unwrap();
-    let error = run(&mut behind, write(2)).unwrap_err();
-    assert!(error.contains("is not open in this receiver"), "{error}");
-    assert!(fs::read(&path).unwrap() == vec![1; len]);
+    }
+    assert!(requests > 200, "{requests}");
 }
