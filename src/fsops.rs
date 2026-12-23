@@ -1539,10 +1539,39 @@ impl FsOps {
                 }
             }
         };
+        let offered = self.offer_in_directory(
+            request,
+            condition.as_ref(),
+            &names,
+            directory,
+            (anchor.clone(), created),
+        );
+        match offered {
+            // A plain error would not tell the sender that the directory is
+            // there now.
+            Err(error) if created => Ok(Response::SmallFilesCopied(SmallCopyResponse {
+                anchor,
+                created,
+                outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
+            })),
+            offered => offered,
+        }
+    }
+
+    /// `prepare_small_files` once its directory is open.
+    fn offer_in_directory(
+        &mut self,
+        request: &SmallCopyRequest,
+        condition: Option<&crate::expression::Expression>,
+        names: &[&[u8]],
+        directory: File,
+        (anchor, created): (DirectoryAnchor, bool),
+    ) -> Result<Response> {
+        let restricted = self.restricted_destination();
         // Inspect through the retained directory before installing state,
         // so unsupported type replacements can use the general engine.
         let mut destinations = Vec::with_capacity(names.len());
-        for name in &names {
+        for name in names {
             match crate::rooted::metadata_at(directory.as_raw_fd(), &CString::new(*name)?) {
                 Ok(stat) if stat.is_file() => {
                     destinations.push(Some(stat));
@@ -1571,9 +1600,9 @@ impl FsOps {
             .files
             .iter()
             .zip(&destinations)
-            .zip(&names)
+            .zip(names)
             .map(|((file, stat), name)| -> Result<bool> {
-                let Some(expression) = &condition else {
+                let Some(expression) = condition else {
                     return Ok(true);
                 };
                 let (source, source_path) = file
@@ -1742,7 +1771,12 @@ impl FsOps {
             // An all-rejected/quick-checked batch completes in this first turn.
             self.copy_small_files(&[])
         } else if request.payloads.is_empty() {
-            Ok(Response::SmallFilesPrepared { needed, created })
+            let anchor = self.prepared_small_copy.as_ref().unwrap().anchor.clone();
+            Ok(Response::SmallFilesPrepared {
+                needed,
+                anchor,
+                created,
+            })
         } else {
             let payloads: Vec<_> = request
                 .payloads

@@ -2294,6 +2294,8 @@ pub enum WireResponse<Data> {
     /// One bit per offered file; true requests its payload (including empty files).
     SmallFilesPrepared {
         needed: Vec<bool>,
+        /// The directory that now takes the files.
+        anchor: DirectoryAnchor,
         /// Whether the directory was missing and is now created.
         created: bool,
     },

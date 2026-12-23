@@ -1806,6 +1806,26 @@ fn small_push_refusals_and_failures_match_the_engine() {
         .collect();
     assert_eq!(missing[0], missing[1]);
 
+    // So it does if the receiver stops before it stages anything.
+    for engine in [false, true] {
+        let dir = if engine {
+            "stopped-engine"
+        } else {
+            "stopped-fast"
+        };
+        let (out, records) = push(
+            dir,
+            engine,
+            &[],
+            &["--copy-if", "dst.exists or (1 / 0 = 0)"],
+            &sources,
+            &["--into", &t.s(dir)],
+        );
+        assert!(!out.status.success(), "{}", stderr_of(&out));
+        assert!(t.path(dir).is_dir());
+        assert_eq!(records.last().unwrap()["container_created"], true, "{dir}");
+    }
+
     // -vv explains the helper and the route.
     fs::create_dir_all(t.path("verbose")).unwrap();
     let (verbose, _) = push(

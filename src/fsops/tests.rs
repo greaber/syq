@@ -3850,7 +3850,7 @@ fn an_offer_creates_its_missing_directory() {
     offer.create_directory = Some(0o750);
     let response = operations.handle(&Request::PrepareSmallFiles(offer.clone()));
     assert!(
-        matches!(&response, Response::SmallFilesPrepared { needed, created: true } if needed == &[true]),
+        matches!(&response, Response::SmallFilesPrepared { needed, created: true, .. } if needed == &[true]),
         "{response:?}"
     );
     assert!(directory.is_dir() && fs::read_dir(&directory).unwrap().next().is_none());
@@ -3874,6 +3874,30 @@ fn an_offer_creates_its_missing_directory() {
     assert_eq!(fs::read(directory.join("file")).unwrap(), b"one");
     let mode = fs::metadata(&directory).unwrap().mode() & 0o7777;
     assert_eq!(mode & !0o750, 0, "{mode:o}");
+
+    // A failure once the directory is there says that it is, which one from
+    // before does not.
+    for exists in [false, true] {
+        let place = temporary.path().join(format!("condition-{exists}"));
+        if exists {
+            fs::create_dir(&place).unwrap();
+        }
+        let mut offer = offered_small_copy(place.as_os_str().as_bytes(), &[b"file"]);
+        offer.create_directory = Some(0o777);
+        offer.copy_if = Some(("dst.exists or (1 / 0 = 0)".into(), 0));
+        let response = FsOps::new().handle(&Request::PrepareSmallFiles(offer));
+        let says_created = matches!(
+            &response,
+            Response::SmallFilesCopied(SmallCopyResponse {
+                created: true,
+                outcome: SmallCopyOutcome::StagingFailed(_),
+                ..
+            })
+        );
+        assert_eq!(says_created, !exists, "{response:?}");
+        assert!(says_created || matches!(response, Response::EndpointError(_)));
+        assert!(place.is_dir());
+    }
 
     // One that cannot be created leaves the session as it was.
     let file = join(prefix, b"file");

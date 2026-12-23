@@ -1595,7 +1595,8 @@ enum SmallCopy {
     /// holds the destination root, so the engine continues on a fresh control
     /// session; a restricted destination's preparation installed nothing, so
     /// its copy continues on the same one. The engine reports any failure.
-    Reconnect,
+    /// It must write into the same directory, whose device and inode this is.
+    Reconnect(Option<(u64, u64)>),
 }
 
 struct SmallCopySources {
@@ -2170,16 +2171,23 @@ fn attempt_small_copy(
     // Preparation selects the destination directory on the receiver. After
     // that, a rejected copy leaves the session changed, so it cannot decline.
     let mut prepared = false;
-    // The engine may go on with a directory that the offer created.
-    let note_directory = |created: bool| {
+    // The engine may go on in the directory of the offer, which may also have
+    // created it.
+    let mut offered = None;
+    let mut note_directory = |anchor: &DirectoryAnchor, created: bool| {
+        offered = Some((anchor.dev, anchor.ino));
         if created && args.native.placement == Placement::Into {
             progress.container_created.store(true, Relaxed);
         }
     };
     let response = match dst_ctl.call(Request::PrepareSmallFiles(request))? {
-        Response::SmallFilesPrepared { needed, created } => {
+        Response::SmallFilesPrepared {
+            needed,
+            anchor,
+            created,
+        } => {
             prepared = true;
-            note_directory(created);
+            note_directory(&anchor, created);
             if needed.len() != entries.len() {
                 bail!("small copy returned a mismatched selection count");
             }
@@ -2202,7 +2210,7 @@ fn attempt_small_copy(
                 }
                 // No payload was sent; fall back as when reading the
                 // sources fails.
-                return Ok(SmallCopy::Reconnect);
+                return Ok(SmallCopy::Reconnect(offered));
             }
             drop(planning.take());
             let setup = progress.clock.setup.begin();
@@ -2210,7 +2218,7 @@ fn attempt_small_copy(
             let Ok(mut reader) =
                 src_ep.connect_with_sources(args.compress, roots.to_vec(), true, None)
             else {
-                return Ok(SmallCopy::Reconnect);
+                return Ok(SmallCopy::Reconnect(offered));
             };
             configure_hashing(&mut *reader, opts.hash_policy)?;
             if let Some(actor) = &native_actor {
@@ -2218,7 +2226,7 @@ fn attempt_small_copy(
                     .observe(&progress.observations, actor, true, 0)
                     .is_err()
                 {
-                    return Ok(SmallCopy::Reconnect);
+                    return Ok(SmallCopy::Reconnect(offered));
                 }
                 if let Err(error) = dst_ctl.observe(&progress.observations, actor, false, 0) {
                     // A restricted receiver's copy has one control connection.
@@ -2227,7 +2235,7 @@ fn attempt_small_copy(
                     }
                     // Nothing has been copied yet. Reopen the control connection before
                     // entering the ordinary transfer path; never use lost framing.
-                    return Ok(SmallCopy::Reconnect);
+                    return Ok(SmallCopy::Reconnect(offered));
                 }
             }
             drop(setup);
@@ -2235,7 +2243,7 @@ fn attempt_small_copy(
             // Reconnect before falling back to the engine: preparation
             // retained the receiver directory, but no payload was sent.
             let Some(payloads) = read_payloads(&mut *reader, &needed)? else {
-                return Ok(SmallCopy::Reconnect);
+                return Ok(SmallCopy::Reconnect(offered));
             };
             if debug() {
                 crate::output::diagnostic!(
@@ -2264,7 +2272,7 @@ fn attempt_small_copy(
         other => other,
     };
     if let Response::SmallFilesCopied(response) = &response {
-        note_directory(response.created);
+        note_directory(&response.anchor, response.created);
     }
     let results = match response {
         Response::SmallFilesCopied(SmallCopyResponse {
@@ -2319,7 +2327,7 @@ fn attempt_small_copy(
                     fallback_connection(args)
                 );
             }
-            return Ok(SmallCopy::Reconnect);
+            return Ok(SmallCopy::Reconnect(offered));
         }
         Response::SmallFilesCopied(_) => bail!("small copy returned a mismatched result count"),
         // The receiver rejected the payloads, for example after a payload
@@ -2337,7 +2345,7 @@ fn attempt_small_copy(
                     fallback_connection(args)
                 );
             }
-            return Ok(SmallCopy::Reconnect);
+            return Ok(SmallCopy::Reconnect(offered));
         }
         // The receiver could not select the directory; the engine's own
         // preflight reproduces and reports that condition.
@@ -4733,6 +4741,8 @@ fn run_transfer(
         }
     }
     drop(planning);
+    // The directory of a small copy that was not finished.
+    let mut offered_directory = None;
     // The bounded offer replaces the destination configuration turn. Its
     // selected payloads use this control connection without data workers.
     if small_copy_candidate {
@@ -4758,13 +4768,14 @@ fn run_transfer(
                 dst_ctl.detach();
                 return Ok(code);
             }
-            SmallCopy::Reconnect if args.receiver.restricted_grant.is_none() => {
+            SmallCopy::Reconnect(directory) if args.receiver.restricted_grant.is_none() => {
+                offered_directory = directory;
                 let _setup = progress.clock.setup.begin();
                 dst_ctl = copy_control(&dst_ep, &args)?;
             }
             // A restricted receiver's session is as it was before the
             // shortcut, so its copy goes on over its one control connection.
-            SmallCopy::Declined | SmallCopy::Reconnect => {
+            SmallCopy::Declined | SmallCopy::Reconnect(_) => {
                 dst_ctl.send_expecting_ok(transfer_hashing(&dst_ep, &args), "configure hashing")?;
             }
         }
@@ -4931,6 +4942,7 @@ fn run_transfer(
                 args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
             let creates = !args.dry_run
                 && !defer_destination_mutations
+                && offered_directory.is_none()
                 && !settings_can_fail
                 && args.native.target_existence != Existence::Existing
                 && confirmed.as_ref().is_none_or(Result::is_ok)
@@ -5261,6 +5273,19 @@ fn run_transfer(
     } else {
         None
     };
+    // What an offer began goes on in its directory, not in another that has
+    // taken the name since.
+    if offered_directory.is_some()
+        && offered_directory
+            != directory_selection
+                .as_ref()
+                .map(|selection| (selection.dev, selection.ino))
+    {
+        bail!(
+            "destination directory {} changed while resolving it",
+            display_plan_target(dst, &operator_directory, &args)
+        );
+    }
     // `--into-new` found its directory missing. One that another program
     // created since is not adopted: the copy refuses it, as the check would
     // have, and later creates its own without replacing anything.
