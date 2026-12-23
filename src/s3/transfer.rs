@@ -2952,12 +2952,13 @@ impl Engine {
             bucket.unwrap_or(&self.options.bucket),
             prefix,
             self.source_listing_concurrency()
-                .min(self.tuning.request_limit().saturating_sub(beside))
+                .min(self.source_requests().limit().saturating_sub(beside))
                 .max(1),
             client::ListOptions {
                 matcher,
                 retain_times: self.args.selection.expressions.uses_source_s3_time(),
                 slots: None,
+                requests: Some(self.source_requests()),
                 first,
                 seen: self.seen.get().map(Arc::as_ref),
             },
@@ -3143,7 +3144,10 @@ impl Engine {
                         match expected {
                             true => {
                                 let matcher = matcher.as_deref();
-                                Some(engine.list_source(&base, matcher, &path, None).await)
+                                let list = engine.list_source(&base, matcher, &path, None);
+                                // Listing takes much state, which the other
+                                // lookups have no use for.
+                                Some(Box::pin(list).await)
                             }
                             false => None,
                         }

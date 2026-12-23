@@ -1039,23 +1039,37 @@ fn a_rerun_for_several_names_lists_their_directories_at_once() {
             }
         }
     }
+    std::fs::create_dir(store.path("tree/small")).unwrap();
+    std::fs::write(store.path("tree/small/file"), "contents").unwrap();
     store.upload(&[]);
     store.wait(10);
     for names in [
-        &["one", "two"][..],
-        &["--src-dir", "one", "--src-dir", "two"],
+        &["one", "two", "small"][..],
+        &["--src-dirs", "one", "two", "small"],
     ] {
         let from = ["--from", "s3://bucket", "-C", "backup/tree"];
         let args = [&from[..], names, &["--into", "copies"]].concat();
         // The second name's note is written beside the first's.
         store.cp(&args);
         let again = store.cp(&args);
-        assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (2, 0));
+        assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (3, 0));
         let log = store.state.log.lock().unwrap();
         for part in ["one/a", "one/b", "two/a", "two/b"] {
             let listed = format!("LIST backup/tree/{part}/*");
             assert!(log.contains(&listed), "{listed} {names:?} {log:?}");
         }
+        drop(log);
+        // The names still to come are looked up while the first is listed, all
+        // within the limit that the user sets.
+        store.state.slow.store(50, Ordering::Relaxed);
+        for limit in [1, 2, 3] {
+            store.state.most.store(0, Ordering::Relaxed);
+            let limits = format!("s3-requests={limit}");
+            store.cp(&[&args[..], &["--resource-limits", &limits]].concat());
+            let most = store.state.most.load(Ordering::Relaxed);
+            assert!(most <= limit, "{most} of {limit} {names:?}");
+        }
+        store.state.slow.store(0, Ordering::Relaxed);
     }
 }
 
