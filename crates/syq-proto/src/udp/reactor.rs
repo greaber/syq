@@ -396,6 +396,10 @@ impl Reactor {
         }
         if entry.closed_at.is_some() && connection.all_acknowledged() && connection.input_ended() {
             entry.finished_at.get_or_insert(now);
+            #[cfg(test)]
+            {
+                state.confirmed = true;
+            }
         }
         drop(state);
         if read {

@@ -1264,7 +1264,15 @@ mod tests {
                         fail();
                     }
                 });
-                std::thread::sleep(Duration::from_millis(50));
+                let uses_udp = || {
+                    let stage = &comparison.state.lock().unwrap().stage;
+                    matches!(stage, Stage::Settled(Kind::Udp))
+                };
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !uses_udp() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 told.lock().unwrap().push("TCP");
             });
         });

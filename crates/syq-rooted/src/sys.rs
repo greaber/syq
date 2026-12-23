@@ -274,8 +274,19 @@ pub(crate) fn visit_directory_names(
     directory: File,
     mut visit: impl FnMut(&[u8]),
 ) -> io::Result<()> {
-    let each = |name: &[u8], _| {
-        visit(name);
+    visit_directory_entries(directory, |name, _| visit(name))
+}
+
+/// Visit each entry but `.` and `..` with its name and the file type that the
+/// listing gives it (`MODE_*` bits), if any. At a mount point that is the type
+/// of what lies under it, but only a directory can cover a directory.
+/// Takes over `directory`'s open file description and read offset.
+pub fn visit_directory_entries(
+    directory: File,
+    mut visit: impl FnMut(&[u8], Option<u32>),
+) -> io::Result<()> {
+    let each = |name: &[u8], file_type| {
+        visit(name, file_type);
         true
     };
     #[cfg(target_os = "linux")]
