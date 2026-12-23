@@ -337,6 +337,51 @@ fn prune_refuses_to_delete_a_source_seen_through_another_mount() {
     }
 }
 
+/// Two paths on one SSH host can overlap through a mount as local ones can.
+#[cfg(target_os = "linux")]
+#[test]
+fn prune_refuses_a_mounted_source_when_both_paths_are_on_one_ssh_host() {
+    let t = Tmp::new();
+    let rsh = t.path("rsh");
+    executable(
+        &rsh,
+        b"#!/bin/sh\nshift\nHOME=\"${0%/*}/remote-home\" exec /bin/sh -c \"$1\"\n",
+    );
+    write(&t.path("src/sub/file"), b"source");
+    write(&t.path("dst/extra"), b"extra");
+    for directory in ["dst/m", "remote-home"] {
+        fs::create_dir_all(t.path(directory)).unwrap();
+    }
+    let args = [
+        "cp",
+        "--prune",
+        "--no-tcp",
+        "--rsh",
+        &t.s("rsh"),
+        "--syq-path",
+        env!("CARGO_BIN_EXE_syq"),
+        "--from",
+        "host",
+        "--srcs-in",
+        &t.s("src"),
+        "--to",
+        "host",
+        "--into",
+        &t.s("dst"),
+    ];
+    let Some(out) = syq_with_mounts(&t, &[("src", "dst/m")], &args) else {
+        return;
+    };
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert!(
+        stderr_of(&out).contains("dst/m\" is also part of the source"),
+        "{out:?}"
+    );
+    assert_eq!(read(&t.path("src/sub/file")), b"source");
+    assert_eq!(read(&t.path("dst/sub/file")), b"source");
+    assert_eq!(read(&t.path("dst/extra")), b"extra");
+}
+
 /// A mount of the source in the destination does not stop a prune that
 /// deletes nothing there, nor does an ignored one that holds the destination.
 #[cfg(target_os = "linux")]
