@@ -569,14 +569,16 @@ impl<'a> Local<'a> {
             }
             _ => return Ok(None),
         };
-        let (above, name) = match (entry, &directory) {
+        let (above, name, parent) = match (entry, &directory) {
             (Some(entry), _) => {
                 let (parent, name, _, _) = entry.into_parts();
-                (ancestry(&parent)?, name)
+                let above = ancestry(&parent)?;
+                // Only what the directory holds is renamed.
+                (above, name, (!contents).then(|| Parent::new(parent)))
             }
             (None, Some(directory)) => {
                 let above = ancestry(directory)?.into_iter().skip(1).collect();
-                (above, CString::default())
+                (above, CString::default(), None)
             }
             (None, None) => return Ok(None),
         };
@@ -589,7 +591,7 @@ impl<'a> Local<'a> {
             metadata,
             name,
             above: Arc::new(above),
-            parent: None,
+            parent,
             contents,
         }))
     }
