@@ -215,7 +215,7 @@ pub const START_LOCAL_LOW_CPU: usize = 16;
 /// Never auto-tune below this many.
 pub const MIN: usize = 1;
 /// Policy mechanics version recorded in transfer history.
-pub const POLICY_VERSION: u32 = 19;
+pub const POLICY_VERSION: u32 = 20;
 /// Match the point where SSH history starts penalizing extra workers more.
 /// Opening a session ahead of time does not pay for its transfer buffers.
 const SSH_TAIL_PROBE_LIMIT: usize = 32;
@@ -266,6 +266,8 @@ const DOWNWARD_BACKOFF_MAX: usize = 24;
 const EVIDENCE_MAX_AGE: usize = PROBE_EVERY * 4;
 /// How often progress is sampled.
 pub const SAMPLE: Duration = Duration::from_millis(2500);
+/// Minimum spacing of consecutive rate readings.
+const READING: Duration = Duration::from_millis(500);
 /// Leave room for setup and several measurements before starting another probe.
 const MEASUREMENT_SAMPLES: f64 = 3.0;
 /// Two consecutive samples this close count as a stable rate.
@@ -1030,6 +1032,36 @@ impl Policy {
         self.comparisons > 0
     }
 
+    fn first_ssh_doubling(&self) -> Option<usize> {
+        if !self.ssh_discovery
+            || !self.startup_doubling
+            || !matches!(self.state, State::Initial)
+            || self.n < 2
+        {
+            return None;
+        }
+        let next = self.upward_step();
+        if next > SSH_TAIL_PROBE_LIMIT || self.n.checked_mul(STARTUP_STEP) != Some(next) {
+            return None;
+        }
+        Some(next)
+    }
+
+    /// The connections to open now, so that two steady readings can still use
+    /// them if a full measurement would leave too little work for a probe.
+    /// Budget one reading for setup and two windows for the probe. Require
+    /// real bytes as well as file completion credit, so a small queue on a
+    /// slow link doesn't justify opening extra sessions.
+    fn short_ssh_setup(&self, rate: f64, sample: Duration, work: &TuningWork) -> Option<usize> {
+        let next = self.first_ssh_doubling()?;
+        (self.remembered.is_none()
+            && work.scan_done
+            && rate > 0.0
+            && work.remaining_bytes >= required_remaining_activity(None, next, sample)
+            && work.activity as f64 >= rate * (2 * sample + READING).as_secs_f64())
+        .then_some(next)
+    }
+
     /// Two steady readings can justify using workers that are ready now.
     /// Prefer a full baseline, which can also inform the next copy, whenever
     /// the work left at this rate can cover it and an ordinary probe.
@@ -1040,18 +1072,10 @@ impl Policy {
         work: &TuningWork,
         prepared: impl FnOnce(usize, u64) -> bool,
     ) -> Option<evidence::Score> {
-        if !self.ssh_discovery
-            || !self.startup_doubling
-            || !matches!(self.state, State::Initial)
-            || self.n < 2
-            || !work.scan_done
-        {
+        if !work.scan_done {
             return None;
         }
-        let next = self.upward_step();
-        if next > SSH_TAIL_PROBE_LIMIT || self.n.checked_mul(STARTUP_STEP) != Some(next) {
-            return None;
-        }
+        let next = self.first_ssh_doubling()?;
         let score = evidence.steady_pair()?;
         let remaining = evidence.remaining(sample, Duration::ZERO);
         // Project the regular score from the bytes already measured and
@@ -1860,7 +1884,7 @@ impl Gate {
 
     /// Include retries in the lead, but let a transient setup failure expire
     /// even if no more connections open while the copy holds its count.
-    fn setup_lead(&self) -> Duration {
+    fn slowest_setup(&self) -> Duration {
         self.setups
             .lock()
             .unwrap()
@@ -1869,6 +1893,10 @@ impl Gate {
             .map(|(_, setup)| *setup)
             .max()
             .unwrap_or_default()
+    }
+
+    fn setup_lead(&self) -> Duration {
+        self.slowest_setup()
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(1))
     }
@@ -2077,6 +2105,8 @@ struct Observations {
     supplied: bool,
     last_rate: Option<f64>,
     evidence: evidence::Evidence,
+    /// Connections to have open before this measurement ends.
+    prepare_ssh: Option<usize>,
 }
 
 impl Observations {
@@ -2096,6 +2126,7 @@ impl Observations {
                 && sched.tuning_work(active, 0, FILE_CREDIT).parallel,
             last_rate: None,
             evidence: Default::default(),
+            prepare_ssh: None,
         }
     }
 
@@ -2110,7 +2141,7 @@ impl Observations {
     ) -> Option<(evidence::Score, Option<CongestionSignal>)> {
         let end = gate.now();
         let elapsed = end.duration_since(self.start);
-        if elapsed < Duration::from_millis(500).min(sample) {
+        if elapsed < READING.min(sample) {
             return None;
         }
         let active = policy.active();
@@ -2135,7 +2166,8 @@ impl Observations {
         let base = (active == policy.n).then(|| policy.probe_base()).flatten();
         let score = if let Some(rate) = rate.filter(|_| usable) {
             self.last_rate = Some(rate);
-            self.evidence
+            let score = self
+                .evidence
                 .observe(rate, elapsed.as_secs_f64(), base.unwrap_or(0.0), sample)
                 .or_else(|| {
                     policy.prepared_ssh_score(&self.evidence, sample, &work, |n, required| {
@@ -2143,9 +2175,25 @@ impl Observations {
                             && meter.allows_short_ssh_sample()
                             && sched.work_left_for(n, required, FILE_CREDIT)
                     })
-                })
+                });
+            // A setup started in the second half of a sample can miss the
+            // last chance to use a short score. Keep ordinary timing then.
+            if score.is_some() {
+                self.prepare_ssh = None;
+            } else if self.prepare_ssh.is_none()
+                && self.evidence.remaining(sample, Duration::ZERO) >= sample / 2
+            {
+                self.prepare_ssh = policy.short_ssh_setup(rate, sample, &work).filter(|&n| {
+                    meter.allows_short_ssh_sample()
+                        && gate.slowest_setup() <= READING
+                        && !gate.ready_through(n)
+                        && sched.work_left_for(n, 0, FILE_CREDIT)
+                });
+            }
+            score
         } else {
             self.evidence.clear();
+            self.prepare_ssh = None;
             meter.reset_congestion();
             None
         };
@@ -2395,7 +2443,7 @@ pub fn run_with_interval<S: WorkSource>(
                         .last_rate
                         .map_or(0, |rate| (rate * lead.as_secs_f64()).ceil() as u64),
                 );
-        let plan = policy.connection_plan(
+        let mut plan = policy.connection_plan(
             &observations.evidence,
             sample,
             gate.since(observations.start),
@@ -2404,6 +2452,11 @@ pub fn run_with_interval<S: WorkSource>(
                 && gate.ready_through(active)
                 && sched.work_left_for(preparation_count, preparation_activity, FILE_CREDIT),
         );
+        // Ask for them until the measurement ends, so that a failed login is
+        // tried again. The usual checks still decide whether to use them.
+        if observations.prepare_ssh == Some(preparation_count) {
+            plan.connect = preparation_count;
+        }
         gate.prepare(plan);
         if sched.needs_worker_capacity() {
             let warming = gate.begin_warming(plan.connect);
@@ -2519,6 +2572,7 @@ pub fn run_with_interval<S: WorkSource>(
             }
             continue;
         }
+        let preparing = observations.prepare_ssh.is_some();
         if let Some((score, congestion)) = observations.measure(
             meter.as_ref(),
             sched.as_ref(),
@@ -2593,6 +2647,9 @@ pub fn run_with_interval<S: WorkSource>(
             ) {
                 trace.refresh_baseline_with_congestion(&mut policy, score.rate, congestion);
             }
+        } else if !preparing && observations.prepare_ssh.is_some() {
+            // Start those connections without waiting for the next poll.
+            apply_now = true;
         }
     }
     trace.sample(
