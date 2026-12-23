@@ -630,11 +630,10 @@ mod tests {
             vec![extent(4096, 3 * UNIT - 4096)],
             vec![holes],
         ];
-        let mut modes = vec![(true, None), (false, Some(HoleWrite::WriteZeros))];
+        let modes = [(true, None), (false, Some(HoleWrite::WriteZeros))].into_iter();
         #[cfg(target_os = "linux")]
-        for xfs in [false, true] {
-            modes.push((false, Some(HoleWrite::AllocateZeros { xfs })));
-        }
+        let modes =
+            modes.chain([false, true].map(|xfs| (false, Some(HoleWrite::AllocateZeros { xfs }))));
         let mut mixed_otherwise = 0;
         for (sparse, mode) in modes {
             for (shape, extents) in shapes.iter().enumerate() {

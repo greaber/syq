@@ -65,23 +65,22 @@ fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// How much of a file of `old_len` bytes a new one of `len` may take over: all
-/// of it, or whole units (`proto::MIN_HASH_BLOCK_BYTES`) if the new one is
-/// shorter. With `whole_units`, as for a restricted receiver, also if it is
-/// longer. The source sends what follows, as it gets no hash of it.
+/// How much of a file of `old_len` bytes a new one of `len` may take over. With
+/// `whole_units`, as for a restricted receiver, that is whole units
+/// (`proto::MIN_HASH_BLOCK_BYTES`), or all of a file that is as long. The source
+/// sends what follows, as it gets no hash of it.
 fn reusable_len(old_len: u64, len: u64, whole_units: bool) -> u64 {
-    if old_len > len {
-        unit_start(len)
-    } else if old_len < len && whole_units {
-        unit_start(old_len)
+    let common = old_len.min(len);
+    if whole_units && old_len != len {
+        unit_start(common)
     } else {
-        old_len
+        common
     }
 }
 
 /// Leave of a file with older contents what one of `len` bytes may take over,
-/// and shorten it to `len` if it is longer. It is cut where a unit starts
-/// first, so that it never holds part of one of theirs.
+/// and shorten it to `len` if it is longer. With `whole_units` it is cut where
+/// a unit starts first, so that it never holds part of one of theirs.
 fn keep_reusable(file: &File, len: u64, whole_units: bool) -> io::Result<()> {
     let old_len = file.metadata()?.len();
     let reusable = reusable_len(old_len, len, whole_units);
