@@ -99,6 +99,9 @@ const EARLY: Duration = Duration::from_millis(50);
 const RECENT: Duration = Duration::from_millis(500);
 /// How long it has to be silent for a connection beyond the limit to do that.
 const SILENT: Duration = Duration::from_secs(2);
+/// How long to wait at most until as many connections are at work as there
+/// should be, before their speed is measured.
+const PATIENT: Duration = Duration::from_secs(3);
 /// How long to stay with a number of connections after more did not work.
 const HOLD: Duration = Duration::from_secs(30);
 /// How long a part has to be silent before another connection reads it too, at
@@ -363,6 +366,8 @@ struct Experience {
 struct Trial {
     /// Bytes a second.
     alone: f64,
+    /// When others joined it, and what was there then.
+    joined: (Instant, u64),
     /// When all can be up to speed, when that was, and what was there then.
     from: Instant,
     together: Option<(Instant, u64)>,
@@ -387,7 +392,7 @@ struct Plan {
     ranged: bool,
     /// Until it is seen whether the connections to begin with pay.
     trial: Option<Trial>,
-    /// The speed of all together that was seen then.
+    /// The speed of all together until then.
     reached: f64,
     /// Others have joined the first connection, so that it is too late to see
     /// how fast it is alone.
@@ -398,6 +403,8 @@ struct Plan {
     marks: [(Instant, u64); 2],
     /// Whether the server has sent something of another version.
     mixed: bool,
+    /// Connections that have yet to get their first answer.
+    fresh: usize,
     /// Connections, whether they have a part or look for one.
     running: usize,
     limit: usize,
@@ -439,6 +446,7 @@ impl Plan {
             tried: false,
             marks: [(now, 0); 2],
             mixed: false,
+            fresh: 0,
             running: 0,
             limit,
             most: MOST,
@@ -528,6 +536,7 @@ impl Plan {
             let seconds = (now - since).as_secs_f64().max(1e-3);
             self.trial = Some(Trial {
                 alone: (part.next - from) as f64 / seconds,
+                joined: (now, self.done),
                 from: now + self.setup,
                 together: None,
             });
@@ -540,6 +549,11 @@ impl Plan {
     /// again. Returns when to look next.
     fn compare(&mut self, now: Instant) -> Option<Instant> {
         let trial = self.trial.as_mut()?;
+        let (joined, start) = trial.joined;
+        if trial.together.is_none() && self.fresh > 0 && now - joined < PATIENT {
+            // Some servers take long to answer.
+            trial.from = now + self.setup;
+        }
         if now < trial.from {
             return Some(trial.from);
         }
@@ -558,7 +572,9 @@ impl Plan {
         if together < SLOW.min(trial.alone * pays) {
             self.limit = 1;
         }
-        self.reached = together;
+        // What waited for something lost to come again can make the last moments
+        // look faster than the link is.
+        self.reached = (self.done - start) as f64 / (now - joined).as_secs_f64();
         self.trial = None;
         None
     }
@@ -583,7 +599,7 @@ impl Plan {
         // While it is not seen whether this connection should go on, it soon
         // has done what it takes.
         let (time, least) = match self.trial {
-            Some(_) => (time.min(0.5), TRIAL),
+            Some(_) => (time.min((known.wait.as_secs_f64() * 4.0).max(0.5)), TRIAL),
             None => (time, 0),
         };
         let piece = known.pace.map_or(TRIAL, |pace| (pace * time) as u64);
@@ -927,9 +943,10 @@ pub(super) fn download(
         let next = plan.compare(now).map(|next| next - now);
         let mut pause = POLL.min(next.unwrap_or(POLL));
         // Do not ask for even more while the server has yet to send a range.
-        if plan.running > 0 && (plan.ranged || plan.limit == 1) {
+        if plan.running > 0 && plan.trial.is_none() && (plan.ranged || plan.limit == 1) {
             tuner.lower(plan.limit, plan.reached, now);
-            if plan.running <= plan.limit || !tuner.wait(now) {
+            let leave = plan.running > plan.limit;
+            if !leave && plan.fresh == 0 || !tuner.wait(leave, now) {
                 plan.limit = tuner.observe(plan.done, plan.most, now);
                 pause = pause.min(tuner.pause(now));
             }
@@ -943,8 +960,10 @@ pub(super) fn download(
         }
         while plan.wanted(now) {
             plan.running += 1;
+            plan.fresh += 1;
             if let Err(error) = spawn(&shared, None) {
                 // The others can do without it.
+                plan.fresh -= 1;
                 plan.failed(error, false, now);
                 break;
             }
@@ -994,8 +1013,10 @@ impl Download {
     fn run(&self, first: Option<ureq::Body>) {
         let mut reading = None;
         let mut delivered = false;
-        let result = self.connection(first, &mut reading, &mut delivered);
+        let mut fresh = first.is_none();
+        let result = self.connection(first, &mut reading, &mut delivered, &mut fresh);
         let mut plan = lock(&self.plan);
+        plan.fresh -= usize::from(fresh);
         if let Some(id) = reading {
             plan.leave(id);
         }
@@ -1008,13 +1029,14 @@ impl Download {
     }
 
     /// Read the `first` response, if this is its connection, and then one part
-    /// after another. `reading` is the part that it has, and `delivered`
-    /// whether the last request brought anything.
+    /// after another. `reading` is the part that it has, `delivered` whether
+    /// the last request brought anything, and `fresh` whether none was answered.
     fn connection(
         &self,
         first: Option<ureq::Body>,
         reading: &mut Option<usize>,
         delivered: &mut bool,
+        fresh: &mut bool,
     ) -> Result<()> {
         let mut buffer = vec![0; CHUNK];
         let mut known = Experience {
@@ -1037,7 +1059,10 @@ impl Download {
             // says nothing about how many it allows.
             *delivered = reused && !opened.as_ref().is_err_and(|error| error.is::<Refusal>());
             let (body, end) = opened?;
-            lock(&self.plan).joined(Instant::now());
+            let mut plan = lock(&self.plan);
+            plan.fresh -= usize::from(std::mem::take(fresh));
+            plan.joined(Instant::now());
+            drop(plan);
             self.changed.notify_one();
             *delivered = false;
             let waited = asked.elapsed();

@@ -1,5 +1,5 @@
 //! How many connections to use, from how fast the file arrives.
-use super::{HOLD, LEAST, MOST};
+use super::{HOLD, LEAST, MOST, PATIENT};
 use std::time::{Duration, Instant};
 
 /// The connections to begin with, as far as the file is large enough. If the
@@ -19,8 +19,6 @@ const WINDOW: Duration = Duration::from_millis(100);
 const MANY: usize = 8;
 /// A speed below this share of an earlier one shows that things have changed.
 const FALLEN: f64 = 0.85;
-/// How long to wait at most for surplus connections to end.
-pub(super) const LEAVING: Duration = Duration::from_secs(3);
 /// The share of their fair speed that further connections have to add. When
 /// something else holds the download back, they add nothing.
 const PAYING: f64 = 0.25;
@@ -82,12 +80,15 @@ impl Tuner {
         }
     }
 
-    /// More connections than that are still at work. Returns whether to wait
-    /// until they are done before anything is measured. One can take forever.
-    pub fn wait(&mut self, now: Instant) -> bool {
-        let waits = now - self.chosen < LEAVING;
+    /// Fewer connections than that are at work so far, or some still have to
+    /// `leave`. Returns whether to wait for them before anything is measured.
+    /// One can take forever.
+    pub fn wait(&mut self, leave: bool, now: Instant) -> bool {
+        let waits = now - self.chosen < PATIENT;
         if waits {
-            (self.began, self.settled) = (None, now + self.setup * 3 / 2);
+            // What is on its way to one that leaves still takes up the link.
+            let rest = self.setup / 2 * if leave { 3 } else { 1 };
+            (self.began, self.settled) = (None, self.settled.max(now + rest));
         }
         waits
     }

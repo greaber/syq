@@ -545,6 +545,27 @@ fn compare(limit: usize, together: u64) -> usize {
     plan.limit
 }
 
+/// Some servers take long to answer, and until then it looks as if the others
+/// brought nothing.
+#[test]
+fn nothing_is_compared_before_the_others_are_answered() {
+    let (mut plan, start) = plan(64 * MIB, 16);
+    assert!(plan.go_on(&(0..1), start));
+    let at = |millis| start + Duration::from_millis(millis);
+    plan.arrived(FIRST, 0..MIB, true, at(500));
+    plan.fresh = 1;
+    plan.joined(at(500));
+    plan.done = 2 * MIB;
+    assert!(plan.compare(at(1500)).is_some() && plan.compare(at(2500)).is_some());
+    assert_eq!((plan.limit, plan.trial.is_some()), (16, true));
+    // One could take forever.
+    let end = at(500) + PATIENT;
+    plan.compare(end);
+    plan.done = 4 * MIB;
+    assert_eq!(plan.compare(end + Duration::from_secs(1)), None);
+    assert_eq!((plan.limit, plan.trial.is_none()), (1, true));
+}
+
 #[test]
 fn connections_to_begin_with_have_to_pay() {
     // As fast as before, as far as that can be told.
@@ -564,9 +585,9 @@ fn a_surplus_connection_is_not_waited_for_for_long() {
     let start = Instant::now();
     let mut tuner = Tuner::new(1 << 40, Duration::from_millis(20), start);
     tuner.lower(1, 5e6, start);
-    assert!(tuner.wait(start + tuner::LEAVING / 2));
-    assert_eq!(tuner.observe(1, MOST, start + tuner::LEAVING / 2), 1);
-    assert!(!tuner.wait(start + tuner::LEAVING));
+    assert!(tuner.wait(true, start + PATIENT / 2));
+    assert_eq!(tuner.observe(1, MOST, start + PATIENT / 2), 1);
+    assert!(!tuner.wait(true, start + PATIENT));
 }
 
 #[test]

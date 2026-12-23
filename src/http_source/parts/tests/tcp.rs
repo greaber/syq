@@ -150,6 +150,8 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
     struct Reader {
         connection: Connection,
         new: bool,
+        /// It has yet to get its first answer.
+        fresh: bool,
         whole: bool,
         known: Experience,
         id: usize,
@@ -166,6 +168,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
     let reader = |now: f64, whole: bool| Reader {
         connection: Connection::new(if whole { State::Reading } else { State::Idle }),
         new: true,
+        fresh: !whole,
         whole,
         known: Experience {
             pace: None,
@@ -195,10 +198,12 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
         now += STEP;
         let time = zero + seconds(now);
         assert!(now < 1000.0, "{link:?}, {size} bytes: {plan:?}");
+        plan.fresh = readers.iter().filter(|reader| reader.fresh).count();
         plan.compare(time);
-        if plan.ranged || plan.limit == 1 {
+        if plan.trial.is_none() && (plan.ranged || plan.limit == 1) {
             tuner.lower(plan.limit, plan.reached, time);
-            if plan.running <= plan.limit || !tuner.wait(time) {
+            let leave = plan.running > plan.limit;
+            if !leave && plan.fresh == 0 || !tuner.wait(leave, time) {
                 plan.limit = tuner.observe(plan.done, plan.most, time);
             }
         }
@@ -231,7 +236,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
                     reader.connection.state = State::Reading;
                     (reader.connection.answered, reader.connection.sent) = (now, 0.0);
                     plan.joined(time);
-                    (reader.new, reader.since) = (false, now);
+                    (reader.new, reader.fresh, reader.since) = (false, false, now);
                 }
                 _ => {}
             }
