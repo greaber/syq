@@ -219,7 +219,7 @@ async fn tigris_version_deletion_uses_individual_requests_and_other_deletion_sta
 /// A bucket that answers a HEAD or a listing after a while.
 #[derive(Debug, Default)]
 struct Bucket {
-    keys: Mutex<std::collections::BTreeSet<String>>,
+    keys: std::collections::BTreeSet<String>,
     /// Keys and prefixes answered with this status, this late.
     refused: Vec<(&'static str, u16, u64)>,
     log: Mutex<Vec<String>>,
@@ -232,7 +232,7 @@ const ANSWER: u64 = 100;
 impl Bucket {
     fn holding(keys: impl IntoIterator<Item = String>) -> Self {
         Self {
-            keys: Mutex::new(keys.into_iter().collect()),
+            keys: keys.into_iter().collect(),
             ..Default::default()
         }
     }
@@ -246,7 +246,7 @@ impl Bucket {
         if let Some((_, status, _)) = self.refused.iter().find(|(k, ..)| *k == name) {
             return (*status, String::new());
         }
-        let keys = self.keys.lock().unwrap();
+        let keys = &self.keys;
         if method == "HEAD" {
             return (if keys.contains(&name) { 200 } else { 404 }, String::new());
         }

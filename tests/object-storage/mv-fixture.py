@@ -107,6 +107,9 @@ class Handler(fake_s3.Handler):
             self.list(query)
             return
         with LOCK:
+            # Refuse only what comes before the first download, so that a
+            # move's removal is refused in its lookups before the copy.
+            ACTIVE['most'] = None
             data = OBJECTS.get(key)
             headers = object_headers(key, data) if data is not None else None
             if key in ON_GET:
@@ -327,8 +330,8 @@ def mv_case(s3):
     assert not DELETED, DELETED
     assert OBJECTS['replaced/1'] == b'newer'
     assert all(name in OBJECTS for name in names), OBJECTS.keys()
-    # The removal's lookups slow down when the service refuses them. Only the
-    # copy, which reports for itself, reads objects.
+    # The removal's lookups before the copy slow down when the service refuses
+    # them. Only the copy, which reports for itself, reads objects.
     names = [f'refused/{i}' for i in range(60)]
     OBJECTS.update({name: name.encode() for name in names})
     ACTIVE['most'] = 4
@@ -337,7 +340,6 @@ def mv_case(s3):
     result = run(['mv', '--from', 's3://bucket', *patient, '--src-non-dirs', *names,
                   '--into', 'refused'])
     del ENV['SYQ_S3_DIAGNOSTICS']
-    ACTIVE['most'] = None
     reports = [line for line in result.stderr.splitlines() if line.startswith(b'S3_DIAGNOSTICS')]
     removal, = [line for line in reports if b'"GetObject"' not in line]
     events = json.loads(removal.removeprefix(b'S3_DIAGNOSTICS '))['events']
