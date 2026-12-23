@@ -1538,7 +1538,8 @@ impl FsOps {
                     }
                 } else {
                     let donor = input.metadata()?;
-                    super::basis_copy::seed_stage(input, &output, len, !self.sparse, || {
+                    let stop = Some(&self.stop.clone());
+                    super::basis_copy::seed_stage(input, &output, len, !self.sparse, stop, || {
                         // Preserve sparse extents and successful clones. Dense
                         // donors still reserve capacity before copying begins.
                         if donor.blocks().saturating_mul(512) >= donor.len() {
@@ -1637,6 +1638,7 @@ impl FsOps {
             let mut buffer = vec![0; block.min(len) as usize];
             'ranges: for &(start, end) in ranges {
                 for off in (start..end).step_by(block as usize) {
+                    self.stop.check()?;
                     let bytes = &mut buffer[..(len - off).min(block) as usize];
                     if reader.read_exact_at(bytes, off).is_err() {
                         // An absent trailing hash means the controller must transfer
@@ -3045,7 +3047,9 @@ impl FsOps {
         } else {
             HASH_READ_BYTES
         };
-        self.hash_reader(&mut ReadAt { file, pos: off }, block, len, limit)
+        let stop = self.stop.clone();
+        let mut reader = stop.reading(ReadAt { file, pos: off });
+        self.hash_reader(&mut reader, block, len, limit)
     }
 
     fn hash_window(
@@ -3533,9 +3537,13 @@ impl FsOps {
         path: &[u8],
         expected: &crate::hashing::ExpectedHashes,
     ) -> Result<()> {
+        self.stop.check()?;
         let target = self.destination_mutation_target(path)?;
         let file = target.root.open_regular_read(&target.relative)?;
-        Self::verify_expected_file(&file, expected)
+        let mut reader = self.stop.reading(file);
+        expected
+            .verify_reader(&mut reader)
+            .context("expected file digest mismatch")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3904,6 +3912,7 @@ impl FsOps {
         source: Option<&RegisteredPath>,
         check: &mut impl FnMut(&File, u64) -> Result<()>,
     ) -> Result<(u64, ContentDigest)> {
+        self.stop.check()?;
         let f = if source.is_some()
             || (self.destination_root.is_none() && !self.source_roots.is_empty())
         {
@@ -3921,7 +3930,11 @@ impl FsOps {
         check(&f, 0)?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
         let mut h = self.hash_policy.algorithm.hasher();
-        let size = crate::hashing::sequential_file_hash(&f, &mut h, 1 << 20, check)?;
+        let mut check = |file: &File, size| {
+            self.stop.check()?;
+            check(file, size)
+        };
+        let size = crate::hashing::sequential_file_hash(&f, &mut h, 1 << 20, &mut check)?;
         Ok((size, h.finalize()))
     }
 
@@ -4265,11 +4278,21 @@ impl FsOps {
                 symlink_policy,
                 require_search,
                 create,
+                names,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
-                self.prepare_destination(root, within, *symlink_policy, *require_search, *create)
-                    .map(|prepared| Response::DestinationPrepared(Box::new(prepared)))
+                let mut prepared = self.prepare_destination(
+                    root,
+                    within,
+                    *symlink_policy,
+                    *require_search,
+                    *create,
+                )?;
+                if let (Some(names), Some(selected)) = (names, &mut prepared.selected) {
+                    selected.found = self.look_up_in_root(names, selected);
+                }
+                Ok(Response::DestinationPrepared(Box::new(prepared)))
             })(),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
             Request::CopySmallFiles(payloads) => self.copy_small_files(payloads),
@@ -4291,52 +4314,7 @@ impl FsOps {
                 directories,
                 others,
                 strict_metadata,
-            } => (|| {
-                #[cfg(debug_assertions)]
-                record_test_event(
-                    "SYQ_TEST_DESTINATION_LOOKUPS",
-                    format_args!(
-                        "batch {} {} {strict_metadata}",
-                        directories.len(),
-                        others.len()
-                    ),
-                )?;
-                let mut dir_entries = if *strict_metadata {
-                    self.prune_lookup(directories)?
-                } else {
-                    self.stat_many(directories, false)
-                };
-                let mut bytes = 0;
-                if self.preserving_inode_metadata()
-                    && !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes)
-                {
-                    return Ok(Response::BatchPlanDeferred);
-                }
-                let safe_to_stat_others = dir_entries.iter().all(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
-                });
-                let others = if safe_to_stat_others {
-                    let mut entries = if *strict_metadata {
-                        self.prune_lookup(others)?
-                    } else {
-                        self.stat_many(others, false)
-                    };
-                    if self.preserving_inode_metadata()
-                        && !self.capture_plan_entries(others, &mut entries, &mut bytes)
-                    {
-                        return Ok(Response::BatchPlanDeferred);
-                    }
-                    Some(entries)
-                } else {
-                    None
-                };
-                Ok(Response::BatchPlan {
-                    directories: dir_entries,
-                    others,
-                })
-            })(),
+            } => self.plan_batch(directories, others, *strict_metadata),
             Request::WidenDirectories {
                 directories,
                 remember,
@@ -4655,12 +4633,14 @@ impl FsOps {
                 if puts.iter().any(|p| p.flags & flags::REPORT_IDENTITY != 0) {
                     Ok(Response::PublishedBatch(results))
                 } else {
-                    Ok(Response::Applied(
-                        results
-                            .into_iter()
-                            .map(|r| r.map(|_| Applied::Done))
-                            .collect(),
-                    ))
+                    let results = results
+                        .into_iter()
+                        .map(|r| r.map(|_| Applied::Done))
+                        .collect();
+                    Ok(match self.directory_turns.take() {
+                        Some(turns) => Response::AppliedInTurns(results, turns),
+                        None => Response::Applied(results),
+                    })
                 }
             }
             Request::HashBlocks {
@@ -4820,6 +4800,7 @@ impl FsOps {
             | Request::UdpListen { .. }
             | Request::ReadStream(_)
             | Request::WriteStreamFence
+            | Request::GaveUp(_)
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }
@@ -4876,7 +4857,10 @@ impl FsOps {
             (Request::CopyLocal { dst, inplace, .. }, Response::EndpointError(error)) => {
                 self.annotate_permission_failure(dst, if *inplace { 0o100 } else { 0o300 }, error)
             }
-            (Request::PutSmallBatch(puts), Response::Applied(results)) => {
+            (
+                Request::PutSmallBatch(puts),
+                Response::Applied(results) | Response::AppliedInTurns(results, _),
+            ) => {
                 for (put, result) in puts.iter().zip(results) {
                     if let Err(error) = result {
                         self.annotate_permission_failure(&put.path, 0o300, error);

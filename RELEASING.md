@@ -398,7 +398,8 @@ the proportionate local checks described in `AGENTS.md` and reports exactly
 what was verified. A merge does not wait for GitHub to repeat those checks.
 
 Post-merge checks select affected areas: native changes run Linux formatting,
-linting, and unit tests, plus directly edited integration-test targets; SDK changes select the corresponding language checks;
+linting, and unit tests, plus directly edited integration-test targets, and
+`tests/s3.rs` when S3 code changed; SDK changes select the corresponding language checks;
 rsync compatibility changes run Linux conformance. Explicit macOS source,
 or test changes select the Apple Silicon suite. Workflow changes select workflow
 lint and orchestration fixtures, without selecting product suites in `ci.yml`. Tooling

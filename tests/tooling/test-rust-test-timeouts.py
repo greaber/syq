@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The pinned Rust runner times out one test and still executes later tests."""
-from support import ROOT
+from support import ROOT, nextest_config_without_selection
 
 import os
 from pathlib import Path
@@ -160,7 +160,7 @@ class TimeoutTests(unittest.TestCase):
             (root / "Cargo.toml").write_text(
                 '[package]\nname = "timeout-fixture"\nversion = "0.0.0"\nedition = "2021"\n')
             # Exercise the real policy without taking two minutes per check.
-            config = (ROOT / ".config/nextest.toml").read_text()
+            config = nextest_config_without_selection()
             self.assertIn('period = "30s", terminate-after = 4, grace-period = "5s"', config)
             (root / ".config/nextest.toml").write_text(
                 config.replace('"30s"', '"100ms"').replace('"5s"', '"100ms"'))

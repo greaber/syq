@@ -1421,6 +1421,9 @@ pub(crate) enum WireRequest<Data> {
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
         create: Option<NewDestinationDirectory>,
+        /// What the copy will ask about first, to look up along with this
+        /// if the root is a directory that holds anything.
+        names: Option<PlannedNames>,
     },
     Apply {
         ops: Vec<Op>,
@@ -1629,6 +1632,11 @@ pub(crate) enum WireRequest<Data> {
     StopReadStream,
     /// No filesystem operation: fence replies to preceding streaming writes.
     WriteStreamFence,
+    /// One-way: the client gave up these worker connections of its copy, by the
+    /// numbers in their `HelloOk`, and will do again what they left unanswered.
+    /// By the time the next request is carried out, nothing that arrived on them
+    /// takes effect any more.
+    GaveUp(Vec<u64>),
     /// One-way, monotonic reduction of an active source stream's read limit.
     /// Keep original frame boundaries: a final block may straddle this limit.
     /// StopReadStream is still required, even if the source has passed `end`.
@@ -2286,6 +2294,14 @@ pub(crate) type ApplyResult = Result<Applied, WireError>;
 
 pub(crate) type Response = WireResponse<Payload>;
 
+/// How long a batch stood in line for its files' directories, and how long
+/// it held them, changing one entry after another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryTurns {
+    pub waited: std::time::Duration,
+    pub held: std::time::Duration,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(bound(
     serialize = "Data: serde_bytes::Serialize",
@@ -2298,6 +2314,8 @@ pub(crate) enum WireResponse<Data> {
         supports_confined_socket_nodes: bool,
         /// One live restricted copy's SSH worker admission, sent only on its control channel.
         ssh_worker_ticket: Option<Result<String, String>>,
+        /// What the client calls this connection when it gives it up (`GaveUp`).
+        number: Option<u64>,
     },
     /// Each advertised data address with its interface link speed in Mbps
     /// (0 = unknown). The address the client's ssh session arrived on is first.
@@ -2340,6 +2358,8 @@ pub(crate) enum WireResponse<Data> {
         others: Option<Vec<Option<Entry>>>,
     },
     Applied(Vec<ApplyResult>),
+    /// `Applied` for small files on a network filesystem.
+    AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
     BasisKept(KeptFile),
     PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
@@ -2598,6 +2618,46 @@ pub(crate) struct SelectedDestination {
     pub ticket: Option<crate::descriptor_broker::DescriptorTicket>,
     /// The missing directory, if it was to be created.
     pub created: Option<Result<CreatedDestination, WireError>>,
+    /// What is at the `PlannedNames`, if they were looked up.
+    pub found: Option<FoundEntries>,
+}
+
+/// Destinations to look up as `PlanBatch` does.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlannedNames {
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+    pub directories: Vec<PathBytes>,
+    #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+    pub others: Vec<PathBytes>,
+    pub strict_metadata: bool,
+    /// Look all of them up as directories, as a preview does in order not to
+    /// miss the others if a directory is missing.
+    pub preview: bool,
+    /// The size and modification time of the source of each of the others
+    /// that is a file, if `hashing` those that differ. Otherwise empty.
+    pub files: Vec<Option<(u64, i64, u32)>>,
+    pub hashing: Option<HashingAhead>,
+}
+
+/// How a receiver hashes files before the sender asks for it, for a copy that
+/// compares their blocks before it replaces them.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashingAhead {
+    /// The size of these blocks (`HashExistingBatch`).
+    pub block: u64,
+    /// The copy keeps files that are newer than their source.
+    pub keeps_newer: bool,
+    /// The most time to spend on it: its reply waits for this.
+    pub most: std::time::Duration,
+}
+
+/// What `BatchPlan` says of them, and what `HashExistingBatch` would say of
+/// some that differ from their source, by their place among the others.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) struct FoundEntries {
+    pub directories: Vec<Option<Entry>>,
+    pub others: Option<Vec<Option<Entry>>>,
+    pub hashes: Vec<(u32, ExistingHashes)>,
 }
 
 /// A destination directory that was missing, now registered.
@@ -2958,6 +3018,9 @@ impl SizeHint for Request {
                 prefix,
                 ..
             } => directory.len() + confined_root.as_ref().map_or(0, Vec::len) + prefix.len() + 32,
+            Request::PrepareDestination {
+                names: Some(names), ..
+            } => plan_batch_size_hint(&names.directories, &names.others) + 256,
             _ => 256,
         }
     }
@@ -3119,6 +3182,13 @@ impl SizeHint for Response {
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
             Response::DestinationResults(v) => v.len() + 16,
+            Response::DestinationPrepared(prepared) => {
+                let found = prepared.selected.as_ref().and_then(|s| s.found.as_ref());
+                let entries = found.map_or(0, |found| {
+                    found.directories.len() + found.others.as_ref().map_or(0, Vec::len)
+                });
+                entries * 96 + 256
+            }
             _ => 256,
         }
     }

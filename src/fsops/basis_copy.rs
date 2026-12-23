@@ -34,7 +34,7 @@ pub(super) fn seed(
     len: u64,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    seed_stage(input, output, len, false, prepare_copy)
+    seed_stage(input, output, len, false, None, prepare_copy)
 }
 
 pub(super) fn seed_stage(
@@ -42,6 +42,7 @@ pub(super) fn seed_stage(
     output: &File,
     len: u64,
     dense_stage: bool,
+    stop: Option<&super::Stop>,
     prepare_copy: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let metadata = input.metadata()?;
@@ -64,6 +65,7 @@ pub(super) fn seed_stage(
     }
     let probe = crate::sparse::reliable_extent_map(input, &metadata);
     let mut copy = DonorCopy::new(input, output);
+    copy.stop = stop.cloned();
     #[cfg(target_os = "linux")]
     if dense_stage {
         copy.pace(super::writeback::Target::on_file(
@@ -84,6 +86,7 @@ pub(super) fn seed_stage(
 pub(super) struct DonorCopy<'a> {
     input: &'a File,
     output: &'a File,
+    stop: Option<super::Stop>,
     #[cfg(target_os = "linux")]
     pending: Option<super::writeback::Stream>,
     #[cfg(target_os = "linux")]
@@ -97,6 +100,7 @@ impl<'a> DonorCopy<'a> {
         Self {
             input,
             output,
+            stop: None,
             #[cfg(target_os = "linux")]
             pending: None,
             #[cfg(target_os = "linux")]
@@ -174,6 +178,10 @@ impl<'a> DonorCopy<'a> {
         Ok(())
     }
 
+    fn check_stop(&self) -> io::Result<()> {
+        self.stop.as_ref().map_or(Ok(()), super::Stop::check)
+    }
+
     fn extent(&mut self, start: u64, end: u64) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -182,6 +190,7 @@ impl<'a> DonorCopy<'a> {
             let limit = self.kernel_step.unwrap_or(16 << 20);
             let mut pos = start;
             while pos < end {
+                self.check_stop()?;
                 let mut src = pos as libc::loff_t;
                 let mut dst = src;
                 // SAFETY: both descriptors and explicit offsets remain live; no
@@ -231,6 +240,7 @@ impl<'a> DonorCopy<'a> {
         let output = self.output;
         let mut buf = vec![0; (end - off).min(4 << 20) as usize];
         while off < end {
+            self.check_stop()?;
             let n = (end - off).min(buf.len() as u64) as usize;
             let n = match input.read_at(&mut buf[..n], off) {
                 Ok(0) => break,
