@@ -1167,6 +1167,26 @@ mod tests {
         }
         assert_eq!(tried, [0, 5, 14, 31]);
     }
+    /// Earlier writes are a favor, which a copy does not wait for when the
+    /// disk is busy, nor when it is nearly done.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_busy_disk_is_not_asked_to_write_early() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
+        let writer = Writer::with_readback(file.clone(), 4, true).unwrap();
+        writer.write("data".into(), 0).await.unwrap();
+        writer.flush().await.unwrap();
+        let early = |left: u64| {
+            let written = writer.write_back_early(0..4, move || left);
+            tokio::time::timeout(Duration::from_secs(10), written)
+        };
+        early(u64::MAX).await.unwrap().unwrap();
+        early(0).await.unwrap().unwrap();
+        let others = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
+        early(u64::MAX).await.expect("waited").unwrap();
+        drop(others);
+    }
     /// Also one that is only met after the download has asked to stop.
     #[cfg(target_os = "linux")]
     #[tokio::test]
