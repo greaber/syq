@@ -6317,9 +6317,13 @@ impl Planner<'_> {
                     .rsplit(|&c| c == b'/')
                     .next()
                     .unwrap_or(entry_path);
-                if entry_kind == Kind::File
-                    && crate::fsops::is_resumable_partial_name(OsStr::from_bytes(name))
-                {
+                let name = OsStr::from_bytes(name);
+                let is_leftover = match entry_kind {
+                    Kind::File => crate::fsops::is_resumable_partial_name(name),
+                    Kind::Dir => crate::fsops::is_stage_directory_name(name),
+                    _ => false,
+                };
+                if is_leftover {
                     let shown = self.opts.display_target(&full);
                     if self.opts.verbose > 0 {
                         self.progress.eprintln(&format!(
@@ -6330,6 +6334,9 @@ impl Planner<'_> {
                         partial_parents
                             .entry(prefix.to_vec())
                             .or_insert_with(|| shown.clone());
+                    }
+                    if entry_kind == Kind::Dir {
+                        shielded.insert(full);
                     }
                 } else {
                     if entry_kind == Kind::Dir {

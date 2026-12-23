@@ -53,7 +53,10 @@ the same machine, it can reach 256 workers within a second or two.
 On a network mount, changes to one directory happen one after another. On
 Linux, a copy within one machine therefore spreads its workers over the
 directories when it writes small files there, unless it writes them in
-place. Thousands of files in a single directory take much longer than the
+place. On NFS and FUSE mounts such as SSHFS, workers that add many new files
+to the same directory put their temporary files in hidden directories of
+their own there, and remove those again. That takes about half the time.
+Thousands of files in a single directory still take much longer than the
 same files in several, and more workers help little.
 
 To limit workers while keeping automatic adjustments for

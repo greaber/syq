@@ -623,7 +623,7 @@ struct DirectoryJob {
     descendant_failed: AtomicBool,
     partials_only: bool,
     shared: Arc<Shared>,
-    /// Something beneath it is kept, so it stays too.
+    /// Something in it is kept, so it stays too.
     descendant_kept: AtomicBool,
     emptied: Mutex<Emptied>,
 }
@@ -1271,6 +1271,7 @@ fn look_up(
             return Some(metadata);
         }
         if !current.is_dir() && !job.selects(name.to_bytes(), current.file_type) {
+            job.descendant_kept.store(true, Ordering::SeqCst);
             return None;
         }
         if !job.copied(current, label) {
@@ -1357,11 +1358,15 @@ fn open_found(
         Err(error) => return Err(error.into()),
     };
     require_same_identity(found, identity_from_file(&directory)?, "directory")?;
+    let goes = !parent.partials_only || is_cleanable_directory(name.to_bytes());
+    if !goes {
+        parent.descendant_kept.store(true, Ordering::SeqCst);
+    }
     Ok(Some(Arc::new(DirectoryJob {
         selector: parent.selector,
         partials_only: parent.partials_only,
         directory,
-        removal: (!parent.partials_only).then(|| PinnedName {
+        removal: goes.then(|| PinnedName {
             parent: PinnedParent::Directory(parent.clone()),
             name,
             identity: found,
@@ -1736,6 +1741,12 @@ fn is_cleanable_partial(name: &[u8]) -> bool {
     crate::fsops::is_resumable_partial_name(OsStr::from_bytes(name))
 }
 
+/// The directories it removes if nothing else is left in them: those that
+/// copies staged files in.
+fn is_cleanable_directory(name: &[u8]) -> bool {
+    crate::fsops::is_stage_directory_name(OsStr::from_bytes(name))
+}
+
 fn join_label(parent: &[u8], child: &[u8]) -> PathBytes {
     let mut path = parent.to_vec();
     if !path.is_empty() && !path.ends_with(b"/") {
@@ -1806,6 +1817,7 @@ impl Listing {
         // directory. So this one needs no look.
         let file = file_type.is_some() && !directory;
         if job.partials_only && file && !is_cleanable_partial(name) {
+            job.descendant_kept.store(true, Ordering::SeqCst);
             return;
         }
         let start = self.names.len();
