@@ -921,6 +921,7 @@ impl Worker {
             return false;
         }
         let inspects_destination = self.inspects_destination(job)
+            || self.opts.protects_existing_contents()
             || (!job.compared
                 && (self.compares_first(job, existing)
                     || (self.opts.reuses_blocks()
@@ -936,21 +937,19 @@ impl Worker {
     }
 
     fn inspects_destination(&self, job: &FileJobData) -> bool {
-        job.compare_per_file
-            || self.opts.protects_existing_contents()
-            || (self.opts.hardlinks && job.entry.nlink > 1)
+        job.compare_per_file || (self.opts.hardlinks && job.entry.nlink > 1)
     }
 
     /// Whether to compare a file with its destination before copying it:
     /// with block reuse, when the destination can hold any of its blocks
     /// (its size matches, or the file spans more than one comparison block);
-    /// with --compare hash, when the destination could be identical (its size
-    /// matches).
+    /// with --compare hash or --if-exists=error-if-different, when the
+    /// destination could be identical (its size matches).
     fn compares_first(&self, job: &FileJobData, existing: &Destination) -> bool {
         let same_size = existing.size() == job.entry.size;
         existing.kind() == Kind::File
             && ((self.opts.reuses_blocks() && (same_size || job.entry.size > self.patch_block()))
-                || (self.opts.checksum && same_size))
+                || ((self.opts.checksum || self.opts.protects_existing_contents()) && same_size))
     }
 
     /// Whether --compare hash compares a file on the per-file path: on the same
@@ -958,8 +957,15 @@ impl Worker {
     /// time, stops at the first difference and copies a differing file in
     /// the kernel. A grouped comparison would first hash the whole
     /// destination and read the whole source into memory, to save round
-    /// trips that cost nothing on the same host.
+    /// trips that cost nothing on the same host. Under
+    /// --if-exists=error-if-different that path compares every file on the
+    /// same host, hashing both at once, and every file from an approved
+    /// source, whose limit on bytes read charges a grouped comparison but
+    /// not hashes.
     fn probes_per_file(&self) -> bool {
+        if self.opts.protects_existing_contents() {
+            return self.opts.same_host || self.opts.restricted_source;
+        }
         self.opts.same_host && !self.opts.reuses_blocks()
     }
 
@@ -998,6 +1004,9 @@ impl Worker {
                 TargetCondition::Any | TargetCondition::Matches { .. }
             )
             && !self.inspects_destination(j)
+            // The per-file path compares a protected file again before it
+            // replaces one the receiver will not keep.
+            && !(j.replace && self.opts.protects_existing_contents())
             && jobs.destination(idx).map_or_else(|| {
                 self.streams_new_file(j)
                     && !self.split_new_upload(idx)

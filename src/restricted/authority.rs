@@ -1682,6 +1682,7 @@ impl RestrictedAuthority {
                     copy_id,
                     size,
                     hold,
+                    keep_only,
                 } => {
                     let reply = match response {
                         proto::Response::PatchedBatch(results) => results.get(index),
@@ -1739,6 +1740,9 @@ impl RestrictedAuthority {
                         None => true,
                     } || declined(index);
                     match outcome_error(index) {
+                        // Nothing was to be written: the sender compares the
+                        // file again and reports what it finds.
+                        Some(_) if retried && keep_only => {}
                         Some(error) if retried => self.record_retried(&path, change, error),
                         error => self.record_change(&path, change, error),
                     }
@@ -2955,13 +2959,19 @@ impl RestrictedAuthority {
             )?;
             self.constrain_update(&patch.path, Some(&mut patch.condition), pending, false)?;
             self.check_metadata(&patch.path, &patch.meta, patch.flags)?;
-            let hold = self.reserve_bytes(&patch.path, patch.copy_id, patch.len, true)?;
+            // A patch that can only keep its file never occupies more.
+            let hold = if patch.keep_only {
+                None
+            } else {
+                self.reserve_bytes(&patch.path, patch.copy_id, patch.len, true)?
+            };
             outcomes.push(PendingOutcome::Patch {
                 index,
                 path: patch.path.clone(),
                 copy_id: patch.copy_id,
                 size: patch.len,
                 hold,
+                keep_only: patch.keep_only,
             });
         }
         Ok(())
@@ -4391,6 +4401,8 @@ pub(super) enum PendingOutcome {
         size: u64,
         /// The size a publication occupies, held until the reply.
         hold: Option<ReservationHoldId>,
+        /// The patch can only keep its file (`SmallPatch::keep_only`).
+        keep_only: bool,
     },
 }
 

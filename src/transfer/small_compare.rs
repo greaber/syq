@@ -71,6 +71,12 @@
 //! decides whether the file is unchanged, and one that differs is copied
 //! whole on the per-file path; without either, the file is not compared,
 //! and its whole contents are sent in its group and written over it.
+//!
+//! Under `--if-exists=error-if-different` a group asks the source only
+//! whether each file matches. One that differs is reported, and one that
+//! matches is patched with `SmallPatch::keep_only`: the receiver keeps it or
+//! writes nothing. A file it does not keep, as one that changed after it was
+//! compared, is compared again on the per-file path.
 
 use super::*;
 use crate::proto::{COMPACT_PATCH_BYTES, PATCH_PIECE_BYTES};
@@ -186,6 +192,11 @@ const PATCH_MAX_FILE: u64 = crate::proto::MAX_PATCH_FILE_BYTES;
 // `COMPARE_GROUP_BYTES`, and a larger file, of at most `PATCH_MAX_FILE`,
 // makes a group of its own.
 const _: () = assert!(COMPARE_GROUP_BYTES <= crate::proto::MAX_READ_BYTES);
+/// Files up to this size are compared in groups under
+/// `--if-exists=error-if-different`. The per-file path hashes both files at
+/// once, where a group's source waits for the destination's hashes: on a
+/// fast link, larger files take longer in groups.
+const PROTECTED_MAX_FILE: u64 = 512 << 10;
 /// Comparison block of the grouped path unless one is configured. A small
 /// edit then costs this much, not a whole default comparison block.
 const PATCH_BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
@@ -230,6 +241,9 @@ pub(super) enum Compared {
     /// A new file has no comparison basis to refresh. A failed
     /// publication must be reported, even if a later stream disconnects.
     PublishFailed(WireError),
+    /// The destination holds other contents, which the copy may not replace
+    /// (`--if-exists=error-if-different`): a file error.
+    Conflicts,
     /// Completed or failed when the receiver's final reply arrived.
     Completed,
     /// Its patch was left for any worker to stream, and the worker that
@@ -389,15 +403,16 @@ impl Worker {
     }
 
     /// Whether the grouped comparison hashes `job`'s destination: always for
-    /// a file it replaces, and for one `--in-place=update` writes in place
-    /// when the per-file path would compare it, with block reuse or with
-    /// `--compare hash` at the same size. Another such file is sent whole, in its
-    /// group, and written over.
+    /// a file it replaces or may not replace, and for one
+    /// `--in-place=update` writes in place when the per-file path would
+    /// compare it, with block reuse or with `--compare hash` at the same
+    /// size. Another such file is sent whole, in its group, and written over.
     fn hashes_destination(&self, job: &WorkerJob) -> bool {
         let Some(existing) = job.dst_entry.as_deref() else {
             return false;
         };
         !job.inplace
+            || self.opts.protects_existing_contents()
             || self.opts.reuses_blocks()
             || (self.opts.checksum && existing.size() == job.entry.size)
     }
@@ -413,13 +428,15 @@ impl Worker {
             && !(self.opts.restricted_receiver && self.opts.inplace)
     }
 
-    /// With whole-file copies a changed file must be sent in full. An
-    /// approved source can compare and send it in one charged request
-    /// when the whole file is one block. Larger files use hashes first.
+    /// A file the copy may not replace needs no contents. With whole-file
+    /// copies a changed file must be sent in full. An approved source can
+    /// compare and send it in one charged request when the whole file is one
+    /// block. Larger files use hashes first.
     fn compare_only(&self, job: &WorkerJob) -> bool {
-        !self.opts.reuses_blocks()
-            && self.hashes_destination(job)
-            && !(self.opts.restricted_source && job.entry.size <= self.patch_block())
+        self.opts.protects_existing_contents()
+            || (!self.opts.reuses_blocks()
+                && self.hashes_destination(job)
+                && !(self.opts.restricted_source && job.entry.size <= self.patch_block()))
     }
 
     /// An approved source charges the entire grouped comparison, even
@@ -455,7 +472,12 @@ impl Worker {
         } else {
             COMPARE_GROUP_BYTES
         };
-        (PATCH_MAX_FILE, group)
+        let file = if self.opts.protects_existing_contents() {
+            PROTECTED_MAX_FILE
+        } else {
+            PATCH_MAX_FILE
+        };
+        (file, group)
     }
 
     /// Claim files near `idx` whose destinations can be compared, and
@@ -495,7 +517,8 @@ impl Worker {
             group_bytes * 2 * COMPARE_WINDOW as u64
         };
         let mut batch = vec![idx];
-        // A few large files may carry most of a new download's data.
+        // A few large files may carry most of a new download's data, or
+        // most of what a check of protected files reads.
         // Leave a share for other connections.
         batch.extend(self.sched.take_comparison_peers(
             (idx, first.entry.size),
@@ -503,7 +526,7 @@ impl Worker {
             max_n,
             max_file,
             batch_bytes,
-            fresh_download && !hash_only,
+            fresh_download && !hash_only || self.opts.protects_existing_contents(),
         ));
         let (batch, others): (Vec<usize>, Vec<usize>) = batch.into_iter().partition(|&i| {
             i == idx
@@ -526,6 +549,11 @@ impl Worker {
         let mut finished = Vec::new();
         for (&i, outcome) in batch.iter().zip(outcomes) {
             match outcome {
+                // The receiver did not keep a file the copy may not replace.
+                Some(Compared::Differs) if self.opts.protects_existing_contents() => {
+                    self.sched.jobs.lock().unwrap()[i].compare_per_file = true;
+                    self.sched.requeue(i);
+                }
                 Some(Compared::Differs) => {
                     self.sched.jobs.lock().unwrap()[i].compared = true;
                     self.sched.requeue(i);
@@ -615,8 +643,10 @@ impl Worker {
         for (i, job) in jobs.iter().enumerate() {
             // The new-file probe carries no hashes or file data. Still
             // split by the file count and the encoded reply budget.
+            // The source's reply also carries each compared file's attributes.
             let compared = if job.dst_entry.is_some() {
-                job.entry.size
+                let attributes = job.entry.inode_metadata.as_ref();
+                job.entry.size + attributes.map_or(0, |m| m.size_hint()) as u64
             } else {
                 0
             };
@@ -753,6 +783,7 @@ impl Worker {
                         block: self.patch_block(),
                         files: existing,
                         batch: compare_batch,
+                        check_only: self.opts.protects_existing_contents(),
                     })?;
                     destination.push_back((groups.len(), Stage::Hash, std::time::Instant::now()));
                     groups.push(Group {
@@ -811,6 +842,10 @@ impl Worker {
                 )?;
                 if let Stage::Patch = stage {
                     writes.acknowledged(groups[group].inline_bytes);
+                }
+                // A group with nothing to patch, as one whose files all
+                // differ but may not be replaced, ends with an earlier reply.
+                if next.is_none() {
                     let files = groups[group].files.iter().copied();
                     self.complete_settled(batch, files, &mut outcomes)?;
                 }
@@ -918,7 +953,8 @@ impl Worker {
                 | Compared::Published { .. }
                 | Compared::UpdateFailed(_)
                 | Compared::PublishFailed(_)
-                | Compared::KeepFailed(_),
+                | Compared::KeepFailed(_)
+                | Compared::Conflicts,
             ) = outcomes[i]
             {
                 let outcome = outcomes[i].replace(Compared::Completed);
@@ -1503,7 +1539,8 @@ impl Worker {
                     Err(_) => Vec::new(),
                 };
                 for &i in &group.files {
-                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() {
+                    let protected = self.opts.protects_existing_contents();
+                    outcomes[i] = Some(if jobs[i].dst_entry.is_none() || protected {
                         Compared::ComparePerFile
                     } else {
                         Compared::Differs
@@ -1543,6 +1580,13 @@ impl Worker {
                                 compared_in: compare_batch,
                             });
                         }
+                        continue;
+                    }
+                    // A protected file that is no longer the one planned
+                    // for is compared again on its own.
+                    if self.opts.protects_existing_contents()
+                        && basis.is_none_or(|basis| basis.len != job.entry.size)
+                    {
                         continue;
                     }
                     // A comparison that sends no payload only decides
@@ -1637,6 +1681,10 @@ impl Worker {
                     };
                     if source_changed(&job.entry, source.as_ref()) {
                         outcomes[i] = Some(Compared::SourceChanged(source));
+                        continue;
+                    }
+                    if self.opts.protects_existing_contents() && matching.contains(&false) {
+                        outcomes[i] = Some(Compared::Conflicts);
                         continue;
                     }
                     // The source sends none of a file of which more differs
@@ -1751,6 +1799,7 @@ impl Worker {
             // An existing file the planner found it could
             // update in place (`Planner::enqueue_with`).
             update_in_place: job.inplace,
+            keep_only: job.dst_entry.is_some() && self.opts.protects_existing_contents(),
         }
     }
 
@@ -1860,6 +1909,11 @@ impl Worker {
             }
             Compared::UpdateFailed(error) => {
                 self.record_file_failure(idx, &ChangeFailed::replying("update in place", error));
+                Ok(())
+            }
+            Compared::Conflicts => {
+                let message = self.opts.file_difference_message(&job.dst());
+                self.record_file_failure(idx, &CopyProblem::Conflict(message).into());
                 Ok(())
             }
             Compared::SourceChanged(_)

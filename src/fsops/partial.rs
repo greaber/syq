@@ -4509,9 +4509,13 @@ impl FsOps {
                 block,
                 files,
                 batch,
-            } => Ok(Response::ExistingHashes(
-                self.hash_existing_batch(*block, files, *batch),
-            )),
+                check_only,
+            } => Ok(Response::ExistingHashes(self.hash_existing_files(
+                *block,
+                files,
+                *batch,
+                *check_only,
+            ))),
             Request::PatchSmallBatch(patches) => {
                 self.patch_small_batch(patches).map(Response::PatchedBatch)
             }

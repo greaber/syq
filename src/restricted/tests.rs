@@ -7655,6 +7655,7 @@ fn results_report_a_declined_metadata_change_as_the_replacement() {
         block,
         files: vec![existing_read(&small, 3)],
         batch: 0,
+        check_only: false,
     };
     let settlement = authority.authorize(&mut hash, false).unwrap();
     let response = authority.test_ops().handle(&hash);
@@ -7698,6 +7699,73 @@ fn results_report_a_declined_metadata_change_as_the_replacement() {
             .records
             .iter()
             .any(|record| record["type"] == "error"),
+        "{:?}",
+        results.records
+    );
+}
+
+/// A patch that may only keep its file holds no room for a new one, and when
+/// it fails the results list nothing: nothing was to be written, and the
+/// sender compares the file again and reports what it finds.
+#[test]
+fn a_patch_that_may_only_keep_its_file_reserves_and_reports_no_publication() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    for name in ["same", "changed"] {
+        fs::write(target.join(name), b"old").unwrap();
+    }
+    let (secret, policy) = results_recipient();
+    let authority = existence_authority_with_results(&root, &policy, 60_000);
+    let mut reader = start_results(&authority, secret);
+    let mut ops = authority.test_ops();
+    let block = authority.rules.copy.limits.hash_block_bytes;
+    let files = ["same", "changed"].map(|name| existing_read(&target.join(name), 3));
+    let hash = Request::HashExistingBatch {
+        block,
+        files: files.to_vec(),
+        batch: 1,
+        check_only: true,
+    };
+    let response = execute_authorized(&authority, &mut ops, hash);
+    let proto::Response::ExistingHashes(existing) = response else {
+        panic!("unexpected hash response {response:?}")
+    };
+    fs::write(target.join("changed"), b"new, and longer").unwrap();
+    let patches = ["same", "changed"]
+        .into_iter()
+        .zip(existing)
+        .map(|(name, existing)| {
+            let existing = existing.unwrap();
+            let reuse = existing.hashes.iter().copied().map(Some).collect();
+            let mut patch = small_patch(&target.join(name), 3, block, reuse, b"");
+            patch.basis = existing.fingerprint;
+            patch.keep_only = true;
+            patch
+        })
+        .collect();
+    let mut request = Request::PatchSmallBatch(patches);
+    let settlement = authority.authorize(&mut request, false).unwrap();
+    assert!(authority.state.lock().unwrap().reserved.is_empty());
+    let response = ops.handle(&request);
+    let proto::Response::PatchedBatch(outcomes) = &response else {
+        panic!("unexpected patch response {response:?}")
+    };
+    assert!(outcomes[0].as_ref().unwrap().kept.is_some());
+    assert!(outcomes[1].as_ref().unwrap_err().retried());
+    authority.settle(settlement, &response);
+    assert!(authority.state.lock().unwrap().reserved.is_empty());
+    assert_eq!(
+        fs::read(target.join("changed")).unwrap(),
+        b"new, and longer"
+    );
+
+    let results = finish_results(&authority, &mut reader);
+    assert_eq!(results.totals.failed, 0, "{:?}", results.records);
+    assert_eq!(results.totals.files_transferred, 0, "{:?}", results.records);
+    assert!(
+        !results.changes().iter().any(|(_, _, d)| d == "failed"),
         "{:?}",
         results.records
     );
@@ -9972,6 +10040,7 @@ fn small_patch(
         unchanged_flags: 0,
         condition: proto::TargetCondition::Any,
         update_in_place: false,
+        keep_only: false,
     }
 }
 
@@ -9996,6 +10065,7 @@ fn grouped_comparison_keeps_and_patches_files_within_the_grant() {
         block,
         files: vec![existing_read(&same, 4), existing_read(&edited, 4)],
         batch: 0,
+        check_only: false,
     };
     let settlement = authority.authorize(&mut hash, false).unwrap();
     let response = authority.test_ops().handle(&hash);
@@ -10104,6 +10174,7 @@ fn compare_and_keep(
         block,
         files: paths.iter().map(|path| existing_read(path, 4)).collect(),
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(existing) = execute_authorized(authority, ops, hash) else {
         panic!("unexpected hash response")
@@ -10171,6 +10242,7 @@ fn a_linked_file_whose_times_change_is_replaced_name_by_name() {
         block,
         files: vec![existing_read(&a, 4)],
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(mut existing) =
         execute_authorized(&authority, &mut ops, hash)
@@ -10246,6 +10318,7 @@ fn a_stale_patch_holds_no_bytes_and_leaves_its_record_to_the_retry() {
         block,
         files: vec![existing_read(&a, 4), existing_read(&b, 4)],
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(existing) = execute_authorized(&authority, &mut ops, hash)
     else {
@@ -10318,6 +10391,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
         block,
         files,
         batch: 0,
+        check_only: false,
     };
     let patch = |patch| Request::PatchSmallBatch(vec![patch]);
     let reused = |path: &Path| small_patch(path, 4, block, vec![Some([0; 32])], b"");
@@ -10334,6 +10408,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
         block: small,
         files: vec![existing_read(&file, 4)],
         batch: 0,
+        check_only: false,
     };
     authority.authorize(&mut allowed, false).unwrap();
     let mut allowed = patch(small_patch(&file, 4, small, vec![Some([0; 32])], b""));
@@ -10353,6 +10428,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
                 block: 4096,
                 files: vec![existing_read(&file, 4)],
                 batch: 0,
+                check_only: false,
             },
             "comparison block size is outside protocol limits",
         ),
@@ -10398,6 +10474,7 @@ fn grouped_comparison_refuses_what_the_grant_does_not_authorize() {
         block: proto::MIN_HASH_BLOCK_BYTES,
         files: vec![existing_read(&file, half), existing_read(&file, half)],
         batch: 0,
+        check_only: false,
     };
     assert_eq!(
         authority
@@ -11035,6 +11112,7 @@ fn streamed_patches_keep_to_the_grant_from_their_begin_to_their_end() {
         block,
         files: paths.iter().map(|path| existing_read(path, len)).collect(),
         batch: 0,
+        check_only: false,
     };
     let proto::Response::ExistingHashes(existing) = execute_authorized(&authority, &mut ops, hash)
     else {
@@ -12114,6 +12192,7 @@ fn both_receivers_settle_each_file_of_an_in_place_batch_alike() {
                 .map(|name| existing_read(&target.join(name), new.len() as u64))
                 .collect(),
             batch: 0,
+            check_only: false,
         }) else {
             panic!("{case}: unexpected hash response");
         };
@@ -12327,6 +12406,7 @@ fn both_receivers_hold_leases_on_the_files_they_compared() {
                 .map(|name| existing_read(&target.join(name), new.len() as u64))
                 .collect(),
             batch,
+            check_only: false,
         };
         crate::fsops::with_coarse_change_times(|| {
             let proto::Response::ExistingHashes(hashed) = receiver.send(hash(&names, 1)) else {
