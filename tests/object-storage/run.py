@@ -55,6 +55,7 @@ def main():
                          'mv'],
               ['outage']]
     children = []
+    failed = []
     started = time.monotonic()
     next_progress = started + 10
     def interrupt(signum, frame):
@@ -76,9 +77,14 @@ def main():
                 for child, group, begin in children[:]:
                     status = child.poll()
                     if status is not None:
+                        # The other scripts still run, so one failure does not
+                        # hide another until the next run.
+                        name = Path(child.args[1]).stem
                         if status:
-                            raise subprocess.CalledProcessError(status, child.args)
-                        print(f'S3 {Path(child.args[1]).stem} passed in {time.monotonic() - begin:.2f}s', flush=True)
+                            failed.append(name)
+                            stop([(child, group, begin)])  # what it left running
+                        print(f'S3 {name} {"failed" if status else "passed"} '
+                              f'in {time.monotonic() - begin:.2f}s', flush=True)
                         children.remove((child, group, begin))
                     elif time.monotonic() - started >= timeout:
                         raise subprocess.TimeoutExpired(child.args, timeout)
@@ -92,6 +98,8 @@ def main():
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             stop(children)
+    if failed:
+        raise SystemExit(f'S3 checks failed: {", ".join(failed)}')
     print(f'S3 checks passed in {time.monotonic() - started:.2f}s', flush=True)
 
 

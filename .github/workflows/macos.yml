@@ -106,14 +106,18 @@ jobs:
           bash --version | head -1
           echo "TMPDIR=$TMPDIR"
       - run: rustup component add clippy
+        id: components
+      # Each later check runs even if an earlier one failed, so that one failure
+      # does not hide others until the next run.
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Native tests
         id: native-tests
+        if: ${{ !cancelled() && steps.components.outcome == 'success' }}
         run: cargo nextest run --locked --all-targets
       # These ignored tests need the runner's live network or root. Nightly and
       # manual suites run them; post-merge runs skip them.
       - name: Tests that need a live network or root
-        if: github.event_name != 'push'
+        if: ${{ !cancelled() && steps.components.outcome == 'success' && github.event_name != 'push' }}
         run: |
           set -euo pipefail
           cargo nextest run --locked -p syq-tune --lib --run-ignored only --no-tests fail -- \
@@ -135,13 +139,17 @@ jobs:
       # build` resolves dependency features without dev-dependencies and
       # would compile every dependency again.
       - name: Build the candidate syq executable
+        id: build
+        if: ${{ !cancelled() && steps.components.outcome == 'success' }}
         run: cargo test --locked --all-targets --no-run
       - name: Use Homebrew OpenSSL for Ed25519 signing
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
       - name: Test interactive benchmark with system Bash
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/tooling/test-try-benchmark.py
       - name: Release tooling suites
-        if: needs.scope.outputs.release_tooling == 'true'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.scope.outputs.release_tooling == 'true' }}
         env:
           # Test the candidate built above instead of building syq again.
           SYQ_RELEASE_TOOLS_SYQ: ${{ github.workspace }}/target/debug/syq
@@ -153,7 +161,7 @@ jobs:
           exit "$status"
       # Last, because it removes syq's own build output to rebuild it from the sdist.
       - name: Test and package Python SDK
-        if: needs.scope.outputs.sdk == 'true'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.scope.outputs.sdk == 'true' }}
         env:
           PYTHONPATH: sdk/python/src
           SYQ_CANDIDATE_EXECUTABLE: ${{ github.workspace }}/target/debug/syq

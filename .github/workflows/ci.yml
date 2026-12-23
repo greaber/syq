@@ -133,6 +133,7 @@ jobs:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-shellcheck-jq-python-nextest${{ needs.scope.outputs.tooling == 'true' && '-node' || '' }}-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
       - name: Install pinned development tools
+        id: tools
         if: >-
           needs.scope.outputs.native == 'true' ||
           needs.scope.outputs.tooling == 'true' ||
@@ -162,41 +163,25 @@ jobs:
           restore-keys: |
             cargo-ci-rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Install Rust check components
+        id: rust-components
         if: needs.scope.outputs.native == 'true'
         run: rustup component add rustfmt clippy
-      - name: Check dependency policy
-        if: >-
-          needs.scope.outputs.native == 'true' &&
-          needs.scope.outputs.full_suite == 'true'
-        env:
-          CARGO_DENY_VERSION: 0.20.2
-          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
-          directory="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
-          curl --fail --silent --show-error --location --proto '=https' \
-            --proto-redir '=https' --output "$archive" \
-            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$directory.tar.gz"
-          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$archive" | sha256sum --check -
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          test "$("$RUNNER_TEMP/$directory/cargo-deny" --version)" = \
-            "cargo-deny $CARGO_DENY_VERSION"
-          "$RUNNER_TEMP/$directory/cargo-deny" --locked check
       - name: Check Rust formatting
         if: needs.scope.outputs.native == 'true'
         run: cargo fmt --all -- --check
+      # The checks from here on run even if an earlier one failed, so that one
+      # failure does not hide others until the next run.
       - name: Lint every Rust target
-        if: needs.scope.outputs.native == 'true'
+        if: ${{ !cancelled() && steps.rust-components.outcome == 'success' }}
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       # Tests bind-mount directories in a user namespace of their own, which
       # Ubuntu's AppArmor policy otherwise denies.
       - name: Allow mounts in user namespaces
-        if: needs.scope.outputs.native == 'true'
+        if: ${{ !cancelled() && steps.rust-components.outcome == 'success' }}
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test native targets
         id: native-tests
-        if: needs.scope.outputs.native == 'true'
+        if: ${{ !cancelled() && steps.rust-components.outcome == 'success' }}
         env:
           INTEGRATION_TARGETS: ${{ needs.scope.outputs.integration_targets }}
           FULL_SUITE: ${{ needs.scope.outputs.full_suite }}
@@ -214,23 +199,28 @@ jobs:
           fi
       - name: Test executable mapping documentation
         if: >-
+          !cancelled() && steps.tools.outcome == 'success' &&
           needs.scope.outputs.mapping_docs == 'true' &&
           (needs.scope.outputs.native != 'true' ||
            needs.scope.outputs.full_suite != 'true')
         run: cargo nextest run --locked --test local _md_
       - name: Run cheap tooling checks
         if: >-
+          !cancelled() && steps.tools.outcome == 'success' &&
           needs.scope.outputs.quick_tooling == 'true' &&
           needs.scope.outputs.all_tooling != 'true'
         run: scripts/run-tooling-tests.py --quick
       - name: Test every repository tooling script
-        if: needs.scope.outputs.all_tooling == 'true'
+        if: >-
+          !cancelled() && steps.tools.outcome == 'success' &&
+          needs.scope.outputs.all_tooling == 'true'
         env:
           # test-cargo-package.py runs first and builds a syq to reuse.
           SYQ_RELEASE_TOOLS_SYQ: ${{ github.workspace }}/target/package-identity/debug/syq
         run: scripts/run-tooling-tests.py
       - name: Test the selected repository tooling groups
         if: >-
+          !cancelled() && steps.tools.outcome == 'success' &&
           needs.scope.outputs.all_tooling != 'true' &&
           needs.scope.outputs.tooling_checks != ''
         env:
@@ -244,18 +234,42 @@ jobs:
           scripts/run-tooling-tests.py --group "${groups[@]}"
       - name: Validate workflow syntax and script references
         if: >-
+          !cancelled() && steps.tools.outcome == 'success' &&
           contains(format(' {0} ', needs.scope.outputs.tooling_checks), ' workflows ')
         run: |
           scripts/check-workflows.py
           scripts/check-script-references.py
       - name: Lint tracked shell scripts
         if: >-
-          (needs.scope.outputs.tooling == 'true' &&
-           (needs.scope.outputs.quick_tooling != 'true' || needs.scope.outputs.all_tooling == 'true')) ||
-          needs.scope.outputs.shellcheck == 'true' ||
-          (needs.scope.outputs.native == 'true' &&
-           needs.scope.outputs.full_suite == 'true')
+          !cancelled() && steps.tools.outcome == 'success' &&
+          ((needs.scope.outputs.tooling == 'true' &&
+            (needs.scope.outputs.quick_tooling != 'true' || needs.scope.outputs.all_tooling == 'true')) ||
+           needs.scope.outputs.shellcheck == 'true' ||
+           (needs.scope.outputs.native == 'true' &&
+            needs.scope.outputs.full_suite == 'true'))
         run: git ls-files -z -- '*.sh' | xargs -0 shellcheck
+      # New advisories fail this without any change here, so it runs after the
+      # tests.
+      - name: Check dependency policy
+        if: >-
+          !cancelled() && steps.tools.outcome == 'success' &&
+          needs.scope.outputs.native == 'true' &&
+          needs.scope.outputs.full_suite == 'true'
+        env:
+          CARGO_DENY_VERSION: 0.20.2
+          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          directory="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl --fail --silent --show-error --location --proto '=https' \
+            --proto-redir '=https' --output "$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$directory.tar.gz"
+          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/$directory/cargo-deny" --version)" = \
+            "cargo-deny $CARGO_DENY_VERSION"
+          "$RUNNER_TEMP/$directory/cargo-deny" --locked check
       # Full-suite runs on master (nightly and manual) save the entry, so it
       # holds every target's dependencies. It is saved once the native tests
       # have run, even if a test or a later check failed.

@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -64,6 +65,25 @@ class ContainerTests(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, 'PID namespace')):
             test_s3.main()
         ps.assert_not_called()
+
+
+class FailureTests(unittest.TestCase):
+    def test_a_failed_script_does_not_stop_the_others(self):
+        with tempfile.TemporaryDirectory(prefix='syq-s3-runner-') as temporary:
+            directory = Path(temporary)
+            for script in Path(runner.__file__).parent.glob('*.py'):
+                (directory / script.name).write_text(
+                    'import pathlib, sys\n'
+                    'script = pathlib.Path(__file__)\n'
+                    'script.with_suffix(".ran").touch()\n'
+                    'sys.exit(script.stem in ("check", "fast"))\n')
+            with (mock.patch.object(runner, '__file__', str(directory / 'run.py')),
+                  mock.patch.object(sys, 'argv', ['run.py', 'syq']),
+                  self.assertRaisesRegex(SystemExit, 'failed: (check, fast|fast, check)$')):
+                runner.main()
+            # The last script of each group.
+            for name in ('fast', 'mv', 'outage'):
+                self.assertTrue((directory / f'{name}.ran').exists(), name)
 
 
 class CleanupTests(unittest.TestCase):
