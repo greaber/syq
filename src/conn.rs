@@ -582,7 +582,7 @@ struct QueuedScan {
     /// succeeded yet.
     registering: bool,
     /// Where to put the contents of its files that were asked for.
-    contents: Option<ListedContents>,
+    contents: Option<(u32, ListedContents)>,
 }
 
 impl From<ScanRoot> for QueuedScan {
@@ -2019,7 +2019,7 @@ impl Conn for RemoteConn {
             source: None,
             follow_root,
             registering: true,
-            contents: contents.map(|(_, contents)| contents),
+            contents,
         });
         self.deferred.scans_ignore = Default::default();
         #[cfg(debug_assertions)]
@@ -2198,11 +2198,18 @@ impl Conn for RemoteConn {
                 Response::ScanWarnAt(w) => warn(w),
                 Response::ScanContents(files) if contents.is_some() && !saw_root => {
                     let source = source.context("contents of an unregistered source")?;
+                    let (most, contents) = contents.take().unwrap();
+                    let bytes: usize = files.iter().map(|(_, block)| block.data.len()).sum();
+                    anyhow::ensure!(
+                        bytes <= most as usize,
+                        "{}: remote scan sent more contents than it was asked for",
+                        self.label
+                    );
                     let files: Vec<_> = files
                         .into_iter()
                         .map(|(path, block)| Ok((source.join(&path)?.relative().to_vec(), block)))
                         .collect::<Result<_>>()?;
-                    contents.take().unwrap().lock().unwrap().extend(files);
+                    contents.lock().unwrap().extend(files);
                 }
                 Response::ScanDone if saw_root => return Ok(ignored_count),
                 Response::ScanDone => bail!("{}: remote scan returned no root entry", self.label),

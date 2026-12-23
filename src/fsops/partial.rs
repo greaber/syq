@@ -2498,17 +2498,27 @@ impl FsOps {
     }
 
     /// The files among `listed`, which are entries of `source`, if there are
-    /// few and they take no more than `bytes` together. Those that cannot be
-    /// read are left out, and so are the last ones if reading takes long.
+    /// few and they take no more than `bytes` together with their attributes.
+    /// Those that cannot be read are left out, and so are the last ones if
+    /// reading takes long.
     pub(crate) fn read_listed(
         &mut self,
         source: &RegisteredPath,
         listed: &[Entry],
         bytes: u32,
     ) -> Result<Vec<(PathBytes, SmallBlock)>> {
+        let bytes = u64::from(bytes);
+        let attributes = |entry: &Entry| {
+            let attributes = entry.inode_metadata.as_ref();
+            attributes.map_or(0, |attributes| attributes.size_hint()) as u64
+        };
         let files = || listed.iter().filter(|entry| entry.kind == Kind::File);
-        let total = files().try_fold(0u64, |total, entry| total.checked_add(entry.size));
-        if total.is_none_or(|total| total > u64::from(bytes)) || files().count() > LISTED_FILES {
+        let total = files().try_fold(0u64, |total, entry| {
+            total
+                .checked_add(entry.size)?
+                .checked_add(attributes(entry))
+        });
+        if total.is_none_or(|total| total > bytes) || files().count() > LISTED_FILES {
             #[cfg(debug_assertions)]
             record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"))?;
             return Ok(Vec::new());
@@ -2518,7 +2528,8 @@ impl FsOps {
                 Ok(SmallRead {
                     path: entry.path.clone(),
                     source: Some(source.join(&entry.path)?),
-                    attempt: 0,
+                    // So that a request for the file opens it again.
+                    attempt: u32::MAX,
                     len: entry.size as u32,
                 })
             })
@@ -2527,14 +2538,27 @@ impl FsOps {
             return Ok(Vec::new());
         }
         self.small_read_limit = Some(LISTED_READING);
+        #[cfg(debug_assertions)]
+        if let Ok(milliseconds) = std::env::var("SYQ_TEST_LISTED_READING_MS") {
+            self.small_read_limit = Some(std::time::Duration::from_millis(milliseconds.parse()?));
+        }
         let blocks = self.read_small_sources(&reads, |_, _, data, hash| SmallBlock {
             source: None,
             data,
             hash,
         })?;
-        let files = reads.into_iter().zip(blocks);
-        let files: Vec<_> = files
+        // The attributes were read again.
+        let mut room = bytes;
+        let files: Vec<_> = reads
+            .into_iter()
+            .zip(blocks)
             .filter_map(|(read, block)| Some((read.path, block.ok()?)))
+            .take_while(|(_, block)| {
+                let attributes = block.source.as_ref().map_or(0, attributes);
+                let left = room.checked_sub(block.data.len() as u64 + attributes);
+                room = left.unwrap_or(0);
+                left.is_some()
+            })
             .collect();
         #[cfg(debug_assertions)]
         record_test_event(

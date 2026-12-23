@@ -14,45 +14,32 @@
 
 use super::*;
 use crate::conn::ListedContents;
-use std::path::Path;
 
 /// Whether the copy of `source` finds nothing at the local `dst` where it
-/// goes. This is only a guess, on which nothing but the contents that are
-/// asked for depends.
-pub(super) fn finds_nothing(placement: Placement, source: &Location, dst: &Location) -> bool {
-    let missing = |path: &Path| {
-        std::fs::symlink_metadata(path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    };
-    let dst = crate::fsops::resolve(&dst.path);
-    if missing(&dst) {
-        return true;
+/// goes, but does find what it has to. This is only a guess, on which nothing
+/// but the contents that are asked for depends.
+pub(super) fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> bool {
+    let policy = destination_operator_symlink_policy(args, true);
+    let empty = |path: &[u8]| crate::fsops::FsOps::operator_directory_empty(path, policy);
+    match empty(&dst.path) {
+        Ok(None) => args.native.target_existence != Existence::Existing,
+        Ok(Some(_)) if args.native.placement == Placement::As => false,
+        Ok(Some(empty)) if source.copies_contents() => empty,
+        Ok(Some(_)) => matches!(empty(&join(&dst.path, &source.basename())), Ok(None)),
+        Err(_) => false,
     }
-    if placement == Placement::As {
-        return false;
-    }
-    if source.copies_contents() {
-        return std::fs::read_dir(&dst).is_ok_and(|mut entries| entries.next().is_none());
-    }
-    missing(&dst.join(OsStr::from_bytes(&source.basename())))
 }
 
 /// Take the contents of these files that came with the listing, in their
-/// order. A file that is read again has changed since.
+/// order. A file that changed since is copied again in another way.
 pub(super) fn take(
     contents: &ListedContents,
     jobs: &[WorkerJob],
 ) -> Vec<Option<std::result::Result<SmallBlock, WireError>>> {
     let mut contents = contents.lock().unwrap();
-    if contents.is_empty() {
-        return Vec::new();
-    }
     let taken: Vec<_> = jobs
         .iter()
-        .map(|job| {
-            let block = contents.remove(job.source().relative())?;
-            (job.attempt == 0).then_some(Ok(block))
-        })
+        .map(|job| contents.remove(job.source().relative()).map(Ok))
         .collect();
     #[cfg(debug_assertions)]
     let _ = crate::fsops::record_test_event(

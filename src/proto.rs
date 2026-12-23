@@ -1896,7 +1896,7 @@ pub(crate) enum WireRequest<Data> {
         /// Its scan is empty.
         refuses_directory: bool,
         /// Also send the contents of the files (`ScanContents`) if together
-        /// they take no more bytes than this. A source that would take long
+        /// and with their attributes they take no more bytes than this. A source that would take long
         /// to read them sends some or none.
         contents: u32,
     },

@@ -2772,6 +2772,20 @@ impl FsOps {
         })
     }
 
+    /// Whether the operator's directory at `path` is empty. None if nothing is
+    /// there. An error for anything else, or if links on the way are refused.
+    pub(crate) fn operator_directory_empty(
+        path: &[u8],
+        symlink_policy: OperatorSymlinkPolicy,
+    ) -> Result<Option<bool>> {
+        let (selection, _) = select_operator_directory(path, true, symlink_policy)?;
+        if !selection.missing.is_empty() {
+            return Ok(None);
+        }
+        let empty = Self::selected_directory_empty(&selection.directory);
+        Ok(Some(empty.context("read the selected directory")?))
+    }
+
     /// Inspect emptiness through the retained directory itself. The result can
     /// become stale like every unlocked capacity preflight observation, but a
     /// namespace replacement cannot redirect the read outside the capability.

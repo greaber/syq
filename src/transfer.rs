@@ -4823,10 +4823,12 @@ fn run_transfer(
                     && !opts.existing
                     && !opts.hardlinks
                     && args.transfer.tuning_options.is_none()
-                    && early_contents::finds_nothing(args.native.placement, &srcs[0], dst))
+                    && early_contents::finds_nothing(&args, &srcs[0], dst))
                 .then(|| {
-                    let bytes = control_copy_bytes(true, tcp_ports.is_some()) as u32;
-                    (bytes, opts.listed_contents.clone())
+                    // Larger files are not copied in a batch.
+                    let bytes = control_copy_bytes(true, tcp_ports.is_some())
+                        .min(fast_file_size_limit(&opts, None));
+                    (bytes as u32, opts.listed_contents.clone())
                 });
                 src_ctl.scan_registered(
                     &srcs[0].path,

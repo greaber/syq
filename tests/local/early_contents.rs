@@ -25,13 +25,15 @@ fn pull(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_LISTED_CONTENTS", t.path("log"))
+        // However busy the machine is.
+        .env("SYQ_TEST_LISTED_READING_MS", "60000")
         .envs(env.iter().copied())
         .run()
         .unwrap()
 }
 
 /// How many files the source sent with the listing, if it was asked to, how
-/// many of these a worker had a use for, and how many it asked for.
+/// many of these a worker had a use for, and how many workers asked for.
 fn counts(t: &Tmp) -> (Option<usize>, usize, usize) {
     let log = fs::read_to_string(t.path("log")).unwrap_or_default();
     let (mut sent, mut used, mut asked) = (None, 0, 0);
@@ -82,13 +84,13 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
         (["--srcs-in", &src, "--into", "new"], (None, 0, 0)),
         (["--srcs-in", &src, "--into", "empty"], all),
         // With something else there, only the listing shows what is needed.
-        (["--srcs-in", &src, "--into", "other"], (None, 0, 0)),
+        (["--srcs-in", &src, "--into", "other"], (None, 0, 24)),
         ([&src, "--as", "renamed", "-q"], all),
         ([&src, "--into", "beside", "-q"], all),
         ([&file, "--as", "copy", "-q"], one),
         ([&file, "--into", "files", "-q"], one),
         ([&file, "--into", "files", "-q"], (None, 0, 0)),
-        (["--srcs-in", &src, "--into-new", "fresh"], (None, 0, 0)),
+        (["--srcs-in", &src, "--into-new", "fresh"], (None, 0, 24)),
     ] {
         let args: Vec<_> = from.iter().chain(&args).copied().collect();
         assert_output_ok(&pull(&t, &args, &[]));
@@ -103,6 +105,13 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     assert_output_ok(&pull(&t, &args, &[]));
     assert_eq!(counts(&t), all);
     assert_same(&t, "src", "synced");
+    // A worker takes no file larger than this in a batch.
+    write(&t.path("src/larger"), &prng(100_000, 1));
+    let args = ["-B", "64K", "--syq-no-tcp", &rsync, "blocks"];
+    assert_output_ok(&pull(&t, &[&["rsync", "-a"], &args[..]].concat(), &[]));
+    assert_eq!(counts(&t).0, Some(0));
+    assert_same(&t, "src", "blocks");
+    fs::remove_file(t.path("src/larger")).unwrap();
     // Data goes over TCP only if there is more of it.
     let direct = ["cp", "--from", "127.0.0.1", "--srcs-in", &src];
     let args = ["--into", "tcp", "--tcp-ports", EPHEMERAL_TCP_PORTS];
@@ -116,6 +125,63 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     .concat();
     assert_output_ok(&pull(&t, &args, &[]));
     assert_eq!(counts(&t), (None, 0, 0));
+    // Nothing is asked for if the destination will be refused.
+    fs::create_dir(t.path("empty-too")).unwrap();
+    std::os::unix::fs::symlink("empty-too", t.path("link")).unwrap();
+    for into in [["--into", "link"], ["--into-existing", "missing"]] {
+        let args = [&from[..], &["--srcs-in", &src], &into].concat();
+        assert!(!pull(&t, &args, &[]).status.success());
+        assert_eq!(counts(&t), (None, 0, 0), "{into:?}");
+    }
+    let args = [&from[..], &["--srcs-in", &src, "--into", "link"]].concat();
+    let args = [&args[..], &["--follow-dst"]].concat();
+    assert_output_ok(&pull(&t, &args, &[]));
+    assert_eq!(counts(&t), all);
+}
+
+/// Attributes count as well, which can be much larger than such files.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_with_large_attributes_do_not_come_with_their_listing() {
+    let t = Tmp::new();
+    for i in 0..120 {
+        let path = t.path(&format!("src/f{i}"));
+        write(&path, b"small");
+        inode_metadata::set_attr(&path, "user.large", &[b'x'; 3000]);
+    }
+    let src = t.s("src");
+    let args = ["cp", "--copy-metadata=xattrs", "--srcs-in", &src, "--from"];
+    // More fits when there is only this connection.
+    for (route, sent, asked) in [
+        (["host", "--no-tcp", "--quiet"], 120, 0),
+        (["127.0.0.1", "--tcp-ports", EPHEMERAL_TCP_PORTS], 0, 120),
+    ] {
+        let _ = fs::remove_dir_all(t.path("dst"));
+        let args = [&args[..], &route, &["--into", "dst"]].concat();
+        assert_output_ok(&pull(&t, &args, &[]));
+        assert_eq!(counts(&t), (Some(sent), sent, asked));
+        assert_same(&t, "src", "dst");
+    }
+}
+
+/// Several workers read slow storage faster than the source does here.
+#[test]
+fn a_source_that_reads_slowly_sends_some_files_with_their_listing() {
+    let t = Tmp::new();
+    for i in 0..20 {
+        write(&t.path(&format!("src/f{i}")), &prng(900 + i, i as u64));
+    }
+    let src = t.s("src");
+    let args = ["cp", "--from", "host", "--no-tcp", "--srcs-in", &src];
+    let slow = [
+        ("SYQ_TEST_LISTED_READING_MS", "35"),
+        ("SYQ_TEST_SMALL_READ_MS", "10"),
+    ];
+    assert_output_ok(&pull(&t, &[&args[..], &["--into", "dst"]].concat(), &slow));
+    let (sent, used, asked) = counts(&t);
+    assert!((1..=4).contains(&sent.unwrap()), "{sent:?}");
+    assert_eq!((sent, used + asked), (Some(used), 20));
+    assert_same(&t, "src", "dst");
 }
 
 #[test]
@@ -132,7 +198,7 @@ fn a_larger_new_destination_asks_for_its_files() {
         let (src, dst) = (t.s(name), t.s(&format!("dst-{name}")));
         let args = ["cp", "--from", "host", "--no-tcp", "--srcs-in", &src];
         assert_output_ok(&pull(&t, &[&args[..], &["--into", &dst]].concat(), &[]));
-        assert_eq!(counts(&t), (Some(0), 0, 0), "{files}");
+        assert_eq!(counts(&t), (Some(0), 0, files), "{name}");
         assert_same(&t, name, &format!("dst-{name}"));
     }
 }
@@ -181,4 +247,7 @@ fn a_file_that_does_not_come_with_its_listing_is_requested() {
     assert!(errors.contains("f2"), "{errors}");
     assert_eq!(counts(&t), (Some(4), 4, 1));
     assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 4);
+    for name in ["f0", "f1", "f3", "f4"] {
+        assert_same(&t, &format!("src/{name}"), &format!("dst/{name}"));
+    }
 }
