@@ -2452,92 +2452,103 @@ fn mv_keeps_its_own_destination_on_a_server_after_changing_it() {
 #[cfg(debug_assertions)]
 #[test]
 fn mv_keeps_a_changing_file_only_if_a_server_shows_it_as_its_own_destination() {
-    let start = |mut command: Command, ready: &Path| {
+    // Each of `holds` waits at a hook, with files for its two marks.
+    let start = |mut command: Command, holds: &[(&str, &str, &(PathBuf, PathBuf))]| {
+        for (ready, go_on, marks) in holds {
+            command.env(ready, &marks.0).env(go_on, &marks.1);
+        }
         let piped = command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = piped.spawn().unwrap();
-        wait_for_confinement_marker(&mut child, ready, "the file to be found");
+        wait_for_confinement_marker(&mut child, &holds[0].2 .0, "the file to be found");
         child
     };
     let add = |path: &Path| {
         let mut file = fs::File::options().append(true).open(path).unwrap();
         file.write_all(b" and more").unwrap();
     };
-    let t = Tmp::new();
-    write(&t.path("tree/file"), b"file");
-    fs::create_dir_all(t.path("second/later")).unwrap();
-    let (ready, go_on, tree) = (t.path("ready"), t.path("go-on"), t.s("tree"));
-    let args = ["mv", "tree/file", "--src-dir", "second", "--to", "fake"];
-    let mut command = remote_verb(&t, &[&args[..], &["--into", &tree]].concat());
-    // The scan has found the file, but the server has not looked for it.
-    command
-        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
-        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &ready)
-        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &go_on);
-    let child = start(command, &ready);
-    add(&t.path("tree/file"));
-    release_confinement_barrier(&go_on);
-    let output = child.wait_with_output().unwrap();
-    let said = stderr_of(&output);
-    assert!(said.contains("changed during transfer, retrying"), "{said}");
-    assert!(
-        said.contains("file: it looks like its own destination"),
-        "{said}"
-    );
-    assert_eq!(read(&t.path("tree/file")), b"file and more", "{said}");
-    assert!(t.path("tree/second/later").is_dir(), "{said}");
-    assert!(!t.path("second").exists(), "{said}");
+    let retried = "changed during transfer, retrying";
+    let scan = "SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE";
+    let scan_on = "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE";
+    let look = "SYQ_TEST_SECOND_LOOK_READY_FILE";
+    let look_on = "SYQ_TEST_SECOND_LOOK_CONTINUE_FILE";
+    for (again, links) in [(false, false), (true, false), (false, true)] {
+        let t = Tmp::new();
+        write(&t.path("tree/file"), b"file");
+        fs::create_dir_all(t.path("second/later")).unwrap();
+        let mut args = vec!["mv", "tree/file"];
+        let mut names = vec!["tree/file"];
+        if links {
+            // The names of a file that has several go the same way.
+            names.extend(["tree/b", "tree/c"]);
+            for name in &names[1..] {
+                fs::hard_link(t.path("tree/file"), t.path(name)).unwrap();
+            }
+            args.extend(["tree/b", "tree/c", "--copy-metadata=hardlinks"]);
+        }
+        let tree = t.s("tree");
+        args.extend(["--src-dir", "second", "--to", "fake", "--into", &tree]);
+        let first = (t.path("scan-ready"), t.path("scan-go-on"));
+        let last = (t.path("look-ready"), t.path("look-go-on"));
+        let mut command = remote_verb(&t, &args);
+        // The scan has found the file, but the server has not looked for it.
+        command.env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later");
+        let holds = [(scan, scan_on, &first), (look, look_on, &last)];
+        let mut child = start(command, &holds);
+        add(&t.path("tree/file"));
+        release_confinement_barrier(&first.1);
+        // At the end, the server has looked at the file again, and this side has not.
+        wait_for_confinement_marker(&mut child, &last.0, "the second look");
+        if again {
+            add(&t.path("tree/file"));
+        }
+        release_confinement_barrier(&last.1);
+        let output = child.wait_with_output().unwrap();
+        let said = format!("{args:?} {again}: {}", stderr_of(&output));
+        assert!(said.contains(retried), "{said}");
+        let keeps = said.contains("tree/file: it looks like its own destination");
+        assert_eq!(keeps, !again, "{said}");
+        let more = if again { " and more" } else { "" };
+        for name in names {
+            let expected = format!("file and more{more}");
+            assert_eq!(read(&t.path(name)), expected.as_bytes(), "{name}: {said}");
+        }
+        assert!(t.path("tree/second/later").is_dir(), "{said}");
+        assert!(!t.path("second").exists(), "{said}");
+    }
 
-    // All the names of a file with several.
-    fs::create_dir_all(t.path("second/later")).unwrap();
-    for name in ["tree/b", "tree/c"] {
-        fs::hard_link(t.path("tree/file"), t.path(name)).unwrap();
-    }
-    for path in [&ready, &go_on] {
-        fs::remove_file(path).unwrap();
-    }
-    let args = [
-        "mv",
-        "--copy-metadata=hardlinks",
-        "tree/file",
-        "tree/b",
-        "tree/c",
-    ];
-    let ends = ["--src-dir", "second", "--to", "fake", "--into", &tree];
-    let mut command = remote_verb(&t, &[&args[..], &ends].concat());
-    command
-        .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "later")
-        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", &ready)
-        .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE", &go_on);
-    let child = start(command, &ready);
-    add(&t.path("tree/file"));
-    release_confinement_barrier(&go_on);
-    let output = child.wait_with_output().unwrap();
-    let said = stderr_of(&output);
-    for name in ["tree/file", "tree/b", "tree/c"] {
-        assert_eq!(
-            read(&t.path(name)),
-            b"file and more and more",
-            "{name}: {said}"
+    // One that is not goes. If it is gone by then, the others still go.
+    let recheck = "SYQ_TEST_SOURCE_RECHECK_READY_FILE";
+    let recheck_on = "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE";
+    let end = "SYQ_TEST_FINALIZATION_READY_FILE";
+    let end_on = "SYQ_TEST_FINALIZATION_CONTINUE_FILE";
+    for gone in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("file"), b"file");
+        write(&t.path("other"), b"other");
+        write(&t.path("dest/file"), b"an older one");
+        let first = (t.path("recheck-ready"), t.path("recheck-go-on"));
+        let last = (t.path("end-ready"), t.path("end-go-on"));
+        let args = ["mv", "--in-place=update", "file", "other", "--into", "dest"];
+        let holds = [(recheck, recheck_on, &first), (end, end_on, &last)];
+        let mut child = start(verb(&t, &args), &holds);
+        add(&t.path("file"));
+        release_confinement_barrier(&first.1);
+        wait_for_confinement_marker(&mut child, &last.0, "end of the copy");
+        if gone {
+            fs::remove_file(t.path("file")).unwrap();
+        }
+        release_confinement_barrier(&last.1);
+        let output = child.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        let said = format!("{gone}: {}", stderr_of(&output));
+        assert!(said.contains(retried), "{said}");
+        assert_eq!(read(&t.path("dest/file")), b"file and more", "{said}");
+        assert_eq!(read(&t.path("dest/other")), b"other", "{said}");
+        assert!(
+            !t.path("file").exists() && !t.path("other").exists(),
+            "{said}"
         );
     }
-
-    let t = Tmp::new();
-    write(&t.path("file"), b"file");
-    write(&t.path("dest/file"), b"an older one");
-    let (ready, go_on) = (t.path("ready"), t.path("go-on"));
-    let mut command = verb(&t, &["mv", "--in-place=update", "file", "--into", "dest"]);
-    command
-        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
-        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on);
-    let child = start(command, &ready);
-    add(&t.path("file"));
-    release_confinement_barrier(&go_on);
-    let output = child.wait_with_output().unwrap();
-    assert_output_ok(&output);
-    let said = stderr_of(&output);
-    assert!(said.contains("changed during transfer, retrying"), "{said}");
-    assert_eq!(read(&t.path("dest/file")), b"file and more", "{said}");
-    assert!(!t.path("file").exists(), "{said}");
 }
 
 /// A source whose path goes through a symlink that is itself renamed is not
