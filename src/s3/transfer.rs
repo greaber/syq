@@ -4163,10 +4163,24 @@ impl Engine {
             let admitted = crate::fsops::SeedAccess::new(&file).admits(&donor);
             (old, admitted.then_some(donor))
         });
-        if let Some((old, None)) = &donor {
-            state.save(&record)?;
-            remove_partial(root, old)?;
-        }
+        // Once the record names the new partial, the earlier one can go. If the
+        // cache cannot be written, the record still names the earlier one, which
+        // then stays for a rerun until the file is published.
+        let mut earlier = None;
+        let mut replace = |record: &DownloadState, old: DownloadState| -> Result<()> {
+            if state.save(record)? {
+                return remove_partial(root, &old);
+            }
+            earlier = Some(old);
+            Ok(())
+        };
+        let donor = match donor {
+            Some((old, None)) => {
+                replace(&record, old)?;
+                None
+            }
+            donor => donor,
+        };
         if let Some((old, Some(donor))) = donor {
             let size = object.size;
             let part_size = old.part_size;
@@ -4203,8 +4217,8 @@ impl Engine {
                     )));
                 }
                 // Any other failure gives that progress up, rather than
-                // meeting it again on every retry: the earlier partial is
-                // removed, and the object downloaded afresh.
+                // meeting it again on every retry: the object is downloaded
+                // afresh, and its record replaces that of the earlier partial.
                 Err(error) => {
                     self.progress.warning(&format!(
                         "{}: cannot reuse what an earlier download left ({error:#}); downloading it again",
@@ -4221,15 +4235,14 @@ impl Engine {
                 record.parts.insert(index, hash);
                 seeded.insert(index);
             }
-            state.save(&record)?;
-            remove_partial(root, &old)?;
+            replace(&record, old)?;
         }
         let cleanup = PartialCleanup::new(
             root,
             RelativePath::new(record.partial.as_bytes())?,
             (record.dev, record.ino),
         );
-        if state.has_record() {
+        if state.has_record() && earlier.is_none() {
             cleanup.disarm();
         }
         let range_algorithm = record.hash_algorithm;
@@ -4245,7 +4258,7 @@ impl Engine {
         let record = Arc::new(Mutex::new(record));
         // The partial file stays only with a record that names it.
         let keep = |record: &DownloadState| {
-            if state.is_put_off() && state.save(record).is_ok() && state.has_record() {
+            if state.is_put_off() && state.save(record).is_ok_and(|saved| saved) {
                 cleanup.disarm();
             }
         };
@@ -4254,13 +4267,23 @@ impl Engine {
         let abandon = |record: &DownloadState| {
             if !record.parts.is_empty() {
                 keep(record);
-            } else if remove_partial(root, record).is_ok() {
+            } else if remove_partial(root, record).is_ok() && earlier.is_none() {
                 let _ = state.clear();
             }
         };
+        let size = object.size;
+        let explain = |error: anyhow::Error| match &earlier {
+            Some(old) if out_of_space(&error) => error.context(format!(
+                "while the S3 recovery cache cannot be written, resuming needs room \
+                 for {} beside {} in the destination; free that much space, or \
+                 remove that file to start over",
+                crate::progress::human(size),
+                old.partial,
+            )),
+            _ => error,
+        };
         let file = Arc::new(file);
         let allocation = file.clone();
-        let size = object.size;
         let allocated =
             tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))
                 .await
@@ -4268,7 +4291,7 @@ impl Engine {
                 .and_then(|allocated| allocated);
         if let Err(error) = allocated {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(explain(error));
         }
         let digests = self.download_digests(&metadata, expected_hash);
         let stream_blake3 = !reused_partial
@@ -4484,10 +4507,18 @@ impl Engine {
         };
         if let Err(error) = published {
             abandon(&*record.lock().await);
-            return Err(error);
+            return Err(explain(error));
         }
         cleanup.disarm();
-        state.clear()?;
+        // The object is there, even if the earlier partial cannot be removed.
+        // That then keeps its record.
+        match earlier.map_or(Ok(()), |old| remove_partial(root, &old)) {
+            Ok(()) => state.clear()?,
+            Err(error) => self.progress.warning(&format!(
+                "{}: cannot remove the partial an earlier download left ({error:#})",
+                job.path
+            )),
+        }
         Ok(downloaded(object.size))
     }
     fn download_writer(

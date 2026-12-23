@@ -25,7 +25,7 @@ const QUEUE_BYTES: usize = 1024 * 1024;
 enum Message {
     Write(bytes::Bytes, u64),
     WriteBatch(Vec<bytes::Bytes>, u64),
-    Barrier(oneshot::Sender<Result<(), String>>),
+    Barrier(oneshot::Sender<std::io::Result<()>>),
 }
 #[derive(Clone)]
 pub(super) struct Writer {
@@ -132,7 +132,7 @@ impl Writer {
             // ranges send larger batches. Chunks can share SDK allocations.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
             tokio::spawn(async move {
-                let mut error = None;
+                let mut error = None::<std::io::Error>;
                 while let Some(message) = recv.recv().await {
                     let file = file.clone();
                     #[cfg(target_os = "linux")]
@@ -147,7 +147,7 @@ impl Writer {
                                     let started = super::diagnostics::start();
                                     let length = bytes.len() as u64;
                                     if let Err(e) = file.write_all_at(&bytes, offset) {
-                                        error = Some(e.to_string());
+                                        error = Some(e);
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
                                     #[cfg(target_os = "linux")]
@@ -160,7 +160,7 @@ impl Writer {
                                     let started = super::diagnostics::start();
                                     let length = bytes.iter().map(|b| b.len() as u64).sum();
                                     if let Err(e) = write_batch(&file, &bytes, offset) {
-                                        error = Some(e.to_string());
+                                        error = Some(e);
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
                                     #[cfg(target_os = "linux")]
@@ -171,7 +171,8 @@ impl Writer {
                                 }
                                 Message::Write(_, _) | Message::WriteBatch(_, _) => {}
                                 Message::Barrier(reply) => {
-                                    let _ = reply.send(error.clone().map_or(Ok(()), Err));
+                                    let failed = error.as_ref().map(same_error);
+                                    let _ = reply.send(failed.map_or(Ok(()), Err));
                                 }
                             }
                             next = recv.try_recv().ok();
@@ -235,9 +236,7 @@ impl Writer {
             send.send(Message::Barrier(reply))
                 .await
                 .context("S3 destination writer stopped")?;
-            done.await
-                .context("S3 destination writer failed")?
-                .map_err(anyhow::Error::msg)?;
+            done.await.context("S3 destination writer failed")??;
         }
         Ok(())
     }
@@ -802,6 +801,14 @@ pub(super) fn write_chunks(file: &File, chunks: &[bytes::Bytes]) -> std::io::Res
         offset += len;
     }
     Ok(())
+}
+
+/// `error` once more: each part that was to be written has to fail with it.
+fn same_error(error: &std::io::Error) -> std::io::Error {
+    match error.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::new(error.kind(), error.to_string()),
+    }
 }
 
 // Each batch contains at most 16 slices, the POSIX minimum IOV_MAX.
@@ -1676,7 +1683,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            assert!(writer.finish().await.is_err());
+            // The file is not open for writing, and the error still says so.
+            let error = writer.finish().await.unwrap_err();
+            let error = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(error.raw_os_error(), Some(libc::EBADF));
             // Failure stays sticky after a barrier and another drain of the queue.
             writer
                 .write(bytes::Bytes::from_static(b"later"), 0)

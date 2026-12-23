@@ -191,3 +191,42 @@ async fn a_connection_that_closes_without_an_answer_may_be_replaced() {
         "{error:?}"
     );
 }
+
+/// Where memory is short, the kernel keeps little of an upload that it cannot
+/// send yet. Connections are otherwise left as they are.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn connections_keep_little_unsent_only_where_memory_is_short() {
+    use std::os::fd::AsRawFd;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: http::Uri = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mut kept = Vec::new();
+    for short_of_memory in [false, true] {
+        let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
+        tcp.enforce_http(false);
+        let connector = HttpsConnector::from((tcp, crate::tls::client_config()));
+        let mut connect = Connect {
+            connector,
+            short_of_memory,
+        };
+        let MaybeHttpsStream::Http(stream) = connect.call(uri.clone()).await.unwrap() else {
+            panic!("a plain address got TLS");
+        };
+        let (mut unsent, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
+        let status = unsafe {
+            libc::getsockopt(
+                stream.inner().as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                std::ptr::from_mut(&mut unsent).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(status, 0);
+        kept.push(unsent);
+    }
+    assert_eq!(kept[1], 1 << 20);
+    assert_ne!(kept[0], kept[1]);
+}
