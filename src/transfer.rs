@@ -2334,7 +2334,7 @@ fn attempt_small_copy(
         }
         other => bail!("unexpected response {other:?}"),
     };
-    // Whether that was file work or still planning shows only now.
+    // Whether that was file work as well as planning shows only now.
     let any_needed = results.iter().any(|result| {
         !matches!(
             result.disposition,
@@ -5049,23 +5049,19 @@ fn run_transfer(
         }
         // Once a directory that must be new exists, the same command fails.
         // So confirm the source before creating it, unless that waits for
-        // the scan anyway.
+        // the scan anyway. A source directory is held open, so nothing can
+        // take its place.
+        let roots = source_roots.get().expect("source roots registered");
         if args.native.placement == Placement::Into
             && args.native.target_existence == Existence::New
             && !defer_destination_mutations
+            && roots.iter().any(|root| root.expected_leaf.is_some())
         {
-            stat_registered_sources(
-                &mut *src_ctl,
-                srcs,
-                source_roots.get().expect("source roots registered"),
-                &args,
-                |source, entry| {
-                    entry?.with_context(|| {
-                        format!("source {} does not exist", display(&source.path))
-                    })?;
-                    Ok(())
-                },
-            )?;
+            stat_registered_sources(&mut *src_ctl, srcs, roots, &args, |source, entry| {
+                entry?
+                    .with_context(|| format!("source {} does not exist", display(&source.path)))?;
+                Ok(())
+            })?;
         }
     }
     hold_after_target_precondition_for_test(&args)?;
