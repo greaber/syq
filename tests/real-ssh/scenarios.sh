@@ -415,6 +415,29 @@ syq rsync -a --no-progress --syq-no-tcp \
     destination:/tmp/syq-real-ssh/ordinary-push/ /tmp/syq-ordinary-pull/
 cmp /tmp/syq-ordinary-source/sub/file /tmp/syq-ordinary-pull/sub/file
 
+printf 'case: commands in a loop share one login\n'
+# On the server, the client's port tells logins apart.
+ssh destination 'cat > /tmp/syq-real-ssh/login-helper; chmod 0700 /tmp/syq-real-ssh/login-helper' <<'EOF'
+#!/bin/sh
+printf '%s\n' "$SSH_CONNECTION" >> /tmp/syq-real-ssh/logins.log
+exec /usr/local/bin/syq "$@"
+EOF
+for copy in 1 2 3; do
+    # syq leaves the lab's own ssh, a script, to itself.
+    syq cp --no-tcp --rsh /usr/bin/ssh --syq-path /tmp/syq-real-ssh/login-helper \
+        /tmp/dev-helper-upload.txt --to destination --as "/tmp/syq-real-ssh/loop-$copy"
+    # shellcheck disable=SC2029
+    ssh destination "cmp /tmp/dev-helper-upload.txt /tmp/syq-real-ssh/loop-$copy"
+done
+logins=$(ssh destination 'sort -u /tmp/syq-real-ssh/logins.log | wc -l' | tr -d '[:space:]')
+# With one session for each login, a command that starts before the last one's
+# session has ended needs a login of its own.
+if [ "$logins" -ne 1 ] && [ "${SYQ_REAL_SSH_PROFILE:-default}" != max-sessions-1 ]; then
+    echo "three copies in a loop: expected 1 login, observed $logins" >&2
+    ssh destination 'cat /tmp/syq-real-ssh/logins.log' >&2
+    exit 1
+fi
+
 printf 'case: enrollment and restricted copies with OpenSSH 8.8\n'
 python3 /usr/local/libexec/syq-test-receiver-old-openssh.py
 

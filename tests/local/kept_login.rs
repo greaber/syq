@@ -1,0 +1,303 @@
+//! A login that goes on to the next command (`src/conn/kept_login.rs`).
+use super::*;
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
+
+/// Stands in for OpenSSH: prints a configuration for `-G`, stays in the
+/// background after a login with `ControlPersist`, and logs what each ssh
+/// does. A control connection gets a byte for a session, unless the file
+/// `answers` says otherwise. The remote command runs here.
+const SSH: &str = r#"#!/usr/bin/env python3
+import os, socket, subprocess, sys, time
+arguments = sys.argv[1:]
+options, words, control = {}, [], None
+rest = iter(arguments)
+for argument in rest:
+    if argument == '-o':
+        name, value = next(rest).split('=', 1)
+        options.setdefault(name, value)
+    elif argument == '-S':
+        control = next(rest)
+    elif argument in ('-O', '-i', '-F'):
+        words += [argument, next(rest)]
+    elif argument == '--':
+        break
+    else:
+        words.append(argument)
+root = os.environ['FAKE_ROOT']
+if '-G' in words:
+    print('proxycommand', options.get('ProxyCommand', 'none'))
+    print('proxyusefdpass', options.get('ProxyUseFdpass', 'no'))
+    print('controlpath', control)
+    print('controlmaster', 'true' if options.get('ControlMaster') == 'yes' else 'false')
+    print(open(root + '/config').read())
+    for at, word in enumerate(words):
+        if word == '-i':
+            print('identityfile', words[at + 1])
+    sys.exit()
+
+def log(*line):
+    print(*line, file=open(root + '/ssh.log', 'a'), flush=True)
+
+def ask(request):
+    try:
+        connection = socket.socket(socket.AF_UNIX)
+        connection.connect(control)
+        connection.sendall(request)
+        return connection.recv(1)
+    except OSError:
+        return b''
+
+if '-O' in words:
+    log('exit')
+    ask(b'exit')
+    sys.exit()
+forwards = options.get('ClearAllForwardings') != 'yes'
+master = options.get('ControlMaster')
+if master == 'no' and options.get('ProxyCommand') == 'false':
+    joined = ask(b'session') == b'y'
+    log('joins' if joined else 'cannot join', '-A' * ('-A' in words) + ' forwards' * forwards)
+    if not joined:
+        sys.exit(255)
+elif master == 'yes':
+    if 'ProxyCommand' in options:
+        ours, theirs = socket.socketpair()
+        subprocess.Popen(['/bin/sh', '-c', 'exec ' + options['ProxyCommand']], stdin=theirs, stdout=theirs)
+        theirs.close()
+        assert socket.recv_fds(ours, 1, 1)[1]
+    persist = options['ControlPersist']
+    log('logs in', persist, os.getcwd() if persist != 'no' else '', 'forwards' * forwards)
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(control)
+    listener.listen()
+    if persist != 'no' and os.fork() == 0:
+        os.setsid()
+        null = os.open('/dev/null', os.O_RDWR)
+        for descriptor in range(3):
+            os.dup2(null, descriptor)
+        listener.settimeout(int(persist))
+        silent = []
+        while True:
+            try:
+                connection = listener.accept()[0]
+            except TimeoutError:
+                os._exit(0)
+            request = connection.recv(16)
+            if request == b'exit':
+                os._exit(0)
+            try:
+                answer = open(root + '/answers').read()
+            except FileNotFoundError:
+                answer = 'y'
+            if answer == 'never':
+                silent.append(connection)
+                listener.settimeout(None)
+            elif request and answer:
+                connection.sendall(answer.encode())
+else:
+    log('another login')
+os.execv('/bin/sh', ['/bin/sh', '-c', arguments[-1]])
+"#;
+
+struct Server {
+    t: Tmp,
+    _listener: TcpListener,
+}
+
+impl Server {
+    fn new() -> Self {
+        let t = Tmp::new();
+        executable(&t.path("bin/ssh"), SSH.as_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Self {
+            t,
+            _listener: listener,
+        };
+        server.configure("");
+        server
+    }
+
+    fn configure(&self, line: &str) {
+        let config = format!(
+            "hostname 127.0.0.1
+port {}
+addressfamily any
+canonicalizehostname false
+checkhostip no
+nohostauthenticationforlocalhost no
+permitlocalcommand no
+stricthostkeychecking accept-new
+tcpkeepalive true
+connectionattempts 1
+connecttimeout none
+{line}",
+            self._listener.local_addr().unwrap().port()
+        );
+        write(&self.t.path("config"), config.as_bytes());
+    }
+
+    fn syq(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(arguments)
+            .env("PATH", format!("{}:/usr/bin:/bin", self.t.s("bin")))
+            .env("HOME", self.t.path(""))
+            .env("XDG_CONFIG_HOME", self.t.path("config-home"))
+            .env("TMPDIR", self.t.runtime())
+            .env("XDG_RUNTIME_DIR", self.t.path("missing"))
+            .env("FAKE_ROOT", self.t.path(""))
+            .env("SYQ_NO_UPDATE_CHECK", "1")
+            .env("SYQ_TEST_SSH_SCRIPT", "1")
+            .env_remove("SSH_AUTH_SOCK")
+            .current_dir(self.t.path(""));
+        command
+    }
+
+    /// One command, copying one file, and what each ssh did for it.
+    fn copy(&self, set: impl FnOnce(&mut Command)) -> Vec<String> {
+        fs::create_dir_all(self.t.runtime()).unwrap();
+        write(&self.t.path("source"), b"payload");
+        let _ = fs::remove_file(self.t.path("copy"));
+        let mut command = self.syq(&["cp", "--no-tcp"]);
+        command
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .arg(self.t.path("source"))
+            .args(["--to", "server", "--as"])
+            .arg(self.t.path("copy"));
+        set(&mut command);
+        let output = command.capture_output().unwrap();
+        assert_output_ok(&output);
+        assert_eq!(fs::read(self.t.path("copy")).unwrap(), b"payload");
+        let log = self.t.path("ssh.log");
+        let lines = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(log);
+        lines.lines().map(|line| line.trim().to_owned()).collect()
+    }
+
+    fn rsh(&self, command: &str) -> Vec<String> {
+        self.copy(|syq| {
+            syq.args(["--rsh", command]);
+        })
+    }
+}
+
+const KEPT: &str = "logs in 5 /";
+const OWN: &str = "logs in no  forwards";
+
+#[test]
+fn commands_in_a_loop_share_one_login() {
+    let server = Server::new();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    for _ in 0..3 {
+        assert_eq!(server.copy(|_| ()), ["joins"]);
+    }
+    // Only the login itself is left, and no command's directory. macOS keeps
+    // them in `/tmp`, with those of other commands.
+    if cfg!(target_os = "linux") {
+        let left = private_temporary_leftovers(&server.t.runtime());
+        let logins = directory(&server).join("logins");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(logins.ends_with(&left[0]), "{left:?}");
+        assert_eq!(fs::read_dir(logins).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn a_command_with_other_settings_logs_in_itself() {
+    let server = Server::new();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    // Agent forwarding is a setting like any other.
+    assert_eq!(server.rsh("ssh -A"), ["logs in 5 /"]);
+    assert_eq!(server.rsh("ssh -A"), ["joins -A"]);
+    assert_eq!(server.rsh("ssh"), ["joins"]);
+    let agent = |path: &str| {
+        let path = server.t.path(path);
+        server.copy(|syq| {
+            syq.env("SSH_AUTH_SOCK", path);
+        })
+    };
+    write(&server.t.path("agent1"), b"");
+    write(&server.t.path("agent2"), b"");
+    assert_eq!(agent("agent1"), [KEPT]);
+    assert_eq!(agent("agent2"), [KEPT]);
+    assert_eq!(agent("agent1"), ["joins"]);
+    server.configure("user bob");
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+}
+
+/// Its output or its port forwards would go on after the command, or it
+/// depends on more than `ssh -G` says.
+#[test]
+fn some_logins_end_with_their_command() {
+    let server = Server::new();
+    for _ in 0..2 {
+        assert_eq!(server.rsh("ssh -v"), [OWN]);
+        let debug = server.copy(|syq| {
+            syq.env("SYQ_DEBUG", "1");
+        });
+        assert_eq!(debug, [OWN]);
+    }
+    for line in ["proxyjump bastion", "identityfile key"] {
+        server.configure(line);
+        for _ in 0..2 {
+            assert_eq!(server.copy(|_| ()), ["logs in no"], "{line}");
+        }
+    }
+}
+
+/// The login does not run in the current directory.
+#[test]
+fn an_option_that_names_a_file_here_names_it_everywhere() {
+    let server = Server::new();
+    assert_eq!(server.rsh("ssh -i key"), [KEPT]);
+    let key = server.t.s("key");
+    assert_eq!(server.rsh(&format!("ssh -i {key}")), ["joins"]);
+    fs::create_dir(server.t.path("there")).unwrap();
+    let there = server.copy(|syq| {
+        syq.args(["--rsh", "ssh -i key"])
+            .current_dir(server.t.path("there"));
+    });
+    assert_eq!(there, [KEPT]);
+}
+
+#[test]
+fn a_command_that_cannot_use_the_login_makes_its_own() {
+    let server = Server::new();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    write(&server.t.path("answers"), b"");
+    assert_eq!(server.copy(|_| ()), ["cannot join", KEPT]);
+    fs::remove_file(server.t.path("answers")).unwrap();
+    assert_eq!(server.copy(|_| ()), ["joins"]);
+
+    // The network has changed since, for instance.
+    write(&server.t.path("answers"), b"never");
+    let started = Instant::now();
+    assert_eq!(server.copy(|_| ()), ["exit", "cannot join", KEPT]);
+    assert!(started.elapsed() >= Duration::from_secs(10));
+}
+
+#[test]
+fn a_login_nobody_uses_ends_by_itself() {
+    let server = Server::new();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    std::thread::sleep(Duration::from_millis(5500));
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+}
+
+/// Where commands' own logins are, except on macOS.
+fn directory(server: &Server) -> PathBuf {
+    let user = unsafe { libc::geteuid() };
+    server.t.runtime().join(format!("syq-persist-{user}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_that_cannot_hold_logins_does_not_stop_a_copy() {
+    let server = Server::new();
+    fs::create_dir_all(server.t.runtime()).unwrap();
+    // As if another user had made it first.
+    write(&directory(&server), b"");
+    for _ in 0..2 {
+        assert_eq!(server.copy(|_| ()), [OWN]);
+    }
+}

@@ -434,10 +434,9 @@ fn an_interrupted_copy_over_ssh_removes_its_connection_directory() {
             .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &staged)
             .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", t.path("never"));
         let connections = || -> Vec<String> {
-            fs::read_dir(&tmp)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("syq-ssh-"))
+            private_temporary_leftovers(&tmp)
+                .into_iter()
+                .filter(|name| name.contains("syq-ssh-"))
                 .collect()
         };
         let mut child = start_job(&mut command);

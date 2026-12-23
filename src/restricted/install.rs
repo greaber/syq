@@ -176,11 +176,12 @@ pub(super) enum ControlPaths<'a> {
 /// What each entry of `server_receiving_state` holds. Records of earlier
 /// enrollments hold fewer entries; later builds may add more, which this
 /// build protects with the generic label.
-const RECEIVING_STATE_LABELS: [&str; 5] = [
+const RECEIVING_STATE_LABELS: [&str; 6] = [
     "receiver identity directory",
     "receiving configuration directory",
     "persistence runtime directory",
     "socket directory of running copies",
+    "SSH connection directory",
     "socket directory of running copies",
 ];
 
@@ -189,7 +190,8 @@ const RECEIVING_STATE_LABELS: [&str; 5] = [
 /// configuration's directory, the persistence runtime directory, and where
 /// the sockets of the account's running copies can be
 /// (`private_broker::account_directories`): in the temporary directory,
-/// then in the runtime directory when one is set. Without `TMPDIR`, macOS
+/// then in the runtime directory when one is set. In between are the logins of
+/// the account's own commands. Without `TMPDIR`, macOS
 /// uses a temporary directory of the user's own that the login does not
 /// report; `/tmp` stands in for it here, and the server's receiver still
 /// protects the real one.
@@ -203,15 +205,16 @@ pub(super) fn server_receiving_state(
     let config = absolute(config_home)
         .unwrap_or_else(|| home.join(".config"))
         .join("syq");
-    let runtime = absolute(runtime_dir)
-        .unwrap_or_else(|| {
-            if os == "Darwin" || tmpdir.is_empty() {
-                PathBuf::from("/tmp")
-            } else {
-                PathBuf::from(tmpdir)
-            }
-        })
-        .join(format!("syq-persist-{uid}"));
+    let logins = if os == "Darwin" || tmpdir.is_empty() {
+        PathBuf::from("/tmp")
+    } else {
+        PathBuf::from(tmpdir)
+    }
+    .join(format!("syq-persist-{uid}"));
+    let runtime = absolute(runtime_dir).map_or_else(
+        || logins.clone(),
+        |runtime| runtime.join(format!("syq-persist-{uid}")),
+    );
     let sockets = format!("syq-{uid}");
     let mut state = vec![
         home.join(".syq-receiver-identity"),
@@ -220,6 +223,7 @@ pub(super) fn server_receiving_state(
         absolute(tmpdir)
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join(&sockets),
+        logins,
     ];
     state.extend(absolute(runtime_dir).map(|runtime| runtime.join(&sockets)));
     state
@@ -330,6 +334,7 @@ pub(super) fn receiver_control_paths(
                     .and_then(|path| path.parent().map(Path::to_path_buf)),
                 own_or_missing(crate::persistence::runtime_parent_path()),
                 temporary_sockets.and_then(own_or_missing),
+                own_or_missing(crate::persistence::login_parent_path()),
                 runtime_sockets.and_then(own_or_missing),
             ]
         }

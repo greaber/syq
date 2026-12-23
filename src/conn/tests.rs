@@ -2746,7 +2746,7 @@ fn ssh_connects_when_its_configuration_depends_on_the_login() {
             let mut login = Command::new(&ssh);
             login.args(["--", "example", remote]);
             connections
-                .offer(&login, "example", None, &|| false)
+                .offer(&login, &[], "example", None, &|| false)
                 .is_none()
         })
     };
@@ -2791,7 +2791,7 @@ fn serve_an_offer(server: &std::net::TcpListener, helper: Helper, cancelled: boo
     login.args(["--", "example", "syq --server"]);
     let connections = crate::ssh_connect::Connections::default();
     let (command, offer) = connections
-        .offer(&login, "example", None, &|| false)
+        .offer(&login, &[], "example", None, &|| false)
         .unwrap();
     let fetch = command.get_args().nth(3).unwrap().to_str().unwrap();
     let socket = fetch.rsplit(' ').next().unwrap().to_owned();
@@ -3106,6 +3106,7 @@ fn verbose_ssh_is_limited_to_nonpersistent_unrestricted_helpers() {
         workers_rejected: AtomicBool::new(false),
         connections: Default::default(),
         starting_master: AtomicBool::new(false),
+        kept: None,
     }));
     assert!(!verbose(&spec, true));
     assert!(!spec
@@ -3135,6 +3136,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         workers_rejected: AtomicBool::new(false),
         connections: Default::default(),
         starting_master: AtomicBool::new(false),
+        kept: None,
     };
     let spec = RemoteSpec {
         snapshots: Default::default(),
@@ -3889,7 +3891,8 @@ fn ssh_remote_shells_share_connections_unless_they_configure_sharing() {
         shareable_ssh_options(&words("ssh -p 2222")).unwrap(),
         SshSharing {
             options: &words("-p 2222"),
-            persist: true
+            persist: true,
+            keep: true
         }
     );
     // A debug log level shares connections only within the run.
@@ -3909,6 +3912,31 @@ fn ssh_remote_shells_share_connections_unless_they_configure_sharing() {
             .unwrap()
             .persist
     );
+    // A login can go on to the next command unless it leaves debug output or
+    // port or tunnel forwards behind.
+    for (command, keep) in [
+        ("ssh -p 2222", true),
+        ("ssh -4A", true),
+        ("ssh -o ForwardAgent=yes", true),
+        ("ssh -v", false),
+        ("ssh -Av", false),
+        ("ssh -o LogLevel=DEBUG", false),
+        ("ssh -A -R 8080:localhost:80", false),
+        (
+            "ssh -o ForwardAgent=yes -o LocalForward=8080:localhost:80",
+            false,
+        ),
+        ("ssh -o Tunnel=yes", false),
+        ("ssh -o ClearAllForwardings=no", false),
+        ("ssh -o '\"RemoteForward\" 8080 localhost:80'", false),
+    ] {
+        let words = words(command);
+        assert_eq!(
+            shareable_ssh_options(&words).unwrap().keep,
+            keep,
+            "{command}"
+        );
+    }
     // A connection kept after the run forwards nothing, so a command that
     // asks for agent, port or tunnel forwarding gets it only within its own
     // run.

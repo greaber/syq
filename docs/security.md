@@ -393,7 +393,23 @@ open, not just while your command runs. The connections that persistence keeps
 for later commands therefore forward neither your agent nor the port forwards
 in your SSH configuration, and receiving's connection doesn't forward your
 agent. An `--rsh` command that asks for forwarding, as with `-A`, gets its own
-connection that closes when the command ends.
+connection, which persistence doesn't keep.
+
+<a id="after-a-command"></a>
+
+Without persistence, a command's SSH connection stays open for five seconds
+after the command ends, so that commands in a loop don't each log in. The next
+command uses it only if it would log in to the same account with the same SSH
+settings and the same agent. For those five seconds, your processes can use the
+connection as described above. If your SSH settings forward your agent, the
+server can use it for as long as commands keep the connection open. The
+connection forwards no ports.
+
+A connection through a jump host or another proxy closes with its command. So
+does one made with SSH debug output, or with an `--rsh` command that asks for
+port or tunnel forwarding. To close any other command's connection with the
+command, add `--rsh 'ssh -o ControlPersist=no'`. Each of the command's data
+connections over SSH then logs in separately.
 
 Scopes keep separate connections, authorization choices,
 receiving profiles, and remembered account permissions, but share your
