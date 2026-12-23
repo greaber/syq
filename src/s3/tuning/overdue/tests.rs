@@ -585,24 +585,34 @@ async fn one_that_is_too_large_for_a_second_try_stands_in_nobodys_way() {
     assert_eq!((copy.late(), copy.overdue()), (vec![1], vec![0]));
 }
 
-/// Uploads that only wait for their answers leave the path to the others.
+/// Uploads that only wait for their answers leave the path to the others. Once one of them
+/// has its answer and leaves its slot, a second try starts at once.
 #[tokio::test(start_paused = true)]
 async fn the_last_slow_upload_does_not_wait_until_the_others_are_answered() {
-    let mut copy = Fixture::new(17, 100_000 * MIB);
-    copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
-    for i in 0..16 {
-        copy.send(true, 64 * MIB, if i == 0 { MIB } else { 20 * MIB })
-            .await;
+    for limit in [17, 16] {
+        let mut copy = Fixture::new(limit, 100_000 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for _ in 0..15 {
+            copy.send(true, 64 * MIB, 25 * MIB).await;
+        }
+        copy.run(2.3).await;
+        copy.send(true, 64 * MIB, MIB).await;
+        copy.run(0.1).await;
+        assert!(copy.last(true).is_empty(), "{:?}", copy.late());
+        for request in &mut copy.requests[..15] {
+            let moved = request.attempt.0.as_ref().unwrap().moving.progress().bytes;
+            request.attempt.moved((64 * MIB - moved) as usize);
+            request.speed = 0;
+        }
+        copy.left.store(16 * 64 * MIB, Relaxed);
+        copy.run(0.6).await;
+        let late = if limit > 16 { vec![15] } else { vec![] };
+        assert_eq!(copy.last(true), late);
+        copy.requests.remove(0);
+        copy.left.store(15 * 64 * MIB, Relaxed);
+        copy.run(0.05).await;
+        assert_eq!(copy.last(true), [14]);
     }
-    copy.run(3.0).await;
-    assert!(copy.last(true).is_empty(), "{:?}", copy.late());
-    for request in &mut copy.requests[1..] {
-        request.attempt.moved(5 << 20);
-        request.speed = 0;
-    }
-    copy.left.store(16 * 64 * MIB, Relaxed);
-    copy.run(0.4).await;
-    assert_eq!(copy.last(true), [0]);
 }
 
 /// One of both tries of an upload is in vain.

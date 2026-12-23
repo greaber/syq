@@ -447,9 +447,11 @@ impl Overdue {
             best: self.best,
             usual: usual.max(1.0),
         };
-        let room = self.rate - lately.unwrap_or(self.rate);
-        if last && second_tries < SECOND_TRIES && active < limit && room > ROOM * self.rate {
-            self.try_twice(at, pace, room / (second_tries + 1) as f64);
+        if last {
+            let room = self.rate - lately.unwrap_or(self.rate);
+            let path = room.max(1.0) / (second_tries + 1) as f64;
+            let slot = second_tries < SECOND_TRIES && active < limit;
+            self.try_twice(at, pace, path, slot && room > ROOM * self.rate);
         }
         let mut overdue: Vec<_> = self
             .moving
@@ -479,13 +481,15 @@ impl Overdue {
     }
     /// Give the upload that will take longest a second try with this share of the
     /// `path` if that would be done sooner, unless uploads have sent enough in vain.
-    fn try_twice(&mut self, now: Instant, pace: Pace, path: f64) {
+    /// While there is no `room` for one, this keeps track of how fast they are.
+    fn try_twice(&mut self, now: Instant, pace: Pace, path: f64, room: bool) {
         // One of both tries will be. The others are left to `outlasts`, and to the marks
         // that it needs.
         let affords = |moving: &&Arc<Moving>| self.affords(moving.size);
         let late = |moving: &Arc<Moving>| Some((moving.late(now, pace, path)?, moving.clone()));
         let late = self.moving.iter().filter(affords).filter_map(late);
-        let Some((left, moving)) = late.max_by(|a, b| a.0.total_cmp(&b.0)) else {
+        let late = late.max_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((left, moving)) = late.filter(|_| room) else {
             return;
         };
         self.vain += moving.size;
