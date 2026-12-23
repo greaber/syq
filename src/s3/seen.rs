@@ -29,7 +29,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU8, Ordering::Relaxed},
-        Arc, Mutex,
+        Mutex,
     },
     time::SystemTime,
 };
@@ -205,8 +205,8 @@ impl std::fmt::Display for Large {
 impl std::error::Error for Large {}
 
 struct Place {
+    /// Created by the first copy that saves something.
     directory: PathBuf,
-    root: Arc<Root>,
     name: String,
 }
 impl Place {
@@ -215,11 +215,15 @@ impl Place {
     }
     /// The records, if there are no more than `most`.
     fn read(&self, most: usize) -> Result<Vec<u8>> {
-        let path = self.path()?;
-        if self.root.metadata_optional(&path)?.is_none() {
+        if !self.directory.try_exists()? {
             return Ok(Vec::new());
         }
-        let mut file = self.root.open_regular_read(&path)?;
+        state::check_private(&self.directory)?;
+        let (root, path) = (Root::open(&self.directory)?, self.path()?);
+        if root.metadata_optional(&path)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut file = root.open_regular_read(&path)?;
         let found = file.metadata()?;
         ensure!(
             found.nlink() == 1 && found.uid() == unsafe { libc::geteuid() },
@@ -245,12 +249,13 @@ impl Place {
         Ok(bytes)
     }
     fn write(&self, records: impl Iterator<Item = Record>) -> Result<()> {
+        let root = state::private_directory(&self.directory)?;
         // Another copy may be saving at the same time. The last one counts.
         let mut random = [0; 8];
         getrandom::fill(&mut random)?;
         let random = u64::from_le_bytes(random);
         let temporary = RelativePath::new(format!("{random:016x}.tmp").as_bytes())?;
-        let file = self.root.create_file(&temporary, 0o600)?;
+        let file = root.create_file(&temporary, 0o600)?;
         let written = (|| {
             let mut hash = blake3::Hasher::new();
             let mut out = std::io::BufWriter::with_capacity(1 << 16, &file);
@@ -265,11 +270,10 @@ impl Place {
             out.flush()?;
             drop(out);
             let m = file.metadata()?;
-            self.root
-                .rename_regular_if_same(&temporary, &self.path()?, (m.dev(), m.ino()))
+            root.rename_regular_if_same(&temporary, &self.path()?, (m.dev(), m.ino()))
         })();
         if written.is_err() {
-            let _ = self.root.unlink(&temporary);
+            let _ = root.unlink(&temporary);
         }
         written.map(|_| ())
     }
@@ -325,12 +329,9 @@ impl Seen {
     }
     fn open_at(directory: Option<PathBuf>, identity: &str, plan: Option<usize>) -> Self {
         let most = plan.map_or(usize::MAX, |plan| plan.saturating_mul(64));
-        let mut place = directory.and_then(|directory| {
-            Some(Place {
-                root: state::private_directory(&directory).ok()?,
-                name: blake3::hash(identity.as_bytes()).to_hex().to_string(),
-                directory,
-            })
+        let mut place = directory.map(|directory| Place {
+            directory,
+            name: blake3::hash(identity.as_bytes()).to_hex().to_string(),
         });
         let old = match place.as_ref().map(|place| place.read(most)) {
             Some(Ok(old)) => old,

@@ -12,7 +12,10 @@
 use super::super::{
     admission::{parallel, Concurrency},
     client,
-    listing::{self, engine::Store},
+    listing::{
+        self,
+        engine::{Page, Store},
+    },
     local::{self, Source},
     report::{MatchBasis, Outcome},
     seen::{Seen, FEW},
@@ -27,14 +30,17 @@ use std::sync::{
     Arc,
 };
 
-/// The most keys on a page.
+/// The most and the fewest keys to ask for on a page. A connection starts out
+/// slowly, so over a long distance several small pages arrive sooner than a
+/// full one. More of them than run at once would not.
 const PAGE: usize = 1000;
-/// Keys to leave room for on each page, so that some others among those
-/// expected do not cost another one.
-const ROOM: usize = 50;
-/// Expected keys a page must show for the one after it to be worth waiting
-/// for. The copy starts only when these pages have been read.
-const DENSE: usize = PAGE / 8;
+const SMALL_PAGE: usize = 250;
+/// A page asks for this many more keys for each expected one, so that others
+/// among them do not cost another page.
+const ROOM: usize = 20;
+/// The part of a page's keys that must be expected ones for the page after it
+/// to be worth waiting for: one in so many. The copy starts only when these pages have been read.
+const DENSE: usize = 8;
 /// Files opened at once to check that they are still the ones planned.
 const CHECKS: usize = 64;
 
@@ -74,7 +80,8 @@ impl Engine {
     /// Remember what a request reported. `clock` is the service's time
     /// before the request was sent.
     pub(super) fn learn(&self, object: &Object, clock: i64) {
-        if let Some(seen) = self.seen.get() {
+        // A dry run leaves no record.
+        if let Some(seen) = self.seen.get().filter(|_| !self.args.dry_run) {
             seen.learn(object, clock);
         }
     }
@@ -102,16 +109,20 @@ impl Engine {
             return Ok(false);
         }
         keys.sort_unstable();
-        let store = listing::S3 {
-            client: self.client.clone(),
-            bucket: self.options.bucket.as_str().into(),
-            divides: false,
-        };
         let requests = self
             .destination_listing_concurrency()
             .clamp(1, client::LISTING_REQUESTS);
+        let most = keys.len().div_ceil(requests).clamp(SMALL_PAGE, PAGE);
+        let store = Pages {
+            most,
+            store: listing::S3 {
+                client: self.client.clone(),
+                bucket: self.options.bucket.as_str().into(),
+                divides: false,
+            },
+        };
         let stop = &self.cancelled;
-        let Err(error) = read(&store, prefix, &keys, seen, (requests, stop)).await else {
+        let Err(error) = read(&store, prefix, &keys, seen, (most, requests, stop)).await else {
             return Ok(true);
         };
         let warning = format!(
@@ -194,7 +205,8 @@ impl Engine {
 
     /// Open the records for the download of `locations`.
     pub(super) fn recall_downloads(&self, base: &str, locations: &[Location]) {
-        if self.remembers() && self.options.route == Route::Download {
+        let named = !locations.is_empty() && self.options.route == Route::Download;
+        if named && self.remembers() {
             self.seen.get_or_init(|| {
                 let names: Vec<_> = locations
                     .iter()
@@ -204,6 +216,23 @@ impl Engine {
                 self.open_seen(&names.join("\n"), None)
             });
         }
+    }
+    /// The first page under `path`, for a download of that one name where an
+    /// earlier one found a directory. Without it, or if it cannot be read, the
+    /// download lists the directory once it knows that no object has its name.
+    pub(super) async fn expected_page(&self, path: &str, locations: &[Location]) -> Option<Page> {
+        if self.options.route != Route::Download
+            || locations.len() != 1
+            || self.seen.get().is_none_or(Seen::is_empty)
+        {
+            return None;
+        }
+        let store = listing::S3 {
+            client: self.client.clone(),
+            bucket: self.options.bucket.as_str().into(),
+            divides: false,
+        };
+        listing::engine::read(&store, path, false, None).await.ok()
     }
     /// The listed object of `job`, from what is remembered about it, if the
     /// existing file or directory at its path needs no contents from it.
@@ -231,23 +260,55 @@ impl Engine {
     }
 }
 
+/// Pages of at most so many keys.
+struct Pages {
+    store: listing::S3,
+    most: usize,
+}
+impl Store for Pages {
+    fn slash_only(&self) -> bool {
+        self.store.slash_only()
+    }
+    async fn page(
+        &self,
+        prefix: &str,
+        delimiter: bool,
+        token: Option<&str>,
+        start_after: Option<&str>,
+    ) -> Result<Page> {
+        self.store
+            .request(prefix, delimiter, token, start_after, self.most as i32)
+            .await
+    }
+}
+
 /// Read the pages under `prefix` that would show `keys`, which are sorted,
 /// and note in `seen` what they do show. Sends `requests` at a time
-/// until told to `stop`.
+/// for `most` keys each, until told to `stop`.
 async fn read(
     store: &impl Store,
     prefix: &str,
     keys: &[&str],
     seen: &Seen,
-    (requests, stop): (usize, &AtomicBool),
+    (most, requests, stop): (usize, usize, &AtomicBool),
 ) -> Result<()> {
     // These list in no useful order, and refuse to start after a key.
     if store.slash_only() {
-        return walk(store, prefix, None, keys, seen, stop).await;
+        return walk(store, prefix, None, keys, seen, (most, stop)).await;
     }
-    let pages = keys.len().saturating_sub(ROOM).div_ceil(PAGE - ROOM);
+    let room = most / ROOM;
+    let pages = keys.len().saturating_sub(room).div_ceil(most - room);
     stream::iter(keys.chunks(keys.len().div_ceil(pages.max(1))))
-        .map(|keys| walk(store, prefix, Some(predecessor(keys[0])), keys, seen, stop))
+        .map(|keys| {
+            walk(
+                store,
+                prefix,
+                Some(predecessor(keys[0])),
+                keys,
+                seen,
+                (most, stop),
+            )
+        })
         .buffer_unordered(requests)
         .try_collect()
         .await
@@ -260,11 +321,12 @@ async fn walk(
     after: Option<String>,
     keys: &[&str],
     seen: &Seen,
-    stop: &AtomicBool,
+    (most, stop): (usize, &AtomicBool),
 ) -> Result<()> {
     let mut missing = keys.len();
     let mut token: Option<String> = None;
-    for _ in 0..keys.len().div_ceil(DENSE) {
+    let dense = most / DENSE;
+    for _ in 0..keys.len().div_ceil(dense) {
         ensure!(!stop.load(Relaxed), "S3 copy cancelled");
         let start = after.as_deref().filter(|_| token.is_none());
         let page = store.page(prefix, false, token.as_deref(), start).await?;
@@ -276,7 +338,7 @@ async fn walk(
         missing = missing.saturating_sub(found);
         // Where a listing starts after a key, it goes on in some order.
         let passed = after.is_some()
-            && (found < DENSE
+            && (found < dense
                 || page.entries.last().map(|entry| entry.key.as_str()) >= keys.last().copied());
         if missing == 0 || passed || page.next.is_none() || page.next == token {
             break;

@@ -2989,10 +2989,8 @@ impl Engine {
             }
             Ok(())
         };
+        self.recall_downloads(&base, locations);
         let list = async |prefix: &str, first| {
-            if self.options.route == Route::Download {
-                self.recall_downloads(&base, locations);
-            }
             client::list_limited(
                 self.source_client(),
                 self.source_endpoint(),
@@ -3024,12 +3022,18 @@ impl Engine {
             }
             let mut copy_source = None;
             let mut exact = None;
+            let mut first = None;
             if !selector.0.is_empty() && !prefix {
                 // A download compares the exact source with an existing
                 // file; a server copy reads its checksums later if needed.
                 let ask_checksums =
                     !self.options.route.between_buckets() && self.uses_provider_checksums();
-                let mut source = self.source_head(&selector.0, ask_checksums).await?;
+                let head = self.source_head(&selector.0, ask_checksums);
+                // An earlier copy found a directory of this name.
+                let path = prefix_for(&selector.0);
+                let (source, page) = tokio::join!(head, self.expected_page(&path, locations));
+                first = page;
+                let mut source = source?;
                 if source.is_none() && self.args.mapping.input.is_some() {
                     source = self.source_head(&format!("{}/", selector.0), false).await?;
                 }
@@ -3040,7 +3044,7 @@ impl Engine {
                     exact = source.map(|(object, _)| object);
                 }
             }
-            Ok::<_, anyhow::Error>((selector, exact, copy_source, None))
+            Ok::<_, anyhow::Error>((selector, exact, copy_source, first))
         });
         let selectors = if ahead.is_some() {
             directory_checks(checks, pairs).left_stream()
@@ -3054,7 +3058,7 @@ impl Engine {
                 (key, path, selection, declared_kind, expected_hash, metadata),
                 exact,
                 mut copy_source,
-                first,
+                mut first,
             ) = selector?;
             let expression_root = if self.args.selection.expressions.active() {
                 key.clone()
@@ -3064,7 +3068,7 @@ impl Engine {
             let contents = selection == SourceSelection::Contents;
             let prefix = prefix_for(&key);
             let listed = if directory(selection) && self.args.mapping.input.is_none() {
-                if let Some(first) = first {
+                if let Some(first) = first.take() {
                     Some(list(&prefix, Some(first)).await?)
                 } else {
                     // Start both reads, but validate both before transferring any files.
@@ -3134,7 +3138,7 @@ impl Engine {
                     }
                     let listed = match listed {
                         Some(listed) => listed,
-                        None => list(&prefix, None).await?,
+                        None => list(&prefix, first.take()).await?,
                     };
                     if !listed.found {
                         bail!("S3 source prefix {key:?} contains no objects");

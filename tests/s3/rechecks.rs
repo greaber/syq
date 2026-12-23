@@ -406,7 +406,7 @@ fn a_rerun_of_an_upload_needs_only_the_listing() {
         for _ in 0..2 {
             let again = store.upload(&[]);
             only_lists(&again);
-            assert!(asked(&again, "LIST") <= 4, "{again:?}");
+            assert!(asked(&again, "LIST") <= 1 + count / 200, "{again:?}");
         }
         // Many new files are checked as in any other copy: where the order of
         // a listing is known, it shows them absent.
@@ -468,7 +468,8 @@ fn an_unordered_listing_costs_requests_and_nothing_else() {
     std::fs::write(store.path("tree/99999"), "new").unwrap();
     let again = store.upload(&[]);
     assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
-    assert!(asked(&again, "HEAD") <= 1101, "{again:?}");
+    // Every page shows the same last keys.
+    assert!(asked(&again, "HEAD") < 2000, "{again:?}");
 }
 
 /// Listing where expected files are is only a shortcut.
@@ -712,6 +713,7 @@ fn a_rerun_of_a_download_needs_only_the_listing() {
     assert_eq!(asked(&again, "GET"), 0, "{again:?}");
     // One asks whether an object has the directory's own name.
     assert_eq!(asked(&again, "HEAD"), 1, "{again:?}");
+    assert_eq!(asked(&again, "LIST"), 1, "{again:?}");
 
     store.wait(5);
     replace_two(&store);
@@ -723,6 +725,28 @@ fn a_rerun_of_a_download_needs_only_the_listing() {
     assert_eq!(std::fs::read(store.path("out/00008")).unwrap()[0], b'X');
     let restored = std::fs::read_to_string(store.path("out/00009")).unwrap();
     assert_eq!(restored, "contents 9");
+}
+
+/// A repeated download of a name lists it before knowing that it is still a
+/// directory's.
+#[test]
+fn a_directory_that_became_an_object_is_downloaded_as_one() {
+    let store = uploaded(20);
+    store.wait(10);
+    let args = ["--from", "s3://bucket", "backup/tree", "--into", "copies"];
+    assert_eq!(asked(&store.cp(&args), "GET"), 20);
+    let again = store.cp(&args);
+    assert_eq!((asked(&again, "HEAD"), asked(&again, "LIST")), (1, 1));
+    let mut objects = store.state.objects.lock().unwrap();
+    let mut object = objects["backup/tree/00001"].clone();
+    objects.clear();
+    object.metadata.clear();
+    objects.insert("backup/tree".into(), object);
+    drop(objects);
+    std::fs::remove_dir_all(store.path("copies")).unwrap();
+    store.cp(&args);
+    let copied = std::fs::read(store.path("copies/tree")).unwrap();
+    assert_eq!(copied, b"contents 1");
 }
 
 /// Objects from other tools have no stored time: a download gives them their
