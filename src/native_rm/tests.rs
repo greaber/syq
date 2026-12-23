@@ -270,7 +270,7 @@ fn failed_attached_emit_cancels_pending_mutation() {
             leaf: PinnedLeaf {
                 selector: 0,
                 name: PinnedName {
-                    parent: PinnedParent::File(directory),
+                    parent: PinnedParent::File(directory.into()),
                     name: component_cstring(b"victim").unwrap(),
                     identity,
                 },
@@ -1033,4 +1033,254 @@ fn a_listed_removal_keeps_entries_replaced_since_the_listing() {
     assert_eq!(fs::read(base.join("tree/redone/new")).unwrap(), b"new");
     assert_eq!(fs::read(base.join("named-link")).unwrap(), b"a file now");
     assert!(base.join("named-dir").is_dir());
+}
+
+/// What resolving `selections` beneath `base` traces and reports, and its
+/// error if one stops it. Nothing is removed.
+fn resolved(
+    base: &std::path::Path,
+    selections: &[NativeRemoveSelection],
+    follow: bool,
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    let (mut traces, mut outcomes) = (Vec::new(), Vec::new());
+    let result = remove(
+        Some(base.as_os_str().as_bytes()),
+        None,
+        selections,
+        follow,
+        true,
+        2,
+        &mut |messages| {
+            traces.extend(messages);
+            Ok(())
+        },
+        &mut |batch| {
+            for outcome in batch {
+                if outcome.disposition != NativeRemoveDisposition::WouldRemove {
+                    let path = String::from_utf8_lossy(&outcome.path);
+                    outcomes.push(format!("{path}: {:?}", outcome.disposition));
+                }
+            }
+            Ok(())
+        },
+    );
+    // The first says what the base is.
+    traces.remove(0);
+    (
+        traces,
+        outcomes,
+        result.err().map(|error| format!("{error:#}")),
+    )
+}
+
+/// Selectors resolved together, with their directories shared, come to what
+/// each comes to by itself, in their order, whatever their spelling.
+#[test]
+fn selectors_resolved_together_are_reported_like_each_by_itself() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    for directory in ["a/b/c", "d", "a/named"] {
+        fs::create_dir_all(base.join(directory)).unwrap();
+    }
+    let mut paths = Vec::new();
+    for index in 0..90 {
+        let directory = ["a/b/c", "d", "."][index % 3];
+        fs::write(base.join(directory).join(format!("f{index}")), b"data").unwrap();
+        paths.push(format!("{directory}/f{index}"));
+        if index % 9 == 0 {
+            paths.push(format!("{directory}/missing{index}"));
+        }
+    }
+    symlink("a/b", base.join("link")).unwrap();
+    symlink("c", base.join("a/b/again")).unwrap();
+    symlink("f0", base.join("a/b/c/end")).unwrap();
+    let absolute = base.join("a/b/c").to_str().unwrap().to_owned();
+    paths.extend(
+        [
+            "a/b/../b/c/f3",
+            "a/b/../b/c/f6",
+            "a//b/c/f9//",
+            "a//b/c/f12/",
+            "gone/f1",
+            "gone/f2",
+            "a/b/c/end",
+            "link/again/f15",
+            "link/again/f18",
+            "link/c/f0",
+            "f2",
+            "f5",
+        ]
+        .map(str::to_owned),
+    );
+    paths.extend(["f21", "f24"].map(|name| format!("{absolute}/{name}")));
+    let mut selections: Vec<_> = paths
+        .iter()
+        .map(|path| selector(path.as_bytes(), NativeRemoveKind::Any))
+        .collect();
+    for path in ["a/named", "a/b", "a/b/c/.", "a/b/.."] {
+        selections.push(selector(path.as_bytes(), NativeRemoveKind::Contents));
+    }
+    let (traces, outcomes, error) = resolved(base, &selections, true);
+    assert_eq!(error, None);
+    assert_eq!(outcomes.len(), selections.len());
+    let (mut each_traces, mut each_outcomes) = (Vec::new(), Vec::new());
+    for selection in &selections {
+        let (traces, outcomes, error) = resolved(base, std::slice::from_ref(selection), true);
+        assert_eq!(error, None);
+        each_traces.extend(traces);
+        each_outcomes.extend(outcomes);
+    }
+    assert_eq!(traces, each_traces);
+    assert_eq!(outcomes, each_outcomes);
+    let missing = |line: &&String| line.ends_with(": Missing");
+    assert_eq!(outcomes.iter().filter(missing).count(), 12);
+    let hops = traces.iter().filter(|line| line.contains("symlink \""));
+    assert_eq!(hops.count(), 5);
+}
+
+/// The first selector that cannot be resolved is the one reported, after what
+/// the ones before it came to, and nothing is removed.
+#[test]
+fn the_first_selector_that_fails_stops_a_removal_of_many() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir(base.join("real")).unwrap();
+    symlink("real", base.join("link")).unwrap();
+    let mut selections = Vec::new();
+    for index in 0..200 {
+        let name = format!("real/f{index}");
+        fs::write(base.join(&name), b"data").unwrap();
+        // Two of each, so that these share a directory as well.
+        let path = match index {
+            100 | 101 => format!("link/f{index}"),
+            150 | 151 => format!("real/f0/f{index}"),
+            _ => name,
+        };
+        selections.push(selector(path.as_bytes(), NativeRemoveKind::Any));
+    }
+    let mut outcomes = Vec::new();
+    let error = remove(
+        Some(base.as_os_str().as_bytes()),
+        None,
+        &selections,
+        false,
+        false,
+        2,
+        &mut |_| Ok(()),
+        &mut |batch| {
+            outcomes.extend(batch);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("link/f100"), "{error}");
+    assert!(error.contains("refusing to follow symlink"), "{error}");
+    let selectors: Vec<_> = outcomes.iter().map(|outcome| outcome.selector).collect();
+    assert_eq!(selectors, (0..100).collect::<Vec<_>>());
+    assert_eq!(fs::read_dir(base.join("real")).unwrap().count(), 200);
+}
+
+/// Names in one directory open it once, and each keeps hold of the entry it
+/// was resolved to there: one that another takes the place of is not removed,
+/// and neither is one in another directory of the same name.
+#[test]
+fn names_in_one_directory_share_it_and_keep_their_own_identity() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    fs::create_dir_all(base.join("p/q/dir")).unwrap();
+    let names = ["a", "b", "c", "d", "e", "f"].map(|name| format!("p/q/dir/{name}"));
+    let selections = names.each_ref().map(|name| {
+        fs::write(base.join(name), b"data").unwrap();
+        selector(name.as_bytes(), NativeRemoveKind::Any)
+    });
+    let directory = File::open(base).unwrap();
+    let resolver = Resolver::new(&directory, false, false).unwrap();
+    #[cfg(debug_assertions)]
+    let before = crate::rooted::operator_directory_lookups_for_test();
+    let found: Vec<_> = resolver.resolve_all(&selections).collect();
+    #[cfg(debug_assertions)]
+    {
+        // Other threads may have done some.
+        let opened = crate::rooted::operator_directory_lookups_for_test() - before;
+        assert!(opened <= 3, "{opened}");
+    }
+    fs::write(base.join("new"), b"new").unwrap();
+    fs::rename(base.join("new"), base.join("p/q/dir/b")).unwrap();
+    fs::rename(base.join("p/q/dir"), base.join("moved")).unwrap();
+    fs::create_dir(base.join("p/q/dir")).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(base.join("p/q/dir").join(name), b"other").unwrap();
+    }
+    let mut parents = Vec::new();
+    for (index, (resolved, _)) in found.into_iter().enumerate() {
+        let ResolvedSelection::Leaf(leaf) = resolved.unwrap() else {
+            panic!("a file was named");
+        };
+        parents.push(leaf.name.parent.as_raw_fd());
+        let removed = remove_pinned(&leaf.name, None);
+        assert_eq!(removed.is_ok(), index != 1, "{index}: {removed:?}");
+    }
+    assert!(parents.iter().all(|parent| *parent == parents[0]));
+    let left = |path: &str| fs::read_dir(base.join(path)).unwrap().count();
+    assert_eq!((left("moved"), left("p/q/dir")), (1, 3));
+    assert_eq!(fs::read(base.join("moved/b")).unwrap(), b"new");
+}
+
+/// When names looked up together run out of descriptors, those held ahead are
+/// let go and looked up again in their turn. A name that failed for another
+/// reason stays failed, whatever has taken its place since.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_shortage_does_not_forget_what_failed_ahead() {
+    const CHILD_ENV: &str = "SYQ_TEST_REMOVAL_LOW_FD_CHILD";
+    const TEST_NAME: &str = "native_rm::tests::a_shortage_does_not_forget_what_failed_ahead";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        use crate::process::CommandExt as _;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success(), "low descriptor subprocess failed");
+        return;
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let base = temp.path();
+    // The first name needs more than 60 at a time. Those after it, two in each
+    // directory, are found first. They then hold 15, and need fewer than 50
+    // even if all are looked up at once.
+    let mut names = vec![format!("{}file", "d/".repeat(60))];
+    for index in 0..5 {
+        names.extend(["a", "b"].map(|name| format!("s{index}/{name}")));
+    }
+    names.extend(["bad/a", "bad/b"].map(str::to_owned));
+    for name in &names {
+        let path = base.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"data").unwrap();
+    }
+    // A directory is not removed by its name alone.
+    fs::remove_file(base.join("bad/a")).unwrap();
+    fs::create_dir(base.join("bad/a")).unwrap();
+    let selections = names
+        .iter()
+        .map(|name| selector(name.as_bytes(), NativeRemoveKind::File));
+    let selections: Vec<_> = selections.collect();
+    let directory = File::open(base).unwrap();
+    let resolver = Resolver::new(&directory, false, false).unwrap();
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    let open = crate::fsops::listed_open_descriptor_count(limits.rlim_cur).unwrap();
+    limits.rlim_cur = open as u64 + 70;
+    crate::fsops::set_nofile_limits(&limits).unwrap();
+
+    let found = resolver.resolve_all(&selections);
+    fs::remove_dir(base.join("bad/a")).unwrap();
+    fs::write(base.join("bad/a"), b"in its place").unwrap();
+    let found: Vec<_> = found.map(|(resolved, _)| resolved).collect();
+    let (bad, good) = (&found[11], &found[..11]);
+    assert!(good.iter().all(Result::is_ok));
+    let error = format!("{:#}", bad.as_ref().err().expect("it was a directory"));
+    assert!(error.contains("is a directory"), "{error}");
+    assert!(found[12].is_ok());
 }

@@ -613,61 +613,107 @@ impl Worker {
 
     /// Complete files the receiver kept, once their sources are
     /// known not to have changed meanwhile. One that did is copied again, as
-    /// on the per-file path. A check that fails is left to that path, which
-    /// makes it for each file.
-    fn recheck_kept(&mut self, kept: Vec<(usize, KeptFile)>) -> Result<()> {
-        let mut kept = kept
-            .into_iter()
-            .map(|(i, file)| (i, self.job(i), file))
-            .collect::<Vec<_>>();
-        while !kept.is_empty() {
-            let rest = kept.split_off(kept.len().min(COMPARE_GROUP_FILES));
-            let group = std::mem::replace(&mut kept, rest);
-            let request = Request::StatMany {
-                paths: group.iter().map(|(_, job, _)| job.src()).collect(),
-                sources: Some(group.iter().map(|(_, job, _)| job.source()).collect()),
-                follow: false,
+    /// on the per-file path. A check that fails, or cannot be made on these
+    /// connections, is left to that path, which makes it for each file.
+    pub(super) fn recheck_kept(&mut self, kept: Vec<(usize, KeptFile)>) -> Result<()> {
+        type Kept = Vec<(usize, WorkerJob, KeptFile)>;
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let mut kept = kept.into_iter().map(|(i, file)| (i, self.job(i), file));
+        let mut groups = std::collections::VecDeque::<Kept>::new();
+        loop {
+            let group: Kept = kept.by_ref().take(COMPARE_GROUP_FILES).collect();
+            if group.is_empty() {
+                break;
+            }
+            groups.push_back(group);
+        }
+        // Once either connection has failed, the source can still owe
+        // replies to earlier requests.
+        let mut result = if self.transport_dead() {
+            Err(anyhow::anyhow!(
+                "connection lost before the sources were checked again"
+            ))
+        } else {
+            Ok(())
+        };
+        let queue = self.src.reply_queue().unwrap_or(COMPARE_WINDOW);
+        let window = queue.clamp(1, COMPARE_WINDOW);
+        let mut pending = std::collections::VecDeque::new();
+        while result.is_ok() {
+            while pending.len() < window {
+                let Some(group) = groups.pop_front() else {
+                    break;
+                };
+                let request = Request::StatMany {
+                    paths: group.iter().map(|(_, job, _)| job.src()).collect(),
+                    sources: Some(group.iter().map(|(_, job, _)| job.source()).collect()),
+                    follow: false,
+                };
+                match self.src.send_pending(request) {
+                    Ok(reply) => pending.push_back((reply, group)),
+                    Err(error) => {
+                        groups.push_front(group);
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+            let Some((reply, group)) = pending.pop_front() else {
+                break;
             };
-            let checked = self.src.call(request).and_then(|response| {
+            let checked = self.src.take_reply(reply).and_then(|response| {
                 match ok(response, "check kept files' sources")? {
                     Response::Stats(entries) if entries.len() == group.len() => Ok(entries),
                     other => bail!("unexpected response {other:?}"),
                 }
             });
-            let entries = match checked {
-                Ok(entries) => entries,
+            match checked {
+                Ok(entries) => result = self.settle_kept(group, entries),
                 Err(error) => {
-                    let ends =
-                        self.transport_dead() || crate::conn::is_deferred_request_error(&error);
-                    let left = if ends {
-                        std::mem::take(&mut kept)
-                    } else {
-                        Vec::new()
-                    };
-                    for (i, job, file) in group.into_iter().chain(left) {
-                        self.count_kept(&job);
-                        self.sched.requeue_finish(i, Some(file.metadata));
+                    self.requeue_kept(group);
+                    if self.transport_dead() || crate::conn::is_deferred_request_error(&error) {
+                        result = Err(error);
                     }
-                    if ends {
-                        return Err(error);
-                    }
-                    continue;
-                }
-            };
-            for ((i, job, file), now) in group.into_iter().zip(entries) {
-                if !source_changed(&job.entry, now.as_ref()) {
-                    self.complete_compared(i, Compared::Kept(file))?;
-                    continue;
-                }
-                self.count_kept(&job);
-                if let Err(error) =
-                    self.source_unchanged(i, &job, DestinationAtRecheck::Matched, now)
-                {
-                    self.record_file_failure(i, &error);
                 }
             }
         }
+        for group in pending.into_iter().map(|(_, group)| group).chain(groups) {
+            self.requeue_kept(group);
+        }
+        result
+    }
+
+    /// Complete each kept file whose source is as it was compared, `entries`
+    /// holding what the sources are now.
+    fn settle_kept(
+        &mut self,
+        group: Vec<(usize, WorkerJob, KeptFile)>,
+        entries: Vec<Option<Entry>>,
+    ) -> Result<()> {
+        for ((i, job, file), now) in group.into_iter().zip(entries) {
+            if !source_changed(&job.entry, now.as_ref()) {
+                self.complete_compared(i, Compared::Kept(file))?;
+                continue;
+            }
+            self.count_kept(&job);
+            if let Err(error) = self.source_unchanged(i, &job, DestinationAtRecheck::Matched, now) {
+                self.record_file_failure(i, &error);
+            }
+        }
         Ok(())
+    }
+
+    /// Leave the source checks of kept files to the per-file path.
+    fn requeue_kept(&self, group: Vec<(usize, WorkerJob, KeptFile)>) {
+        for (i, job, file) in group {
+            self.count_kept(&job);
+            self.sched.requeue_finish(i, Some(file.metadata));
+        }
     }
 
     /// Count a kept file's bytes as unchanged.
@@ -1876,7 +1922,7 @@ impl Worker {
         }
     }
 
-    fn small_patch(
+    pub(super) fn small_patch(
         &self,
         job: &WorkerJob,
         reuse: Vec<Option<ContentDigest>>,
@@ -1905,6 +1951,7 @@ impl Worker {
             update_in_place: job.inplace,
             keep_only: job.dst_entry.is_some() && self.opts.protects_existing_contents(),
             expected_hash: self.opts.expected_hashes_for(job),
+            replace: self.replaces_representative(job),
         }
     }
 

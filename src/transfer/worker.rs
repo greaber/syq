@@ -1,4 +1,5 @@
 use super::*;
+use crate::tune::Meter;
 
 mod snapshots;
 
@@ -82,6 +83,15 @@ impl ChangedWrites {
     }
 }
 
+/// A read of small files that stops at the end of one after a while.
+#[derive(Clone, Copy)]
+struct Portion {
+    limit: std::time::Duration,
+    since: std::time::Instant,
+    /// Bytes and files that the copy had delivered by then.
+    delivered: (u64, u64),
+}
+
 pub(super) struct Worker {
     pub(super) id: usize,
     pub(super) src: Box<dyn Conn>,
@@ -101,6 +111,8 @@ pub(super) struct Worker {
     pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
     pub(super) batch_budget: WorkBudget,
+    /// The small-file batch being copied, whose unread files others can take.
+    pub(super) sharing: Option<crate::sched::FastBatchHandle>,
     pub(super) range_budget: Option<WorkBudget>,
     /// The round trips of the hashing configuration sent when the worker
     /// started, until both replies have been read (`settle_setup_latency`).
@@ -714,14 +726,17 @@ impl Worker {
                             batch_bytes.saturating_sub(first_bytes),
                         ));
                     }
-                    let (mut fast, mut slow): (Vec<usize>, Vec<usize>) =
+                    let (fast, mut slow): (Vec<usize>, Vec<usize>) =
                         batch.into_iter().partition(|&i| self.fast_eligible(i));
                     // A fresh file can lead a batch of existing neighbours.
-                    // Give those that are compared or checked in groups back
-                    // while the leader still holds its probe, so that they
-                    // can go together.
+                    // Give those that are compared, checked or looked up in a
+                    // snapshot in groups back while the leader still holds
+                    // its probe, so that they can go together.
                     slow.retain(|&i| {
-                        if self.compare_candidate(i) || self.digest_candidate(i) {
+                        if self.compare_candidate(i)
+                            || self.digest_candidate(i)
+                            || self.snapshot_candidate(i)
+                        {
                             self.sched.return_unstarted(Item::File(i));
                             false
                         } else {
@@ -729,69 +744,7 @@ impl Worker {
                         }
                     });
                     self.sched.mark_fast(fast.len() - 1);
-                    let fast_result = self.fast_batch(&mut fast);
-                    // A slower neighbour can start its own upload below.
-                    drop(upload);
-                    // Local batches have already returned just the files
-                    // without replies. Remote batches retry as a whole.
-                    let requeue = fast_result.is_err() && self.transport_dead();
-                    if requeue && !self.opts.same_host {
-                        for &i in &fast {
-                            self.sched.requeue(i);
-                        }
-                    }
-                    self.sched.complete_fast_batch(fast.len());
-                    if let Err(e) = fast_result {
-                        if requeue {
-                            for &i in &slow {
-                                self.sched.requeue_probed(i);
-                            }
-                            return Err(e);
-                        }
-                        // Not these files' failure (`file_error`).
-                        if crate::conn::is_deferred_request_error(&e) {
-                            return Err(e);
-                        }
-                        let hint = self.opts.failure_hint().filter(|_| {
-                            fast.iter()
-                                .all(|&i| self.opts.failure_hint_at(&self.job(i).dst()).is_some())
-                        });
-                        let message = copy_error_message(&e, hint);
-                        let corrupted = crate::fsops::corrupted_in_transit(&e);
-                        for &i in &fast {
-                            let error = if corrupted {
-                                anyhow::Error::new(crate::fsops::CorruptedInTransit)
-                            } else {
-                                anyhow::anyhow!(message.clone())
-                            };
-                            self.file_error(i, error)?;
-                        }
-                    }
-                    for (position, &i) in slow.iter().enumerate() {
-                        if self.opts.same_host {
-                            // A previous neighbour can still have a Finalize
-                            // in flight. Settle it before preparing another
-                            // neighbour, which can truncate a file in place.
-                            let settled = self.settle_publications(true);
-                            if settled.is_err()
-                                || self.sched.is_aborted()
-                                || !self.gate.allowed(self.id)
-                            {
-                                for &pending in &slow[position..] {
-                                    self.sched.return_unstarted(Item::File(pending));
-                                }
-                                return settled;
-                            }
-                        }
-                        if let Err(e) = self.handle_file(i) {
-                            if self.transport_dead() {
-                                for &pending in &slow[position + 1..] {
-                                    self.sched.requeue_probed(pending);
-                                }
-                            }
-                            self.file_error(i, e)?;
-                        }
-                    }
+                    self.copy_claimed(fast, slow, upload)?;
                 } else {
                     let res = if self.opts.dry_run {
                         self.preview_file(idx)
@@ -847,13 +800,95 @@ impl Worker {
         Ok(())
     }
 
+    /// Copy files claimed together: `fast` as one batch, whose claims are
+    /// marked as such, then each of `slow` on its own.
+    fn copy_claimed(
+        &mut self,
+        mut fast: Vec<usize>,
+        slow: Vec<usize>,
+        upload: Option<crate::sched::Upload>,
+    ) -> Result<()> {
+        if !fast.is_empty() {
+            let fast_result = self.fast_batch(&mut fast);
+            // A slower neighbour can start its own upload below.
+            drop(upload);
+            let requeue = fast_result.is_err() && self.transport_dead();
+            if requeue && !self.keeps_confirmed() {
+                for &i in &fast {
+                    self.sched.requeue(i);
+                }
+            }
+            self.sched.complete_fast_batch(fast.len());
+            if let Err(e) = fast_result {
+                if requeue {
+                    for &i in &slow {
+                        self.sched.requeue_probed(i);
+                    }
+                    return Err(e);
+                }
+                // Not these files' failure (`file_error`).
+                if crate::conn::is_deferred_request_error(&e) {
+                    return Err(e);
+                }
+                let hint = self.opts.failure_hint().filter(|_| {
+                    fast.iter()
+                        .all(|&i| self.opts.failure_hint_at(&self.job(i).dst()).is_some())
+                });
+                let message = copy_error_message(&e, hint);
+                let corrupted = crate::fsops::corrupted_in_transit(&e);
+                for &i in &fast {
+                    let error = if corrupted {
+                        anyhow::Error::new(crate::fsops::CorruptedInTransit)
+                    } else {
+                        anyhow::anyhow!(message.clone())
+                    };
+                    self.file_error(i, error)?;
+                }
+            }
+        }
+        for (position, &i) in slow.iter().enumerate() {
+            if self.opts.same_host {
+                // A previous neighbour can still have a Finalize
+                // in flight. Settle it before preparing another
+                // neighbour, which can truncate a file in place.
+                let settled = self.settle_publications(true);
+                if settled.is_err() || self.sched.is_aborted() || !self.gate.allowed(self.id) {
+                    for &pending in &slow[position..] {
+                        self.sched.return_unstarted(Item::File(pending));
+                    }
+                    return settled;
+                }
+            }
+            if let Err(e) = self.handle_file(i) {
+                if self.transport_dead() {
+                    for &pending in &slow[position + 1..] {
+                        self.sched.requeue_probed(pending);
+                    }
+                }
+                self.file_error(i, e)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a batch keeps the files that were confirmed before a
+    /// connection failed, even if a peer aborts before the retry, and queues
+    /// only those without replies again. The receiver is on this machine,
+    /// so the lost connection is the source's, and every file sent has been
+    /// answered. Copied again, a file could look like one that its
+    /// existing-file policy keeps. A batch for a remote receiver is retried
+    /// as a whole.
+    fn keeps_confirmed(&self) -> bool {
+        self.transport_dead() && (self.opts.same_host || !self.opts.dst_remote)
+    }
+
     /// Small files are sent without a per-file protocol round trip. The
     /// default publishes sidecars atomically; `--in-place=new` writes a new
     /// file at its name directly when no placement guard requires staging.
     pub(super) fn fast_eligible(&self, idx: usize) -> bool {
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        !self.opts.snapshots.enabled() && !self.opts.dry_run
+        self.past_snapshots(&jobs, idx) && !self.opts.dry_run
             // A source-change retry may have a completed partial to reuse,
             // even when the new source is small enough for a batch.
             && j.attempt == 0
@@ -876,7 +911,7 @@ impl Worker {
             && !job.compared
             && !job.inplace
             && matches!(job.target_condition, TargetCondition::Any)
-            && !self.inspects_destination(job)
+            && !self.inspects_destination(job, None)
             && self.automatic_remote_batches()
     }
 
@@ -914,21 +949,27 @@ impl Worker {
     /// share nothing with its destination: it was compared first
     /// (`compare_candidate`), or it is a single block whose size changed.
     /// Explicit comparison, protected contents, conditional placement,
-    /// hardlink representatives and files too large to compare in groups
-    /// keep the per-file path, which inspects the destination before
-    /// deciding what to write.
+    /// hardlink representatives kept unread and files too large to compare
+    /// in groups keep the per-file path, which inspects the destination
+    /// before deciding what to write.
     fn replaces_in_batch(&self, job: &FileJobData, existing: &Destination) -> bool {
         // `--in-place=update` writes the file where it is, on the per-file
         // path.
         if job.inplace {
             return false;
         }
-        let inspects_destination = self.inspects_destination(job)
+        let inspects_destination = self.inspects_destination(job, Some(existing))
             || self.opts.protects_existing_contents()
             || (!job.compared
                 && (self.compares_first(job, existing)
                     || (self.opts.reuses_blocks()
-                        && job.entry.size > self.compare_group_limits().0)));
+                        && job.entry.size > self.compare_group_limits().0)
+                    // Not compared, it is large enough that an interrupted
+                    // copy can have left a partial to resume. Only the
+                    // per-file path looks for one.
+                    || (self.opts.hardlinks
+                        && job.entry.nlink > 1
+                        && job.entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN)));
         // Publication replaces only the file the scan found under
         // `--only-existing` (`TargetCondition::Matches`), batched or not.
         existing.kind() == Kind::File
@@ -939,8 +980,29 @@ impl Worker {
             && !inspects_destination
     }
 
-    fn inspects_destination(&self, job: &FileJobData) -> bool {
-        job.compare_per_file || (self.opts.hardlinks && job.entry.nlink > 1)
+    fn inspects_destination(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
+        job.compare_per_file || existing.is_some_and(|existing| self.keeps_unread(job, existing))
+    }
+
+    /// Whether `job` is a hardlink representative that the planner found the
+    /// receiver would not keep (`SmallPatch::replace`).
+    pub(super) fn replaces_representative(&self, job: &FileJobData) -> bool {
+        job.replace && self.opts.hardlinks && job.entry.nlink > 1
+    }
+
+    /// Whether `job` is a hardlink representative that is kept for its size
+    /// and time once its other metadata is changed in place, as the planner
+    /// does for other files (`try_expected_match`). A grouped comparison
+    /// would read it.
+    pub(super) fn keeps_unread(&self, job: &FileJobData, existing: &Destination) -> bool {
+        self.opts.hardlinks
+            && job.entry.nlink > 1
+            && !job.replace
+            && !job.compared
+            && self.opts.trusts_size_and_time()
+            && self
+                .opts
+                .metadata_matches(job.rel_bytes(), &job.entry, existing)
     }
 
     /// Whether to compare a file with its destination before copying it:
@@ -951,6 +1013,9 @@ impl Worker {
     fn compares_first(&self, job: &FileJobData, existing: &Destination) -> bool {
         let same_size = existing.size() == job.entry.size;
         existing.kind() == Kind::File
+            // Without block reuse one that has to be replaced is sent whole,
+            // whatever it holds.
+            && (self.opts.reuses_blocks() || !self.replaces_representative(job))
             && ((self.opts.reuses_blocks() && (same_size || job.entry.size > self.patch_block()))
                 || ((self.opts.checksum || self.opts.protects_existing_contents()) && same_size))
     }
@@ -988,7 +1053,7 @@ impl Worker {
         }
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
-        !self.opts.snapshots.enabled() && !j.compared
+        self.past_snapshots(&jobs, idx) && !j.compared
             && !self.opts.dry_run
             && j.attempt == 0
             && self.batches_expected(j, jobs.destination(idx))
@@ -1006,10 +1071,12 @@ impl Worker {
                 j.target_condition,
                 TargetCondition::Any | TargetCondition::Matches { .. }
             )
-            && !self.inspects_destination(j)
+            && !self.inspects_destination(j, jobs.destination(idx))
             // The per-file path compares a protected file again before it
-            // replaces one the receiver will not keep.
-            && !(j.replace && self.opts.protects_existing_contents())
+            // replaces one the receiver will not keep, or links other names
+            // to it.
+            && !(self.opts.protects_existing_contents()
+                && (j.replace || (self.opts.hardlinks && j.entry.nlink > 1)))
             && jobs.destination(idx).map_or_else(|| {
                 self.streams_new_file(j)
                     && !self.split_new_upload(idx)
@@ -1181,9 +1248,12 @@ impl Worker {
                 source_rtt_us.saturating_mul(16),
             ));
         let adaptive = self.adaptive_batches();
-        let mut reads =
-            std::collections::VecDeque::<(std::ops::Range<usize>, usize, std::time::Instant)>::new(
-            );
+        let mut reads = std::collections::VecDeque::<(
+            std::ops::Range<usize>,
+            usize,
+            std::time::Instant,
+            Option<Portion>,
+        )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
         let result = (|| -> Result<()> {
             'issuing: loop {
@@ -1221,12 +1291,7 @@ impl Worker {
                     if !self.gate.allowed(self.id) || self.sched.is_aborted() {
                         break;
                     }
-                    let limit = if adaptive {
-                        self.batch_budget.limit()
-                    } else {
-                        WorkSize::UNLIMITED
-                    };
-                    let Some(group) = next_group(limit) else {
+                    let Some(group) = next_group(self.claim_limit()) else {
                         break;
                     };
                     // Reserve the entire read together. Per-file waits could
@@ -1254,13 +1319,23 @@ impl Worker {
                         break;
                     }
                     let count = requests.len();
+                    let mut portion = None;
                     if count > 0 {
+                        if self.opts.same_host && self.sharing.is_some() {
+                            portion = self.sched.read_portion().map(|limit| Portion {
+                                limit,
+                                since: std::time::Instant::now(),
+                                delivered: (self.progress.bytes(), self.progress.files()),
+                            });
+                        }
+                        self.src
+                            .limit_small_read(portion.map(|portion| portion.limit));
                         self.sched
                             .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
-                    reads.push_back((group.clone(), count, started));
+                    reads.push_back((group.clone(), count, started, portion));
                 }
-                let Some((group, count, mut started)) = reads.pop_front() else {
+                let Some((mut group, count, mut started, portion)) = reads.pop_front() else {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
@@ -1275,8 +1350,14 @@ impl Worker {
                     (Vec::new(), std::time::Duration::ZERO)
                 } else {
                     let (response, waited) = self.src.recv_with_wait()?;
-                    match small_blocks(response, count) {
-                        Ok(blocks) => (blocks, waited),
+                    let least = portion.map_or(count, |_| 1);
+                    match small_blocks(response, least..=count) {
+                        Ok(blocks) => {
+                            if let Some(portion) = portion {
+                                self.end_portion(portion, &mut group, blocks.len());
+                            }
+                            (blocks, waited)
+                        }
                         Err(error) => {
                             Self::fail_small_batch(results, group, &error);
                             break 'issuing;
@@ -1383,7 +1464,7 @@ impl Worker {
         // A normal endpoint error consumes its reply. Drain only requests still
         // outstanding; a receive/transport error stops that drain immediately.
         let source_end = (|| {
-            while let Some((group, count, _)) = reads.pop_front() {
+            while let Some((group, count, ..)) = reads.pop_front() {
                 if count > 0 {
                     let response = self.src.recv()?;
                     if let Err(error) = ok(response, "read small batch") {
@@ -1422,6 +1503,35 @@ impl Worker {
             .capacity
             .get()
             .is_some_and(|capacity| capacity.compact(self.gate.active(), self.id));
+    }
+
+    /// How many small files to claim for one request.
+    fn claim_limit(&self) -> WorkSize {
+        let mut limit = if self.adaptive_batches() {
+            self.batch_budget.limit()
+        } else {
+            WorkSize::UNLIMITED
+        };
+        if self.sched.read_portion().is_some() {
+            limit.files = limit.files.min(self.batch_budget.portion);
+        }
+        limit
+    }
+
+    /// A read of `group` ended after so many files. Let any worker read the
+    /// rest, and tell the tuner about slow ones.
+    fn end_portion(&mut self, portion: Portion, group: &mut std::ops::Range<usize>, files: usize) {
+        let took = portion.since.elapsed();
+        self.batch_budget.note_read(files, took, portion.limit);
+        if took >= portion.limit {
+            self.sched
+                .note_slow_read(portion.since, portion.delivered, files);
+        }
+        let read = group.start + files;
+        if let Some(batch) = self.sharing.as_ref().filter(|_| read < group.end) {
+            self.sched.return_unread(batch, read..group.end);
+            group.end = read;
+        }
     }
 
     pub(super) fn adaptive_batches(&self) -> bool {
@@ -1466,11 +1576,7 @@ impl Worker {
         } else {
             usize::MAX
         };
-        let initial = if self.adaptive_batches() {
-            self.batch_budget.limit()
-        } else {
-            WorkSize::UNLIMITED
-        };
+        let initial = self.claim_limit();
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0u64;
@@ -1534,7 +1640,9 @@ impl Worker {
         // None means no destination result: an unissued group or a read
         // drained after another group's error is still safe to requeue.
         let mut results = (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
+        self.sharing = Some(shared.clone());
         let result = self.transfer_small_batches(&jobs, groups, &mut results);
+        self.sharing = None;
         let owned = self.sched.finish_fast_groups(&shared);
         // Fix the caller's ownership even on transport loss, before its retry
         // loop can requeue files that another worker has already taken.
@@ -1554,9 +1662,7 @@ impl Worker {
             .fold((0, 0), |(bytes, files), (job, _)| {
                 (bytes + job.entry.size, files + 1)
             });
-        // Keep confirmed local replies on disconnect, even if a peer
-        // aborts before the retry. Only files without replies go back.
-        if result.is_err() && !(self.opts.same_host && self.transport_dead()) {
+        if result.is_err() && !self.keeps_confirmed() {
             self.progress.bytes_done.fetch_sub(credited, Relaxed);
             self.progress.undo_tuning_files(credited_files);
             return result;
@@ -1844,7 +1950,8 @@ impl Worker {
         // when a destination cannot be read. Larger files already go
         // directly to the per-file comparison.
         let per_file = job.compare_per_file
-            || (job.entry.size > self.compare_group_limits().0 && !self.inspects_destination(job));
+            || (job.entry.size > self.compare_group_limits().0
+                && !self.inspects_destination(job, jobs.destination(idx)));
         per_file
             && job.entry.size > self.whole_reply_limit()
             && self.whole_file_hashes(job.entry.size)
@@ -1913,7 +2020,7 @@ impl Worker {
                 // A worker can retire or another can join while earlier
                 // files are being handled. Each file has its own data window.
                 self.select_windows();
-                self.handle_with_hash(i, &mut hash, false)
+                self.handle_with_hash(i, &mut hash)
                     .or_else(|e| self.file_error(i, e))
             };
             // Preparation can choose another route before the source hashes
@@ -1930,14 +2037,13 @@ impl Worker {
     }
 
     pub(super) fn handle_file(&mut self, idx: usize) -> Result<()> {
-        self.handle_with_hash(idx, &mut None, false)
+        self.handle_with_hash(idx, &mut None)
     }
 
     fn handle_with_hash(
         &mut self,
         idx: usize,
         hash: &mut Option<crate::conn::PendingReply>,
-        snapshot_checked: bool,
     ) -> Result<()> {
         /// How the file is completed once planned.
         enum Plan {
@@ -2011,8 +2117,11 @@ impl Worker {
                 }
             }
 
-            if !snapshot_checked
-                && opts.snapshots.enabled()
+            // A source that changed gets another look in the snapshots.
+            let look_up = opts.snapshots.enabled()
+                && (job.attempt > 0
+                    || !self.sched.jobs.lock().unwrap().has_looked_up_snapshot(idx));
+            if look_up
                 && !job.compare_per_file
                 && !self.sched.is_aborted()
                 && opts.expected_hashes_for(&job).is_none()
@@ -2293,11 +2402,6 @@ impl Worker {
         let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
-                if snapshot_checked && self.transport_dead() {
-                    // This individual copy already rejected its donor. Keep
-                    // that decision if Prepare itself lost its reply.
-                    self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
-                }
                 if self.end_failed_probe(idx, &e) {
                     return Ok(());
                 }
@@ -2316,7 +2420,10 @@ impl Worker {
             }
             Plan::Send(ranges) => (ranges, None),
             Plan::Matched(outcome) => (Vec::new(), Some(outcome)),
-            Plan::Linked => return self.complete_link(idx, job),
+            Plan::Linked => {
+                self.sched.ranges_ready(idx, vec![]);
+                return self.complete_link(job);
+            }
             Plan::Copied => {
                 self.sched.ranges_ready(idx, vec![]);
                 return self.publish(idx, None);
@@ -2376,6 +2483,27 @@ impl Worker {
         }
     }
 
+    fn snapshot_hash_request(&self, job: &WorkerJob) -> Request {
+        Request::FileHash {
+            path: job.src(),
+            source: self.source_reference(job),
+        }
+    }
+
+    /// The source's hash for comparing a snapshot file, or None when its
+    /// size has changed.
+    fn snapshot_source_hash(
+        &self,
+        job: &WorkerJob,
+        response: Response,
+    ) -> Result<Option<crate::hashing::Digest>> {
+        let Response::FileHash { size, hash } = ok(response, "hash snapshot source")? else {
+            bail!("unexpected source hash response");
+        };
+        let algorithm = self.opts.hash_policy.algorithm;
+        Ok((size == job.entry.size).then(|| crate::hashing::Digest::from_hash(algorithm, &hash)))
+    }
+
     /// Link a matching snapshot file. Hash the source only when a candidate
     /// has passed the metadata checks and the copy requires equal contents.
     fn try_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
@@ -2385,20 +2513,11 @@ impl Worker {
             plan: Box::new(plan.clone()),
         })?;
         if reply == SnapshotReply::NeedsHash {
-            let response = self.src.call(Request::FileHash {
-                path: job.src(),
-                source: self.source_reference(job),
-            })?;
-            let Response::FileHash { size, hash } = ok(response, "hash snapshot source")? else {
-                bail!("unexpected source hash response");
+            let response = self.src.call(self.snapshot_hash_request(job))?;
+            let Some(hash) = self.snapshot_source_hash(job, response)? else {
+                return Ok(UNUSED);
             };
-            if size != job.entry.size {
-                return Ok(SnapshotReply::Unused);
-            }
-            plan.hash = Some(crate::hashing::Digest::from_hash(
-                self.opts.hash_policy.algorithm,
-                &hash,
-            ));
+            plan.hash = Some(hash);
             reply = self.snapshot_request(Request::TrySnapshot {
                 path: job.dst(),
                 plan: Box::new(plan),
@@ -2408,33 +2527,51 @@ impl Worker {
                 "receiver asked again for the source hash"
             );
         }
-        if reply != SnapshotReply::Ready {
+        if !matches!(reply, SnapshotReply::Ready { .. }) {
             return Ok(reply);
         }
-        let now = super::publication::source_recheck_reply(
-            self.src
-                .call(super::publication::source_recheck_request(job))?,
-        )?;
+        let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+        let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
         if self.sched.is_aborted() || source_changed(&job.entry, now.as_ref()) {
-            return Ok(SnapshotReply::Unused);
+            return Ok(UNUSED);
         }
         self.publish_snapshot(job)
     }
 
     fn publish_snapshot(&mut self, job: &WorkerJob) -> Result<SnapshotReply> {
+        let request = Request::PublishSnapshots(vec![self.snapshot_link(job)]);
+        let mut replies = self.snapshot_requests(request, 1)?;
+        replies.pop().expect("one reply")
+    }
+
+    fn snapshot_link(&self, job: &WorkerJob) -> SnapshotLink {
         // As in `publication_checks`: a source file this copy writes named
         // as one of this file's partials is not an earlier copy's.
-        let dst = job.dst();
-        let remove_partials = !self.writes_partial_named_payload_for(&dst);
-        self.snapshot_request(Request::PublishSnapshot {
-            path: dst,
-            remove_partials,
-        })
+        let path = job.dst();
+        SnapshotLink {
+            remove_partials: !self.writes_partial_named_payload_for(&path),
+            path,
+        }
     }
 
     fn snapshot_request(&mut self, request: Request) -> Result<SnapshotReply> {
-        match change_ok(self.dst.call(request)?, "snapshot basis")? {
+        match change_ok(self.dst.call(request)?, SNAPSHOT_REQUEST)? {
             Response::Snapshot(reply) => Ok(reply),
+            other => bail!("unexpected snapshot response {other:?}"),
+        }
+    }
+
+    /// The same for a request about `count` files, each with its own result.
+    fn snapshot_requests(
+        &mut self,
+        request: Request,
+        count: usize,
+    ) -> Result<Vec<Result<SnapshotReply>>> {
+        match change_ok(self.dst.call(request)?, SNAPSHOT_REQUEST)? {
+            Response::Snapshots(replies) if replies.len() == count => Ok(replies
+                .into_iter()
+                .map(|reply| reply.map_err(|error| ChangeFailed::replying(SNAPSHOT_REQUEST, error)))
+                .collect()),
             other => bail!("unexpected snapshot response {other:?}"),
         }
     }
@@ -2650,10 +2787,8 @@ impl Worker {
             && !len.is_multiple_of(self.opts.block)
             && matches!(source, Response::Err(_) | Response::EndpointError(_))
         {
-            let now = super::publication::source_recheck_reply(
-                self.src
-                    .call(super::publication::source_recheck_request(job))?,
-            )?;
+            let request = super::publication::source_recheck_request(std::slice::from_ref(job));
+            let now = super::publication::single_recheck_reply(self.src.call(request)?)?;
             if let Some(now) =
                 now.filter(|entry| entry.kind == Kind::File && entry.size > job.entry.size)
             {
@@ -4321,6 +4456,7 @@ impl Worker {
             // the contents even when that same quick check would pass.
             let quick = opts.hardlinks
                 && job.entry.nlink > 1
+                && !job.replace
                 && !job.compared
                 && !opts.has_expected_for(job)
                 && self.quick_match(job);
@@ -4604,6 +4740,10 @@ impl Worker {
         Ok(())
     }
 }
+
+/// What a failed request about snapshot files is reported as.
+const SNAPSHOT_REQUEST: &str = "snapshot basis";
+const UNUSED: SnapshotReply = SnapshotReply::Unused { partials: false };
 
 /// Where snapshot directories hold `job`'s file: its path in the copy's
 /// destination, or, for a file copied to an exact name, that name.

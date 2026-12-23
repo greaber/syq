@@ -209,6 +209,16 @@ impl StartRule {
             self.batch_bytes,
         )
     }
+
+    /// The most workers for a same-machine copy that is planned completely
+    /// before any start. An earlier copy can have taught far more than so few
+    /// files can use, and even a worker without a file or a range has to
+    /// connect.
+    fn learned_for_small_plan(&self, files: usize, bytes: u64, min_split: u64) -> usize {
+        let ranges = usize::try_from(bytes / min_split).unwrap_or(usize::MAX);
+        let pieces = files.saturating_add(ranges);
+        self.workers.min(pieces.max(tune::start_local()))
+    }
 }
 
 /// The first fixed worker or first two automatic workers can use the
@@ -663,18 +673,6 @@ fn has_batch_replacement(jobs: &crate::sched::Jobs, from: usize) -> bool {
     })
 }
 
-/// Budget a second group of stages for the first few snapshot workers.
-/// The local receiver inherits our descriptor limit. Only overlap if its
-/// staging quarter can cover the entire registry. Allow for the full worker
-/// pool even before it grows and leave half the spare room for interrupted work.
-fn snapshot_overlap_workers(workers: usize, nofile: u64) -> usize {
-    if nofile / 4 < crate::fsops::MAX_HELD_STAGES as u64 {
-        return 0;
-    }
-    let groups = crate::fsops::MAX_HELD_STAGES / publication::SNAPSHOT_GROUP;
-    workers.min(groups.saturating_sub(workers) / 2)
-}
-
 pub struct Opts {
     /// Worker paths are relative to the selected source base. Keep that
     /// context for verbose output without changing the registered paths.
@@ -712,7 +710,6 @@ pub struct Opts {
     pub widen_dirs: WidenDirs,
     pub hardlinks: bool,
     snapshots: crate::fsops::snapshots::Options,
-    snapshot_overlap_workers: usize,
     pub sparse: bool,
     pub inode_preservation: crate::inode_metadata::Selection,
     hardlink_completions: Mutex<std::collections::HashMap<usize, Option<(u64, u64)>>>,
@@ -1183,6 +1180,18 @@ fn print_benchmark_observations(opts: &Opts) {
     }
 }
 
+/// How far a command shares its SSH connection. The default is within the
+/// command.
+#[derive(Default)]
+struct Sharing {
+    /// An `--rsh` command's own ssh options.
+    ssh: Option<crate::persistence::SshOptions>,
+    /// With persistence on, the connection stays open.
+    persist: bool,
+    /// Otherwise, the login may go on to the next command.
+    keep: bool,
+}
+
 pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
     if let Some(spec) = crate::destination::account_copy::operation(loc, args)? {
         return Ok(Endpoint::Remote(spec));
@@ -1203,7 +1212,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 .clone()
                 .or_else(|| args.receiver.restricted_grant.clone())
                 .or_else(|| args.receiver.source_directive.clone());
-            let rsh = parse_rsh(&args.rsh)?;
+            let mut rsh = parse_rsh(&args.rsh)?;
             if loc.port.is_some() && args.rsh.is_some() && !rsh[0].ends_with("ssh") {
                 bail!(
                     "an explicit endpoint SSH port requires the default ssh or an --rsh command whose executable is ssh"
@@ -1215,26 +1224,41 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
             // it by the invoking machine and never persists a login on the
             // server. An enrolled receiver's connections log in with the
             // copy's entry key, and share a connection as a copy without
-            // persistence does: one of the copy's own, which ends with it.
+            // persistence does: one of the copy's own, which ends with it. The
+            // same goes for whether the login may go on to the next command,
+            // except that a coordinator on a server never leaves one there.
             let named = crate::destination::is_named(&restricted_grant);
-            let sharing: Option<(Option<crate::persistence::SshOptions>, bool)> = match &args.rsh {
+            let sharing = match &args.rsh {
                 _ if restricted_grant.is_some() && !named => {
-                    crate::conn::shareable_ssh_options(&rsh).map(|_| (None, false))
+                    crate::conn::shareable_ssh_options(&rsh).map(|_| Sharing::default())
                 }
-                None => Some((None, true)),
+                None => Some(Sharing {
+                    ssh: None,
+                    persist: true,
+                    keep: !args.route.delegated,
+                }),
                 Some(_) if args.route.delegated || restricted_grant.is_some() => None,
                 Some(_) => crate::conn::shareable_ssh_options(&rsh).map(|sharing| {
-                    if sharing.options.is_empty() {
-                        return (None, sharing.persist);
-                    }
-                    let directory = std::env::current_dir().ok();
-                    match crate::conn::persistent_ssh_options(sharing.options, directory.as_deref())
-                    {
-                        Some(options) => (Some(options), sharing.persist),
-                        // A relative path or command directory that cannot be
-                        // recorded cannot be keyed safely; share only within
-                        // this run.
-                        None => (None, false),
+                    let ssh = if sharing.options.is_empty() {
+                        None
+                    } else {
+                        let directory = std::env::current_dir().ok();
+                        let options = crate::conn::persistent_ssh_options(
+                            sharing.options,
+                            directory.as_deref(),
+                        );
+                        if options.is_none() {
+                            // A relative path or command directory that cannot
+                            // be recorded cannot be keyed safely; share only
+                            // within this run.
+                            return Sharing::default();
+                        }
+                        options
+                    };
+                    Sharing {
+                        ssh,
+                        persist: sharing.persist,
+                        keep: sharing.keep,
                     }
                 }),
             };
@@ -1243,7 +1267,7 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                 // A receiving machine's route keeps a private connection for
                 // this run.
                 Some(_) if named => Some(Arc::new(SshMultiplexer::new()?)),
-                Some((ssh, persist)) => {
+                Some(Sharing { ssh, persist, keep }) => {
                     // Connection sharing and persistence only save logins. When
                     // their local state cannot be used, connect without them. An
                     // explicit --pscope is a command-line argument, so a bad one
@@ -1277,7 +1301,23 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                             None
                         }
                     };
-                    match persistent {
+                    let handing_on = || {
+                        // Debug output would go on after the command, and an
+                        // operation that handles signals itself might not end
+                        // its login when it is interrupted.
+                        let ends = crate::output::debug()
+                            || crate::process::signals::operation_cancels_on_signals();
+                        let multiplexer = (keep && !ends)
+                            .then(|| SshMultiplexer::handing_on().ok())
+                            .flatten()?;
+                        // Such a login does not run in this directory.
+                        if let Ok(directory) = std::env::current_dir() {
+                            let options = crate::conn::absolute_ssh_files(&rsh[1..], &directory);
+                            rsh.splice(1.., options);
+                        }
+                        Some(multiplexer)
+                    };
+                    match persistent.or_else(handing_on) {
                         Some(multiplexer) => Some(multiplexer),
                         None => SshMultiplexer::new()
                             .inspect_err(|error| {
@@ -1297,6 +1337,8 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     && !args.no_bootstrap,
                 restricted_grant,
                 ssh_multiplexer,
+                no_udp_option: (!args.no_udp)
+                    .then(|| interface_option(args, "--no-udp", "--syq-no-udp")),
                 quiet: args.quiet,
                 receiver_host: args
                     .receiver
@@ -1586,7 +1628,7 @@ fn file_mode(opts: &Opts, rel: &[u8], entry: &impl ScannedFile) -> u32 {
 enum SmallCopy {
     /// The copy completed on the control connection and the run is settled.
     Done(i32),
-    /// Not applicable, not fresh, or refused by the receiver. Nothing was
+    /// Not applicable, not fresh, or refused by the receiver. No file was
     /// written and the control session is untouched, so the ordinary engine
     /// continues on the same connections and reports any error itself.
     Declined,
@@ -1596,7 +1638,8 @@ enum SmallCopy {
     /// holds the destination root, so the engine continues on a fresh control
     /// session; a restricted destination's preparation installed nothing, so
     /// its copy continues on the same one. The engine reports any failure.
-    Reconnect,
+    /// It must write into the same directory, whose device and inode this is.
+    Reconnect(Option<(u64, u64)>),
 }
 
 struct SmallCopySources {
@@ -1851,10 +1894,10 @@ const CAPPED_SMALL_COPY_SECONDS: u64 = 1;
 
 fn small_blocks(
     response: Response,
-    count: usize,
+    counts: std::ops::RangeInclusive<usize>,
 ) -> Result<Vec<std::result::Result<SmallBlock, WireError>>> {
     match ok(response, "read small batch")? {
-        Response::SmallBlocks(blocks) if blocks.len() == count => Ok(blocks),
+        Response::SmallBlocks(blocks) if counts.contains(&blocks.len()) => Ok(blocks),
         other => bail!("unexpected response {other:?}"),
     }
 }
@@ -1997,6 +2040,18 @@ fn attempt_small_copy(
         targets.push((dst_path, rel_bytes, rel));
     }
 
+    let exceeds_cap = |bytes: u64| {
+        pacing.as_ref().is_some_and(|(budget, _)| {
+            bytes > budget.rate().saturating_mul(CAPPED_SMALL_COPY_SECONDS)
+        })
+    };
+    // The engine creates a missing directory where it is sure to be needed:
+    // for a restricted receiver, for a setting that only it tries, and where
+    // the files, none of which can be there, would take too long at the cap.
+    let may_create_directory = args.receiver.restricted_grant.is_none()
+        && args.tcp_congestion.is_none()
+        && !exceeds_cap(total);
+
     let flags = publication_metadata_flags(opts.flags);
     let files = entries
         .iter()
@@ -2035,6 +2090,7 @@ fn attempt_small_copy(
             .clone()
             .map(|text| (text, opts.expressions.now)),
         directory,
+        create_directory: may_create_directory.then_some(NEW_DIRECTORY_MODE),
         symlink_policy: opts.operator_symlink_policy,
         request_prefix,
         identity: SmallCopyIdentity {
@@ -2087,7 +2143,7 @@ fn attempt_small_copy(
             } else {
                 let count = reads.len();
                 reader.send(Request::ReadSmallBatch(reads))?;
-                small_blocks(reader.recv()?, count)?
+                small_blocks(reader.recv()?, count..=count)?
             }
             .into_iter();
             let mut payloads = Vec::new();
@@ -2158,9 +2214,23 @@ fn attempt_small_copy(
     // Preparation selects the destination directory on the receiver. After
     // that, a rejected copy leaves the session changed, so it cannot decline.
     let mut prepared = false;
+    // The engine may go on in the directory of the offer, which may also have
+    // created it.
+    let mut offered = None;
+    let mut note_directory = |anchor: &DirectoryAnchor, created: bool| {
+        offered = Some((anchor.dev, anchor.ino));
+        if created && args.native.placement == Placement::Into {
+            progress.container_created.store(true, Relaxed);
+        }
+    };
     let response = match dst_ctl.call(Request::PrepareSmallFiles(request))? {
-        Response::SmallFilesPrepared(needed) => {
+        Response::SmallFilesPrepared {
+            needed,
+            anchor,
+            created,
+        } => {
             prepared = true;
+            note_directory(&anchor, created);
             if needed.len() != entries.len() {
                 bail!("small copy returned a mismatched selection count");
             }
@@ -2174,18 +2244,16 @@ fn attempt_small_copy(
                 .filter(|(_, needed)| **needed)
                 .map(|(entry, _)| entry.size)
                 .sum();
-            if let Some((budget, _)) = &pacing {
-                if requested > budget.rate().saturating_mul(CAPPED_SMALL_COPY_SECONDS) {
-                    if debug() {
-                        crate::output::diagnostic!(
-                            "syq: small copy: {requested} bytes would take over {CAPPED_SMALL_COPY_SECONDS} s at the bandwidth cap; using the ordinary engine on {}",
-                            fallback_connection(args)
-                        );
-                    }
-                    // No payload was sent; fall back as when reading the
-                    // sources fails.
-                    return Ok(SmallCopy::Reconnect);
+            if exceeds_cap(requested) {
+                if debug() {
+                    crate::output::diagnostic!(
+                        "syq: small copy: {requested} bytes would take over {CAPPED_SMALL_COPY_SECONDS} s at the bandwidth cap; using the ordinary engine on {}",
+                        fallback_connection(args)
+                    );
                 }
+                // No payload was sent; fall back as when reading the
+                // sources fails.
+                return Ok(SmallCopy::Reconnect(offered));
             }
             drop(planning.take());
             let setup = progress.clock.setup.begin();
@@ -2193,7 +2261,7 @@ fn attempt_small_copy(
             let Ok(mut reader) =
                 src_ep.connect_with_sources(args.compress, roots.to_vec(), true, None)
             else {
-                return Ok(SmallCopy::Reconnect);
+                return Ok(SmallCopy::Reconnect(offered));
             };
             configure_hashing(&mut *reader, opts.hash_policy)?;
             if let Some(actor) = &native_actor {
@@ -2201,7 +2269,7 @@ fn attempt_small_copy(
                     .observe(&progress.observations, actor, true, 0)
                     .is_err()
                 {
-                    return Ok(SmallCopy::Reconnect);
+                    return Ok(SmallCopy::Reconnect(offered));
                 }
                 if let Err(error) = dst_ctl.observe(&progress.observations, actor, false, 0) {
                     // A restricted receiver's copy has one control connection.
@@ -2210,7 +2278,7 @@ fn attempt_small_copy(
                     }
                     // Nothing has been copied yet. Reopen the control connection before
                     // entering the ordinary transfer path; never use lost framing.
-                    return Ok(SmallCopy::Reconnect);
+                    return Ok(SmallCopy::Reconnect(offered));
                 }
             }
             drop(setup);
@@ -2218,7 +2286,7 @@ fn attempt_small_copy(
             // Reconnect before falling back to the engine: preparation
             // retained the receiver directory, but no payload was sent.
             let Some(payloads) = read_payloads(&mut *reader, &needed)? else {
-                return Ok(SmallCopy::Reconnect);
+                return Ok(SmallCopy::Reconnect(offered));
             };
             if debug() {
                 crate::output::diagnostic!(
@@ -2246,6 +2314,9 @@ fn attempt_small_copy(
         }
         other => other,
     };
+    if let Response::SmallFilesCopied(response) = &response {
+        note_directory(&response.anchor, response.created);
+    }
     let results = match response {
         Response::SmallFilesCopied(SmallCopyResponse {
             outcome: SmallCopyOutcome::Published(results),
@@ -2299,7 +2370,7 @@ fn attempt_small_copy(
                     fallback_connection(args)
                 );
             }
-            return Ok(SmallCopy::Reconnect);
+            return Ok(SmallCopy::Reconnect(offered));
         }
         Response::SmallFilesCopied(_) => bail!("small copy returned a mismatched result count"),
         // The receiver rejected the payloads, for example after a payload
@@ -2317,7 +2388,7 @@ fn attempt_small_copy(
                     fallback_connection(args)
                 );
             }
-            return Ok(SmallCopy::Reconnect);
+            return Ok(SmallCopy::Reconnect(offered));
         }
         // The receiver could not select the directory; the engine's own
         // preflight reproduces and reports that condition.
@@ -2519,11 +2590,9 @@ fn attempt_small_copy(
     drop(_native_work);
     drop(finalization);
     progress.finish(exit_code == 0);
-    // The shortcut can only publish into an existing directory. A missing
-    // container sends the copy through the ordinary planner.
     let mut terminal = progress.result_record(status, exit_code, false, false, false);
     if args.native.placement == Placement::Into {
-        terminal.container_created = Some(false);
+        terminal.container_created = Some(progress.container_created.load(Relaxed));
     }
     let elapsed = progress.display_elapsed().as_secs_f64();
     if !args.quiet && !args.output.suppress_summary {
@@ -2532,10 +2601,13 @@ fn attempt_small_copy(
             Some(summary::Details {
                 progress,
                 opts,
-                container: None,
+                container: progress
+                    .container_created
+                    .load(Relaxed)
+                    .then(|| display_plan_target(dst, &operator_dst_root, args)),
                 target: display_plan_target(
                     dst,
-                    if targets.len() == 1 {
+                    if targets.len() + excluded == 1 {
                         &targets[0].0
                     } else {
                         &operator_dst_root
@@ -3704,7 +3776,6 @@ fn run_transfer(
             .cloned(),
         source_host: plan_host(&srcs[0], &args),
         local_copy_fd_budget: true,
-        snapshot_overlap_workers: 0,
         local_range_workers: Default::default(),
         hash_policy: args.hashing,
         mapping_metadata: mapping_entries
@@ -3868,12 +3939,6 @@ fn run_transfer(
     } else {
         args.transfer.connections
     };
-    if opts.snapshots.enabled() && opts.src_remote && !opts.dst_remote {
-        if let Ok(limits) = crate::fsops::nofile_limits() {
-            opts.snapshot_overlap_workers =
-                snapshot_overlap_workers(maximum_workers, limits.rlim_cur);
-        }
-    }
     let local_descriptors = autotune
         .then(crate::resources::Descriptors::current)
         .flatten();
@@ -4427,6 +4492,7 @@ fn run_transfer(
                         cached_clone_staging: false,
                         fast_batch_files,
                         batch_budget: WorkBudget::default(),
+                        sharing: None,
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
@@ -4633,18 +4699,75 @@ fn run_transfer(
                 .ok();
         }
     };
+    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
+    let mut requested_tcp_listeners = Vec::new();
+    // A bandwidth limit needs a reply from the source before its listener.
+    // Otherwise that is requested along with registering the sources, and so
+    // is the scan of a single one that nothing else can come before.
+    let source_goes_ahead = opts.src_remote
+        && !opts.restricted_source
+        && early_sources.is_none()
+        && args.transfer.bwlimit_bytes == 0;
+    let scan_at_once = source_goes_ahead
+        && srcs.len() == 1
+        && opts.can_queue_scans()
+        && !helpers_hold_the_only_tcp_port(tcp_ports)
+        && !opts.snapshots.enabled()
+        && args.files_from.is_none()
+        && args.mapping.input.is_none()
+        // The source is looked at again before its new directory is created.
+        && !(args.native.placement == Placement::Into
+            && args.native.target_existence == Existence::New);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
-        None => (
-            register_source_roots(
+        None => {
+            #[cfg(debug_assertions)]
+            let requested = |what: &str| {
+                crate::fsops::record_test_event("SYQ_TEST_SOURCE_REQUESTS", format_args!("{what}"))
+            };
+            let registration = request_source_roots(
                 &mut *src_ctl,
                 srcs,
                 &args,
                 source_shared_workers,
                 source_independent_handoff_workers,
-            )?,
-            None,
-        ),
+            )?;
+            #[cfg(debug_assertions)]
+            requested("register")?;
+            // After the registration, which counts what the source has open.
+            if let (true, Some(ports), Endpoint::Remote(spec)) =
+                (source_goes_ahead, tcp_ports, &src_ep)
+            {
+                #[cfg(debug_assertions)]
+                requested("listen")?;
+                match spec.request_tcp_listener(
+                    &mut *src_ctl,
+                    args.no_tcp_encryption,
+                    ports,
+                    args.tcp_congestion.as_deref(),
+                    None,
+                ) {
+                    Ok(requested) => requested_tcp_listeners.push((true, spec.clone(), requested)),
+                    Err(error) => {
+                        handle_tcp_setup_error(&args, spec, ports, error, &sched, &progress)?
+                    }
+                }
+            }
+            if scan_at_once {
+                #[cfg(debug_assertions)]
+                requested("scan")?;
+                src_ctl.scan_registered(
+                    &srcs[0].path,
+                    srcs[0].follows_root(args.follows_native_source_paths()),
+                    srcs[0].selection == crate::cli::SourceSelection::File,
+                )?;
+            }
+            let roots = take_source_roots(&mut *src_ctl, registration, srcs, &args)?;
+            if scan_at_once {
+                src_ctl.registered_scan_is_of(&roots[0].selection);
+            }
+            (roots, None)
+        }
     };
     let source_filesystem = registered_sources
         .first()
@@ -4712,6 +4835,10 @@ fn run_transfer(
         }
     }
     drop(planning);
+    // The directory of a small copy that was not finished, and the session
+    // that keeps it open, so that its inode number stays its own.
+    let mut offered_directory = None;
+    let mut offered_session = None;
     // The bounded offer replaces the destination configuration turn. Its
     // selected payloads use this control connection without data workers.
     if small_copy_candidate {
@@ -4737,13 +4864,15 @@ fn run_transfer(
                 dst_ctl.detach();
                 return Ok(code);
             }
-            SmallCopy::Reconnect if args.receiver.restricted_grant.is_none() => {
+            SmallCopy::Reconnect(directory) if args.receiver.restricted_grant.is_none() => {
+                offered_directory = directory;
                 let _setup = progress.clock.setup.begin();
-                dst_ctl = copy_control(&dst_ep, &args)?;
+                let session = copy_control(&dst_ep, &args)?;
+                offered_session = Some(std::mem::replace(&mut dst_ctl, session));
             }
             // A restricted receiver's session is as it was before the
             // shortcut, so its copy goes on over its one control connection.
-            SmallCopy::Declined | SmallCopy::Reconnect => {
+            SmallCopy::Declined | SmallCopy::Reconnect(_) => {
                 dst_ctl.send_expecting_ok(transfer_hashing(&dst_ep, &args), "configure hashing")?;
             }
         }
@@ -4755,15 +4884,16 @@ fn run_transfer(
         gate.set_history(history.clone());
     }
     let setup = progress.clock.setup.begin();
-    let tcp_ports = use_tcp.then(|| parse_ports(&args.tcp_ports)).transpose()?;
     // The listener requests share a round trip with the destination root
     // stat; their replies are read once the stat returns.
-    let mut requested_tcp_listeners = Vec::new();
     if let Some(ports) = tcp_ports {
         for (source, ep, ctl) in [
             (true, &src_ep, &mut src_ctl),
             (false, &dst_ep, &mut dst_ctl),
         ] {
+            if source && source_goes_ahead {
+                continue;
+            }
             if let Endpoint::Remote(spec) = ep {
                 match spec.request_tcp_listener(
                     &mut **ctl,
@@ -4817,20 +4947,77 @@ fn run_transfer(
             other => bail!("unexpected response {other:?}"),
         }
     }
-    // The directory a copy to a remote destination is likely to write into.
-    // Its receiver looks the destination up and prepares that directory in
-    // one round trip. Placements that require a new or existing target settle
-    // it between the two, and so does `--existing`.
-    let prepared_directory = (args.receiver.restricted_grant.is_none()
+    // Whether the copy fills or goes into a destination that is missing,
+    // rather than creating one file there.
+    let missing_is_dir = match args.native.placement {
+        Placement::Into => true,
+        Placement::As => false,
+        Placement::Rsync => {
+            multiple_source_operands || dst.copies_contents() || args.files_from.is_some()
+        }
+    };
+    // The directory `--into-new` names is created without replacing
+    // anything: one another program creates there after it was found missing
+    // is refused as an earlier one is.
+    let root_create_condition = if args.native.target_existence == Existence::New
+        && missing_is_dir
+        && crate::checks::enabled(crate::checks::Check::ExistingFileConditions)
+    {
+        TargetCondition::Absent
+    } else {
+        TargetCondition::Any
+    };
+    // A directory target takes a contents source's metadata, which the
+    // planner sends only once it has scanned the source root. When its
+    // permissions or group are copied, create the root private until they
+    // have landed; the value is the mode it would otherwise have been
+    // created with. Otherwise `syq rsync` creates it as rsync creates any
+    // new directory: with its source's mode and owner access, which it
+    // loses at the end if its source has none, so an interrupted copy
+    // leaves it as it ends. Native cp creates it as `mkdir` does.
+    let contents_source = srcs.iter().position(Location::copies_contents).filter(|_| {
+        missing_is_dir
+            && !args.dry_run
+            && !args.existing
+            && args.files_from.is_none()
+            && args.mapping.input.is_none()
+    });
+    let new_root_is_private =
+        contents_source.is_some() && opts.flags & (flags::MODE | flags::GROUP) != 0;
+    // Registering the source root read its mode, so this takes no lookup.
+    let root_source_mode = contents_source
+        .filter(|_| !new_root_is_private && opts.rsync_creation)
+        .and_then(|index| {
+            source_roots.get().expect("source roots registered")[index].directory_mode
+        });
+    let new_directory_mode = if new_root_is_private {
+        0o700
+    } else {
+        root_source_mode.unwrap_or(NEW_DIRECTORY_MODE)
+    };
+    // The receiver of a copy to a remote destination looks the destination up
+    // and prepares the directory the copy writes into in one round trip. It
+    // also creates that directory if it is missing, unless something can still
+    // stop the copy before then.
+    let prepares_destination = args.receiver.restricted_grant.is_none()
         && dst.is_remote()
         && !srcs[0].is_remote()
         && !expand_exact_home
-        && !args.existing
-        && args.native.target_existence == Existence::Any)
-        .then(|| match args.native.placement {
-            Placement::Into | Placement::Rsync => operator_dst_root.clone(),
-            Placement::As => parent_path(&operator_dst_root),
-        });
+        && !args.existing;
+    // Once a directory that must be new exists, the same command fails.
+    // So confirm the source before creating it, unless that waits for
+    // the scan anyway. A source directory is held open, so nothing can
+    // take its place.
+    let confirms_sources = args.native.placement == Placement::Into
+        && args.native.target_existence == Existence::New
+        && !defer_destination_mutations
+        && source_roots
+            .get()
+            .expect("source roots registered")
+            .iter()
+            .any(|root| root.expected_leaf.is_some());
+    let mut confirmed = None;
+    let mut created_destination = None;
     let mut prepared_destination = None;
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
@@ -4838,19 +5025,57 @@ fn run_transfer(
     } else {
         // Only a missing entry establishes a fresh destination. In particular,
         // permission denial must not bypass existing-file selection policies.
-        let entry = match &prepared_directory {
-            Some(directory) => prepare_destination(
+        let entry = if prepares_destination {
+            if confirms_sources {
+                confirmed = Some(confirm_sources(
+                    &mut *src_ctl,
+                    srcs,
+                    source_roots.get().expect("source roots registered"),
+                    &args,
+                ));
+            }
+            // The receiver can still refuse these settings, in replies that
+            // are read after this one.
+            let settings_can_fail =
+                args.tcp_congestion.is_some() || opts.inode_preservation.crtimes;
+            let creates = !args.dry_run
+                && !defer_destination_mutations
+                && offered_directory.is_none()
+                && !settings_can_fail
+                && args.native.target_existence != Existence::Existing
+                && confirmed.as_ref().is_none_or(Result::is_ok)
+                && check_native_sources(
+                    &args,
+                    srcs,
+                    source_roots.get().expect("source roots registered"),
+                )
+                .is_ok();
+            let within = match args.native.placement {
+                Placement::Into => DestinationDirectory::Root,
+                Placement::As => DestinationDirectory::Parent(parent_path(&operator_dst_root)),
+                Placement::Rsync => DestinationDirectory::ByType {
+                    parent: parent_path(&operator_dst_root),
+                    create_root: missing_is_dir,
+                },
+            };
+            hold_after_target_precondition_for_test(&args)?;
+            prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
-                directory,
+                within,
                 opts.operator_symlink_policy,
                 opts.widen_dirs != WidenDirs::All,
+                creates.then_some(NewDestinationDirectory {
+                    mode: new_directory_mode,
+                    require_absent: root_create_condition == TargetCondition::Absent,
+                }),
             )
             .map(|prepared| {
                 prepared_destination = prepared.selected;
                 prepared.entry
-            }),
-            None => inspect_placement_target(&mut *dst_ctl, &operator_dst_root),
+            })
+        } else {
+            inspect_placement_target(&mut *dst_ctl, &operator_dst_root)
         }
         .map_err(|error| with_failure_hint(&opts, error))?;
         // Rsync retains its destination-directory compatibility rule. Native
@@ -4994,7 +5219,7 @@ fn run_transfer(
                 bail!("destination must be a directory when copying multiple sources")
             }
             Some(_) => false,
-            None => multiple_source_operands || dst.copies_contents() || args.files_from.is_some(),
+            None => missing_is_dir,
         },
     };
     // Whether a source fills the destination directory itself, as a contents
@@ -5032,44 +5257,18 @@ fn run_transfer(
             );
         }
     }
-    if args.native.interface != Interface::Rsync {
-        // Native selectors are structural: validate every selected root before
-        // a missing --into target can be created. The registered selection is
-        // authoritative here, so its operator path is not resolved again.
-        // Named symlinks are reported together, as a glob can name several.
-        let mut links = Vec::new();
-        for (source, root) in srcs
-            .iter()
-            .zip(source_roots.get().expect("source roots registered"))
-        {
-            let kind = registered_kind(root);
-            if refuses_named_symlink(source.selection, kind) {
-                links.push(source.path.as_slice());
-            } else {
-                validate_native_source_type(&source.path, source.selection, kind)?;
-            }
-        }
-        if !links.is_empty() {
-            return Err(named_symlink_sources_error(&links, srcs.len()));
-        }
-        // Once a directory that must be new exists, the same command fails.
-        // So confirm the source before creating it, unless that waits for
-        // the scan anyway. A source directory is held open, so nothing can
-        // take its place.
-        let roots = source_roots.get().expect("source roots registered");
-        if args.native.placement == Placement::Into
-            && args.native.target_existence == Existence::New
-            && !defer_destination_mutations
-            && roots.iter().any(|root| root.expected_leaf.is_some())
-        {
-            stat_registered_sources(&mut *src_ctl, srcs, roots, &args, |source, entry| {
-                entry?
-                    .with_context(|| format!("source {} does not exist", display(&source.path)))?;
-                Ok(())
-            })?;
+    // A missing --into target is created only after this, wherever that is.
+    let roots = source_roots.get().expect("source roots registered");
+    check_native_sources(&args, srcs, roots)?;
+    if confirms_sources {
+        match confirmed {
+            Some(confirmed) => confirmed?,
+            None => confirm_sources(&mut *src_ctl, srcs, roots, &args)?,
         }
     }
-    hold_after_target_precondition_for_test(&args)?;
+    if !prepares_destination {
+        hold_after_target_precondition_for_test(&args)?;
+    }
 
     // Select and retain the receiver-side directory that gives the operator's
     // destination its meaning. Every connection later enters this exact inode
@@ -5117,11 +5316,10 @@ fn run_transfer(
     // has just created open: every request reaches that very directory.
     let mut new_root = None;
     let mut prepared_filesystem = None;
-    let mut directory_selection = if let Some(prepared) = prepared_destination.filter(|_| {
-        // rsync's single file goes beside, not into, a missing directory.
-        prepared_directory.as_ref() == Some(&operator_directory)
-            && request_prefix == operator_directory
-    }) {
+    let mut directory_selection = if let Some(prepared) = prepared_destination
+        .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)
+    {
+        created_destination = prepared.created;
         prepared_filesystem = prepared.filesystem;
         if let Some(ticket) = prepared.ticket {
             let selection = prepared
@@ -5173,6 +5371,22 @@ fn run_transfer(
     } else {
         None
     };
+    // What an offer began goes on in its directory, not in another that has
+    // taken the name since.
+    if offered_directory.is_some()
+        && offered_directory
+            != directory_selection
+                .as_ref()
+                .map(|selection| (selection.dev, selection.ino))
+    {
+        bail!(
+            "destination directory {} changed while resolving it",
+            display_plan_target(dst, &operator_directory, &args)
+        );
+    }
+    if let Some(mut session) = offered_session {
+        session.detach();
+    }
     // `--into-new` found its directory missing. One that another program
     // created since is not adopted: the copy refuses it, as the check would
     // have, and later creates its own without replacing anything.
@@ -5608,37 +5822,7 @@ fn run_transfer(
     let root_creatable = dst_root_entry.is_none() && dst_is_dir && !args.existing;
     let mut create_root = root_creatable && !args.dry_run;
     let dry_run_creates_root = root_creatable && args.dry_run;
-    // The directory `--into-new` names is created without replacing
-    // anything: one another program creates there after the check above is
-    // refused as the check refuses it.
-    let root_create_condition = if args.native.target_existence == Existence::New
-        && dst_is_dir
-        && crate::checks::enabled(crate::checks::Check::ExistingFileConditions)
-    {
-        TargetCondition::Absent
-    } else {
-        TargetCondition::Any
-    };
-    // A directory target takes a contents source's metadata, which the
-    // planner sends only once it has scanned the source root. When its
-    // permissions or group are copied, create the root private until they
-    // have landed; the value is the mode it would otherwise have been
-    // created with. Otherwise `syq rsync` creates it as rsync creates any
-    // new directory: with its source's mode and owner access, which it
-    // loses at the end if its source has none, so an interrupted copy
-    // leaves it as it ends. Native cp creates it as `mkdir` does.
-    let contents_source = srcs.iter().position(Location::copies_contents).filter(|_| {
-        create_root && dst_is_dir && args.files_from.is_none() && args.mapping.input.is_none()
-    });
-    let mut private_root = (contents_source.is_some()
-        && opts.flags & (flags::MODE | flags::GROUP) != 0)
-        .then_some(NEW_DIRECTORY_MODE);
-    // Registering the source root read its mode, so this takes no lookup.
-    let root_source_mode = contents_source
-        .filter(|_| private_root.is_none() && opts.rsync_creation)
-        .and_then(|index| {
-            source_roots.get().expect("source roots registered")[index].directory_mode
-        });
+    let mut private_root = (create_root && new_root_is_private).then_some(NEW_DIRECTORY_MODE);
     let defer_operator_directory_creation = use_operator_anchor
         && directory_selection.is_none()
         && may_create_directories
@@ -5680,14 +5864,15 @@ fn run_transfer(
             } else {
                 TargetCondition::Any
             };
-            let (selection, created, anchor, entry) = create_anchored_directory(
-                &mut *dst_ctl,
-                condition,
-                private_root
-                    .filter(|_| dst_is_dir)
-                    .map_or_else(|| root_source_mode.unwrap_or(NEW_DIRECTORY_MODE), |_| 0o700),
-                request_prefix.clone(),
-            )
+            let (selection, created, anchor, entry) = match created_destination.take() {
+                Some(result) => created_directory(result, request_prefix.clone()),
+                None => create_anchored_directory(
+                    &mut *dst_ctl,
+                    condition,
+                    new_directory_mode,
+                    request_prefix.clone(),
+                ),
+            }
             .map_err(|error| {
                 new_root_refused(
                     error,
@@ -5741,11 +5926,7 @@ fn run_transfer(
             &mut *dst_ctl,
             (&dst_root, &shown),
             root_create_condition,
-            if private_root.is_some() {
-                0o700
-            } else {
-                root_source_mode.unwrap_or(NEW_DIRECTORY_MODE)
-            },
+            new_directory_mode,
         )
         .map_err(|error| new_root_refused(error, root_create_condition, &shown))?;
         mutation_root_condition = target_identity(&created);
@@ -6322,6 +6503,9 @@ fn run_transfer(
                 (checked..jobs.len()).all(|idx| jobs[idx].entry.size <= streaming_batch_limit),
             );
             streaming_checked_jobs.set(jobs.len());
+            sched.read_in_portions(
+                local_batches && streaming_all_batched.get() && !streaming_replacement.get(),
+            );
         }
         let all_batched =
             streaming_all_batched.get() && anticipated.largest <= streaming_batch_limit;
@@ -6715,6 +6899,15 @@ fn run_transfer(
     }
     let (all_remote_endpoints_use_tcp, refine_start) = (uses_tcp(), refined_start());
     let slow_first_copy = connections.get().min(SLOW_FIRST_COPY_WORKERS);
+    // The most workers to start for a complete plan.
+    let planned_start = |files, bytes| {
+        let workers = connections.get();
+        if learned_start.get() && opts.same_host {
+            start_rule(workers).learned_for_small_plan(files, bytes, sched.min_split)
+        } else {
+            workers
+        }
+    };
     if scan_err.is_none() && !st.collision {
         match st.assess_fresh_capacity() {
             Ok(assessment) => fresh_capacity_assessment = assessment,
@@ -6743,10 +6936,11 @@ fn run_transfer(
                 if all_small && !opts.tuning.force_ranges() && bwlimit.is_none() {
                     if local_batches {
                         sched.set_batch_start(slow_first_copy);
+                        sched.read_in_portions(true);
                     }
                     start_rule(connections.get()).batched(files, bytes)
                 } else {
-                    connections.get()
+                    planned_start(files, bytes)
                 }
             })
         } else {
@@ -6879,6 +7073,7 @@ fn run_transfer(
                     // tree share one login just because the tail is small.
                     let share = streaming_all_shareable.get()
                         && (0..jobs.len()).all(|idx| shares_ssh_login(&opts, &jobs, idx));
+                    sched.read_in_portions(local_batches && share);
                     if local_batches && share {
                         // Only new files, none too large for a batch.
                         sched.set_batch_start(slow_first_copy);
@@ -6938,10 +7133,11 @@ fn run_transfer(
                             let jobs = sched.jobs.lock().unwrap();
                             jobs.len() == 1
                         };
+                    let most = planned_start(file_jobs, file_bytes);
                     let mut initial = if multiplex_small_files {
                         start_rule(connections.get()).batched(file_jobs, file_bytes)
                     } else {
-                        connections.get()
+                        most
                     };
                     if autotune
                         && fresh_destination
@@ -7084,7 +7280,7 @@ fn run_transfer(
                     );
                     share_ssh_logins(multiplex_small_files && !planned);
                     if single_direct_candidate {
-                        sched.arm_direct_fallback(connections.get());
+                        sched.arm_direct_fallback(most);
                         initial = 1;
                     }
                     spawn_workers(
@@ -7397,7 +7593,7 @@ fn run_transfer(
         } else if transport_setup.get().is_none() {
             "\n  tcp statistics: unavailable (no data was sent)".to_owned()
         } else {
-            format_tcp_stats(&transport_stats.lock().unwrap(), has_ssh_data)
+            format_connection_stats(&transport_stats.lock().unwrap(), has_ssh_data)
         };
         print_statistics(&opts, &progress, &connections, &tcp_stats);
     }
@@ -7789,6 +7985,47 @@ fn registered_kind(root: &RegisteredSourceRoot) -> Kind {
         .map_or(Kind::Dir, |leaf| crate::fsops::entry_kind(leaf.file_type))
 }
 
+/// Native selectors are structural: validate every selected root before a
+/// missing --into target can be created. The registered selection is
+/// authoritative here, so its operator path is not resolved again. Named
+/// symlinks are reported together, as a glob can name several.
+fn check_native_sources(
+    args: &Args,
+    sources: &[Location],
+    roots: &[RegisteredSourceRoot],
+) -> Result<()> {
+    if args.native.interface == Interface::Rsync {
+        return Ok(());
+    }
+    let mut links = Vec::new();
+    for (source, root) in sources.iter().zip(roots) {
+        let kind = registered_kind(root);
+        if refuses_named_symlink(source.selection, kind) {
+            links.push(source.path.as_slice());
+        } else {
+            validate_native_source_type(&source.path, source.selection, kind)?;
+        }
+    }
+    if links.is_empty() {
+        Ok(())
+    } else {
+        Err(named_symlink_sources_error(&links, sources.len()))
+    }
+}
+
+/// Check that every source still exists.
+fn confirm_sources(
+    conn: &mut dyn Conn,
+    sources: &[Location],
+    roots: &[RegisteredSourceRoot],
+    args: &Args,
+) -> Result<()> {
+    stat_registered_sources(conn, sources, roots, args, |source, entry| {
+        entry?.with_context(|| format!("source {} does not exist", display(&source.path)))?;
+        Ok(())
+    })
+}
+
 /// Pipeline a bounded number of lookups, one request per argument. Each
 /// argument keeps its own follow policy and endpoint error. Apply results in
 /// argument order and drain the issued lookups if validation stops early.
@@ -7951,6 +8188,7 @@ pub(crate) fn source_context(source: &Location, args: &Args) -> String {
     }
 }
 
+/// Register the sources of a copy.
 pub(crate) fn register_source_roots(
     conn: &mut dyn Conn,
     sources: &[Location],
@@ -7958,14 +8196,41 @@ pub(crate) fn register_source_roots(
     shared_workers: usize,
     independent_handoff_workers: usize,
 ) -> Result<Vec<RegisteredSourceRoot>> {
+    let registration = request_source_roots(
+        conn,
+        sources,
+        args,
+        shared_workers,
+        independent_handoff_workers,
+    )?;
+    take_source_roots(conn, registration, sources, args)
+}
+
+/// `register_source_roots`, up to its reply, for `take_source_roots`.
+fn request_source_roots(
+    conn: &mut dyn Conn,
+    sources: &[Location],
+    args: &Args,
+    shared_workers: usize,
+    independent_handoff_workers: usize,
+) -> Result<crate::conn::PendingReply> {
     let (base, selections, symlink_policy) = source_registration(sources, args);
-    match conn.call(Request::RegisterSourceRoots {
+    conn.send_pending(Request::RegisterSourceRoots {
         base,
         selections,
         symlink_policy,
         shared_workers,
         independent_handoff_workers,
-    })? {
+    })
+}
+
+fn take_source_roots(
+    conn: &mut dyn Conn,
+    registration: crate::conn::PendingReply,
+    sources: &[Location],
+    args: &Args,
+) -> Result<Vec<RegisteredSourceRoot>> {
+    match conn.take_reply(registration)? {
         Response::SourceRootsRegistered(roots) if roots.len() == sources.len() => Ok(roots),
         Response::SourceRootsRegistered(roots) => bail!(
             "source endpoint registered {} roots for {} selections",
@@ -8042,16 +8307,18 @@ fn destination_filesystem_info(
 fn prepare_destination(
     conn: &mut dyn Conn,
     root: &[u8],
-    directory: &[u8],
+    within: DestinationDirectory,
     symlink_policy: OperatorSymlinkPolicy,
     require_search: bool,
+    create: Option<NewDestinationDirectory>,
 ) -> Result<PreparedDestination> {
     match ok(
         conn.call(Request::PrepareDestination {
             root: root.to_vec(),
-            directory: directory.to_vec(),
+            within,
             symlink_policy,
             require_search,
+            create,
         })?,
         "inspect placement target",
     )? {
@@ -8108,6 +8375,26 @@ fn create_anchored_directory(
         ino: anchor.ino,
     };
     Ok((anchor, created, destination, entry))
+}
+
+/// What `create_anchored_directory` returns, where `prepare_destination` had
+/// the receiver create the directory.
+fn created_directory(
+    result: std::result::Result<CreatedDestination, WireError>,
+    request_prefix: PathBytes,
+) -> Result<(DirectoryAnchor, bool, DestinationAnchor, Entry)> {
+    let created = result
+        .map_err(endpoint_error)
+        .context("create destination directory")?;
+    let destination = DestinationAnchor {
+        destination: RegisteredDestinationRoot {
+            ticket: created.ticket,
+            request_prefix,
+        },
+        dev: created.anchor.dev,
+        ino: created.anchor.ino,
+    };
+    Ok((created.anchor, created.created, destination, created.entry))
 }
 
 fn activate_control_destination(
@@ -8636,6 +8923,7 @@ fn remote_data_transport(spec: &RemoteSpec) -> &'static str {
     match spec.data_transport() {
         DataTransport::EncryptedTcp => "encrypted TCP",
         DataTransport::UnencryptedTcp => "unencrypted TCP",
+        DataTransport::Udp => "encrypted UDP",
         DataTransport::Ssh => "ssh",
     }
 }
