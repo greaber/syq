@@ -301,7 +301,7 @@ pub(crate) fn filesystem(command: Command) -> Command {
                 "performance_tuning" | "block_size" | "whole_file" | "no_whole_file" => {
                     "Performance tuning"
                 }
-                "auth_from" | "rsh" | "syq_path" | "no_bootstrap" | "no_tcp"
+                "auth_from" | "rsh" | "syq_path" | "no_bootstrap" | "no_tcp" | "no_udp"
                 | "no_tcp_encryption" | "tcp_ports" | "tcp_congestion" | "pscope" | "compress"
                 | "no_compress" => "SSH and transport",
                 "coordinate_at"
@@ -435,6 +435,7 @@ fn copy_heading(id: &str) -> (&'static str, usize) {
         | "syq_path"
         | "no_bootstrap"
         | "no_tcp"
+        | "no_udp"
         | "no_tcp_encryption"
         | "tcp_ports"
         | "tcp_congestion"

@@ -253,6 +253,17 @@ impl Engine {
         key: &str,
         checksums: bool,
     ) -> Result<Option<(Object, HeadObjectOutput)>> {
+        self.source_head_within(self.source_requests(), key, checksums)
+            .await
+    }
+
+    /// [`Self::source_head`] within the limit of `requests`.
+    pub(super) async fn source_head_within(
+        &self,
+        requests: &Arc<crate::s3::tuning::Budget>,
+        key: &str,
+        checksums: bool,
+    ) -> Result<Option<(Object, HeadObjectOutput)>> {
         let bucket = self
             .options
             .route
@@ -263,7 +274,7 @@ impl Engine {
         } else {
             client::HeadPurpose::Comparison
         };
-        let slot = self.source_requests().acquire().await;
+        let slot = requests.acquire().await;
         let head = client::version_head_output(
             self.source_client(),
             bucket,

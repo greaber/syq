@@ -643,7 +643,7 @@ impl Engine {
 }
 
 // Missing ancestors are expected for dry runs and --only-existing copies.
-fn metadata_optional(
+pub(super) fn metadata_optional(
     root: &Root,
     path: &RelativePath,
 ) -> Result<Option<crate::rooted::RootMetadata>> {

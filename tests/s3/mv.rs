@@ -25,6 +25,12 @@ fn mv_removes_sources_only_after_copying_to_and_from_s3() {
     scenario("mv");
 }
 
+/// Not only for moves: every command that copies or removes what it lists.
+#[test]
+fn a_listing_that_does_not_say_whether_it_goes_on_loses_nothing() {
+    scenario("undecided");
+}
+
 #[test]
 fn mv_still_checks_the_source_after_a_hash_comparison() {
     scenario("changed");

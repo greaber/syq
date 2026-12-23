@@ -12,7 +12,7 @@
 //! time, so the first of them wait until there are enough to tell which of
 //! these applies.
 use super::*;
-use crate::s3::listing::engine::Store;
+use crate::s3::listing::engine::{Page, Store};
 
 /// How the copy learns about its destination.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,7 +173,7 @@ impl Lookup {
     async fn whole(&self, planned: usize) -> Result<State> {
         let store = self.store();
         let prefix = self.prefix.as_str();
-        let beneath = |page: &listing::engine::Page| {
+        let beneath = |page: &Page| {
             anyhow::ensure!(
                 page.entries
                     .iter()
@@ -182,7 +182,7 @@ impl Lookup {
             );
             Ok(())
         };
-        let first = store.first_key(prefix).await?;
+        let first = Page::shown(store.first_key(prefix).await)?;
         beneath(&first)?;
         // A service that returns more than asked for settles nothing.
         if first.complete && first.entries.len() <= 1 {
@@ -196,17 +196,15 @@ impl Lookup {
         let mut shown = HashMap::new();
         let mut token: Option<String> = None;
         for _ in 0..discovery::PAGES_BEFORE_COPY {
-            let page = store
-                .page(prefix, false, token.as_deref(), None)
-                .await
-                .and_then(|page| {
-                    beneath(&page)?;
-                    anyhow::ensure!(
-                        page.next.is_none() || page.next != token,
-                        "S3 listing repeated its continuation token"
-                    );
-                    Ok(page)
-                });
+            let page = store.page(prefix, false, token.as_deref(), None).await;
+            let page = Page::shown(page).and_then(|page| {
+                beneath(&page)?;
+                anyhow::ensure!(
+                    page.next.is_none() || page.next != token,
+                    "S3 listing repeated its continuation token"
+                );
+                Ok(page)
+            });
             let page = match page {
                 Ok(page) => page,
                 Err(error) => {

@@ -34,6 +34,7 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
+#[cfg(test)]
 pub(super) use transport::http_client;
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
@@ -767,7 +768,8 @@ async fn connect_with(
     fixed_region: bool,
 ) -> Result<Connection> {
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = super::cancel::client(http_client(), uploads);
+    let transport = transport::http_client_for(options.short_of_memory);
+    let transport = super::cancel::client(transport, uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,
@@ -1622,9 +1624,6 @@ pub(super) struct ListOptions<'a> {
     /// Whether another listing goes on at the same time. Then one that looks in
     /// several places at once starts with half as many requests.
     pub beside: bool,
-    /// Whether a page has to say whether it is the last, because the copy goes
-    /// by what the listing leaves out.
-    pub decided: bool,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1654,7 +1653,6 @@ pub(super) async fn list_limited(
         seen,
         again,
         beside,
-        decided,
     } = options;
     use super::listing::{
         self,
@@ -1681,7 +1679,6 @@ pub(super) async fn list_limited(
         first: std::sync::Mutex<Option<Page>>,
         /// Shared with listings that run at the same time.
         slots: Option<&'a tokio::sync::Semaphore>,
-        decided: bool,
         requests: Option<&'a std::sync::Arc<super::tuning::Budget>>,
     }
     impl Store for Checked<'_> {
@@ -1722,12 +1719,6 @@ pub(super) async fn list_limited(
                     self.discovery_denied.store(true, Relaxed);
                 }
             })
-            .and_then(|page| {
-                if self.decided && !delimiter {
-                    page.ensure_decided()?;
-                }
-                Ok(page)
-            })
         }
     }
     // One that filters does not list everything, and one whose first page is
@@ -1744,7 +1735,6 @@ pub(super) async fn list_limited(
         discovery_denied: AtomicBool::new(false),
         first: std::sync::Mutex::new(first),
         slots,
-        decided,
         requests,
     };
     let subtree = |key: &str, directory: bool| match exclusion(

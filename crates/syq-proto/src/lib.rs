@@ -6,4 +6,5 @@ pub mod compression;
 pub mod hashing;
 pub mod payload;
 pub mod tcp_records;
+pub mod udp;
 pub mod wire_budget;

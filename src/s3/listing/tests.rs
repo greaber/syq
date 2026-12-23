@@ -1025,6 +1025,8 @@ struct Served {
     /// The IsTruncated and NextContinuationToken elements of every response,
     /// in place of those that describe the listing.
     ending: Option<&'static str>,
+    /// The response, by its number, that leaves these elements out.
+    unsaid: Option<usize>,
     requests: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
 }
 
@@ -1033,6 +1035,7 @@ impl Served {
         Self {
             keys: std::sync::Arc::new(keys.into_iter().collect()),
             ending,
+            unsaid: None,
             requests: Default::default(),
         }
     }
@@ -1073,10 +1076,11 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for Served {
             .get("continuation-token")
             .map_or(0, |token| token.parse().unwrap());
         let most: usize = query["max-keys"].parse().unwrap();
-        self.requests
-            .lock()
-            .unwrap()
-            .push((prefix.clone(), delimiter));
+        let number = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push((prefix.clone(), delimiter));
+            requests.len()
+        };
         let items: BTreeSet<(String, bool)> = self
             .keys
             .range(prefix.clone()..)
@@ -1089,7 +1093,11 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for Served {
             )
             .collect();
         let mut body = String::from("<ListBucketResult>");
-        body.push_str(&match self.ending {
+        let ending = match self.unsaid {
+            Some(unsaid) if unsaid == number => Some(""),
+            _ => self.ending,
+        };
+        body.push_str(&match ending {
             Some(ending) => ending.to_owned(),
             None if items.len() > start + most => format!(
                 "<IsTruncated>true</IsTruncated><NextContinuationToken>{}</NextContinuationToken>",
@@ -1119,8 +1127,6 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
     for (ending, next, complete) in [
         (None, None, true),
         (Some("<IsTruncated>false</IsTruncated>"), None, true),
-        // IsTruncated left out.
-        (Some(""), None, false),
         (
             Some("<IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken>"),
             Some("1"),
@@ -1141,6 +1147,89 @@ async fn only_a_response_that_says_it_is_not_truncated_completes_a_listing() {
     }
 }
 
+/// Every page comes from the store, so no listing gets one that does not say
+/// whether it goes on, unless it asks for what the page shows.
+#[tokio::test]
+async fn a_response_that_does_not_say_whether_it_goes_on_is_an_error() {
+    let served = Served::new(["p/a".to_owned(), "p/b/c".to_owned()], Some(""));
+    let store = S3 {
+        client: served.client(),
+        bucket: "bucket".into(),
+        divides: false,
+    };
+    for delimiter in [false, true] {
+        let read = || store.page("p/", delimiter, None, None);
+        let error = before_deleting(read().await.unwrap_err());
+        assert!(
+            format!("{error:#}").starts_with("nothing was deleted: incomplete S3 listing: "),
+            "{error:#}"
+        );
+        let page = Page::shown(read().await).unwrap();
+        assert_eq!(page.entries.len() + page.prefixes.len(), 2);
+        assert!(page.next.is_none() && !page.complete);
+        assert!(page.ensure_decided().is_err());
+    }
+    // Other failures show nothing.
+    let error = Page::shown(Err(InvalidPagination::new("contradiction").into())).unwrap_err();
+    assert_eq!(
+        before_deleting(error).root_cause().to_string(),
+        "contradiction"
+    );
+    let error = before_deleting(anyhow::anyhow!("another failure"));
+    assert_eq!(format!("{error:#}"), "another failure");
+}
+
+/// The same for each page of a listing that is large enough to be divided, in
+/// both ways of dividing it. Requests that only help to divide it can do
+/// without an answer.
+#[tokio::test]
+async fn a_divided_listing_is_whole_or_fails_whichever_page_does_not_say_that_it_ends() {
+    let mut keys: Vec<_> = (0..6000)
+        .map(|i| format!("p/d{}/k{i:04}", i % 6))
+        .chain((0..5).map(|i| format!("p/top{i}")))
+        .collect();
+    keys.sort();
+    for divides in [false, true] {
+        let (mut whole, mut failed, mut unsaid) = (0, 0, 1);
+        loop {
+            let served = Served {
+                unsaid: Some(unsaid),
+                ..Served::new(keys.iter().cloned(), None)
+            };
+            let store = S3 {
+                client: served.client(),
+                bucket: "bucket".into(),
+                divides,
+            };
+            let mut found = Vec::new();
+            let listed = engine::enumerate_prefix(&store, "p/", 8, None, |entry| {
+                found.push(entry.key);
+                Ok(())
+            });
+            match listed.await {
+                Ok(_) => {
+                    found.sort();
+                    assert!(found == keys, "divides={divides} response {unsaid}");
+                    whole += 1;
+                }
+                Err(error) => {
+                    assert!(error.is::<InvalidPagination>(), "{error:#}");
+                    failed += 1;
+                }
+            }
+            let requests = served.requests.lock().unwrap();
+            if requests.len() < unsaid {
+                // It is divided: there are listings of single directories.
+                assert!(requests.iter().any(|(prefix, _)| prefix != "p/"));
+                break;
+            }
+            unsaid += 1;
+        }
+        // The last one had nothing left out, and one more a delimiter page.
+        assert!(whole >= 2 && failed >= 6, "{divides} {whole} {failed}");
+    }
+}
+
 #[tokio::test]
 async fn a_token_without_truncation_cannot_end_a_listing_or_decide_a_destination() {
     for ending in [
@@ -1158,7 +1247,7 @@ async fn a_token_without_truncation_cannot_end_a_listing_or_decide_a_destination
             store.page("p/", false, None, None).await,
             engine::read(&store, "p/", true, None).await,
         ] {
-            let error = result.err().expect("contradictory listing was accepted");
+            let error = result.expect_err("contradictory listing was accepted");
             assert!(
                 format!("{error:#}").contains("incomplete S3 listing"),
                 "{ending:?}: {error:#}"

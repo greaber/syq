@@ -702,21 +702,24 @@ fn lone_local_downloads_balance_short_objects_and_keep_both_recovery_layouts() {
     assert!(engine.reusable_part(1024 * MIB, 8 * MIB, 5 * MIB));
     assert!(engine.reusable_part(1024 * MIB, 5 * MIB, 8 * MIB));
     assert!(!engine.reusable_part(1024 * MIB, 8 * MIB, 3 * MIB));
+    // The endpoint seems near in one run, and not in the other.
+    for far in [8, 16] {
+        assert!(engine.reusable_part(1024 * MIB, 64 * MIB, far * MIB));
+        assert!(engine.reusable_part(1024 * MIB, far * MIB, 64 * MIB));
+    }
+    // The parts of this one cannot be smaller than 32 MiB.
+    let size = 320_000 * MIB;
+    let far = planning_engine(&[]);
+    far.tuning.observe_control(Duration::from_millis(100));
+    let sizes = [&engine, &far].map(|engine| engine.part_size(size));
+    assert_eq!(sizes, [64 * MIB, 32 * MIB]);
+    assert!(engine.reusable_part(size, 64 * MIB, 32 * MIB));
+    assert!(engine.reusable_part(size, 32 * MIB, 64 * MIB));
+    assert!(!engine.reusable_part(1024 * MIB, 8 * MIB, 32 * MIB));
+    assert!(!engine.reusable_part(1024 * MIB, 8 * MIB, MIB));
     let explicit = planning_engine(&["--performance-tuning=s3-part-size=9M"]);
     assert!(!explicit.reusable_part(128 * MIB, 9 * MIB, 32 * MIB));
     assert!(!explicit.reusable_part(128 * MIB, 5 * MIB, 8 * MIB));
-}
-
-#[test]
-fn faster_head_preserves_the_part_size_planned_before_recovery() {
-    let engine = planning_engine(&[]);
-    let size = 1 << 30;
-    engine.tuning.observe_control(Duration::from_millis(5));
-    let planned = engine.part_size(size);
-    engine.tuning.observe_control(Duration::from_millis(1));
-    assert_ne!(planned, engine.part_size(size));
-    assert!(engine.reusable_part(size, planned, 8 << 20));
-    assert!(!engine.reusable_part(size, planned, 64 << 20));
 }
 
 #[test]
@@ -1228,4 +1231,23 @@ async fn a_refusal_lowers_the_copy_request_limit_as_it_arrives() {
     let fixed = planning_engine(&["--performance-tuning", "s3-requests=6"]);
     refuse_one(&fixed).await;
     assert_eq!(fixed.tuning.request_limit(), 6);
+}
+
+/// Connections that deletions leave open must not make a count fail that
+/// was fine before them.
+#[test]
+fn a_fixed_count_of_small_uploads_is_settled_before_pruning() {
+    let sizes = || [10, 20].into_iter();
+    let planned = |options: &[&str], largest| {
+        let argv = ["cp", "source", "--to", "s3://bucket", "--into", "backup"];
+        let argv = [&argv[..], &["--prune-before"], options].concat();
+        let engine = super::super::tests::engine(&argv);
+        let workers = engine.workers_before_pruning(largest, sizes(), 32).unwrap();
+        workers.map(|workers| workers.objects)
+    };
+    let fixed = ["--performance-tuning", "s3-objects=3"];
+    assert_eq!(planned(&fixed, 20), Some(3));
+    // Preparation left only the small files of a larger batch.
+    assert_eq!(planned(&fixed, SMALL_UPLOAD + 1), Some(3));
+    assert_eq!(planned(&[], 20), None);
 }

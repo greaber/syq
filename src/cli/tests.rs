@@ -2327,6 +2327,7 @@ mod coordinator_argv_roundtrip {
             syq_path,
             no_bootstrap,
             no_tcp,
+            no_udp,
             no_tcp_encryption,
             tcp_congestion,
             tcp_ports,
@@ -2742,6 +2743,7 @@ mod coordinator_argv_roundtrip {
             assert!(syq_path.is_none(), "{}", ctx());
             assert!(!*no_bootstrap, "{}", ctx());
             assert!(!*no_tcp, "{}", ctx());
+            assert!(!*no_udp, "{}", ctx());
             assert!(!*no_tcp_encryption, "{}", ctx());
             assert!(tcp_congestion.is_none(), "{}", ctx());
             assert_eq!(*tcp_ports, "47600-47699", "{}", ctx());
@@ -2758,6 +2760,7 @@ mod coordinator_argv_roundtrip {
                 assert_eq!(*no_bootstrap, original.no_bootstrap, "{}", ctx());
             }
             assert_eq!(*no_tcp, original.no_tcp, "{}", ctx());
+            assert_eq!(*no_udp, original.no_udp, "{}", ctx());
             assert_eq!(*no_tcp_encryption, original.no_tcp_encryption, "{}", ctx());
             assert_eq!(*tcp_congestion, original.tcp_congestion, "{}", ctx());
             assert_eq!(*tcp_ports, original.tcp_ports, "{}", ctx());
@@ -2973,6 +2976,7 @@ mod coordinator_argv_roundtrip {
                 "--hash-or-copy",
                 "--integrity-checking=transfer=off",
                 "--no-tcp",
+                "--no-udp",
                 "--no-bootstrap",
                 "--no-progress",
                 "--follow",

@@ -2862,6 +2862,9 @@ impl RestrictedAuthority {
         if !request.payloads.is_empty() {
             bail!("a restricted small copy sends contents only once they are requested");
         }
+        if request.create_directory.is_some() {
+            bail!("a restricted small copy writes into an existing directory");
+        }
         if request.hash_policy != self.hash_policy() {
             bail!("hash policy differs from the authorized copy");
         }
@@ -3342,6 +3345,7 @@ impl RestrictedAuthority {
             Request::Hello { .. }
                 | Request::Scan { .. }
                 | Request::TcpListen { .. }
+                | Request::UdpListen { .. }
                 | Request::TransportStats
                 | Request::WriteStreamFence
                 | Request::DestinationResults { .. }
@@ -3469,6 +3473,9 @@ impl RestrictedAuthority {
                     .append(*offset, data, *finish)?;
             }
 
+            Request::UdpListen { .. } => {
+                bail!("a signed grant does not authorize data connections over UDP");
+            }
             Request::TcpListen {
                 key,
                 token,
@@ -3502,7 +3509,8 @@ impl RestrictedAuthority {
                 }
                 state.tcp_listener_started = true;
             }
-            Request::ScanFiles(_) => {
+            Request::Scans { .. } => bail!("several scans are authorized one by one"),
+            Request::ScanRegistered { .. } => {
                 bail!("source references are not valid on a restricted destination");
             }
             Request::Scan {
@@ -3715,6 +3723,14 @@ impl RestrictedAuthority {
                     bail!("source references are not valid on a restricted destination");
                 }
                 self.check_observation_path(path)?;
+            }
+            Request::FileHashBatch(files) => {
+                for file in files.iter() {
+                    if file.source.is_some() {
+                        bail!("source references are not valid on a restricted destination");
+                    }
+                    self.check_observation_path(&file.path)?;
+                }
             }
             Request::HashBlocks {
                 path,
@@ -4038,8 +4054,8 @@ impl RestrictedAuthority {
             }
             Request::PatchData { .. } | Request::PatchEnd { .. } => {}
             Request::TrySnapshot { .. }
-            | Request::TrySnapshotAhead { .. }
-            | Request::PublishSnapshot { .. }
+            | Request::TrySnapshots { .. }
+            | Request::PublishSnapshots(_)
             | Request::SnapshotNotices
             | Request::CopyLocal { .. }
             | Request::ReadRange { .. }
@@ -4251,7 +4267,9 @@ impl PatchStreamGate {
                 }
             }
             StreamStep::PrepareSmallCopy { sizes } => match response {
-                proto::Response::SmallFilesPrepared(needed) if needed.len() == sizes.len() => {
+                proto::Response::SmallFilesPrepared { needed, .. }
+                    if needed.len() == sizes.len() =>
+                {
                     self.small_copy = Some(PreparedSmallCopy {
                         sizes,
                         needed: needed.clone(),

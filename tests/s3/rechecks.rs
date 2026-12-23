@@ -43,6 +43,10 @@ struct State {
     /// status.
     unlisted: AtomicBool,
     undivided: AtomicUsize,
+    /// An object that may be listed, but not read.
+    unreadable: Mutex<Option<&'static str>>,
+    /// Leave out that a page is the last.
+    undecided: AtomicBool,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
 }
@@ -181,6 +185,16 @@ fn respond(
             .map(|(name, value)| (name.to_owned(), value.clone()))
             .collect::<BTreeMap<_, _>>()
     };
+    let read = match operation {
+        "COPY" => copied.map(|source| decoded(source)),
+        "HEAD" | "GET" => Some(format!("/bucket/{key}")),
+        _ => None,
+    };
+    let refused = *state.unreadable.lock().unwrap();
+    if read.is_some_and(|read| refused.is_some_and(|key| read.ends_with(&format!("bucket/{key}"))))
+    {
+        return reply(socket, 403, &[date], b"", method == "HEAD");
+    }
     match operation {
         "LIST" => {
             let text = |name: &str| query.get(name).cloned().unwrap_or_default();
@@ -244,9 +258,11 @@ fn respond(
             } else {
                 String::new()
             };
-            let text = format!(
-                "<ListBucketResult><IsTruncated>{more}</IsTruncated>{next}{out}</ListBucketResult>"
-            );
+            let truncated = match !more && state.undecided.load(Ordering::Relaxed) {
+                true => String::new(),
+                false => format!("<IsTruncated>{more}</IsTruncated>"),
+            };
+            let text = format!("<ListBucketResult>{truncated}{next}{out}</ListBucketResult>");
             reply(socket, 200, &[date], text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
                 then(&about, &mut objects);
@@ -329,6 +345,8 @@ impl Store {
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
+            unreadable: Mutex::default(),
+            undecided: AtomicBool::new(false),
             then: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -877,6 +895,35 @@ fn a_comparison_is_remembered_for_the_file_it_was_about() {
         "{down:?}"
     );
     assert_eq!(asked(&store.upload(&[]), "PUT"), 1);
+}
+
+/// What such a page shows still counts, but not what it leaves out.
+#[test]
+fn an_upload_goes_on_without_knowing_which_page_is_the_last() {
+    for (count, remembers) in [(20, false), (20, true), (60, false), (60, true)] {
+        let store = uploaded(count);
+        store.wait(60);
+        store.state.undecided.store(true, Ordering::Relaxed);
+        for i in count..count + 10 {
+            std::fs::write(store.path(&format!("tree/{i:05}")), format!("new {i}")).unwrap();
+        }
+        for (changed, copies) in [(0, 10), (1, 1), (0, 0)] {
+            if !remembers {
+                store.forget();
+            }
+            for i in 0..changed {
+                let path = store.path(&format!("tree/{i:05}"));
+                std::fs::write(path, "CONTENTS 0").unwrap();
+            }
+            let again = store.upload(&[]);
+            assert_eq!(
+                asked(&again, "PUT"),
+                copies,
+                "{count} {remembers} {again:?}"
+            );
+        }
+        assert_eq!(store.state.objects.lock().unwrap().len(), count + 10);
+    }
 }
 
 /// Builds and checkouts often write the same files again. What a request says
@@ -1887,6 +1934,50 @@ fn objects_uploaded_in_parts_are_the_only_ones_asked_about() {
 fn only_said(store: &Store, matched: usize) {
     let said = store.said.lock().unwrap().replace(',', "");
     assert!(said.contains(&format!("{matched} matched")), "{said}");
+}
+
+/// Whoever may no longer read an object learns that once there is something
+/// new to read, however long ago the last copy was. Until then the copy is as
+/// it should be.
+#[test]
+fn a_changed_source_that_cannot_be_read_is_an_error() {
+    const KEY: &str = "backup/tree/00003";
+    for remembers in [true, false] {
+        let store = uploaded(20);
+        let copy = |options: &[&str]| {
+            let from = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+            let into = ["--to", "s3://bucket", "--into", "copy"];
+            if !remembers {
+                store.forget();
+            }
+            store.run(&[&from[..], &into, options].concat())
+        };
+        store.wait(10);
+        assert!(copy(&[]).status.success());
+        assert!(copy(&[]).status.success());
+        store.wait(300 * 86_400);
+        *store.state.unreadable.lock().unwrap() = Some(KEY);
+        assert!(copy(&[]).status.success());
+        // Then someone else changes it, or only writes the same again.
+        let now = store.state.clock.load(Ordering::Relaxed);
+        for contents in ["contents 3", "CONTENTS 3"] {
+            store.edit(KEY, |object| {
+                object.bytes = contents.into();
+                object.modified = now;
+            });
+            store.wait(300 * 86_400);
+            for options in [&[][..], &["--prune"]] {
+                let output = copy(options);
+                let said = output_text(&output);
+                assert_eq!(output.status.code(), Some(23), "{contents} {said}");
+                assert!(said.contains("00003"), "{said}");
+                assert_eq!(
+                    store.state.objects.lock().unwrap()["copy/00003"].bytes,
+                    b"contents 3"
+                );
+            }
+        }
+    }
 }
 
 /// A source that became another kind of object since is told by its time.

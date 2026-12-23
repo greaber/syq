@@ -101,6 +101,9 @@ impl Server {
     fn with_source(fault: &'static str, source: Option<&Path>) -> Self {
         let source = source.map(Arc::<Path>::from);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        if fault.starts_with("held-up") {
+            held_up::keep_buffers_small(&listener);
+        }
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -1480,7 +1483,9 @@ fn serve(
             } else if fault == "remove-unexpected-key-marker" {
                 "<ListVersionsResult><IsTruncated>false</IsTruncated><NextKeyMarker>tree/key</NextKeyMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-unexpected-version-marker" {
-                "<ListVersionsResult><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+                "<ListVersionsResult><IsTruncated>false</IsTruncated><NextVersionIdMarker>v</NextVersionIdMarker><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
+            } else if fault == "remove-undecided" {
+                "<ListVersionsResult><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if fault == "remove-no-cursor" {
                 "<ListVersionsResult><IsTruncated>true</IsTruncated><Version><Key>tree/key</Key><VersionId>v</VersionId></Version></ListVersionsResult>"
             } else if first.contains("version-id-marker=v1") {
@@ -2412,6 +2417,8 @@ fn serve(
                 probes.fetch_add(1, Ordering::Relaxed);
             }
             // Hold HEAD until LIST arrives: sequential discovery cannot pass.
+            let in_turn = fault == "prefix-recovery-all-in-turn";
+            gate.1.fetch_or(in_turn, Ordering::AcqRel);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut report = std::time::Instant::now() + Duration::from_secs(1);
             while !gate.1.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
@@ -2526,11 +2533,26 @@ fn serve(
     let start: usize = start.parse().unwrap();
     let end: usize = end.parse().unwrap();
     if recovery_run > 1
-        && (fault == "prefix-recovery-all" || (fault == "prefix-recovery-first" && start == 0))
+        && (fault.starts_with("prefix-recovery-all")
+            || (fault == "prefix-recovery-first" && start == 0))
     {
         // Retrying must not request a range already recorded and present locally.
         reply(&mut socket, 403, &[], b"", false);
         return;
+    }
+    if fault == "second-range-held-once" {
+        if start == 0 && gate.1.load(Ordering::SeqCst) {
+            reply(&mut socket, 403, &[], b"", false);
+            return;
+        }
+        if start > 0 && !gate.0.swap(true, Ordering::SeqCst) {
+            // Until the client is gone.
+            socket
+                .set_read_timeout(Some(Duration::from_secs(60)))
+                .unwrap();
+            let _ = std::io::copy(&mut socket, &mut std::io::sink());
+            return;
+        }
     }
     if fault == "ignore-range" {
         reply(&mut socket, 200, &fields, &data, false);
@@ -3074,18 +3096,200 @@ fn s3_refused_multipart_download_leaves_no_partial_or_record() {
 }
 
 fn assert_nothing_to_resume(temp: &Path) {
-    let names = |directory: &Path| -> Vec<_> {
-        std::fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect()
+    let names = std::fs::read_dir(temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let names: Vec<_> = names.filter(|name| name != "cache").collect();
+    assert!(names.is_empty(), "{names:?}");
+    assert!(!temp.join("cache/syq/s3").exists());
+}
+
+/// To create a record, and its lock, and remove it again changes a directory
+/// four times. On a disk that is busy with the copy, each of them waits. So a
+/// download has one only if it takes longer.
+#[test]
+fn s3_quick_multipart_download_creates_no_recovery_record() {
+    let server = Server::start("ok");
+    let temp = crate::test_support::tempdir().unwrap();
+    let args = ["--from", "s3://bucket", "data", "--as", "download"];
+    let output = server.cp(temp.path(), &args);
+    assert!(output.status.success(), "{}", output_text(&output));
+    let downloaded = temp.path().join("download");
+    assert_eq!(std::fs::read(&downloaded).unwrap(), vec![b'x'; SIZE]);
+    std::fs::remove_file(downloaded).unwrap();
+    assert_nothing_to_resume(temp.path());
+}
+
+/// The parts that the record of a download holds, if there is one.
+fn recorded_parts(temp: &Path) -> Vec<String> {
+    let read = || -> Option<Vec<String>> {
+        let records = std::fs::read_dir(temp.join("cache/syq/s3")).ok()?;
+        let mut records = records.map(|entry| entry.unwrap().path());
+        let record = records.find(|path| path.extension().is_some_and(|e| e == "json"))?;
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(record).ok()?).ok()?;
+        Some(record["parts"].as_object()?.keys().cloned().collect())
     };
-    assert_eq!(names(temp), ["cache"]);
-    let records = names(&temp.join("cache/syq/s3"));
-    assert!(
-        records.iter().all(|name| name.ends_with(".lock")),
-        "{records:?}"
-    );
+    read().unwrap_or_default()
+}
+
+/// Whatever ends syq, other than a kill, first gives it the time to keep the
+/// parts that are there: also a terminal that closes.
+#[test]
+fn s3_interrupted_multipart_download_keeps_its_finished_parts() {
+    use std::os::unix::process::CommandExt;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let server = Server::start("second-range-held-once");
+        let temp = crate::test_support::tempdir().unwrap();
+        let copy = || {
+            let mut command = server.command(temp.path());
+            command.args(["--s3-endpoint", &server.address]).args([
+                "--from",
+                "s3://bucket",
+                "data",
+                "--as",
+                "download",
+            ]);
+            command
+        };
+        let mut interrupted = copy();
+        // Whatever the test runner ignores.
+        unsafe {
+            interrupted.pre_exec(move || {
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut interrupted = interrupted
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_guarded()
+            .unwrap();
+        let first_part_is_there = || {
+            let mut entries = std::fs::read_dir(temp.path()).unwrap();
+            let partial = entries.find_map(|entry| {
+                let path = entry.unwrap().path();
+                path.extension()
+                    .is_some_and(|e| e == "partial")
+                    .then_some(path)
+            });
+            let bytes = partial.and_then(|path| std::fs::read(path).ok());
+            bytes.is_some_and(|bytes| {
+                bytes.len() == SIZE && bytes[..5 << 20].iter().all(|&byte| byte == b'x')
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !first_part_is_there() || !server.gate.0.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "no part arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!(!temp.path().join("cache/syq/s3").exists());
+        assert_eq!(unsafe { libc::kill(interrupted.id() as i32, signal) }, 0);
+        // It ends by itself, not by the signal.
+        let status = interrupted.wait().unwrap();
+        assert!(status.code().is_some_and(|code| code != 0), "{status}");
+        assert_eq!(recorded_parts(temp.path()), ["0"], "{signal}");
+        // From now on, the server refuses the part that is there.
+        server.gate.1.store(true, Ordering::SeqCst);
+        let rerun = copy().capture_output().unwrap();
+        assert!(rerun.status.success(), "{}", output_text(&rerun));
+        let downloaded = temp.path().join("download");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), vec![b'x'; SIZE]);
+        assert!(!first_part_is_there());
+    }
+}
+
+/// Once it has a record, a rerun goes on with the finished parts even if syq
+/// was killed, and removes the partial file.
+#[cfg(debug_assertions)]
+#[test]
+fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {
+    // The first part arrives before the record is kept, or after.
+    for keep_after in ["1000", "0"] {
+        let server = Server::start("second-range-held-once");
+        let temp = crate::test_support::tempdir().unwrap();
+        let copy = || {
+            let mut command = server.command(temp.path());
+            command
+                .env("SYQ_TEST_S3_KEEP_AFTER_MS", keep_after)
+                .args(["--s3-endpoint", &server.address])
+                .args(["--from", "s3://bucket", "data", "--as", "download"]);
+            command
+        };
+        let mut killed = copy()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_guarded()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while recorded_parts(temp.path()).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "not recorded");
+            thread::sleep(Duration::from_millis(5));
+        }
+        killed.kill().unwrap();
+        killed.wait().unwrap();
+        // From now on, the server refuses the part that is there.
+        server.gate.1.store(true, Ordering::SeqCst);
+        let rerun = copy().capture_output().unwrap();
+        assert!(rerun.status.success(), "{}", output_text(&rerun));
+        let names = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        assert_eq!(names, ["cache", "download"]);
+        assert_eq!(
+            std::fs::read(temp.path().join("download")).unwrap(),
+            vec![b'x'; SIZE]
+        );
+        assert!(recorded_parts(temp.path()).is_empty());
+    }
+}
+
+/// So does one that has all parts, but is still flushed or checked. That can
+/// take long.
+#[cfg(debug_assertions)]
+#[test]
+fn s3_multipart_download_killed_before_its_publication_goes_on_there() {
+    let server = Server::start("ok");
+    let temp = crate::test_support::tempdir().unwrap();
+    let copy = || {
+        let mut command = server.command(temp.path());
+        command.args(["--s3-endpoint", &server.address]).args([
+            "--from",
+            "s3://bucket",
+            "data",
+            "--as",
+            "download",
+        ]);
+        command
+    };
+    let mut killed = copy()
+        .env("SYQ_TEST_S3_KEEP_AFTER_MS", "1000")
+        .env("SYQ_TEST_S3_PUBLISH_READY_FILE", temp.path().join("ready"))
+        .env("SYQ_TEST_S3_PUBLISH_CONTINUE_FILE", temp.path().join("go"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while recorded_parts(temp.path()) != ["0", "1"] || !temp.path().join("ready").exists() {
+        assert!(std::time::Instant::now() < deadline, "not recorded");
+        thread::sleep(Duration::from_millis(5));
+    }
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    std::fs::remove_file(temp.path().join("ready")).unwrap();
+    server.requests.store(0, Ordering::Relaxed);
+    let rerun = copy().capture_output().unwrap();
+    assert!(rerun.status.success(), "{}", output_text(&rerun));
+    // It only looks the object up, before and after.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    let downloaded = temp.path().join("download");
+    assert_eq!(std::fs::read(&downloaded).unwrap(), vec![b'x'; SIZE]);
+    std::fs::remove_file(downloaded).unwrap();
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
 }
 
 /// Nor does one that the destination has no room for.
@@ -3254,6 +3458,110 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             );
         }
     }
+}
+
+/// The first run gets all parts of `data/file`, but fails at the end.
+fn first_run_fails(server: &Server, temp: &Path, args: &[&str]) {
+    let first = server.cp(temp, args);
+    assert!(!first.status.success(), "{}", output_text(&first));
+    server.requests.store(0, Ordering::Relaxed);
+}
+
+/// The second run gets no part again, and leaves nothing but the `file`.
+fn second_run_only_finishes(server: &Server, temp: &Path, args: &[&str], file: &Path) {
+    let second = server.cp(temp, args);
+    assert!(second.status.success(), "{}", output_text(&second));
+    assert_eq!(server.requests.load(Ordering::Relaxed), 4);
+    assert_eq!(std::fs::read(file).unwrap(), vec![b'x'; SIZE]);
+    let beside = std::fs::read_dir(file.parent().unwrap()).unwrap();
+    assert_eq!(beside.count(), 1);
+    let cache = std::fs::read_dir(temp.join("cache/syq/s3")).unwrap();
+    let mut left = cache.map(|entry| entry.unwrap().path());
+    assert!(!left.any(|path| path.extension().is_some_and(|name| name == "json")));
+}
+
+/// The record of a download of `data/file` as `path` below `directory`.
+fn record_name(server: &Server, directory: &Path, path: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let directory = directory.metadata().unwrap();
+    let identity = format!(
+        "syq.s3.v1\n{}\nus-east-1\nbucket\ndata/file\n{}\ndownload:{}:{}:{path}",
+        server.address,
+        blake3::hash(b"x-tigris-consistent\0true\0"),
+        directory.dev(),
+        directory.ino(),
+    );
+    format!("{}.json", blake3::hash(identity.as_bytes()))
+}
+
+/// The first run creates the directories of the file, and the second finds
+/// them. So they begin at different ones.
+#[test]
+fn s3_multipart_download_into_a_new_directory_goes_on_after_an_interruption() {
+    for (target, source, file) in [
+        ("new", &["--srcs-in", "data"][..], "new/file"),
+        ("new/below", &["--srcs-in", "data"], "new/below/file"),
+        ("new", &["data"], "new/data/file"),
+    ] {
+        let server = Server::start("prefix-recovery-all-in-turn");
+        let temp = crate::test_support::tempdir().unwrap();
+        let options = ["--integrity-checking=transfer=blake3", "--into", target];
+        let args = [&["--from", "s3://bucket"], source, &options].concat();
+        first_run_fails(&server, temp.path(), &args);
+        second_run_only_finishes(&server, temp.path(), &args, &temp.path().join(file));
+    }
+}
+
+/// 0.12 named a record by the directory where the copy begins, and the path of
+/// the file and of its partial file below that.
+#[test]
+fn s3_multipart_download_goes_on_with_a_record_as_0_12_named_it() {
+    let server = Server::start("prefix-recovery-all-in-turn");
+    let temp = crate::test_support::tempdir().unwrap();
+    let target = temp.path().join("download");
+    std::fs::create_dir(&target).unwrap();
+    let options = ["--integrity-checking=transfer=blake3", "--into", "download"];
+    let args = [&["--from", "s3://bucket", "data"][..], &options].concat();
+    first_run_fails(&server, temp.path(), &args);
+    let (record, mut saved) = recovery_record(temp.path());
+    let old = record.with_file_name(record_name(&server, &target, "data/file"));
+    saved["partial"] = format!("data/{}", saved["partial"].as_str().unwrap()).into();
+    std::fs::write(&record, saved.to_string()).unwrap();
+    std::fs::rename(&record, old).unwrap();
+    second_run_only_finishes(&server, temp.path(), &args, &target.join("data/file"));
+}
+
+/// Such a record says nothing if its partial file is gone.
+#[test]
+fn s3_multipart_download_does_not_go_by_an_old_record_without_its_partial_file() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let server = Server::start("prefix-recovery-all-in-turn");
+    let temp = crate::test_support::tempdir().unwrap();
+    let cache = temp.path().join("cache/syq/s3");
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700).create(&cache).unwrap();
+    let old = cache.join(record_name(&server, temp.path(), "new/data/file"));
+    let mut create = std::fs::OpenOptions::new();
+    let mut file = create
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&old)
+        .unwrap();
+    let saved = serde_json::json!({
+        "schema": 2, "etag": "etag", "version": null, "size": SIZE, "part_size": 5 << 20,
+        "partial": "new/data/.syq-s3-0.partial", "dev": 1, "ino": 1, "parts": {},
+    });
+    file.write_all(saved.to_string().as_bytes()).unwrap();
+    let options = ["--integrity-checking=transfer=blake3", "--into", "new"];
+    let args = [&["--from", "s3://bucket", "data"][..], &options].concat();
+    first_run_fails(&server, temp.path(), &args);
+    let directory = temp.path().join("new/data");
+    assert!(cache
+        .join(record_name(&server, &directory, "file"))
+        .exists());
+    assert!(!old.exists());
+    second_run_only_finishes(&server, temp.path(), &args, &directory.join("file"));
 }
 
 #[test]
@@ -3442,6 +3750,57 @@ fn s3_stale_recovery_record_leaves_another_file_at_its_partial_name() {
         vec![b'x'; SIZE]
     );
     assert_eq!(std::fs::read(&partial).unwrap(), b"someone else's");
+}
+
+/// A resumed download needs a record of its new partial. If that cannot be
+/// saved, it goes on, and should it fail as well, it leaves what the first one
+/// left.
+#[test]
+fn s3_resume_that_cannot_be_recorded_keeps_the_earlier_progress() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root writes to directories whatever their mode");
+        return;
+    }
+    // The whole file never matches its hash.
+    let server = Server::start("corrupt");
+    let temp = crate::test_support::tempdir().unwrap();
+    let left_behind = || {
+        let output = server.cp(
+            temp.path(),
+            &[
+                "--integrity-checking=transfer=blake3",
+                "--from",
+                "s3://bucket",
+                "data",
+                "--as",
+                "download",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(23), "{}", output_text(&output));
+        let names = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        (names, recovery_record(temp.path()).1)
+    };
+    let first = left_behind();
+    let partial = &first.0[0];
+    assert!(partial.ends_with(".partial"), "{first:?}");
+    assert_eq!(first.0, [partial.as_str(), "cache"]);
+    assert!(first.1["partial"].as_str().unwrap().ends_with(partial));
+    let cache = temp.path().join("cache/syq/s3");
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(left_behind));
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(second.unwrap(), first);
+    // So the next one still has both parts.
+    server.requests.store(0, Ordering::Relaxed);
+    let third = left_behind();
+    assert_ne!(third.0, first.0);
+    assert_eq!(third.1["parts"], first.1["parts"]);
+    assert_eq!(server.requests.load(Ordering::Relaxed), 1);
 }
 
 /// A recorded partial that cannot be read is reported and removed, and the
@@ -5461,6 +5820,7 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
         ("remove-no-cursor", 1, 1),
         ("remove-unexpected-key-marker", 1, 1),
         ("remove-unexpected-version-marker", 1, 1),
+        ("remove-undecided", 1, 1),
         ("remove-denied", 23, 3),
         ("remove-ok", 0, 4),
         ("remove-null", 0, 4),
@@ -5495,6 +5855,13 @@ fn s3_remove_versions_validates_listing_before_deleting_and_reports_failures() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(server.requests.load(Ordering::Relaxed), requests, "{fault}");
+        if fault == "remove-undecided" {
+            let text = output_text(&output);
+            assert!(
+                text.contains("nothing was deleted: incomplete S3 version listing"),
+                "{text}"
+            );
+        }
         if fault == "remove-outside" {
             assert!(output_text(&output).contains("Removed 0 entries, 0 paths missing, 1 error\n"));
         }

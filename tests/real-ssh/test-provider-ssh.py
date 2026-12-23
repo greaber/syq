@@ -240,6 +240,7 @@ def main():
                 print("case: a lazy provider login requests destination-account approval", flush=True)
                 execute("ssh", "--auth-from", "provider", TARGET, "--", "true", ask=True, allow=False)
                 execute("ssh", "--auth-from", "provider", TARGET, "--", "printf PROVIDER_OK", ask=True)
+                lab.syq_connected("source", "-M -N -f -S")
                 assert "PROVIDER_OK" in execute("ssh", "--auth-from", "provider", TARGET,
                                                "--", "printf PROVIDER_OK")
 

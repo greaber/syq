@@ -301,6 +301,16 @@ async fn planned(
     selectors: &[&str],
     adjust: impl FnOnce(&mut Args),
 ) -> (Result<Vec<(String, u64)>>, Vec<serde_json::Value>) {
+    planned_with(bucket, selectors, adjust, None).await
+}
+
+/// As [`planned`], with requests that `signed` signs, if given.
+async fn planned_with(
+    bucket: &Arc<Bucket>,
+    selectors: &[&str],
+    adjust: impl FnOnce(&mut Args),
+    signed: Option<&Arc<Authorization>>,
+) -> (Result<Vec<(String, u64)>>, Vec<serde_json::Value>) {
     let endpoint = "https://storage.example";
     let temp = crate::test_support::tempdir().unwrap();
     let results = temp.path().join("results");
@@ -329,16 +339,19 @@ async fn planned(
         elapsed_ms: 0,
     };
     let bucket = bucket.clone();
+    let service = http_client_fn(move |_, _| SharedHttpConnector::new(Serve(bucket.clone())));
+    let service = match signed {
+        Some(signed) => crate::s3::authorization::http_client(service, signed.clone()),
+        None => service,
+    };
     let client = Client::from_conf(
         client(Requests(Default::default()), endpoint)
             .config()
             .to_builder()
-            .http_client(http_client_fn(move |_, _| {
-                SharedHttpConnector::new(Serve(bucket.clone()))
-            }))
+            .http_client(service)
             .build(),
     );
-    let lookup = Lookup::new(&args, &client, Some(endpoint)).unwrap();
+    let lookup = Lookup::new(&args, &client, Some(endpoint), signed).unwrap();
     let entries = plan(&lookup, &progress, &mut summary).await;
     let records = std::fs::read_to_string(results).unwrap();
     (
@@ -412,4 +425,35 @@ async fn the_first_selector_that_fails_gives_the_error_however_late() {
         .map(|record| record["status"].as_str().unwrap())
         .collect();
     assert_eq!(recorded, ["resolved", "missing"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lookups_of_named_keys_are_signed_together() {
+    let keys: Vec<_> = (0..300).map(|i| format!("k{i:03}")).collect();
+    let selectors: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let args = [
+        "rm",
+        "--on=s3://bucket",
+        "--s3-endpoint=https://storage.example",
+    ];
+    let args: Vec<_> = args.iter().chain(&selectors).map(Into::into).collect();
+    let args = Args::parse_args(&args).unwrap();
+    let options = args.storage.options.as_ref().unwrap();
+    let request = crate::s3::authorization::request_for(&args, options).unwrap();
+    let signer = crate::s3::authorization::Signer::fixture(request);
+    let configuration = signer.configuration.clone();
+    let (local, mut remote) = std::os::unix::net::UnixStream::pair().unwrap();
+    std::thread::spawn(move || {
+        crate::destination::storage::serve_signing(&mut remote, &signer, || false)
+    });
+    let signed = Arc::new(Authorization::new("bucket".into(), configuration, local));
+    // One of the keys is missing, which takes a listing to find out.
+    let bucket = Arc::new(Bucket::holding(keys[1..].iter().cloned()));
+    let (entries, records) = planned_with(&bucket, &selectors, |_| (), Some(&signed)).await;
+    assert_eq!(entries.unwrap().len(), 299);
+    assert_eq!(records.len(), 300);
+    let requests = signed.signed_so_far();
+    let heads = requests.iter().filter(|r| r.method == "HEAD");
+    assert_eq!((heads.count(), requests.len()), (300, 301));
+    assert_eq!(signed.exchanges_so_far(), 2);
 }

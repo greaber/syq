@@ -482,9 +482,8 @@ impl Walk {
         };
         let Segment { prefix, range } = &self.segments[self.segment];
         let end = range.end;
-        let page = store
-            .page(prefix, false, token, token.is_none().then_some(after))
-            .await?;
+        let page = store.page(prefix, false, token, token.is_none().then_some(after));
+        let page = Page::shown(page.await)?;
         for entry in &page.entries {
             ensure!(
                 entry.key.starts_with(prefix.as_str()),
@@ -583,7 +582,8 @@ impl Walk {
             let mut found = 0;
             // Never spend as many LIST requests as checking each key with HEAD.
             for _ in 0..range.len().saturating_sub(1).min(pages) {
-                let page = store.page(prefix, false, token.as_deref(), None).await?;
+                let page = store.page(prefix, false, token.as_deref(), None).await;
+                let page = Page::shown(page)?;
                 self.keys.tell(&page);
                 for entry in &page.entries {
                     ensure!(
@@ -814,13 +814,14 @@ impl Discovery {
         // of the plan are there.
         let compares = walk.keys.seen.as_ref().is_some_and(|seen| seen.compares());
         let (first, asked) = match (sampled, compares) {
-            (Some(page), _) => (page, SAMPLE),
+            (Some(page), _) => (Ok(page), SAMPLE),
             (None, true) => {
                 let page = store.request(&prefix, false, None, None, SAMPLE as i32);
-                (page.await?, SAMPLE)
+                (page.await, SAMPLE)
             }
-            (None, false) => (store.first_key(&prefix).await?, 1),
+            (None, false) => (store.first_key(&prefix).await, 1),
         };
+        let first = Page::shown(first)?;
         walk.keys.tell(&first);
         for entry in &first.entries {
             ensure!(
