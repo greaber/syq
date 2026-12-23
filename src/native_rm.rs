@@ -69,17 +69,47 @@ const REPORT_ENTRIES: usize = 64;
 const REPORT_DELAY: Duration = Duration::from_millis(10);
 
 /// The entries a removal may take, listed before something else ran (for
-/// `syq mv`, before its copy): any other entry was created or replaced
-/// since and is kept, and so is every directory that then still holds
-/// something. Each entry is the `listed_key` a dry run reported for it.
+/// `syq mv`, before its copy, which also has to have copied them): any other
+/// entry was created or replaced since, or not copied, and is kept. So is
+/// every directory that then still holds something. Each entry is the
+/// `listed_key` a dry run reported for it.
+///
+/// The value tells whether the copy of a move has copied the entry so far.
 #[derive(Debug, Default)]
-pub(crate) struct Listed(std::collections::HashSet<[u8; 16]>);
+pub(crate) struct Listed(HashMap<EntryKey, bool>);
+
+pub(crate) type EntryKey = [u8; 16];
+
+/// The `listed_key` of what a copy found at `relative` beneath the source it
+/// was given as `source`, to tell which of the listed entries it copied.
+pub(crate) fn source_key(
+    source: &[u8],
+    relative: &[u8],
+    (dev, ino, mode): (u64, u64, u32),
+) -> EntryKey {
+    let identity = Identity {
+        dev,
+        ino,
+        file_type: mode & MODE_TYPE_MASK,
+    };
+    if relative.is_empty() {
+        return listed_key(identity, source);
+    }
+    listed_key(identity, &join_label(source, relative))
+}
+
+/// The key of an object in a bucket, which has no other identity.
+pub(crate) fn object_key(key: &str) -> EntryKey {
+    let mut hashed = [0; 16];
+    hashed.copy_from_slice(&blake3::hash(key.as_bytes()).as_bytes()[..16]);
+    hashed
+}
 
 /// An entry's key in a `Listed`: a hash of its path, as removal outcomes
 /// spell it, and of the device, inode and file type it had. A file edited
 /// in place keeps its key; an entry replaced by another, such as a symlink
 /// by a file or a directory by a new directory, counts as new.
-fn listed_key(identity: Identity, path: &[u8]) -> [u8; 16] {
+fn listed_key(identity: Identity, path: &[u8]) -> EntryKey {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&identity.dev.to_le_bytes());
     hasher.update(&identity.ino.to_le_bytes());
@@ -91,16 +121,32 @@ fn listed_key(identity: Identity, path: &[u8]) -> [u8; 16] {
 }
 
 impl Listed {
-    pub(crate) fn insert(&mut self, key: [u8; 16]) {
-        self.0.insert(key);
+    pub(crate) fn insert(&mut self, key: EntryKey) {
+        self.0.insert(key, false);
     }
 
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8; 16]> {
-        self.0.iter()
+    /// Take note that an entry was copied, if it was listed.
+    pub(crate) fn mark_copied(&mut self, key: &EntryKey) {
+        if let Some(copied) = self.0.get_mut(key) {
+            *copied = true;
+        }
+    }
+
+    /// Leave out what was not copied.
+    pub(crate) fn keep_copied(&mut self) {
+        self.0.retain(|_, copied| *copied);
+    }
+
+    pub(crate) fn contains(&self, key: &EntryKey) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &EntryKey> {
+        self.0.keys()
     }
 
     fn holds(&self, identity: Identity, path: &[u8]) -> bool {
-        self.0.contains(&listed_key(identity, path))
+        self.contains(&listed_key(identity, path))
     }
 }
 
@@ -990,9 +1036,9 @@ pub(crate) fn remove(
     )
 }
 
-/// `remove`, limited to the entries in `listed` when it is given: others,
-/// created since the listing, are reported as kept, and a directory is
-/// removed only when nothing in it is kept.
+/// `remove`, limited to the entries in `listed` when it is given: others are
+/// reported as kept, and a directory is removed only when nothing in it is
+/// kept.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn remove_listed(
     cwd: Option<&[u8]>,

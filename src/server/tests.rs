@@ -785,6 +785,7 @@ fn a_read_stream_does_not_hold_room_its_stop_needs() {
         leaf_ticket: None,
         expected_leaf: None,
         directory_mode: None,
+        followed_link: None,
     };
     // Leave room for one frame of unknown decoded size, not two.
     let _occupied = crate::wire_budget::Expansion::reserve(
@@ -923,6 +924,7 @@ fn tcp_server_joins_request_reader_on_shutdown() {
         leaf_ticket: None,
         expected_leaf: None,
         directory_mode: None,
+        followed_link: None,
     };
     let server_session = descriptor_session.clone();
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1225,6 +1227,7 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
         leaf_ticket: None,
         expected_leaf: None,
         directory_mode: None,
+        followed_link: None,
     };
     owner.close();
 

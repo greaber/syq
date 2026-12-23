@@ -10,7 +10,7 @@
 //!
 //! It bounds how long a connection takes, by `CONNECT_TIMEOUT` whatever a
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
-//! bounds how long a response takes.
+//! bounds how long a response takes, except for that to an upload.
 use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -44,6 +44,7 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::net::TcpStream;
 use tower_service::Service;
@@ -93,11 +94,22 @@ fn with_trust(config: rustls::ClientConfig) -> SharedHttpClient {
     http_client_with_tls(config, false)
 }
 
+/// The system asks the other end for a sign of life this often while there is nothing to
+/// send, and ends the connection after so many times in vain, a quarter of an hour. Linux
+/// normally tries to send something for about as long. A connection can die without
+/// notice, as when a laptop changes networks, and an upload would then wait for its answer
+/// for good.
+const ASKS_EVERY: Duration = Duration::from_secs(30);
+const ASKS: u32 = 30;
+
 fn tcp_connector() -> TcpConnector<Names> {
     let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
     tcp.set_nodelay(true);
     // `Connect` handles both HTTP and HTTPS addresses and enforces the scheme.
     tcp.enforce_http(false);
+    tcp.set_keepalive(Some(ASKS_EVERY));
+    tcp.set_keepalive_interval(Some(ASKS_EVERY));
+    tcp.set_keepalive_retries(Some(ASKS));
     tcp
 }
 

@@ -4075,8 +4075,7 @@ impl RestrictedAuthority {
                 }
             }
             Request::PatchData { .. } | Request::PatchEnd { .. } => {}
-            Request::TrySnapshot { .. }
-            | Request::TrySnapshots { .. }
+            Request::TrySnapshots { .. }
             | Request::PublishSnapshots(_)
             | Request::SnapshotNotices
             | Request::CopyLocal { .. }

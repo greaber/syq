@@ -14,6 +14,9 @@
 //!
 //! Where that takes a while, several threads do it, and what became of each
 //! file is still reported in the order of their paths.
+//!
+//! The copy of a `syq mv` settles its files at the same points, but only tells
+//! which they are (`ResultsWriter::emit_sources`).
 
 use super::Opts;
 use crate::deletion::DirectoryBatch;
@@ -90,12 +93,16 @@ impl SourceRemovals {
 
 impl Opts {
     /// `settled_source_file` for a queued file job, whose source paths are
-    /// built only when the copy removes source files.
+    /// built only when the copy's source files are to be removed.
     pub(crate) fn settled_source_job(
         &self,
+        progress: &crate::progress::Progress,
         job: &crate::sched::FileJobData,
         destination: Option<&impl ScannedFile>,
     ) {
+        if self.moving {
+            moved_file(progress, &job.src(), job.entry.identity());
+        }
         if self.source_removals.is_some() {
             self.settled_source_file(&job.src(), &job.source(), &job.entry, destination);
         }
@@ -171,6 +178,19 @@ impl Opts {
                 }
             }
         }
+    }
+}
+
+/// Tell `syq mv`, if this is its copy, that the file it was to copy from `path`
+/// is at the destination. `source` is that file's device, inode and change time.
+pub(super) fn moved_file(
+    progress: &crate::progress::Progress,
+    path: &[u8],
+    (dev, ino, ..): (u64, u64, i64, u32),
+) {
+    if let Some(results) = progress.results_writer() {
+        let identity = (dev, ino, crate::sys::MODE_REGULAR);
+        results.emit_source(|| crate::native_rm::source_key(path, b"", identity));
     }
 }
 

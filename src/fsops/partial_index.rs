@@ -43,12 +43,19 @@ struct Cached {
 #[derive(Default)]
 struct Cache {
     directories: HashMap<Directory, Cached>,
+    /// Hashes of the directories that had no partials, as nearly all have
+    /// none. They take no place among the listings, so that files which go
+    /// by their size through a whole tree do not list a directory each.
+    without: HashSet<u64>,
     clock: u64,
     last_revisit: u64,
     scans: usize,
     #[cfg(test)]
     limits: Option<(usize, usize)>,
 }
+
+// Beyond this many, ask again: 19 MiB at most.
+const WITHOUT_MAX: usize = 1 << 20;
 
 // Rotate an idle entry after a cache's worth of new scans. When the
 // listings are large, reclaim them sooner, one per eight new scans.
@@ -80,6 +87,12 @@ impl Cache {
     }
 
     fn listing(&mut self, key: &Directory) -> Listing {
+        if self
+            .without
+            .contains(&self.directories.hasher().hash_one(key))
+        {
+            return Arc::new(OnceLock::from(Some(Vec::new())));
+        }
         self.clock += 1;
         if let Some(entry) = self.directories.get_mut(key) {
             // Several lookups in a row can all be for one file. Only
@@ -174,8 +187,16 @@ impl Cache {
         if !Arc::ptr_eq(&entry.listing, listing) {
             return;
         }
-        if listing.get().unwrap().is_none() {
+        let names = listing.get().unwrap();
+        if names.as_ref().is_none_or(Vec::is_empty) {
             self.directories.remove(key);
+            if names.is_some() {
+                if self.without.len() >= WITHOUT_MAX {
+                    self.without.clear();
+                }
+                let hash = self.directories.hasher().hash_one(key);
+                self.without.insert(hash);
+            }
         } else {
             self.clock += 1;
             entry.last_used = self.clock;
@@ -211,6 +232,12 @@ impl PartialDirectories {
         let mut loaded = false;
         let names = listing.get_or_init(|| {
             loaded = true;
+            #[cfg(debug_assertions)]
+            record_test_event(
+                "SYQ_TEST_PARTIAL_SCANS",
+                format_args!("{}", String::from_utf8_lossy(key.1.as_bytes())),
+            )
+            .ok()?;
             scan(&target.root, &key.1).ok()
         });
         if loaded {
@@ -321,11 +348,38 @@ mod tests {
         for n in 1..=PARTIAL_DIRECTORY_CACHE_MAX * 2 {
             complete(&mut cache, &directory(n), 257);
         }
-        assert!(listing.set(Some(Vec::new())).is_ok());
+        let name = Name {
+            bytes: Box::default(),
+            removed: false.into(),
+        };
+        assert!(listing.set(Some(vec![name])).is_ok());
         cache.finished(&slow, &listing);
         assert_eq!(cache.directories[&slow].last_scan, cache.scans);
         complete(&mut cache, &directory(1000), 257);
         assert!(Arc::ptr_eq(&listing, &cache.listing(&slow)));
+    }
+
+    /// However many there are, and whatever takes turns with them.
+    #[test]
+    fn a_directory_without_partials_is_listed_once() {
+        let mut cache = Cache::default();
+        let count = 4 * PARTIAL_DIRECTORY_CACHE_MAX;
+        for _ in 0..3 {
+            for n in 0..count {
+                complete(&mut cache, &directory(n), 0);
+            }
+        }
+        assert_eq!(cache.scans, count);
+        assert!(cache.directories.is_empty());
+        assert!(cache.listing(&directory(0)).get().unwrap().is_some());
+        // One whose listing fails is asked again.
+        let failing = directory(count);
+        for scans in 1..3 {
+            let listing = cache.listing(&failing);
+            assert!(listing.set(None).is_ok());
+            cache.finished(&failing, &listing);
+            assert_eq!(cache.scans, count + scans);
+        }
     }
 
     #[test]
