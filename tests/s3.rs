@@ -3110,10 +3110,24 @@ fn s3_quick_multipart_download_creates_no_recovery_record() {
     assert_nothing_to_resume(temp.path());
 }
 
+/// The parts that the record of a download holds, if there is one.
+fn recorded_parts(temp: &Path) -> Vec<String> {
+    let read = || -> Option<Vec<String>> {
+        let records = std::fs::read_dir(temp.join("cache/syq/s3")).ok()?;
+        let mut records = records.map(|entry| entry.unwrap().path());
+        let record = records.find(|path| path.extension().is_some_and(|e| e == "json"))?;
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(record).ok()?).ok()?;
+        Some(record["parts"].as_object()?.keys().cloned().collect())
+    };
+    read().unwrap_or_default()
+}
+
 /// Whatever ends syq, other than a kill, first gives it the time to keep the
 /// parts that are there: also a terminal that closes.
 #[test]
 fn s3_interrupted_multipart_download_keeps_its_finished_parts() {
+    use std::os::unix::process::CommandExt;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         let server = Server::start("second-range-held-once");
         let temp = crate::test_support::tempdir().unwrap();
@@ -3128,7 +3142,15 @@ fn s3_interrupted_multipart_download_keeps_its_finished_parts() {
             ]);
             command
         };
-        let mut interrupted = copy()
+        let mut interrupted = copy();
+        // Whatever the test runner ignores.
+        unsafe {
+            interrupted.pre_exec(move || {
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut interrupted = interrupted
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn_guarded()
@@ -3157,9 +3179,7 @@ fn s3_interrupted_multipart_download_keeps_its_finished_parts() {
         // It ends by itself, not by the signal.
         let status = interrupted.wait().unwrap();
         assert!(status.code().is_some_and(|code| code != 0), "{status}");
-        let (_, record) = recovery_record(temp.path());
-        let parts = record["parts"].as_object().unwrap();
-        assert_eq!(parts.keys().collect::<Vec<_>>(), ["0"], "{signal}");
+        assert_eq!(recorded_parts(temp.path()), ["0"], "{signal}");
         // From now on, the server refuses the part that is there.
         server.gate.1.store(true, Ordering::SeqCst);
         let rerun = copy().capture_output().unwrap();
@@ -3192,16 +3212,8 @@ fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {
             .stderr(std::process::Stdio::null())
             .spawn_guarded()
             .unwrap();
-        let recorded = || {
-            let records = std::fs::read_dir(temp.path().join("cache/syq/s3")).ok()?;
-            let mut records = records.map(|entry| entry.unwrap().path());
-            let record = records.find(|path| path.extension().is_some_and(|e| e == "json"))?;
-            let record: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(record).ok()?).ok()?;
-            record["parts"].get("0").cloned()
-        };
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while recorded().is_none() {
+        while recorded_parts(temp.path()).is_empty() {
             assert!(std::time::Instant::now() < deadline, "not recorded");
             thread::sleep(Duration::from_millis(5));
         }
@@ -3221,8 +3233,53 @@ fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {
             std::fs::read(temp.path().join("download")).unwrap(),
             vec![b'x'; SIZE]
         );
-        assert!(recorded().is_none());
+        assert!(recorded_parts(temp.path()).is_empty());
     }
+}
+
+/// So does one that has all parts, but is still flushed or checked. That can
+/// take long.
+#[cfg(debug_assertions)]
+#[test]
+fn s3_multipart_download_killed_before_its_publication_goes_on_there() {
+    let server = Server::start("ok");
+    let temp = crate::test_support::tempdir().unwrap();
+    let copy = || {
+        let mut command = server.command(temp.path());
+        command.args(["--s3-endpoint", &server.address]).args([
+            "--from",
+            "s3://bucket",
+            "data",
+            "--as",
+            "download",
+        ]);
+        command
+    };
+    let mut killed = copy()
+        .env("SYQ_TEST_S3_KEEP_AFTER_MS", "1000")
+        .env("SYQ_TEST_S3_PUBLISH_READY_FILE", temp.path().join("ready"))
+        .env("SYQ_TEST_S3_PUBLISH_CONTINUE_FILE", temp.path().join("go"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_guarded()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while recorded_parts(temp.path()) != ["0", "1"] || !temp.path().join("ready").exists() {
+        assert!(std::time::Instant::now() < deadline, "not recorded");
+        thread::sleep(Duration::from_millis(5));
+    }
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    std::fs::remove_file(temp.path().join("ready")).unwrap();
+    server.requests.store(0, Ordering::Relaxed);
+    let rerun = copy().capture_output().unwrap();
+    assert!(rerun.status.success(), "{}", output_text(&rerun));
+    // It only looks the object up, before and after.
+    assert_eq!(server.requests.load(Ordering::Relaxed), 2);
+    let downloaded = temp.path().join("download");
+    assert_eq!(std::fs::read(&downloaded).unwrap(), vec![b'x'; SIZE]);
+    std::fs::remove_file(downloaded).unwrap();
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
 }
 
 /// Nor does one that the destination has no room for.

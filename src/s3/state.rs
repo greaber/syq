@@ -64,22 +64,24 @@ impl State {
     pub fn is_put_off(&self) -> bool {
         self.later.lock().unwrap().is_some()
     }
-    /// Take the lock of a record that was put off. If another copy of the same
-    /// object has it, or has left a record since, this one goes on without.
+    /// Take the lock of a record that was put off. While another copy of the
+    /// same object has it, or if one has left a record since, it stays put off.
     fn begin(&self) {
-        let Some((path, identity)) = self.later.lock().unwrap().take() else {
+        let mut later = self.later.lock().unwrap();
+        let Some((path, identity)) = &*later else {
             return;
         };
-        let opened = PersistentState::open(path, &identity);
+        let opened = PersistentState::open(path.clone(), identity);
         match opened.and_then(|state| Ok((state.is_there()?, state))) {
-            Ok((true, _)) => {}
+            Ok((true, _)) => return,
+            Err(error) if blocked(&error) => return,
             Ok((false, state)) => {
                 self.writable.store(true, Relaxed);
                 let _ = self.persistent.set(state);
             }
-            Err(error) if blocked(&error) => {}
             Err(error) => warn(&format!("{error:#}")),
         }
+        *later = None;
     }
     /// What the record of `identity` says, if it can be read, without taking
     /// its lock or creating anything. This is a hint for planning: `load`
@@ -511,26 +513,34 @@ mod tests {
 
         // Of two copies of the same object, the one that saves first has a
         // record. The other goes on without one.
-        let (second, third) = (open().unwrap(), open().unwrap());
+        let second = open().unwrap();
         first.save(&json!({"parts": {"0": "zero"}})).unwrap();
         assert!(!first.is_put_off() && first.has_record());
-        second.save(&json!({"parts": {}})).unwrap();
-        second.add(1, &"one").unwrap();
+        let save_second = || {
+            second.save(&json!({"parts": {"1": "one"}})).unwrap();
+            second.add(1, &"one").unwrap();
+            second.has_record()
+        };
+        assert!(!save_second());
         second.clear().unwrap();
-        assert!(!second.is_put_off() && !second.has_record());
         // One that starts now finds that record in use.
         assert!(blocked(&open().err().unwrap()));
         first.add(2, &"two").unwrap();
         drop(first);
+        // The other does not replace what is left.
         let record = json!({"parts": {"0": "zero", "2": "two"}});
-        // Nor does one that started before replace what is left then.
-        third.save(&json!({"parts": {}})).unwrap();
-        assert!(!third.has_record());
         let rerun = reopen(&cache, b"download").unwrap();
         assert_eq!(rerun.load().unwrap(), Some(record));
+        assert!(!save_second());
         rerun.clear().unwrap();
         drop(rerun);
         assert!(open().unwrap().is_put_off());
+        // Once there is nothing left, it can have one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !save_second() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(second.has_record() && !second.is_put_off());
     }
 
     #[test]

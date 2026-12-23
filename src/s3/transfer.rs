@@ -4396,20 +4396,9 @@ impl Engine {
                 }
             })
             .collect::<Vec<Result<_>>>();
-        let copied = {
-            let keep_later = async {
-                tokio::time::sleep(worth_keeping()).await;
-                keep(&*record.lock().await);
-            };
-            tokio::pin!(copying, keep_later);
-            match select(copying, keep_later).await {
-                Either::Left((copied, _)) => copied,
-                Either::Right(((), copying)) => copying.await,
-            }
-        };
-        let copied = copied.into_iter().collect::<Result<Vec<_>>>();
-        let flushed = output.finish().await;
-        let published = async {
+        let publishing = async {
+            let copied = copying.await.into_iter().collect::<Result<Vec<_>>>();
+            let flushed = output.finish().await;
             let copied = copied?;
             flushed?;
             let partial = record.lock().await.partial.clone();
@@ -4418,6 +4407,12 @@ impl Engine {
             let writer = file.clone();
             let label = path.to_path_buf();
             tokio::task::spawn_blocking(move || {
+                #[cfg(debug_assertions)]
+                crate::fsops::test_race_barrier(
+                    "SYQ_TEST_S3_PUBLISH_READY_FILE",
+                    "SYQ_TEST_S3_PUBLISH_CONTINUE_FILE",
+                    "publication of a download",
+                )?;
                 crate::fsops::check_destination_writes(&writer, &label)
             })
             .await??;
@@ -4474,8 +4469,19 @@ impl Engine {
             let m = file.metadata()?;
             self.publish_download(root, &partial_path, &path, (m.dev(), m.ino()), replaces)?;
             Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        };
+        // A slow disk may need long for what is there, so this runs until the end.
+        let keep_later = async {
+            tokio::time::sleep(worth_keeping()).await;
+            keep(&*record.lock().await);
+        };
+        let published = {
+            tokio::pin!(publishing, keep_later);
+            match select(publishing, keep_later).await {
+                Either::Left((published, _)) => published,
+                Either::Right(((), publishing)) => publishing.await,
+            }
+        };
         if let Err(error) = published {
             abandon(&*record.lock().await);
             return Err(error);
