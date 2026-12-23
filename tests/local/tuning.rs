@@ -3343,23 +3343,15 @@ fn slow_reads_leave_other_copies_as_they_were() {
         }
     };
 
-    // Files to replace get the usual local start back, not sixteen.
+    // Files to replace wait for a slow read before restoring the usual start.
     for file in 0..600 {
-        for destination in ["copy", "delayed"] {
-            let path = format!("{destination}/many{}/f{file}", file % 8);
-            write(&t.path(&path), b"old");
-        }
+        let path = format!("copy/many{}/f{file}", file % 8);
+        write(&t.path(&path), b"old");
     }
-    let (.., judged) = copy_with_delayed_reads(&t, &["many"], "delayed", &[]);
-    assert_eq!(judged, None, "an update took scores from its first files");
     let copy = copy_with_slow_reads(&t, &["many"], "copy", &[], None);
-    assert_eq!(
-        copy.raised,
-        (copy.limit > copy.started).then_some(copy.limit),
-        "{copy:?}"
-    );
+    assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
 
-    // Too large a file among them.
+    // Too large a file among them: no startup restoration.
     small_tree(&t, "mixed", "mixed", 600, 3000);
     write(&t.path("mixed/mixed0/large"), &prng((4 << 20) + 1, 1));
     let copy = copy_with_slow_reads(&t, &["mixed"], "new-mixed", &[], None);
@@ -3374,6 +3366,112 @@ fn slow_reads_leave_other_copies_as_they_were() {
     let late = || old("late");
     let copy = copy_with_slow_reads(&t, &["few", "other"], "late", &[], Some(&late));
     assert!(copy.considered && copy.raised.is_none(), "{copy:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn slow_reads_tune_updates_and_mixed_trees_after_large_publication() {
+    let t = Tmp::new();
+    small_tree(&t, "many", "many", 600, 2000);
+    for file in 0..600 {
+        let path = format!("delayed/many{}/f{file}", file % 8);
+        write(&t.path(&path), b"old");
+    }
+    let (limit, started, raised, judged) = copy_with_delayed_reads(&t, &["many"], "delayed", &[]);
+    assert!(
+        raised.map_or(limit == started, |count| started < count && count <= limit)
+            && judged.is_some(),
+        "update from {started} of {limit} to {raised:?}: {judged:?}"
+    );
+
+    // Mixed tree: hold the large file in Finalize and verify first-files
+    // scoring does not trigger until ordinary publication completes.
+    small_tree(&t, "mixed", "mixed", 600, 3000);
+    write(&t.path("mixed/mixed0/large"), &prng((4 << 20) + 1, 1));
+    let history = t.path("mixed-barrier.sqlite");
+    let ready = t.path("finalize.ready");
+    let release = t.path("finalize.continue");
+    let mut child = history_command(&t)
+        .args([
+            "cp",
+            "--srcs-in",
+            &t.s("mixed"),
+            "--into",
+            &t.s("mixed-dst"),
+            "--no-progress",
+            "--resource-limits",
+            "workers=8",
+        ])
+        .env("SYQ_TUNING_HISTORY", &history)
+        .env("SYQ_TEST_SMALL_READ_MS", "40")
+        .env("SYQ_TEST_FINALIZE_READY_FILE", &ready)
+        .env("SYQ_TEST_FINALIZE_CONTINUE_FILE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready.exists()
+        && child.try_wait().unwrap().is_none()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ready.exists(), "large file never reached Finalize barrier");
+    // Wait until the history recorder flushes live events (after its 1 s
+    // FIRST_WRITE buffer) while the large file is still held in Finalize and
+    // delayed small-file reads keep completing, then confirm no first_files
+    // decision was recorded before release.
+    let flush_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut total_events_before = 0i64;
+    let mut decisions_before = -1i64;
+    while std::time::Instant::now() < flush_deadline && child.try_wait().unwrap().is_none() {
+        if let Ok(db) = rusqlite::Connection::open_with_flags(
+            &history,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            if let Ok(total) = db.query_row("SELECT count(*) FROM events", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+                if total > 0 {
+                    total_events_before = total;
+                    decisions_before = db
+                        .query_row(
+                            "SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='decision' AND json_extract(data,'$.data.trigger')='first_files'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    write(&release, b"continue");
+    let output = child.wait_with_output().unwrap();
+    assert_output_ok(&output);
+    assert_small_trees_copied(&t, &["mixed"], "mixed-dst");
+    assert!(
+        total_events_before > 0,
+        "history never flushed live events while Finalize barrier was held"
+    );
+    assert_eq!(
+        decisions_before, 0,
+        "mixed tree scored first_files before large file finalized (total_events_before={total_events_before})"
+    );
+    let db = rusqlite::Connection::open(&history).unwrap();
+    let decisions_after: i64 = db
+        .query_row(
+            "SELECT count(*) FROM events WHERE json_extract(data,'$.kind')='decision' AND json_extract(data,'$.data.trigger')='first_files'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        decisions_after > 0,
+        "mixed tree never ran first_files after large file finalized"
+    );
 }
 
 #[cfg(debug_assertions)]

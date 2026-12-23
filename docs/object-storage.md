@@ -336,11 +336,12 @@ with one HEAD request for the bucket itself.
   Since it goes by the listing, a repeated copy doesn't notice an object that
   someone else replaces after syq has listed it, or that the listing doesn't
   show as replaced yet; the next copy does. If someone else stores the same
-  contents with other metadata within seconds of syq's own upload, later
-  copies can miss that too. A repeated copy doesn't report an object that you
-  may no longer read, and replaces it if your file changed. What syq remembers
-  is in `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names
-  of some directories, and which you can delete.
+  contents with other metadata within seconds of syq's own upload, later copies
+  can miss that too. A repeated copy doesn't report an object that you may no
+  longer read while it stays the same. Once it changes, a download reports it.
+  An upload replaces it if your file changed. What syq remembers is in
+  `~/.cache/syq/s3-seen/`, which holds 112 bytes per object and the names of
+  some directories, and which you can delete.
 - **Updates:** `--if-exists=keep`, `--into-new`, and `--as-new` protect
   individual objects against concurrent creation, as far as your storage
   service's consistency allows, but not a whole prefix.
@@ -538,15 +539,15 @@ at most 1 GiB of it is in memory at once. `--resource-limits s3-requests=N`
 limits both services' requests together. An object that changes during the
 copy fails rather than mixing versions.
 
-An object larger than one part (16 MiB unless you set
-`--performance-tuning s3-part-size=SIZE`, at most `1G`) is copied as a
+An object larger than 16 MiB, or than the part size you set with
+`--performance-tuning s3-part-size=SIZE` (at most `1G`), is copied as a
 multipart upload. When you interrupt the copy, or such an object fails for a
 reason that may pass, such as throttling that outlasts the retries, its
 upload stays at the destination, and running the same command again uploads
-only the parts the destination lacks. If the source object, the part size or
-what the copy would write has changed, the rerun aborts the old upload and
-starts the object again. An upload left by a command that you give up or
-change is not found again: remove its parts with provider tools or a
+only the parts the destination lacks. If the source object or what the copy
+would write has changed, the rerun aborts the old upload and starts the object
+again. An upload left by a command that you give up or change, such as with
+another part size, is not found again: remove its parts with provider tools or a
 lifecycle rule.
 
 The destination keeps the source's user metadata and content headers; tags

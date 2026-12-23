@@ -1,6 +1,7 @@
 //! Native local/S3 and server-side S3 copies. Delegated request signing leaves
 //! long-lived credentials with the authorizer; file data goes directly to storage.
 mod admission;
+mod arriving;
 pub(crate) mod authorization;
 mod aws;
 mod cancel;

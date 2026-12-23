@@ -52,6 +52,8 @@ pub(super) struct FirstFiles {
     since: Instant,
     /// Bytes and files delivered before.
     before: (u64, u64),
+    /// Whether `before` was recorded after all parked workers finished draining.
+    settled: bool,
     /// The rate that a trial has to beat, and the seconds that a worker took
     /// for a file then.
     last: Option<(f64, f64)>,
@@ -88,12 +90,36 @@ impl FirstFiles {
         Self {
             since,
             before,
+            settled: true,
             last: None,
         }
     }
 
     pub fn restart(&mut self, now: Instant, delivered: (u64, u64)) {
         (self.since, self.before) = (now, delivered);
+    }
+
+    /// Record that parked workers are still draining, so the next tick where
+    /// `measurement_ready` becomes true must anchor a fresh baseline after
+    /// their final deliveries rather than counting them toward the new count.
+    pub fn draining(&mut self, now: Instant, delivered: (u64, u64)) {
+        self.settled = false;
+        self.restart(now, delivered);
+    }
+
+    /// Ensure `before` was taken after draining ended. Returns false on the
+    /// anchor tick so scoring starts cleanly on the following poll.
+    pub fn ensure_settled(&mut self, now: Instant, delivered: (u64, u64)) -> bool {
+        if self.settled {
+            return true;
+        }
+        self.settled = true;
+        self.restart(now, delivered);
+        false
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled
     }
 
     pub fn so_far(&self, now: Instant, delivered: (u64, u64)) -> Delivered {
