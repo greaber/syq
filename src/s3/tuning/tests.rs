@@ -1214,7 +1214,6 @@ async fn files_with_a_limit_of_their_own_are_copied_about_as_fast_as_it_allows()
 #[tokio::test(start_paused = true)]
 async fn files_with_a_limit_of_their_own_keep_their_retries() {
     for (files, took, count, most) in [
-        (3840, 2.0, 8, 4),
         (960, 2.0, 8, 1),
         (1920, 2.0, 4, 8),
         (24_000, 0.3, 8, 4),

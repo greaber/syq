@@ -830,10 +830,10 @@ impl State {
         }
     }
     /// The request at `place` left the service.
-    fn leave(&mut self, place: &Place) {
+    fn leave(&mut self, place: &Place, now: Instant) {
         self.active -= 1;
         if place.apart.is_some() {
-            self.apart.left();
+            self.apart.left(place.since, now);
         }
         if place.generation != self.generation {
             self.old = self.old.saturating_sub(1);
@@ -1217,9 +1217,9 @@ impl Turn {
                 let mut state = self.budget.state.lock().unwrap();
                 let now = Instant::now();
                 let mut place = self.place.lock().unwrap();
-                place.since = now;
+                let started = std::mem::replace(&mut place.since, now);
                 if place.apart.is_some() {
-                    state.apart.quiet_from(now);
+                    state.apart.quiet_from(started, now);
                 }
                 drop(place);
                 if let Some(pressure) = &mut state.pressure {
@@ -1443,7 +1443,7 @@ impl Budget {
         };
         place.shared = None;
         state.refused += 1;
-        state.leave(&place);
+        state.leave(&place, now);
         state.tried(&mut place, Some(true), now);
         state.answered(true, &place, now);
         place.refusals += 1;
@@ -1507,7 +1507,7 @@ impl Budget {
         place.shared = None;
         if place.status == Status::Sent {
             state.advance(now);
-            state.leave(&place);
+            state.leave(&place, now);
             state.tried(&mut place, None, now);
             if place.accepted {
                 state.answered(false, &place, now);
