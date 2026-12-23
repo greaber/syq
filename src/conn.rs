@@ -3011,18 +3011,25 @@ impl RemoteSpec {
         let Some(mux) = self.ssh_multiplexer.as_ref() else {
             return false;
         };
-        let (Some(kept), Some(directory)) = (&mux.kept, &mux.directory) else {
+        let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) else {
             return false;
         };
-        if mux.login_is_open() {
-            return false;
-        }
+        kept.take(self.login_key(login, setups), &mux.path)
+    }
+
+    /// What another login has in common with `login` if it is as good. None if
+    /// `login` cannot outlast what it is for.
+    fn login_key(
+        &self,
+        login: &Command,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+    ) -> Option<String> {
+        let directory = self.ssh_multiplexer.as_ref()?.directory.as_ref()?;
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         let config = self
             .connections
-            .configuration(login, directory.path(), &cancelled);
-        let key = config.and_then(|config| kept_login::key(&self.rsh, &self.host, &config));
-        kept.take(key, &mux.path)
+            .configuration(login, directory.path(), &cancelled)?;
+        kept_login::key(&self.rsh, &self.host, &config)
     }
 
     /// Offer to connect for `login`, a complete command for a login to this
@@ -3231,8 +3238,9 @@ impl RemoteSpec {
         redirect: impl Fn(&mut Command),
     ) -> Result<std::process::Child> {
         let offered = self.offer_connection(connection, &login, None);
+        let ending = crate::process::termination::is_terminating;
         self.connections
-            .start(offered, &mut login, &|| false, |command| {
+            .start(offered, &mut login, &ending, |command| {
                 redirect(command);
                 command
                     .spawn_guarded()
@@ -3249,9 +3257,14 @@ impl RemoteSpec {
         separate: impl FnOnce() -> Command,
         redirect: impl Fn(&mut Command),
     ) -> Result<std::process::Child> {
-        let (connection, login) = if self.ssh_multiplexer.is_some() {
+        let (connection, login) = if let Some(mux) = &self.ssh_multiplexer {
             let mut login = self.ssh_command(SshConnection::Control, false);
             login.arg(remote_command);
+            // It ends with the coordinator. If that has to be installed first,
+            // the next login does all the rest.
+            if let Some(kept) = mux.kept.as_ref().filter(|_| !mux.login_is_open()) {
+                kept.note(self.login_key(&login, None));
+            }
             (SshConnection::Control, login)
         } else {
             (SshConnection::Independent, separate())
@@ -3731,6 +3744,8 @@ impl RemoteSpec {
                 over = child.wait().is_ok_and(crate::ssh_connect::is_over);
             });
             if !served && !over {
+                // A signal may be ending syq that ended what ssh had started.
+                crate::process::termination::wait_if_terminating();
                 self.connections.leave_to_ssh();
                 return self.connect_once(
                     compress,

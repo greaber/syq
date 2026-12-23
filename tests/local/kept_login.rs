@@ -100,6 +100,9 @@ elif master == 'yes':
                 if time.monotonic() > until or not os.path.exists(root + '/config'):
                     os._exit(0)
                 continue
+            except OSError:
+                # On macOS, a client that is gone already.
+                continue
             connection.settimeout(None)
             until = time.monotonic() + int(persist)
             request = connection.recv(64)

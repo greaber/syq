@@ -17,7 +17,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd as _, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -181,8 +181,9 @@ impl Offer {
         cancelled: &dyn Fn() -> bool,
         end: impl FnOnce(),
     ) -> bool {
-        let mut ended = || cancelled();
-        let asking = self.request(Some(output.as_fd()), &mut ended);
+        // ssh sends no output before it has logged in, only its end.
+        let mut ended = || cancelled() || wait(output.as_fd().as_raw_fd(), libc::POLLIN, 0);
+        let asking = self.request(&mut ended);
         let served = self.hand_over(asking.as_ref(), &mut ended);
         if !served {
             // Before `asking` closes, on which ssh would complain.
@@ -191,28 +192,12 @@ impl Offer {
         served
     }
 
-    /// The connection of the process that asks. None if ssh, whose standard
-    /// output is `output` if this process reads that, has `ended` before.
-    fn request(
-        &self,
-        output: Option<BorrowedFd>,
-        ended: &mut dyn FnMut() -> bool,
-    ) -> Option<UnixStream> {
-        // `poll` passes over a negative descriptor.
-        let output = output.map_or(-1, |output| output.as_raw_fd());
-        let mut watched = [self.listener.as_raw_fd(), output].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        while unsafe { libc::poll(watched.as_mut_ptr(), 2, LOOK) } <= 0 {
+    /// The connection of the process that asks. None if ssh has `ended` before.
+    fn request(&self, ended: &mut dyn FnMut() -> bool) -> Option<UnixStream> {
+        while !wait(self.listener.as_raw_fd(), libc::POLLIN, LOOK) {
             if ended() {
                 return None;
             }
-        }
-        // ssh sends no output before it has logged in, only its end.
-        if watched[1].revents != 0 {
-            return None;
         }
         let accepted = crate::process::with_inheritance_guard(|| self.listener.accept());
         accepted.ok().map(|(asking, _)| asking)
@@ -228,6 +213,16 @@ impl Offer {
             })
         })
     }
+}
+
+/// Wait up to `milliseconds` until `descriptor` is ready for `events`.
+fn wait(descriptor: RawFd, events: libc::c_short, milliseconds: libc::c_int) -> bool {
+    let mut waiting = libc::pollfd {
+        fd: descriptor,
+        events,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut waiting, 1, milliseconds) > 0 }
 }
 
 /// An ssh that logs in, however it was started.
@@ -314,7 +309,7 @@ impl Connections {
             };
             let deadline = Instant::now() + REQUEST;
             let mut ended = || cancelled() || ssh.has_ended();
-            let asking = offer.request(None, &mut || ended() || Instant::now() >= deadline);
+            let asking = offer.request(&mut || ended() || Instant::now() >= deadline);
             if offer.hand_over(asking.as_ref(), &mut ended) {
                 return Ok(ssh);
             }
@@ -593,8 +588,10 @@ impl Route {
             && !switch("canonicalizehostname")?
             && !switch("checkhostip")?
             && !switch("nohostauthenticationforlocalhost")?
-            // Not every build of ssh has this one.
+            // Not every build of ssh has these. With the second one, which is
+            // Apple's, it would not check who the server is.
             && switch("gssapitrustdns") != Some(true)
+            && matches!(value("nohostauthenticationforproxycommand"), None | Some("no" | "false"))
             // ssh would use a connection it finds there and not this one.
             && (none("controlpath") || switch("controlmaster") == Some(true))
             // These depend on the shell, which is `SHELL` for this login.
@@ -721,12 +718,7 @@ fn connect(
         if error.raw_os_error() != Some(libc::EINPROGRESS) {
             return None;
         }
-        let mut connected = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        while unsafe { libc::poll(&mut connected, 1, LOOK) } <= 0 {
+        while !wait(socket.as_raw_fd(), libc::POLLOUT, LOOK) {
             if over() {
                 return None;
             }
@@ -899,6 +891,7 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
         }
         route("proxyjump none");
         route("sendenv LC_*");
+        route("nohostauthenticationforproxycommand no");
         // The master of a private directory always makes a new connection.
         let master = format!("{}\ncontrolmaster true", with("controlpath /tmp/s"))
             .replace("controlmaster false\n", "");
@@ -923,6 +916,9 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             "sendenv S*",
             "sendenv *",
             "nohostauthenticationforlocalhost yes",
+            "nohostauthenticationforproxycommand yes",
+            "nohostauthenticationforproxycommand true",
+            "nohostauthenticationforproxycommand ask",
             "permitlocalcommand yes",
             "connectionattempts 3",
             "connecttimeout soon",

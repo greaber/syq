@@ -63,6 +63,9 @@ struct State {
     made: Duration,
     /// Another command's login did not work, so this one makes its own.
     own_only: bool,
+    /// The `key` of this command's login that ended, if the next one like it
+    /// can stay.
+    ended: Option<String>,
 }
 
 impl KeptLogin {
@@ -96,6 +99,24 @@ impl KeptLogin {
         state.key = key;
         state.made = taken.as_ref().map_or_else(now, |login| login.made);
         taken.is_some()
+    }
+
+    /// This command makes a login for `key` that ends with what it is for.
+    pub(super) fn note(&self, key: Option<String>) {
+        self.state().ended = key;
+    }
+
+    /// Whether the login for `key` that this command makes now is like the
+    /// one in `note`. Then it can stay.
+    pub(super) fn keep_if_noted(&self, key: impl FnOnce() -> Option<String>) -> bool {
+        let Some(ended) = self.state().ended.take() else {
+            return false;
+        };
+        let key = key().filter(|key| *key == ended);
+        let mut state = self.state();
+        state.made = now();
+        state.key = key;
+        state.key.is_some()
     }
 
     fn claim(&self, key: &str, socket: &Path) -> Option<Waiting> {

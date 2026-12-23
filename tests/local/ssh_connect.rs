@@ -81,7 +81,11 @@ fn copy(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Vec<String> {
 }
 
 fn logged(t: &Tmp) -> Vec<String> {
-    let log = fs::read_to_string(t.path("rsh.log")).unwrap_or_default();
+    let log = t.path("rsh.log");
+    if !log.exists() {
+        return Vec::new();
+    }
+    let log = fs::read_to_string(log).unwrap();
     log.lines().map(str::to_owned).collect()
 }
 

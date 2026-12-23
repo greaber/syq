@@ -1570,7 +1570,7 @@ if ! wait_until 5 'the first completion login to end' completion_login_ended ||
     exit 1
 fi
 # syq makes the TCP connection for a login that could become the master.
-if ! grep -q '^phase=end.*query=no	syq_connects=yes$' "$trace"; then
+if ! grep -q '^phase=end.*	status=0	.*query=no	syq_connects=yes$' "$trace"; then
     echo 'ssh made the TCP connection for the first completion login by itself:' >&2
     cat "$trace" >&2
     exit 1
