@@ -607,7 +607,6 @@ fn pipeline_worker(
         source_base: None,
         source_host: None,
         local_copy_fd_budget: true,
-        snapshot_overlap_workers: 0,
         local_range_workers: Default::default(),
         capacity: Default::default(),
         ssh_channels: Default::default(),
@@ -5191,6 +5190,41 @@ fn tcp_stats_distinguish_unavailable_fields_from_zero() {
 }
 
 #[test]
+fn connection_stats_tell_udp_from_tcp() {
+    let udp = TcpPairStats {
+        label: "host".into(),
+        local: Some(TcpSocketStats {
+            congestion_control: Some(TcpSocketStats::UDP.into()),
+            bytes_sent: Some(1_000_000),
+            bytes_retransmitted: Some(10_000),
+            segments_sent: Some(1_000),
+            retransmissions: Some(10),
+            rtt_us: Some(41_000),
+            min_rtt_us: Some(40_000),
+            ..TcpSocketStats::default()
+        }),
+        peer: None,
+    };
+    let output = format_connection_stats(std::slice::from_ref(&udp), false);
+    assert_eq!(
+        output,
+        "\n  udp connection lifetimes sampled: 1 (1 ends)\
+         \n  udp packets sent again: 10 (1.000% of sent), 10,000 (1.000% of sent) bytes\
+         \n  udp RTT: current average 41.00 ms, minimum 40.00 ms"
+    );
+    // A copy that went on over TCP reports both.
+    let tcp = TcpPairStats {
+        label: "host".into(),
+        local: Some(TcpSocketStats::default()),
+        peer: None,
+    };
+    let output = format_connection_stats(&[udp, tcp.clone()], false);
+    assert!(output.contains("udp connection lifetimes sampled: 1 "));
+    assert!(output.contains("tcp connection lifetimes sampled: 1 "));
+    assert!(!format_connection_stats(&[tcp], false).contains("udp"));
+}
+
+#[test]
 fn large_small_file_batches_bound_long_path_frames_and_preserve_every_file() {
     struct CheckedConn {
         entries: Arc<std::collections::HashMap<PathBytes, Entry>>,
@@ -5372,6 +5406,243 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
                 [Request::FileHash { .. }]
             ));
         }
+    }
+}
+
+/// A dry run compares small files in groups for which each side hashes its
+/// own files and learns nothing of the other's. A file a side could not hash
+/// fails with that error and is not tried again. Files too large to group,
+/// and those of a group a side refused whole, are previewed on their own.
+#[test]
+fn dry_run_compares_small_files_in_groups_that_only_hash() {
+    use std::os::unix::fs::MetadataExt;
+    for (src_remote, refuse_groups, protect) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let case = format!("src_remote={src_remote} refuse={refuse_groups} protect={protect}");
+        let temp = crate::test_support::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let small = vec![7; 100 << 10];
+        let mut edited = small.clone();
+        edited[90 << 10] = 8;
+        let large = vec![7; (4 << 20) + 1];
+        let grown = [small.as_slice(), b"more"].concat();
+        for (name, source, destination) in [
+            ("same", &small, &small),
+            ("empty", &Vec::new(), &Vec::new()),
+            ("edited", &small, &edited),
+            ("replaced", &small, &small),
+            ("touched-source", &small, &small),
+            ("grown-destination", &small, &grown),
+            ("gone", &small, &small),
+            ("large", &large, &large),
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            std::fs::write(target.join(name), destination).unwrap();
+            let md = std::fs::metadata(&path).unwrap();
+            let mut job = pipeline_job(name.as_bytes(), md.len());
+            job.edit_paths(|paths| {
+                paths.src = path.as_os_str().as_bytes().to_vec();
+                paths.dst = target.join(name).as_os_str().as_bytes().to_vec();
+            });
+            job.entry.mtime = md.mtime() - i64::from(name == "touched-source");
+            job.entry.mtime_nsec = md.mtime_nsec() as u32;
+            job.entry.dev = md.dev();
+            job.entry.ino = md.ino();
+            // As the scan found it: a file of the same size.
+            job.dst_entry = Some(Entry {
+                mtime: 1,
+                ..job.entry.to_entry()
+            });
+            job.replace = name == "replaced";
+            sched.push_file(job);
+        }
+        std::fs::remove_file(target.join("gone")).unwrap();
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        worker.fast_batch_files = 128;
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.dry_run = true;
+        opts.checksum = true;
+        opts.if_exists = protect.then_some(crate::cli::IfExists::ErrorIfDifferent);
+        opts.src_remote = src_remote;
+        opts.dst_remote = !src_remote;
+        opts.block = 4 << 20;
+        // What each side is asked: only the hashes of its own files.
+        let asked = |request: &Request, root: &[u8]| match request {
+            Request::FileHashBatch(files) => {
+                assert!(files.iter().all(|file| file.path.starts_with(root)));
+                format!("group {}", files.len())
+            }
+            Request::FileHash { path, .. } => {
+                assert!(path.starts_with(root));
+                let name = path.rsplit(|&byte| byte == b'/').next().unwrap();
+                String::from_utf8(name.to_vec()).unwrap()
+            }
+            other => panic!("a dry run asked for {other:?}"),
+        };
+        let roots = [temp.path(), &target].map(|root| root.as_os_str().as_bytes().to_vec());
+        let [source_root, target_root] = roots;
+        let requests: [Arc<Mutex<Vec<String>>>; 2] = Default::default();
+        let mut source = crate::fsops::FsOps::new();
+        let seen = requests[0].clone();
+        worker.src = Box::new(AnsweringConn {
+            answer: move |mut request| {
+                seen.lock().unwrap().push(asked(&request, &source_root));
+                // Read by path, as no source roots are registered.
+                match &mut request {
+                    Request::FileHashBatch(files) => {
+                        files.iter_mut().for_each(|file| file.source = None);
+                    }
+                    Request::FileHash { source, .. } => *source = None,
+                    _ => {}
+                }
+                source.handle(&request)
+            },
+            replies: Default::default(),
+        });
+        let mut receiver = crate::fsops::FsOps::test_destination(&target);
+        let seen = requests[1].clone();
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request| {
+                seen.lock().unwrap().push(asked(&request, &target_root));
+                if refuse_groups && matches!(request, Request::FileHashBatch(_)) {
+                    return Response::Err("injected hash failure".into());
+                }
+                receiver.handle(&request)
+            },
+            replies: Default::default(),
+        });
+        worker.progress.files_total.store(8, Relaxed);
+        worker
+            .progress
+            .bytes_total
+            .store(6 * (100 << 10) + large.len() as u64, Relaxed);
+        loop {
+            match sched.next() {
+                Item::Exit => break,
+                item => worker.process_item(item).unwrap(),
+            }
+        }
+
+        let per_file = |side: usize| {
+            let mut names: Vec<String> = requests[side].lock().unwrap().clone();
+            names.retain(|name| !name.starts_with("group "));
+            names.sort();
+            names
+        };
+        let expected: &[&str] = if refuse_groups {
+            &[
+                "edited",
+                "empty",
+                "gone",
+                "grown-destination",
+                "large",
+                "replaced",
+                "same",
+                "touched-source",
+            ]
+        } else {
+            &["large"]
+        };
+        for side in [0, 1] {
+            assert_eq!(per_file(side), expected, "{case}");
+        }
+        for side in &requests {
+            assert!(side.lock().unwrap().contains(&"group 7".to_string()));
+        }
+        // The edited and the grown file differ, the receiver would not keep
+        // the replaced one, and one cannot be compared at all. The policy
+        // reports the first two.
+        let progress = &worker.progress;
+        let (copied, errors) = if protect { (1, 3) } else { (3, 1) };
+        assert_eq!(progress.files_done.load(Relaxed), copied, "{case}");
+        assert_eq!(progress.errors.load(Relaxed), errors, "{case}");
+        assert_eq!(progress.files_unchanged.load(Relaxed), 4, "{case}");
+        assert_eq!(progress.hash_matches.load(Relaxed), 4, "{case}");
+        assert_eq!(
+            progress.bytes_unchanged.load(Relaxed),
+            2 * (100 << 10) + large.len() as u64,
+            "{case}"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 7, "{case}");
+        assert!(std::fs::read(target.join("edited")).unwrap() == edited);
+        assert!(std::fs::read(target.join("grown-destination")).unwrap() == grown);
+    }
+}
+
+/// When a connection fails while groups are in flight, the previews already
+/// reported stand, and the other files are compared again on the next one.
+#[test]
+fn a_preview_interrupted_between_groups_reports_each_file_once() {
+    for source_fails in [false, true] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        // Two files fill a group.
+        for n in 0..6 {
+            let mut job = pipeline_job(format!("file-{n}").as_bytes(), 2 << 20);
+            job.dst_entry = Some(job.entry.to_entry());
+            sched.push_file(job);
+        }
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        worker.fast_batch_files = 128;
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.dry_run = true;
+        opts.checksum = true;
+        opts.dst_remote = true;
+        worker.progress.files_total.store(6, Relaxed);
+        worker.progress.bytes_total.store(12 << 20, Relaxed);
+        // Every second file differs. A failing side answers one group.
+        let side = |source: bool, fails: bool| -> Box<dyn Conn> {
+            let mut groups = 0;
+            Box::new(AnsweringConn {
+                answer: move |request| {
+                    let Request::FileHashBatch(files) = request else {
+                        panic!("a dry run asked for {request:?}");
+                    };
+                    assert_eq!(files.len(), 2);
+                    groups += 1;
+                    if fails && groups > 1 {
+                        // Not a reply to this request: the connection is lost.
+                        return Response::Ok;
+                    }
+                    let hash = |file: &HashedFile| {
+                        let odd = file.path.last().unwrap() % 2 == 1;
+                        (2 << 20, [u8::from(source && odd); 32])
+                    };
+                    Response::FileHashBatch(files.iter().map(|file| Ok(hash(file))).collect())
+                },
+                replies: Default::default(),
+            })
+        };
+        worker.src = side(true, source_fails);
+        worker.dst = side(false, !source_fails);
+        assert!(worker.process_item(sched.next()).is_err());
+        // Which two files shared the answered group depends on the queue.
+        let reported = |worker: &Worker| {
+            let progress = &worker.progress;
+            progress.files_unchanged.load(Relaxed) + progress.files_done.load(Relaxed)
+        };
+        assert_eq!(reported(&worker), 2);
+        assert!(!sched.finished());
+
+        worker.src = side(true, false);
+        worker.dst = side(false, false);
+        loop {
+            match sched.next() {
+                Item::Exit => break,
+                item => worker.process_item(item).unwrap(),
+            }
+        }
+        assert_eq!(worker.progress.files_unchanged.load(Relaxed), 3);
+        assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+        assert_eq!(worker.progress.errors.load(Relaxed), 0);
     }
 }
 
@@ -7884,6 +8155,34 @@ impl Conn for QueuingSource {
         _: &mut dyn FnMut(Vec<NativeRemoveOutcome>) -> Result<()>,
     ) -> Result<()> {
         unreachable!()
+    }
+}
+
+#[test]
+fn only_a_representative_planned_to_be_replaced_cannot_be_kept_by_a_patch() {
+    for (hardlinks, nlink, replace, expected) in [
+        (true, 2, true, true),
+        (true, 2, false, false),
+        (true, 1, true, false),
+        (false, 2, true, false),
+    ] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        let mut job = pipeline_job(b"file", 512);
+        job.data.entry.nlink = nlink;
+        job.data.replace = replace;
+        job.dst_entry = Some(job.data.entry.to_entry());
+        let state = || Arc::new(Mutex::new(PipelineState::default()));
+        let mut worker = pipeline_worker(&sched, &state(), &state(), true);
+        Arc::get_mut(&mut worker.opts).unwrap().hardlinks = hardlinks;
+        let hash = content_digest(b"");
+        let patch = worker.small_patch(
+            &pipeline_snapshot(job),
+            vec![Some(hash)],
+            Vec::new(),
+            hash,
+            None,
+        );
+        assert_eq!(patch.replace, expected);
     }
 }
 
@@ -12847,6 +13146,37 @@ fn streaming_downloads_keep_exact_claims_without_buffered_file_ids() {
     }
 }
 
+fn look_ups(
+    files: &[SnapshotLookup],
+    mut answer: impl FnMut(&SnapshotLookup) -> SnapshotReply,
+) -> Response {
+    Response::Snapshots(files.iter().map(|file| Ok(answer(file))).collect())
+}
+
+fn linked(links: &[SnapshotLink]) -> Response {
+    let reply = |link: &SnapshotLink| SnapshotReply::Linked {
+        dev: 1,
+        ino: link.path[0].into(),
+        partials_remain: false,
+    };
+    Response::Snapshots(links.iter().map(|link| Ok(reply(link))).collect())
+}
+
+fn small_source(reads: &[SmallRead]) -> Response {
+    let block = |read: &SmallRead| {
+        assert!(read.source.is_some());
+        let data = vec![7; read.len as usize];
+        SmallBlock {
+            source: Some(pipeline_job(&read.path, 512).data.entry.to_entry()),
+            hash: content_digest(&data),
+            data,
+        }
+    };
+    Response::SmallBlocks(reads.iter().map(|read| Ok(block(read))).collect())
+}
+
+/// A copy of `files` files, of which the first two have a match in the
+/// snapshot.
 fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     let sched = Arc::new(Sched::new(512, 8192));
     for name in (b'a'..=b'p').take(files) {
@@ -12856,45 +13186,32 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     let src = Arc::new(Mutex::new(PipelineState {
         defers: true,
         answer: Some(Box::new(|request| match request {
-            Request::ReadRange {
-                source: Some(_),
-                off: 0,
-                len: 512,
-                path,
-                ..
-            } if path[0] >= b'c' => block_reply(),
+            Request::ReadSmallBatch(reads) => small_source(&reads),
             Request::StatMany {
                 paths,
                 sources: Some(sources),
                 follow: false,
-            } if paths.len() == 1 && sources.len() == 1 => Response::Stats(vec![Some(
-                pipeline_job(&paths[0], 512).data.entry.to_entry(),
-            )]),
+            } if paths.len() == sources.len() => Response::Stats(
+                paths
+                    .iter()
+                    .map(|path| Some(pipeline_job(path, 512).data.entry.to_entry()))
+                    .collect(),
+            ),
             other => panic!("unexpected source request {other:?}"),
         })),
         ..Default::default()
     }));
     let dst = Arc::new(Mutex::new(PipelineState {
         answer: Some(Box::new(|request| match request {
-            Request::TrySnapshotAhead { path, .. } => Response::Snapshot(if path[0] < b'c' {
-                SnapshotReply::Ready
-            } else {
-                SnapshotReply::Unused
+            Request::TrySnapshots { files, .. } => look_ups(&files, |file| {
+                if file.path[0] < b'c' {
+                    SnapshotReply::Ready { partials: false }
+                } else {
+                    SnapshotReply::Unused { partials: false }
+                }
             }),
-            Request::PublishSnapshot { path, .. } => {
-                assert!(path[0] < b'c');
-                Response::Snapshot(SnapshotReply::Linked {
-                    dev: 1,
-                    ino: path[0].into(),
-                    partials_remain: false,
-                })
-            }
-            Request::Prepare { path, .. } if path[0] >= b'c' => prepared_reply(),
-            Request::WriteRange { path, .. } | Request::Finalize { path, .. }
-                if path[0] >= b'c' =>
-            {
-                Response::Ok
-            }
+            Request::PublishSnapshots(links) => linked(&links),
+            Request::PutSmallBatch(puts) => Response::Applied(vec![Ok(Applied::Done); puts.len()]),
             other => panic!("unexpected snapshot request {other:?}"),
         })),
         ..Default::default()
@@ -12904,7 +13221,6 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     opts.src_remote = true;
     opts.dst_remote = false;
     opts.snapshots.link_dest.push("previous".into());
-    opts.snapshot_overlap_workers = snapshot_overlap_workers(1, 4096);
     worker.fast_batch_files = 16;
     worker
         .progress
@@ -12913,226 +13229,203 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
     (sched, src, dst, worker)
 }
 
+/// Answer some of a connection's requests in another way.
+fn answer_instead(
+    state: &Mutex<PipelineState>,
+    mut instead: impl FnMut(&Request) -> Option<Response> + Send + 'static,
+) {
+    let mut state = state.lock().unwrap();
+    let mut answer = state.answer.take().unwrap();
+    state.answer = Some(Box::new(move |request| {
+        instead(&request).unwrap_or_else(|| answer(request))
+    }));
+}
+
+/// Each request, with the first letters of the files it names, sorted.
+fn snapshot_requests(state: &Mutex<PipelineState>) -> Vec<String> {
+    fn named<'a>(what: &str, paths: impl Iterator<Item = &'a PathBytes>) -> String {
+        let mut names: Vec<_> = paths.map(|path| char::from(path[0])).collect();
+        names.sort_unstable();
+        format!("{what} {}", names.into_iter().collect::<String>())
+    }
+    let requests = &state.lock().unwrap().requests;
+    requests
+        .iter()
+        .map(|request| match request {
+            Request::TrySnapshots { files, .. } => {
+                named("look up", files.iter().map(|file| &file.path))
+            }
+            Request::PublishSnapshots(links) => named("link", links.iter().map(|link| &link.path)),
+            Request::StatMany { paths, .. } => named("check", paths.iter()),
+            Request::FileHash { path, .. } => named("hash", std::iter::once(path)),
+            Request::ReadSmallBatch(reads) => named("read", reads.iter().map(|read| &read.path)),
+            Request::PutSmallBatch(puts) => named("write", puts.iter().map(|put| &put.path)),
+            other => panic!("unexpected request {other:?}"),
+        })
+        .collect()
+}
+
 #[test]
-fn snapshot_pull_overlaps_checks_and_reads_but_rechecks_each_miss_after_writing() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+fn snapshot_pull_checks_matches_together_and_copies_the_others_together() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(5);
     worker.run_inner().unwrap();
     assert!(sched.finished());
-    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 5);
     assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
-    assert_eq!(worker.progress.bytes_done.load(Relaxed), 1024);
-    let src = src.lock().unwrap();
-    assert_eq!(src.sent_at_receive[0], 2);
-    assert_eq!(src.requests.len(), 6);
-    assert_eq!(src.sent_at_receive[2], 4);
-    assert_eq!(src.sent_at_receive[4], 6);
-    for req in &src.requests[..2] {
-        assert!(matches!(req, Request::StatMany { paths, .. } if paths[0][0] < b'c'));
-    }
-    for (read, check) in src.requests[2..4].iter().zip(&src.requests[4..]) {
-        assert!(
-            matches!((read,check), (Request::ReadRange {path,..}, Request::StatMany {paths,..}) if *path == paths[0])
-        );
-    }
-    let dst = dst.lock().unwrap();
-    assert_eq!(dst.requests.len(), 12);
-    assert!(matches!(dst.requests[8], Request::WriteRange { .. }));
-    assert!(matches!(dst.requests[9], Request::WriteRange { .. }));
-    assert!(matches!(dst.requests[10], Request::Finalize { .. }));
-    assert!(matches!(dst.requests[11], Request::Finalize { .. }));
+    assert_eq!(worker.progress.bytes_done.load(Relaxed), 3 * 512);
+    assert_eq!(snapshot_requests(&src), ["check ab", "read cde"]);
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up abcde", "link ab", "write cde"]
+    );
 }
 
 #[test]
-fn snapshot_pull_sends_next_reads_behind_checks_before_waiting() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
-    dst.lock().unwrap().peer = Some(src.clone());
-    worker.run_inner().unwrap();
-    assert!(sched.finished());
-    let src = src.lock().unwrap();
-    let dst = dst.lock().unwrap();
-    // Two links, then three groups of three misses. No check waits
-    // behind a later read, and only three reads ever await a reply.
-    assert_eq!(src.requests.len(), 20);
-    assert_eq!(src.sent_at_receive[2], 5);
-    assert_eq!(src.sent_at_receive[5], 11);
-    assert_eq!(src.sent_at_receive[11], 17);
-    assert_eq!(src.sent_at_receive[17], 20);
+fn snapshot_pull_links_what_the_receiver_can_hold_before_looking_further() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(5);
     let mut held = 0;
-    let mut peak = 0;
-    for (req, &sent) in dst.requests.iter().zip(&dst.peer_sent_at_receive) {
-        match req {
-            Request::Prepare { path, .. } => {
-                held += 1;
-                peak = peak.max(held);
-                let source = path.strip_suffix(b"-dst").unwrap();
-                assert!(!src.requests[..sent]
-                    .iter()
-                    .any(|r| matches!(r, Request::ReadRange {path,..} if path == source)));
-            }
-            Request::WriteRange { path, .. } => {
-                let source = path.strip_suffix(b"-dst").unwrap();
-                assert!(
-                    matches!(&src.requests[sent], Request::StatMany {paths,..} if paths[0] == source)
-                );
-            }
-            Request::Finalize { .. } => held -= 1,
-            _ => {}
-        }
-    }
-    assert_eq!((peak, held), (6, 0));
-    assert_eq!(worker.progress.files_done.load(Relaxed), 11);
-}
-
-#[test]
-fn snapshot_pull_trailing_read_travels_with_the_previous_checks() {
-    let (sched, src, _, mut worker) = snapshot_pull_fixture(6);
-    worker.run_inner().unwrap();
-    assert!(sched.finished());
-    let src = src.lock().unwrap();
-    // Two links, three reads and their checks, then one read and its check.
-    assert_eq!(src.requests.len(), 10);
-    assert_eq!(src.sent_at_receive[5], 9);
-    assert!(matches!(src.requests[8], Request::ReadRange { .. }));
-    assert!(matches!(src.requests[9], Request::StatMany { .. }));
-}
-
-#[test]
-fn snapshot_pull_keeps_one_group_when_stages_are_tight() {
-    assert_eq!(snapshot_overlap_workers(1, 0), 0);
-    assert_eq!(snapshot_overlap_workers(1, 63), 0);
-    assert_eq!(snapshot_overlap_workers(1, 64), 1);
-    // The test receiver holds at most 16 files, even with ample descriptors.
-    assert_eq!(snapshot_overlap_workers(3, u64::MAX), 1);
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture(8);
-    Arc::get_mut(&mut worker.opts)
-        .unwrap()
-        .snapshot_overlap_workers = 0;
-    worker.run_inner().unwrap();
-    assert!(sched.finished());
-    assert_eq!(src.lock().unwrap().sent_at_receive[5], 8);
-    let mut held = 0;
-    for req in &dst.lock().unwrap().requests {
-        match req {
-            Request::Prepare { .. } => held += 1,
-            Request::Finalize { .. } => held -= 1,
-            _ => {}
-        }
-        assert!(held <= 3);
-    }
-    assert_eq!(held, 0);
-}
-
-#[test]
-fn snapshot_pull_full_destination_stops_at_the_next_group() {
-    for (kind, lost) in [
-        (WireIoKind::NoSpace, false),
-        (WireIoKind::QuotaExceeded, false),
-        (WireIoKind::QuotaExceeded, true),
-    ] {
-        let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
-        let mut answer = dst.lock().unwrap().answer.take().unwrap();
-        let mut prepares = 0;
-        dst.lock().unwrap().answer = Some(Box::new(move |request| {
-            if matches!(request, Request::Prepare { .. }) {
-                prepares += 1;
-                if prepares == 4 {
-                    return Response::EndpointError(WireError {
-                        message: "full destination".into(),
-                        io_kind: Some(kind),
-                        raw_os_error: None,
-                        condition_not_met: false,
-                    });
+    answer_instead(&dst, move |request| match request {
+        Request::TrySnapshots { files, first } => {
+            held = if *first { 0 } else { held };
+            Some(look_ups(files, |_| {
+                if held == 2 {
+                    return SnapshotReply::Full;
                 }
-            }
-            answer(request)
-        }));
-        if lost {
-            src.lock().unwrap().fail_receive = Some(6);
+                held += 1;
+                SnapshotReply::Ready { partials: false }
+            }))
         }
-        let result = worker.process_item(sched.next());
-        if lost {
-            let error = result.unwrap_err();
-            assert!(error.to_string().contains("injected connection loss"));
-            worker.abandon_publications(&error);
-        } else {
-            result.unwrap();
+        Request::PublishSnapshots(links) => {
+            held -= links.len();
+            None
         }
-        assert!(sched.is_aborted());
-        assert_eq!(worker.progress.errors.load(Relaxed), 1);
-        assert_eq!(
-            worker.progress.files_done.load(Relaxed),
-            if lost { 2 } else { 5 }
-        );
-        let dst = dst.lock().unwrap();
-        assert_eq!(
-            dst.requests
-                .iter()
-                .filter(|r| matches!(r, Request::Prepare { .. }))
-                .count(),
-            4
-        );
-        assert_eq!(src.lock().unwrap().requests.len(), 8);
-    }
-}
-
-#[test]
-fn snapshot_pull_abort_during_recheck_drains_the_next_reads() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture(11);
-    {
-        let mut src = src.lock().unwrap();
-        src.abort_on_receive = Some(sched.clone());
-        src.abort_receive_number = Some(6);
-    }
+        _ => None,
+    });
     worker.run_inner().unwrap();
-    assert!(sched.is_aborted());
-    let src = src.lock().unwrap();
-    assert_eq!(src.requests.len(), 11);
-    assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
-    let dst = dst.lock().unwrap();
-    assert!(!dst
+    assert!(sched.finished());
+    let checked: Vec<_> = src
+        .lock()
+        .unwrap()
         .requests
         .iter()
-        .any(|r| matches!(r, Request::Finalize { .. })));
-    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
-    assert_eq!(worker.progress.bytes_done.load(Relaxed), 3 * 512);
+        .map(|request| match request {
+            Request::StatMany { paths, .. } => paths.len(),
+            other => panic!("unexpected source request {other:?}"),
+        })
+        .collect();
+    assert_eq!(checked, [2, 2, 1]);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 5);
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 5 * 512);
 }
 
 #[test]
-fn snapshot_pull_disconnect_during_recheck_retries_only_unwritten_ranges() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture(8);
-    src.lock().unwrap().fail_receive = Some(6);
-    let error = worker.process_item(sched.next()).unwrap_err();
-    assert!(error.to_string().contains("injected connection loss"));
-    worker.abandon_publications(&error);
-    assert_eq!(src.lock().unwrap().requests.len(), 11);
-    let (_, replacement, _, _) = snapshot_pull_fixture(0);
-    worker.src = Box::new(PipelineConn(replacement.clone()));
+fn snapshot_pull_compares_contents_before_the_last_source_check() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+    Arc::get_mut(&mut worker.opts).unwrap().checksum = true;
+    answer_instead(&src, |request| match request {
+        Request::FileHash {
+            source: Some(_), ..
+        } => Some(Response::FileHash {
+            size: 512,
+            hash: [0; 32],
+        }),
+        _ => None,
+    });
+    // Only `a` has the contents of its snapshot file.
+    answer_instead(&dst, |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
+            assert!(file.plan.hash_required);
+            match (file.path[0], &file.plan.hash) {
+                (b'a' | b'b', None) => SnapshotReply::NeedsHash,
+                (b'a', Some(_)) => SnapshotReply::Ready { partials: false },
+                _ => SnapshotReply::Unused { partials: false },
+            }
+        })),
+        _ => None,
+    });
     worker.run_inner().unwrap();
     assert!(sched.finished());
-    let replacement = replacement.lock().unwrap();
     assert_eq!(
-        replacement
-            .requests
-            .iter()
-            .filter(|r| matches!(r, Request::ReadRange { .. }))
-            .count(),
-        3
+        snapshot_requests(&src),
+        ["hash a", "hash b", "check a", "read bcd"]
     );
-    let dst = dst.lock().unwrap();
-    for key in b'c'..=b'h' {
-        let mut ops = dst.requests.iter().filter(|r| match r {
-            Request::Prepare { path, .. }
-            | Request::WriteRange { path, .. }
-            | Request::Finalize { path, .. } => path[0] == key,
-            _ => false,
+    assert_eq!(src.lock().unwrap().sent_at_receive[0], 2);
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up abcd", "look up ab", "link a", "write bcd"]
+    );
+    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 512);
+}
+
+#[test]
+fn snapshot_pull_full_destination_stops_the_copy() {
+    for kind in [WireIoKind::NoSpace, WireIoKind::QuotaExceeded] {
+        let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+        answer_instead(&dst, move |request| match request {
+            Request::PublishSnapshots(links) => {
+                let Response::Snapshots(mut replies) = linked(links) else {
+                    unreachable!()
+                };
+                replies[0] = Err(WireError {
+                    message: "full destination".into(),
+                    io_kind: Some(kind),
+                    raw_os_error: None,
+                    condition_not_met: false,
+                });
+                Some(Response::Snapshots(replies))
+            }
+            _ => None,
         });
-        assert!(matches!(ops.next(), Some(Request::Prepare { .. })));
-        assert!(matches!(ops.next(), Some(Request::WriteRange { .. })));
-        assert!(matches!(ops.next(), Some(Request::Finalize { .. })));
-        assert!(ops.next().is_none());
+        worker.process_item(sched.next()).unwrap();
+        assert!(sched.is_aborted());
+        assert_eq!(worker.progress.errors.load(Relaxed), 1);
+        // The same reply also reported a link.
+        assert_eq!(worker.progress.files_done.load(Relaxed), 1);
+        assert_eq!(snapshot_requests(&src), ["check ab"]);
+        assert_eq!(snapshot_requests(&dst), ["look up abcd", "link ab"]);
     }
-    assert_eq!(worker.progress.files_done.load(Relaxed), 8);
-    assert_eq!(worker.progress.bytes_done.load(Relaxed), 6 * 512);
+}
+
+#[test]
+fn snapshot_pull_disconnect_looks_up_only_unlinked_matches_again() {
+    // Lose the reply to the check of the matches, then that to the read of
+    // the other files.
+    let cases = [
+        (
+            1,
+            0,
+            vec!["check ab", "read cd"],
+            vec!["look up ab", "link ab", "write cd"],
+        ),
+        (2, 2, vec!["read cd"], vec!["write cd"]),
+    ];
+    for (lost, files_linked, from_source, at_destination) in cases {
+        let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
+        src.lock().unwrap().fail_receive = Some(lost);
+        let error = worker.process_item(sched.next()).unwrap_err();
+        assert!(error.to_string().contains("injected connection loss"));
+        assert_eq!(worker.progress.files_done.load(Relaxed), files_linked);
+        worker.abandon_publications(&error);
+        let before = dst.lock().unwrap().requests.len();
+        let (_, replacement, _, _) = snapshot_pull_fixture(0);
+        worker.src = Box::new(PipelineConn(replacement.clone()));
+        worker.run_inner().unwrap();
+        assert!(sched.finished());
+        let sorted = |mut requests: Vec<String>| {
+            requests.sort_unstable();
+            requests
+        };
+        assert_eq!(sorted(snapshot_requests(&replacement)), from_source);
+        let mut requests = snapshot_requests(&dst)[before..].to_vec();
+        requests.sort_unstable();
+        let mut expected = at_destination;
+        expected.sort_unstable();
+        assert_eq!(requests, expected);
+        assert_eq!(worker.progress.files_done.load(Relaxed), 4);
+        assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
+        assert_eq!(worker.progress.errors.load(Relaxed), 0);
+    }
 }
 
 #[test]
@@ -13141,15 +13434,10 @@ fn snapshot_pull_drains_after_abort_without_linking_or_reading_misses() {
     src.lock().unwrap().abort_on_receive = Some(sched.clone());
     worker.run_inner().unwrap();
     assert!(sched.is_aborted());
+    assert_eq!(snapshot_requests(&src), ["check ab"]);
+    assert_eq!(snapshot_requests(&dst), ["look up abcd"]);
     let src = src.lock().unwrap();
-    assert_eq!(src.requests.len(), 2);
     assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
-    assert!(dst
-        .lock()
-        .unwrap()
-        .requests
-        .iter()
-        .all(|r| matches!(r, Request::TrySnapshotAhead { .. })));
     assert_eq!(worker.progress.files_done.load(Relaxed), 0);
 }
 
@@ -13159,142 +13447,321 @@ fn snapshot_pull_aborted_during_reads_drains_without_publishing_misses() {
     {
         let mut src = src.lock().unwrap();
         src.abort_on_receive = Some(sched.clone());
-        src.abort_receive_number = Some(3);
+        src.abort_receive_number = Some(2);
     }
     worker.run_inner().unwrap();
     assert!(sched.is_aborted());
+    assert_eq!(snapshot_requests(&src), ["check ab", "read cd"]);
+    assert_eq!(snapshot_requests(&dst), ["look up abcd", "link ab"]);
     let src = src.lock().unwrap();
-    assert_eq!(src.requests.len(), 4);
     assert!(src.replies.is_empty() && src.deferred.is_empty() && src.arrived.is_empty());
-    assert!(!dst
-        .lock()
-        .unwrap()
-        .requests
-        .iter()
-        .any(|r| matches!(r, Request::WriteRange { .. } | Request::Finalize { .. })));
     assert_eq!(worker.progress.files_done.load(Relaxed), 2);
 }
 
 #[test]
 fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(3);
     worker.gate = Gate::new(2);
     worker.gate.mark_ready(0);
     worker.gate.mark_ready(1);
     worker.id = 1;
-    {
-        let mut dst = dst.lock().unwrap();
-        dst.gate_changes.push((1, worker.gate.clone(), 1));
-        let mut answer = dst.answer.take().unwrap();
-        dst.answer = Some(Box::new(move |request| match request {
-            Request::TrySnapshotAhead {
-                path,
-                reserved: None,
-                ..
-            } => Response::Snapshot(SnapshotReply::Shared((1, path[0].into()))),
-            other => answer(other),
-        }));
-    }
+    dst.lock()
+        .unwrap()
+        .gate_changes
+        .push((1, worker.gate.clone(), 1));
+    answer_instead(&dst, |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
+            match (file.path[0], file.reserved) {
+                (b'c'.., _) => SnapshotReply::Unused { partials: false },
+                (name, None) => SnapshotReply::Shared((1, name.into())),
+                (name, reserved) => {
+                    assert_eq!(reserved, Some((1, name.into())));
+                    SnapshotReply::Ready { partials: false }
+                }
+            }
+        })),
+        _ => None,
+    });
     worker.process_item(sched.next()).unwrap();
     assert!(!worker.gate.allowed(1));
     assert!(src.lock().unwrap().requests.is_empty());
+    // It took its share of the files, for two workers.
+    assert_eq!(snapshot_requests(&dst), ["look up ac"]);
     worker.id = 0;
     worker.run_inner().unwrap();
     assert!(sched.finished());
+    // The file already known to have no match is not looked up again.
+    let requests = snapshot_requests(&dst);
+    assert_eq!(requests.iter().filter(|r| r.contains('c')).count(), 2);
     assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 1024);
-    assert_eq!(worker.progress.files_done.load(Relaxed), 2);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 3);
 }
 
 #[test]
-fn snapshot_pull_empty_miss_leaves_a_single_read_publication_deferred() {
-    let (sched, src, _, mut worker) = snapshot_pull_fixture(4);
-    sched.jobs.lock().unwrap()[3].entry.size = 0;
+fn snapshot_pull_links_names_of_one_file_in_turn() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(3);
+    answer_instead(&dst, |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
+            if file.reserved == Some((1, 2)) {
+                SnapshotReply::Ready { partials: false }
+            } else {
+                SnapshotReply::Shared((1, 2))
+            }
+        })),
+        _ => None,
+    });
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    let mut checks = snapshot_requests(&src);
+    checks.sort_unstable();
+    assert_eq!(checks, ["check a", "check b", "check c"]);
+    let requests = snapshot_requests(&dst);
+    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[0], "look up abc");
+    for pair in requests[1..].chunks(2) {
+        assert_eq!(pair[0].replace("look up", "link"), pair[1]);
+    }
+    assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+}
+
+#[test]
+fn snapshot_pull_lets_others_copy_while_names_of_one_file_are_linked_in_turn() {
+    let (sched, _, dst, mut worker) = snapshot_pull_fixture(6);
+    let queue = sched.clone();
+    let mut queued = Vec::new();
+    let (seen, at_lookup) = std::sync::mpsc::channel();
+    answer_instead(&dst, move |request| match request {
+        Request::TrySnapshots { files, .. } => {
+            queued.push(queue.tuning_work(1, 0, 0).queued_files);
+            seen.send(queued.clone()).unwrap();
+            Some(look_ups(files, |file| {
+                match (file.path[0] < b'e', file.reserved) {
+                    (true, None) => SnapshotReply::Shared((1, 2)),
+                    (true, _) => SnapshotReply::Ready { partials: false },
+                    (false, _) => SnapshotReply::Unused { partials: false },
+                }
+            }))
+        }
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    // One lookup of all six, then one for each of the four names. The two
+    // files without a match wait for no more than two links.
+    assert_eq!(at_lookup.try_iter().last().unwrap(), [0, 0, 0, 2, 2]);
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(snapshot_requests(&dst).last().unwrap(), "write ef");
+    assert_eq!(worker.progress.files_done.load(Relaxed), 6);
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 4 * 512);
+}
+
+#[test]
+fn snapshot_pull_tries_the_next_directory_when_a_reserved_file_has_other_contents() {
+    // The name is found in two directories. Only the second file has the
+    // contents, which show once it is reserved.
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(1);
+    let mut asked = Vec::new();
+    answer_instead(&dst, move |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
+            asked.push((file.reserved, file.ruled_out.clone()));
+            match &asked[..] {
+                [(None, ruled_out)] if ruled_out.is_empty() => SnapshotReply::Shared((1, 7)),
+                [_, (Some((1, 7)), ruled_out)] if ruled_out.is_empty() => {
+                    SnapshotReply::Shared((1, 8))
+                }
+                [.., (Some((1, 8)), ruled_out)] if ruled_out[..] == [(1, 7)] => {
+                    SnapshotReply::Ready { partials: false }
+                }
+                other => panic!("unexpected lookups {other:?}"),
+            }
+        })),
+        _ => None,
+    });
+    worker.run_inner().unwrap();
+    assert!(sched.finished());
+    assert_eq!(snapshot_requests(&src), ["check a"]);
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up a", "look up a", "look up a", "link a"]
+    );
+    assert_eq!(worker.progress.bytes_unchanged.load(Relaxed), 512);
+}
+
+#[test]
+fn snapshot_pull_leaves_a_miss_with_earlier_partials_to_a_look_of_its_own() {
+    // `a` has a match and `c` has none, but both have partials.
+    let (sched, _, dst, mut worker) = snapshot_pull_fixture(4);
+    answer_instead(&dst, |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
+            let partials = matches!(file.path[0], b'a' | b'c');
+            if file.path[0] < b'c' {
+                SnapshotReply::Ready { partials }
+            } else {
+                SnapshotReply::Unused { partials }
+            }
+        })),
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(
+        snapshot_requests(&dst),
+        ["look up abcd", "link ab", "write d"]
+    );
+    let Item::File(idx) = sched.next() else {
+        panic!("the file with partials is queued")
+    };
+    let job = worker.job(idx);
+    assert!(job.src()[0] == b'c' && job.compare_per_file);
+    assert!(!worker.snapshot_candidate(idx) && !worker.fast_eligible(idx));
+    assert_eq!(worker.progress.files_done.load(Relaxed), 3);
+}
+
+#[test]
+fn snapshot_pull_aborted_while_checks_are_repeated_links_nothing() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    answer_instead(&src, |request| match request {
+        Request::StatMany { paths, .. } if paths.len() > 1 => {
+            Some(Response::Err("cannot stat source".into()))
+        }
+        _ => None,
+    });
     {
         let mut src = src.lock().unwrap();
-        let mut answer = src.answer.take().unwrap();
-        src.answer = Some(Box::new(move |request| match &request {
-            Request::StatMany { paths, .. } if paths[0][0] == b'd' => {
-                Response::Stats(vec![Some(pipeline_job(b"d", 0).data.entry.to_entry())])
-            }
-            _ => answer(request),
-        }));
+        src.abort_on_receive = Some(sched.clone());
+        src.abort_receive_number = Some(3);
     }
     worker.process_item(sched.next()).unwrap();
-    assert_eq!(worker.publications.len(), 2);
-    worker.settle_publications(true).unwrap();
-    assert!(sched.finished());
-    assert_eq!(worker.progress.files_done.load(Relaxed), 4);
-    assert_eq!(worker.progress.bytes_done.load(Relaxed), 512);
+    assert!(sched.is_aborted());
+    assert_eq!(snapshot_requests(&src), ["check ab", "check a", "check b"]);
+    assert_eq!(snapshot_requests(&dst), ["look up ab"]);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
 }
 
 #[test]
-fn snapshot_pull_requeues_only_unfinished_probes_after_a_lost_reply() {
-    let (sched, src, dst, mut worker) = snapshot_pull_fixture(4);
-    src.lock().unwrap().fail_receive = Some(2);
-    let first = sched.next();
-    assert!(worker.process_item(first).is_err());
-    let destination = dst.lock().unwrap();
-    let Some(Request::PublishSnapshot { path, .. }) = destination.requests.last() else {
-        panic!("one link should be complete")
-    };
-    assert_eq!(worker.progress.files_done.load(Relaxed), 1);
-    for _ in 0..3 {
-        let Item::File(i) = sched.next() else {
-            panic!("expected unfinished file")
-        };
-        assert_ne!(&worker.job(i).dst(), path);
-        sched.ranges_ready(i, vec![]);
-    }
-    assert!(sched.finished());
+fn snapshot_pull_error_that_ends_the_copy_stops_the_links_checked_with_it() {
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
+    answer_instead(&src, |request| match request {
+        Request::StatMany { paths, .. } if paths.iter().any(|path| path[0] == b'a') => {
+            Some(Response::EndpointError(WireError {
+                message: "cannot stat source".into(),
+                io_kind: Some(WireIoKind::QuotaExceeded),
+                raw_os_error: None,
+                condition_not_met: false,
+            }))
+        }
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert!(sched.is_aborted());
+    assert_eq!(snapshot_requests(&src), ["check ab", "check a", "check b"]);
+    assert_eq!(snapshot_requests(&dst), ["look up ab"]);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+}
+
+#[test]
+fn snapshot_pull_source_that_grew_while_hashed_gets_a_look_of_its_own() {
+    // The lookup ended before it could tell whether there are partials.
+    let (sched, src, dst, mut worker) = snapshot_pull_fixture(1);
+    Arc::get_mut(&mut worker.opts).unwrap().checksum = true;
+    answer_instead(&src, |request| match request {
+        Request::FileHash { .. } => Some(Response::FileHash {
+            size: 1024,
+            hash: [0; 32],
+        }),
+        _ => None,
+    });
+    answer_instead(&dst, |request| match request {
+        Request::TrySnapshots { files, .. } => Some(look_ups(files, |_| SnapshotReply::NeedsHash)),
+        _ => None,
+    });
+    worker.process_item(sched.next()).unwrap();
+    assert_eq!(snapshot_requests(&src), ["hash a"]);
+    assert_eq!(snapshot_requests(&dst), ["look up a"]);
+    assert!(matches!(sched.next(), Item::File(0)));
+    assert!(worker.job(0).compare_per_file);
+    assert!(!worker.snapshot_candidate(0) && !worker.fast_eligible(0));
 }
 
 #[test]
 fn snapshot_pull_error_in_one_check_cannot_authorize_its_link_or_stop_a_peer() {
     let (sched, src, dst, mut worker) = snapshot_pull_fixture(2);
-    {
-        let mut src = src.lock().unwrap();
-        src.answer = None;
-        src.replies
-            .push_back(Response::Err("cannot stat source".into()));
-        src.replies.push_back(Response::Stats(vec![Some(
-            pipeline_job(b"b", 512).data.entry.to_entry(),
-        )]));
-    }
+    answer_instead(&src, |request| match request {
+        Request::StatMany { paths, .. } if paths.iter().any(|path| path[0] == b'a') => {
+            Some(Response::Err("cannot stat source".into()))
+        }
+        _ => None,
+    });
     worker.process_item(sched.next()).unwrap();
     assert!(sched.finished());
-    let src = src.lock().unwrap();
-    let confirmed = match &src.requests[1] {
-        Request::StatMany { paths, .. } => &paths[0],
-        _ => panic!("expected second source check"),
-    };
-    let dst = dst.lock().unwrap();
-    assert_eq!(dst.requests.len(), 3);
-    assert!(
-        matches!(&dst.requests[2], Request::PublishSnapshot { path, .. }
-        if path.starts_with(confirmed))
-    );
+    assert_eq!(snapshot_requests(&src), ["check ab", "check a", "check b"]);
+    assert_eq!(snapshot_requests(&dst), ["look up ab", "link b"]);
     assert_eq!(worker.progress.files_done.load(Relaxed), 1);
     assert_eq!(worker.progress.errors.load(Relaxed), 1);
 }
 
 #[test]
 fn snapshot_pull_keeps_special_modes_on_the_individual_path() {
-    let (_, _, _, worker) = snapshot_pull_fixture(4);
-    assert!(worker.snapshot_candidate(0));
-    for set in [
-        (|o: &mut Opts| o.checksum = true) as fn(&mut Opts),
-        |o| o.hash_or_copy = true,
-        |o| o.snapshots.dedupe = true,
-        |o| o.restricted_receiver = true,
-        |o| o.restricted_source = true,
-        |o| o.hardlinks = true,
-        |o| o.dst_remote = true,
-        |o| o.src_remote = false,
-    ] {
+    let candidate = |set: fn(&mut Opts)| {
         let (_, _, _, mut worker) = snapshot_pull_fixture(4);
         set(Arc::get_mut(&mut worker.opts).unwrap());
-        assert!(!worker.snapshot_candidate(0));
+        worker.snapshot_candidate(0)
+    };
+    for set in [
+        (|_| {}) as fn(&mut Opts),
+        |o| o.checksum = true,
+        |o| o.hash_or_copy = true,
+        |o| o.snapshots.dedupe = true,
+        |o| o.restricted_source = true,
+        |o| o.hardlinks = true,
+        |o| o.sparse = true,
+    ] {
+        assert!(candidate(set));
     }
+    for set in [
+        (|o| o.restricted_receiver = true) as fn(&mut Opts),
+        |o| o.dst_remote = true,
+        |o| o.src_remote = false,
+        |o| o.same_host = true,
+        |o| o.dry_run = true,
+    ] {
+        assert!(!candidate(set));
+    }
+    // An existing file that is kept for its size and time, or may be once it
+    // has been compared, is not looked up first.
+    for (set, expected) in [
+        ((|_| {}) as fn(&mut Opts), true),
+        (
+            |o| {
+                o.hardlinks = true;
+                o.flags = flags::TIMES;
+            },
+            false,
+        ),
+        (|o| o.checksum = true, false),
+    ] {
+        let sched = Arc::new(Sched::new(512, 8192));
+        let mut job = pipeline_job(b"a", 512);
+        job.data.entry.nlink = 2;
+        job.dst_entry = Some(job.data.entry.to_entry());
+        sched.push_file(job);
+        let (_, src, dst, _) = snapshot_pull_fixture(0);
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = true;
+        opts.dst_remote = false;
+        opts.snapshots.link_dest.push("previous".into());
+        set(opts);
+        assert_eq!(worker.snapshot_candidate(0), expected);
+    }
+    // A file is copied with others once it has been looked up, except that
+    // `--dedupe` still has to share its contents when it is finished.
+    let (sched, _, _, mut worker) = snapshot_pull_fixture(4);
+    assert!(!worker.fast_eligible(0));
+    sched.jobs.lock().unwrap().looked_up_snapshot(0);
+    assert!(worker.fast_eligible(0) && !worker.snapshot_candidate(0));
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.snapshots.dedupe = true;
+    assert!(!worker.fast_eligible(0));
 }
 
 #[test]

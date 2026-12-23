@@ -433,11 +433,20 @@ fn an_interrupted_copy_over_ssh_removes_its_connection_directory() {
             .env_remove("XDG_RUNTIME_DIR")
             .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &staged)
             .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", t.path("never"));
-        let connections = || -> Vec<String> {
-            fs::read_dir(&tmp)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("syq-ssh-"))
+        // Where ssh was told to put its control socket. macOS has these
+        // directories outside `TMPDIR`.
+        let connections = || -> Vec<PathBuf> {
+            let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+            let words: Vec<_> = log.split_whitespace().collect();
+            let directories: std::collections::BTreeSet<_> = words
+                .windows(2)
+                .filter(|pair| pair[0] == "-S")
+                .map(|pair| Path::new(pair[1]).parent().unwrap().to_path_buf())
+                .collect();
+            assert_eq!(directories.len(), 1, "{log}");
+            directories
+                .into_iter()
+                .filter(|path| path.exists())
                 .collect()
         };
         let mut child = start_job(&mut command);
@@ -446,7 +455,7 @@ fn an_interrupted_copy_over_ssh_removes_its_connection_directory() {
         signal_group(&child, signal);
         let (status, stderr, _) = finish(child, Duration::from_secs(20));
         assert_eq!(status.signal(), Some(signal), "{case}: {stderr}");
-        assert_eq!(connections(), Vec::<String>::new(), "{case}: {stderr}");
+        assert_eq!(connections(), Vec::<PathBuf>::new(), "{case}: {stderr}");
     }
 }
 

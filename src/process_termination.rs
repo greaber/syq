@@ -146,11 +146,16 @@ fn run_first(limit: Duration) {
     }
 }
 
+/// Whether a termination signal is about to end this process.
+pub(crate) fn is_terminating() -> bool {
+    STARTED.load(SeqCst)
+}
+
 /// While a termination signal is being handled, wait for its cleanup to end
 /// the process, so that the process ends by that signal and reports nothing
 /// about what the cleanup interrupted.
 pub(crate) fn wait_if_terminating() {
-    if STARTED.load(SeqCst) {
+    if is_terminating() {
         loop {
             std::thread::park();
         }

@@ -147,7 +147,6 @@ pub(crate) fn leases_trusted_on(file: &File) -> bool {
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use stages::new_scope as new_stage_scope;
-pub(crate) use stages::MAX_HELD as MAX_HELD_STAGES;
 
 /// Let go of what the copy `scope` holds in this process when its control
 /// ends: the files it is writing, and the files it created that hard links
@@ -642,6 +641,8 @@ fn small_copy_repair(flags: u8, stat: &RootMetadata, meta: &Meta) -> u8 {
 struct PreparedSmallCopy {
     request: SmallCopyRequest,
     anchor: DirectoryAnchor,
+    /// Whether the offer created the directory.
+    created: bool,
     root: Arc<Root>,
     destinations: Vec<Option<RootMetadata>>,
     permitted: Vec<bool>,
@@ -1292,9 +1293,10 @@ impl FsOps {
     fn prepare_destination(
         &mut self,
         root: &PathBytes,
-        directory: &PathBytes,
+        within: &DestinationDirectory,
         symlink_policy: OperatorSymlinkPolicy,
         require_search: bool,
+        create: Option<NewDestinationDirectory>,
     ) -> Result<PreparedDestination> {
         // Later requests name paths beneath the destination, not the
         // operator's path that this looks up.
@@ -1305,19 +1307,73 @@ impl FsOps {
             .prune_lookup(std::slice::from_ref(root))?
             .pop()
             .flatten();
-        let selected = self
+        let kind = entry.as_ref().map(|entry| entry.kind);
+        let (directory, is_root) = match within {
+            DestinationDirectory::Root => (root, true),
+            DestinationDirectory::Parent(parent) => (parent, false),
+            // Where a symlink leads is for the sender to look at.
+            DestinationDirectory::ByType { .. } if kind == Some(Kind::Symlink) => {
+                self.operator_selection = None;
+                return Ok(PreparedDestination {
+                    entry,
+                    selected: None,
+                });
+            }
+            DestinationDirectory::ByType {
+                parent,
+                create_root,
+            } => match kind {
+                Some(kind) if kind != Kind::Dir => (parent, false),
+                None if !create_root => (parent, false),
+                _ => (root, true),
+            },
+        };
+        let mut selected = self
             .select_destination(
                 entry.as_ref(),
-                root == directory,
+                is_root,
                 directory,
                 symlink_policy,
                 require_search,
             )
             .unwrap_or(None);
-        if selected.is_none() {
-            self.operator_selection = None;
+        match (&mut selected, create) {
+            (Some(selected), Some(create)) if selected.selection.is_none() => {
+                let created = self.create_destination(create, directory);
+                selected.created = Some(created.map_err(|error| {
+                    let mut error = wire_error(&error);
+                    self.annotate_operator_failure(None, &mut error);
+                    error
+                }));
+            }
+            (None, _) => self.operator_selection = None,
+            _ => {}
         }
         Ok(PreparedDestination { entry, selected })
+    }
+
+    /// Create and register the missing directory just selected, and look at
+    /// it.
+    fn create_destination(
+        &mut self,
+        create: NewDestinationDirectory,
+        directory: &PathBytes,
+    ) -> Result<CreatedDestination> {
+        let (anchor, created) =
+            self.create_operator_directory(create.mode, create.require_absent)?;
+        let ticket = self.anchor_destination(None, directory)?;
+        let registered = self.destination_relative(directory)?;
+        let entry = self
+            .prune_lookup(&[registered])?
+            .pop()
+            .flatten()
+            .context("the new destination directory is missing")?;
+        Ok(CreatedDestination {
+            anchor,
+            created,
+            ticket,
+            entry,
+        })
     }
 
     /// The directory a copy to a root found as `entry` writes into, or None
@@ -1353,9 +1409,11 @@ impl FsOps {
             .then(|| self.anchor_destination(identity, directory))
             .transpose()?;
         Ok(Some(SelectedDestination {
+            is_root: root_is_directory,
             selection,
             filesystem,
             ticket,
+            created: None,
         }))
     }
 
@@ -1445,6 +1503,7 @@ impl FsOps {
             })
             .transpose()?;
 
+        let mut created = false;
         let (directory, anchor) = if restricted {
             let relative = self.destination_relative(&request.directory)?;
             let directory = self
@@ -1461,17 +1520,60 @@ impl FsOps {
             };
             (directory, anchor)
         } else {
-            let (selection, anchor) =
-                select_operator_directory(&request.directory, false, request.symlink_policy)?;
-            (
-                selection.directory,
-                anchor.context("destination directory is missing")?,
-            )
+            let (selection, anchor) = select_operator_directory(
+                &request.directory,
+                request.create_directory.is_some(),
+                request.symlink_policy,
+            )?;
+            match (anchor, request.create_directory) {
+                (Some(anchor), _) => (selection.directory, anchor),
+                (None, None) => bail!("destination directory is missing"),
+                (None, Some(mode)) => {
+                    self.operator_selection = Some(selection);
+                    let result = self.create_operator_directory(mode, false);
+                    let selection = self.operator_selection.take();
+                    let (anchor, new) = result?;
+                    created = new;
+                    (
+                        selection.context("no directory was created")?.directory,
+                        anchor,
+                    )
+                }
+            }
         };
+        let offered = self.offer_in_directory(
+            request,
+            condition.as_ref(),
+            &names,
+            directory,
+            (anchor.clone(), created),
+        );
+        match offered {
+            // A plain error would not tell the sender that the directory is
+            // there now.
+            Err(error) if created => Ok(Response::SmallFilesCopied(SmallCopyResponse {
+                anchor,
+                created,
+                outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
+            })),
+            offered => offered,
+        }
+    }
+
+    /// `prepare_small_files` once its directory is open.
+    fn offer_in_directory(
+        &mut self,
+        request: &SmallCopyRequest,
+        condition: Option<&crate::expression::Expression>,
+        names: &[&[u8]],
+        directory: File,
+        (anchor, created): (DirectoryAnchor, bool),
+    ) -> Result<Response> {
+        let restricted = self.restricted_destination();
         // Inspect through the retained directory before installing state,
         // so unsupported type replacements can use the general engine.
         let mut destinations = Vec::with_capacity(names.len());
-        for name in &names {
+        for name in names {
             match crate::rooted::metadata_at(directory.as_raw_fd(), &CString::new(*name)?) {
                 Ok(stat) if stat.is_file() => {
                     destinations.push(Some(stat));
@@ -1479,6 +1581,7 @@ impl FsOps {
                 Ok(_) => {
                     return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                         anchor,
+                        created,
                         outcome: SmallCopyOutcome::UnsupportedTarget,
                     }))
                 }
@@ -1499,9 +1602,9 @@ impl FsOps {
             .files
             .iter()
             .zip(&destinations)
-            .zip(&names)
+            .zip(names)
             .map(|((file, stat), name)| -> Result<bool> {
-                let Some(expression) = &condition else {
+                let Some(expression) = condition else {
                     return Ok(true);
                 };
                 let (source, source_path) = file
@@ -1547,6 +1650,7 @@ impl FsOps {
         {
             return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::UnsupportedTarget,
             }));
         }
@@ -1562,6 +1666,7 @@ impl FsOps {
         }) {
             return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::NeedsBlockReuse,
             }));
         }
@@ -1570,13 +1675,19 @@ impl FsOps {
             let directory = self.descriptor_session.acquire(&ticket)?;
             self.install_destination(directory, &request.request_prefix)?;
         }
-        let offered =
-            self.answer_small_offer(request, anchor.clone(), destinations, permitted, unchanged);
+        let offered = self.answer_small_offer(
+            request,
+            (anchor.clone(), created),
+            destinations,
+            permitted,
+            unchanged,
+        );
         match offered {
             // The session now holds the destination, which a plain error
             // would not tell the sender. A restricted one is as it was.
             Err(error) if !restricted => Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
             })),
             offered => offered,
@@ -1588,7 +1699,7 @@ impl FsOps {
     fn answer_small_offer(
         &mut self,
         request: &SmallCopyRequest,
-        anchor: DirectoryAnchor,
+        (anchor, created): (DirectoryAnchor, bool),
         destinations: Vec<Option<RootMetadata>>,
         permitted: Vec<bool>,
         mut unchanged: Vec<bool>,
@@ -1651,6 +1762,7 @@ impl FsOps {
         self.prepared_small_copy = Some(PreparedSmallCopy {
             request: offer,
             anchor,
+            created,
             root: self.destination_root.as_ref().unwrap().clone(),
             destinations,
             permitted,
@@ -1661,7 +1773,12 @@ impl FsOps {
             // An all-rejected/quick-checked batch completes in this first turn.
             self.copy_small_files(&[])
         } else if request.payloads.is_empty() {
-            Ok(Response::SmallFilesPrepared(needed))
+            let anchor = self.prepared_small_copy.as_ref().unwrap().anchor.clone();
+            Ok(Response::SmallFilesPrepared {
+                needed,
+                anchor,
+                created,
+            })
         } else {
             let payloads: Vec<_> = request
                 .payloads
@@ -1677,6 +1794,7 @@ impl FsOps {
         let PreparedSmallCopy {
             request,
             anchor,
+            created,
             root,
             destinations,
             permitted,
@@ -1786,6 +1904,7 @@ impl FsOps {
                 Err(error) => {
                     return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                         anchor,
+                        created,
                         outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
                     }))
                 }
@@ -1800,6 +1919,7 @@ impl FsOps {
         {
             return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                 anchor,
+                created,
                 outcome: SmallCopyOutcome::StagingFailed(wire_error(&anyhow::anyhow!(
                     "destination contents differ (--if-exists=error-if-different)"
                 ))),
@@ -1831,6 +1951,7 @@ impl FsOps {
                 Err(error) => {
                     return Ok(Response::SmallFilesCopied(SmallCopyResponse {
                         anchor,
+                        created,
                         outcome: SmallCopyOutcome::StagingFailed(wire_error(&error)),
                     }));
                 }
@@ -1979,6 +2100,7 @@ impl FsOps {
                 .collect();
         Ok(Response::SmallFilesCopied(SmallCopyResponse {
             anchor,
+            created,
             outcome: SmallCopyOutcome::Published(results),
         }))
     }
@@ -2367,20 +2489,39 @@ impl FsOps {
         bail!("source scan omitted its registered source reference")
     }
 
-    /// Require an exact regular file at registration and recheck its
-    /// identity at scan time, as for an individual scan.
-    pub(crate) fn scan_registered_file(&self, source: &RegisteredPath) -> Result<Entry> {
-        let scan = self
-            .source_scan_root(Some(source))?
-            .context("file scan requires a registered source")?;
-        let expected = scan
-            .expected_leaf
-            .as_ref()
-            .filter(|leaf| leaf.file_type == crate::sys::MODE_REGULAR)
-            .context("file scan requires an exact regular file selection")?;
-        let (_, entry) =
-            crate::scan::read_selected_root(&scan.root, &scan.relative, Some(expected))?;
-        Ok(entry)
+    /// The source this session registered, if it is a single one.
+    pub(crate) fn only_source(&self) -> Option<RegisteredPath> {
+        let mut roots = self.source_roots.iter();
+        let (Some((&root, handle)), None) = (roots.next(), roots.next()) else {
+            return None;
+        };
+        RegisteredPath::new(root, handle.selection.clone()).ok()
+    }
+
+    /// Look several roots up together, to scan them in order.
+    pub(crate) fn named_roots(
+        &self,
+        roots: Vec<crate::proto::ScanRoot>,
+        left_out: crate::scan::LeftOut<'_>,
+        batches: crate::scan::Batching,
+    ) -> Result<crate::scan::NamedRoots> {
+        let resolve = |(path, source): crate::proto::ScanRoot| {
+            let scan = match &source {
+                Some(_) => self.source_scan_root(source.as_ref())?,
+                None => {
+                    let found = self.destination_scan_root(&path)?;
+                    found.map(|(root, relative)| SourceScanRoot {
+                        root,
+                        relative,
+                        expected_leaf: None,
+                    })
+                }
+            };
+            let scan = scan.context("neither a registered source nor in the destination")?;
+            Ok(((path, source), scan))
+        };
+        let roots = roots.into_iter().map(resolve).collect::<Result<_>>()?;
+        crate::scan::NamedRoots::look_up(roots, left_out, batches)
     }
 
     /// A destination mutation needs an authority before it may touch the
@@ -2403,8 +2544,8 @@ impl FsOps {
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::TrySnapshot { .. }
-                | Request::TrySnapshotAhead { .. }
-                | Request::PublishSnapshot { .. }
+                | Request::TrySnapshots { .. }
+                | Request::PublishSnapshots(_)
                 | Request::WriteRange { .. }
                 | Request::WriteSparseRange { .. }
                 | Request::Finalize { .. }
@@ -2709,7 +2850,9 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
-            Request::ScanFiles(_) => bail!("file scans require a source session"),
+            Request::Scans { .. } | Request::ScanRegistered { .. } => {
+                bail!("a scan is mapped as a single one of a known source")
+            }
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
             Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
                 for path in paths {
@@ -2754,8 +2897,6 @@ impl FsOps {
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
             | Request::TrySnapshot { path, .. }
-            | Request::TrySnapshotAhead { path, .. }
-            | Request::PublishSnapshot { path, .. }
             | Request::SeedBasis { path, .. }
             | Request::StageBasis { path, .. }
             | Request::ReuseComparedRange { path, .. }
@@ -2791,6 +2932,21 @@ impl FsOps {
                     map(&mut file.path)?;
                 }
             }
+            Request::FileHashBatch(files) => {
+                for file in files {
+                    map(&mut file.path)?;
+                }
+            }
+            Request::TrySnapshots { files, .. } => {
+                for file in files {
+                    map(&mut file.path)?;
+                }
+            }
+            Request::PublishSnapshots(links) => {
+                for link in links {
+                    map(&mut link.path)?;
+                }
+            }
             Request::PutSmallBatch(puts) => {
                 for put in puts {
                     map(&mut put.path)?;
@@ -2800,6 +2956,7 @@ impl FsOps {
             | Request::ConfigureTransferHashing(_)
             | Request::Hello { .. }
             | Request::TcpListen { .. }
+            | Request::UdpListen { .. }
             | Request::ListDir { .. }
             | Request::NativeMap(_)
             | Request::NativeFind(_)
@@ -3910,6 +4067,15 @@ fn metadata_pool() -> Option<&'static rayon::ThreadPool> {
         .as_ref()
 }
 
+/// Wait until the threads of the metadata pool, if that was started, are ready.
+/// Each opens a file for a moment before (glibc reads the number of processors
+/// when a thread first allocates memory), which can take the last descriptors.
+pub(crate) fn wait_for_metadata_pool() {
+    if let Some(Some(pool)) = METADATA_POOL.get() {
+        pool.broadcast(|_| ());
+    }
+}
+
 /// Whether this process has started the `syq-metadata` pool.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn metadata_pool_started_for_test() -> bool {
@@ -4015,7 +4181,18 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     f: impl Fn(T) -> R + Sync,
 ) -> Vec<R> {
+    look_up_each_with(items, || (), |(), item| f(item))
+}
+
+/// The same for an `f` that keeps something, which `init` gives, from one item
+/// for the next. Items that a thread takes one after another share it.
+pub(crate) fn look_up_each_with<T: Send, R: Send, S>(
+    items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, T) -> R + Sync,
+) -> Vec<R> {
     let mut items = items.into_iter();
+    let mut kept = init();
     let mut results = Vec::with_capacity(items.len());
     let before = Duration::from_nanos(LOOKED_UP_ALONE.load(Relaxed));
     let started = Instant::now();
@@ -4028,17 +4205,19 @@ pub(crate) fn look_up_each<T: Send, R: Send>(
             LOOKED_UP_ALONE.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
             return results;
         };
-        results.push(f(item));
+        results.push(f(&mut kept, item));
     };
     let Some(pool) = pool else {
-        results.extend(items.map(f));
+        results.extend(items.map(|item| f(&mut kept, item)));
         return results;
     };
+    drop(kept);
     use rayon::prelude::*;
     let rest: Vec<T> = items.collect();
     let share = lookup_share(spent, results.len(), rest.len());
     let rest = rest.into_par_iter().with_min_len(share);
-    pool.install(|| results.par_extend(rest.map(&f)));
+    let rest = rest.map_init(&init, &f);
+    pool.install(|| results.par_extend(rest));
     results
 }
 
@@ -4055,7 +4234,8 @@ fn lookup_share(spent: Duration, done: usize, left: usize) -> usize {
 const LOOKUP_SHARE: Duration = Duration::from_micros(200);
 
 /// The same on threads that end before this returns, for what runs before a
-/// process changes its environment (`Parallelism::Scoped`).
+/// process changes its environment (`Parallelism::Scoped`) or needs its threads
+/// for something else.
 pub(crate) fn look_up_scoped<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let started = Instant::now();
     let (mut results, rest) = map_until(

@@ -99,7 +99,7 @@ async fn each_request_in_flight_has_a_connection_of_its_own() {
         }
     });
 
-    let client = with_trust(trust, Default::default());
+    let client = with_trust(trust, Default::default(), false);
     let fetch = || async {
         let response = get(&client, &url).await.unwrap();
         let body = aws_smithy_types::byte_stream::ByteStream::new(response.into_body());
@@ -134,7 +134,7 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
             });
         }
     });
-    let connector = connector(&http_client(Default::default()));
+    let connector = connector(&http_client(Default::default(), false));
     // Which connection a request took, which is then given up or not.
     let send = |give_up: bool| {
         let request = http::Request::head(&url).body(SdkBody::empty()).unwrap();
@@ -165,7 +165,7 @@ async fn a_connection_that_is_given_up_is_not_used_again() {
 /// Whether the SDK and syq try a request again depends on the kind of error.
 #[tokio::test(start_paused = true)]
 async fn errors_are_told_apart() {
-    let client = http_client(Default::default());
+    let client = http_client(Default::default(), false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
 
@@ -193,7 +193,7 @@ async fn a_connection_that_closes_without_an_answer_may_be_replaced() {
             request(&mut socket.unwrap());
         }
     });
-    let error = get(&http_client(Default::default()), &url)
+    let error = get(&http_client(Default::default(), false), &url)
         .await
         .unwrap_err();
     assert_eq!(
@@ -201,4 +201,40 @@ async fn a_connection_that_closes_without_an_answer_may_be_replaced() {
         Some(ErrorKind::TransientError),
         "{error:?}"
     );
+}
+
+/// Where memory is short, the kernel keeps little of an upload that it cannot
+/// send yet. Connections are otherwise left as they are.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn connections_keep_little_unsent_only_where_memory_is_short() {
+    use std::os::fd::AsRawFd;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri: http::Uri = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mut kept = Vec::new();
+    for short_of_memory in [false, true] {
+        let mut tcp = Tcp {
+            names: CoalescingDns::default(),
+            short_of_memory,
+            ahead: Weak::new(),
+            turn: None,
+        };
+        let stream = tcp.call(uri.clone()).await.unwrap();
+        let (mut unsent, mut length): (libc::c_int, libc::socklen_t) = (0, 4);
+        let status = unsafe {
+            libc::getsockopt(
+                stream.inner().as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                std::ptr::from_mut(&mut unsent).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(status, 0);
+        kept.push(unsent);
+    }
+    assert_eq!(kept[1], 1 << 20);
+    assert_ne!(kept[0], kept[1]);
 }

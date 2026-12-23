@@ -998,16 +998,27 @@ fn write_global_config(enabled: bool) -> Result<()> {
 }
 
 pub(crate) fn runtime_parent_path() -> PathBuf {
-    let base = crate::user_dirs::runtime_dir().unwrap_or_else(|| {
-        // Darwin's default TMPDIR is long enough that even the global
-        // endpoint socket exceeds sun_path once OpenSSH adds its suffix.
-        // This parent is still checked for ownership, mode and symlinks.
-        if cfg!(target_os = "macos") {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        }
-    });
+    match crate::user_dirs::runtime_dir() {
+        Some(base) => socket_directory(base),
+        None => login_parent_path(),
+    }
+}
+
+/// Where the sockets of commands' own logins go: always the temporary
+/// directory. The system deletes `XDG_RUNTIME_DIR` when the user logs out,
+/// while a copy that goes on still needs its login.
+pub(crate) fn login_parent_path() -> PathBuf {
+    // Darwin's default TMPDIR is long enough that even the global
+    // endpoint socket exceeds sun_path once OpenSSH adds its suffix.
+    // This parent is still checked for ownership, mode and symlinks.
+    socket_directory(if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    })
+}
+
+fn socket_directory(base: PathBuf) -> PathBuf {
     base.join(format!("syq-persist-{}", unsafe { libc::geteuid() }))
 }
 
@@ -1026,7 +1037,17 @@ pub(crate) fn is_global_scope(scope: &Path) -> Result<bool> {
 }
 
 pub(crate) fn ensure_runtime_parent() -> Result<PathBuf> {
-    let path = runtime_parent_path();
+    ensure_socket_directory(runtime_parent_path())
+}
+
+pub(crate) fn ensure_login_parent() -> Result<PathBuf> {
+    let path = login_parent_path();
+    // ssh does not always run in the current directory.
+    anyhow::ensure!(path.is_absolute(), "{} is relative", path.display());
+    ensure_socket_directory(path)
+}
+
+fn ensure_socket_directory(path: PathBuf) -> Result<PathBuf> {
     validate_openssh_control_path(&path)?;
     if let Err(error) = secure_directory(&path, true, true) {
         return Err(held_by_another_user(&path, unsafe { libc::geteuid() }).unwrap_or(error));
@@ -1297,12 +1318,8 @@ fn socket_is_live(path: &Path) -> bool {
 /// stale, so native cleanup keeps its separate predicate above. Some systems
 /// (including Darwin) report refused for both full and abandoned sockets.
 pub(crate) fn socket_is_ready(path: &Path) -> std::io::Result<bool> {
-    let socket = crate::process::with_inheritance_guard(|| {
-        socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
-    })?;
-    socket.set_nonblocking(true)?;
-    match socket.connect(&socket2::SockAddr::unix(path)?) {
-        Ok(()) => Ok(true),
+    match connect_without_waiting(path) {
+        Ok(_) => Ok(true),
         Err(error)
             if matches!(
                 error.kind(),
@@ -1313,6 +1330,15 @@ pub(crate) fn socket_is_ready(path: &Path) -> std::io::Result<bool> {
         }
         Err(error) => Err(error),
     }
+}
+
+pub(crate) fn connect_without_waiting(path: &Path) -> std::io::Result<socket2::Socket> {
+    let socket = crate::process::with_inheritance_guard(|| {
+        socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+    })?;
+    socket.set_nonblocking(true)?;
+    socket.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(socket)
 }
 
 /// How many clients are connected to the OpenSSH master listening at

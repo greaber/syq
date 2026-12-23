@@ -53,15 +53,44 @@ pub(in crate::s3) use ahead::Ahead;
 use ahead::Turn;
 
 /// Requests take the connections that are opened `ahead` of them.
-pub(in crate::s3) fn http_client(ahead: Arc<Ahead>) -> SharedHttpClient {
-    with_trust(crate::tls::client_config(), ahead)
+pub(in crate::s3) fn http_client(ahead: Arc<Ahead>, short_of_memory: bool) -> SharedHttpClient {
+    with_trust(crate::tls::client_config(), ahead, short_of_memory)
 }
 
-fn with_trust(mut config: rustls::ClientConfig, ahead: Arc<Ahead>) -> SharedHttpClient {
+/// What the kernel takes of an upload before it can send it, where memory is
+/// short. It would otherwise keep several megabytes for each connection, of parts
+/// that are in memory already. What is on its way comes on top, so this does not
+/// limit the speed of a long path.
+#[cfg(target_os = "linux")]
+static UNSENT: libc::c_int = 1 << 20;
+
+fn keep_little_unsent(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        // Without it, the copy takes more memory, and still works.
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            std::ptr::from_ref(&UNSENT).cast(),
+            size_of_val(&UNSENT) as libc::socklen_t,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+}
+
+fn with_trust(
+    mut config: rustls::ClientConfig,
+    ahead: Arc<Ahead>,
+    short_of_memory: bool,
+) -> SharedHttpClient {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let config = Arc::new(config);
     let tcp = Tcp {
         names: CoalescingDns::default(),
+        short_of_memory,
         ahead: Arc::downgrade(&ahead),
         turn: None,
     };
@@ -230,6 +259,7 @@ fn is_open(stream: &mut Stream) -> bool {
 #[derive(Clone, Debug)]
 struct Tcp {
     names: CoalescingDns,
+    short_of_memory: bool,
     ahead: Weak<Ahead>,
     turn: Option<Turn>,
 }
@@ -250,12 +280,15 @@ impl Service<http::Uri> for Tcp {
         // The TLS connector handles both kinds of addresses.
         connector.enforce_http(false);
         let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
-        let turn = self.turn.clone();
+        let (short_of_memory, turn) = (self.short_of_memory, self.turn.clone());
         Box::pin(async move {
             if let Some(turn) = &turn {
                 turn.starts();
             }
             let stream = connected.await?;
+            if short_of_memory {
+                keep_little_unsent(stream.inner());
+            }
             if let Some(turn) = turn {
                 turn.comes().await;
                 return Ok(stream);

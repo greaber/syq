@@ -2088,16 +2088,18 @@ fn protected_destinations_are_refused_from_their_names_before_enrolling() {
             PathBuf::from("/srv/config/syq"),
             PathBuf::from("/run/user/1000/syq-persist-1000"),
             PathBuf::from("/var/tmp/syq-1000"),
+            PathBuf::from("/var/tmp/syq-persist-1000"),
             PathBuf::from("/run/user/1000/syq-1000"),
         ]
     );
-    // Persistent connection sockets use /tmp on macOS; those of running
+    // SSH connection sockets use /tmp on macOS; the other ones of running
     // copies use the temporary directory.
     assert_eq!(
         server_receiving_state(home, "501", "Darwin", ("", "", "/var/folders/x"))[2..],
         [
             PathBuf::from("/tmp/syq-persist-501"),
-            PathBuf::from("/var/folders/x/syq-501")
+            PathBuf::from("/var/folders/x/syq-501"),
+            PathBuf::from("/tmp/syq-persist-501")
         ]
     );
     assert_eq!(
@@ -2105,7 +2107,8 @@ fn protected_destinations_are_refused_from_their_names_before_enrolling() {
         [
             home.join(".config/syq"),
             PathBuf::from("/var/tmp/syq-persist-7"),
-            PathBuf::from("/var/tmp/syq-7")
+            PathBuf::from("/var/tmp/syq-7"),
+            PathBuf::from("/var/tmp/syq-persist-7")
         ]
     );
 }
@@ -3508,7 +3511,11 @@ fn a_link_where_runtime_state_could_be_protects_nothing() {
         reject_control_plane_path(runtime.as_os_str().as_bytes(), &protected).unwrap_err();
         return;
     }
-    for link in [format!("tmp/syq-{uid}"), format!("run/syq-persist-{uid}")] {
+    for link in [
+        format!("tmp/syq-{uid}"),
+        format!("tmp/syq-persist-{uid}"),
+        format!("run/syq-persist-{uid}"),
+    ] {
         let temporary = crate::test_support::tempdir().unwrap();
         let fixture = temporary.path();
         for directory in ["run", "tmp", "inbox"] {
@@ -9632,6 +9639,49 @@ fn restricted_authority_rejects_caller_source_registration() {
     }
 }
 
+/// A batch of file hashes names only files a single request could: one path
+/// outside the grant, or one source reference, refuses it whole.
+#[test]
+fn a_batch_of_file_hashes_stays_within_the_grants_paths() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("file"), b"contents").unwrap();
+    fs::write(root.join("outside"), b"secret").unwrap();
+    let authority = test_authority(&root, DeletionPolicy::Forbid, 1024);
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session.register(fs::File::open(&root).unwrap()).unwrap();
+    let reference = proto::RegisteredPath::new(ticket.root_id(), Vec::new()).unwrap();
+    let file = |path: &Path, source| proto::HashedFile {
+        path: path_bytes(path),
+        source,
+    };
+    let inside = || file(&target.join("file"), None);
+
+    let mut allowed = Request::FileHashBatch(vec![inside(), inside()]);
+    authority.authorize(&mut allowed, false).unwrap();
+    let response = authority.test_ops().handle(&allowed);
+    assert!(
+        matches!(&response, proto::Response::FileHashBatch(hashes)
+            if hashes.len() == 2 && hashes.iter().all(|hash| matches!(hash, Ok((8, _))))),
+        "{response:?}"
+    );
+    for refused in [
+        file(&root.join("outside"), None),
+        file(&target.join("file"), Some(reference)),
+    ] {
+        let mut batch = Request::FileHashBatch(vec![inside(), refused]);
+        assert!(authority.authorize(&mut batch, false).is_err(), "{batch:?}");
+    }
+    let long = vec![inside(); proto::MAX_HASHED_FILES + 1];
+    let response = authority.test_ops().handle(&Request::FileHashBatch(long));
+    assert!(
+        matches!(response, proto::Response::EndpointError(_)),
+        "{response:?}"
+    );
+}
+
 #[test]
 fn hardlinks_need_the_signed_option_and_keep_to_the_existing_object_policy() {
     use std::os::unix::fs::MetadataExt;
@@ -9972,6 +10022,7 @@ fn small_patch(
         unchanged_flags: 0,
         condition: proto::TargetCondition::Any,
         update_in_place: false,
+        replace: false,
     }
 }
 
@@ -13848,6 +13899,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
         hash_policy: authority.hash_policy(),
         copy_if: None,
         directory: path_bytes(directory),
+        create_directory: None,
         symlink_policy: proto::OperatorSymlinkPolicy::Refuse,
         request_prefix: path_bytes(directory),
         identity: proto::SmallCopyIdentity {
@@ -13908,12 +13960,25 @@ fn small_copies_publish_through_a_restricted_receiver() {
     assert_eq!(in_flight(), 0);
     assert!(!target.join("one").exists());
 
+    // Nor may it create the directory.
+    let error = execute_on_connection(
+        &mut gate,
+        &mut ops,
+        Request::PrepareSmallFiles(proto::SmallCopyRequest {
+            create_directory: Some(0o777),
+            ..offer(&target)
+        }),
+    )
+    .unwrap_err();
+    assert!(error.contains("into an existing directory"), "{error}");
+    assert_eq!(in_flight(), 0);
+
     // A preparation waits for its payloads, which must be the ones it
     // asked for; refused payloads end it with nothing changed.
     let prepare = || Request::PrepareSmallFiles(offer(&target));
     assert!(matches!(
         execute_on_connection(&mut gate, &mut ops, prepare()),
-        Ok(proto::Response::SmallFilesPrepared(needed)) if needed == [true; 3]
+        Ok(proto::Response::SmallFilesPrepared { needed, .. }) if needed == [true; 3]
     ));
     assert_eq!(in_flight(), 1);
     let error = execute_on_connection(&mut gate, &mut ops, Request::CopySmallFiles(payloads(1)))
@@ -13928,7 +13993,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     // So does the connection's next request.
     assert!(matches!(
         execute_on_connection(&mut gate, &mut ops, prepare()),
-        Ok(proto::Response::SmallFilesPrepared(_))
+        Ok(proto::Response::SmallFilesPrepared { .. })
     ));
     execute_on_connection(
         &mut gate,
@@ -13946,7 +14011,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     // A telemetry sample in between does not.
     assert!(matches!(
         execute_on_connection(&mut gate, &mut ops, prepare()),
-        Ok(proto::Response::SmallFilesPrepared(_))
+        Ok(proto::Response::SmallFilesPrepared { .. })
     ));
     let sample = gate.authorize(&mut Request::TransportStats, false).unwrap();
     gate.settle(sample, &proto::Response::Ok, false);
@@ -13973,7 +14038,7 @@ fn small_copies_publish_through_a_restricted_receiver() {
     );
     let results = finish_results(&authority, &mut reader);
     assert_eq!(results.totals.files_transferred, 3);
-    assert_eq!((results.totals.refused, results.totals.failed), (3, 0));
+    assert_eq!((results.totals.refused, results.totals.failed), (4, 0));
     for name in names {
         assert!(
             results.has("transfer_file", name.as_bytes(), "succeeded"),
@@ -14606,6 +14671,7 @@ fn a_small_copy_counts_its_files_when_prepared() {
         hash_policy: authority.hash_policy(),
         copy_if: None,
         directory: path_bytes(&target),
+        create_directory: None,
         symlink_policy: proto::OperatorSymlinkPolicy::Refuse,
         request_prefix: path_bytes(&target),
         identity: proto::SmallCopyIdentity {
@@ -14641,7 +14707,7 @@ fn a_small_copy_counts_its_files_when_prepared() {
         )
         .unwrap();
         assert!(
-            matches!(response, proto::Response::SmallFilesPrepared(_)),
+            matches!(response, proto::Response::SmallFilesPrepared { .. }),
             "{response:?}"
         );
     };
@@ -14722,6 +14788,7 @@ fn a_small_copy_without_payloads_counts_its_metadata_changes() {
             hash_policy: authority.hash_policy(),
             copy_if: None,
             directory: path_bytes(&target),
+            create_directory: None,
             symlink_policy: proto::OperatorSymlinkPolicy::Refuse,
             request_prefix: path_bytes(&target),
             identity: proto::SmallCopyIdentity {
