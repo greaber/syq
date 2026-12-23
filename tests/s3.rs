@@ -1360,14 +1360,15 @@ fn serve(
     }
     if fault == "remove-late-refusal" {
         // The first key's answer comes after far more failures than stop a
-        // copy. They also lower the limit, so not every key is asked for.
+        // copy. A refusal lowers the limit, so none comes before enough
+        // requests are here.
         assert_eq!(method, "HEAD");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while requests.load(Ordering::SeqCst) < 20 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
         if first.contains("/bucket/k00 ") {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while requests.load(Ordering::SeqCst) < 20 && std::time::Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(2));
-            }
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(300));
             reply(&mut socket, 403, &[], b"", true);
         } else {
             reply(&mut socket, 503, &[], b"", true);
