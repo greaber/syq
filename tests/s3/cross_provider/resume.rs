@@ -27,7 +27,21 @@ pub(super) fn big_copy(temp: &Path, source: &Store, destination: &Store) -> Comm
     command
 }
 
-/// Interrupt a copy of the large object once the destination has its first
+/// How many parts a copy has recorded as written.
+fn parts_recorded(temp: &Path) -> u32 {
+    let count = |database: std::path::PathBuf| {
+        let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let database = rusqlite::Connection::open_with_flags(database, read_only)?;
+        database.query_row("SELECT count(*) FROM parts", [], |row| row.get(0))
+    };
+    // There may be no table yet.
+    databases(temp)
+        .into_iter()
+        .map(|database| count(database).unwrap_or(0))
+        .sum()
+}
+
+/// Interrupt a copy of the large object once it has recorded its first
 /// part, while the read of the second waits out a throttle. Returns what the
 /// copy wrote to standard error.
 fn interrupt_after_first_part(
@@ -43,10 +57,7 @@ fn interrupt_after_first_part(
             .args(options),
         temp,
         || {
-            destination
-                .log()
-                .iter()
-                .any(|r| r.query.get("partNumber").is_some_and(|n| n == "1"))
+            parts_recorded(temp) == 1
                 && source.log().iter().any(|r| {
                     r.headers
                         .get("range")

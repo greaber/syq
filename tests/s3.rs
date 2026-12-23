@@ -101,8 +101,7 @@ impl Server {
     fn with_source(fault: &'static str, source: Option<&Path>) -> Self {
         let source = source.map(Arc::<Path>::from);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let changes = ["file-body-shrink", "file-body-change"];
-        if fault.starts_with("held-up") || changes.iter().any(|case| fault.starts_with(case)) {
+        if fault.starts_with("held-up") {
             held_up::keep_buffers_small(&listener);
         }
         listener.set_nonblocking(true).unwrap();
