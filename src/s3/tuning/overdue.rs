@@ -600,7 +600,7 @@ impl Permit {
             let took = now.saturating_duration_since(place.since);
             place.spent += took;
             state.advance(now);
-            state.leave(&place);
+            state.leave(&place, now);
             state.tried(&mut place, None, now);
             if place.accepted {
                 state.answered(false, &place, now);

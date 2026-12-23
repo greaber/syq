@@ -172,7 +172,7 @@ fn a_new_destination_root_grants_no_more_than_its_source_while_filled() {
 }
 
 /// A supplementary group of this process other than its effective group.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", debug_assertions))]
 pub(crate) fn other_group() -> Option<libc::gid_t> {
     let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
     let mut groups = vec![0; count.max(0) as usize];
@@ -271,6 +271,70 @@ fn a_new_directory_has_the_group_of_the_last_source_that_fills_it() {
         assert_output_ok(&output);
         assert_eq!(during, (own, 0o770, 2), "remote={remote}");
         assert_eq!(state(&t.path("dst")), during);
+    }
+}
+
+/// Directories that a copy names one by one are created together. Each is as
+/// closed as its source from the start.
+#[cfg(target_os = "linux")]
+#[test]
+fn named_directories_have_their_groups_and_modes_before_anything_is_published() {
+    let Some(group) = other_group() else {
+        eprintln!("skipped: this process has no supplementary group for a source");
+        return;
+    };
+    let own = unsafe { libc::getegid() };
+    let sources = [
+        ("a", own, 0o750),
+        ("b", group, 0o750),
+        ("c", own, 0o700),
+        ("d", group, 0o775),
+        ("e", own, 0o711),
+    ];
+    for remote in [false, true] {
+        let t = Tmp::new();
+        for (name, group, mode) in sources {
+            write(&t.path(&format!("{name}/file")), name.as_bytes());
+            std::os::unix::fs::chown(t.path(name), None, Some(group)).unwrap();
+            fs::set_permissions(t.path(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        // New directories inherit another group than most of these have.
+        fs::create_dir(t.path("shared")).unwrap();
+        std::os::unix::fs::chown(t.path("shared"), None, Some(group)).unwrap();
+        fs::set_permissions(t.path("shared"), fs::Permissions::from_mode(0o2775)).unwrap();
+        let names = sources.map(|(name, ..)| name);
+        let mut command = if remote {
+            let rsh = fake_rsh(&t);
+            t.expose_remote_syq();
+            let mut command = remote_syq_command(&t, &rsh, &["-a"]);
+            let destination = format!("fake:{}/", t.s("shared/dst"));
+            command.args(names).arg(destination);
+            command
+        } else {
+            let mut command = syq_command(&["rsync", "-a"]);
+            command.args(names).arg("shared/dst/");
+            command
+        };
+        command
+            .current_dir(&t.0)
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", t.path("requests"));
+        // Held before the first file's data is written.
+        let (during, output) = observe_at(&t, command, "SMALL_STAGE", || {
+            names.map(|name| state(&t.path(&format!("shared/dst/{name}"))))
+        });
+        assert_output_ok(&output);
+        let requests = fs::read_to_string(t.path("requests")).unwrap();
+        assert_eq!(requests, "5\n", "remote={remote}");
+        for ((name, group, mode), (gid, during, _)) in sources.into_iter().zip(during) {
+            let (final_gid, after, files) = state(&t.path(&format!("shared/dst/{name}")));
+            assert_eq!(
+                (final_gid, after & 0o777, files),
+                (group, mode, 1),
+                "{name}"
+            );
+            assert_eq!(gid, group, "{name}: still the parent's group");
+            assert!(within(during, after), "{name}: {during:o} while filled");
+        }
     }
 }
 

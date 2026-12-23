@@ -10,7 +10,9 @@ from `tests/support/temp.rs` (re-exported by `src/test_support.rs` for unit
 tests). These resolve the ambient temporary root before creating fixtures,
 so macOS `/var` and other host symlinks do not become paths under test.
 Create intentional symlinks inside that root; do not canonicalize product
-arguments or add follow flags merely to make a fixture pass. For fixtures that
+arguments or add follow flags merely to make a fixture pass. After changing
+fixtures, run `cargo nextest run --locked --test temp_paths`: it takes a
+moment and finds temporary directories made another way. For fixtures that
 must fit Unix socket path limits, use `test_support::short_tempdir()`; it
 centralizes the canonical short-root exception without changing `TMPDIR`.
 
