@@ -175,8 +175,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
         range: 0..size,
         asked: now,
         used: 0,
-        // The first bytes come together with the headers.
-        buffer: if whole { RECORD as f64 } else { 0.0 },
+        buffer: 0.0,
         since: now,
     };
     let (mut now, mut queue) = (setup, 0.0);
@@ -187,20 +186,25 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
     assert!(plan.go_on(&(0..1), start));
     let mut readers = vec![reader(now, true)];
     let mut closed: Vec<Connection> = Vec::new();
-    let (mut came, mut claims) = (RECORD as f64, Vec::new());
+    // The first bytes come together with the headers.
+    plan.arrived(FIRST, 0..RECORD, true, start);
+    plan.done = RECORD;
+    (readers[0].range.start, readers[0].used) = (RECORD, RECORD);
+    let (mut came, mut claims) = (RECORD as f64, vec![(0, RECORD)]);
     while plan.done < size {
         now += STEP;
         let time = zero + seconds(now);
         assert!(now < 1000.0, "{link:?}, {size} bytes: {plan:?}");
+        plan.compare(time);
         if plan.ranged || plan.limit == 1 {
             tuner.lower(plan.limit, plan.reached, time);
-            if plan.running > plan.limit {
+            if plan.at_work(time) > plan.limit {
                 tuner.postpone(time);
+            } else {
+                plan.limit = tuner.observe(plan.done, plan.most, time);
             }
-            plan.limit = tuner.observe(plan.done, plan.most, time);
         }
-        // They start one after another.
-        if plan.wanted(time) {
+        while plan.wanted(time) {
             plan.running += 1;
             readers.push(reader(now, false));
         }
@@ -244,9 +248,7 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             let left = reader.range.end - reader.range.start;
             let filled = (reader.buffer as u64).min(left);
             let wait = if reader.whole { FLUSH } else { POLL };
-            let first = reader.whole && reader.range.start == 0 && filled >= RECORD;
-            let flush = first
-                || filled >= CHUNK as u64
+            let flush = filled >= CHUNK as u64
                 || filled == left
                 || now - reader.since >= wait.as_secs_f64();
             if reader.connection.state != State::Reading || filled == 0 || !flush {
@@ -276,9 +278,6 @@ fn several(link: &Link, size: u64) -> (f64, u64) {
             };
             reader.connection.state = State::Idle;
             reader.whole = false;
-            if reader.known.pace.is_some() {
-                plan.try_out(time);
-            }
             if cut {
                 let lost = reader.connection.window.min(link.each * link.round_trip);
                 came += lost;

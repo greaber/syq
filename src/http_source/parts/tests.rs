@@ -369,7 +369,10 @@ fn others_join_when_there_is_something_to_compare_with() {
     let (mut plan, now) = self::plan(8 * MIB, 8);
     plan.running = 1;
     assert!(plan.go_on(&(0..1), now));
+    // What comes with the headers does not count.
     plan.arrived(FIRST, 0..RECORD, true, now);
+    assert!(!plan.wanted(now));
+    plan.arrived(FIRST, RECORD..2 * RECORD, true, now);
     assert!(plan.wanted(now));
     plan.joined(now + LOOK);
     assert!(plan.trial.is_some());
@@ -525,43 +528,46 @@ fn another_version_ends_the_sharing_for_good() {
 
 /// The first connection alone brings a MiB in half a second. Returns how many
 /// connections of `limit` are left after `together` came in the next second.
-fn try_out(limit: usize, together: u64) -> usize {
+fn compare(limit: usize, together: u64) -> usize {
     let (mut plan, start) = plan(64 * MIB, limit);
     assert!(plan.go_on(&(0..1), start));
-    let (other, range) = plan.take(new(), start).unwrap();
-    let joined = start + Duration::from_millis(500);
-    plan.arrived(FIRST, 0..MIB, true, joined);
-    plan.joined(joined);
-    plan.try_out(joined + Duration::from_secs(9));
-    assert_eq!(plan.limit, limit);
-    plan.arrived(other, range, false, joined);
+    let at = |millis| start + Duration::from_millis(millis);
+    plan.arrived(FIRST, 0..MIB, true, at(500));
+    plan.joined(at(500));
+    assert_eq!(plan.compare(at(500)), Some(at(500) + TRIED));
+    // Too little time has passed, or too little has come.
+    plan.done = MIB;
+    assert!(plan.compare(at(550)).is_some());
+    plan.done = TRIAL - 1;
+    assert!(plan.compare(at(1000)).is_some());
     plan.done = together;
-    plan.try_out(joined + TRIED / 2);
-    assert_eq!(plan.limit, limit);
-    plan.try_out(joined + Duration::from_secs(1));
+    assert_eq!((plan.compare(at(1500)), plan.trial.is_none()), (None, true));
     plan.limit
 }
 
 #[test]
 fn connections_to_begin_with_have_to_pay() {
     // As fast as before, as far as that can be told.
-    assert_eq!(try_out(16, 2 * MIB), 1);
-    assert_eq!(try_out(16, 4 * MIB), 1);
-    assert_eq!(try_out(3, 4 * MIB), 1);
+    assert_eq!(compare(16, 2 * MIB), 1);
+    assert_eq!(compare(16, 4 * MIB), 1);
+    assert_eq!(compare(3, 4 * MIB), 1);
     // Each carries as much as the first.
-    assert_eq!(try_out(16, 32 * MIB), 16);
-    assert_eq!(try_out(3, 6 * MIB), 3);
-    assert_eq!(try_out(2, 4 * MIB), 2);
+    assert_eq!(compare(3, 6 * MIB), 3);
+    assert_eq!(compare(2, 4 * MIB), 2);
     // On a faster link they do no harm.
-    let (mut plan, start) = plan(1 << 30, 8);
-    assert!(plan.go_on(&(0..1), start));
-    let at = start + Duration::from_secs(1);
-    plan.arrived(FIRST, 0..10 * MIB, true, at);
-    plan.joined(at);
-    plan.follow_trial(at);
-    plan.done = 10 * MIB;
-    plan.try_out(at + Duration::from_secs(1));
-    assert!(plan.trial.is_none() && plan.limit == 8);
+    assert_eq!(compare(16, 8 * MIB), 16);
+}
+
+#[test]
+fn a_silent_connection_does_not_count_as_at_work() {
+    let (mut plan, now) = plan(64 * MIB, 8);
+    assert!(plan.go_on(&(0..1), now));
+    let (_, range) = plan.take(new(), now).unwrap();
+    plan.take(new(), now).unwrap();
+    assert_eq!(plan.at_work(now), 3);
+    let later = now + SILENT;
+    plan.arrived(FIRST, 0..MIB, true, later);
+    assert_eq!((plan.at_work(later), range.end), (1, 64 * MIB));
 }
 
 #[test]

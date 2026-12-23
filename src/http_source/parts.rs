@@ -84,11 +84,10 @@ const FLUSH: Duration = Duration::from_millis(20);
 const SLOW: f64 = 8e6;
 /// The least time that shows what several connections reach together.
 const TRIED: Duration = Duration::from_millis(100);
-/// What can have arrived without being seen, since TLS holds back a record
-/// until it is complete. On a slow link that is much of what the first
-/// connection has when others join it.
+/// The most that TLS holds back until it is complete. The first of all come
+/// together with the headers, and do not show how fast the connection is.
 const RECORD: u64 = 16 << 10;
-/// How long to wait at most for one of them before others join.
+/// How long to wait at most for more before others join.
 const LOOK: Duration = Duration::from_millis(100);
 /// How often to look for a signal.
 const POLL: Duration = Duration::from_millis(100);
@@ -357,13 +356,14 @@ struct Experience {
     wait: Duration,
 }
 
-/// The number of connections to begin with is a guess. This holds the speed
-/// of the first one alone, when others joined it, and once they had time to
-/// get up to speed, when that was and what was there then.
+/// The number of connections to begin with is a guess. This compares what the
+/// first one brought alone with what all bring together.
 #[derive(Debug)]
 struct Trial {
+    /// Bytes a second.
     alone: f64,
-    joined: Instant,
+    /// When all can be up to speed, when that was, and what was there then.
+    from: Instant,
     together: Option<(Instant, u64)>,
 }
 
@@ -503,7 +503,7 @@ impl Plan {
     /// Whether others may join the first connection. Near the server they would
     /// do that before it is seen how fast that one is.
     fn ready(&self, now: Instant) -> bool {
-        let seen = |part: &Part| part.read >= RECORD;
+        let seen = |part: &Part| part.read > RECORD;
         self.tried
             || self.setup >= LOOK
             || now - self.began >= LOOK
@@ -516,43 +516,34 @@ impl Plan {
             return;
         }
         let first = self.parts.get(&self.first);
-        let Some(part) = first.filter(|part| part.read >= RECORD) else {
-            // Nothing to compare with.
-            return;
-        };
-        let seconds = (now - part.began).as_secs_f64().max(1e-3);
-        self.trial = Some(Trial {
-            alone: (part.read + RECORD) as f64 / seconds,
-            joined: now,
-            together: None,
-        });
-    }
-
-    /// The others have had time to get up to speed.
-    fn follow_trial(&mut self, now: Instant) {
-        let (setup, done) = (self.setup, self.done);
-        if let Some(trial) = &mut self.trial {
-            if now - trial.joined >= setup {
-                trial.together.get_or_insert((now, done));
-            }
+        // Without more than that there is nothing to compare with.
+        if let Some(part) = first.filter(|part| part.read > RECORD) {
+            let seconds = (now - part.began).as_secs_f64().max(1e-3);
+            self.trial = Some(Trial {
+                alone: part.read as f64 / seconds,
+                from: now + self.setup,
+                together: None,
+            });
         }
     }
 
     /// See whether the connections to begin with have made the download
-    /// faster, once one of them has done its first part. On a slow link that
-    /// one connection seems to fill, the others end before they take much. If
-    /// that one turns out to be slower, `Tuner` starts them again.
-    fn try_out(&mut self, now: Instant) {
-        let Some((trial, (since, done))) = self.trial.as_ref().and_then(|t| Some((t, t.together?)))
-        else {
-            return;
-        };
-        let passed = now - since;
-        if passed < TRIED {
-            return;
+    /// faster. On a slow link that the first one seems to fill, the others end
+    /// before they take much. If it turns out to be slower, `Tuner` starts them
+    /// again. Returns when to look next.
+    fn compare(&mut self, now: Instant) -> Option<Instant> {
+        let trial = self.trial.as_mut()?;
+        if now < trial.from {
+            return Some(trial.from);
         }
-        let together = (self.done - done) as f64 / passed.as_secs_f64();
-        self.reached = together;
+        let (since, before) = *trial.together.get_or_insert((now, self.done));
+        let (passed, bytes) = (now - since, self.done - before);
+        // Between two requests, a connection brings nothing for a round trip.
+        let least = TRIED.max(self.setup);
+        if passed < least || bytes < TRIAL {
+            return Some((since + least).max(now + TRIED / 10));
+        }
+        let together = bytes as f64 / passed.as_secs_f64();
         // In so short a time the first one alone looks up to three times
         // slower than it is. Where each connection is limited and the link has
         // room for all of them, this was 5 to 14 with 16 connections.
@@ -566,7 +557,9 @@ impl Plan {
             // be right. If not, more are tried again.
             self.limit = self.limit.min(3);
         }
+        self.reached = together;
         self.trial = None;
+        None
     }
 
     /// Give a connection a piece of what is free or of what the first one has
@@ -607,6 +600,9 @@ impl Plan {
             first.end..first.end + piece
         } else if let Some(joined) = self.join(known, now) {
             return Some(joined);
+        } else if self.trial.is_some() {
+            // Half of something could be far too much.
+            return None;
         } else {
             self.split(known, now)?
         };
@@ -683,7 +679,6 @@ impl Plan {
         whole: bool,
         now: Instant,
     ) -> (Vec<Range<u64>>, bool) {
-        self.follow_trial(now);
         let (mut wanted, mut at) = (Vec::new(), bytes.start);
         loop {
             let claimed = self.claim(id, at, bytes.end - at, whole, now);
@@ -840,6 +835,13 @@ impl Plan {
         self.limit + usize::from(help)
     }
 
+    /// The connections that bring something, or have only just been asked to.
+    fn at_work(&self, now: Instant) -> usize {
+        let parts = self.parts.values();
+        let heard = parts.filter(|part| now - part.heard < SILENT);
+        heard.map(|part| part.readers).sum()
+    }
+
     /// Whether a further connection would find something to do.
     fn wanted(&self, now: Instant) -> bool {
         let resumed = self.resume.is_none_or(|resume| now >= resume);
@@ -922,16 +924,18 @@ pub(super) fn download(
             let error = plan.error.take();
             return Ok(Some(error.expect("a failure has a reason")));
         }
-        let mut pause = POLL;
         plan.recover(now);
+        let next = plan.compare(now).map(|next| next - now);
+        let mut pause = POLL.min(next.unwrap_or(POLL));
         // Do not ask for even more while the server has yet to send a range.
         if plan.running > 0 && (plan.ranged || plan.limit == 1) {
             tuner.lower(plan.limit, plan.reached, now);
-            if plan.running > plan.limit {
+            if plan.at_work(now) > plan.limit {
                 tuner.postpone(now);
+            } else {
+                plan.limit = tuner.observe(plan.done, plan.most, now);
+                pause = pause.min(tuner.pause(now));
             }
-            plan.limit = tuner.observe(plan.done, plan.most, now);
-            pause = pause.min(tuner.pause(now));
         }
         if plan.limit != shown && crate::output::debug() {
             crate::output::diagnostic!("HTTP connections: {shown} → {}", plan.limit);
@@ -1037,6 +1041,7 @@ impl Download {
             *delivered = reused && !opened.as_ref().is_err_and(|error| error.is::<Refusal>());
             let (body, end) = opened?;
             lock(&self.plan).joined(Instant::now());
+            self.changed.notify_one();
             *delivered = false;
             let waited = asked.elapsed();
             let answer = range.start..end;
@@ -1059,9 +1064,6 @@ impl Download {
     /// It then no longer counts as running.
     fn next(&self, known: Experience) -> Option<(usize, Range<u64>)> {
         let mut plan = lock(&self.plan);
-        if known.pace.is_some() {
-            plan.try_out(Instant::now());
-        }
         loop {
             if plan.ended
                 || plan.running > plan.allowed(Instant::now())
@@ -1112,7 +1114,8 @@ impl Download {
         while at < end {
             let mut filled = 0;
             let waiting = Instant::now();
-            // The first bytes of all show how fast the first connection is.
+            // The first bytes of all are told apart from those that show how
+            // fast the first connection is.
             let most = if whole && at == 0 {
                 RECORD
             } else {
