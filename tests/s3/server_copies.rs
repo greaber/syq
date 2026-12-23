@@ -5,9 +5,6 @@
 //! URL this machine signed.
 use super::*;
 
-#[path = "../support/nofile.rs"]
-mod nofile;
-
 const OBJECT: &[u8] = b"an object for the server\n";
 
 /// `fault` is `from-server-<case>:<directory>`. Uploaded bodies are kept in

@@ -908,7 +908,6 @@ fn objects_are_read_only_where_their_contents_matter() {
 /// Neither may hold up the other for good.
 #[test]
 fn a_selection_that_asks_about_objects_leaves_room_to_read_them() {
-    use std::os::unix::process::CommandExt;
     let dir = test_support::tempdir().unwrap();
     let s = Server::start("compare-looked-up");
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
@@ -925,22 +924,18 @@ fn a_selection_that_asks_about_objects_leaves_room_to_read_them() {
         .current_dir(dir.path());
     // Few open files allow few requests at once. On one processor, those of the
     // selection get all of them.
+    nofile::set_child_nofile_limit(&mut command, 95);
+    #[cfg(target_os = "linux")]
     unsafe {
+        use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
-            #[cfg(target_os = "linux")]
-            {
-                let mut one: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_SET(libc::sched_getcpu() as usize, &mut one);
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            let processor = libc::sched_getcpu();
+            if processor >= 0 {
+                libc::CPU_SET(processor as usize, &mut one);
                 libc::sched_setaffinity(0, size_of_val(&one), &one);
             }
-            let limit = libc::rlimit {
-                rlim_cur: 95,
-                rlim_max: 95,
-            };
-            match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
+            Ok(())
         });
     }
     let mut child = command.spawn().unwrap();

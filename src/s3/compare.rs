@@ -460,6 +460,9 @@ pub(crate) fn scan(
             while let Some(batch) = entries.next().await {
                 let batch = batch.into_iter().filter_map(Result::transpose);
                 let batch = batch.collect::<Result<Vec<_>>>()?;
+                if batch.is_empty() {
+                    continue;
+                }
                 rows.send(Ok(Some(batch)))
                     .await
                     .context("comparison ended")?;
