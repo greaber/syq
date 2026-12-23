@@ -214,6 +214,25 @@ impl RangeHasher {
     }
 }
 
+/// The objects of a batch, as far as they decide how many of them can be in
+/// progress.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Mix {
+    pub count: u64,
+    bytes: u64,
+    pub largest: u64,
+    /// The requests that move data, at least one for each object.
+    requests: u64,
+    /// Objects moved in several parts, and the bytes they hold.
+    pub divided: (usize, u64),
+}
+
+impl Mix {
+    fn tiny(&self) -> bool {
+        self.bytes / self.count.max(1) < 1024 * 1024
+    }
+}
+
 /// With smaller parts, an object of this size would have more than S3 allows.
 fn least_part(size: u64) -> u64 {
     size.div_ceil(10_000).next_multiple_of(1 << 20)
@@ -288,9 +307,7 @@ impl Engine {
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
     ) -> Result<Concurrency> {
-        let mut count = 0u64;
-        let mut bytes = 0u64;
-        let mut largest = 0u64;
+        let mut mix = Mix::default();
         let mut empty = 0u64;
         let budget = self.tuning.upload_buffer_bytes;
         let limited = budget < tuning::UPLOAD_BUFFER_BYTES
@@ -301,20 +318,10 @@ impl Engine {
         let mut held = 0u64;
         // The memory for files that are kept there until they are sent.
         let mut kept = 0u64;
-        // The requests that move data, at least one for each object.
-        let mut requests = 0u64;
         let mut multipart = BTreeMap::<usize, usize>::new();
-        // Objects moved in several parts, and the bytes they hold.
-        let mut divided = (0usize, 0u64);
         self.tuning.usual_parts();
         for (i, size) in sizes.enumerate() {
-            let part = self.part_size(size);
-            if size > part && !self.options.route.is_server_copy() {
-                divided = (divided.0 + 1, divided.1.saturating_add(size));
-                requests += size.div_ceil(part);
-            } else {
-                requests += 1;
-            }
+            self.count(&mut mix, size);
             if size <= kept_limit {
                 kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
             }
@@ -342,39 +349,26 @@ impl Engine {
                     }
                 }
             }
-            count += 1;
             empty += u64::from(size == 0);
-            largest = largest.max(size);
-            bytes = bytes.saturating_add(size);
         }
-        if count == 0 {
+        if mix.count == 0 {
             return Ok(Concurrency {
                 objects: 1,
                 ready: usize::MAX,
                 requests: None,
             });
         }
-        let average = bytes / count;
-        let tiny = average < 1024 * 1024;
+        let tiny = mix.tiny();
+        let Mix {
+            count,
+            bytes,
+            largest,
+            divided,
+            ..
+        } = mix;
         let route = &self.options.route;
-        let single_request = largest
-            <= if route.is_server_copy() {
-                self.copy_request_limit(largest)
-            } else {
-                self.part_size(largest)
-            };
-        // More objects in progress take more open files and memory, and reserve
-        // disk space for downloads from the start. They only pay where objects
-        // wait for the endpoint, not where it is nearby.
-        let more_objects = !single_request
-            && !tiny
-            && !self.nearby()
-            && match route {
-                Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
-                Route::Download => true,
-                Route::Relay { .. } => self.tuning.relay_room,
-                Route::ServerCopy { .. } => false,
-            }
+        let single_request = self.single_requests(largest);
+        let more_objects = self.more_objects(&mix)
             && tuning::small_object_capacity_reserving(0, reserve)
                 .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
         let fixed_workers = self
@@ -438,13 +432,8 @@ impl Engine {
         };
         let objects = fixed_workers.unwrap_or(if single_request {
             capacity
-        } else if tiny {
-            // Mostly small objects, with a few in parts.
-            256
-        } else if more_objects {
-            MULTIPART_OBJECTS.max((PARTS_IN_PROGRESS as u64 * count / requests) as usize)
         } else {
-            MULTIPART_OBJECTS
+            self.objects_in_parts(&mix, more_objects)
         });
         let objects = objects.min(object_limit).min(buffered);
         let capacity = if held == 0 {
@@ -468,9 +457,13 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        let (initial, gradual) =
-            self.initial_requests(tiny, small_upload, single_request, capacity);
-        let initial = if more_objects {
+        let medium = self.medium_from_afar(&mix);
+        let (initial, gradual) = match medium {
+            // Doubling so many would be too much at once for some paths.
+            true => (tuning::FAR_REQUESTS, true),
+            false => self.initial_requests(tiny, small_upload, single_request, capacity),
+        };
+        let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
             // more for each part that the others can be divided into, the
             // short last ones included.
@@ -485,18 +478,14 @@ impl Engine {
         };
         // Tiny files mostly wait for the service, and their connections cost about as
         // much as they do themselves.
+        let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
         let opens = tiny_uploads && fixed_workers.is_none() && self.tuning.far();
         if !opens || !self.tuning.open(count as usize, average, capacity) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
         }
-        if let (divided @ 1.., bytes) = divided {
-            let active = objects.min(divided);
-            self.tuning.share(active, tuning::part_room);
-            let slots = active.saturating_mul(self.part_workers());
-            self.tuning.divide(divided, bytes, slots);
-        }
+        self.divide(&mix, objects);
         // Bound preparation by the usual pool. The smaller memory budget
         // above limits active objects separately, including preparation.
         // Larger files, and storage-authorized uploads, keep nothing there
@@ -517,6 +506,100 @@ impl Engine {
         Ok(concurrency)
     }
 
+    /// Count an object of this size among those of `mix`.
+    pub(super) fn count(&self, mix: &mut Mix, size: u64) {
+        let part = self.part_size_from(size, (tuning::UPLOAD_PART, tuning::DOWNLOAD_PART));
+        if size > part && !self.options.route.is_server_copy() {
+            let (divided, bytes) = mix.divided;
+            mix.divided = (divided + 1, bytes.saturating_add(size));
+            mix.requests += size.div_ceil(part);
+        } else {
+            mix.requests += 1;
+        }
+        mix.count += 1;
+        mix.largest = mix.largest.max(size);
+        mix.bytes = mix.bytes.saturating_add(size);
+    }
+
+    /// Whether objects of up to `largest` bytes take one request each.
+    fn single_requests(&self, largest: u64) -> bool {
+        largest
+            <= if self.options.route.is_server_copy() {
+                self.copy_request_limit(largest)
+            } else {
+                self.part_size(largest)
+            }
+    }
+
+    /// Whether more objects in progress pay, if there is room for them. They take
+    /// more open files and memory, and reserve disk space for downloads from the
+    /// start. They only pay where objects wait for the endpoint, not where it is
+    /// nearby.
+    fn more_objects(&self, mix: &Mix) -> bool {
+        !self.single_requests(mix.largest)
+            && !mix.tiny()
+            && !self.nearby()
+            && match self.options.route {
+                Route::Upload => self.tuning.upload_buffer_bytes == tuning::UPLOAD_BUFFER_BYTES,
+                Route::Download => true,
+                Route::Relay { .. } => self.tuning.relay_room,
+                Route::ServerCopy { .. } => false,
+            }
+    }
+
+    /// How many objects to have in progress where some take several parts.
+    fn objects_in_parts(&self, mix: &Mix, more_objects: bool) -> usize {
+        if mix.tiny() {
+            // Mostly small objects, with a few in parts.
+            256
+        } else if more_objects {
+            let objects = PARTS_IN_PROGRESS as u64 * mix.count / mix.requests;
+            MULTIPART_OBJECTS.max(objects as usize)
+        } else {
+            MULTIPART_OBJECTS
+        }
+    }
+
+    /// Choose the parts of a batch with up to `objects` in progress.
+    fn divide(&self, mix: &Mix, objects: usize) {
+        if let (divided @ 1.., bytes) = mix.divided {
+            let active = objects.min(divided);
+            self.tuning.share(active, tuning::part_room);
+            let slots = active.saturating_mul(self.part_workers());
+            self.tuning.divide(divided, bytes, slots);
+        }
+    }
+
+    /// Fit the limits of a download that has begun to the objects it is known to
+    /// hold by now, as if it had begun with all of them. Only the requests in
+    /// flight go on from what has been measured. The open files left `room` for
+    /// so many small objects when it began, if for any. `divided` tells whether
+    /// more of them are moved in parts than when this was called last.
+    pub(super) fn go_on_with(&self, mix: &Mix, room: Option<usize>, divided: bool) {
+        let single = self.single_requests(mix.largest);
+        let capacity = match room {
+            Some(room) if single && mix.largest < 1024 * 1024 => {
+                room.min(tuning::small_object_room(mix.largest))
+            }
+            _ => 256,
+        };
+        let objects = if single {
+            capacity
+        } else {
+            let roomy = room.is_some_and(|room| room >= PARTS_IN_PROGRESS);
+            self.objects_in_parts(mix, self.more_objects(mix) && roomy)
+        };
+        let options = self.args.transfer.tuning_options;
+        let fixed = options.and_then(|options| options.s3_object_workers);
+        let most = self.object_limit().unwrap_or(usize::MAX);
+        let objects = fixed.unwrap_or(objects).min(most);
+        self.tuning.requests.fit(capacity, objects);
+        if divided {
+            self.tuning.usual_parts();
+            self.divide(mix, objects);
+        }
+    }
+
     /// Wait for a turn to read a whole file, as an upload does that needs its
     /// hash before sending any part. More files read at once would share the
     /// speed of their storage, and sending would only start later. Where the
@@ -530,6 +613,17 @@ impl Engine {
             return Ok(None);
         }
         Ok(Some(self.unless_cancelled(TURNS.acquire()).await??))
+    }
+
+    /// Whether this is a download from a far endpoint, mostly of objects of a few
+    /// megabytes that take one request each, and there is room for `FAR_REQUESTS`.
+    fn medium_from_afar(&self, mix: &Mix) -> bool {
+        self.options.route == Route::Download
+            && !mix.tiny()
+            && mix.bytes / mix.count <= tuning::FAR_AVERAGE
+            && mix.divided.1 <= mix.bytes / 2
+            && self.tuning.far()
+            && tuning::part_room() >= tuning::FAR_REQUESTS
     }
 
     /// Requests in flight when a batch starts, and whether they grow from
@@ -582,6 +676,13 @@ impl Engine {
     }
 
     pub(super) fn part_size(&self, size: u64) -> u64 {
+        let chosen = (self.tuning.upload_part(), self.tuning.download_part());
+        self.part_size_from(size, chosen)
+    }
+
+    /// The part size for an object of this size, where the parts of larger uploads
+    /// and downloads are `chosen` so unless something else speaks against it.
+    fn part_size_from(&self, size: u64, (upload, download): (u64, u64)) -> u64 {
         let seed = if !self.options.automatic_part_size {
             self.options.part_size
         } else {
@@ -591,19 +692,16 @@ impl Engine {
                 Route::Upload if self.tuning.tigris() => 8 * 1024 * 1024,
                 // Nearby, no connection's rate is limited: more would only cost
                 // more to open.
-                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => {
-                    self.tuning.upload_part()
-                }
+                Route::Upload if size > tuning::UPLOAD_PART && !self.nearby() => upload,
                 Route::Relay { .. } if size > tuning::UPLOAD_PART && !self.nearby() => {
-                    let part = self.tuning.upload_part();
                     // Smaller ones only take longer if memory has room for all
                     // that may be in flight anyway.
                     let fits = cross_copy::BUFFER_BYTES / tuning::UPLOAD_PART;
                     let most = self.part_workers().min(self.tuning.request_capacity());
                     if most as u64 > fits {
-                        part.min(tuning::RELAY_PART)
+                        upload.min(tuning::RELAY_PART)
                     } else {
-                        part
+                        upload
                     }
                 }
                 Route::Upload | Route::Relay { .. } => tuning::UPLOAD_PART,
@@ -611,7 +709,7 @@ impl Engine {
                 // range in flight holds several megabytes of buffers.
                 Route::Download if self.tuning.local() => LOCAL_PART,
                 Route::Download if self.tuning.tigris() => TIGRIS_PART,
-                Route::Download if size > tuning::DOWNLOAD_PART => self.tuning.download_part(),
+                Route::Download if size > tuning::DOWNLOAD_PART => download,
                 Route::Download => tuning::DOWNLOAD_PART,
             }
         };
