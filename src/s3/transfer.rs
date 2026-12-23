@@ -4296,13 +4296,6 @@ impl Engine {
                             )
                             .await?;
                         output.flush().await?;
-                        let left = {
-                            let progress = engine.progress.clone();
-                            move || progress.bytes_left()
-                        };
-                        output
-                            .write_back_early(offset..offset + length, left)
-                            .await?;
                         Ok::<_, anyhow::Error>((hashes, tree.map(subtrees::Part::finish)))
                     };
                     let result = if parallel {
@@ -4662,11 +4655,6 @@ impl Engine {
         let flushed = output.finish().await;
         let hash = copied?;
         flushed?;
-        let left = {
-            let progress = self.progress.clone();
-            move || progress.bytes_left()
-        };
-        output.write_back_early(0..object.size, left).await?;
         if digests
             .first()
             .is_some_and(|expected| expected.value != hash)

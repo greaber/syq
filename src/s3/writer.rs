@@ -96,7 +96,7 @@ impl Writer {
     // Clones share the queue once the first buffered write needs it.
     fn sender(&self) -> &mpsc::Sender<Message> {
         self.send.get_or_init(|| {
-            let (file, load) = (self.file.clone(), self.load);
+            let file = self.file.clone();
             // Queue at most 1 MiB per destination, including when parallel
             // ranges send larger batches. Chunks can share SDK allocations.
             let (send, mut recv) = mpsc::channel::<Message>(QUEUE_BYTES / self.batch_size());
@@ -112,12 +112,14 @@ impl Writer {
                             match message {
                                 Message::Write(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
-                                    let length = bytes.len() as u64;
                                     if let Err(e) = file.write_all_at(&bytes, offset) {
                                         error = Some(e.to_string());
                                     }
-                                    super::diagnostics::elapsed(started, "buffered_write", length);
-                                    load.arrived(length);
+                                    super::diagnostics::elapsed(
+                                        started,
+                                        "buffered_write",
+                                        bytes.len() as u64,
+                                    );
                                 }
                                 Message::WriteBatch(bytes, offset) if error.is_none() => {
                                     let started = super::diagnostics::start();
@@ -126,7 +128,6 @@ impl Writer {
                                         error = Some(e.to_string());
                                     }
                                     super::diagnostics::elapsed(started, "buffered_write", length);
-                                    load.arrived(length);
                                 }
                                 Message::Write(_, _) | Message::WriteBatch(_, _) => {}
                                 Message::Barrier(reply) => {
@@ -198,42 +199,6 @@ impl Writer {
         }
         Ok(())
     }
-    /// Write this part of a file that does not go there in blocks to the disk,
-    /// if the disk has nothing better to do and the copy would have to wait for
-    /// it later. By itself, Linux starts once a tenth of memory is unwritten,
-    /// and holds writers up from 15% on. The last tenth of a copy is left to
-    /// it, and so is all of it if the disk is fast.
-    pub async fn write_back_early(
-        &self,
-        part: std::ops::Range<u64>,
-        left: impl Fn() -> u64 + Send + 'static,
-    ) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if self.direct.is_none() {
-            static TENTH: OnceLock<u64> = OnceLock::new();
-            let (load, tenth) = (self.load, *TENTH.get_or_init(|| cache_room() / 5));
-            let wanted = move || load.cached() && left() > tenth;
-            let Some(Ok(turn)) = wanted().then(|| PIECES.try_acquire()) else {
-                return Ok(());
-            };
-            let file = self.file.clone();
-            let write = move || {
-                let _turn = turn;
-                let mut start = part.start;
-                while start < part.end && wanted() && crate::fsops::on_local_disk(&file) {
-                    let piece = start..part.end.min(start + PIECE);
-                    start = piece.end;
-                    load.write_out(&file, piece)?;
-                }
-                Ok::<_, std::io::Error>(())
-            };
-            let written = tokio::task::spawn_blocking(write).await?;
-            written.context("write S3 destination to disk")?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        drop((part, left));
-        Ok(())
-    }
     pub async fn finish(&self) -> Result<()> {
         self.flush().await?;
         if self.direct.is_some() {
@@ -292,7 +257,7 @@ impl Blocks<'_> {
             let now = Instant::now();
             if cached {
                 super::diagnostics::elapsed(started, "buffered_write", bytes);
-                load.arrived(bytes);
+                load.count(now, |window| window.arrived += bytes);
             } else {
                 super::diagnostics::elapsed(started, "direct_write", bytes);
                 load.count(now, |window| window.written(bytes, now - asked));
@@ -348,7 +313,7 @@ const AT_A_TIME: usize = 2;
 const PIECE: u64 = 4 << 20;
 
 /// Finds out whether data gets away faster through the page cache or directly
-/// to the disk. All downloads of a process count together, except small files.
+/// to the disk. All large downloads of a process count together.
 ///
 /// A copy begins with the page cache. While data goes there, the disk is asked
 /// for it at once, and the time that it takes tells how much it could take. If
@@ -411,10 +376,6 @@ impl DiskLoad {
     }
     fn cached(&self) -> bool {
         self.cached.load(Relaxed)
-    }
-    /// So many bytes arrived in the page cache.
-    fn arrived(&self, bytes: u64) {
-        self.count(Instant::now(), |window| window.arrived += bytes);
     }
     /// Have the disk take a piece of the page cache.
     #[cfg(target_os = "linux")]
@@ -1177,26 +1138,6 @@ mod tests {
             }
         }
         assert_eq!(tried, [0, 5, 14, 31]);
-    }
-    /// Earlier writes are a favor, which a copy does not wait for when the
-    /// disk is busy, nor when it is nearly done.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_busy_disk_is_not_asked_to_write_early() {
-        let dir = crate::test_support::tempdir().unwrap();
-        let file = Arc::new(File::create(dir.path().join("output")).unwrap());
-        let writer = Writer::with_readback(file.clone(), 4, true).unwrap();
-        writer.write("data".into(), 0).await.unwrap();
-        writer.flush().await.unwrap();
-        let early = |left: u64| {
-            let written = writer.write_back_early(0..4, move || left);
-            tokio::time::timeout(Duration::from_secs(10), written)
-        };
-        early(u64::MAX).await.unwrap().unwrap();
-        early(0).await.unwrap().unwrap();
-        let others = PIECES.acquire_many(AT_A_TIME as u32).await.unwrap();
-        early(u64::MAX).await.expect("waited").unwrap();
-        drop(others);
     }
     /// Also one that is only met after the download has asked to stop.
     #[cfg(target_os = "linux")]
