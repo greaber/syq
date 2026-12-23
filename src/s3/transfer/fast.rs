@@ -251,7 +251,7 @@ impl Engine {
         let kept_limit = HELD_UPLOAD_LIMIT.min(self.part_size(HELD_UPLOAD_LIMIT));
         let hold_limit = limited.then_some(kept_limit);
         let mut held = 0u64;
-        // The bytes of files that are kept in memory until they are sent.
+        // The memory for files that are kept there until they are sent.
         let mut kept = 0u64;
         // The requests that move data, at least one for each object.
         let mut requests = 0u64;
@@ -268,7 +268,7 @@ impl Engine {
                 requests += 1;
             }
             if size <= kept_limit {
-                kept = kept.saturating_add(size);
+                kept = kept.saturating_add(u64::from(crate::s3::file_body::held_size(size)));
             }
             if let Some(max) = hold_limit {
                 // A matching size often needs just a HEAD. Use the listing
@@ -307,7 +307,15 @@ impl Engine {
         let average = bytes / count;
         let tiny = average < 1024 * 1024;
         let route = &self.options.route;
-        let counted = matches!(route, Route::Upload | Route::Download);
+        // More objects in progress take more open files and memory. A nearby
+        // endpoint needs no more to keep a few large downloads busy, which
+        // reserve disk space from the start.
+        let more_objects = match route {
+            Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
+            Route::Download => !self.tuning.local(),
+            Route::ServerCopy { .. } | Route::Relay { .. } => false,
+        } && tuning::small_object_capacity_reserving(0, reserve)
+            .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);
         let single_request = largest
             <= if route.is_server_copy() {
                 self.copy_request_limit(largest)
@@ -378,10 +386,8 @@ impl Engine {
         } else if tiny {
             // Mostly small objects, with a few in parts.
             256
-        } else if counted {
-            // Each may need a few open files beside its requests.
-            let objects = (PARTS_IN_PROGRESS as u64 * count / requests) as usize;
-            objects.min(small_capacity(0)?).max(MULTIPART_OBJECTS)
+        } else if more_objects {
+            MULTIPART_OBJECTS.max((PARTS_IN_PROGRESS as u64 * count / requests) as usize)
         } else {
             MULTIPART_OBJECTS
         });
@@ -407,8 +413,9 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        // A few objects in parts do not make a batch start with more requests.
-        let mostly_single = single_request || counted && requests < 2 * count;
+        // Some objects in parts do not make a batch start with more requests, if
+        // others hold most of its bytes.
+        let mostly_single = single_request || more_objects && divided.1 < bytes - divided.1;
         let (initial, gradual) = self.initial_requests(tiny, small_upload, mostly_single, capacity);
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);

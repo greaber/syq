@@ -124,32 +124,70 @@ fn request_and_object_ceilings_apply_to_checks_and_transfers_alike() {
 fn objects_in_progress_have_enough_parts_together() {
     const MIB: u64 = 1 << 20;
     crate::raise_nofile();
-    let objects = |route, sizes: &[u64]| {
-        let mut engine = planning_engine(&[]);
-        engine.options.route = route;
+    // Objects and requests that a batch starts with, and the most objects.
+    let plan = |engine: &Engine, sizes: &[u64]| {
         let workers = engine.object_workers(sizes.iter().copied()).unwrap();
-        (workers.objects, workers.limit())
+        (
+            workers.limit(),
+            engine.tuning.request_limit(),
+            workers.objects,
+        )
     };
-    let upload = |mib| objects(Route::Upload, &[mib * MIB; 1000]);
-    // Two, three, five and seven parts of 16 MiB. The batch starts with 64
-    // requests, and at most twice as many objects.
-    assert_eq!(
-        [17, 40, 80, 100].map(upload),
-        [(128, 128), (85, 85), (51, 51), (36, 36)]
-    );
-    assert_eq!([200, 5000].map(upload), [(32, 32); 2]);
+    let (upload, _temp) = route_engine("upload", &[]);
+    // Two, three, five and seven parts of 16 MiB.
+    for (size, objects) in [
+        (17, 128),
+        (40, 85),
+        (80, 51),
+        (100, 36),
+        (200, 32),
+        (6000, 32),
+    ] {
+        let expected = (objects, 64, objects);
+        assert_eq!(plan(&upload, &[size * MIB; 1000]), expected, "{size}");
+    }
     // One larger file hardly changes how a batch of others is copied. They are
-    // read ahead of their requests only as far as memory is set aside for it.
-    let mut files = [5 * MIB; 400];
-    assert_eq!(objects(Route::Upload, &files), (256, 51));
+    // read ahead of their requests only as far as memory is set aside for it,
+    // which goes by whole chunks.
+    let mut files = [4 * MIB + 1; 400];
+    assert_eq!(plan(&upload, &files), (51, 32, 256));
     files[7] = 20 * MIB;
-    assert_eq!(objects(Route::Upload, &files), (255, 51));
+    assert_eq!(plan(&upload, &files), (51, 32, 255));
+    // A large file with a few small ones gets all requests.
+    let mut files = [1024; 41];
+    files[7] = 500 * MIB;
+    assert_eq!(plan(&upload, &files).1, 64);
+    assert_eq!(upload.part_size(500 * MIB), 8 * MIB);
+
     // The usual part of a download is 8 MiB.
-    assert_eq!(objects(Route::Download, &[17 * MIB; 1000]), (85, 85));
-    let copy = Route::ServerCopy {
-        source_bucket: "source".into(),
-    };
-    assert_eq!(objects(copy, &[6 << 30; 1000]), (32, 32));
+    let (download, _temp) = route_engine("download", &[]);
+    assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
+    download.tuning.observe_control(Duration::from_millis(1));
+    assert_eq!(plan(&download, &[100 * MIB; 1000]).2, 32);
+}
+
+/// Copies between buckets are not planned by that, nor those for which memory
+/// or open files are scarce.
+#[test]
+fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
+    let sizes = || std::iter::repeat_n(17u64 << 20, 1000);
+    let objects = |engine: &Engine| engine.object_workers(sizes()).unwrap().objects;
+    crate::raise_nofile();
+    let (mut upload, _temp) = route_engine("upload", &[]);
+    assert_eq!(objects(&upload), 128);
+    let tight = || (512 << 20) - 1;
+    upload.tuning =
+        tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
+    assert_eq!(objects(&upload), MULTIPART_OBJECTS);
+
+    let (download, _temp) = route_engine("download", &[]);
+    assert_eq!(objects(&download), 85);
+    let mut limits = crate::fsops::nofile_limits().unwrap();
+    for descriptors in [1024, 64] {
+        limits.rlim_cur = descriptors;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        assert_eq!(objects(&download), MULTIPART_OBJECTS, "{descriptors}");
+    }
 }
 
 #[test]
