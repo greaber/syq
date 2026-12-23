@@ -828,6 +828,8 @@ enum Limit {
     PartNever(usize, u64),
     /// Everything until a time in seconds.
     DownUntil(f64),
+    /// Everything from a time in seconds until another, and so many at once.
+    DownBetween(f64, f64, usize),
     /// At once, but others wait this many seconds before they are refused.
     Queue(usize, u64),
 }
@@ -900,6 +902,10 @@ impl Limiter {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
             }
             Limit::DownUntil(seconds) => (now - self.start).as_secs_f64() >= seconds,
+            Limit::DownBetween(from, to, most) => {
+                let time = (now - self.start).as_secs_f64();
+                !(from..to).contains(&time) && self.busy < most
+            }
             Limit::Queue(most, _) => self.busy < most,
         }
     }
@@ -1329,6 +1335,30 @@ async fn long_requests_do_not_hold_the_limit_down_after_an_outage() {
     assert_eq!(copied.failed, 0);
     // One after another, or doubling once per minute, would take far longer.
     assert!(copied.seconds < 60.0 + 20.0, "{copied:?}");
+}
+
+/// A service may refuse everything for a moment, from the start or later. Then
+/// the copy is soon as fast as it was.
+#[tokio::test(start_paused = true)]
+async fn a_short_outage_costs_little_more_than_its_own_time() {
+    const ALL: usize = usize::MAX;
+    for (files, limit, took, (from, to, most), end) in [
+        (4096, 4096, 0.34, (0.0, 0.7, ALL), 5.0),
+        (4096, 512, 0.34, (0.0, 3.0, ALL), 14.0),
+        (12_000, 512, 0.34, (1.5, 4.5, ALL), 21.0),
+        (12_000, 512, 0.34, (1.5, 11.5, ALL), 29.0),
+        // It takes no more than that at once anyway.
+        (12_000, 512, 0.34, (3.0, 6.0, 300), 35.0),
+        (3000, 64, 0.34, (1.5, 4.5, ALL), 28.0),
+        (6000, 512, 2.0, (1.5, 4.5, ALL), 38.0),
+    ] {
+        let took = Duration::from_secs_f64(took);
+        let service = Limit::DownBetween(from, to, most);
+        let copied = copy_varied(files, limit, took, 1.0, service).await;
+        assert_eq!(copied.failed, 0, "{copied:?}");
+        // On average, a request takes half as long again as `took`.
+        assert!(copied.most < end, "{copied:?}, {end}");
+    }
 }
 
 /// Nor must they flood a service that keeps requests in a queue and refuses

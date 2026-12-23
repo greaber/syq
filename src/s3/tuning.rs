@@ -1446,9 +1446,15 @@ impl Budget {
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
         let in_flight = state.active;
+        // Before it accepts any, nothing is known.
+        let good = if state.apart.accepts_any() {
+            in_flight
+        } else {
+            0
+        };
         state
             .pressure
-            .get_or_insert_with(|| Pressure::new(before, in_flight, now));
+            .get_or_insert_with(|| Pressure::new(before, in_flight, Some(good), now));
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;
         place.status = Status::Refused {
