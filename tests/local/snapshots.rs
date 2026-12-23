@@ -894,16 +894,20 @@ fn a_local_snapshot_links_every_name_of_one_file() {
 }
 
 /// A snapshot file that gets or loses another name while it is held, as when
-/// another copy links it or the oldest snapshot is deleted, is linked all the
-/// same. But nothing else about it may change, and never is another file
-/// linked that takes its place.
+/// another copy links it or an old snapshot is deleted, is linked all the same.
+/// But not if anything else about it changed, its contents included, which
+/// its size and time need not show.
 #[cfg(debug_assertions)]
 #[test]
 fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
-    let names = ["gained", "lost", "replaced", "mode", "contents"];
-    // Files looked up together, and one that is compared with an existing
-    // file first.
-    for single in [None, Some("gained"), Some("replaced"), Some("contents")] {
+    let names = ["second", "third", "lost", "replaced", "mode", "contents"];
+    // Files looked up together, by their size and time or by their contents,
+    // and one that is compared with an existing file first.
+    let single = ["second", "third", "replaced", "contents"].map(|name| (Some(name), "hash"));
+    for (single, compare) in [(None, "metadata"), (None, "hash")]
+        .into_iter()
+        .chain(single)
+    {
         let tree = Tmp::new();
         for name in names
             .iter()
@@ -911,7 +915,9 @@ fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
         {
             fixture(&tree, &format!("src/{name}"), b"good");
             fixture(&tree, &format!("old/{name}"), b"good");
-            fs::hard_link(tree.path(&format!("old/{name}")), tree.path(name)).unwrap();
+            if *name != "second" {
+                fs::hard_link(tree.path(&format!("old/{name}")), tree.path(name)).unwrap();
+            }
             if single.is_some() {
                 fixture(&tree, &format!("dst/{name}"), b"evil");
             }
@@ -919,20 +925,21 @@ fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
         let (ready, go) = (tree.path("ready"), tree.path("continue"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
             .current_dir(&tree.0)
-            .args(["cp", "--link-dest=old", "--compare=hash"])
+            .args(["cp", "--link-dest=old", "--compare", compare])
             .args(["--performance-tuning=workers=1"])
             .args(["--srcs-in", "src", "--into", "dst"])
             .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
-            .env("SYQ_TEST_SNAPSHOT_READY_FILE", &ready)
-            .env("SYQ_TEST_SNAPSHOT_CONTINUE_FILE", &go)
+            .env("SYQ_TEST_SNAPSHOT_HELD_FILE", &ready)
+            .env("SYQ_TEST_SNAPSHOT_LINK_FILE", &go)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         wait_for_confinement_marker(&mut child, &ready, "held snapshot files");
         let there = |name: &str| single.is_none_or(|one| one == name);
-        if there("gained") {
-            fs::hard_link(tree.path("gained"), tree.path("another")).unwrap();
+        for gains in ["second", "third"].into_iter().filter(|name| there(name)) {
+            let old = tree.path(&format!("old/{gains}"));
+            fs::hard_link(old, tree.path(&format!("{gains}-name"))).unwrap();
         }
         if there("lost") {
             fs::remove_file(tree.path("lost")).unwrap();
@@ -943,7 +950,8 @@ fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
         }
         if there("mode") {
             fs::remove_file(tree.path("mode")).unwrap();
-            fs::set_permissions(tree.path("old/mode"), fs::Permissions::from_mode(0o600)).unwrap();
+            let mode = fs::metadata(tree.path("old/mode")).unwrap().mode() ^ 0o100;
+            fs::set_permissions(tree.path("old/mode"), fs::Permissions::from_mode(mode)).unwrap();
         }
         if there("contents") {
             fs::remove_file(tree.path("contents")).unwrap();
@@ -953,12 +961,13 @@ fn a_snapshot_file_is_linked_although_its_other_names_come_and_go() {
         assert_output_ok(&child.wait_with_output().unwrap());
         for name in names.into_iter().filter(|name| there(name)) {
             let (new, old) = (format!("dst/{name}"), format!("old/{name}"));
-            assert_eq!(read(&tree.path(&new)), b"good", "{name}, {single:?}");
+            let context = format!("{name}, {single:?}, {compare}");
+            assert_eq!(read(&tree.path(&new)), b"good", "{context}");
             let linked = inode(&tree, &new) == inode(&tree, &old);
             assert_eq!(
                 linked,
-                ["gained", "lost"].contains(&name),
-                "{name}, {single:?}"
+                ["second", "third", "lost"].contains(&name),
+                "{context}"
             );
         }
     }
