@@ -1,4 +1,5 @@
 use super::*;
+use crate::tune::Meter;
 
 mod snapshots;
 
@@ -82,6 +83,15 @@ impl ChangedWrites {
     }
 }
 
+/// A read of small files that stops at the end of one after a while.
+#[derive(Clone, Copy)]
+struct Portion {
+    limit: std::time::Duration,
+    since: std::time::Instant,
+    /// Bytes and files that the copy had delivered by then.
+    delivered: (u64, u64),
+}
+
 pub(super) struct Worker {
     pub(super) id: usize,
     pub(super) src: Box<dyn Conn>,
@@ -101,6 +111,8 @@ pub(super) struct Worker {
     pub(super) cached_clone_staging: bool,
     pub(super) fast_batch_files: usize,
     pub(super) batch_budget: WorkBudget,
+    /// The small-file batch being copied, whose unread files others can take.
+    pub(super) sharing: Option<crate::sched::FastBatchHandle>,
     pub(super) range_budget: Option<WorkBudget>,
     /// The round trips of the hashing configuration sent when the worker
     /// started, until both replies have been read (`settle_setup_latency`).
@@ -1195,9 +1207,12 @@ impl Worker {
                 source_rtt_us.saturating_mul(16),
             ));
         let adaptive = self.adaptive_batches();
-        let mut reads =
-            std::collections::VecDeque::<(std::ops::Range<usize>, usize, std::time::Instant)>::new(
-            );
+        let mut reads = std::collections::VecDeque::<(
+            std::ops::Range<usize>,
+            usize,
+            std::time::Instant,
+            Option<Portion>,
+        )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
         let result = (|| -> Result<()> {
             'issuing: loop {
@@ -1235,12 +1250,7 @@ impl Worker {
                     if !self.gate.allowed(self.id) || self.sched.is_aborted() {
                         break;
                     }
-                    let limit = if adaptive {
-                        self.batch_budget.limit()
-                    } else {
-                        WorkSize::UNLIMITED
-                    };
-                    let Some(group) = next_group(limit) else {
+                    let Some(group) = next_group(self.claim_limit()) else {
                         break;
                     };
                     // Reserve the entire read together. Per-file waits could
@@ -1268,13 +1278,23 @@ impl Worker {
                         break;
                     }
                     let count = requests.len();
+                    let mut portion = None;
                     if count > 0 {
+                        if self.opts.same_host && self.sharing.is_some() {
+                            portion = self.sched.read_portion().map(|limit| Portion {
+                                limit,
+                                since: std::time::Instant::now(),
+                                delivered: (self.progress.bytes(), self.progress.files()),
+                            });
+                        }
+                        self.src
+                            .limit_small_read(portion.map(|portion| portion.limit));
                         self.sched
                             .batch_read(|| self.src.send(Request::ReadSmallBatch(requests)))?;
                     }
-                    reads.push_back((group.clone(), count, started));
+                    reads.push_back((group.clone(), count, started, portion));
                 }
-                let Some((group, count, mut started)) = reads.pop_front() else {
+                let Some((mut group, count, mut started, portion)) = reads.pop_front() else {
                     // Old writes can prevent refill before this window is full.
                     // Retire their replies and retry with the updated estimate.
                     if let Some(write) = writes.pop_front() {
@@ -1289,8 +1309,14 @@ impl Worker {
                     (Vec::new(), std::time::Duration::ZERO)
                 } else {
                     let (response, waited) = self.src.recv_with_wait()?;
-                    match small_blocks(response, count) {
-                        Ok(blocks) => (blocks, waited),
+                    let least = portion.map_or(count, |_| 1);
+                    match small_blocks(response, least..=count) {
+                        Ok(blocks) => {
+                            if let Some(portion) = portion {
+                                self.end_portion(portion, &mut group, blocks.len());
+                            }
+                            (blocks, waited)
+                        }
                         Err(error) => {
                             Self::fail_small_batch(results, group, &error);
                             break 'issuing;
@@ -1396,7 +1422,7 @@ impl Worker {
         // A normal endpoint error consumes its reply. Drain only requests still
         // outstanding; a receive/transport error stops that drain immediately.
         let source_end = (|| {
-            while let Some((group, count, _)) = reads.pop_front() {
+            while let Some((group, count, ..)) = reads.pop_front() {
                 if count > 0 {
                     let response = self.src.recv()?;
                     if let Err(error) = ok(response, "read small batch") {
@@ -1435,6 +1461,35 @@ impl Worker {
             .capacity
             .get()
             .is_some_and(|capacity| capacity.compact(self.gate.active(), self.id));
+    }
+
+    /// How many small files to claim for one request.
+    fn claim_limit(&self) -> WorkSize {
+        let mut limit = if self.adaptive_batches() {
+            self.batch_budget.limit()
+        } else {
+            WorkSize::UNLIMITED
+        };
+        if self.sched.read_portion().is_some() {
+            limit.files = limit.files.min(self.batch_budget.portion);
+        }
+        limit
+    }
+
+    /// A read of `group` ended after so many files. Let any worker read the
+    /// rest, and tell the tuner about slow ones.
+    fn end_portion(&mut self, portion: Portion, group: &mut std::ops::Range<usize>, files: usize) {
+        let took = portion.since.elapsed();
+        self.batch_budget.note_read(files, took, portion.limit);
+        if took >= portion.limit {
+            self.sched
+                .note_slow_read(portion.since, portion.delivered, files);
+        }
+        let read = group.start + files;
+        if let Some(batch) = self.sharing.as_ref().filter(|_| read < group.end) {
+            self.sched.return_unread(batch, read..group.end);
+            group.end = read;
+        }
     }
 
     pub(super) fn adaptive_batches(&self) -> bool {
@@ -1479,11 +1534,7 @@ impl Worker {
         } else {
             usize::MAX
         };
-        let initial = if self.adaptive_batches() {
-            self.batch_budget.limit()
-        } else {
-            WorkSize::UNLIMITED
-        };
+        let initial = self.claim_limit();
         let mut groups = Vec::new();
         let mut start = 0;
         let mut bytes = 0u64;
@@ -1547,7 +1598,9 @@ impl Worker {
         // None means no destination result: an unissued group or a read
         // drained after another group's error is still safe to requeue.
         let mut results = (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
+        self.sharing = Some(shared.clone());
         let result = self.transfer_small_batches(&jobs, groups, &mut results);
+        self.sharing = None;
         let owned = self.sched.finish_fast_groups(&shared);
         // Fix the caller's ownership even on transport loss, before its retry
         // loop can requeue files that another worker has already taken.

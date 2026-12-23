@@ -3,7 +3,7 @@
 pub(crate) mod ahead;
 pub(crate) mod ordered;
 
-use self::ahead::{Contents, Directory, Found, Order, Reader, Reading, Wide};
+use self::ahead::{Contents, Directory, Found, Order, Reader, Reading, Selected, Wide};
 use crate::fsops::{
     join, require_source_leaf_identity, rooted_entry_in_directory, rooted_source_entry,
     SourceScanRoot,
@@ -135,6 +135,12 @@ enum ScanEvent {
 
 type ScanChunk = Vec<ScanEvent>;
 
+/// `Reading::selects` for an entry of a directory that is open.
+type SelectsListed<'a> = dyn Fn(&RootDirectoryEntry, &Entry) -> Selected + Sync + 'a;
+
+/// An entry, its metadata as it was seen, and what `SelectsListed` says of it.
+type Inspected = (Entry, RootMetadata, Selected);
+
 /// Whether `inspect_descriptor_entries` makes system calls for `entry`.
 fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool) -> bool {
     entry
@@ -146,7 +152,9 @@ fn inspection_takes_calls(entry: &RootDirectoryEntry, read_symlink_target: bool)
 /// `parent`. Entries carrying macOS `getattrlistbulk` metadata skip `fstatat`;
 /// symlinks still read and confirm their targets when `read_symlink_target` is
 /// set. Only batches with enough entries requiring syscalls enter the shared
-/// stat pool.
+/// stat pool. What `selects` says of an entry comes with it, except in a
+/// `parallel` batch that does not enter the pool: a walk with a limit may stop
+/// within that, so it asks as it comes to each entry.
 pub(crate) fn inspect_descriptor_entries(
     root: &Root,
     directory: &File,
@@ -154,45 +162,46 @@ pub(crate) fn inspect_descriptor_entries(
     entries: &[RootDirectoryEntry],
     parallel: bool,
     read_symlink_target: bool,
-) -> Vec<(PathBytes, Result<(Entry, RootMetadata)>)> {
-    let inspect = |entry: &RootDirectoryEntry| {
-        let relative = join(parent, &entry.name);
+    selects: Option<&SelectsListed<'_>>,
+) -> Vec<(PathBytes, Result<Inspected>)> {
+    let needs_syscall = parallel
+        && entries
+            .iter()
+            .filter(|entry| selects.is_some() || inspection_takes_calls(entry, read_symlink_target))
+            .take(DESCRIPTOR_STAT_PAR_MIN)
+            .count()
+            >= DESCRIPTOR_STAT_PAR_MIN;
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let start = || crate::resources::optional_pool("syq-scan-stat", DESCRIPTOR_STAT_THREADS);
+    let pool = needs_syscall.then(|| POOL.get_or_init(start).as_ref());
+    let pool = pool.flatten();
+    let selects = selects.filter(|_| pool.is_some() || !parallel);
+    let inspect = |listed: &RootDirectoryEntry| {
+        let name = &listed.name;
+        let relative = join(parent, name);
         let result = (|| {
-            let metadata = match entry.metadata() {
+            let metadata = match listed.metadata() {
                 Some(metadata) => metadata,
-                None => root.metadata_in_directory(directory, &entry.name)?,
+                None => root.metadata_in_directory(directory, name)?,
             };
             let entry = rooted_entry_in_directory(
                 root,
                 directory,
-                &entry.name,
+                name,
                 relative.clone(),
                 metadata,
                 read_symlink_target,
             )?;
-            Ok((entry, metadata))
+            let selected = selects.and_then(|selects| selects(listed, &entry));
+            Ok((entry, metadata, selected))
         })();
         (relative, result)
     };
-    let needs_syscall = parallel
-        && entries
-            .iter()
-            .filter(|entry| inspection_takes_calls(entry, read_symlink_target))
-            .take(DESCRIPTOR_STAT_PAR_MIN)
-            .count()
-            >= DESCRIPTOR_STAT_PAR_MIN;
-    if !needs_syscall {
-        return entries.iter().map(inspect).collect();
-    }
-    let chunk = entries.len().div_ceil(DESCRIPTOR_STAT_THREADS).max(1);
-    use rayon::prelude::*;
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    let Some(pool) = POOL
-        .get_or_init(|| crate::resources::optional_pool("syq-scan-stat", DESCRIPTOR_STAT_THREADS))
-        .as_ref()
-    else {
+    let Some(pool) = pool else {
         return entries.iter().map(inspect).collect();
     };
+    let chunk = entries.len().div_ceil(DESCRIPTOR_STAT_THREADS).max(1);
+    use rayon::prelude::*;
     pool.install(|| {
         entries
             .par_chunks(chunk)
@@ -344,14 +353,14 @@ impl Events {
         let mut left_out = left_out.into_iter().peekable();
         for found in entries.into_iter().flatten() {
             let path = match &found {
-                Ok((entry, _)) => &entry.path,
+                Ok((entry, ..)) => &entry.path,
                 Err((path, _)) => path,
             };
             while let Some(ignored) = left_out.next_if(|ignored| ignored < path) {
                 self.push(ScanEvent::Ignored(ignored))?;
             }
             self.push(match found {
-                Ok((entry, directory)) => {
+                Ok((entry, directory, _)) => {
                     directory.into_iter().for_each(&mut below);
                     ScanEvent::Entry(entry)
                 }
@@ -743,6 +752,7 @@ impl Scans {
             report_ignored,
             link_targets: true,
             depth: None,
+            selects: None,
             order: Order::Nested,
             hold: Some(source),
         };
@@ -1448,6 +1458,7 @@ mod tests {
                 report_ignored: true,
                 link_targets: true,
                 depth: None,
+                selects: None,
                 order: Order::Nested,
                 hold: None,
             },

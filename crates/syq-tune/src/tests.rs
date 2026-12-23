@@ -742,6 +742,24 @@ fn files_of_another_size_do_not_make_a_remembered_count_look_outdated() {
 }
 
 #[test]
+fn small_files_are_not_hopeless_because_large_ones_brought_more_bytes() {
+    let hint = history::Hint {
+        speed: Some(files_a_second(400., 2 << 20)),
+        ..taught(128)
+    };
+    let p = Policy::new(128, MIN, 256).remembering(&hint, 32);
+    for (files, hopeless) in [(101, false), (99, true)] {
+        let score = first_files::Delivered {
+            rate: files as f64 * (4096 + FILE_CREDIT) as f64,
+            seconds: 1.,
+            bytes: 4096 * files,
+            files,
+        };
+        assert_eq!(p.is_hopeless(&score), hopeless, "{files}");
+    }
+}
+
+#[test]
 fn a_score_comes_with_what_arrived_in_its_own_window() {
     struct Counters(Mutex<(u64, u64)>);
     impl Meter for Counters {
@@ -2190,4 +2208,244 @@ fn trace_records_congestion_rejection_reason_and_evidence() {
     assert_eq!(decision["data"]["congestion"]["rtt_us"], 60_000);
     assert_eq!(decision["data"]["baseline_congestion"]["rtt_us"], 20_000);
     assert_eq!(decision["data"]["requested"], 16);
+}
+
+#[test]
+fn first_files_score_a_count_once_they_tell_enough() {
+    let start = Instant::now();
+    let after = |seconds: f64| start + Duration::from_secs_f64(seconds);
+    let credit = FILE_CREDIT as f64;
+    // Files of 1,000 bytes. 10 were there before.
+    let delivered = |files: u64| (1000 * (files + 10), files + 10);
+    let rate = |files_per_second: f64| files_per_second * (1000.0 + credit);
+    let mut first = FirstFiles::new(start, delivered(0));
+    let never = |_: &_| false;
+    assert_eq!(first.work_left(), 0);
+    // A larger start can be judged by a file for each worker. A single burst
+    // is no score.
+    assert!(first.before_start(after(0.04), delivered(9), 4).is_none());
+    assert!(first.before_start(after(0.05), delivered(3), 4).is_none());
+    assert!(first.before_start(after(0.05), delivered(4), 4).is_some());
+    // Two files for each worker, and at least 32.
+    assert!(first
+        .score(after(0.04), delivered(999), 50, never)
+        .is_none());
+    assert!(first.score(after(0.5), delivered(31), 4, never).is_none());
+    assert!(first.score(after(0.5), delivered(99), 50, never).is_none());
+    let score = first.score(after(0.5), delivered(100), 50, never).unwrap();
+    assert!((score.rate - rate(200.0)).abs() < 1.0, "{score:?}");
+    assert_eq!((score.bytes, score.files), (100_000, 100));
+    // An average with a slower score before it counts for everything.
+    let average = score.at(rate(100.0));
+    assert!((average.speed().files - 100.0).abs() < 0.1, "{average:?}");
+    first.rated(50, &average);
+    assert!((first.work_left() as f64 - rate(50.0)).abs() < 2.0);
+    let score = average.at(rate(200.0));
+    first.rated(50, &score);
+    let half_a_second = rate(200.0) / 2.0;
+    assert!((first.work_left() as f64 - half_a_second).abs() < 2.0);
+
+    // Each worker took a quarter of a second for a file. A trial that is
+    // hopeless ends after three times as long, once it delivered something.
+    let hopeless = |score: &first_files::Delivered| score.rate < rate(140.0);
+    let trial = |first: &mut FirstFiles, at: f64, files: u64| {
+        first.score(after(at), delivered(100 + files), 100, hopeless)
+    };
+    assert!(trial(&mut first, 0.5 + 0.7, 90).is_none());
+    assert!(trial(&mut first, 0.5 + 0.8, 120).is_none());
+    assert!(trial(&mut first, 0.5 + 0.8, 7).is_none());
+    let score = trial(&mut first, 0.5 + 0.8, 100).unwrap();
+    assert!((score.rate - rate(125.0)).abs() < 1.0, "{score:?}");
+    // The next window starts there.
+    let next = first.so_far(after(1.8), delivered(250));
+    assert_eq!(next.files, 50);
+    assert!((next.seconds - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn first_files_have_to_show_a_clear_gain() {
+    for (gain, workers) in [(1.21, 64), (1.19, 16), (0.85, 16), (0.7, 8)] {
+        let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+        policy.first_files = true;
+        measure(&mut policy, 100.0);
+        assert_eq!(policy.active(), 32);
+        measure(&mut policy, 100.0 * gain);
+        assert_eq!(policy.active(), workers, "{gain}");
+    }
+    // An ordinary score that is a little better keeps the larger count.
+    let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+    measure(&mut policy, 100.0);
+    measure(&mut policy, 100.0);
+    assert_eq!(policy.active(), 32);
+}
+
+#[test]
+fn a_count_that_became_far_slower_in_a_copy_is_searched_again_and_dropped() {
+    let speed = |bytes, files| history::Speed { bytes, files };
+    let mut policy = Policy::new(128, 1, 256).with_transport(TransportProfile::Local);
+    policy.settle(speed(4e6, 1000.));
+    // It fell before, but not far enough.
+    policy.settle(speed(2e6, 500.));
+    // Not while a trial runs.
+    assert!(!policy.became_slow(&speed(0., 0.)));
+    policy.state = State::Hold;
+    // Other files change one of the two.
+    assert!(!policy.became_slow(&speed(1.1e6, 100.)));
+    assert!(!policy.became_slow(&speed(1e5, 260.)));
+    let slow = speed(0.9e6, 240.);
+    assert!(policy.became_slow(&slow));
+    policy.comparisons = 2;
+
+    // Storage that only paused is as fast as before.
+    let mut paused = policy.clone();
+    paused.search_again(true);
+    assert_eq!(paused.check_remembered(9., speed(3e6, 700.)), Some(9.));
+    assert_eq!(paused.n, 128);
+    // A search that was due anyway keeps the best speed in mind. After one
+    // for a slowdown, only a further one starts another.
+    for (slowdown, again) in [(false, true), (true, false)] {
+        let mut kept = policy.clone();
+        kept.search_again(slowdown);
+        kept.settle(speed(1.1e6, 300.));
+        kept.state = State::Hold;
+        assert_eq!(kept.became_slow(&slow), again);
+    }
+    // Two low scores drop the count.
+    policy.search_again(true);
+    for workers in [128, START_LOCAL] {
+        assert_eq!(policy.check_remembered(1., slow), None);
+        assert_eq!(policy.n, workers);
+    }
+    assert_eq!(policy.comparisons, 2);
+    // The usual count is no lower than this.
+    let mut usual = Policy::new(START_LOCAL, 1, 256);
+    usual.settle(speed(4e6, 1000.));
+    usual.state = State::Hold;
+    assert!(!usual.became_slow(&slow));
+}
+
+#[test]
+fn a_restored_start_is_a_trial_against_the_count_before() {
+    // If it fails, twice as many as before come next.
+    for (scores, counts) in [
+        (&[400.0][..], &[32][..]),
+        (&[110.0, 190.0], &[8, 16]),
+        (&[110.0, 110.0], &[8, 4]),
+        (&[110.0, 70.0, 90.0], &[8, 2, 4]),
+    ] {
+        let mut policy = Policy::new(16, 1, 256).with_transport(TransportProfile::Local);
+        policy.first_files = true;
+        policy.compare_with(4, 100.0);
+        for (&score, &workers) in scores.iter().zip(counts) {
+            measure(&mut policy, score);
+            assert_eq!(policy.active(), workers, "{scores:?}");
+        }
+    }
+}
+
+#[test]
+fn first_files_judge_large_steps() {
+    // The history was not sure, so ordinary steps would be small.
+    let mut policy = Policy::refine(24, 1, 256);
+    policy.score_first_files();
+    for (score, workers) in [(100.0, 48), (110.0, 24)] {
+        measure(&mut policy, score);
+        assert_eq!(policy.active(), workers);
+    }
+    // The step to the maximum can be too small to show a gain.
+    for (start, score, workers) in [
+        (219, 105.0, 256),
+        (219, 60.0, 219),
+        (136, 125.0, 256),
+        (136, 105.0, 136),
+    ] {
+        let mut policy = Policy::new(start, 1, 256);
+        policy.score_first_files();
+        measure(&mut policy, 100.0);
+        assert_eq!(policy.active(), 256);
+        measure(&mut policy, score);
+        assert_eq!(policy.settled(), workers);
+    }
+}
+
+#[test]
+fn the_first_search_ends_when_nothing_is_left_to_judge() {
+    // Slow reads that never deliver anything. It lists how long the driver
+    // waits each time, and can lose half of its workers.
+    struct Stuck {
+        gate: Arc<Gate>,
+        parallel: bool,
+        limited: bool,
+        since: Instant,
+        waits: Mutex<Vec<Duration>>,
+    }
+    impl WorkSource for Stuck {
+        fn tuning_work(&self, workers: usize, minimum_activity: u64, credit: u64) -> TuningWork {
+            TuningWork {
+                parallel: self.parallel,
+                ..Sched::default().tuning_work(workers, minimum_activity, credit)
+            }
+        }
+        fn work_left_for(&self, _: usize, _: u64, _: u64) -> bool {
+            self.parallel
+        }
+        fn wait_for_tuning(&self, timeout: Duration) {
+            let mut waits = self.waits.lock().unwrap();
+            waits.push(timeout);
+            if self.limited && waits.len() == 3 {
+                self.gate.limit_resources(2);
+            }
+        }
+        fn is_aborted(&self) -> bool {
+            false
+        }
+        fn finished(&self) -> bool {
+            self.waits.lock().unwrap().len() == 6
+        }
+        fn take_worker_count_request(&self) -> usize {
+            0
+        }
+        fn slow_reads(&self) -> Option<SlowReads> {
+            Some(SlowReads {
+                since: self.since,
+                delivered: (0, 0),
+                until: self.since,
+            })
+        }
+        fn needs_worker_capacity(&self) -> bool {
+            false
+        }
+        fn abort(&self) {}
+    }
+    struct Nothing;
+    impl Meter for Nothing {
+        fn bytes(&self) -> u64 {
+            0
+        }
+        fn files(&self) -> u64 {
+            0
+        }
+        fn set_active(&self, _: usize) {}
+    }
+    let usual = tuning_poll(SAMPLE);
+    let often = first_files::POLL;
+    for (parallel, limited, waits) in [
+        (true, false, [usual, often, often, often, often, often]),
+        (true, true, [usual, often, often, usual, usual, usual]),
+        (false, false, [usual; 6]),
+    ] {
+        let gate = Gate::new(4);
+        (0..4).for_each(|id| gate.mark_ready(id));
+        let source = Arc::new(Stuck {
+            gate: gate.clone(),
+            parallel,
+            limited,
+            since: Instant::now(),
+            waits: Mutex::default(),
+        });
+        let policy = Policy::new(4, 1, 16).with_transport(TransportProfile::Local);
+        let policy = run(policy, gate, source.clone(), Arc::new(Nothing), |_| {});
+        assert_eq!(*source.waits.lock().unwrap(), waits, "{parallel} {limited}");
+        assert_eq!(policy.first_files, parallel && !limited);
+    }
 }
