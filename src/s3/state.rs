@@ -425,6 +425,11 @@ impl PersistentState {
     }
     pub fn save<T: Serialize>(&self, value: &T) -> Result<()> {
         let tmp = self.temporary()?;
+        // It can hold a key. The mode alone does not keep it private on macOS,
+        // where a file also gets the permissions that its directory passes on.
+        #[cfg(target_os = "macos")]
+        let mut file = self.root.create_private_file(&tmp)?;
+        #[cfg(not(target_os = "macos"))]
         let mut file = self.root.create_file(&tmp, 0o600)?;
         // One write: serializing straight to the file costs a syscall per token.
         let mut text = serde_json::to_vec(value)?;
@@ -486,6 +491,24 @@ mod tests {
             }
         }
     }
+    /// Its directory passes on that everyone may read the files in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nobody_else_can_read_a_record() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let state = State::open_at(temp.path().join("s3"), b"download").unwrap();
+        let allowed = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(temp.path().join("s3"))
+            .status()
+            .unwrap();
+        assert!(allowed.success());
+        state.save(&serde_json::json!({"parts": {}})).unwrap();
+        let record = format!("{}.json", record_name(b"download"));
+        let record = File::open(temp.path().join("s3").join(record)).unwrap();
+        assert!(crate::inode_metadata::staging_acl_is_empty(&record).unwrap());
+    }
+
     #[test]
     fn unavailable_cache_does_not_require_persistence() {
         let temp = crate::test_support::tempdir().unwrap();

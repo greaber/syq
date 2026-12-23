@@ -20,7 +20,7 @@
 //! The records are a cache. Without them, or when they cannot be read or
 //! written, a copy asks about each object as it otherwise would.
 use super::client::{Metadata, Object, ObjectKind};
-use super::listing::engine::split::Expected;
+use super::listing::engine::{split::Expected, Entry};
 use super::state;
 use crate::hashing::HashAlgorithm;
 use crate::rooted::{RelativePath, Root, RootMetadata};
@@ -31,8 +31,8 @@ use std::{
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed},
-        Mutex,
+        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed},
+        Mutex, OnceLock,
     },
     time::{Instant, SystemTime},
 };
@@ -60,7 +60,7 @@ pub(super) const LARGE: u64 = 8 << 20;
 const MISSES: usize = 16;
 const MATCHED: usize = usize::MAX;
 /// Listed objects to keep for that at the most, which take up to 40 MB.
-const UNKNOWN: usize = 900_000;
+pub(super) const UNKNOWN: usize = 900_000;
 /// Prefixes to note the places of the objects under, at the most.
 const PLACES: usize = 16;
 const MAGIC: &[u8; 16] = b"syq s3 seen v4\n\0";
@@ -177,7 +177,7 @@ impl Record {
         }
     }
     /// Whether a listed object is still the one recorded.
-    fn shows(&self, entry: &super::listing::engine::Entry) -> bool {
+    fn shows(&self, entry: &Entry) -> bool {
         let (Some(etag), Some((modified, _))) = (&entry.etag, entry.last_modified) else {
             return false;
         };
@@ -419,6 +419,7 @@ pub(super) struct Seen {
     places: Vec<Expected>,
     /// And where this copy's found them, if that is of use.
     found: Mutex<Vec<(String, Option<Expected>)>>,
+    likely: OnceLock<Expected>,
     /// What listings have shown of the object of each record: nothing,
     /// [`SAME`] or [`CHANGED`].
     current: Box<[AtomicU8]>,
@@ -427,10 +428,13 @@ pub(super) struct Seen {
     /// comparing them is remembered for that very file: the stored times stay
     /// unknown, and another copy can have other files of the same times.
     unknown: Mutex<HashMap<KeyId, Shown>>,
-    compares: AtomicBool,
+    /// Those smaller than this.
+    compares: AtomicU64,
     /// Files that did not have the contents of their objects, up to [`MISSES`],
     /// or [`MATCHED`] once one had.
     misses: AtomicUsize,
+    /// How many objects listings have shown since then.
+    shown: AtomicUsize,
     /// When this copy began to look at objects, at the latest, and what the
     /// clock said, in seconds.
     opened: (Instant, i64),
@@ -453,7 +457,9 @@ impl Shown {
         modified: 0,
         size: u32::MAX,
     };
-    pub fn new(size: u64, etag: &str, modified: i64) -> Option<Self> {
+    pub fn new(entry: &Entry) -> Option<Self> {
+        let (size, etag) = (entry.size, entry.etag.as_deref()?);
+        let (modified, _) = entry.last_modified?;
         (!etag.trim_matches('"').is_empty()).then_some(Self {
             tag: tag(size, etag),
             // No service omits the time; without it there is nothing to compare.
@@ -470,6 +476,11 @@ impl Shown {
         use md5::Digest as _;
         let md5 = u128::from_be_bytes(md5::Md5::digest(contents).into());
         self.tag == tag(contents.len() as u64, &format!("{md5:032x}"))
+    }
+    /// Whether another object of the same service has the same contents, and
+    /// was there before this one was written.
+    pub fn copies(&self, source: &Self) -> bool {
+        self.tag == source.tag && i64::from(self.modified) > i64::from(source.modified) + SKEW
     }
 }
 impl Seen {
@@ -509,10 +520,12 @@ impl Seen {
             start,
             places,
             found: Mutex::default(),
+            likely: OnceLock::new(),
             learned: Mutex::default(),
             unknown: Mutex::default(),
-            compares: AtomicBool::new(false),
+            compares: AtomicU64::new(0),
             misses: AtomicUsize::new(0),
+            shown: AtomicUsize::new(0),
             opened: (
                 Instant::now(),
                 time::OffsetDateTime::now_utc().unix_timestamp(),
@@ -549,11 +562,30 @@ impl Seen {
     }
     /// Where the last listing found the objects under `prefix`.
     pub fn expected(&self, prefix: &str) -> Option<Expected> {
-        let mut places = self.places.iter();
+        let mut places = self.places.iter().chain(self.likely.get());
         places.find(|place| place.prefix() == prefix).cloned()
+    }
+    pub fn knows_places(&self) -> bool {
+        !self.places.is_empty()
+    }
+    /// Expect the objects under `prefix` where the copies of those would be that
+    /// `other` is told of right now, if the first `keys` there are in such a
+    /// place. Returns whether they are.
+    pub fn expect_copies(&self, prefix: &str, other: &Self, keys: &[String]) -> bool {
+        let place = other.likely.get().map(|place| place.moved(prefix));
+        let place = place.filter(|place| place.hold(keys));
+        place.map(|place| self.expect(place)).is_some()
+    }
+    /// Expect objects at `place`, if no listing found any yet.
+    pub fn expect(&self, place: Expected) {
+        let _ = self.likely.set(place);
     }
     /// Note where a listing found the objects under `prefix`.
     pub fn found(&self, prefix: &str, places: Option<Expected>) {
+        // A copy between buckets also lists both sooner if it knows that there
+        // is something.
+        let all = self.compares.load(Relaxed) == u64::MAX && self.shown() >= FEW;
+        let places = places.or_else(|| all.then(|| Expected::somewhere(prefix, self.shown())));
         let mut found = self.found.lock().unwrap();
         found.retain(|(listed, _)| listed != prefix);
         found.push((prefix.to_owned(), places));
@@ -633,7 +665,7 @@ impl Seen {
     }
     /// Note what a listing shows. Returns whether the object is still the
     /// one last seen at its key.
-    pub fn listed(&self, entry: &super::listing::engine::Entry) -> bool {
+    pub fn listed(&self, entry: &Entry) -> bool {
         let id = key_id(&entry.key);
         let known = self.find_id(id);
         let same = known.is_some_and(|index| Record::decode(self.at(index)).shows(entry));
@@ -645,11 +677,10 @@ impl Seen {
             // What is remembered to be a symlink is no copy of a file.
             let kind = known.map(|index| Record::decode(self.at(index)).kind);
             let link = same && kind == Some(ObjectKind::Symlink);
-            let shown = || {
-                let etag = entry.etag.as_deref().filter(|etag| can_be_md5(etag))?;
-                Shown::new(entry.size, etag, entry.last_modified?.0)
-            };
-            let listed = (entry.size <= COMPARED && !link).then(shown).flatten();
+            let limit = self.compares.load(Relaxed);
+            // Only an ETag that can be an MD5 says something about a file.
+            let tells = limit == u64::MAX || entry.etag.as_deref().is_some_and(can_be_md5);
+            let listed = Shown::new(entry).filter(|_| entry.size < limit && tells && !link);
             let listed = listed.unwrap_or(Shown::UNSURE);
             let mut unknown = self.unknown.lock().unwrap();
             // Here too, two pages that differ say nothing, whichever is first.
@@ -657,18 +688,29 @@ impl Seen {
                 if listed != *before {
                     *before = Shown::UNSURE;
                 }
-            } else if unknown.len() < UNKNOWN {
-                unknown.insert(id, listed);
+            } else {
+                self.shown.fetch_add(1, Relaxed);
+                if unknown.len() < UNKNOWN {
+                    unknown.insert(id, listed);
+                }
             }
         }
         same
     }
+    /// Keep what listings show of all objects, to compare with other objects.
+    pub fn compare_all(&self) {
+        self.compares.store(u64::MAX, Relaxed);
+    }
+    /// How many objects listings have shown, if they are to be compared.
+    pub fn shown(&self) -> usize {
+        self.shown.load(Relaxed)
+    }
     /// Keep what listings show of small objects that are not remembered.
     pub fn compare(&self) {
-        self.compares.store(true, Relaxed);
+        self.compares.store(COMPARED + 1, Relaxed);
     }
     pub fn compares(&self) -> bool {
-        self.compares.load(Relaxed)
+        self.compares.load(Relaxed) > 0
     }
     pub fn unknown(&self, key: &str) -> Option<Shown> {
         if !self.compares() || self.misses.load(Relaxed) == MISSES {
@@ -697,6 +739,7 @@ impl Seen {
     }
     pub fn forget_unknown(&self) {
         self.unknown.lock().unwrap().clear();
+        self.shown.store(0, Relaxed);
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {
@@ -838,7 +881,6 @@ impl Seen {
 
 #[cfg(test)]
 mod tests {
-    use super::super::listing::engine::Entry;
     use super::*;
 
     const NOW: i64 = 1_790_000_000;
@@ -1040,6 +1082,33 @@ mod tests {
             }
             assert_eq!(seen.unknown("k").is_some(), matches);
         }
+    }
+
+    #[test]
+    fn a_later_object_of_the_same_size_and_etag_is_a_copy() {
+        let shown = |size, etag: &str, modified| {
+            Shown::new(&Entry {
+                key: "k".into(),
+                size,
+                last_modified: Some((modified, 0)),
+                etag: Some(etag.into()),
+                storage_class: None,
+            })
+        };
+        let source = shown(5 << 30, "\"abc-2\"", NOW).unwrap();
+        let copies = |copy: Option<Shown>| copy.unwrap().copies(&source);
+        assert!(copies(shown(5 << 30, "abc-2", NOW + 10)));
+        assert!(!copies(shown(5 << 30, "abc-3", NOW + 10)));
+        assert!(!copies(shown(6 << 30, "abc-2", NOW + 10)));
+        // Nor one that could be older, by what two servers' clocks may differ.
+        assert!(!copies(shown(5 << 30, "abc-2", NOW + SKEW)));
+        assert_eq!(shown(1, "\"\"", NOW), None);
+        assert!(shown(4, "8d777f385d3dfec8815d20f7496026dc", NOW)
+            .unwrap()
+            .has(b"data"));
+        assert!(!shown(4, "8d777f385d3dfec8815d20f7496026dc", NOW)
+            .unwrap()
+            .has(b"date"));
     }
 
     #[test]

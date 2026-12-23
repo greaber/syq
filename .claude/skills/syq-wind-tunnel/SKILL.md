@@ -23,6 +23,7 @@ leaves less out.
 
 ```sh
 scripts/wind-tunnel.py compare                 # this checkout against where its branch started
+scripts/wind-tunnel.py compare --no-sweep      # compare builds directly without fixed worker counts
 scripts/wind-tunnel.py compare origin/topic --html target/report.html
 scripts/wind-tunnel.py search                  # hunt for the worst regressions
 scripts/wind-tunnel.py real --only crowded far # repeat situations in real time
@@ -58,9 +59,11 @@ fetch them. It runs on x86-64 Linux without root, at idle priority.
 
 ## Working on the tuner
 
-1. Run `compare` on the branch as it is. Results are kept in
-   `target/wind-tunnel/results`, so later runs only repeat the build that
-   changed. Delete that directory to run everything again.
+1. Run `compare` on the branch as it is (or `compare --no-sweep` while iterating
+   to skip the fixed-count sweep). Builds, simulator outputs, and copy results
+   are shared across checkouts in `~/.cache/syq/wind-tunnel` (override with
+   `SYQ_WIND_TUNNEL_CACHE`), so later runs only repeat what changed. Delete its
+   `results` directory to run everything again.
 2. After each change run `compare`, and `search` before calling it done.
    `search` first has the simulator try a thousand situations. The real
    program then runs the worst of each kind, and some in which the simulator

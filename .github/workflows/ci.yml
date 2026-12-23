@@ -67,8 +67,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-jq-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -76,6 +77,12 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github jq python
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       - name: Classify changed paths
         id: changes
         env:
@@ -122,13 +129,14 @@ jobs:
           needs.scope.outputs.mapping_docs == 'true'
         with:
           persist-credentials: false
-      - name: Cache pinned development tools
+      - name: Restore pinned development tools
+        id: tools-cache
         if: >-
           needs.scope.outputs.native == 'true' ||
           needs.scope.outputs.tooling == 'true' ||
           needs.scope.outputs.shellcheck == 'true' ||
           needs.scope.outputs.mapping_docs == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-shellcheck-jq-python-nextest${{ needs.scope.outputs.tooling == 'true' && '-node' || '' }}-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -146,6 +154,15 @@ jobs:
           if [[ "${{ needs.scope.outputs.tooling }}" == true ]]; then
             scripts/setup.sh github node
           fi
+      - name: Save pinned development tools
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          steps.tools.outcome == 'success' &&
+          steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       # Cargo caches hold one entry per toolchain and dependency set. Only
       # master saves them, so task branches neither fill the repository's
       # cache budget nor replace master's entries.
@@ -159,9 +176,22 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-ci-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-ci-rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-ci-rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-ci-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      # Keep test-cargo-package.py's compiled dependencies separate from the
+      # main rust cache so ordinary rust/repository-checks/focused-check runs
+      # stay lean while package and nightly runs avoid cold compiles.
+      - name: Restore package-identity Cargo cache
+        id: package-identity-cache
+        if: needs.scope.outputs.all_tooling == 'true' || contains(format(' {0} ', needs.scope.outputs.tooling_checks), ' package ')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/package-identity
+          key: cargo-ci-package-identity-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-ci-package-identity-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Install Rust check components
         id: rust-components
         if: needs.scope.outputs.native == 'true'
@@ -196,14 +226,11 @@ jobs:
           if [[ "$FULL_SUITE" == true || " ${integration_targets[*]} " == *" all "* ]]; then
             cargo nextest run --locked --all-targets
           else
-            status=0
-            cargo nextest run --locked --workspace --lib || status=$?
-            targets=(--bin syq)
+            targets=(--workspace --lib --bin syq)
             for target in "${integration_targets[@]}"; do
               targets+=(--test "$target")
             done
-            cargo nextest run --locked "${targets[@]}" || status=$?
-            exit "$status"
+            cargo nextest run --locked "${targets[@]}"
           fi
       - name: Test executable mapping documentation
         if: >-
@@ -219,6 +246,7 @@ jobs:
           needs.scope.outputs.all_tooling != 'true'
         run: scripts/run-tooling-tests.py --quick
       - name: Test every repository tooling script
+        id: all-tooling
         if: >-
           (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
           needs.scope.outputs.all_tooling == 'true'
@@ -227,6 +255,7 @@ jobs:
           SYQ_RELEASE_TOOLS_SYQ: ${{ github.workspace }}/target/package-identity/debug/syq
         run: scripts/run-tooling-tests.py
       - name: Test the selected repository tooling groups
+        id: selected-tooling
         if: >-
           (success() || !cancelled() && github.ref == 'refs/heads/master') && steps.tools.outcome == 'success' &&
           needs.scope.outputs.all_tooling != 'true' &&
@@ -278,11 +307,34 @@ jobs:
           test "$("$RUNNER_TEMP/$directory/cargo-deny" --version)" = \
             "cargo-deny $CARGO_DENY_VERSION"
           "$RUNNER_TEMP/$directory/cargo-deny" --locked check
+      # Save test-cargo-package.py's compiled external dependencies before
+      # pruning target/package-identity out of the main rust cache below.
+      - name: Prune package-identity Cargo cache
+        id: prune-package-identity-cache
+        if: >-
+          !cancelled() &&
+          github.ref == 'refs/heads/master' &&
+          (needs.scope.outputs.all_tooling == 'true' ||
+           contains(format(' {0} ', needs.scope.outputs.tooling_checks), ' package ')) &&
+          (steps.all-tooling.outcome == 'success' ||
+           steps.selected-tooling.outcome == 'success') &&
+          steps.package-identity-cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --workspace --target-dir target/package-identity
+      - name: Save package-identity Cargo cache
+        if: >-
+          !cancelled() &&
+          steps.prune-package-identity-cache.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/package-identity
+          key: ${{ steps.package-identity-cache.outputs.cache-primary-key }}
       # Full-suite runs on master (nightly and manual) save the entry, so it
-      # holds every target's dependencies. It is saved once the lint has shown
+      # holds every target's compiled external dependencies without workspace
+      # binaries or scratch directories. It is saved once the lint has shown
       # that everything compiles and the native tests have run, even if a test or
       # a later check failed: a saved entry is never replaced.
-      - name: Save Cargo dependencies and build output
+      - name: Prune Cargo build output before caching
+        id: prune-cargo-cache
         if: >-
           !cancelled() &&
           github.ref == 'refs/heads/master' &&
@@ -290,6 +342,15 @@ jobs:
           steps.lint.outcome == 'success' &&
           (steps.native-tests.outcome == 'success' || steps.native-tests.outcome == 'failure') &&
           steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf -- target/package-identity target/python-cache target/sdk-python-dist \
+            target/sdk-python-from-sdist target/sdk-python-dev-requirements.txt \
+            target/maturin target/wheels target/wind-tunnel target/doc target/package
+          cargo clean --locked --workspace
+      - name: Save Cargo dependencies and build output
+        if: >-
+          !cancelled() &&
+          steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -319,8 +380,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -328,6 +390,12 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github python
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       # Uncached: the compile finishes behind the rust job anyway, and the
       # repository's cache budget is full. Exit 1 is a lint failure and fails
       # the job. Exit 2 means the lint could not run (toolchain or crate
@@ -366,18 +434,30 @@ jobs:
         if: needs.scope.outputs.python_sdk == 'true'
         with:
           persist-credentials: false
-      - name: Cache pinned development tools
+      - name: Restore pinned development tools
+        id: tools-cache
         if: needs.scope.outputs.python_sdk == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-uv-python-jq-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
       - name: Install pinned development tools
+        id: tools
         if: needs.scope.outputs.python_sdk == 'true'
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: >-
           scripts/setup.sh github uv python jq
+      - name: Save pinned development tools
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          steps.tools.outcome == 'success' &&
+          steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
+      # Shared with other ubuntu-26.04 non-test `--bin syq` jobs (rsync-compat).
       - name: Restore Cargo dependencies and build output
         id: cargo-cache
         if: needs.scope.outputs.python_sdk == 'true'
@@ -388,8 +468,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-ci-sdks-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-linux-bin-v3-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-linux-bin-v3-ubuntu-26.04-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-ci-sdks-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Require the matching Python SDK for the latest syq release
         if: needs.scope.outputs.python_sdk == 'true'
@@ -409,9 +490,6 @@ jobs:
             echo "Python SDK $python_version pins syq $pinned_version; versions must match" >&2
             exit 1
           }
-      - name: Build the candidate syq executable
-        if: needs.scope.outputs.python_sdk == 'true'
-        run: cargo build --locked --bin syq
       - name: Test and package Python SDK
         if: needs.scope.outputs.python_sdk == 'true'
         env:
@@ -424,13 +502,17 @@ jobs:
           export SYQ_CANDIDATE_VERSION
           tests/tooling/test-python-sdk-release-tools.py
           uv sync --project sdk/python --frozen --no-install-project
-          export SOURCE_DATE_EPOCH RUSTUP_TOOLCHAIN
+          export RUSTUP_TOOLCHAIN
           RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          # Keep SOURCE_DATE_EPOCH unexported so Cargo/cc-rs does not rebuild C
+          # dependencies on every commit; pass it only to sdist normalization.
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")
           output=target/sdk-python-dist
-          # Restored Cargo caches can contain distributions from an older SDK.
+          # Restored Cargo caches can contain distributions or a binary from an older commit.
           rm -rf -- "$output"
+          rm -f -- "$SYQ_CANDIDATE_EXECUTABLE"
           MATURIN_PEP517_ARGS="--profile dev" uv run --project sdk/python --no-sync python -m build sdk/python --sdist --wheel --outdir "$output"
+          test -x "$SYQ_CANDIDATE_EXECUTABLE"
           python scripts/normalize-python-sdist.py \
             --epoch "$SOURCE_DATE_EPOCH" "$output"/*.tar.gz
           set -- target/sdk-python-dist/syq-*-py3-none-*.whl
@@ -452,8 +534,7 @@ jobs:
           # Rebuild syq from the archive, reusing only its compiled dependencies.
           # Archive mtimes can repeat across commits, so discard the artifacts of
           # every workspace package first.
-          cargo clean --package syq --package syq-expr --package syq-proto \
-            --package syq-rooted --package syq-tune --target-dir "$GITHUB_WORKSPACE/target"
+          cargo clean --locked --workspace --target-dir "$GITHUB_WORKSPACE/target"
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             MATURIN_PEP517_ARGS="--profile dev" uv build --wheel \
             target/sdk-python-dist/*.tar.gz --out-dir target/sdk-python-from-sdist
@@ -462,11 +543,18 @@ jobs:
           env -u PYTHONPATH uv run --isolated --python "$UV_PYTHON" \
             --with "$1" \
             python scripts/check-python-wheel.py --version "$SYQ_CANDIDATE_VERSION"
-      - name: Save Cargo dependencies and build output
+      - name: Prune Cargo build output before caching
+        id: prune-cargo-cache
         if: >-
           github.ref == 'refs/heads/master' &&
           needs.scope.outputs.python_sdk == 'true' &&
           steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf -- target/sdk-python-dist target/sdk-python-from-sdist \
+            target/sdk-python-dev-requirements.txt target/maturin target/wheels
+          cargo clean --locked --workspace
+      - name: Save Cargo dependencies and build output
+        if: steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -510,8 +598,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-ci-linux-arm64-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-ci-linux-arm64-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-ci-linux-arm64-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-ci-linux-arm64-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - if: needs.scope.outputs.linux_arm64 == 'true'
         run: cargo check --locked --all-targets
@@ -535,11 +624,15 @@ jobs:
               case "$location" in "$SYQ_TOOLS_DIR"/*) ;; *) exit 1 ;; esac
               case "$actual" in *"$version"*) ;; *) exit 1 ;; esac
             done
-      - name: Save Cargo dependencies and build output
+      - name: Prune Cargo build output before caching
+        id: prune-cargo-cache
         if: >-
           github.ref == 'refs/heads/master' &&
           needs.scope.outputs.linux_arm64 == 'true' &&
           steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --workspace
+      - name: Save Cargo dependencies and build output
+        if: steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -581,8 +674,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-ci-macos_intel-fast-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-ci-macos_intel-fast-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-ci-macos_intel-fast-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-ci-macos_intel-fast-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - run: cargo check --locked --all-targets
       - name: Install the pinned test runner
@@ -591,10 +685,14 @@ jobs:
         run: scripts/setup.sh github cargo-nextest
       - name: Exercise the Intel standalone-update artifact selection
         run: cargo nextest run --locked --test update
-      - name: Save Cargo dependencies and build output
+      - name: Prune Cargo build output before caching
+        id: prune-cargo-cache
         if: >-
           github.ref == 'refs/heads/master' &&
           steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean --locked --workspace
+      - name: Save Cargo dependencies and build output
+        if: steps.prune-cargo-cache.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -637,177 +735,18 @@ jobs:
   # rust job does not have. They run in full nightly and manual suites, and
   # when selected on a task branch; the full-suite ci.yml run that certifies a
   # release includes them.
-  object-storage:
-    concurrency:
-      group: ${{ github.workflow }}-object-storage-${{ needs.scope.outputs.suite_selection == 'true' && github.ref || github.run_id }}
-      cancel-in-progress: ${{ needs.scope.outputs.suite_selection == 'true' }}
+  real-ssh-and-s3:
     needs: scope
     if: >-
       needs.scope.result == 'success' &&
-      needs.scope.outputs.s3 == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/syq-tools
-          key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
-      - name: Install pinned development tools
-        env:
-          SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
-        run: scripts/setup.sh github python
-      - name: Restore Cargo dependencies and build output
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: cargo-ci-object-storage-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-ci-object-storage-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Test against a disposable S3 server
-        run: scripts/test-s3.py
-      - name: Test the S3 suite runner and benchmark command policy
-        if: ${{ !cancelled() }}
-        run: |
-          python3 tests/object-storage/test-runner.py
-          python3 tests/object-storage/test_benchmark.py
-      - name: Save Cargo dependencies and build output
-        if: >-
-          github.ref == 'refs/heads/master' &&
-          steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
-  # The lab image is built once and shared by the parallel real-SSH jobs.
-  # Only its dependency stage is cached; it changes with the lock file.
-  # Master saves it.
-  real-ssh-lab:
-    needs: scope
-    if: >-
-      needs.scope.result == 'success' &&
-      needs.scope.outputs.real_ssh_matrix != '[]'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Key the cache by the dependency stage (the Dockerfile up to its second
-      # FROM) and the files it copies, so edits to later stages keep it.
-      - name: Key the lab's dependency build
-        id: dependency-key
-        shell: bash
-        run: |
-          set -euo pipefail
-          digest=$({
-            awk '/^FROM /{stage++} stage <= 1' tests/real-ssh/Dockerfile
-            cat Cargo.toml crates/*/Cargo.toml Cargo.lock build.rs
-          } | sha256sum)
-          echo "key=real-ssh-dependencies-$RUNNER_OS-$RUNNER_ARCH-${digest%% *}" >> "$GITHUB_OUTPUT"
-      - name: Restore the lab's dependency build
-        id: dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/real-ssh-dependencies
-          key: ${{ steps.dependency-key.outputs.key }}
-      - name: Build the lab image
-        env:
-          CACHE: ${{ runner.temp }}/real-ssh-dependencies
-          CACHED: ${{ steps.dependencies.outputs.cache-hit }}
-          IMAGE: ${{ runner.temp }}/real-ssh-lab.tar
-        run: |
-          docker buildx create --use --driver docker-container
-          if [ "$CACHED" != true ]; then
-            docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
-              --target dependencies --cache-to "type=local,dest=$CACHE,mode=max" .
-          fi
-          docker buildx build --progress plain --file tests/real-ssh/Dockerfile \
-            --cache-from "type=local,src=$CACHE" --tag syq-real-ssh-lab \
-            --output "type=docker,dest=$IMAGE" .
-      - name: Save the lab's dependency build
-        if: github.ref == 'refs/heads/master' && steps.dependencies.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/real-ssh-dependencies
-          key: ${{ steps.dependencies.outputs.cache-primary-key }}
-      # The image layers are already compressed. Keep the image long enough
-      # to rerun a failed suite a few days later.
-      - name: Share the lab image
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: real-ssh-lab
-          path: ${{ runner.temp }}/real-ssh-lab.tar
-          compression-level: 0
-          retention-days: 7
-          if-no-files-found: error
-
-  # The core suite also runs the storage and metadata checks.
-  # scripts/ci-scope.py defines the matrix, including the cases the one-session
-  # profile skips.
-  real-ssh:
-    concurrency:
-      group: ${{ github.workflow }}-real-ssh-${{ matrix.suite }}-${{ matrix.profile }}-${{ needs.scope.outputs.suite_selection == 'true' && github.ref || github.run_id }}
-      cancel-in-progress: ${{ needs.scope.outputs.suite_selection == 'true' }}
-    needs: [scope, real-ssh-lab]
-    if: >-
-      needs.scope.result == 'success' &&
-      needs.scope.outputs.real_ssh_matrix != '[]'
-    name: real-ssh (${{ matrix.suite }}, ${{ matrix.profile }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.scope.outputs.real_ssh_matrix) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/syq-tools
-          key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-python-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
-      - name: Install pinned development tools
-        env:
-          SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
-        run: scripts/setup.sh github python
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: real-ssh-lab
-          path: ${{ runner.temp }}
-      - name: Load the lab image
-        run: docker load --input "$RUNNER_TEMP/real-ssh-lab.tar"
-      - name: Run the suite through real OpenSSH
-        env:
-          PROFILE: ${{ matrix.profile }}
-          SKIP: ${{ matrix.skip }}
-          SUITE: ${{ matrix.suite }}
-        run: >-
-          scripts/test-real-ssh.py --image syq-real-ssh-lab --profile "$PROFILE" --suite "$SUITE"
-          ${SKIP:+--skip-cases-from "$SKIP"}
-      - name: Keep real-SSH diagnostics
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: real-ssh-diagnostics-${{ matrix.suite }}-${{ matrix.profile }}
-          path: target/real-ssh.*/compose.log
-          if-no-files-found: ignore
-          retention-days: 14
+      (needs.scope.outputs.s3 == 'true' || needs.scope.outputs.real_ssh_matrix != '[]')
+    uses: ./.github/workflows/real-ssh-and-s3.yml
+    with:
+      s3: ${{ needs.scope.outputs.s3 == 'true' }}
+      real_ssh_matrix: ${{ needs.scope.outputs.real_ssh_matrix }}
+      # Keep the image long enough to rerun a failed suite a few days later.
+      image_retention_days: 7
+      replace_earlier: ${{ needs.scope.outputs.suite_selection == 'true' }}
 
   repository-checks:
     concurrency:
@@ -823,8 +762,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Cache pinned development tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore pinned development tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/syq-tools
           key: pinned-tools-${{ runner.os }}-${{ runner.arch }}-repository-checks-${{ hashFiles('scripts/setup.lock', 'scripts/setup.sh') }}
@@ -832,6 +772,12 @@ jobs:
         env:
           SYQ_TOOLS_DIR: ${{ runner.temp }}/syq-tools
         run: scripts/setup.sh github python node mdbook cargo-nextest
+      - name: Save pinned development tools
+        if: github.ref == 'refs/heads/master' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/syq-tools
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
       # These test builds match the rust job's, so reuse its entry.
       - name: Restore Cargo dependencies and build output
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -841,19 +787,22 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-ci-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-ci-rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-ci-rust-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
             cargo-ci-rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       # One build serves the ignored tests, the fixture check and the
-      # compatibility check. A plain `cargo build` resolves dependency features
-      # without dev-dependencies, so it would compile every dependency again.
+      # compatibility check without compiling the large integration test
+      # binaries (`local`, `s3`, `update`, ...). `--test temp_paths` builds
+      # `target/debug/syq` with the rust job's dev-dependency feature
+      # unification so the restored cache hits directly.
       - name: Build test binaries and the candidate syq
         id: build-tests
-        run: cargo test --locked --all-targets --no-run
+        run: cargo test --locked --workspace --lib --bin syq --test temp_paths --no-run
       # The ignored Linux tests are timing and simulation reports.
       - name: Run ignored Linux tests
         if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
-        run: cargo nextest run --locked --all-targets --run-ignored only
+        run: cargo nextest run --locked --workspace --lib --bin syq --run-ignored only
       - name: Check that automation fixtures match real output
         if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
         run: python3 scripts/regen-automation-fixtures.py --check --no-build

@@ -38,6 +38,12 @@ In particular:
 - **A directory becomes a symlink during copying.** Syq either continues
   through the directory it already opened or refuses to traverse the link. It
   does not write into the link's target.
+- **A new destination is swapped.** When a local copy, one over your own SSH
+  login, or a download from S3 creates the directory that `--into` names, it
+  checks who owns the one it then opens. If that is another account, the copy
+  stops. On a network drive syq knows only the owner that the drive shows, and
+  goes on if that does not settle it. Once open, that directory gets the whole
+  copy, whatever happens to its name.
 - **An entry changes during removal.** If a file selected for removal becomes
   a symlink, removing it leaves the link's target alone. If it becomes a
   directory, syq does not delete that directory's contents.
@@ -121,8 +127,10 @@ instead of publishing it.
 entries in a directory can swap in a new entry between syq's check and its
 removal, so syq removes the new entry instead, and publishing a copied file
 can replace another writer's new file. Syq never follows a swapped-in symlink,
-but a concurrent writer's changes can be lost. If they matter, copy into a
-destination other processes cannot modify.
+but a concurrent writer's changes can be lost. A directory inside the
+destination that is swapped for another one can receive what is copied there
+afterwards. If this matters, copy into a destination other processes cannot
+modify.
 
 **Named pipes.** Swapping an input file for a named pipe just before syq opens
 it can discard data the pipe's writer sends. Keep pipes used by sensitive
@@ -152,6 +160,13 @@ For TCP and UDP, a server lists addresses to connect to, and syq also tries the
 server's SSH address. Syq doesn't look up names a server lists, and doesn't
 connect to loopback, link-local, or multicast addresses it lists, except
 loopback when the server's SSH address is your own machine.
+
+When a copy between machines compares a file with the one it would replace,
+the source can receive hashes of the existing file's blocks. They don't contain
+the file's contents, but let the source check whether a block matches contents
+it knows or guesses, even if it doesn't know the rest of the file. In a
+download, the source is the server; in an upload, it is your own machine; and
+in a copy between two servers, it is the source server.
 
 ## Downloaded executables
 
@@ -339,8 +354,8 @@ HostA can:
 - Overwrite files where the signed copy permits overwriting.
 - Omit a source file and, if pruning is authorized, cause its destination copy
   to be deleted.
-- Inspect destination entries, as copy planning requires, and use up the
-  allowed space.
+- Inspect destination entries and get hashes of the files there, as planning
+  and comparing require, and use up the allowed space.
 - Ignore `--where` and `--copy-if`; hostB enforces only the destination, the
   write and deletion permissions, and the limits.
 - Stop the transfer or withhold hostB's reports, which fails the copy.

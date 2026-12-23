@@ -124,7 +124,7 @@ impl<T> Apart<T> {
     pub fn new(most: usize, now: Instant) -> Self {
         Self {
             line: VecDeque::new(),
-            limit: Pressure::new(most, START, now),
+            limit: Pressure::new(most, START, false, now),
             in_flight: 0,
             vacant: false,
             next: Share::default(),
@@ -147,12 +147,12 @@ impl<T> Apart<T> {
         (self.first, self.these, self.next) = Default::default();
         (self.more, self.accepts, self.vacant) = (false, false, false);
         self.row = 0;
-        self.limit = Pressure::new(most, START, now);
+        self.limit = Pressure::new(most, START, false, now);
         self.round += 1;
     }
     /// Find the limit anew, from `limit` on.
     fn reopen(&mut self, limit: usize, now: Instant) {
-        self.limit = Pressure::new(self.limit.goal(), limit, now);
+        self.limit = Pressure::new(self.limit.goal(), limit, false, now);
         self.round += 1;
     }
     /// A request sent for the first time was refused or not.
@@ -468,6 +468,25 @@ mod tests {
             assert_eq!(apart.limit.limit(), 100);
             round(&mut apart, 100, &mut now);
         }
+    }
+
+    /// The service may refuse all of these for a while, and no others. As it is
+    /// not out, they do not come back as fast as all requests of a copy.
+    #[test]
+    fn their_limit_doubles_only_to_half_of_what_was_refused_at_once() {
+        let mut now = Instant::now();
+        let mut apart = waiting(10_000, now);
+        for _ in 0..5 {
+            assert!(round(&mut apart, 0, &mut now) > 0);
+            now += Duration::from_secs(1);
+        }
+        let sizes = [(); 12].map(|()| {
+            round(&mut apart, usize::MAX, &mut now);
+            apart.limit.limit()
+        });
+        // It doubles once they need no pause, up to half of those that went
+        // together at first.
+        assert_eq!(sizes, [1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 32, 36]);
     }
 
     #[test]

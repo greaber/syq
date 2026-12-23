@@ -5544,6 +5544,383 @@ fn dry_run_hash_errors_drain_both_endpoints_without_writes() {
     }
 }
 
+/// Once either connection is lost, the source can still owe replies to
+/// earlier requests, so it is asked nothing more: kept files leave their
+/// source checks to the next connection.
+#[test]
+fn kept_files_are_not_checked_on_a_lost_connection() {
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    for n in 0..300 {
+        let mut job = pipeline_job(format!("file-{n}").as_bytes(), 8);
+        job.dst_entry = Some(job.entry.to_entry());
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    worker.src = Box::new(AnsweringConn {
+        answer: |request| panic!("the source was asked for {request:?}"),
+        replies: Default::default(),
+    });
+    let mut lost = FailingConn::new(Box::new(AnsweringConn {
+        answer: |request| panic!("the destination was asked for {request:?}"),
+        replies: Default::default(),
+    }));
+    lost.dead = true;
+    worker.dst = Box::new(lost);
+    let mut claimed = Vec::new();
+    for _ in 0..300 {
+        let Item::File(idx) = sched.next() else {
+            panic!("a file to claim")
+        };
+        claimed.push(idx);
+    }
+    let kept = claimed.iter().map(|&idx| {
+        let kept = KeptFile {
+            identity: None,
+            metadata: MetadataOutcome::default(),
+        };
+        (idx, kept)
+    });
+    assert!(worker.recheck_kept(kept.collect()).is_err());
+    for _ in 0..300 {
+        let Item::Finish { idx, matched } = sched.next() else {
+            panic!("a kept file to finish")
+        };
+        assert!(matched.is_some());
+        claimed.retain(|&claimed| claimed != idx);
+    }
+    assert!(claimed.is_empty());
+}
+
+/// New, changed and unchanged files with expected hashes, mixed in one tree,
+/// all go in groups: none is taken alone because a file of another kind led
+/// its batch.
+#[test]
+fn mixed_files_with_expected_hashes_all_go_in_groups() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    use std::os::unix::fs::MetadataExt;
+    for src_remote in [false, true] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let algorithm = HashAlgorithm::Sha256;
+        let mut expected = std::collections::HashMap::new();
+        for n in 0..12u8 {
+            let name = format!("file-{n}");
+            let (path, contents) = (temp.path().join(&name), vec![n; 3000]);
+            std::fs::write(&path, &contents).unwrap();
+            let md = std::fs::metadata(&path).unwrap();
+            let mut job = pipeline_job(name.as_bytes(), md.len());
+            job.edit_paths(|paths| {
+                paths.src = path.as_os_str().as_bytes().to_vec();
+                paths.dst = target.join(&name).as_os_str().as_bytes().to_vec();
+                paths.rel_bytes = name.as_bytes().to_vec();
+            });
+            job.entry.mtime = md.mtime();
+            job.entry.mtime_nsec = md.mtime_nsec() as u32;
+            job.entry.dev = md.dev();
+            job.entry.ino = md.ino();
+            if n % 3 != 0 {
+                let changed = n % 3 == 1;
+                std::fs::write(
+                    target.join(&name),
+                    if changed { &contents[1..] } else { &contents },
+                )
+                .unwrap();
+                let existing = std::fs::metadata(target.join(&name)).unwrap();
+                job.dst_entry = Some(Entry {
+                    size: existing.len(),
+                    mtime: job.entry.mtime - i64::from(changed),
+                    dev: existing.dev(),
+                    ino: existing.ino(),
+                    ctime: existing.ctime(),
+                    ctime_nsec: existing.ctime_nsec() as u32,
+                    ..job.entry.to_entry()
+                });
+            }
+            let digest = Digest::from_hash(algorithm, &algorithm.hash(&contents));
+            expected.insert(name.into_bytes(), digest);
+            sched.push_file(job);
+        }
+        sched.scan_done();
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        worker.fast_batch_files = 128;
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.src_remote = src_remote;
+        opts.dst_remote = !src_remote;
+        opts.block = 4 << 20;
+        opts.flags = flags::TIMES;
+        opts.matching_flags = flags::TIMES;
+        opts.mapping_expected_hashes = expected;
+        worker.progress.files_total.store(12, Relaxed);
+        worker.progress.bytes_total.store(12 * 3000, Relaxed);
+        worker.src = Box::new(QueuingSource {
+            ops: crate::fsops::FsOps::new(),
+            replies: Default::default(),
+            in_process: !src_remote,
+            most: Default::default(),
+        });
+        let mut receiver = crate::fsops::FsOps::test_destination(&target);
+        worker.dst = Box::new(AnsweringConn {
+            answer: move |request| {
+                assert!(
+                    matches!(
+                        request,
+                        Request::ValidateDigestBatch(_)
+                            | Request::Apply { .. }
+                            | Request::PutSmallBatch(_)
+                            | Request::HashExistingBatch { .. }
+                            | Request::PatchSmallBatch(_)
+                    ),
+                    "a file was taken alone: {request:?}"
+                );
+                receiver.handle(&request)
+            },
+            replies: Default::default(),
+        });
+        loop {
+            match sched.next() {
+                Item::Exit => break,
+                item => worker.process_item(item).unwrap(),
+            }
+        }
+        let progress = &worker.progress;
+        assert_eq!(progress.errors.load(Relaxed), 0, "src_remote={src_remote}");
+        assert_eq!(
+            progress.files_done.load(Relaxed),
+            8,
+            "src_remote={src_remote}"
+        );
+        assert_eq!(progress.files_unchanged.load(Relaxed), 4);
+        for n in 0..12u8 {
+            let copied = std::fs::read(target.join(format!("file-{n}"))).unwrap();
+            assert!(copied == vec![n; 3000], "file-{n}");
+        }
+    }
+}
+
+/// Files kept by their expected hashes carry their extended attributes in the
+/// request that sets their metadata, which must stay within a frame. When the
+/// check of a group's sources fails, each source is checked on its own.
+#[test]
+fn files_kept_by_hash_fit_their_requests_and_are_rechecked_one_by_one() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    use crate::inode_metadata::{ExtendedAttributes, InodeMetadata};
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let algorithm = HashAlgorithm::Sha256;
+    let digest = Digest::from_hash(algorithm, &algorithm.hash(b"contents"));
+    let mut expected = std::collections::HashMap::new();
+    let mut scanned = std::collections::HashMap::new();
+    for n in 0..200 {
+        let name = format!("file-{n:03}").into_bytes();
+        let mut job = pipeline_job(&name, 8);
+        job.entry.inode_metadata = Some(Box::new(InodeMetadata {
+            xattrs: Some(ExtendedAttributes {
+                privileged: false,
+                values: vec![(b"user.test".to_vec(), vec![b'x'; 60 << 10])],
+            }),
+            ..Default::default()
+        }));
+        job.dst_entry = Some(job.entry.to_entry());
+        scanned.insert(job.src(), job.entry.to_entry());
+        expected.insert(job.rel_bytes().to_vec(), digest.clone());
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    worker.fast_batch_files = 256;
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.dst_remote = true;
+    opts.flags = flags::TIMES;
+    opts.matching_flags = flags::TIMES;
+    opts.mapping_expected_hashes = expected;
+    worker.progress.files_total.store(200, Relaxed);
+    worker.progress.bytes_total.store(200 * 8, Relaxed);
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let seen = changes.clone();
+    worker.dst = Box::new(AnsweringConn {
+        answer: move |request| match request {
+            Request::ValidateDigestBatch(files) => {
+                Response::DigestsValidated(files.iter().map(|_| Ok(())).collect())
+            }
+            Request::Apply { ops } => {
+                let bytes: usize = ops.iter().map(Op::size_hint).sum();
+                assert!(bytes < crate::proto::METADATA_BATCH_BYTES, "{bytes}");
+                seen.lock().unwrap().push(ops.len());
+                let kept = Applied::Metadata(MetadataOutcome::default());
+                Response::Applied(ops.iter().map(|_| Ok(kept)).collect())
+            }
+            other => panic!("unexpected request {other:?}"),
+        },
+        replies: Default::default(),
+    });
+    let mut checks = 0;
+    worker.src = Box::new(AnsweringConn {
+        answer: move |request| {
+            let Request::StatMany { paths, .. } = request else {
+                panic!("unexpected request {request:?}")
+            };
+            checks += 1;
+            // The first group cannot be checked together, nor one of its
+            // files alone.
+            if checks == 1 || paths.len() == 1 && paths[0].ends_with(b"0") {
+                return Response::Err("injected stat failure".into());
+            }
+            Response::Stats(
+                paths
+                    .iter()
+                    .map(|path| scanned.get(path).cloned())
+                    .collect(),
+            )
+        },
+        replies: Default::default(),
+    });
+    loop {
+        match sched.next() {
+            Item::Exit => break,
+            item => {
+                worker.process_item(item).unwrap();
+                worker.settle_publications(true).unwrap();
+            }
+        }
+    }
+    let changes = changes.lock().unwrap();
+    assert!(changes.len() > 1, "{changes:?}");
+    assert_eq!(changes.iter().sum::<usize>(), 200);
+    let failed = worker.progress.errors.load(Relaxed);
+    // Which files the first group holds depends on the queue: 20 end in 0.
+    assert!(failed > 0 && failed <= 20, "{failed}");
+    assert!(failed < changes[0] as u64, "{failed} of {changes:?}");
+    assert_eq!(worker.progress.files_unchanged.load(Relaxed), 200 - failed);
+    assert!(sched.finished());
+}
+
+/// When the source's connection fails while files are kept by their expected
+/// hashes, the metadata changes the destination was already asked for are
+/// settled from their replies: none is asked for again, and only the source
+/// checks are left for the next connection.
+#[test]
+fn a_lost_source_connection_repeats_no_metadata_change() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let algorithm = HashAlgorithm::Sha256;
+    let digest = Digest::from_hash(algorithm, &algorithm.hash(b"contents"));
+    let mut expected = std::collections::HashMap::new();
+    let mut scanned = std::collections::HashMap::new();
+    // Two files fill a group.
+    for n in 0..8 {
+        let name = format!("file-{n}").into_bytes();
+        let mut job = pipeline_job(&name, 2 << 20);
+        job.dst_entry = Some(job.entry.to_entry());
+        scanned.insert(job.src(), job.entry.to_entry());
+        expected.insert(job.rel_bytes().to_vec(), digest.clone());
+        sched.push_file(job);
+    }
+    sched.scan_done();
+    let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+    worker.fast_batch_files = 256;
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.flags = flags::TIMES;
+    opts.matching_flags = flags::TIMES;
+    opts.mapping_expected_hashes = expected;
+    worker.progress.files_total.store(8, Relaxed);
+    worker.progress.bytes_total.store(16 << 20, Relaxed);
+    let changed = Arc::new(Mutex::new(Vec::new()));
+    let destination = || {
+        let seen = changed.clone();
+        Box::new(AnsweringConn {
+            answer: move |request| match request {
+                Request::ValidateDigestBatch(files) => {
+                    Response::DigestsValidated(files.iter().map(|_| Ok(())).collect())
+                }
+                Request::Apply { ops } => {
+                    let kept = Applied::Metadata(MetadataOutcome::default());
+                    seen.lock().unwrap().extend(ops.iter().map(|op| match op {
+                        Op::SetFileMetaIfSame { path, .. } => path.clone(),
+                        other => panic!("unexpected operation {other:?}"),
+                    }));
+                    Response::Applied(ops.iter().map(|_| Ok(kept)).collect())
+                }
+                other => panic!("unexpected request {other:?}"),
+            },
+            replies: Default::default(),
+        })
+    };
+    let source = || {
+        let scanned = scanned.clone();
+        FailingConn::new(Box::new(AnsweringConn {
+            answer: move |request| {
+                let Request::StatMany { paths, .. } = request else {
+                    panic!("unexpected request {request:?}")
+                };
+                Response::Stats(
+                    paths
+                        .iter()
+                        .map(|path| scanned.get(path).cloned())
+                        .collect(),
+                )
+            },
+            replies: Default::default(),
+        }))
+    };
+    let mut failing = source();
+    failing.fail_recv = Some(1);
+    worker.src = Box::new(failing);
+    worker.dst = destination();
+    assert!(worker.process_item(sched.next()).is_err());
+    assert!(!changed.lock().unwrap().is_empty());
+
+    // Both sides reconnect.
+    worker.src = Box::new(source());
+    worker.dst = destination();
+    loop {
+        match sched.next() {
+            Item::Exit => break,
+            item => {
+                worker.process_item(item).unwrap();
+                worker.settle_publications(true).unwrap();
+            }
+        }
+    }
+    let mut changed = changed.lock().unwrap().clone();
+    let asked = changed.len();
+    changed.sort();
+    changed.dedup();
+    assert_eq!((asked, changed.len()), (8, 8));
+    assert_eq!(worker.progress.files_unchanged.load(Relaxed), 8);
+    assert_eq!(worker.progress.errors.load(Relaxed), 0);
+}
+
+/// A file that must be new is published in a batch, unless it has an
+/// expected hash: if the reply to its publication is lost, only the per-file
+/// path knows its own file at the name from another program's.
+#[test]
+fn new_files_with_expected_hashes_go_in_batches_unless_they_must_be_new() {
+    use crate::hashing::{Digest, HashAlgorithm};
+    let digest = Digest::from_hash(HashAlgorithm::Sha256, &[0; 32]);
+    for (condition, expected, batched) in [
+        (TargetCondition::Any, false, true),
+        (TargetCondition::Any, true, true),
+        (TargetCondition::Absent, false, true),
+        (TargetCondition::Absent, true, false),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        let mut job = pipeline_job(b"file", 8);
+        job.target_condition = condition;
+        let name = job.rel_bytes().to_vec();
+        sched.push_file(job);
+        let mut worker = pipeline_worker(&sched, &Default::default(), &Default::default(), true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        opts.dst_remote = true;
+        if expected {
+            opts.mapping_expected_hashes = [(name, digest.clone())].into();
+        }
+        assert_eq!(worker.fast_eligible(0), batched, "{condition:?} {expected}");
+    }
+}
+
 /// A dry run compares small files in groups for which each side hashes its
 /// own files and learns nothing of the other's. A file a side could not hash
 /// fails with that error and is not tried again. Files too large to group,

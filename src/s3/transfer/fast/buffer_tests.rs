@@ -856,20 +856,29 @@ fn distant_downloads_pair_only_automatic_ranges_with_room_for_parallel_requests(
 #[test]
 fn recovery_hashes_follow_part_boundaries_independent_of_response_fragments() {
     let bytes: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
-    for algorithm in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+    let keyed = PartCheck::new(Some(Key::of(7)), HashAlgorithm::Blake3);
+    for (check, algorithm) in [
+        (HashAlgorithm::Blake3.into(), Some(HashAlgorithm::Blake3)),
+        (HashAlgorithm::Sha256.into(), Some(HashAlgorithm::Sha256)),
+        (keyed, None),
+    ] {
         for size in [1, 2047, 2048, 2049, 3007, 4096] {
             let data = &bytes[..size];
             for chunk in [257, 1024, 4096] {
-                let mut hash = RangeHasher::new((algorithm, 2048));
+                let mut hash = RangeHasher::new((check, 2048));
                 for (i, fragment) in data.chunks(chunk).enumerate() {
                     hash.update((i * chunk) as u64, fragment);
                 }
                 let (first, second) = hash.finish();
-                let mut expected = data
-                    .chunks(2048)
-                    .map(|part| Digest::hash_bytes(algorithm, part).value);
-                assert_eq!(first, expected.next().unwrap());
-                assert_eq!(second, expected.next());
+                assert_eq!(second.is_some(), size > 2048);
+                for (sum, part) in std::iter::once(first).chain(second).zip(data.chunks(2048)) {
+                    let mut expected = check.again(&sum);
+                    expected.update(part);
+                    assert_eq!(sum, expected.finish());
+                    if let Some(algorithm) = algorithm {
+                        assert_eq!(sum, Digest::hash_bytes(algorithm, part).value);
+                    }
+                }
             }
         }
     }

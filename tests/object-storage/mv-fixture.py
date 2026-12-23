@@ -320,7 +320,7 @@ def mv_case(s3):
     assert 'growing/one' not in OBJECTS, OBJECTS.keys()
     assert OBJECTS['growing/added'] == b'added', OBJECTS.keys()
     assert not Path(TEMP, 'grown', 'growing', 'added').exists()
-    assert b'kept 1 entry added to the sources during the copy' in result.stderr, result.stderr
+    assert b'kept 1 entry added or replaced in the sources during the move' in result.stderr, result.stderr
     assert b'growing/added' in result.stderr, result.stderr
     # The removal looks a named key up again after the copy. What was created
     # beneath it since was not selected, and stays. One that someone else has

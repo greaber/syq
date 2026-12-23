@@ -281,6 +281,113 @@ fn with_mounts(
     Some(run(mounts, command).unwrap())
 }
 
+/// Creating a directory does not open it. A directory of another account that
+/// takes its place in between gets nothing, whether the copy needs a new one
+/// or not.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_new_destination_swapped_for_another_accounts_directory_gets_nothing() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // system directories are root's own
+    }
+    // The mount stands in for a rename, which takes a second account.
+    let script = r#"
+"$@" 2> errors &
+copy=$!
+for try in $(seq 2000); do [ ! -e ready ] || break; sleep 0.01; done
+[ -e ready ]
+mount --bind /usr dst
+touch continue
+wait $copy"#;
+    // A tree here, and one file to a server, which goes in the first request.
+    for (upload, placement) in [
+        (false, "--into"),
+        (false, "--into-new"),
+        (true, "--into"),
+        (true, "--into-new"),
+    ] {
+        let t = Tmp::new();
+        write(&t.path("src/file"), b"private");
+        let hook = "SYQ_TEST_CREATED_DIRECTORY";
+        let mut command: Vec<String> = ["sh", "-euc", script, "sh", "env"]
+            .map(String::from)
+            .to_vec();
+        command.extend([
+            format!("{hook}_SUFFIX=dst"),
+            format!("{hook}_READY_FILE={}", t.s("ready")),
+            format!("{hook}_CONTINUE_FILE={}", t.s("continue")),
+            format!("SYQ_TEST_OFFERED_CONTENTS={}", t.s("offered")),
+            format!("FAKE_REMOTE_HOME={}", t.s("remote-home")),
+            format!("FAKE_REMOTE_BIN={}", t.s("remote-bin")),
+            format!("FAKE_RSH_LOG={}", t.s("rsh.log")),
+            format!("XDG_CONFIG_HOME={}", t.s("config")),
+        ]);
+        let syq = env!("CARGO_BIN_EXE_syq");
+        let destination = t.s("dst");
+        let rsh = fake_rsh(&t).display().to_string();
+        let arguments = if upload {
+            let remote = ["--to", "fake", "--no-tcp", "--rsh", &rsh];
+            [&[syq, "cp", "src/file"], &remote[..], &["--syq-path", syq]].concat()
+        } else {
+            vec![syq, "cp", "--srcs-in", "src"]
+        };
+        command.extend(arguments.into_iter().map(String::from));
+        command.extend([placement.to_owned(), destination]);
+        let command: Vec<_> = command.iter().map(String::as_str).collect();
+        let Some(out) = with_mounts(&t, &["--map-root-user"], &[], &command) else {
+            return;
+        };
+        let errors = fs::read_to_string(t.path("errors")).unwrap();
+        let case = format!("{upload} {placement}: {out:?} {errors}");
+        assert_eq!(out.status.code(), Some(1), "{case}");
+        assert!(
+            errors.contains("another directory took the place of the new one"),
+            "{case}"
+        );
+        assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 0);
+        let offered = upload && placement == "--into";
+        assert_eq!(t.path("offered").exists(), offered, "{case}");
+    }
+}
+
+/// Some filesystems show another owner than the account that creates a file.
+/// A new directory there is still the copy's own.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_destination_may_show_another_owner_as_all_new_files_do() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"file");
+    fs::create_dir(t.path("pipe")).unwrap();
+    mkfifo(&t.path("pipe/file"));
+    let other = (unsafe { libc::geteuid() } + 1).to_string();
+    let syq = env!("CARGO_BIN_EXE_syq");
+    for command in [
+        "syq cp --srcs-in src --into-new a/b",
+        "cat src/file > pipe/file & syq cp pipe/file --into-new c/d",
+        "syq cp --src-fd 0 --as e/f/file < src/file",
+        "syq mv src/file --into-new g/h",
+    ] {
+        let _ = fs::remove_file(t.path("probes"));
+        let out = Command::new("sh")
+            .args(["-c", &format!("syq() {{ '{syq}' \"$@\"; }}; {command}")])
+            .current_dir(t.path(""))
+            .env("SYQ_TEST_OWN_UID", &other)
+            .env("SYQ_TEST_PROBE_LOG", t.path("probes"))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        // What owner new files show was asked in each parent.
+        let probes = fs::read_to_string(t.path("probes")).unwrap_or_default();
+        assert!(probes.lines().count() >= 2, "{command}: {probes}");
+    }
+    for copy in ["a/b/file", "c/d/file", "e/f/file", "g/h/file"] {
+        assert_eq!(read(&t.path(copy)), b"file", "{copy}");
+    }
+    let hidden = fs::read_dir(t.path("")).unwrap().filter_map(Result::ok);
+    let hidden = hidden.filter(|entry| entry.file_name().to_string_lossy().starts_with(".syq"));
+    assert_eq!(hidden.count(), 0);
+}
+
 /// A second mount gives a source directory a path in the destination that its
 /// own path and parents do not show. Pruning there would delete the source.
 #[cfg(target_os = "linux")]
@@ -2969,4 +3076,181 @@ fn exact_placement_onto_a_read_only_directory_is_named_in_previews() {
     assert_eq!(stderr_of(&preview).matches(&note).count(), 1, "{preview:?}");
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert_eq!(stderr_of(&out).matches(&note).count(), 1, "{out:?}");
+}
+
+/// What is mounted inside a tree is removed with it, as `rm -r` does, except
+/// for the places it is mounted at, which the kernel does not let go. A move
+/// has copied what is below them, so it removes the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn removal_and_moves_reach_below_mounts_inside_a_tree() {
+    for command in [
+        &["rm", "--src-dir", "tree"][..],
+        &["mv", "tree", "--into", "dst"],
+    ] {
+        let t = Tmp::new();
+        for file in [
+            "tree/dir/under",
+            "tree/file",
+            "tree/plain/a",
+            "over/b",
+            "over/in/c",
+            "single",
+        ] {
+            write(&t.path(file), file.as_bytes());
+        }
+        // A move to a name that exists copies and removes.
+        fs::create_dir_all(t.path("dst/tree")).unwrap();
+        let mounts = [("over", "tree/dir"), ("single", "tree/file")];
+        let Some(output) = syq_with_mounts(&t, &mounts, command) else {
+            return;
+        };
+        assert_eq!(output.status.code(), Some(23), "{command:?}: {output:?}");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        for place in ["tree/dir", "tree/file"] {
+            let refused =
+                format!("remove \"{place}\": remove pinned object: Device or resource busy");
+            assert!(errors.contains(&refused), "{command:?}: {errors}");
+        }
+        assert!(
+            !errors.contains("kept") && !errors.contains("changed identity"),
+            "{errors}"
+        );
+        // Below the mount everything is gone, and under it nothing is.
+        assert_eq!(
+            fs::read_dir(t.path("over")).unwrap().count(),
+            0,
+            "{command:?}"
+        );
+        assert!(t.path("tree/dir/under").exists() && t.path("tree/file").exists());
+        assert!(t.path("single").exists() && !t.path("tree/plain").exists());
+        if command[0] == "mv" {
+            for (copy, contents) in [("b", "over/b"), ("in/c", "over/in/c")] {
+                let copy = t.path(&format!("dst/tree/dir/{copy}"));
+                assert_eq!(read(&copy), contents.as_bytes());
+            }
+        }
+    }
+}
+
+/// A move copies what is mounted over a file in the tree. If the mount is gone
+/// by the time it removes the sources, the file that was under it shows, which
+/// it has not copied.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_move_keeps_a_file_that_a_mount_covered_while_it_copied() {
+    let t = Tmp::new();
+    write(&t.path("tree/file"), b"under the mount");
+    write(&t.path("tree/other"), b"other");
+    write(&t.path("mounted"), b"mounted");
+    // A move to a name that exists copies and removes.
+    fs::create_dir_all(t.path("dst/tree")).unwrap();
+    let script = r#"
+        SYQ_TEST_HOLD_MOVE_REMOVAL=removal \
+        SYQ_TEST_MOVE_REMOVAL_READY_FILE=ready \
+        SYQ_TEST_MOVE_REMOVAL_CONTINUE_FILE=continue \
+            "$1" mv tree --into dst &
+        for i in $(seq 1000); do [ -e ready ] && break; sleep 0.01; done
+        umount tree/file
+        : > continue
+        wait $!
+    "#;
+    let command = ["sh", "-euc", script, "sh", env!("CARGO_BIN_EXE_syq")];
+    let mounts = [("mounted", "tree/file")];
+    let Some(output) = with_mounts(&t, &["--map-root-user"], &mounts, &command) else {
+        return;
+    };
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("dst/tree/file")), b"mounted");
+    assert_eq!(read(&t.path("tree/file")), b"under the mount");
+    assert!(!t.path("tree/other").exists());
+    assert!(stderr_of(&output).contains("kept 1 entry"), "{output:?}");
+}
+
+/// Only regular files are partial files. What counts is what is visible under
+/// such a name, not what a mount covers.
+#[cfg(target_os = "linux")]
+#[test]
+fn clean_partials_goes_by_what_is_mounted_over_a_name() {
+    let partial = ".file.syq-tmp.abcdefgh234567ab";
+    for (fifo_on_top, planned, code) in [(true, 0, 0), (false, 1, 23)] {
+        let t = Tmp::new();
+        fs::create_dir(t.path("tree")).unwrap();
+        let (file, fifo) = if fifo_on_top {
+            (format!("tree/{partial}"), "mounted".to_owned())
+        } else {
+            ("mounted".to_owned(), format!("tree/{partial}"))
+        };
+        write(&t.path(&file), b"x");
+        mkfifo(&t.path(&fifo));
+        let place = format!("tree/{partial}");
+        let mounts = [("mounted", place.as_str())];
+        let preview = ["clean-partials", "--dry-run", "-v", "tree"];
+        let Some(output) = syq_with_mounts(&t, &mounts, &preview) else {
+            return;
+        };
+        assert_output_ok(&output);
+        let listed = [&output.stdout[..], &output.stderr[..]].concat();
+        let listed = String::from_utf8_lossy(&listed).matches(partial).count();
+        assert_eq!(listed, planned, "{output:?}");
+        let output = syq_with_mounts(&t, &mounts, &["clean-partials", "tree"]).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(t.path(&place).symlink_metadata().is_ok());
+    }
+}
+
+/// Sources whose names are one for the destination find what those before
+/// them left there, also if it was empty, and in no other order. The names
+/// differ in case, or in the order of marks of which one becomes a letter.
+#[cfg(target_os = "linux")]
+#[test]
+fn sources_with_one_name_find_each_other_where_case_is_ignored() {
+    let t = Tmp::new();
+    let script = r#"
+        mkdir folded && mount -t tmpfs -o casefold tmpfs folded && chattr +F folded &&
+            cd folded && : >x && [ -e X ] || { echo unsupported; exit 0; }
+        fresh() {
+            rm -rf ../s out; mkdir -p ../s/1 ../s/2 ../s/contents out
+            [ $1 = empty ] || : >out/other
+        }
+        copy() { "$syq" cp -q --no-progress --copy-if "$@" --into out || echo failed; }
+        for state in empty filled; do
+            for other in PHOTO "$5"; do
+                fresh $state; ln -s first "../s/contents/$other"
+                echo 1 >../s/1/Photo; echo 2 >../s/2/photo
+                [ "$other" = PHOTO ] || { rm ../s/?/*; echo 1 >"../s/1/$3"; echo 2 >"../s/2/$4"; }
+                copy 'not dst.exists' --srcs-in ../s/contents ../s/1/* ../s/2/*
+                readlink "out/$other"
+            done
+            fresh $state; echo 1 >../s/1/Photo; mkdir ../s/2/photo
+            copy dst.exists ../s/1/Photo ../s/2/photo; [ -d out/Photo ] && echo directory
+            fresh $state; mkdir "../s/1/$3" "../s/2/$4"
+            ln -s first "../s/1/$3/link"; ln -s second "../s/2/$4/link"
+            copy 'not dst.exists' "../s/1/$3" "../s/2/$4"; readlink "out/$4/link"
+        done
+    "#;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(format!("syq=$2; {script}"))
+        .args(["sh", "", env!("CARGO_BIN_EXE_syq")])
+        .args([
+            "\u{1fb3}\u{363}",
+            "\u{3b1}\u{3b9}\u{363}",
+            "\u{1fbc}\u{363}",
+        ])
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if stdout.is_empty() || stdout == "unsupported\n" {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    let expected = "first\nfirst\ndirectory\nfirst\n".repeat(2);
+    assert_eq!(stdout, expected, "{output:?}");
 }

@@ -666,14 +666,43 @@ fn check_patch_layout(patch: &SmallPatch) -> Result<()> {
             patch.data.len()
         );
     }
+    if patch.update_in_place && patch.expected_hash.is_some() {
+        bail!("a file with an expected hash is staged, not updated in place");
+    }
+    if patch.keep_only && !reproduces_basis(patch) {
+        bail!("a patch that may only keep its file changes it");
+    }
     Ok(())
+}
+
+/// The copy ID that names the stage of `put`. A file sent again after its
+/// connection dropped can find its first attempt still at work, and a stage
+/// both used could be written after one of them checked and published it. A
+/// file with an expected hash therefore gets a stage of its own each time.
+fn stage_copy_id(put: &SmallPut) -> Result<CopyId> {
+    let mut copy_id = put.copy_id;
+    if put.expected_hash.is_some() {
+        getrandom::fill(&mut copy_id).context("name the stage of a checked file")?;
+    }
+    Ok(copy_id)
+}
+
+/// Open the stage of `put` for writing only, unless its expected hash is to
+/// be read back from it. Its mode may let no one read it by name.
+fn written_stage(put: &SmallPut, policy: StagePolicy) -> StagePolicy {
+    if put.expected_hash.is_some() {
+        policy
+    } else {
+        policy.write_only()
+    }
 }
 
 /// Whether a patch describes the file it was compared with, unchanged: it
 /// has that file's length and reuses every block of it, which an empty file
 /// does vacuously.
-fn reproduces_basis(patch: &SmallPatch) -> bool {
+pub(crate) fn reproduces_basis(patch: &SmallPatch) -> bool {
     patch.basis.is_some_and(|basis| basis.len == patch.len)
+        && block_count(patch.len, patch.block).is_ok_and(|blocks| patch.reuse.len() == blocks)
         && patch.data.is_empty()
         && patch.reuse.iter().all(Option::is_some)
 }
@@ -852,14 +881,27 @@ impl FsOps {
         Ok(true)
     }
 
-    /// Hash the blocks each existing destination holds whole, up to the
-    /// length of the source that would replace it. A target that is not an
-    /// existing regular file under the root and condition has no hashes.
+    #[cfg(test)]
     pub(super) fn hash_existing_batch(
         &mut self,
         block: u64,
         files: &[ExistingRead],
         batch: u64,
+    ) -> Vec<std::result::Result<ExistingHashes, WireError>> {
+        self.hash_existing_files(block, files, batch, false)
+    }
+
+    /// Hash the blocks each existing destination holds whole, up to the
+    /// length of the source that would replace it. A target that is not an
+    /// existing regular file under the root and condition has no hashes.
+    /// Files that are only checked are neither leased nor looked up for
+    /// partials (`Request::HashExistingBatch`).
+    pub(super) fn hash_existing_files(
+        &mut self,
+        block: u64,
+        files: &[ExistingRead],
+        batch: u64,
+        check_only: bool,
     ) -> Vec<std::result::Result<ExistingHashes, WireError>> {
         // The patches of an earlier batch have all been sent.
         self.compared_files.begin_batch(batch);
@@ -867,7 +909,7 @@ impl FsOps {
         let hashed = files
             .iter()
             .map(|file| {
-                self.hash_existing(block, file, &mut buffer)
+                self.hash_existing(block, file, &mut buffer, check_only)
                     .map_err(|error| wire_error(&error))
             })
             .collect();
@@ -952,6 +994,7 @@ impl FsOps {
         block: u64,
         read: &ExistingRead,
         buffer: &mut Vec<u8>,
+        check_only: bool,
     ) -> Result<ExistingHashes> {
         #[cfg(debug_assertions)]
         record_test_event(
@@ -960,7 +1003,11 @@ impl FsOps {
         )?;
         let blocks = block_count(read.len, block)?;
         let target = self.destination_mutation_target(&read.path)?;
-        let partials = self.descriptor_session.partials.contains(&target);
+        let partials = if check_only {
+            Some(false)
+        } else {
+            self.descriptor_session.partials.contains(&target)
+        };
         let Some(file) = target
             .root
             .open_regular_read(&target.relative)
@@ -980,7 +1027,7 @@ impl FsOps {
         let partials = partials == Some(true);
         let metadata = file.metadata()?;
         let fingerprint = fingerprint(&metadata);
-        if !partials {
+        if !partials && !check_only {
             // Before anything of it is read.
             self.guard_comparison(
                 read,
@@ -1163,7 +1210,8 @@ impl FsOps {
     /// A file whose blocks the patch reuses but that no longer meets its
     /// target condition is reported as stale, before anything is kept or
     /// written. A file the receiver will not keep, or update in place, is
-    /// staged with the reason.
+    /// staged with the reason. A patch that may only keep its file is never
+    /// staged: it fails instead, and the copy compares the file again.
     fn prepare_patch<'a>(
         &mut self,
         patch: &'a SmallPatch,
@@ -1216,6 +1264,11 @@ impl FsOps {
                     .whole_match(patch, file)
                     .map_err(failed(false, false))?
             {
+                if let Some(expected) = &patch.expected_hash {
+                    // The source has these contents too, so copying it again
+                    // could not give the expected ones.
+                    Self::verify_expected_file(file, expected).map_err(failed(true, false))?;
+                }
                 let kept = self
                     .keep_open_small(
                         target,
@@ -1231,6 +1284,11 @@ impl FsOps {
                     Keep::Replace(declined) => replaced = replaced.or(declined),
                 }
             }
+        }
+        if patch.keep_only {
+            return Err(failed(false, false)(anyhow!(
+                "the existing file changed after it was compared, or cannot be kept"
+            )));
         }
         let (put, source) = self
             .stage_patch(patch, old.map(|(_, file)| file), guard)
@@ -1427,6 +1485,7 @@ impl FsOps {
             condition: patch.condition,
             replaces: true,
             scanned,
+            expected_hash: patch.expected_hash.clone(),
         };
         let reused = patch.len - patch.data.len() as u64;
         let clones = reused >= CLONE_MIN_REUSED && reused * 2 >= patch.len;
@@ -1910,9 +1969,9 @@ impl FsOps {
         directory: &Mutex<()>,
     ) -> Result<(SmallStage, PublishedStage)> {
         let mode = staged_file_mode(&put.meta, put.flags);
-        let policy = StagePolicy::new(Sidecar::Stage).mode(mode).write_only();
+        let policy = written_stage(put, StagePolicy::new(Sidecar::Stage).mode(mode));
         let _writer = directory.lock().unwrap();
-        let mut stage = self.open_small_stage(target, &put.copy_id, policy)?;
+        let mut stage = self.open_small_stage(target, &stage_copy_id(put)?, policy)?;
         stage.replaced = replaced;
         self.write_small_stage(put, None, &stage, None)?;
         let published = self.publish_small_stage(put, &stage)?;
@@ -2218,13 +2277,14 @@ impl FsOps {
         fresh: bool,
         reuse_clone_staging: bool,
     ) -> Result<SmallStage> {
+        let copy_id = stage_copy_id(put)?;
         #[cfg(not(target_os = "macos"))]
         let _ = reuse_clone_staging;
         #[cfg(target_os = "macos")]
         if let Some(source) = source {
             let creation = sidecars::begin()?;
             if let Some((partial, label, file)) =
-                self.clone_patch_stage(put, source, &target, reuse_clone_staging)?
+                self.clone_patch_stage(&copy_id, source, &target, reuse_clone_staging)?
             {
                 let created = file.metadata()?;
                 let stage = SmallStage {
@@ -2249,12 +2309,12 @@ impl FsOps {
             if checked {
                 policy
             } else {
-                policy.write_only()
+                written_stage(put, policy)
             }
         } else {
-            policy.mode(mode).write_only().new_contents_only()
+            written_stage(put, policy.mode(mode)).new_contents_only()
         };
-        self.open_small_stage(target, &put.copy_id, policy)
+        self.open_small_stage(target, &copy_id, policy)
     }
 
     pub(super) fn open_small_stage(
@@ -2285,7 +2345,7 @@ impl FsOps {
     #[cfg(target_os = "macos")]
     fn clone_patch_stage(
         &mut self,
-        put: &SmallPut,
+        copy_id: &CopyId,
         source: &PatchSource<'_>,
         target: &RootedTarget,
         reuse_clone_staging: bool,
@@ -2296,7 +2356,7 @@ impl FsOps {
         }
         self.uncache_rooted(&target.root, &target.relative);
         let metadata = source.old.metadata()?;
-        let (partial, label, clone) = with_rooted_partial(target, &put.copy_id, |relative, _| {
+        let (partial, label, clone) = with_rooted_partial(target, copy_id, |relative, _| {
             self.uncache_rooted(&target.root, relative);
             let cache = reuse_clone_staging.then(|| self.clone_staging.cache());
             // A clone of a different length fails here; the stage then
@@ -2348,6 +2408,12 @@ impl FsOps {
             self.write_patch_stage(source, stage, unobserved)?;
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
+        }
+        if let Some(expected) = &put.expected_hash {
+            let (root, partial) = (&stage.target.root, &stage.partial);
+            Self::verify_expected_held(root, partial, &stage.file, expected)
+                // No retry could use the file: its contents are complete.
+                .inspect_err(|_| stream::discard_stage(stage))?;
         }
         stage.prepare_publication(&put.meta, put.flags)?;
         // A new name published by a hard link has its permission check
@@ -2493,6 +2559,7 @@ mod tests {
             condition: TargetCondition::Any,
             replaces: false,
             scanned: ScannedDestination::Unknown,
+            expected_hash: None,
         }
     }
 
@@ -2701,6 +2768,8 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
             replace: false,
         }
     }
@@ -2762,7 +2831,9 @@ mod tests {
                 condition: TargetCondition::Any,
             };
             let mut scratch = Vec::new();
-            let existing = ops.hash_existing(block, &read, &mut scratch).unwrap();
+            let existing = ops
+                .hash_existing(block, &read, &mut scratch, false)
+                .unwrap();
             let expected: Vec<_> = bytes
                 .chunks(block as usize)
                 .map(|b| algorithm.hash(b))
@@ -2833,6 +2904,8 @@ mod tests {
                 unchanged_flags: flags::TIMES,
                 condition: TargetCondition::Any,
                 update_in_place: false,
+                keep_only: false,
+                expected_hash: None,
                 replace: false,
             };
         let reuse_all: Vec<_> = expected.iter().copied().map(Some).collect();
@@ -3059,6 +3132,8 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
             replace: false,
         };
         CLONED_PATCHES.set(0);
@@ -3317,6 +3392,8 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
             replace: false,
         };
         let results = refusing_clones(true, || ops.patch_small_batch(&[patch])).unwrap();
@@ -3705,6 +3782,8 @@ mod tests {
                 unchanged_flags: 0,
                 condition: TargetCondition::Any,
                 update_in_place: false,
+                keep_only: false,
+                expected_hash: None,
                 replace: false,
             };
             let malformed = |change: &dyn Fn(&mut SmallPatch)| {
@@ -3772,6 +3851,8 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
             replace: false,
         };
         let patches = [
@@ -3812,6 +3893,268 @@ mod tests {
         assert_eq!(entries(directory), 2);
     }
 
+    /// A patch that may only keep its file keeps one that still matches and
+    /// never replaces another: not one edited or swapped after it was
+    /// compared, even while a lease holds the file that was compared, nor
+    /// one the receiver will not give its metadata in place.
+    #[test]
+    fn a_patch_that_may_only_keep_its_file_never_replaces_it() {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        let block = MIN_HASH_BLOCK_BYTES;
+        // Large enough that an ordinary patch would seed a stage from it.
+        let old: Vec<u8> = (0..2 * CLONE_MIN_REUSED).map(|i| (i % 241) as u8).collect();
+        let names = ["same", "edited", "swapped", "linked", "empty", "gone"];
+        for name in names {
+            let contents = if name == "empty" { &[][..] } else { &old };
+            fs::write(directory.join(name), contents).unwrap();
+        }
+        fs::hard_link(directory.join("linked"), directory.join("other-name")).unwrap();
+        let mut ops = receiver(directory);
+        let reads: Vec<_> = names
+            .iter()
+            .map(|name| ExistingRead {
+                path: name.as_bytes().to_vec(),
+                len: if *name == "empty" {
+                    0
+                } else {
+                    old.len() as u64
+                },
+                condition: TargetCondition::Any,
+            })
+            .collect();
+        let hashed = ops.hash_existing_batch(block, &reads, 1);
+        let mut patches: Vec<_> = names
+            .iter()
+            .zip(&hashed)
+            .map(|(name, hashed)| {
+                let contents = if *name == "empty" { &[][..] } else { &old };
+                let algorithm = ops.hash_policy.algorithm;
+                let mut patch =
+                    patch_from(name, contents, block, hashed.as_ref().unwrap(), algorithm);
+                assert!(patch.data.is_empty());
+                patch.keep_only = true;
+                patch
+            })
+            .collect();
+        patches[3].meta.mode = 0o600;
+        patches[3].flags = flags::MODE;
+        patches[3].unchanged_flags = flags::MODE;
+
+        // Change times are coarser than a nanosecond.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut edited = old.clone();
+        edited[5] ^= 1;
+        fs::write(directory.join("edited"), &edited).unwrap();
+        fs::write(directory.join("new"), &edited).unwrap();
+        fs::rename(directory.join("new"), directory.join("swapped")).unwrap();
+        fs::remove_file(directory.join("gone")).unwrap();
+        let inode = |name: &str| fs::metadata(directory.join(name)).unwrap().ino();
+        let before: Vec<_> = names[..5].iter().map(|name| inode(name)).collect();
+
+        let results = ops.patch_small_batch(&patches).unwrap();
+        for (name, result) in names.iter().zip(&results) {
+            let kept = matches!(result, Ok(SmallPatched { kept: Some(_), .. }));
+            assert_eq!(
+                kept,
+                matches!(*name, "same" | "empty"),
+                "{name}: {result:?}"
+            );
+            if let Err(error) = result {
+                // The copy compares the file again.
+                assert!(error.retried(), "{name}: {error:?}");
+            }
+            assert!(kept || result.is_err(), "{name}: {result:?}");
+        }
+        for (name, before) in names[..5].iter().zip(before) {
+            assert_eq!(inode(name), before, "{name}");
+        }
+        assert!(fs::read(directory.join("edited")).unwrap() == edited);
+        assert!(fs::read(directory.join("swapped")).unwrap() == edited);
+        assert!(fs::read(directory.join("linked")).unwrap() == old);
+        assert_eq!(entries(directory), 6);
+
+        // Such a patch carries nothing to write, whole or in pieces.
+        let mut changes = patch_from(
+            "same",
+            &edited,
+            block,
+            hashed[0].as_ref().unwrap(),
+            ops.hash_policy.algorithm,
+        );
+        changes.keep_only = true;
+        assert!(ops
+            .patch_small_batch(std::slice::from_ref(&changes))
+            .unwrap()[0]
+            .is_err());
+        let data_len = changes.data.len() as u64;
+        changes.data.clear();
+        let begun = ops.handle(&Request::PatchBegin {
+            patch: Box::new(requested(changes)),
+            data_len,
+            compared_in: 1,
+        });
+        assert!(
+            matches!(&begun, Response::PatchedBatch(results) if results[0].is_err()),
+            "{begun:?}"
+        );
+        ops.handle(&Request::PatchEnd { commit: true });
+        assert!(fs::read(directory.join("same")).unwrap() == old);
+        assert_eq!(entries(directory), 6);
+    }
+
+    /// A small file is published, or an existing one kept, only with its
+    /// expected hash, whether it arrives whole, is built from its data and
+    /// reused blocks, or is seeded from the file it replaces. Otherwise what
+    /// is at its name stays as it was, metadata included.
+    #[test]
+    fn small_files_without_their_expected_hash_change_nothing() {
+        use crate::hashing::{Digest, ExpectedHashes, HashAlgorithm};
+        let expected = |contents: &[u8]| {
+            let algorithm = HashAlgorithm::Sha256;
+            Some(ExpectedHashes::Single(Digest::from_hash(
+                algorithm,
+                &algorithm.hash(contents),
+            )))
+        };
+        let block = MIN_HASH_BLOCK_BYTES;
+        let old: Vec<u8> = (0..2 * CLONE_MIN_REUSED).map(|i| (i % 241) as u8).collect();
+        let mut new = old.clone();
+        new[7] ^= 1;
+        for right in [true, false] {
+            let temporary = crate::test_support::tempdir().unwrap();
+            let directory = temporary.path();
+            let small = |contents: &[u8]| contents[..block as usize + 9].to_vec();
+            for name in ["put-over", "built", "seeded", "kept"] {
+                let contents = if name == "seeded" {
+                    old.clone()
+                } else {
+                    small(&old)
+                };
+                fs::write(directory.join(name), contents).unwrap();
+                fs::set_permissions(directory.join(name), fs::Permissions::from_mode(0o640))
+                    .unwrap();
+            }
+            let mut ops = receiver(directory);
+            let wanted = |contents: &[u8]| expected(if right { contents } else { b"other" });
+            let mut puts = [put("put-new", &small(&new)), put("put-over", &small(&new))];
+            for put in &mut puts {
+                put.expected_hash = wanted(&small(&new));
+            }
+            // Its own mode does not keep a file from being checked.
+            puts[0].meta.mode = 0o200;
+            puts[0].flags = flags::MODE;
+            let put_results = ops.put_small_batch(&mut puts);
+
+            let targets = [
+                ("built", small(&new), small(&old)),
+                ("seeded", new.clone(), old.clone()),
+                ("kept", small(&old), small(&old)),
+            ];
+            let reads: Vec<_> = targets
+                .iter()
+                .map(|(name, new, _)| ExistingRead {
+                    path: name.as_bytes().to_vec(),
+                    len: new.len() as u64,
+                    condition: TargetCondition::Any,
+                })
+                .collect();
+            let hashed = ops.hash_existing_batch(block, &reads, 1);
+            let patches: Vec<_> = targets
+                .iter()
+                .zip(&hashed)
+                .map(|((name, new, _), hashed)| {
+                    let algorithm = ops.hash_policy.algorithm;
+                    let mut patch =
+                        patch_from(name, new, block, hashed.as_ref().unwrap(), algorithm);
+                    patch.meta.mode = 0o600;
+                    patch.flags = flags::MODE;
+                    patch.unchanged_flags = flags::MODE;
+                    patch.expected_hash = wanted(new);
+                    patch
+                })
+                .collect();
+            let patch_results = ops.patch_small_batch(&patches).unwrap();
+
+            assert!(put_results.iter().all(|result| result.is_ok() == right));
+            assert!(
+                patch_results.iter().all(|result| result.is_ok() == right),
+                "{patch_results:?}"
+            );
+            let read = |name: &str| fs::read(directory.join(name)).ok();
+            let mode = |name: &str| fs::metadata(directory.join(name)).unwrap().mode() & 0o777;
+            assert_eq!(directory.join("put-new").exists(), right);
+            if right {
+                assert_eq!(mode("put-new"), 0o200);
+                fs::set_permissions(directory.join("put-new"), fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                assert!(read("put-new").unwrap() == small(&new));
+            }
+            assert!(read("put-over").unwrap() == small(if right { &new } else { &old }));
+            for (name, new, old) in &targets {
+                assert!(
+                    read(name).unwrap() == *if right { new } else { old },
+                    "{name}"
+                );
+                assert_eq!(mode(name), if right { 0o600 } else { 0o640 }, "{name}");
+            }
+            // The copy does not send again a file it could only keep.
+            if let Err(error) = &patch_results[2] {
+                assert!(error.matched, "{error:?}");
+            }
+            assert_eq!(entries(directory), if right { 5 } else { 4 });
+
+            // Neither a file written at its name nor a streamed one is
+            // checked before its contents show, so both are refused.
+            let mut inplace = put("inplace", b"data");
+            inplace.inplace = true;
+            inplace.expected_hash = expected(b"data");
+            assert!(ops.put_small_batch(&mut [inplace])[0].is_err());
+            assert!(!directory.join("inplace").exists());
+            let mut update = patches[0].clone();
+            update.update_in_place = true;
+            assert!(ops.patch_small_batch(&[update]).unwrap()[0].is_err());
+            let mut streamed = requested(patches[1].clone());
+            let data_len = std::mem::take(&mut streamed.data).len() as u64;
+            let begun = ops.handle(&Request::PatchBegin {
+                patch: Box::new(streamed),
+                data_len,
+                compared_in: 1,
+            });
+            assert!(
+                matches!(&begun, Response::PatchedBatch(results) if results[0].is_err()),
+                "{begun:?}"
+            );
+            ops.handle(&Request::PatchEnd { commit: true });
+        }
+    }
+
+    /// A connection can drop while its receiver has a file's stage open, and
+    /// the file is then sent again on another. A checked file's attempts
+    /// share no stage, or the first could write into what the second
+    /// checked and published.
+    #[test]
+    fn a_late_attempt_cannot_write_into_a_checked_file_another_published() {
+        use crate::hashing::{Digest, ExpectedHashes, HashAlgorithm};
+        let temporary = crate::test_support::tempdir().unwrap();
+        let directory = temporary.path();
+        let algorithm = HashAlgorithm::Sha256;
+        let digest = Digest::from_hash(algorithm, &algorithm.hash(b"good"));
+        let attempt = |contents: &[u8]| SmallPut {
+            expected_hash: Some(ExpectedHashes::Single(digest.clone())),
+            ..put("file", contents)
+        };
+        let (mut first, mut second) = (receiver(directory), receiver(directory));
+        let late = attempt(b"evil");
+        let target = first.destination_mutation_target(b"file").unwrap();
+        let stage = first.create_small_stage(&late, target).unwrap();
+        assert!(second.put_small_batch(&mut [attempt(b"good")])[0].is_ok());
+        assert!(first.write_small_stage(&late, None, &stage, None).is_err());
+        assert_eq!(fs::read(directory.join("file")).unwrap(), b"good");
+        drop(stage);
+        assert_eq!(entries(directory), 1);
+    }
+
     #[test]
     fn a_patch_batch_describing_too_much_is_refused_before_anything_is_built() {
         let temporary = crate::test_support::tempdir().unwrap();
@@ -3834,6 +4177,8 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
             replace: false,
         };
         let mut ops = receiver(directory);
@@ -3899,6 +4244,8 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
             replace: false,
         };
         let results = ops.patch_small_batch(&[patch]).unwrap();
@@ -5491,6 +5838,7 @@ mod tests {
                 block,
                 files: Vec::new(),
                 batch: 0,
+                check_only: false,
             },
             Request::PutSmallBatch(vec![put("other", b"data")]),
         ] {

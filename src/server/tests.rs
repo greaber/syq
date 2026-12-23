@@ -455,6 +455,8 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
         unchanged_flags: flags::RECEIVER_MODE | flags::TIMES,
         condition: TargetCondition::Any,
         update_in_place: false,
+        keep_only: false,
+        expected_hash: None,
         replace: false,
     };
     let new_data = new[..3 * block as usize].to_vec();
@@ -491,6 +493,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
                     condition: TargetCondition::Any,
                 }],
                 batch: 0,
+                check_only: false,
             };
             match exchange(reader, writer, &request) {
                 Response::ExistingHashes(mut existing) => existing.pop().unwrap().unwrap(),
@@ -522,6 +525,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
             block,
             files: Vec::new(),
             batch: 0,
+            check_only: false,
         },
         Request::WriteStreamFence,
     ] {

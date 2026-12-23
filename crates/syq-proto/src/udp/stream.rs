@@ -43,6 +43,11 @@ pub(super) struct State {
     pub(super) read: u64,
     pub(super) reported: u64,
     pub(super) reader_gone: bool,
+    /// Both ends are done, and the other one has everything written.
+    #[cfg(test)]
+    pub(super) confirmed: bool,
+    /// The connection is to end with what is still on its way.
+    pub(super) aborted: bool,
     /// Reads that still wait then fail.
     deadline: Option<Instant>,
     pub(super) failed: Option<(io::ErrorKind, &'static str)>,
@@ -75,6 +80,9 @@ impl Shared {
                 read: 0,
                 reported: 0,
                 reader_gone: false,
+                #[cfg(test)]
+                confirmed: false,
+                aborted: false,
                 deadline: None,
                 failed: None,
                 listed: false,
@@ -241,6 +249,14 @@ impl Stream {
         self.0.notify(state);
     }
 
+    /// End the connection now. What is still on its way is lost, and reads and
+    /// writes fail at both ends.
+    pub fn abort(&self) {
+        let mut state = self.0.state();
+        state.aborted = true;
+        self.0.notify(state);
+    }
+
     /// Have reads that still wait at `deadline` fail, or wait for any time.
     pub fn set_read_deadline(&self, deadline: Option<Instant>) {
         self.0.state().deadline = deadline;
@@ -392,24 +408,24 @@ impl Drop for Writer {
 mod tests {
     use super::super::socket;
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn a_late_wake_up_ends_one_wait_only() {
         let mailbox = Mailbox::new().unwrap();
-        let wait = || {
-            let started = Instant::now();
+        let is_woken = || {
+            let mut woken = false;
             mailbox.wait(|waker, idle| {
                 assert!(idle);
                 let mut watched = [waker];
                 socket::wait(&mut watched, 30 * super::super::MILLISECOND);
-                watched[0].revents != 0
+                woken = watched[0].revents != 0;
+                woken
             });
-            started.elapsed()
+            woken
         };
         // Whoever meant to end an earlier wait only gets to it now.
         mailbox.waker.wake();
-        assert!(wait() < Duration::from_millis(25));
-        assert!(wait() >= Duration::from_millis(25));
+        assert!(is_woken());
+        assert!(!is_woken());
     }
 }

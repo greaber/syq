@@ -578,8 +578,10 @@ fn serve(
     {
         let path = first.split_whitespace().nth(1).unwrap();
         match (method, path.split('?').next().unwrap()) {
-            ("HEAD", "/source/data" | "/destination/child") =>
-                reply(&mut socket, 404, &[], b"", true),
+            ("HEAD", "/source/data") => reply(&mut socket, 404, &[], b"", true),
+            // Shows that no object needs to be asked about.
+            ("GET", "/destination/") if path.contains("list-type=2") => reply(&mut socket, 200, &[],
+                b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", false),
             ("GET", "/source/") if path.contains("list-type=2") => reply(&mut socket, 200, &[],
                 b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data/</Key><Size>0</Size></Contents><Contents><Key>data/child</Key><Size>4</Size></Contents></ListBucketResult>", false),
             ("HEAD", "/source/data/") => {
@@ -3221,8 +3223,12 @@ fn s3_killed_multipart_download_goes_on_with_its_recorded_parts() {
             .spawn_guarded()
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while recorded_parts(temp.path()).is_empty() {
-            assert!(std::time::Instant::now() < deadline, "not recorded");
+        // The server holds the first request for the other part. That must not be the
+        // one of the rerun.
+        let held = || server.gate.0.load(Ordering::SeqCst);
+        while recorded_parts(temp.path()).is_empty() || !held() {
+            let waited = std::time::Instant::now() >= deadline;
+            assert!(!waited, "no part recorded, or the other not requested");
             thread::sleep(Duration::from_millis(5));
         }
         killed.kill().unwrap();
@@ -3399,7 +3405,12 @@ fn s3_local_replacement_bytes_do_not_hide_resumed_ranges() {
 #[test]
 fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
     for existing in [false, true] {
-        for fault in ["prefix-recovery-all", "prefix-recovery-first"] {
+        for (fault, recorded_by_0_12) in [
+            ("prefix-recovery-all", false),
+            ("prefix-recovery-all", true),
+            ("prefix-recovery-first", false),
+            ("prefix-recovery-first", true),
+        ] {
             let server = Server::start(fault);
             let temp = crate::test_support::tempdir().unwrap();
             std::fs::create_dir(temp.path().join("download")).unwrap();
@@ -3439,6 +3450,19 @@ fn s3_multipart_download_reuses_completed_ranges_before_getting_more() {
             assert_eq!(saved["parts"].as_object().unwrap().len(), 2);
             if fault == "prefix-recovery-first" {
                 saved["parts"].as_object_mut().unwrap().remove("1").unwrap();
+                std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+            }
+            if recorded_by_0_12 {
+                let key = saved.as_object_mut().unwrap().remove("part_key");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(key.is_some(), std::is_x86_feature_detected!("pclmulqdq"));
+                drop(key);
+                let part_size = saved["part_size"].as_u64().unwrap() as usize;
+                for (index, sum) in saved["parts"].as_object_mut().unwrap() {
+                    let start = index.parse::<usize>().unwrap() * part_size;
+                    let part = vec![b'x'; part_size.min(SIZE - start)];
+                    *sum = blake3::hash(&part).to_hex().as_str().into();
+                }
                 std::fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
             }
             server.requests.store(0, Ordering::Relaxed);
