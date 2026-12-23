@@ -40,6 +40,9 @@ pub(super) struct Source {
     pub expected_hash: Option<crate::hashing::Digest>,
     // Keep a selected leaf alive so an unlink cannot recycle its inode.
     _pin: Option<Arc<File>>,
+    /// Whether a file here keeps its inode number while nobody has it open,
+    /// which it does not on a memory card.
+    lasting: bool,
 }
 impl Source {
     pub fn expression_path(&self) -> &[u8] {
@@ -81,23 +84,24 @@ impl Source {
     }
     pub fn check(&self, file: &File) -> Result<()> {
         let m = file.metadata()?;
-        if (
-            m.dev(),
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ) != (
-            self.meta.dev,
-            self.meta.ino,
-            self.meta.len,
-            self.meta.mtime,
-            self.meta.mtime_nsec as i64,
-            self.meta.ctime,
-            self.meta.ctime_nsec as i64,
-        ) || (m.nlink() == 0 && self.meta.nlink > 0)
+        let another = self.lasting && m.ino() != self.meta.ino;
+        if another
+            || (
+                m.dev(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ) != (
+                self.meta.dev,
+                self.meta.len,
+                self.meta.mtime,
+                self.meta.mtime_nsec as i64,
+                self.meta.ctime,
+                self.meta.ctime_nsec as i64,
+            )
+            || (m.nlink() == 0 && self.meta.nlink > 0)
         {
             // Some filesystems, such as ZFS, keep the change time when the
             // last name of a file is removed.
@@ -388,7 +392,9 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
         let source = match pinned {
             PinnedPath::Directory(d) => {
                 let meta = d.metadata();
-                let root = Root::from_directory(d.into_parts().0)?;
+                let directory = d.into_parts().0;
+                let lasting = syq_rooted::fs_caps::numbers_files(&directory);
+                let root = Root::from_directory(directory)?;
                 Source {
                     root: Arc::new(root),
                     path: Vec::new(),
@@ -399,10 +405,12 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     expected_hash,
                     metadata,
                     _pin: None,
+                    lasting,
                 }
             }
             PinnedPath::Leaf(l) => {
                 let (parent, name, meta, pin) = l.into_parts();
+                let lasting = syq_rooted::fs_caps::numbers_files(&parent);
                 Source {
                     root: Arc::new(Root::from_directory(parent)?),
                     path: name.as_bytes().to_vec(),
@@ -413,6 +421,7 @@ pub(super) fn upload_plan(args: &Args) -> Result<UploadPlan> {
                     expected_hash,
                     metadata,
                     _pin: pin.map(Arc::new),
+                    lasting,
                 }
             }
             _ => bail!("source cannot be selected for S3 upload"),
@@ -1084,8 +1093,40 @@ mod tests {
             metadata: None,
             expected_hash: None,
             _pin: None,
+            lasting: true,
         }
         .bytes()
+    }
+
+    /// A file on a memory card can get another inode number between the plan and
+    /// its upload. It is still the same file if it is as large and as old.
+    #[test]
+    fn a_file_is_known_without_its_inode_number_where_that_does_not_last() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"photo").unwrap();
+        let words = ["cp", path.to_str().unwrap(), "--to", "s3://b", "--as", "x"];
+        let args = Args::parse_args(&words.map(std::ffi::OsString::from));
+        let source = upload_plan(&args.unwrap()).unwrap().sources.pop().unwrap();
+        let opened = source.open().unwrap();
+        type Change = fn(&mut RootMetadata);
+        let changes: [(Change, bool); 5] = [
+            (|_| {}, true),
+            (|meta| meta.ino += 1, false),
+            (|meta| meta.len += 1, false),
+            (|meta| meta.mtime += 1, false),
+            (|meta| meta.ctime += 1, false),
+        ];
+        for lasting in [true, false] {
+            for (index, (change, same)) in changes.into_iter().enumerate() {
+                let mut planned = source.clone();
+                planned.lasting = lasting;
+                change(&mut planned.meta);
+                let same = same || (index == 1 && !lasting);
+                let checked = planned.check(&opened);
+                assert_eq!(checked.is_ok(), same, "{lasting}: change {index}");
+            }
+        }
     }
 
     /// The copy of a move tells of all that it uploads, and of a directory only
