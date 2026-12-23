@@ -7,6 +7,11 @@ pub(crate) use temporary::{short_tempdir, temp_dir, tempdir, SharedDirectoryLink
 #[path = "../tests/support/executable.rs"]
 mod executable;
 pub(crate) use executable::write_executable;
+#[cfg(target_os = "linux")]
+#[path = "../tests/support/own_network.rs"]
+mod own_network;
+#[cfg(target_os = "linux")]
+pub(crate) use own_network::{drop_all, in_own_network};
 
 /// Run a unit test in a separate process whose stderr reader has gone away.
 /// Keep stdout available for the test harness and assertion diagnostics.

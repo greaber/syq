@@ -2,6 +2,10 @@
 //! are done in a moment. syq sends it again instead of waiting for it.
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[path = "../support/own_network.rs"]
+mod own_network;
+
 const PART: usize = 8 << 20;
 const PARTS: usize = 12;
 /// The part whose first request gets stuck.
@@ -127,6 +131,12 @@ pub(super) fn serve(
             let part: usize = part.split('&').next().unwrap().parse().unwrap();
             let held = stuck(part, gate);
             if held {
+                // Elsewhere, a service that does not read cannot be told from one
+                // that is gone.
+                #[cfg(target_os = "linux")]
+                if fault == "held-up-dead" {
+                    own_network::drop_all(socket);
+                }
                 // The connection takes what fits in its buffers.
                 hold(gate);
             }
@@ -189,9 +199,13 @@ fn a_request_stuck_on_its_connection_goes_again() {
 /// others would not be enough.
 #[test]
 fn a_part_on_a_dead_connection_goes_again() {
+    #[cfg(target_os = "linux")]
+    if !own_network::in_own_network("held_up::a_part_on_a_dead_connection_goes_again") {
+        return;
+    }
     let temp = crate::test_support::tempdir().unwrap();
     std::fs::write(temp.path().join("file"), data(0, PARTS * PART)).unwrap();
-    let server = Server::start("held-up-upload");
+    let server = Server::start("held-up-dead");
     let started = std::time::Instant::now();
     let output = server
         .command_with_part_size(temp.path(), 5, false)

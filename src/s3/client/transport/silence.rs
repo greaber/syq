@@ -124,7 +124,8 @@ pub(super) type Another =
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Told {
     /// How long ago the other end sent the last packet, be it only to confirm
-    /// something or to answer the question for a sign of life.
+    /// something or to answer the question for a sign of life. That is now if it
+    /// owes nothing.
     Packet(Duration),
     /// How many bytes the other end has not confirmed. While there are none, nobody
     /// knows whether that is there.
@@ -156,7 +157,10 @@ impl Tell for TokioIo<TcpStream> {
         let info = ask::<libc::tcp_info>(self.inner(), libc::IPPROTO_TCP, libc::TCP_INFO, needed);
         info.map_or(Told::Nothing, |info| {
             let ago = info.tcpi_last_ack_recv.min(info.tcpi_last_data_recv);
-            Told::Packet(Duration::from_millis(ago.into()))
+            // What was sent again, and questions, without an answer so far. There
+            // are none while a service just does not read.
+            let owed = info.tcpi_retransmits > 0 || info.tcpi_probes > 0;
+            Told::Packet(Duration::from_millis(if owed { ago.into() } else { 0 }))
         })
     }
     #[cfg(target_os = "macos")]

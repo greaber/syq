@@ -1,7 +1,6 @@
 use super::*;
 use std::{
     future::poll_fn,
-    io::Write as _,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
@@ -345,6 +344,7 @@ async fn connected() -> (TokioIo<TcpStream>, std::net::TcpStream) {
     ask_for_life(&mut tcp);
     // So that it takes less time.
     tcp.set_keepalive(Some(Duration::from_secs(1)));
+    tcp.set_keepalive_interval(Some(Duration::from_secs(1)));
     let uri: http::Uri = format!("http://{address}").parse().unwrap();
     let stream = tower_service::Service::call(&mut tcp, uri).await.unwrap();
     assert_eq!(stream.from(), Some(address.ip()));
@@ -361,36 +361,43 @@ async fn until(what: impl Fn() -> bool) {
         .await
         .unwrap();
 }
-
-/// The other end only has to be there for that: it need not read or say anything.
+/// The other end owes an answer once something was sent again, or it was asked for a
+/// sign of life. As long as it is there, it need not read or say anything.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn linux_tells_when_the_last_packet_came() {
-    let (stream, mut other_end) = connected().await;
-    let heard = || match stream.tell() {
-        Told::Packet(ago) => Instant::now() - ago,
+async fn linux_tells_since_when_nothing_was_heard() {
+    let name = "s3::client::transport::silence::tests::linux_tells_since_when_nothing_was_heard";
+    if !crate::test_support::in_own_network(name) {
+        return;
+    }
+    let owed = |stream: &TokioIo<TcpStream>| match stream.tell() {
+        Told::Packet(ago) => ago,
         told => panic!("{told:?}"),
     };
-    let pause = || sleep(Duration::from_millis(200));
-    // The clock of the system is not that precise.
-    let after = |then: Instant| heard() > then + Duration::from_millis(50);
-    let mut last = heard();
-    pause().await;
-    stream.inner().try_write(b"part").unwrap();
-    until(|| after(last)).await;
-    // It is asked for a sign of life after a second.
-    last = heard();
-    until(|| after(last)).await;
-    last = heard();
-    pause().await;
-    other_end.write_all(b"answer").unwrap();
-    until(|| after(last)).await;
+    for waits in [false, true] {
+        let (stream, other_end) = connected().await;
+        assert_eq!(owed(&stream), Duration::ZERO);
+        if waits {
+            let begun = Instant::now();
+            while begun.elapsed() < Duration::from_secs(2) {
+                // An answer may take a moment.
+                assert!(owed(&stream) < Duration::from_millis(500));
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+        crate::test_support::drop_all(&other_end);
+        if !waits {
+            stream.inner().try_write(b"part").unwrap();
+        }
+        until(|| owed(&stream) > Duration::from_secs(2)).await;
+    }
 }
 
+/// It does not tell whether the other end is there while there is nothing to confirm.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_tells_what_is_not_confirmed() {
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
     let (stream, mut other_end) = connected().await;
     let unconfirmed = || match stream.tell() {
         Told::Unconfirmed(bytes) => bytes,
