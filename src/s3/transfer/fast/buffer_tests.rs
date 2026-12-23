@@ -514,6 +514,39 @@ fn in_own_process(test: &str) -> bool {
     false
 }
 
+/// With a low open-file limit, an upload has no connections opened ahead, as its files
+/// may need the descriptors.
+#[test]
+fn connections_are_opened_ahead_only_with_descriptors_to_spare() {
+    if !in_own_process("connections_are_opened_ahead_only_with_descriptors_to_spare") {
+        return;
+    }
+    crate::raise_nofile();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let temp = crate::test_support::tempdir().unwrap();
+    for name in 0..100 {
+        std::fs::write(temp.path().join(name.to_string()), b"1").unwrap();
+    }
+    let source = temp.path().to_str().unwrap();
+    let expected = |files: u64, extra: &[&str]| {
+        let mut limits = crate::fsops::nofile_limits().unwrap();
+        limits.rlim_cur = files;
+        crate::fsops::set_nofile_limits(&limits).unwrap();
+        let to = ["--to", "s3://bucket", "--into", "tree"];
+        let argv = [&["cp", "--srcs-in", source][..], &to, extra].concat();
+        let engine = super::super::tests::engine(&argv);
+        let plan = local::upload_plan(&engine.args).unwrap().sources;
+        assert!(!runtime.block_on(engine.recall_uploads(&plan)).unwrap());
+        engine.tuning.ahead().expected()
+    };
+    // There are four descriptors for each file, and some to spare.
+    assert_eq!(expected(1024, &[]), 0);
+    assert_eq!(expected(3072, &[]), 100);
+    let fixed = |files| ["--performance-tuning", files];
+    assert_eq!(expected(3072, &fixed("s3-objects=100")), 100);
+    assert_eq!(expected(3072, &fixed("s3-objects=300")), 0);
+}
+
 /// Where the open-file limit leaves no room beyond the descriptors kept for
 /// sockets and opens, only small uploads fail; other copies keep the usual
 /// ceiling.

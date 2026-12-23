@@ -130,7 +130,7 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 
 /// Requests in flight when a batch of small objects other than files to
 /// upload starts on a far endpoint.
-const FAR_SMALL_REQUESTS: usize = 256;
+pub(super) const FAR_SMALL_REQUESTS: usize = 256;
 /// With fewer retries, the limit does not go back soon after an outage. It may
 /// have been a quota that was used up, and then many requests are refused again.
 const ENOUGH_RETRIES: u32 = 4;
@@ -371,6 +371,16 @@ impl Tuning {
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
         self.requests.configure(initial, ceiling, gradual);
     }
+    /// Open connections for so many requests, which will be sent at once when the
+    /// first ones are answered.
+    pub fn expect(&self, requests: usize) {
+        let requests = requests.min(self.request_capacity());
+        self.control.ahead.expect(requests);
+    }
+    #[cfg(test)]
+    pub fn ahead(&self) -> &Arc<super::client::Ahead> {
+        &self.control.ahead
+    }
     /// Plan a batch from the usual parts, whatever the last one used.
     pub fn usual_parts(&self) {
         self.object_parts.store(OBJECT_PARTS, Relaxed);
@@ -443,6 +453,8 @@ impl Tuning {
 /// endpoint's wide start.
 #[derive(Debug)]
 pub(super) struct ControlSamples {
+    /// Connections for the requests that planning expects.
+    pub ahead: Arc<super::client::Ahead>,
     first: AtomicU64,
     warm: AtomicU64,
     /// The latest `Date` of a response: the service's clock, in seconds since
@@ -452,6 +464,7 @@ pub(super) struct ControlSamples {
 impl Default for ControlSamples {
     fn default() -> Self {
         Self {
+            ahead: Arc::default(),
             first: AtomicU64::new(u64::MAX),
             warm: AtomicU64::new(u64::MAX),
             clock: AtomicI64::new(i64::MIN),

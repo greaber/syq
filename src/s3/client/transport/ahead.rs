@@ -1,0 +1,277 @@
+//! Connections that are opened before a request needs them.
+//!
+//! Over HTTPS, a new connection takes two round trips before it can send a
+//! request. An upload starts by asking what is there already, and then sends many
+//! files at once, each on a connection of its own. So those can be opened while it
+//! waits for the answers to its questions. That is only worth it if the service is
+//! some way off, which the first connection shows.
+//!
+//! On a slow path, those answers would wait behind the certificates that the service
+//! sends to each new connection. So all connections are opened at once, which takes
+//! only a few bytes, but no more than `FEW` go on to TLS. If they arrive so soon after
+//! each other that all handshakes fit into the time that these save, the others go on
+//! as well. Otherwise each waits until a request takes it.
+use super::{super::super::diagnostics, Connecting, Stream};
+use aws_smithy_runtime_api::box_error::BoxError;
+use http::uri::{Parts, PathAndQuery};
+use std::{
+    collections::VecDeque,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{sync::Notify, task::JoinHandle, time::Instant};
+
+/// A round trip from which it is worth it.
+const FAR: Duration = Duration::from_millis(5);
+/// The connections that go on to TLS in any case.
+const FEW: usize = 32;
+/// About how much more a TLS handshake sends than it takes to connect.
+const HANDSHAKE: u32 = 60;
+/// How long an unused connection may wait for a request, or a request for one that is
+/// still being opened. The service would close it sooner or later.
+const KEPT: Duration = Duration::from_secs(5);
+
+pub(in crate::s3) struct Ahead {
+    far: Duration,
+    pub(super) kept: Duration,
+    open: OnceLock<Open>,
+    state: Mutex<State>,
+}
+/// Opens a connection to an address, in its turn.
+type Open = Box<dyn Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync>;
+impl Default for Ahead {
+    fn default() -> Self {
+        Self {
+            far: FAR,
+            kept: KEPT,
+            open: OnceLock::new(),
+            state: Mutex::default(),
+        }
+    }
+}
+impl fmt::Debug for Ahead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ahead")
+    }
+}
+#[derive(Default)]
+struct State {
+    /// How many connections there should be.
+    wanted: usize,
+    /// Where requests go, whether they went elsewhere before, and how long a round trip
+    /// there took for the first connection.
+    to: Option<http::Uri>,
+    moved: bool,
+    round: Option<Duration>,
+    /// How many connections have been opened to there, and those among them that no
+    /// request has taken yet, with the time when they were opened.
+    opened: usize,
+    unused: VecDeque<(Instant, Opening)>,
+}
+
+/// Connections that are opened together.
+struct Together {
+    seen: Mutex<Seen>,
+    /// Tells each that it may go on to TLS.
+    go: Vec<Notify>,
+    round: Duration,
+}
+struct Seen {
+    /// The places of those that have been started, in that order, and when each was there.
+    started: Vec<usize>,
+    there: Vec<Option<Instant>>,
+    /// Whether the path is so fast that all may go on, once that is known.
+    fast: Option<bool>,
+}
+impl Together {
+    fn new(connections: usize, round: Duration) -> Arc<Self> {
+        let go: Vec<_> = (0..connections).map(|_| Notify::new()).collect();
+        go.iter().take(FEW).for_each(Notify::notify_one);
+        let seen = Seen {
+            started: Vec::with_capacity(connections),
+            there: vec![None; connections],
+            fast: None,
+        };
+        let seen = Mutex::new(seen);
+        Arc::new(Self { seen, go, round })
+    }
+    /// The one at `place` is there. That may show how fast the path is.
+    fn comes(&self, place: usize) {
+        let seen = &mut *self.seen.lock().unwrap();
+        seen.there[place] = Some(Instant::now());
+        if seen.fast.is_some() || seen.started.len() < seen.there.len() {
+            return;
+        }
+        let times: Vec<_> = seen
+            .started
+            .iter()
+            .map(|place| seen.there[*place])
+            .collect();
+        let Some(each) = spread(&times) else {
+            return;
+        };
+        let fast = each * times.len() as u32 * HANDSHAKE <= 2 * self.round;
+        if fast {
+            self.go.iter().for_each(Notify::notify_one);
+        }
+        seen.fast = Some(fast);
+        diagnostics::connections_ahead(times.len(), each, self.round, fast);
+    }
+}
+/// One of them.
+#[derive(Clone)]
+pub(super) struct Turn(Arc<Together>, usize);
+impl fmt::Debug for Turn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Turn({})", self.1)
+    }
+}
+impl Turn {
+    /// The connection is opened now. Tasks may run in another order than they were made.
+    pub fn starts(&self) {
+        self.0.seen.lock().unwrap().started.push(self.1);
+    }
+    /// The connection is there. Returns when it may go on to TLS.
+    pub async fn comes(self) {
+        let Self(together, place) = self;
+        together.comes(place);
+        together.go[place].notified().await;
+    }
+}
+/// How much later each of these was than the one before, if most have a time. Whatever
+/// holds them up delays the later half by more than the first. They take different
+/// times in any case, but that does not depend on their order.
+fn spread(times: &[Option<Instant>]) -> Option<Duration> {
+    let middle = |some: &[Option<Instant>]| {
+        let mut some = some.to_vec();
+        some.sort_unstable_by_key(|time| (time.is_none(), *time));
+        *some.get(some.len() / 2)?
+    };
+    let (first, last) = times.split_at(times.len() / 2);
+    let later = middle(last)?.saturating_duration_since(middle(first)?);
+    Some(2 * later / times.len() as u32)
+}
+
+/// A connection that is being opened for as long as this is kept. `None` if that failed.
+pub(super) struct Opening(JoinHandle<Result<Stream, BoxError>>, Turn);
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+impl Future for Opening {
+    type Output = Option<Stream>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let opened = Pin::new(&mut self.0).poll(cx);
+        opened.map(|opened| opened.ok()?.ok())
+    }
+}
+
+impl Ahead {
+    pub(super) fn opens_with(
+        &self,
+        open: impl Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync + 'static,
+    ) {
+        let _ = self.open.set(Box::new(open));
+    }
+    /// So many requests will be sent at once when the next ones are answered.
+    pub fn expect(&self, requests: usize) {
+        self.state.lock().unwrap().wanted = requests;
+    }
+    #[cfg(test)]
+    pub fn expected(&self) -> usize {
+        self.state.lock().unwrap().wanted
+    }
+    /// A request goes to `to`.
+    pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) {
+        let mut state = self.state.lock().unwrap();
+        state.lead(to);
+        self.open(&mut state);
+    }
+    /// A connection to `to` took a `round` trip to open, before TLS.
+    pub(super) fn connected(self: &Arc<Self>, to: &http::Uri, round: Duration) {
+        let mut state = self.state.lock().unwrap();
+        if state.leads(to) && state.round.is_none() {
+            state.round = Some(round);
+            self.open(&mut state);
+        }
+    }
+    /// A request needs a connection to `to`. Returns one that was opened ahead, if
+    /// there is any.
+    pub(super) fn take(&self, to: &http::Uri) -> Option<Opening> {
+        let mut state = self.state.lock().unwrap();
+        if !state.leads(to) {
+            return None;
+        }
+        let Some((_, opening)) = state.unused.pop_front() else {
+            state.opened += 1;
+            return None;
+        };
+        let Turn(together, place) = &opening.1;
+        together.go[*place].notify_one();
+        Some(opening)
+    }
+    /// Open the connections that are missing, if that is worth it.
+    fn open(self: &Arc<Self>, state: &mut State) {
+        let missing = state.wanted.saturating_sub(state.opened);
+        let (Some(open), Some(to)) = (self.open.get(), &state.to) else {
+            return;
+        };
+        let Some(round) = state
+            .round
+            .filter(|round| *round >= self.far && missing > 0)
+        else {
+            return;
+        };
+        state.opened += missing;
+        let together = Together::new(missing, round);
+        for place in 0..missing {
+            let turn = Turn(together.clone(), place);
+            let opening = tokio::spawn(open(to.clone(), turn.clone()));
+            state
+                .unused
+                .push_back((Instant::now(), Opening(opening, turn)));
+        }
+        // The copy may turn out not to need them.
+        let (ahead, kept) = (Arc::downgrade(self), self.kept);
+        tokio::spawn(async move {
+            tokio::time::sleep(kept).await;
+            if let Some(ahead) = ahead.upgrade() {
+                let unused = &mut ahead.state.lock().unwrap().unused;
+                unused.retain(|(since, _)| since.elapsed() < kept);
+            }
+        });
+    }
+}
+impl State {
+    fn leads(&self, to: &http::Uri) -> bool {
+        let there = self.to.as_ref();
+        there.is_some_and(|there| {
+            (there.scheme(), there.authority()) == (to.scheme(), to.authority())
+        })
+    }
+    /// Start over if a request goes elsewhere. That happens once, if a bucket turns out to
+    /// be in another region. Some requests may still go to the first address then.
+    fn lead(&mut self, to: &http::Uri) {
+        if self.moved || self.leads(to) {
+            return;
+        }
+        let mut place = Parts::default();
+        place.scheme = to.scheme().cloned();
+        place.authority = to.authority().cloned();
+        place.path_and_query = Some(PathAndQuery::from_static("/"));
+        *self = Self {
+            wanted: self.wanted,
+            to: http::Uri::from_parts(place).ok(),
+            moved: self.to.is_some(),
+            ..Self::default()
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests;

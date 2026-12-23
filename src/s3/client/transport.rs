@@ -42,27 +42,48 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
+
+mod ahead;
+pub(in crate::s3) use ahead::Ahead;
+use ahead::Turn;
 
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
-    http_client_for(false)
+    http_client_for(Default::default(), None, false)
 }
 
-pub(in crate::s3) fn http_client_for(short_of_memory: bool) -> SharedHttpClient {
-    client(Connect::new(short_of_memory))
+#[cfg(test)]
+fn with_trust(config: rustls::ClientConfig) -> SharedHttpClient {
+    http_client_for(Default::default(), Some(config), false)
 }
 
-pub(in crate::s3) fn http_client_with_tls(
-    config: rustls::ClientConfig,
+/// Requests take the connections that are opened `ahead` of them. HTTPS goes by `tls`.
+/// Without that, it loads the system's root certificates once it needs them.
+pub(in crate::s3) fn http_client_for(
+    ahead: Arc<Ahead>,
+    tls: Option<rustls::ClientConfig>,
     short_of_memory: bool,
 ) -> SharedHttpClient {
-    client(Connect::with_tls(config, short_of_memory))
+    let connect = Connect::new(ahead.clone(), tls, short_of_memory);
+    let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
+    ahead.opens_with(move |to, turn| {
+        let turn = Some(turn);
+        let tcp = Tcp {
+            turn,
+            ..tcp.clone()
+        };
+        within_time(connect_to(to, tcp, https.clone()))
+    });
+    let client = legacy::Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .build(connect);
+    SharedHttpClient::new(Transport { client, ahead })
 }
 
 /// What the kernel takes of an upload before it can send it, where memory is
@@ -89,11 +110,6 @@ fn keep_little_unsent(stream: &TcpStream) {
     let _ = stream;
 }
 
-#[cfg(test)]
-fn with_trust(config: rustls::ClientConfig) -> SharedHttpClient {
-    http_client_with_tls(config, false)
-}
-
 /// The system asks the other end for a sign of life this often while there is nothing to
 /// send, and ends the connection after so many times in vain, a quarter of an hour. Linux
 /// normally tries to send something for about as long. A connection can die without
@@ -102,36 +118,11 @@ fn with_trust(config: rustls::ClientConfig) -> SharedHttpClient {
 const ASKS_EVERY: Duration = Duration::from_secs(30);
 const ASKS: u32 = 30;
 
-fn tcp_connector() -> TcpConnector<Names> {
-    let mut tcp = TcpConnector::new_with_resolver(Names(CoalescingDns::default()));
-    tcp.set_nodelay(true);
-    // `Connect` handles both HTTP and HTTPS addresses and enforces the scheme.
-    tcp.enforce_http(false);
-    tcp.set_keepalive(Some(ASKS_EVERY));
-    tcp.set_keepalive_interval(Some(ASKS_EVERY));
-    tcp.set_keepalive_retries(Some(ASKS));
-    tcp
-}
-
-fn https_connector(
-    tcp: TcpConnector<Names>,
-    mut config: rustls::ClientConfig,
-) -> HttpsConnector<TcpConnector<Names>> {
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let mut connector = HttpsConnector::from((tcp, config));
-    connector.enforce_https();
-    connector
-}
-
-fn client(connect: Connect) -> SharedHttpClient {
-    let client = legacy::Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .build(connect);
-    SharedHttpClient::new(Transport(client))
-}
-
 #[derive(Clone, Debug)]
-struct Transport(legacy::Client<Connect, SdkBody>);
+struct Transport {
+    client: legacy::Client<Connect, SdkBody>,
+    ahead: Arc<Ahead>,
+}
 impl HttpClient for Transport {
     fn http_connector(
         &self,
@@ -153,7 +144,8 @@ impl HttpConnector for Transport {
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
             capture.set_connection_retriever(move || metadata(&connection));
         }
-        let response = self.0.request(request);
+        self.ahead.asked(request.uri());
+        let response = self.client.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
             HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
@@ -218,115 +210,167 @@ impl std::fmt::Display for ConnectTimedOut {
 }
 impl Error for ConnectTimedOut {}
 
-/// Connects within `CONNECT_TIMEOUT`, TLS included.
-///
+type Stream = MaybeHttpsStream<TokioIo<TcpStream>>;
+type Connecting<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Send>>;
+
+/// Connects within `CONNECT_TIMEOUT`, TLS included, unless there is a connection
+/// that was opened ahead.
+#[derive(Clone, Debug)]
+struct Connect {
+    tcp: Tcp,
+    https: Arc<OnceLock<Arc<rustls::ClientConfig>>>,
+    ahead: Arc<Ahead>,
+}
+impl Connect {
+    fn new(ahead: Arc<Ahead>, tls: Option<rustls::ClientConfig>, short_of_memory: bool) -> Self {
+        let tcp = Tcp {
+            names: CoalescingDns::default(),
+            short_of_memory,
+            ahead: Arc::downgrade(&ahead),
+            turn: None,
+        };
+        let https = tls.map_or_else(OnceLock::new, |tls| OnceLock::from(with_http1(tls)));
+        let https = Arc::new(https);
+        Self { tcp, https, ahead }
+    }
+}
+fn with_http1(mut tls: rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(tls)
+}
 /// Plain HTTP connects over TCP without loading the system's TLS root
 /// certificates; HTTPS uses pre-warmed TLS when supplied or initializes it
 /// once on a blocking thread on first use.
-#[derive(Clone, Debug)]
-struct Connect {
-    tcp: TcpConnector<Names>,
-    https: Arc<OnceLock<HttpsConnector<TcpConnector<Names>>>>,
-    short_of_memory: bool,
-}
-impl Connect {
-    fn new(short_of_memory: bool) -> Self {
-        Self {
-            tcp: tcp_connector(),
-            https: Arc::new(OnceLock::new()),
-            short_of_memory,
+async fn connect_to(
+    uri: http::Uri,
+    mut tcp: Tcp,
+    https: Arc<OnceLock<Arc<rustls::ClientConfig>>>,
+) -> Result<Stream, BoxError> {
+    match uri.scheme() {
+        Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
+            return Ok(MaybeHttpsStream::Http(tcp.call(uri).await?));
         }
-    }
-
-    fn with_tls(config: rustls::ClientConfig, short_of_memory: bool) -> Self {
-        let tcp = tcp_connector();
-        let https = https_connector(tcp.clone(), config);
-        Self {
-            tcp,
-            https: Arc::new(OnceLock::from(https)),
-            short_of_memory,
+        Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {}
+        Some(scheme) => {
+            let message = format!("unsupported scheme {scheme}");
+            return Err(std::io::Error::other(message).into());
         }
+        None => return Err(std::io::Error::other("missing scheme").into()),
     }
+    let tls = match https.get() {
+        Some(tls) => tls.clone(),
+        None => {
+            let tls = tokio::task::spawn_blocking(crate::tls::client_config).await?;
+            https.get_or_init(|| with_http1(tls)).clone()
+        }
+    };
+    HttpsConnector::from((tcp, tls)).call(uri).await
 }
-
-async fn connect_with_timeout<F>(
-    connecting: F,
-    short_of_memory: bool,
-) -> Result<MaybeHttpsStream<TokioIo<TcpStream>>, BoxError>
-where
-    F: Future<Output = Result<MaybeHttpsStream<TokioIo<TcpStream>>, BoxError>>,
-{
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-        .await
-        .map_err(|_| ConnectTimedOut)??;
-    if short_of_memory {
-        keep_little_unsent(match &stream {
-            MaybeHttpsStream::Http(tcp) => tcp.inner(),
-            MaybeHttpsStream::Https(tls) => tls.inner().get_ref().0.inner().inner(),
-        });
-    }
-    Ok(stream)
+fn within_time(
+    connect: impl Future<Output = Result<Stream, BoxError>> + Send + 'static,
+) -> Connecting<Stream> {
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect);
+    Box::pin(async move { connected.await.map_err(|_| ConnectTimedOut)? })
 }
-
-type Connecting<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send>>;
 impl Service<http::Uri> for Connect {
-    type Response = MaybeHttpsStream<TokioIo<TcpStream>>;
+    type Response = Stream;
     type Error = BoxError;
-    type Future = Connecting<Self::Response, Self::Error>;
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.tcp.poll_ready(cx).map_err(Into::into)
+    type Future = Connecting<Stream>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let short_of_memory = self.short_of_memory;
-        match uri.scheme() {
-            Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
-                let tcp = self.tcp.call(uri);
-                Box::pin(connect_with_timeout(
-                    async move { Ok(MaybeHttpsStream::Http(tcp.await?)) },
-                    short_of_memory,
-                ))
-            }
-            Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
-                if let Some(mut https) = self.https.get().cloned() {
-                    Box::pin(connect_with_timeout(https.call(uri), short_of_memory))
-                } else {
-                    let tcp = self.tcp.clone();
-                    let https = self.https.clone();
-                    Box::pin(connect_with_timeout(
-                        async move {
-                            let config =
-                                tokio::task::spawn_blocking(crate::tls::client_config).await?;
-                            let mut connector =
-                                https.get_or_init(|| https_connector(tcp, config)).clone();
-                            connector.call(uri).await
-                        },
-                        short_of_memory,
-                    ))
+        let (ahead, kept) = (self.ahead.take(&uri), self.ahead.kept);
+        let (tcp, https) = (self.tcp.clone(), self.https.clone());
+        let connect = async move {
+            if let Some(ahead) = ahead {
+                // If it was lost, there is time left for another.
+                if let Ok(Some(mut stream)) = tokio::time::timeout(kept, ahead).await {
+                    if is_open(&mut stream) {
+                        return Ok(stream);
+                    }
                 }
             }
-            Some(scheme) => {
-                let message = format!("unsupported scheme {scheme}");
-                Box::pin(async move { Err(std::io::Error::other(message).into()) })
+            connect_to(uri, tcp, https).await
+        };
+        within_time(connect)
+    }
+}
+/// Whether the service has kept its end of a `stream` open that was not used yet. It
+/// has nothing to say before it gets a request.
+fn is_open(stream: &mut Stream) -> bool {
+    let mut byte = [std::mem::MaybeUninit::uninit()];
+    let mut byte = hyper::rt::ReadBuf::uninit(&mut byte);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let said = hyper::rt::Read::poll_read(Pin::new(stream), &mut cx, byte.unfilled());
+    said.is_pending()
+}
+
+/// Connects without TLS, and tells how far away the service is.
+#[derive(Clone, Debug)]
+struct Tcp {
+    names: CoalescingDns,
+    short_of_memory: bool,
+    ahead: Weak<Ahead>,
+    turn: Option<Turn>,
+}
+/// When the name of the service was known.
+type LookedUp = Arc<OnceLock<Instant>>;
+impl Service<http::Uri> for Tcp {
+    type Response = TokioIo<TcpStream>;
+    type Error = BoxError;
+    type Future = Connecting<TokioIo<TcpStream>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let (began, looked_up) = (Instant::now(), LookedUp::default());
+        let names = Names(self.names.clone(), looked_up.clone());
+        let mut connector = TcpConnector::new_with_resolver(names);
+        connector.set_nodelay(true);
+        // `connect_to` handles both kinds of addresses.
+        connector.enforce_http(false);
+        connector.set_keepalive(Some(ASKS_EVERY));
+        connector.set_keepalive_interval(Some(ASKS_EVERY));
+        connector.set_keepalive_retries(Some(ASKS));
+        let (connected, ahead) = (connector.call(uri.clone()), self.ahead.clone());
+        let (short_of_memory, turn) = (self.short_of_memory, self.turn.clone());
+        Box::pin(async move {
+            if let Some(turn) = &turn {
+                turn.starts();
             }
-            None => Box::pin(async move { Err(std::io::Error::other("missing scheme").into()) }),
-        }
+            let stream = connected.await?;
+            if short_of_memory {
+                keep_little_unsent(stream.inner());
+            }
+            if let Some(turn) = turn {
+                turn.comes().await;
+                return Ok(stream);
+            }
+            if let Some(ahead) = ahead.upgrade() {
+                let began = looked_up.get().copied().unwrap_or(began);
+                ahead.connected(&uri, began.elapsed());
+            }
+            Ok(stream)
+        })
     }
 }
 
 /// Looks up the names of services.
 #[derive(Clone, Debug)]
-struct Names(CoalescingDns);
+struct Names(CoalescingDns, LookedUp);
 impl Service<Name> for Names {
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = BoxError;
-    type Future = Connecting<Self::Response, Self::Error>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    type Future = Connecting<Self::Response>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, name: Name) -> Self::Future {
-        let dns = self.0.clone();
+        let (dns, looked_up) = (self.0.clone(), self.1.clone());
         Box::pin(async move {
             let found = dns.resolve_dns(name.as_str()).await?;
+            let _ = looked_up.set(Instant::now());
             // The connector sets the port.
             let addresses = found.into_iter().map(|ip| SocketAddr::new(ip, 0));
             Ok(addresses.collect::<Vec<_>>().into_iter())

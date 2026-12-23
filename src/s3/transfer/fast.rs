@@ -15,6 +15,16 @@ pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 
+/// About how many files of `average` size are sent at once at first if the service is
+/// some way off.
+pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
+    match average < SMALL_UPLOAD {
+        true if tigris => MULTIPART_REQUESTS,
+        true => tuning::FAR_SMALL_REQUESTS,
+        false => tuning::INITIAL_REQUESTS,
+    }
+}
+
 const LOCAL_PART: u64 = 64 << 20;
 const TIGRIS_PART: u64 = 16 << 20;
 const LOCAL_WORKERS: usize = 4;
