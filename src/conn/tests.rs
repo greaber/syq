@@ -3787,7 +3787,7 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         ]);
         let sent = conn.requests_sent().unwrap();
         let registration = conn.send_pending(Request::TransportStats).unwrap();
-        conn.scan_registered(b"root", true, false).unwrap();
+        conn.scan_registered(b"root", true, false, None).unwrap();
         // Its reply comes first, and the scan waits behind it.
         assert!(matches!(conn.take_reply(registration), Ok(Response::Ok)));
         if registered {
@@ -3806,6 +3806,85 @@ fn a_registered_scan_is_taken_by_the_next_scan_of_its_source() {
         );
         assert_eq!(result.is_ok(), expected);
         assert_eq!(conn.requests_sent(), Some(sent + 2));
+    }
+}
+
+/// The contents that come with a listing are kept if they were asked for and
+/// are no more than that.
+#[test]
+fn a_listing_brings_only_the_contents_that_were_asked_for() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let session = crate::descriptor_broker::DescriptorSessionSlot::default();
+    let ticket = session
+        .register(std::fs::File::open(temporary.path()).unwrap())
+        .unwrap();
+    let source = RegisteredPath::new(ticket.root_id(), b"source".to_vec()).unwrap();
+    let mut with_attributes = entry(b"file");
+    with_attributes.inode_metadata = Some(Box::new(crate::inode_metadata::InodeMetadata {
+        xattrs: Some(crate::inode_metadata::ExtendedAttributes {
+            privileged: false,
+            values: vec![(b"user.x".to_vec(), vec![b'x'; 100])],
+        }),
+        ..Default::default()
+    }));
+    let contents = |path: &[u8], bytes: usize, source: Option<Entry>| {
+        let block = crate::proto::SmallBlock {
+            source,
+            data: vec![1; bytes],
+            hash: [0; 32],
+        };
+        Response::ScanContents(vec![(path.to_vec(), block)])
+    };
+    let listing = || Response::ScanBatch(vec![entry(b"")]);
+    for (asked, replies, kept) in [
+        (Some(20), vec![contents(b"file", 20, None), listing()], true),
+        (
+            Some(20),
+            vec![contents(b"file", 21, None), listing()],
+            false,
+        ),
+        (
+            Some(20),
+            vec![contents(b"file", 20, Some(with_attributes)), listing()],
+            false,
+        ),
+        (
+            Some(20),
+            vec![contents(b"../file", 20, None), listing()],
+            false,
+        ),
+        (
+            Some(20),
+            vec![listing(), contents(b"file", 20, None)],
+            false,
+        ),
+        (
+            Some(20),
+            vec![contents(b"a", 5, None), contents(b"b", 5, None), listing()],
+            false,
+        ),
+        (None, vec![contents(b"file", 20, None), listing()], false),
+    ] {
+        let described = format!("{asked:?} {replies:?}");
+        let mut conn = connection_replaying(&[replies, vec![Response::ScanDone]].concat());
+        let store = ListedContents::default();
+        let asked = asked.map(|bytes| (bytes, store.clone()));
+        conn.scan_registered(b"root", true, false, asked).unwrap();
+        conn.registered_scan_is_of(&source);
+        let result = conn.scan(
+            b"root",
+            Some(&source),
+            true,
+            &[],
+            false,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |warning| panic!("{warning}"),
+        );
+        assert_eq!(result.is_ok(), kept, "{described}");
+        if kept {
+            assert_eq!(store.lock().unwrap()[&b"source/file"[..]].data, [1; 20]);
+        }
     }
 }
 
@@ -5172,9 +5251,11 @@ fn a_timed_request_is_not_waited_for_and_reports_its_round_trip_once_read() {
     let arrived_within = before_send.elapsed();
     // The time ends when the reply arrives, however much later it is read.
     std::thread::sleep(std::time::Duration::from_millis(100));
+    let seen = conn.timed_round_trip();
     let round_trip = conn
         .take_timed_round_trip()
         .expect("the arrived reply is read without a later one");
+    assert_eq!(seen, Some(round_trip), "it is still there to take");
     assert!(round_trip >= wait, "{round_trip:?}");
     assert!(
         round_trip <= arrived_within,

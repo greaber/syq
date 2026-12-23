@@ -915,3 +915,224 @@ fn oversized_link_lookup_allows_later_ordinary_batches() {
     let early = fs::read_to_string(t.path("early")).unwrap();
     assert!(early.lines().any(|l| l == "used"), "{early}");
 }
+
+/// A small source is looked up along with preparing its destination, so its
+/// batches ask nothing themselves.
+#[test]
+fn a_small_upload_is_looked_up_as_its_destination_is_prepared() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    fill(&t.path("src"), "f", 20);
+    fill(&t.path("src/a/b"), "g", 20);
+    std::os::unix::fs::symlink("f00000", t.path("src/link")).unwrap();
+    // How many batches asked nothing themselves, and all lookups of batches.
+    let run = |extra: &[&str], env: &[(&str, &str)]| {
+        let _ = fs::remove_file(t.path("foreseen"));
+        let log = t.s("foreseen");
+        let env = [&[("SYQ_TEST_FORESEEN_LOOKUPS", &log[..])], env].concat();
+        let output = copy_with_batch(&t, &rsh, extra, &env, None);
+        assert_output_ok(&output);
+        let early = fs::read_to_string(t.path("early")).unwrap_or_default();
+        let used = early.lines().filter(|line| *line == "shared used");
+        (used.count(), batch_lookups(&t), stdout(&output))
+    };
+    let changes = |output: &str| {
+        let lines = output.lines().filter(|line| !line.starts_with("skip "));
+        lines.filter(|line| line.contains("g0000")).count()
+    };
+    // Nothing is asked about a new destination, nor an empty one.
+    assert_eq!(&run(&[], &[]).1, &0);
+    fs::remove_dir_all(t.path("dst")).unwrap();
+    fs::create_dir(t.path("dst")).unwrap();
+    assert_eq!(&run(&[], &[]).1, &0);
+
+    let (foreseen, asked, output) = run(&[], &[]);
+    assert_eq!((foreseen, asked), (1, 1), "{output}");
+    assert!(output.contains("transferred 0 files"), "{output}");
+    assert!(output.contains(" 0 dirs created"), "{output}");
+    // A preview takes it too, and a copy that has something to do.
+    fs::write(t.path("src/a/b/g00007"), b"changed").unwrap();
+    fs::remove_file(t.path("dst/a/b/g00008")).unwrap();
+    let (foreseen, asked, output) = run(&["--dry-run", "-v"], &[]);
+    assert_eq!((foreseen, asked), (1, 1), "{output}");
+    assert_eq!(changes(&output), 2, "{output}");
+    let (foreseen, asked, output) = run(&["-v"], &[]);
+    assert_eq!((foreseen, asked), (1, 1), "{output}");
+    assert_eq!(changes(&output), 2, "{output}");
+    assert_eq!(read(&t.path("dst/a/b/g00007")), b"changed");
+    // Without a directory, the receiver leaves what others hold open, and
+    // the batch asks for it once the directory is there.
+    fs::remove_dir_all(t.path("dst/a")).unwrap();
+    let (foreseen, _, output) = run(&[], &[]);
+    assert_eq!(foreseen, 1, "{output}");
+    for index in 0..20 {
+        let file = format!("a/b/g{index:05}");
+        assert_eq!(
+            read(&t.path(&format!("dst/{file}"))),
+            read(&t.path(&format!("src/{file}")))
+        );
+    }
+
+    // Names that are left out are not told to the receiver, so rules that
+    // leave some out go without this. So does what a large source holds.
+    for rules in [["--ignore", "g*"], ["--where", "src.name != 'link'"]] {
+        let (foreseen, asked, output) = run(&rules, &[]);
+        assert_eq!((foreseen, asked), (0, 1), "{output}");
+    }
+    fill(&t.path("src/c"), "h", 2100);
+    let (foreseen, _, output) = run(&[], &[]);
+    assert_eq!(foreseen, 0, "{output}");
+    fs::remove_dir_all(t.path("src/c")).unwrap();
+    fs::remove_dir_all(t.path("dst/c")).unwrap();
+
+    // Names that compress badly would hold up the reply of a new destination.
+    let random = prng(10_000, 1430);
+    fs::create_dir(t.path("src/e")).unwrap();
+    for name in random.chunks(20) {
+        let name: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
+        fs::write(t.path(&format!("src/e/{name}")), b"data").unwrap();
+    }
+    run(&[], &[]);
+    assert!(!told(&t));
+    fs::remove_dir_all(t.path("src/e")).unwrap();
+
+    // More than the reply should hold: 4 KB for each link.
+    fill(&t.path("src/d"), "i", 1500);
+    let target = "t".repeat(4000);
+    fs::create_dir(t.path("dst/d")).unwrap();
+    for index in 0..1500 {
+        let link = t.path(&format!("dst/d/i{index:05}"));
+        if let Err(error) = std::os::unix::fs::symlink(&target, link) {
+            // Some systems permit only short targets.
+            assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+            return;
+        }
+    }
+    let (foreseen, _, output) = run(&[], &[]);
+    assert!(told(&t));
+    assert_eq!(foreseen, 0, "{output}");
+    assert_eq!(read(&t.path("dst/d/i00007")), b"data");
+}
+
+/// Whether the last copy told the receiver the names in its source.
+fn told(t: &Tmp) -> bool {
+    let log = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
+    log.contains("told ")
+}
+
+/// A copy that will not take place, or that leaves files out by their size,
+/// does not tell the receiver what the source holds.
+#[test]
+fn a_receiver_is_told_no_names_that_it_has_no_use_for() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    fill(&t.path("src"), "f", 20);
+    fill(&t.path("dst"), "f", 5);
+    // Each previews a copy of `src` to `dst`, which exists. The numbers are
+    // how the command ends.
+    for (command, tells, status) in [
+        ("cp src --to host --into DST", true, 0),
+        ("cp --srcs-in src --to host --into DST", true, 0),
+        ("cp --srcs-in src --to host --into-new DST", false, 1),
+        ("cp --src-non-dir src --to host --into DST", false, 1),
+        (
+            "cp --srcs-in src --to host --into DST --copy-if src.size>9B",
+            false,
+            0,
+        ),
+        ("rsync -a src/ host:DST/", true, 0),
+        ("rsync -a src/ host:DST/ --max-size=1", false, 0),
+    ] {
+        let _ = fs::remove_file(t.path("foreseen"));
+        let command = command.replace("DST", &t.s("dst"));
+        let output = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(command.split(' '))
+            .args(["-n", "--rsh"])
+            .arg(&rsh)
+            .args(if command.starts_with("cp") {
+                ["--no-tcp", "--syq-path", env!("CARGO_BIN_EXE_syq")]
+            } else {
+                ["--syq-no-tcp", "--rsync-path", env!("CARGO_BIN_EXE_syq")]
+            })
+            .current_dir(t.path(""))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+            .env("SYQ_TEST_FORESEEN_LOOKUPS", t.path("foreseen"))
+            .env("SYQ_TEST_EARLY_LOOKUPS", t.path("foreseen"))
+            .run()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{command}: {output:?}");
+        assert_eq!(told(&t), tells, "{command}: {output:?}");
+        let used = fs::read_to_string(t.path("foreseen")).unwrap_or_default();
+        assert_eq!(used.contains("shared used"), tells, "{command}: {used}");
+    }
+}
+
+/// The destination is prepared while a slow source is still being scanned. If
+/// it is refused, nobody waits for that. Otherwise the copy goes on with the
+/// same scan.
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_scan_holds_up_neither_the_destination_nor_its_refusal() {
+    for refused in [true, false] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        fill(&t.path("src"), "f", 5);
+        fill(&t.path("src/nested"), "g", 5);
+        if refused {
+            write(&t.path("dst"), b"in the way");
+        } else {
+            fill(&t.path("dst"), "f", 5);
+        }
+        let started = std::time::Instant::now();
+        let child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--srcs-in", &t.s("src"), "--to", "host", "--into"])
+            .arg(t.path("dst"))
+            .arg("--rsh")
+            .arg(&rsh)
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--no-tcp", "--no-progress"])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("lookups"))
+            .env("SYQ_TEST_FORESEEN_LOOKUPS", t.path("foreseen"))
+            .env("SYQ_TEST_HOLD_SOURCE_SCAN_DIRECTORY", "nested")
+            .env("SYQ_TEST_SOURCE_SCAN_DIRECTORY_READY_FILE", t.path("ready"))
+            .env(
+                "SYQ_TEST_SOURCE_SCAN_DIRECTORY_CONTINUE_FILE",
+                t.path("continue"),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        if !refused {
+            // Both, although the listing is held for a minute.
+            wait_for(
+                "the preparation during the scan",
+                std::time::Duration::from_secs(30),
+                || t.path("ready").exists() && t.path("lookups").exists(),
+            );
+            release_confinement_barrier(&t.path("continue"));
+        }
+        let output = child.wait_with_output().unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(45), "{elapsed:?}");
+        assert_eq!(output.status.success(), !refused, "{output:?}");
+        assert!(!told(&t));
+        if refused {
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(errors.contains("exists but is not a directory"), "{errors}");
+        } else {
+            assert_eq!(fs::read_dir(t.path("dst")).unwrap().count(), 6);
+            assert_eq!(fs::read_dir(t.path("dst/nested")).unwrap().count(), 5);
+        }
+    }
+}

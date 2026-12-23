@@ -5,6 +5,12 @@ use std::borrow::Cow;
 /// whole comparison blocks, or one block when blocks are larger.
 const DIFFERING_READ_CHUNK: u64 = 1 << 20;
 
+/// The most files that are read as they are listed (`FsOps::read_listed`),
+/// which a receiver would have copied with one worker, and how long that may
+/// delay the listing. Several workers read faster where it takes this long.
+const LISTED_FILES: usize = 128;
+const LISTED_READING: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// What `--in-place=update` would have done to a file it refuses
 /// (`vouch::replace_required`).
 const UPDATE_IN_PLACE: &str = "update it in place";
@@ -2491,6 +2497,76 @@ impl FsOps {
         Ok(Response::SmallBlocks(blocks))
     }
 
+    /// The files among `listed`, which are entries of `source`, if there are
+    /// few and they take no more than `bytes` together with their attributes.
+    /// Those that cannot be read are left out, and so are the last ones if
+    /// reading takes long.
+    pub(crate) fn read_listed(
+        &mut self,
+        source: &RegisteredPath,
+        listed: &[Entry],
+        bytes: u32,
+    ) -> Result<Vec<(PathBytes, SmallBlock)>> {
+        let bytes = u64::from(bytes);
+        let attributes = |entry: &Entry| {
+            let attributes = entry.inode_metadata.as_ref();
+            attributes.map_or(0, |attributes| attributes.size_hint()) as u64
+        };
+        let files = || listed.iter().filter(|entry| entry.kind == Kind::File);
+        let total = files().try_fold(0u64, |total, entry| {
+            total
+                .checked_add(entry.size)?
+                .checked_add(attributes(entry))
+        });
+        if total.is_none_or(|total| total > bytes) || files().count() > LISTED_FILES {
+            #[cfg(debug_assertions)]
+            record_test_event("SYQ_TEST_LISTED_CONTENTS", format_args!("sent 0"))?;
+            return Ok(Vec::new());
+        }
+        let reads = files()
+            .map(|entry| {
+                Ok(SmallRead {
+                    path: entry.path.clone(),
+                    source: Some(source.join(&entry.path)?),
+                    // So that a request for the file opens it again.
+                    attempt: u32::MAX,
+                    len: entry.size as u32,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if reads.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.small_read_limit = Some(LISTED_READING);
+        #[cfg(debug_assertions)]
+        if let Ok(milliseconds) = std::env::var("SYQ_TEST_LISTED_READING_MS") {
+            self.small_read_limit = Some(std::time::Duration::from_millis(milliseconds.parse()?));
+        }
+        let blocks = self.read_small_sources(&reads, |_, _, data, hash| SmallBlock {
+            source: None,
+            data,
+            hash,
+        })?;
+        // The attributes were read again.
+        let mut room = bytes;
+        let files: Vec<_> = reads
+            .into_iter()
+            .zip(blocks)
+            .filter_map(|(read, block)| Some((read.path, block.ok()?)))
+            .take_while(|(_, block)| {
+                let left = room.checked_sub(block.bytes_with_attributes());
+                room = left.unwrap_or(0);
+                left.is_some()
+            })
+            .collect();
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_LISTED_CONTENTS",
+            format_args!("sent {}", files.len()),
+        )?;
+        Ok(files)
+    }
+
     /// Return only the blocks of each source whose comparison hashes differ
     /// from what the destination holds. Each source is compared a chunk of
     /// whole blocks at a time, so no more of it is held than one chunk and
@@ -4189,11 +4265,21 @@ impl FsOps {
                 symlink_policy,
                 require_search,
                 create,
+                names,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
-                self.prepare_destination(root, within, *symlink_policy, *require_search, *create)
-                    .map(|prepared| Response::DestinationPrepared(Box::new(prepared)))
+                let mut prepared = self.prepare_destination(
+                    root,
+                    within,
+                    *symlink_policy,
+                    *require_search,
+                    *create,
+                )?;
+                if let (Some(names), Some(selected)) = (names, &mut prepared.selected) {
+                    selected.found = self.look_up_in_root(names, selected);
+                }
+                Ok(Response::DestinationPrepared(Box::new(prepared)))
             })(),
             Request::PrepareSmallFiles(request) => self.prepare_small_files(request),
             Request::CopySmallFiles(payloads) => self.copy_small_files(payloads),
@@ -4215,52 +4301,7 @@ impl FsOps {
                 directories,
                 others,
                 strict_metadata,
-            } => (|| {
-                #[cfg(debug_assertions)]
-                record_test_event(
-                    "SYQ_TEST_DESTINATION_LOOKUPS",
-                    format_args!(
-                        "batch {} {} {strict_metadata}",
-                        directories.len(),
-                        others.len()
-                    ),
-                )?;
-                let mut dir_entries = if *strict_metadata {
-                    self.prune_lookup(directories)?
-                } else {
-                    self.stat_many(directories, false)
-                };
-                let mut bytes = 0;
-                if self.preserving_inode_metadata()
-                    && !self.capture_plan_entries(directories, &mut dir_entries, &mut bytes)
-                {
-                    return Ok(Response::BatchPlanDeferred);
-                }
-                let safe_to_stat_others = dir_entries.iter().all(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.kind == Kind::Dir && entry.mode & 0o700 == 0o700)
-                });
-                let others = if safe_to_stat_others {
-                    let mut entries = if *strict_metadata {
-                        self.prune_lookup(others)?
-                    } else {
-                        self.stat_many(others, false)
-                    };
-                    if self.preserving_inode_metadata()
-                        && !self.capture_plan_entries(others, &mut entries, &mut bytes)
-                    {
-                        return Ok(Response::BatchPlanDeferred);
-                    }
-                    Some(entries)
-                } else {
-                    None
-                };
-                Ok(Response::BatchPlan {
-                    directories: dir_entries,
-                    others,
-                })
-            })(),
+            } => self.plan_batch(directories, others, *strict_metadata),
             Request::WidenDirectories {
                 directories,
                 remember,
@@ -4579,12 +4620,14 @@ impl FsOps {
                 if puts.iter().any(|p| p.flags & flags::REPORT_IDENTITY != 0) {
                     Ok(Response::PublishedBatch(results))
                 } else {
-                    Ok(Response::Applied(
-                        results
-                            .into_iter()
-                            .map(|r| r.map(|_| Applied::Done))
-                            .collect(),
-                    ))
+                    let results = results
+                        .into_iter()
+                        .map(|r| r.map(|_| Applied::Done))
+                        .collect();
+                    Ok(match self.directory_turns.take() {
+                        Some(turns) => Response::AppliedInTurns(results, turns),
+                        None => Response::Applied(results),
+                    })
                 }
             }
             Request::HashBlocks {
@@ -4800,7 +4843,10 @@ impl FsOps {
             (Request::CopyLocal { dst, inplace, .. }, Response::EndpointError(error)) => {
                 self.annotate_permission_failure(dst, if *inplace { 0o100 } else { 0o300 }, error)
             }
-            (Request::PutSmallBatch(puts), Response::Applied(results)) => {
+            (
+                Request::PutSmallBatch(puts),
+                Response::Applied(results) | Response::AppliedInTurns(results, _),
+            ) => {
                 for (put, result) in puts.iter().zip(results) {
                     if let Err(error) = result {
                         self.annotate_permission_failure(&put.path, 0o300, error);
