@@ -3181,8 +3181,10 @@ fn only_the_files_of_i_and_f_are_named_from_the_root() {
         assert_eq!(words(&absolute(unchanged, "/d")), words(unchanged));
     }
     assert_eq!(absolute("-i key", "/a b"), "-i '/a b/key'");
-    // ssh would expand the directory's name.
+    // ssh would expand the directory's name, but nothing for `-F`.
     assert_eq!(absolute("-i key", "/100%"), "-i key");
+    assert_eq!(absolute("-F conf", "/100%"), "-F '/100%/conf'");
+    assert_eq!(absolute("-F '~/conf'", "/d"), "-F '/d/~/conf'");
 }
 
 #[test]

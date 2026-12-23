@@ -175,13 +175,14 @@ pub(crate) fn rsh_persists_connections(rsh: &str) -> bool {
 /// so that they also work in another one. Everything else stays as it is: only
 /// ssh knows whether another value is a path, and how to quote it.
 pub(crate) fn absolute_ssh_files(options: &[String], directory: &std::path::Path) -> Vec<String> {
-    let absolute = |path: &str| {
+    let absolute = |letter: u8, path: &str| {
         let absolute = directory.join(path).to_str()?.to_owned();
-        // ssh expands these, also in the directory's name.
+        // ssh expands these in a key's name, also in the directory's part.
+        let expands = path.starts_with(['~', '%', '$']) || absolute.contains(['%', '$']);
         let as_written = path.is_empty()
-            || path.starts_with(['/', '~', '%', '$'])
+            || path.starts_with('/')
             || path.eq_ignore_ascii_case("none")
-            || absolute.contains(['%', '$']);
+            || (letter == b'i' && expands);
         (!as_written).then_some(absolute)
     };
     let mut found = options.to_vec();
@@ -197,7 +198,8 @@ pub(crate) fn absolute_ssh_files(options: &[String], directory: &std::path::Path
         else {
             continue;
         };
-        let names_file = matches!(argument.as_bytes()[at], b'i' | b'F');
+        let letter = argument.as_bytes()[at];
+        let names_file = matches!(letter, b'i' | b'F');
         let inline = at + 1 < argument.len();
         let value = if inline {
             &argument[at + 1..]
@@ -208,7 +210,7 @@ pub(crate) fn absolute_ssh_files(options: &[String], directory: &std::path::Path
                 None => break,
             }
         };
-        if let Some(path) = names_file.then(|| absolute(value)).flatten() {
+        if let Some(path) = names_file.then(|| absolute(letter, value)).flatten() {
             if inline {
                 found[index - 1] = format!("{}{path}", &argument[..=at]);
             } else {
