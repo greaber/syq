@@ -459,7 +459,7 @@ impl FsOps {
             )?
             || crate::inode_metadata::would_change_besides_atime(file, inode, meta.mode)?
             || crate::inode_metadata::donor_only_attributes(file, inode, &mut || {
-                new_file_attributes(parent.directory(), &parent_metadata)
+                new_file_attributes(parent.directory(), &parent_metadata, meta.mode)
             })?
         {
             return Ok(None);
@@ -517,9 +517,10 @@ impl FsOps {
     }
 }
 
-/// What a probe in each directory, by its identity, showed a new file gets:
-/// its extended attributes, or None where none could be created.
-type NewFileAttributes = HashMap<(u64, u64), Option<crate::inode_metadata::AttributeList>>;
+/// What a probe in each directory, by its identity, showed a new file with
+/// some permissions gets: its extended attributes, or None where none could
+/// be created.
+type NewFileAttributes = HashMap<(u64, u64, u32), Option<crate::inode_metadata::AttributeList>>;
 
 /// The extended attributes a new file gets in each directory, as
 /// `new_file_attributes` learned them. Every connection of the receiver
@@ -527,13 +528,15 @@ type NewFileAttributes = HashMap<(u64, u64), Option<crate::inode_metadata::Attri
 static NEW_FILE_ATTRIBUTES: Mutex<Option<NewFileAttributes>> = Mutex::new(None);
 const NEW_FILE_ATTRIBUTES_MAX: usize = 4096;
 
-/// The extended attributes a new file in `directory` gets, from one created
-/// there once (`rooted::with_new_file`); None where none can be created.
+/// The extended attributes a new file in `directory` with the permissions
+/// `mode` gets, from one created there once (`rooted::with_new_file`); None
+/// where none can be created.
 fn new_file_attributes(
     directory: &File,
     metadata: &fs::Metadata,
+    mode: u32,
 ) -> Option<crate::inode_metadata::AttributeList> {
-    let key = (metadata.dev(), metadata.ino());
+    let key = (metadata.dev(), metadata.ino(), mode & 0o777);
     let cache = || {
         NEW_FILE_ATTRIBUTES
             .lock()
@@ -543,7 +546,7 @@ fn new_file_attributes(
     if let Some(attributes) = known {
         return attributes;
     }
-    let attributes = crate::rooted::with_new_file(directory, |file| {
+    let attributes = crate::rooted::with_new_file(directory, mode, |file| {
         crate::inode_metadata::attributes(file).ok()
     })
     .ok()

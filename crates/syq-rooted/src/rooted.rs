@@ -47,9 +47,7 @@ use std::io;
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
@@ -4443,12 +4441,23 @@ fn probe_created_owner_unnamed(directory: &File) -> Option<(u64, u32)> {
     None
 }
 
-/// Create a file in `directory` and call `read` with it, to learn what the
-/// filesystem gives new files there, such as a security label. Linux makes
+/// Create a file in `directory` with the permissions `mode` and call `read`
+/// with it, to learn what the filesystem gives such files there: a security
+/// label, or on NFSv4 an access list that holds the permissions. Linux makes
 /// the file unnamed where the filesystem can; elsewhere a named file is
 /// created, closed and removed, which leaves the directory's modification
 /// time changed.
-pub fn with_new_file<T>(directory: &File, read: impl FnOnce(&File) -> T) -> io::Result<T> {
+pub fn with_new_file<T>(
+    directory: &File,
+    mode: u32,
+    read: impl FnOnce(&File) -> T,
+) -> io::Result<T> {
+    // As a file that is copied, it starts out private. A filesystem that
+    // refuses the permissions still shows what does not depend on them.
+    let read = |file: &File| {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
+        read(file)
+    };
     #[cfg(target_os = "linux")]
     if let Ok(file) = open_at(
         directory.as_raw_fd(),
