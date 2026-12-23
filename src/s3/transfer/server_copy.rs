@@ -342,7 +342,7 @@ impl Engine {
             // The streaming pass already saw this destination list out of
             // byte order. Probe once for listability and emptiness, then
             // let workers check keys with HEAD instead of walking in order.
-            if plan.len() >= 2 {
+            if plan.len() >= 2 && self.upload_keys.get().is_none() {
                 self.probe_destination(&self.destination_prefixes()?[0])
                     .await?;
             }

@@ -30,10 +30,7 @@ use super::{
 use crate::cli::{CopyCompare, IfExists, Location};
 use crate::rooted::{RelativePath, Root, RootMetadata};
 use anyhow::{ensure, Context, Result};
-use futures_util::{
-    future::{select, Either},
-    stream, StreamExt, TryStreamExt,
-};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -48,6 +45,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Semaphore;
 
 /// The most and the fewest keys to ask for on a page. A connection starts out
 /// slowly, so over a long distance several small pages arrive sooner than a
@@ -65,7 +63,10 @@ const TRIED: usize = 8;
 /// Keys to look for before deciding whether to go on: about what full pages
 /// sent at once show.
 const STAGE: usize = client::LISTING_REQUESTS * (PAGE - PAGE / ROOM);
-/// How often to look whether a listing beside another one is still of use.
+/// Objects that a listing beside another one can show beyond four times as many
+/// as that has shown.
+const FAR_MORE: usize = 10_000;
+/// How often to look whether such a listing is still of use.
 const LOOK: Duration = Duration::from_millis(10);
 /// Bytes in the target of a symlink, with a NUL, at the most on any system.
 const LONGEST_TARGET: usize = 4096;
@@ -118,7 +119,8 @@ impl Engine {
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
         let few = plan.len() < FEW;
-        if !self.remembers() || (few && plan.iter().all(|source| source.meta.len <= COMPARED)) {
+        if !self.remembers() || (few && plan.iter().all(|source| source.object_size() <= COMPARED))
+        {
             return Ok(false);
         }
         let prefix = &self.destination_prefixes()?[0];
@@ -438,14 +440,22 @@ impl Engine {
             &self.options.bucket,
             names,
         );
-        copies.expect_copies(&self.copies_prefix()?, &sources);
+        // Several sources are not where their copies are.
+        if native.locations.len() == 2 {
+            copies.expect_copies(&self.copies_prefix()?, &sources);
+        }
         let _ = (self.sources.set(sources), self.seen.set(copies));
+        // Beside these, one request asks about the source's name.
+        let requests = self.tuning.request_limit() - 1;
+        if !self.args.delete && requests > 2 {
+            let _ = self.listings.set(Semaphore::new(requests));
+        }
         Ok(())
     }
-    /// Whether to list the destination beside the source. Then each gets half
-    /// of the requests.
-    pub(super) fn lists_both(&self) -> bool {
-        self.sources.get().is_some() && !self.args.delete && self.tuning.request_limit() > 3
+    /// The requests that both listings of a copy between buckets share, if they
+    /// run at the same time.
+    pub(super) fn shared_listings(&self) -> Option<&Semaphore> {
+        self.listings.get()
     }
     /// Where all that a copy between buckets plans will be.
     fn copies_prefix(&self) -> Result<String> {
@@ -464,8 +474,9 @@ impl Engine {
             false => format!("{path}/"),
         })
     }
-    /// List the whole destination, for a copy that lists its source meanwhile,
-    /// and tells `planned` when it has.
+    /// List the destination, for a copy that lists its source meanwhile and
+    /// tells `planned` when it has. If neither was listed before, the source
+    /// has to turn out large enough first.
     async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
         let prefix = self.copies_prefix()?;
         let listed = |keys: HashMap<String, u64>| {
@@ -495,15 +506,18 @@ impl Engine {
                 seen.listed(entry);
             });
             *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
-            // The plan of a few objects can tell whether these are copies.
-            while sources.shown() < discovery::BACKGROUND_KEYS && !planned.load(Relaxed) {
+            while sources.shown() < discovery::BACKGROUND_KEYS {
+                if planned.load(Relaxed) {
+                    return Ok(());
+                }
                 tokio::time::sleep(LOOK).await;
             }
         }
         let requests = self
             .destination_listing_concurrency()
-            .min(self.tuning.request_limit());
+            .min(self.tuning.request_limit() - 1);
         let options = client::ListOptions {
+            slots: self.shared_listings(),
             seen: Some(seen),
             again: true,
             decided: true,
@@ -511,53 +525,62 @@ impl Engine {
         };
         let endpoint = self.options.endpoint.as_deref();
         let bucket = &self.options.bucket;
-        let requests = (requests / 2).max(1);
         let found =
             client::list_limited(&self.client, endpoint, bucket, &prefix, requests, options)
                 .await?;
         listed(found.into_objects().into_iter().collect());
         Ok(())
     }
-    /// Run `plan`, and list the destination beside it. Once there is a plan,
-    /// that goes on only for as long as at least half of what it shows are
-    /// copies of what is planned. Otherwise the listing that follows the plan
-    /// decides what is worth it.
+    /// Run `plan`, and list the destination beside it, for as long as that is
+    /// not far larger than the source. Once there is a plan, at least half of
+    /// what the listing shows have to be copies of what is planned. Otherwise
+    /// the listing that follows the plan decides what is worth it.
     pub(super) async fn plan_beside_copies(
         &self,
         plan: impl Future<Output = Result<super::DownloadPlan>>,
     ) -> Result<super::DownloadPlan> {
-        let Some(seen) = self.seen.get().filter(|_| self.lists_both()) else {
+        let both = self.shared_listings().and(self.sources.get());
+        let Some((sources, seen)) = both.zip(self.seen.get()) else {
             return plan.await;
         };
-        let planned = AtomicBool::new(false);
-        let copies = pin!(self.list_copies(&planned));
-        let (plan, listed) = match select(pin!(plan), copies).await {
-            Either::Right((listed, plan)) => (plan.await?, listed),
-            Either::Left((plan, mut copies)) => {
-                let plan = plan?;
-                planned.store(true, Relaxed);
-                let mut enough = 1;
-                let listed = loop {
-                    self.check_cancelled()?;
+        let is_planned = AtomicBool::new(false);
+        let (mut plan, mut copies) = (pin!(plan), pin!(self.list_copies(&is_planned)));
+        let mut planned = None;
+        let mut enough = 0;
+        let listed = loop {
+            tokio::select! {
+                found = &mut plan, if planned.is_none() => {
+                    let found = found?;
+                    is_planned.store(true, Relaxed);
+                    enough = found.jobs.len().div_ceil(16);
+                    planned = Some(found);
                     // Objects named one by one are asked about.
                     if !self.listed_source.load(Relaxed) {
                         break Ok(());
                     }
-                    let shown = seen.shown();
-                    if shown >= enough {
-                        let jobs = plan.jobs.iter();
-                        if jobs.filter(|job| job.shown(self)).count() * 2 < shown {
-                            break Ok(());
-                        }
-                        enough = shown * 2;
-                    }
-                    match select(copies, pin!(tokio::time::sleep(LOOK))).await {
-                        Either::Left((listed, _)) => break listed,
-                        Either::Right((_, going)) => copies = going,
-                    }
-                };
-                (plan, listed)
+                }
+                listed = &mut copies => break listed,
+                () = tokio::time::sleep(LOOK) => self.check_cancelled()?,
             }
+            let shown = seen.shown();
+            match &planned {
+                None if shown > 4 * sources.shown() + FAR_MORE => {
+                    seen.forget_unknown();
+                    break Ok(());
+                }
+                Some(planned) if shown >= enough.max(1) => {
+                    let copied = planned.jobs.iter().filter(|job| job.shown(self));
+                    if copied.count() * 2 < shown {
+                        break Ok(());
+                    }
+                    enough = shown * 2;
+                }
+                _ => {}
+            }
+        };
+        let plan = match planned {
+            Some(plan) => plan,
+            None => plan.await?,
         };
         self.optional_listing(listed)?;
         Ok(plan)

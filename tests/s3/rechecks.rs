@@ -256,6 +256,7 @@ fn respond(
             let source = source.trim_start_matches('/').strip_prefix("bucket/");
             let mut object = objects[source.unwrap()].clone();
             object.modified = now;
+            object.parts = false;
             if headers
                 .get("x-amz-metadata-directive")
                 .is_some_and(|v| v == "REPLACE")
@@ -787,10 +788,6 @@ fn equal_contents_are_left_alone_however_syq_finds_out() {
             }
         }
         assert_eq!(asked(&store.download(), "GET"), 3, "{case}");
-        for i in [0, 1, 3] {
-            let path = store.path(&format!("tree/{i:05}"));
-            std::fs::write(&path, contents[i].to_uppercase()).unwrap();
-        }
         assert_eq!(asked(&store.upload(&[]), "PUT"), 3, "{case}");
     }
 }
@@ -805,14 +802,22 @@ fn equal_contents_larger_than_a_part_are_left_alone() {
         std::fs::create_dir(store.path(tree)).unwrap();
         std::fs::write(store.path(&format!("{tree}/large")), &bytes).unwrap();
     }
+    std::fs::write(store.path("out/small"), "small").unwrap();
+    set_time(&store.path("out/small"), 1_600_000_000);
     let object = Stored {
         bytes,
         modified: 1_600_000_000,
         parts: false,
         metadata: BTreeMap::new(),
     };
-    let key = "backup/tree/large".to_owned();
-    store.state.objects.lock().unwrap().insert(key, object);
+    let small = Stored {
+        bytes: b"small".to_vec(),
+        ..object.clone()
+    };
+    for (name, object) in [("large", object), ("small", small)] {
+        let key = format!("backup/tree/{name}");
+        store.state.objects.lock().unwrap().insert(key, object);
+    }
     thread::sleep(SETTLES);
     // Even by a copy of one file, it is read once.
     for reads in [1, 0] {
@@ -821,6 +826,12 @@ fn equal_contents_larger_than_a_part_are_left_alone() {
         assert_eq!(store.compared(), reads);
         assert_eq!(asked(&store.download(), "GET"), 0);
         assert_eq!(store.compared(), reads);
+        for others in [&["backup/tree/small"][..], &[]] {
+            let named = [&["--from", "s3://bucket", "backup/tree/large"], others].concat();
+            let down = store.cp(&[&named[..], &["--into", "out"]].concat());
+            assert_eq!(asked(&down, "GET"), 0, "{others:?} {down:?}");
+            assert_eq!(store.compared(), reads, "{others:?}");
+        }
     }
 }
 
@@ -1614,6 +1625,15 @@ fn objects_uploaded_in_parts_are_the_only_ones_asked_about() {
         (20, 0),
         "{again:?}"
     );
+    // The copies that a service makes of them have other ETags. A question
+    // about each side then finds the same hash, stored by syq.
+    store.wait(10);
+    store.between(&["--srcs-in", "backup/tree"]);
+    for _ in 0..2 {
+        let again = store.between(&["--srcs-in", "backup/tree"]);
+        let counts = (asked(&again, "HEAD"), asked(&again, "COPY"));
+        assert_eq!(counts, (1 + 2 * 20, 0), "{again:?}");
+    }
 }
 
 fn only_said(store: &Store, matched: usize) {

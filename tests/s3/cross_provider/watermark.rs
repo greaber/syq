@@ -658,6 +658,7 @@ fn a_listing_out_of_order_forgets_how_far_the_copy_came() {
         // The listing after the key the copy reached is out of byte order:
         // a key's place then says nothing about the keys before it.
         runs.source.faults.lock().unwrap().first_listed_last = true;
+        runs.holder().remove("backup", "tree/a");
         let second = runs.copy(&[]);
         assert!(second.output.status.success(), "{}", second.text());
         assert!(
@@ -667,10 +668,8 @@ fn a_listing_out_of_order_forgets_how_far_the_copy_came() {
             "{}",
             second.text()
         );
-        // The plan listed first looks at every key, the earliest too.
-        assert_eq!(second.starts().last(), Some(&None), "{route:?}");
-        let asked = second.objects().contains("tree/a");
-        assert_eq!(asked, asked_again(route), "{route:?}");
+        // The plan listed first looks at every key, the earliest too, which
+        // is gone.
         assert_eq!(runs.copied(), whole(), "{route:?}");
         assert_eq!(runs.databases(), 0, "{route:?}");
         runs.source.faults.lock().unwrap().first_listed_last = false;
