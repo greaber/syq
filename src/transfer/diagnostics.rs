@@ -183,12 +183,8 @@ pub(super) fn print_remote_diagnostics(spec: &RemoteSpec, args: &Args) {
                 DataTransport::EncryptedTcp => "encrypted TCP",
                 _ => "unencrypted TCP",
             };
-            if let Some(route) = spec.udp_route() {
-                crate::output::diagnostic!(
-                    "  UDP {}: answered in {:.1} ms",
-                    route.address,
-                    route.round_trip.as_secs_f64() * 1000.0
-                );
+            if let Some(udp) = spec.udp_description() {
+                crate::output::diagnostic!("  {udp}");
             }
             crate::output::diagnostic!(
                 "  transport: {name} {route_state} (reachability preflight passed)"
@@ -331,7 +327,9 @@ fn format_udp_stats(pairs: &[TcpPairStats]) -> String {
     let sum = |field: fn(&TcpSocketStats) -> Option<u64>| -> Option<u64> {
         ends.iter().copied().map(field).sum()
     };
-    let average_rtt = sum(|stats| stats.rtt_us).map(|total| total / ends.len() as u64);
+    // An end that only receives may not know it.
+    let known: Vec<u64> = ends.iter().filter_map(|stats| stats.rtt_us).collect();
+    let average_rtt = known.iter().sum::<u64>().checked_div(known.len() as u64);
     let shortest = ends.iter().filter_map(|stats| stats.min_rtt_us).min();
     format!(
         "\n  udp connection lifetimes sampled: {} ({} ends)\n  udp packets sent again: {}, {} bytes\n  udp RTT: current average {}, minimum {}",

@@ -119,6 +119,8 @@ pub(super) enum Message {
     Changed(u32),
     /// Take over a connection from another reactor.
     Adopt(Box<Moved>),
+    /// The answer to whether to give up on a silent server.
+    GiveUp(bool),
 }
 
 impl Message {
@@ -128,7 +130,7 @@ impl Message {
             Self::Open(shared, _) => shared,
             Self::Adopt(moved) => moved.into_shared(),
             // Its reactor already told it.
-            Self::Changed(_) => return,
+            Self::Changed(_) | Self::GiveUp(_) => return,
         };
         shared.fail(io::ErrorKind::ConnectionReset, CLOSED);
     }
@@ -187,19 +189,24 @@ impl Mailbox {
     }
 
     /// Call `wait` with the descriptor to watch, and whether it may take its
-    /// time because nothing is left to do.
-    pub(super) fn wait(&self, wait: impl FnOnce(libc::pollfd, bool)) {
+    /// time because nothing is left to do. It returns whether the descriptor
+    /// was ready.
+    pub(super) fn wait(&self, wait: impl FnOnce(libc::pollfd, bool) -> bool) {
         self.waiting.store(true, Ordering::SeqCst);
         let messages = self.messages.lock().unwrap();
         let empty = messages.as_ref().is_none_or(Vec::is_empty);
         drop(messages);
         let idle = empty && !self.stopped.load(Ordering::SeqCst);
-        // Without a wait there is nobody to rouse.
-        let quiet = !idle && self.waiting.swap(false, Ordering::SeqCst);
-        wait(self.waker.watched(), idle);
-        if !quiet && !self.waiting.swap(false, Ordering::SeqCst) {
+        if !idle {
+            // Without a wait there is nobody to rouse.
+            self.waiting.store(false, Ordering::SeqCst);
+        }
+        // Whoever cleared `waiting` may be slow to wake this thread, so that
+        // the wake-up arrives at some later wait.
+        if wait(self.waker.watched(), idle) {
             self.waker.clear();
         }
+        self.waiting.store(false, Ordering::SeqCst);
     }
 }
 
@@ -223,7 +230,7 @@ impl Stream {
     }
 
     /// End both directions, as `TcpStream::shutdown` does: what was written
-    /// is still delivered, and readers find the end of the stream.
+    /// and flushed is still delivered, and readers find the end of the stream.
     pub fn shutdown(&self) {
         let mut state = self.0.state();
         state.finished = true;
@@ -317,6 +324,13 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// How much waits to be sent, and how much of that is enough.
+    #[cfg(test)]
+    pub(super) fn shared_state_for_test(&self) -> (usize, usize) {
+        let state = self.shared.state();
+        (state.unsent, state.enough)
+    }
+
     fn pass_on(&mut self) -> io::Result<()> {
         if self.buffer.is_empty() {
             return Ok(());
@@ -361,9 +375,40 @@ impl Write for Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        let _ = self.pass_on();
         let mut state = self.shared.state();
+        // This little fits in any case. Waiting for room would depend on the
+        // other end reading.
+        if !self.buffer.is_empty() && !state.finished {
+            state.unsent += self.buffer.len();
+            state.outgoing.push_back(std::mem::take(&mut self.buffer));
+        }
         state.finished = true;
         self.shared.notify(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::socket;
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_late_wake_up_ends_one_wait_only() {
+        let mailbox = Mailbox::new().unwrap();
+        let wait = || {
+            let started = Instant::now();
+            mailbox.wait(|waker, idle| {
+                assert!(idle);
+                let mut watched = [waker];
+                socket::wait(&mut watched, 30 * super::super::MILLISECOND);
+                watched[0].revents != 0
+            });
+            started.elapsed()
+        };
+        // Whoever meant to end an earlier wait only gets to it now.
+        mailbox.waker.wake();
+        assert!(wait() < Duration::from_millis(25));
+        assert!(wait() >= Duration::from_millis(25));
     }
 }

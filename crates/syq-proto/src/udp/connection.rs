@@ -40,8 +40,15 @@ const REMEMBERED_RANGES: usize = 512;
 /// The client says it is there after this long without sending, which also
 /// keeps NAT and firewall state alive.
 const KEEPALIVE: Time = 5 * SECOND;
-/// A peer not heard from for this long is gone.
-const SILENCE: Time = 30 * SECOND;
+/// A peer not heard from for this long is gone. TCP waits about as long, so
+/// that a copy outlasts an interruption of the network.
+const SILENCE: Time = 900 * SECOND;
+/// How long a connection may get nowhere although the path works: it is not
+/// answered while others are, or answers arrive but no data does.
+const STUCK: Time = 30 * SECOND;
+/// How long a peer has to show that it is there after the network said that
+/// nobody listens at its address. That may be forged.
+const REFUSED: Time = 2 * SECOND;
 /// The longest wait between attempts to reach a peer that does not answer.
 const MAX_PROBE_INTERVAL: Time = SECOND / 2;
 /// How many unanswered attempts suggest that the path has stopped taking
@@ -178,6 +185,11 @@ pub(super) struct Connection {
     wanted_by: Option<u64>,
     told_segment: Option<usize>,
     heard_at: Time,
+    refused_at: Option<Time>,
+    /// When data last got through, or began to be on its way.
+    progress_at: Time,
+    /// Questions are answered, but data is not acknowledged.
+    size_doubted: bool,
 }
 
 impl Connection {
@@ -227,6 +239,9 @@ impl Connection {
             wanted_by: None,
             told_segment: None,
             heard_at: now,
+            refused_at: None,
+            progress_at: now,
+            size_doubted: false,
         }
     }
 
@@ -317,11 +332,12 @@ impl Connection {
         self.told_segment.take()
     }
 
-    /// The network says nobody listens at the peer's address any more. That
-    /// may be forged or pass, so allow a moment for proof to the contrary.
+    /// The network says nobody listens at the peer's address any more.
     pub(super) fn refused(&mut self, now: Time) {
-        let last = (now + 2 * SECOND).saturating_sub(SILENCE);
-        self.heard_at = self.heard_at.min(last);
+        if self.refused_at.is_none() {
+            self.refused_at = Some(now);
+            self.probes = self.probes.max(1);
+        }
     }
 
     /// Received bytes that the reader has not read.
@@ -358,8 +374,7 @@ impl Connection {
 
     // Receiving.
 
-    /// Handle an authenticated packet. Returns whether it was sent after
-    /// every other that has arrived.
+    /// Handle an authenticated packet.
     pub(super) fn receive(
         &mut self,
         now: Time,
@@ -367,21 +382,21 @@ impl Connection {
         number: u64,
         packet: Packet<'_>,
         path: &Mutex<Controller>,
-    ) -> Result<bool, Broken> {
+    ) -> Result<(), Broken> {
         if number < self.forgotten || self.arrived.contains(number) {
-            return Ok(false);
+            return Ok(());
         }
-        let newest = self
-            .arrived
-            .iter()
-            .next_back()
-            .is_none_or(|last| last.1 <= number);
         self.arrived.insert(number, number + 1);
         while self.arrived.len() > REMEMBERED_RANGES {
             let oldest = self.arrived.pop_first().expect("more than none");
             self.forgotten = oldest.1;
         }
+        if now >= self.heard_at + STUCK / 2 {
+            // The path was down until now.
+            self.progress_at = now;
+        }
         self.heard_at = now;
+        self.refused_at = None;
         self.counters.packets_received += 1;
         match packet {
             Packet::Data {
@@ -436,7 +451,7 @@ impl Connection {
                 return Err(Broken("a probe on a connection"))
             }
         }
-        Ok(newest)
+        Ok(())
     }
 
     fn arrived_asking(&mut self, now: Time, arrival: Time, number: u64) {
@@ -468,7 +483,8 @@ impl Connection {
         if ack.next > self.unsent {
             return Err(Broken("data acknowledged before it was sent"));
         }
-        let mut progress = false;
+        let mut answered = false;
+        let mut fresh = 0;
         while let Some((start, end)) = ranges.next_range() {
             if end > self.next_number {
                 return Err(Broken("a packet acknowledged before it was sent"));
@@ -477,13 +493,13 @@ impl Connection {
             let (acked, resend) = (&mut self.acked, &mut self.resend);
             let mut settle = |number: u64| {
                 let packet = &sent[(number - first) as usize];
-                acked.insert(packet.start, packet.end);
+                fresh += acked.insert(packet.start, packet.end);
                 resend.remove(packet.start, packet.end, |_, _| {});
                 packet
             };
             let start = start.max(first);
             self.outstanding.remove(start, end, |from, to| {
-                progress = true;
+                answered = true;
                 for number in from..to {
                     let packet = settle(number);
                     path.acknowledged(&packet.stamp, packet.size);
@@ -503,13 +519,18 @@ impl Connection {
                 self.reorder_eighths = (self.reorder_eighths * 2).min(8);
             }
         }
-        self.acked.insert(0, ack.next);
+        fresh += self.acked.insert(0, ack.next);
         self.resend.remove(0, ack.next, |_, _| {});
         self.output.release(self.acked_prefix());
 
-        if progress {
+        if fresh > 0 {
+            self.progress_at = now;
+        }
+        if fresh > 0 || (answered && !self.has_missing()) {
             self.backoff = 0;
             self.probes = 0;
+        } else if answered && self.backoff >= DOUBTFUL_SIZE {
+            self.size_doubted = true;
         }
         // Later acknowledgements may arrive before earlier ones, which then
         // have nothing new to say about timing.
@@ -623,6 +644,11 @@ impl Connection {
         waiting.then(|| self.asked_at + self.probe_interval(path))
     }
 
+    /// Whether data was sent that is not known to have arrived.
+    fn has_missing(&self) -> bool {
+        self.acked_prefix() < self.unsent
+    }
+
     /// Whether only the receiver's window holds back new data.
     fn window_blocked(&self) -> bool {
         self.resend.is_empty() && self.unsent < self.output.end() && self.unsent >= self.peer_window
@@ -650,6 +676,17 @@ impl Connection {
         if now >= self.heard_at + SILENCE {
             return Err(Broken("no answer from the other end"));
         }
+        if self.refused_at.is_some_and(|at| now >= at + REFUSED) {
+            return Err(Broken("nobody listens at the other end any more"));
+        }
+        let heard = now < self.heard_at + STUCK / 2;
+        if heard && self.has_missing() && now >= self.progress_at + STUCK {
+            return Err(Broken("data does not get through"));
+        }
+        let ignored = self.is_unanswered() && now >= self.heard_at + STUCK;
+        if ignored && !path.is_silent(now, STUCK / 2) {
+            return Err(Broken("no answer on this connection"));
+        }
         Ok(())
     }
 
@@ -664,6 +701,7 @@ impl Connection {
             self.loss_deadline(path),
             self.probe_deadline(path),
             self.delivery(),
+            self.refused_at.map(|at| at + REFUSED),
         ]
         .into_iter()
         .flatten()
@@ -689,8 +727,20 @@ impl Connection {
         self.probes > 0
     }
 
-    /// Whether smaller packets may get through where these do not.
-    pub(super) fn doubts_size(&self) -> bool {
+    /// Whether smaller packets may get through where these do not. Try again
+    /// at once then.
+    pub(super) fn doubts_size(&mut self) -> bool {
+        if self.size_doubted {
+            self.size_doubted = false;
+            self.backoff = 0;
+            self.probes = 2;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the peer has left several questions in a row unanswered.
+    pub(super) fn is_unanswered(&self) -> bool {
         self.backoff >= DOUBTFUL_SIZE
     }
 
@@ -760,7 +810,10 @@ impl Connection {
                     missing = Some((start, end));
                 });
         }
-        match missing.filter(|_| !self.outstanding.is_empty()) {
+        // After a while, a question that takes no room as well: if only that
+        // is answered, packets of the usual size do not get through.
+        let small = self.probes == 0 && self.backoff >= DOUBTFUL_SIZE;
+        match missing.filter(|_| !small && !self.outstanding.is_empty()) {
             Some((start, end)) => {
                 let room = (segment - DATA_OVERHEAD) as u64;
                 let start = if self.probes == 0 {
@@ -812,6 +865,9 @@ impl Connection {
             end = self.output.end() + 1;
         }
         assert!(start < end, "no data to send");
+        if !self.has_missing() {
+            self.progress_at = now;
+        }
         self.unsent = end;
         self.plan(now, (start, end), Copy::FIRST, path)
     }

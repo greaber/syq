@@ -3,12 +3,12 @@
 use super::Time;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 
-/// Room for bursts that arrive while this thread waits for its turn. The
-/// kernel grants less where its limits are lower.
-const SOCKET_BUFFER: usize = 8 << 20;
+/// Room for bursts that arrive while this thread waits for its turn. Linux
+/// grants less where its limits are lower. macOS refuses what is above them.
+const SOCKET_BUFFERS: [usize; 5] = [8 << 20, 4 << 20, 2 << 20, 1 << 20, 256 << 10];
 
 /// The current time on the clock all of this module's times are from.
 pub(super) fn now() -> Time {
@@ -36,8 +36,12 @@ fn new_socket(address: SocketAddr) -> io::Result<Socket> {
         socket.set_only_v6(true)?;
     }
     socket.set_nonblocking(true)?;
-    let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
-    let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
+    let _ = SOCKET_BUFFERS
+        .into_iter()
+        .find(|size| socket.set_recv_buffer_size(*size).is_ok());
+    let _ = SOCKET_BUFFERS
+        .into_iter()
+        .find(|size| socket.set_send_buffer_size(*size).is_ok());
     let _ = forbid_fragments(&socket, address.is_ipv6());
     Ok(socket)
 }
@@ -46,7 +50,7 @@ fn new_socket(address: SocketAddr) -> io::Result<Socket> {
 pub(super) fn connected(peer: SocketAddr) -> io::Result<UdpSocket> {
     let socket = new_socket(peer)?;
     socket.connect(&SockAddr::from(peer))?;
-    receive_details(&socket);
+    receive_details(&socket, peer.is_ipv6());
     Ok(socket.into())
 }
 
@@ -63,28 +67,39 @@ pub(super) fn unconnected(like: SocketAddr) -> io::Result<UdpSocket> {
 pub(super) fn listener(address: SocketAddr) -> io::Result<UdpSocket> {
     let socket = new_socket(address)?;
     socket.bind(&SockAddr::from(address))?;
-    receive_details(&socket);
+    receive_details(&socket, address.is_ipv6());
     Ok(socket.into())
 }
 
 /// A second socket on `listener`'s port that the kernel gives everything
 /// `peer` sends, with a receive buffer of its own. Without one, `peer`'s
-/// packets keep arriving at `listener`.
+/// packets keep arriving at `listener`. It sends from `local`, the address
+/// that `peer` knows, which need not be the one this machine prefers.
 #[cfg(target_os = "linux")]
-pub(super) fn beside(listener: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocket> {
+pub(super) fn beside(
+    listener: &UdpSocket,
+    local: Option<IpAddr>,
+    peer: SocketAddr,
+) -> io::Result<UdpSocket> {
     // Set only now: a listener that shared its port from the start would not
     // notice that another process already uses it.
     set_option(listener, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
     let socket = new_socket(peer)?;
     set_option(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
-    socket.bind(&SockAddr::from(listener.local_addr()?))?;
+    let mut own = listener.local_addr()?;
+    own.set_ip(local.unwrap_or(own.ip()));
+    socket.bind(&SockAddr::from(own))?;
     socket.connect(&SockAddr::from(peer))?;
-    receive_details(&socket);
+    receive_details(&socket, peer.is_ipv6());
     Ok(socket.into())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn beside(_listener: &UdpSocket, _peer: SocketAddr) -> io::Result<UdpSocket> {
+pub(super) fn beside(
+    _listener: &UdpSocket,
+    _local: Option<IpAddr>,
+    _peer: SocketAddr,
+) -> io::Result<UdpSocket> {
     // Elsewhere one socket may have a large enough buffer for everyone.
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -149,15 +164,35 @@ fn forbid_fragments(_socket: &Socket, _v6: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Ask for packets of one burst together, and for when each arrived.
+/// Ask for packets of one burst together, for when each arrived, and for
+/// which of this machine's addresses it was sent to.
 #[cfg(target_os = "linux")]
-fn receive_details(socket: &Socket) {
+fn receive_details(socket: &Socket, v6: bool) {
     let _ = set_option(socket, libc::SOL_UDP, libc::UDP_GRO, 1);
     let _ = set_option(socket, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1);
+    let _ = if v6 {
+        set_option(socket, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)
+    } else {
+        set_option(socket, libc::IPPROTO_IP, libc::IP_PKTINFO, 1)
+    };
 }
 
 #[cfg(not(target_os = "linux"))]
-fn receive_details(_socket: &Socket) {}
+fn receive_details(_socket: &Socket, _v6: bool) {}
+
+/// Where to send, and from which of this machine's addresses if that is known.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Peer {
+    pub(super) address: SocketAddr,
+    pub(super) local: Option<IpAddr>,
+}
+
+/// When a packet arrived, and between whom.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Arrival {
+    pub(super) at: Time,
+    pub(super) from: Option<Peer>,
+}
 
 /// Whether an error only means that there is no room to send right now.
 pub(super) fn is_full(error: &io::Error) -> bool {
@@ -183,7 +218,7 @@ impl Sender {
     pub(super) fn send(
         &mut self,
         socket: &UdpSocket,
-        to: Option<&SockAddr>,
+        to: Option<&Peer>,
         packets: &[u8],
         segment: usize,
     ) -> io::Result<usize> {
@@ -215,7 +250,7 @@ impl Sender {
 
 fn send_message(
     socket: &UdpSocket,
-    to: Option<&SockAddr>,
+    to: Option<&Peer>,
     data: &[u8],
     segment: Option<usize>,
 ) -> io::Result<()> {
@@ -227,29 +262,47 @@ fn send_message(
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut part;
     message.msg_iovlen = 1;
-    if let Some(to) = to {
-        message.msg_name = to.as_ptr().cast_mut().cast();
-        message.msg_namelen = to.len();
+    let address = to.map(|to| SockAddr::from(to.address));
+    if let Some(address) = &address {
+        message.msg_name = address.as_ptr().cast_mut().cast();
+        message.msg_namelen = address.len();
     }
-    let mut control = ControlBuffer::default();
     #[cfg(target_os = "linux")]
-    if let Some(segment) = segment {
-        message.msg_control = control.0.as_mut_ptr().cast();
-        // SAFETY: `control` has room for one header and a `u16`, and the
-        // header it returns lies within it.
-        unsafe {
-            message.msg_controllen = libc::CMSG_SPACE(2) as _;
-            let header = libc::CMSG_FIRSTHDR(&message);
-            (*header).cmsg_level = libc::SOL_UDP;
-            (*header).cmsg_type = libc::UDP_SEGMENT;
-            (*header).cmsg_len = libc::CMSG_LEN(2) as _;
-            libc::CMSG_DATA(header)
-                .cast::<u16>()
-                .write_unaligned(segment as u16);
+    let mut control = Control::default();
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(segment) = segment {
+            control.push(libc::SOL_UDP, libc::UDP_SEGMENT, segment as u16);
+        }
+        match to.and_then(|to| to.local) {
+            Some(IpAddr::V4(local)) => {
+                let info = libc::in_pktinfo {
+                    ipi_ifindex: 0,
+                    ipi_spec_dst: libc::in_addr {
+                        s_addr: u32::from(local).to_be(),
+                    },
+                    ipi_addr: libc::in_addr { s_addr: 0 },
+                };
+                control.push(libc::IPPROTO_IP, libc::IP_PKTINFO, info);
+            }
+            Some(IpAddr::V6(local)) => {
+                let info = libc::in6_pktinfo {
+                    ipi6_addr: libc::in6_addr {
+                        s6_addr: local.octets(),
+                    },
+                    ipi6_ifindex: 0,
+                };
+                control.push(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info);
+            }
+            None => {}
+        }
+        if control.used > 0 {
+            message.msg_control = control.buffer.0.as_mut_ptr().cast();
+            message.msg_controllen = control.used as _;
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (segment, &mut control);
+    let _ = segment;
     loop {
         // SAFETY: every pointer in `message` refers to data that outlives the
         // call.
@@ -264,10 +317,49 @@ fn send_message(
     }
 }
 
-/// Enough for the control messages asked for, aligned like their headers.
-#[derive(Clone, Copy, Default)]
+/// Enough for the control messages sent and asked for, aligned like their
+/// headers.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
 #[repr(C, align(8))]
-struct ControlBuffer([u8; 32], [u8; 32], [u8; 32]);
+struct ControlBuffer([u8; 160]);
+
+#[cfg(target_os = "linux")]
+impl Default for ControlBuffer {
+    fn default() -> Self {
+        Self([0; 160])
+    }
+}
+
+/// Control messages to send.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Control {
+    buffer: ControlBuffer,
+    used: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Control {
+    fn push<T: Copy>(&mut self, level: libc::c_int, kind: libc::c_int, value: T) {
+        let size = std::mem::size_of::<T>() as libc::c_uint;
+        // SAFETY: only arithmetic.
+        let (space, length) = unsafe { (libc::CMSG_SPACE(size), libc::CMSG_LEN(size)) };
+        let end = self.used + space as usize;
+        assert!(end <= self.buffer.0.len(), "room for a control message");
+        // SAFETY: the buffer is aligned for headers, `used` is a multiple of
+        // that alignment, and header and value end before `end`.
+        unsafe {
+            let header = self.buffer.0.as_mut_ptr().add(self.used);
+            let header = header.cast::<libc::cmsghdr>();
+            (*header).cmsg_level = level;
+            (*header).cmsg_type = kind;
+            (*header).cmsg_len = length as _;
+            libc::CMSG_DATA(header).cast::<T>().write_unaligned(value);
+        }
+        self.used = end;
+    }
+}
 
 /// Receives packets into buffers of its own.
 pub(super) struct Receiver {
@@ -287,12 +379,11 @@ impl Receiver {
     }
 
     /// Receive what has arrived, up to a limit that leaves time to send, and
-    /// pass on each packet with its arrival time and sender. Returns whether
-    /// more may be waiting.
+    /// pass on each packet. Returns whether more may be waiting.
     pub(super) fn receive(
         &mut self,
         socket: &UdpSocket,
-        mut packet: impl FnMut(&mut [u8], Time, Option<SocketAddr>),
+        mut packet: impl FnMut(&mut [u8], Arrival),
     ) -> io::Result<bool> {
         for _ in 0..4 {
             let (count, more) = self.receive_batch(socket, &mut packet)?;
@@ -307,7 +398,7 @@ impl Receiver {
     fn receive_batch(
         &mut self,
         socket: &UdpSocket,
-        packet: &mut impl FnMut(&mut [u8], Time, Option<SocketAddr>),
+        packet: &mut impl FnMut(&mut [u8], Arrival),
     ) -> io::Result<(usize, bool)> {
         // SAFETY: all-zero is valid for these C structures.
         let mut names: [libc::sockaddr_storage; BATCH] = unsafe { std::mem::zeroed() };
@@ -352,15 +443,20 @@ impl Receiver {
         let ahead = clock(libc::CLOCK_REALTIME).wrapping_sub(now);
         for (index, data) in self.data.chunks_exact_mut(DATAGRAM).take(count).enumerate() {
             let length = messages[index].msg_len as usize;
-            let (stamp, segment) = read_control(&messages[index].msg_hdr);
+            let details = read_control(&messages[index].msg_hdr);
             // A clock that was set in the meantime makes no sense here.
-            let arrival = stamp
+            let at = details
+                .stamp
                 .map(|stamp| stamp.wrapping_sub(ahead))
                 .filter(|at| *at <= now && now - *at < super::SECOND)
                 .unwrap_or(now);
-            let from = from_storage(&names[index]);
-            for one in data[..length].chunks_mut(segment.unwrap_or(DATAGRAM).max(1)) {
-                packet(one, arrival, from);
+            let from = from_storage(&names[index]).map(|address| Peer {
+                address,
+                local: details.local,
+            });
+            let segment = details.segment.unwrap_or(DATAGRAM).max(1);
+            for one in data[..length].chunks_mut(segment) {
+                packet(one, Arrival { at, from });
             }
         }
         Ok((count, count == BATCH))
@@ -370,11 +466,15 @@ impl Receiver {
     fn receive_batch(
         &mut self,
         socket: &UdpSocket,
-        packet: &mut impl FnMut(&mut [u8], Time, Option<SocketAddr>),
+        packet: &mut impl FnMut(&mut [u8], Arrival),
     ) -> io::Result<(usize, bool)> {
         for received in 0..64 {
             match socket.recv_from(&mut self.data) {
-                Ok((length, from)) => packet(&mut self.data[..length], now(), Some(from)),
+                Ok((length, address)) => {
+                    let local = None;
+                    let from = Some(Peer { address, local });
+                    packet(&mut self.data[..length], Arrival { at: now(), from });
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     return Ok((received, false))
                 }
@@ -386,31 +486,64 @@ impl Receiver {
     }
 }
 
-/// When a message arrived by the wall clock, and the size of the packets the
-/// kernel joined to make it.
+/// What the kernel says of a message.
 #[cfg(target_os = "linux")]
-fn read_control(message: &libc::msghdr) -> (Option<Time>, Option<usize>) {
-    let (mut stamp, mut segment) = (None, None);
-    // SAFETY: the kernel filled `msg_control` and set its length, and these
-    // macros stay within it.
+#[derive(Default)]
+struct Details {
+    /// When it arrived, by the wall clock.
+    stamp: Option<Time>,
+    /// The size of the packets that were joined to make it.
+    segment: Option<usize>,
+    /// The address it was sent to.
+    local: Option<IpAddr>,
+}
+
+#[cfg(target_os = "linux")]
+fn read_control(message: &libc::msghdr) -> Details {
+    let mut details = Details::default();
+    // SAFETY: the kernel filled `msg_control` and set its length. These macros
+    // stay within it, and a value is only read if the header says that it is
+    // there. All pointers come from `msg_control`, not from references to
+    // single headers.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(message);
-        while let Some(control) = header.as_ref() {
-            let data = libc::CMSG_DATA(control);
-            match (control.cmsg_level, control.cmsg_type) {
-                (libc::SOL_SOCKET, libc::SO_TIMESTAMPNS) => {
+        while !header.is_null() {
+            let (level, kind) = ((*header).cmsg_level, (*header).cmsg_type);
+            let has = |size: usize| {
+                (*header).cmsg_len as usize >= libc::CMSG_LEN(size as libc::c_uint) as usize
+            };
+            let data = libc::CMSG_DATA(header);
+            match (level, kind) {
+                (libc::SOL_SOCKET, libc::SO_TIMESTAMPNS)
+                    if has(std::mem::size_of::<libc::timespec>()) =>
+                {
                     let time = data.cast::<libc::timespec>().read_unaligned();
-                    stamp = Some(time.tv_sec as Time * super::SECOND + time.tv_nsec as Time);
+                    let seconds = time.tv_sec as Time * super::SECOND;
+                    details.stamp = Some(seconds + time.tv_nsec as Time);
                 }
-                (libc::SOL_UDP, libc::UDP_GRO) => {
-                    segment = Some(data.cast::<libc::c_int>().read_unaligned() as usize);
+                (libc::SOL_UDP, libc::UDP_GRO) if has(std::mem::size_of::<libc::c_int>()) => {
+                    let segment = data.cast::<libc::c_int>().read_unaligned();
+                    details.segment = usize::try_from(segment).ok();
+                }
+                (libc::IPPROTO_IP, libc::IP_PKTINFO)
+                    if has(std::mem::size_of::<libc::in_pktinfo>()) =>
+                {
+                    let info = data.cast::<libc::in_pktinfo>().read_unaligned();
+                    let local = u32::from_be(info.ipi_spec_dst.s_addr);
+                    details.local = Some(Ipv4Addr::from(local).into());
+                }
+                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+                    if has(std::mem::size_of::<libc::in6_pktinfo>()) =>
+                {
+                    let info = data.cast::<libc::in6_pktinfo>().read_unaligned();
+                    details.local = Some(Ipv6Addr::from(info.ipi6_addr.s6_addr).into());
                 }
                 _ => {}
             }
             header = libc::CMSG_NXTHDR(message, header);
         }
     }
-    (stamp, segment)
+    details
 }
 
 #[cfg(target_os = "linux")]
@@ -529,8 +662,8 @@ mod tests {
             wait(&mut ready, super::super::SECOND);
             let before = now();
             receiver
-                .receive(socket, |packet, arrival, from| {
-                    assert!(arrival <= now() && arrival + super::super::SECOND > before);
+                .receive(socket, |packet, Arrival { at, from }| {
+                    assert!(at <= now() && at + super::super::SECOND > before);
                     assert!(from.is_some() || cfg!(target_os = "linux"));
                     packets.push(packet.to_vec());
                 })
@@ -564,7 +697,7 @@ mod tests {
         let server = listener("127.0.0.1:0".parse().unwrap()).unwrap();
         let client = connected(server.local_addr().unwrap()).unwrap();
         let other = connected(server.local_addr().unwrap()).unwrap();
-        let own = beside(&server, client.local_addr().unwrap()).unwrap();
+        let own = beside(&server, None, client.local_addr().unwrap()).unwrap();
         client.send(b"mine").unwrap();
         other.send(b"someone else's").unwrap();
         let mut receiver = Receiver::new();
@@ -575,6 +708,41 @@ mod tests {
             listener(server.local_addr().unwrap()).unwrap_err().kind(),
             io::ErrorKind::AddrInUse
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn answers_come_from_the_address_that_was_asked() {
+        // Left to itself, the system answers from 127.0.0.1.
+        let asked = "127.0.0.7";
+        let server = listener("0.0.0.0:0".parse().unwrap()).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let client = connected(format!("{asked}:{port}").parse().unwrap()).unwrap();
+        client.send(b"hello").unwrap();
+        let mut from = None;
+        let mut ready = [libc::pollfd {
+            fd: server.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        wait(&mut ready, 5 * super::super::SECOND);
+        Receiver::new()
+            .receive(&server, |_, arrival| from = arrival.from)
+            .unwrap();
+        let from = from.unwrap();
+        assert_eq!(from.local, Some(asked.parse().unwrap()));
+        // From the listener, one packet or several at once, and from a socket
+        // for this peer.
+        let mut sender = Sender::new();
+        assert_eq!(sender.send(&server, Some(&from), b"one", 3).unwrap(), 3);
+        assert_eq!(
+            sender.send(&server, Some(&from), b"twothree", 4).unwrap(),
+            8
+        );
+        let own = beside(&server, from.local, from.address).unwrap();
+        assert_eq!(sender.send(&own, None, b"four", 4).unwrap(), 4);
+        let answers = receive_all(&mut Receiver::new(), &client, 15);
+        assert_eq!(answers.concat(), b"onetwothreefour");
     }
 
     #[test]

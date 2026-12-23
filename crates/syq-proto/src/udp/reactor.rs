@@ -3,13 +3,12 @@
 use super::connection::{Broken, Connection};
 use super::engine::{Engine, Received};
 use super::packet::Side;
-use super::socket::{self, now, Receiver, Sender};
+use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
 use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
 use super::{Time, MILLISECOND, SECOND};
-use socket2::SockAddr;
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -19,6 +18,12 @@ const LINGER: Time = 5 * SECOND;
 /// How long, at least, a finished one still answers the other end, which may
 /// have missed the last answer.
 const AFTERLIFE: Time = SECOND;
+/// How long packets may wait for room in a socket. Timers do not run
+/// meanwhile, so after that these packets count as lost.
+const PATIENCE: Time = 20 * MILLISECOND;
+/// How long nobody may hear anything before a client considers giving up, and
+/// how often it does.
+const DOUBT: Time = 20 * SECOND;
 /// How often to check whether to stop when nothing else happens.
 const CHECK: Time = 50 * MILLISECOND;
 
@@ -27,9 +32,12 @@ const CHECK: Time = 50 * MILLISECOND;
 const SPARE_TIME: Time = 8;
 const WATCH_TIME: Time = 100 * MILLISECOND;
 
-/// Ask for help however much time is left.
+/// Ask for help however much time is left and however few cores there are, and
+/// how many connections were handed over.
 #[cfg(test)]
 pub(super) static EAGER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(super) static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The server's part: where new connections arrive and what to do with them.
 pub(super) struct Accepting {
@@ -44,13 +52,16 @@ struct Entry {
     /// Its own socket. Without one it shares the listener it arrived at.
     socket: Option<UdpSocket>,
     listener: usize,
-    peer: Option<SocketAddr>,
+    peer: Option<Peer>,
     /// When this end was done with it, and when both were.
     closed_at: Option<Time>,
     finished_at: Option<Time>,
     /// Something arrived that the reader does not know of.
     touched: bool,
 }
+
+/// Whether to give up on a server that has gone silent.
+pub(super) type GiveUp = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// A connection on its way from one reactor to another.
 pub(super) struct Moved {
@@ -72,10 +83,17 @@ pub(super) struct Reactor {
     entries: Vec<Option<Entry>>,
     slots: HashMap<u32, usize>,
     accepting: Option<Accepting>,
+    /// What decides whether to give up, when it was last asked, and whether it
+    /// has yet to answer.
+    give_up: Option<GiveUp>,
+    asked_at: Time,
+    asking: bool,
     sender: Sender,
     receiver: Receiver,
-    /// Packets the socket had no room for: whose they are, and from where.
+    /// Packets the socket had no room for: whose they are, from where, and
+    /// since when.
     unsent: Option<(usize, usize)>,
+    blocked_at: Option<Time>,
     packets: Vec<u8>,
     /// Packets that arrived since `counted_at`, and how many a millisecond
     /// brought before that.
@@ -88,7 +106,12 @@ pub(super) struct Reactor {
 }
 
 impl Reactor {
-    pub(super) fn new(engine: Engine, mailbox: Arc<Mailbox>, accepting: Option<Accepting>) -> Self {
+    fn new(
+        engine: Engine,
+        mailbox: Arc<Mailbox>,
+        accepting: Option<Accepting>,
+        give_up: Option<GiveUp>,
+    ) -> Self {
         Self {
             engine,
             mailbox,
@@ -96,9 +119,13 @@ impl Reactor {
             entries: Vec::new(),
             slots: HashMap::new(),
             accepting,
+            give_up,
+            asked_at: 0,
+            asking: false,
             sender: Sender::new(),
             receiver: Receiver::new(),
             unsent: None,
+            blocked_at: None,
             packets: Vec::new(),
             arrived: 0,
             counted_at: 0,
@@ -115,6 +142,7 @@ impl Reactor {
             self.receive(&watched);
             self.send();
             self.drop_failed();
+            self.consider_giving_up();
             self.seek_help();
             let slots = self.watch(&mut watched);
             let limit = self.limit();
@@ -125,7 +153,8 @@ impl Reactor {
             self.mailbox.wait(|waker, idle| {
                 sockets.push(waker);
                 socket::wait(sockets, if idle { limit } else { 0 });
-                sockets.pop();
+                let waker = sockets.pop();
+                waker.is_some_and(|waker| waker.revents != 0)
             });
             debug_assert_eq!(slots, watched.len());
             self.waited += now() - ready;
@@ -154,17 +183,19 @@ impl Reactor {
             .filter(|slot| self.unsent.is_none_or(|(unsent, _)| unsent != *slot))
             .filter(|slot| {
                 let entry = self.entries[*slot].as_ref();
-                entry.is_some_and(|entry| entry.socket.is_some())
+                entry.is_some_and(|entry| entry.socket.is_some() && entry.closed_at.is_none())
             })
             .collect();
         if movable.len() < 2 {
             return;
         }
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(test)]
+        let cores = cores.max(8);
         let Some(engine) = self.engine.another(cores / 2) else {
             return;
         };
-        let Ok(helper) = spawn(engine, None) else {
+        let Ok(helper) = spawn(engine, None, self.give_up.clone()) else {
             return;
         };
         for slot in movable.into_iter().step_by(2) {
@@ -172,9 +203,30 @@ impl Reactor {
             self.slots.remove(&entry.shared.id);
             entry.shared.move_to(helper.clone());
             let connection = self.engine.release(slot);
+            #[cfg(test)]
+            MOVED.fetch_add(1, Ordering::SeqCst);
             helper.post(Message::Adopt(Box::new(Moved { connection, entry })));
         }
         self.helpers.push(helper);
+    }
+
+    /// Neither end hears of an interruption of the network, which TCP would sit
+    /// out. But if only this way to the server is closed, there is a better one.
+    fn consider_giving_up(&mut self) {
+        let now = now();
+        let Some(give_up) = &self.give_up else {
+            return;
+        };
+        if self.asking || now < self.asked_at + DOUBT || !self.engine.is_silent(now, DOUBT) {
+            return;
+        }
+        self.asked_at = now;
+        // The answer takes time.
+        let (give_up, mailbox) = (give_up.clone(), self.mailbox.clone());
+        let asked = std::thread::Builder::new()
+            .name("syq-udp-doubt".into())
+            .spawn(move || mailbox.post(Message::GiveUp(give_up())));
+        self.asking = asked.is_ok();
     }
 
     fn stopped(&self) -> bool {
@@ -200,6 +252,12 @@ impl Reactor {
                         self.exchange(now, slot);
                     }
                 }
+                Message::GiveUp(whether) => {
+                    self.asking = false;
+                    if whether && self.engine.is_silent(now, DOUBT) {
+                        self.give_up_on_all();
+                    }
+                }
                 Message::Adopt(moved) => {
                     let Moved { connection, entry } = *moved;
                     let slot = self.engine.adopt(connection);
@@ -210,13 +268,23 @@ impl Reactor {
         }
     }
 
+    fn give_up_on_all(&mut self) {
+        for slot in 0..self.entries.len() {
+            if let Some(entry) = &self.entries[slot] {
+                let reason = "no answer over UDP, while there is one over TCP";
+                entry.shared.fail(io::ErrorKind::ConnectionReset, reason);
+                self.remove(slot, true);
+            }
+        }
+    }
+
     fn enter(
         &mut self,
         slot: usize,
         shared: Arc<Shared>,
         socket: Option<UdpSocket>,
         listener: usize,
-        peer: Option<SocketAddr>,
+        peer: Option<Peer>,
     ) {
         let entry = Entry {
             shared,
@@ -293,13 +361,17 @@ impl Reactor {
         let Some(entry) = &self.entries[slot] else {
             return;
         };
-        let path = self.engine.path();
-        let rate = path.rate();
-        let report = Report {
-            round_trip: path.round_trip(),
-            shortest_round_trip: path.min_round_trip(),
-            rate: rate as u64,
-            ..Report::default()
+        // Other threads need the path while this one waits for the stream.
+        let (rate, report) = {
+            let path = self.engine.path();
+            let rate = path.rate();
+            let report = Report {
+                round_trip: path.round_trip(),
+                shortest_round_trip: path.min_round_trip(),
+                rate: rate as u64,
+                ..Report::default()
+            };
+            (rate, report)
         };
         // Enough for twenty milliseconds, in which the writer gets its turn.
         let enough = ((rate / 50.0) as usize).clamp(256 << 10, 4 << 20);
@@ -347,48 +419,47 @@ impl Reactor {
     }
 
     fn receive_from(&mut self, listener: Option<usize>, slot: Option<usize>) {
-        let socket = match (listener, slot) {
-            (Some(index), _) => &self.accepting.as_ref().expect("a server").listeners[index],
-            (None, Some(slot)) => match self.entries[slot]
-                .as_ref()
-                .and_then(|entry| entry.socket.as_ref())
-            {
-                Some(socket) => socket,
-                None => return,
+        // A new socket for one peer gets what others send as well until it is
+        // connected. Its listener is of the same address family as those.
+        let (socket, listener) = match (listener, slot) {
+            (Some(index), _) => {
+                let listeners = &self.accepting.as_ref().expect("a server").listeners;
+                (&listeners[index], index)
+            }
+            (None, Some(slot)) => match &self.entries[slot] {
+                Some(Entry {
+                    socket: Some(socket),
+                    listener,
+                    ..
+                }) => (socket, *listener),
+                _ => return,
             },
             (None, None) => return,
         };
         let engine = &mut self.engine;
         let mut opened = Vec::new();
         let mut replies = Vec::new();
-        // The connections concerned, and where each one's newest packet is
-        // from.
-        let mut known: Vec<(usize, Option<SocketAddr>)> = Vec::new();
+        let mut known: Vec<usize> = Vec::new();
         let time = now();
         let arrived = &mut self.arrived;
         let result = self
             .receiver
-            .receive(socket, |packet, arrival, from| {
+            .receive(socket, |packet, Arrival { at, from }| {
                 *arrived += 1;
-                match engine.receive(time.max(arrival), arrival, packet) {
+                match engine.receive(time.max(at), at, packet) {
                     Received::Ignored => {}
                     Received::Probe(reply) => replies.extend(from.map(|from| (reply, from))),
                     Received::Opened(slot) => opened.extend(from.map(|from| (slot, from))),
-                    Received::Known { slot, newest } => {
-                        let at = known.iter().position(|(other, _)| *other == slot);
-                        let at = at.unwrap_or_else(|| {
-                            known.push((slot, None));
-                            known.len() - 1
-                        });
-                        if newest {
-                            known[at].1 = from;
+                    Received::Known(slot) => {
+                        if known.last() != Some(&slot) {
+                            known.push(slot);
                         }
                     }
                 }
             })
             .map(|_| ());
         for (reply, from) in replies {
-            let _ = socket.send_to(&reply, from);
+            let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
         if let (Err(error), Some(slot)) = (&result, slot) {
             if error.kind() == io::ErrorKind::ConnectionRefused {
@@ -396,42 +467,25 @@ impl Reactor {
             }
         }
         for (slot, from) in opened {
-            self.accept(slot, listener.unwrap_or(0), from);
+            self.accept(slot, listener, from);
         }
-        for (slot, from) in known {
-            let Some(Some(entry)) = self.entries.get_mut(slot) else {
-                continue;
-            };
-            entry.touched = true;
-            // The peer's address changes when a NAT on the way forgets the
-            // connection. Its packets then reach the listener again.
-            if let (Some(listener), Some(from)) = (listener, from) {
-                if entry.peer != Some(from) {
-                    self.settle_socket(slot, listener, Some(from));
-                }
+        for slot in known {
+            if let Some(Some(entry)) = self.entries.get_mut(slot) {
+                entry.touched = true;
             }
         }
     }
 
-    fn accept(&mut self, slot: usize, listener: usize, from: SocketAddr) {
+    fn accept(&mut self, slot: usize, listener: usize, from: Peer) {
         let shared = Shared::new(self.engine.connection(slot).id(), self.mailbox.clone());
-        self.enter(slot, shared.clone(), None, listener, Some(from));
-        self.settle_socket(slot, listener, Some(from));
+        let listeners = &self.accepting.as_ref().expect("a server").listeners;
+        let own = socket::beside(&listeners[listener], from.local, from.address).ok();
+        self.enter(slot, shared.clone(), own, listener, Some(from));
         let accepting = self.accepting.as_mut().expect("a server");
         if (accepting.accept)(Stream(shared)) {
             self.exchange(now(), slot);
         } else {
             self.remove(slot, true);
-        }
-    }
-
-    fn settle_socket(&mut self, slot: usize, listener: usize, peer: Option<SocketAddr>) {
-        let listeners = &self.accepting.as_ref().expect("a server").listeners;
-        let own = peer.and_then(|peer| socket::beside(&listeners[listener], peer).ok());
-        if let Some(Some(entry)) = self.entries.get_mut(slot) {
-            entry.socket = own;
-            entry.listener = listener;
-            entry.peer = peer;
         }
     }
 
@@ -448,7 +502,11 @@ impl Reactor {
                 }
             }
             let (slot, from) = self.unsent.expect("packets to send");
-            match self.send_packets(slot, from) {
+            let result = self.send_packets(slot, from);
+            if !result.as_ref().is_err_and(socket::is_full) {
+                self.blocked_at = None;
+            }
+            match result {
                 Ok(sent) if from + sent < self.packets.len() => {
                     self.unsent = Some((slot, from + sent));
                     break;
@@ -457,7 +515,15 @@ impl Reactor {
                     self.unsent = None;
                     self.report(slot);
                 }
-                Err(error) if socket::is_full(&error) => break,
+                Err(error) if socket::is_full(&error) => {
+                    let now = now();
+                    let since = *self.blocked_at.get_or_insert(now);
+                    if now < since + PATIENCE {
+                        break;
+                    }
+                    self.blocked_at = None;
+                    self.unsent = None;
+                }
                 Err(error) => {
                     // These packets are lost, which the protocol copes with.
                     self.unsent = None;
@@ -485,9 +551,8 @@ impl Reactor {
             (Some(socket), _) => self.sender.send(socket, None, packets, segment),
             (None, Some(peer)) => {
                 let listeners = &self.accepting.as_ref().expect("a server").listeners;
-                let to = SockAddr::from(peer);
                 self.sender
-                    .send(&listeners[entry.listener], Some(&to), packets, segment)
+                    .send(&listeners[entry.listener], Some(&peer), packets, segment)
             }
             (None, None) => Ok(packets.len()),
         }
@@ -554,39 +619,15 @@ impl Reactor {
     /// List the sockets to watch. Returns how many there are.
     fn watch(&self, watched: &mut Vec<libc::pollfd>) -> usize {
         watched.clear();
-        let blocked = self.unsent.map(|(slot, _)| slot);
-        let mut blocked_listener = None;
-        for (slot, entry) in self.entries.iter().enumerate() {
-            let Some(entry) = entry else { continue };
-            let events = if blocked == Some(slot) {
-                libc::POLLIN | libc::POLLOUT
-            } else {
-                libc::POLLIN
-            };
-            match &entry.socket {
-                Some(socket) => watched.push(libc::pollfd {
-                    fd: socket.as_raw_fd(),
-                    events,
-                    revents: 0,
-                }),
-                None if blocked == Some(slot) => blocked_listener = Some(entry.listener),
-                None => {}
-            }
-        }
-        if let Some(accepting) = &self.accepting {
-            for (index, listener) in accepting.listeners.iter().enumerate() {
-                let events = if blocked_listener == Some(index) {
-                    libc::POLLIN | libc::POLLOUT
-                } else {
-                    libc::POLLIN
-                };
-                watched.push(libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events,
-                    revents: 0,
-                });
-            }
-        }
+        let own = self.entries.iter().flatten();
+        let own = own.filter_map(|entry| entry.socket.as_ref());
+        let shared = self.accepting.iter();
+        let shared = shared.flat_map(|accepting| &accepting.listeners);
+        watched.extend(own.chain(shared).map(|socket| libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }));
         watched.len()
     }
 
@@ -610,8 +651,8 @@ impl Reactor {
     fn limit(&self) -> Time {
         let now = now();
         let until = match self.unsent {
-            // A full interface queue does not always show as a socket that is
-            // not ready, so try again soon.
+            // A full interface queue does not show as a socket that is not
+            // ready, so try again soon.
             Some(_) => now + MILLISECOND,
             None => self.engine.deadline(now),
         };
@@ -644,14 +685,19 @@ pub(super) fn start(
     round_trip: Option<Time>,
     segment: usize,
     accepting: Option<Accepting>,
+    give_up: Option<GiveUp>,
 ) -> io::Result<Arc<Mailbox>> {
     let engine = Engine::new(side, secret, now(), round_trip, segment);
-    spawn(engine, accepting)
+    spawn(engine, accepting, give_up)
 }
 
-fn spawn(engine: Engine, accepting: Option<Accepting>) -> io::Result<Arc<Mailbox>> {
+fn spawn(
+    engine: Engine,
+    accepting: Option<Accepting>,
+    give_up: Option<GiveUp>,
+) -> io::Result<Arc<Mailbox>> {
     let mailbox = Mailbox::new()?;
-    let reactor = Reactor::new(engine, mailbox.clone(), accepting);
+    let reactor = Reactor::new(engine, mailbox.clone(), accepting, give_up);
     std::thread::Builder::new()
         .name("syq-udp".into())
         .spawn(move || reactor.run())?;

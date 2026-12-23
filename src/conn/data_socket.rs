@@ -62,20 +62,46 @@ impl DataSocket {
     pub(crate) fn stats(&self) -> Option<TcpSocketStats> {
         match self {
             Self::Tcp(stream) => tcp_socket_stats(stream),
-            Self::Udp(stream) => {
-                let report = stream.report();
-                Some(TcpSocketStats {
-                    congestion_control: Some(TcpSocketStats::UDP.into()),
-                    bytes_sent: Some(report.counters.bytes_sent),
-                    bytes_retransmitted: Some(report.counters.bytes_resent),
-                    segments_sent: Some(report.counters.packets_sent),
-                    segments_received: Some(report.counters.packets_received),
-                    retransmissions: Some(report.counters.packets_resent),
-                    rtt_us: Some(report.round_trip / 1000),
-                    min_rtt_us: Some(report.shortest_round_trip / 1000),
-                    ..TcpSocketStats::default()
-                })
-            }
+            Self::Udp(stream) => Some(udp_stats(stream)),
         }
+    }
+
+    pub(crate) fn watch(&self) -> WatchedSocket {
+        match self {
+            Self::Tcp(stream) => WatchedSocket::Tcp(Arc::downgrade(stream)),
+            Self::Udp(stream) => WatchedSocket::Udp(stream.clone()),
+        }
+    }
+}
+
+/// A data socket to read counters from. It does not keep a TCP socket open.
+pub(crate) enum WatchedSocket {
+    Tcp(std::sync::Weak<TcpStream>),
+    Udp(udp::Stream),
+}
+
+impl WatchedSocket {
+    pub(crate) fn stats(&self) -> Option<TcpSocketStats> {
+        match self {
+            Self::Tcp(stream) => tcp_socket_stats(&*stream.upgrade()?),
+            Self::Udp(stream) => Some(udp_stats(stream)),
+        }
+    }
+}
+
+fn udp_stats(stream: &udp::Stream) -> TcpSocketStats {
+    let report = stream.report();
+    // Neither is known before the first answer.
+    let known = |nanoseconds: u64| (nanoseconds > 0).then_some(nanoseconds / 1000);
+    TcpSocketStats {
+        congestion_control: Some(TcpSocketStats::UDP.into()),
+        bytes_sent: Some(report.counters.bytes_sent),
+        bytes_retransmitted: Some(report.counters.bytes_resent),
+        segments_sent: Some(report.counters.packets_sent),
+        segments_received: Some(report.counters.packets_received),
+        retransmissions: Some(report.counters.packets_resent),
+        rtt_us: known(report.round_trip),
+        min_rtt_us: known(report.shortest_round_trip),
+        ..TcpSocketStats::default()
     }
 }

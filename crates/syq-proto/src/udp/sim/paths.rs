@@ -62,7 +62,7 @@ fn exchanges(count: usize, request: usize, reply: usize, loss: f64, seed: u64) -
         let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
         let slot = match engines[end].receive(now, now, &mut datagram) {
             Received::Ignored | Received::Probe(_) => continue,
-            Received::Known { slot, .. } => slot,
+            Received::Known(slot) => slot,
             Received::Opened(slot) => {
                 slots[id] = slot;
                 slot
@@ -169,11 +169,43 @@ fn check(cases: Vec<(String, f64, f64, Copy)>) {
     let mut slow = Vec::new();
     for ((name, best, least, _), outcome) in cases.iter().zip(run_all(copies)) {
         let share = outcome.rate / best;
+        assert_eq!(outcome.failed, None, "{name}");
         if share < *least {
             slow.push(format!("{name}: {share:.3} of the path, not {least}"));
         }
     }
     assert!(slow.is_empty(), "{}", slow.join("\n"));
+}
+
+#[test]
+fn a_copy_outlasts_a_long_interruption() {
+    // As when a router restarts.
+    let mut copy = Copy::new(100 << 20, 100.0, 60 * MILLISECOND, 50 * MILLISECOND);
+    copy.there.outage = Some((3 * SECOND, 123 * SECOND));
+    copy.back.outage = copy.there.outage;
+    let outcome = copy.run();
+    assert_eq!(outcome.failed, None);
+    assert!(outcome.seconds < 135.0, "{:.1} s", outcome.seconds);
+}
+
+#[test]
+fn a_connection_fails_when_only_questions_get_through() {
+    // Smaller than any data packet the sender tries.
+    let mut copy = Copy::new(100 << 20, 100.0, 60 * MILLISECOND, 50 * MILLISECOND);
+    copy.there.narrow = Some((3 * SECOND, 600));
+    let outcome = copy.run();
+    assert_eq!(outcome.failed, Some("data does not get through"));
+    assert!(outcome.seconds < 45.0, "{:.1} s", outcome.seconds);
+}
+
+#[test]
+fn a_connection_fails_when_only_others_are_answered() {
+    // As when a router forgets one of them.
+    let mut copy = Copy::new(1000 << 20, 100.0, 60 * MILLISECOND, 50 * MILLISECOND);
+    copy.cut = Some((3 * SECOND, 5));
+    let outcome = copy.run();
+    assert_eq!(outcome.failed, Some("no answer on this connection"));
+    assert!(outcome.seconds < 40.0, "{:.1} s", outcome.seconds);
 }
 
 /// Loss, reordering, duplicates, delays and outages of all sizes at once.
@@ -211,6 +243,7 @@ fn every_byte_arrives_whatever_the_network_does() {
         .collect();
     // `Copy::run` checks the data. All that is left is that it ends.
     for (seed, outcome) in run_all(cases).iter().enumerate() {
+        assert_eq!(outcome.failed, None, "seed {seed}");
         assert!(
             outcome.seconds < 120.0,
             "seed {seed}: {:.1} s",

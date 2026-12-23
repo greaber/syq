@@ -88,8 +88,9 @@ For data sent over UDP, `--stats` prints `udp …` lines. The share of packets
 sent again shows how much the network loses, and includes packets that syq
 repeated in case they were lost.
 
-Otherwise it prints `tcp …` lines with the copy's totals, combining all TCP
-data connections; for data sent over SSH they say `unavailable`.
+The `tcp …` lines hold the copy's totals, combining all TCP data connections;
+for data sent over SSH they say `unavailable`. A download over UDP has both,
+because syq writes the files through a TCP connection within your machine.
 Retransmissions point to packet loss; see [Test congestion
 control](server-tuning.md#test-congestion-control). Window-limited time shows
 whether the receiver or the sender's socket buffer held data back.

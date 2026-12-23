@@ -35,7 +35,7 @@ pub(crate) use reverse_tcp::ReverseTcp;
 
 #[cfg(test)]
 use bootstrap::*;
-pub(crate) use data_socket::DataSocket;
+pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
@@ -1552,7 +1552,7 @@ impl Conn for RemoteConn {
                     self.label
                 ),
                 self.observation.clone(),
-                self.tcp_socket(),
+                self.data_socket.as_ref().map(DataSocket::watch),
             );
         }
         self.rpc_observation = Some(RpcObservation {
@@ -2756,15 +2756,15 @@ impl RemoteSpec {
         self.diagnostics.lock().unwrap().clone()
     }
 
-    /// The UDP path that data takes, if it does.
-    pub(crate) fn udp_route(&self) -> Option<syq_proto::udp::Route> {
+    /// What became of trying UDP, if it was.
+    pub(crate) fn udp_description(&self) -> Option<String> {
         let tcp = self.tcp.lock().unwrap();
-        tcp.as_ref().filter(|info| !info.failed)?.udp_route()
+        Some(tcp.as_ref()?.udp.as_ref()?.describe())
     }
 
     pub fn data_transport(&self) -> DataTransport {
         match self.tcp.lock().unwrap().as_ref() {
-            Some(info) if !info.failed && info.udp_route().is_some() => DataTransport::Udp,
+            Some(info) if !info.failed && info.uses_udp() => DataTransport::Udp,
             Some(info) if !info.failed && (info.key.is_some() || info.reverse.is_some()) => {
                 DataTransport::EncryptedTcp
             }
@@ -3796,10 +3796,11 @@ impl RemoteSpec {
             TcpListenReply::Pending(reply) => reply,
         };
         let (reply, arrived) = ctl.take_reply_with_arrival(reply)?;
-        let wait = self.route_probe_wait(Some(arrived.saturating_duration_since(sent)));
+        let round_trip = arrived.saturating_duration_since(sent);
+        let wait = self.route_probe_wait(Some(round_trip));
         // Its reply follows at once, whatever this one says.
         let udp = match udp {
-            Some(udp) => self.udp_listener(ctl, udp)?,
+            Some(udp) => self.udp_listener(ctl, udp, round_trip)?,
             None => None,
         };
         let (port, advertised, remote_congestion_control) = match reply {
@@ -4335,8 +4336,8 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
 
-/// Whether each of these addresses answers on `port` within `wait`, and over
-/// UDP if there is a listener.
+/// Whether each of these addresses answers on `port` within `wait`, and which
+/// ones answer over UDP as well if there is a listener.
 fn probe_candidates(
     mut candidates: Vec<TcpCandidate>,
     port: u16,
@@ -4344,13 +4345,21 @@ fn probe_candidates(
     udp: Option<udp::UdpListener>,
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
-    let started = std::time::Instant::now();
-    let (unanswered, udp_probes) = probe_resolved(&mut candidates, &resolved, wait, udp.as_ref())?;
-    let udp = udp.zip(udp_probes).and_then(|(listener, probes)| {
-        // UDP takes the path that TCP connections would try first.
+    let udp = udp.and_then(|listener| {
+        let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
+        Some((listener, probes))
+    });
+    let unanswered = probe_resolved(&mut candidates, &resolved, wait)?;
+    let udp = udp.and_then(|(listener, probes)| {
+        // UDP takes a path that TCP connections would take, so that these can
+        // stand in for it.
         let chosen = select_tcp_candidates(candidates.clone());
-        let index = chosen.iter().position(|candidate| candidate.selected)?;
-        UdpRoute::new(listener, probes, &resolved[index], started.elapsed())
+        let chosen = chosen.iter().zip(resolved);
+        let addresses: Vec<SocketAddr> = chosen
+            .filter(|(candidate, _)| candidate.selected)
+            .flat_map(|(_, addresses)| addresses)
+            .collect();
+        (!addresses.is_empty()).then(|| UdpRoute::new(listener, probes, addresses))
     });
     Ok(ProbedRoutes {
         candidates,
@@ -4464,7 +4473,7 @@ fn probe_reachable_with(
     resolve: fn(&str, u16) -> Vec<SocketAddr>,
 ) -> Result<bool> {
     let resolved = resolve_candidates(candidates, port, wait, resolve)?;
-    Ok(probe_resolved(candidates, &resolved, wait, None)?.0)
+    probe_resolved(candidates, &resolved, wait)
 }
 
 /// The socket addresses of each candidate, looking names up with `resolve`.
@@ -4522,13 +4531,12 @@ fn resolve_candidates(
 /// Concurrently probe which candidates accept a TCP connection at one of
 /// their `resolved` addresses within `wait`, preserving the server's priority
 /// order. Used once per endpoint. Returns whether some address gave no answer
-/// at all, and the probes of the `udp` listener at the same addresses.
+/// at all.
 fn probe_resolved(
     candidates: &mut [TcpCandidate],
     resolved: &[Vec<SocketAddr>],
     wait: std::time::Duration,
-    udp: Option<&udp::UdpListener>,
-) -> Result<(bool, Option<syq_proto::udp::Probes>)> {
+) -> Result<bool> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
     // for every candidate that led there.
@@ -4568,23 +4576,15 @@ fn probe_resolved(
             .map_err(crate::resources::allocation_error)
             .context("start TCP address probe")?;
     }
-    // An answer over UDP shows as well that an address is reachable. The
-    // system repeats a lost TCP request only after a second.
-    let udp = udp.and_then(|udp| {
-        let addresses = targets.iter().map(|(address, _)| *address);
-        udp.probe(addresses, wait, move |target| {
-            let _ = tx.send((target, ProbeAnswer::Accepted));
-        })
-    });
+    drop(tx);
 
-    let unanswered = collect_probe_results(
+    Ok(collect_probe_results(
         candidates,
         &targets,
         remaining,
         rx,
         std::time::Instant::now() + wait + TCP_PROBE_COLLECTION,
-    );
-    Ok((unanswered, udp))
+    ))
 }
 
 /// Note which advertised addresses the SSH target name resolved to, and
@@ -4686,9 +4686,14 @@ fn collect_probe_results(
     unanswered
 }
 
-fn validate_advertised_tcp_port(port: u16, requested: (u16, u16)) -> Result<()> {
+/// Whether a listener that may use the `requested` ports can have this one.
+fn is_requested_port(port: u16, requested: (u16, u16)) -> bool {
     // (0, 0) asks the operating system to allocate an ephemeral port.
-    if port == 0 || (requested != (0, 0) && !(requested.0..=requested.1).contains(&port)) {
+    port != 0 && (requested == (0, 0) || (requested.0..=requested.1).contains(&port))
+}
+
+fn validate_advertised_tcp_port(port: u16, requested: (u16, u16)) -> Result<()> {
+    if !is_requested_port(port, requested) {
         bail!(
             "TCP listener advertised port {port} outside requested range {}-{}",
             requested.0,
@@ -4731,9 +4736,9 @@ pub struct TcpInfo {
 }
 
 impl TcpInfo {
-    /// The UDP path that data takes, if it does.
-    pub(crate) fn udp_route(&self) -> Option<syq_proto::udp::Route> {
-        self.udp.as_ref()?.route()
+    /// Whether data takes a UDP path instead.
+    fn uses_udp(&self) -> bool {
+        self.udp.as_ref().is_some_and(|udp| udp.works())
     }
 
     pub(crate) fn connect_socket(&self) -> Result<TcpStream> {

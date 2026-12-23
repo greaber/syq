@@ -25,10 +25,14 @@ InfiniBand (IPoIB) addresses.
 Syq sends data over UDP when a round trip to the server takes 8 ms or more. Over
 such distances TCP can slow down a lot when the network loses packets, even a few in
 ten thousand, and some networks take TCP connections apart and handle them
-their own way. Where UDP is blocked, copies use TCP, and say so if the sender's
-TCP is one that loss slows down. A few networks let UDP through but limit it to
-a low speed. If a distant copy is slower than it should be, compare it with
-`--no-udp`, which keeps data on TCP.
+their own way. UDP needs the TCP range open too: a copy switches to TCP if UDP
+stops getting through. Where UDP is blocked, copies use TCP, and say so if the
+sender's TCP is one that loss slows down. A few networks let UDP through but
+limit it to a low speed. If a distant copy is slower than it should be, compare
+it with `--no-udp`, which keeps data on TCP.
+
+[Restricted copies](remote-to-remote.md) between servers, and copies to or from
+your laptop through a [receiving connection](receive.md), always use TCP.
 
 ### Tailscale
 

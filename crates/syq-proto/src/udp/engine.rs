@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Datagrams that nearly every path takes: 1280 bytes with the headers of
-/// IPv6, the least it may carry.
-pub(super) const SMALL_SEGMENT: usize = 1232;
+/// Datagrams that nearly every path takes, tunnels in tunnels included. QUIC
+/// counts on the same.
+pub(super) const SMALL_SEGMENT: usize = 1200;
 /// What Ethernet carries over IPv4.
 pub(super) const LARGEST_SEGMENT: usize = 1472;
 
@@ -19,9 +19,8 @@ pub(super) const LARGEST_SEGMENT: usize = 1472;
 pub(super) enum Received {
     /// It was not sealed by the peer, or repeats one that was.
     Ignored,
-    /// It concerns the connection in this slot. `newest` when it was sent
-    /// after every other that has arrived there.
-    Known { slot: usize, newest: bool },
+    /// It concerns the connection in this slot.
+    Known(usize),
     /// It opened a new connection, now in this slot.
     Opened(usize),
     /// It asks whether this server can be reached. This is the answer.
@@ -176,6 +175,13 @@ impl Engine {
         self.connections[slot].as_mut().expect("an open connection")
     }
 
+    /// Whether nothing has been heard from the other end for `long`, although
+    /// it was asked.
+    pub(super) fn is_silent(&self, now: Time, long: Time) -> bool {
+        let mut open = self.connections.iter().flatten();
+        open.any(Connection::is_unanswered) && self.path().is_silent(now, long)
+    }
+
     /// Whether the other end may be waiting for an answer to what has arrived
     /// since the last call.
     pub(super) fn take_pause(&mut self) -> bool {
@@ -224,16 +230,19 @@ impl Engine {
         std::mem::take(&mut self.failed)
     }
 
-    /// Handle a datagram that arrived at `arrival`.
+    /// Handle a datagram that arrived at `arrival`. Only one of a server's
+    /// engines takes new connections and answers probes. Another one would
+    /// use the same numbers again under the same key.
     pub(super) fn receive(&mut self, now: Time, arrival: Time, datagram: &mut [u8]) -> Received {
         let Some((id, number)) = packet::header(datagram) else {
             return Received::Ignored;
         };
-        if id == packet::NO_CONNECTION {
+        let accepting = self.side == Side::Server && self.thread == 0;
+        if id == packet::NO_CONNECTION && accepting {
             return self.answer_probe(datagram);
         }
         let known = self.slots.get(&id).copied();
-        if known.is_none() && (self.side == Side::Client || self.used.contains(&id)) {
+        if known.is_none() && (!accepting || self.used.contains(&id)) {
             return Received::Ignored;
         }
         let common = self.common.clone();
@@ -246,20 +255,19 @@ impl Engine {
         });
         let connection = self.connections[slot].as_mut().expect("an open connection");
         self.pause |= matches!(packet, Packet::Data { after, .. } if after != After::More);
-        let newest = match connection.receive(now, arrival, number, packet, &common.path) {
-            Ok(newest) => newest,
-            Err(broken) => {
-                self.failed.push((slot, broken));
-                false
-            }
-        };
+        if let Err(broken) = connection.receive(now, arrival, number, packet, &common.path) {
+            self.failed.push((slot, broken));
+        }
+        // The client found out. What a server says is only what it was told.
         if let Some(segment) = connection.told_segment() {
-            self.segment = segment.clamp(SMALL_SEGMENT / 2, self.segment_limit);
+            if self.side == Side::Server {
+                self.segment = segment.clamp(SMALL_SEGMENT / 2, self.segment_limit);
+            }
         }
         // Timers are looked at once for all that has arrived.
         self.attention = 0;
         if known.is_some() {
-            Received::Known { slot, newest }
+            Received::Known(slot)
         } else {
             Received::Opened(slot)
         }
@@ -311,10 +319,10 @@ impl Engine {
                     self.failed.push((slot, broken));
                     continue;
                 }
-                if connection.doubts_size() {
-                    self.segment_limit = SMALL_SEGMENT;
-                    self.segment = self.segment.min(SMALL_SEGMENT);
-                }
+            }
+            if connection.doubts_size() {
+                self.segment_limit = SMALL_SEGMENT;
+                self.segment = self.segment.min(SMALL_SEGMENT);
             }
             if connection.ack_is_due(now) {
                 let unread = *unread.get_or_insert_with(|| self.unread());
@@ -450,5 +458,38 @@ impl Engine {
             None => None,
         });
         self.attention.min(data.unwrap_or(Time::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_of_a_servers_engines_takes_connections_and_probes() {
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut server = Engine::new(Side::Server, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut helper = server.another(2).unwrap();
+        assert!(server.another(2).is_none());
+        client.open(0, 7);
+        client.connection(0).write(b"hello".to_vec());
+        let mut packet = Vec::new();
+        client.transmit(0, &mut packet);
+        let probe = packet::probe(&client.common.keys, 1, 5, false, 200);
+        // They get there when an address that a helper serves is used again.
+        for stray in [&packet, &probe] {
+            assert_eq!(helper.receive(1, 1, &mut stray.clone()), Received::Ignored);
+        }
+        assert_eq!(
+            server.receive(1, 1, &mut packet.clone()),
+            Received::Opened(0)
+        );
+        assert!(matches!(
+            server.receive(1, 1, &mut probe.clone()),
+            Received::Probe(_)
+        ));
+        // A copy of an old packet does not start a connection again.
+        server.close(0, None);
+        assert_eq!(server.receive(2, 2, &mut packet), Received::Ignored);
     }
 }

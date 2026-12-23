@@ -66,16 +66,37 @@ fn files_arrive_over_udp_in_both_directions() {
     for pull in [false, true] {
         let t = Tmp::new();
         tree(&t);
-        let out = command(&t, pull).args(paths(&t, pull)).run().unwrap();
+        let results = t.path("results.ndjson");
+        let out = command(&t, pull)
+            .arg("--results")
+            .arg(&results)
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
         assert_output_ok(&out);
         assert_copied(&t);
         let log = stderr_of(&out);
+        assert!(log.contains("answered in"), "{log}");
         assert!(log.contains("transport: encrypted UDP"), "{log}");
         assert!(!log.contains("over TCP"), "{log}");
         let stats = String::from_utf8_lossy(&out.stdout);
         assert!(stats.contains("udp packets sent again:"), "{stats}");
         // A download reaches this machine's own helper over TCP.
         assert_eq!(stats.contains("tcp "), pull, "{stats}");
+        // Both ends' counters are in the results.
+        let results = fs::read_to_string(results).unwrap();
+        for end in ["tcp", "peer_tcp"] {
+            let over_udp = |endpoint: &serde_json::Value| {
+                endpoint[end]["congestion_control"] == "syq udp"
+                    && endpoint[end]["segments_sent"].as_u64() > Some(0)
+            };
+            let counted = results.lines().any(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                let endpoints = record["activity"]["endpoints"].as_array().cloned();
+                endpoints.unwrap_or_default().iter().any(over_udp)
+            });
+            assert!(counted, "no {end}: {results}");
+        }
     }
 }
 

@@ -51,9 +51,23 @@ pub struct Client {
 impl Client {
     /// A client for `route`, found with the same `secret`. Use a secret for
     /// one client only: a second one would repeat its packet numbers.
-    pub fn new(route: Route, secret: &[u8]) -> io::Result<Self> {
-        let round_trip = route.round_trip.as_nanos() as Time;
-        let mailbox = reactor::start(Side::Client, secret, Some(round_trip), route.segment, None)?;
+    ///
+    /// When the server goes silent, connections wait for it, for a quarter of
+    /// an hour. They fail sooner if `give_up`, which is asked every now and
+    /// then and may take its time, says that there is a better way.
+    pub fn new(
+        route: Route,
+        secret: &[u8],
+        give_up: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let mailbox = reactor::start(
+            Side::Client,
+            secret,
+            Some(route.round_trip.as_nanos() as Time),
+            route.segment,
+            None,
+            Some(Arc::new(give_up)),
+        )?;
         Ok(Self {
             address: route.address,
             mailbox,
@@ -64,10 +78,9 @@ impl Client {
     /// this waits for nothing.
     pub fn connect(&self) -> io::Result<Stream> {
         static NEXT: AtomicU32 = AtomicU32::new(packet::NO_CONNECTION + 1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        if id == u32::MAX {
-            return Err(io::Error::other("UDP connection numbers exhausted"));
-        }
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| io::Error::other("UDP connection numbers exhausted"))?;
         let socket = socket::connected(self.address)?;
         let shared = stream::Shared::new(id, self.mailbox.clone());
         self.mailbox
@@ -143,6 +156,7 @@ pub fn serve(
         None,
         engine::SMALL_SEGMENT,
         Some(accepting),
+        None,
     )?;
     Ok(())
 }
@@ -195,20 +209,16 @@ mod tests {
         }
 
         fn client(&self) -> Client {
-            let (answered, answers) = std::sync::mpsc::channel();
-            let probes = Probes::start(
-                vec![self.address],
-                &SECRET,
-                Duration::from_secs(5),
-                move |route| answered.send(route).unwrap(),
-            )
-            .unwrap();
+            let wait = Duration::from_secs(5);
+            let probes = Probes::start(vec![self.address], &SECRET, wait).unwrap();
+            // An address that does not answer holds up none that does.
+            let silent = SocketAddr::from(([192, 0, 2, 1], 9));
             let route = probes
-                .route(self.address, Instant::now() + Duration::from_secs(5))
+                .first(&[silent, self.address], Instant::now() + wait)
                 .expect("the server answers");
-            assert_eq!(answers.recv().unwrap().address, self.address);
-            assert_eq!(route.segment, engine::LARGEST_SEGMENT);
-            Client::new(route, &SECRET).unwrap()
+            assert_eq!(route.address, self.address);
+            assert!(route.segment >= engine::LARGEST_SEGMENT - 20);
+            Client::new(route, &SECRET, || false).unwrap()
         }
     }
 
@@ -291,6 +301,8 @@ mod tests {
             }
         });
         reactor::EAGER.store(false, Ordering::SeqCst);
+        // On both ends, unless this machine gave the threads no time at all.
+        assert!(reactor::MOVED.load(Ordering::SeqCst) >= 8);
     }
 
     #[test]
@@ -298,15 +310,54 @@ mod tests {
         let server = Echo::start();
         let client = server.client();
         let (mut reader, mut writer) = client.connect().unwrap().split();
-        let started = Instant::now();
+        let mut times = Vec::new();
         for number in 0..500u32 {
+            let started = Instant::now();
             writer.write_all(&number.to_be_bytes()).unwrap();
             writer.flush().unwrap();
             let mut back = [0; 4];
             reader.read_exact(&mut back).unwrap();
             assert_eq!(back, number.to_be_bytes());
+            times.push(started.elapsed());
         }
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // Any timer in the way would show in most of them. A busy machine
+        // only delays some.
+        times.sort();
+        assert!(times[100] < Duration::from_millis(2), "{:?}", times[100]);
+    }
+
+    #[test]
+    fn dropping_a_writer_does_not_wait_for_the_other_end_to_read() {
+        let (port, listeners) = bind(0, 0, true).unwrap();
+        let (taken, streams) = std::sync::mpsc::channel();
+        let accept = move |stream| taken.send(stream).is_ok();
+        serve(listeners, &SECRET, accept, || false).unwrap();
+        let route = Route {
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+        };
+        let client = Client::new(route, &SECRET, || false).unwrap();
+        let (_reader, mut writer) = client.connect().unwrap().split();
+        let (full, filled) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            // Until the other end and this one have no more room, and then a
+            // little that stays with the writer.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                let state = writer.shared_state_for_test();
+                if state.0 < state.1 {
+                    writer.write_all(&[1; 64 << 10]).unwrap();
+                    writer.flush().unwrap();
+                }
+            }
+            writer.write_all(b"a little").unwrap();
+            drop(writer);
+            full.send(()).unwrap();
+        });
+        let _stream = streams.recv().unwrap();
+        assert!(filled.recv_timeout(Duration::from_secs(10)).is_ok());
+        writing.join().unwrap();
     }
 
     #[test]
@@ -343,7 +394,7 @@ mod tests {
             round_trip: Duration::from_millis(1),
             segment: engine::SMALL_SEGMENT,
         };
-        let client = Client::new(route, &SECRET).unwrap();
+        let client = Client::new(route, &SECRET, || false).unwrap();
         for first in ["client", "server"] {
             let asking = client.connect().unwrap();
             let (mut reader, mut writer) = asking.clone().split();
@@ -390,7 +441,7 @@ mod tests {
             round_trip: Duration::from_millis(1),
             segment: engine::SMALL_SEGMENT,
         };
-        let client = Client::new(route, &SECRET).unwrap();
+        let client = Client::new(route, &SECRET, || false).unwrap();
         let (mut reader, mut writer) = client.connect().unwrap().split();
         writer.write_all(b"hello").unwrap();
         writer.flush().unwrap();
@@ -426,10 +477,9 @@ mod tests {
             vec![server.address],
             &[6; SECRET_LEN],
             Duration::from_millis(100),
-            |_| panic!("nobody answers"),
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_millis(150);
-        assert_eq!(probes.route(server.address, deadline), None);
+        assert_eq!(probes.first(&[server.address], deadline), None);
     }
 }

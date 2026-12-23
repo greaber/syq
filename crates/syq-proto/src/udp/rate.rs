@@ -74,8 +74,8 @@ const ROUND_TRIP_AGE: Time = 10 * SECOND;
 const LOOK_TIME: Time = 200 * MILLISECOND;
 const MIN_RATE: f64 = 16.0 * 1024.0;
 /// The most one connection sends in one go: what a UDP segmentation offload
-/// call takes.
-const MAX_QUANTUM: u64 = 64 << 10;
+/// call takes, headers included.
+const MAX_QUANTUM: u64 = 65_000;
 const PACKET: u64 = 1500;
 /// Never have more than this in flight, which bounds the memory it takes:
 /// 10 Gbit/s for a fifth of a second.
@@ -685,6 +685,11 @@ impl Controller {
     pub(super) fn unanswered(&mut self, now: Time) {
         let now = self.in_order(now);
         self.outage |= now > self.heard_at + 2 * self.round_trip;
+    }
+
+    /// Whether no connection has heard anything for `long`.
+    pub(super) fn is_silent(&self, now: Time, long: Time) -> bool {
+        now >= self.heard_at + long
     }
 
     /// Update the model after an acknowledgement and any losses it showed.

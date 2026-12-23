@@ -270,6 +270,8 @@ struct Copy {
     reader: Option<f64>,
     /// The receiving program takes nothing between these times.
     stall: Option<(Time, Time)>,
+    /// From then on nothing passes on the connection with this id.
+    cut: Option<(Time, u32)>,
     /// Bytes per second the sending program can supply, if limited.
     writer: Option<f64>,
     seed: u64,
@@ -291,6 +293,8 @@ struct Outcome {
     rival_rate: f64,
     /// The most unread data the receiver held.
     held: u64,
+    /// Why the first connection failed, if one did.
+    failed: Option<&'static str>,
 }
 
 fn pattern(connection: usize, offset: u64) -> u8 {
@@ -310,6 +314,7 @@ impl Copy {
             rivals: Vec::new(),
             reader: None,
             stall: None,
+            cut: None,
             writer: None,
             seed: 1,
             limit: 600 * SECOND,
@@ -332,6 +337,7 @@ impl Copy {
             rivals,
             reader,
             stall,
+            cut,
             writer,
             seed,
             limit,
@@ -367,7 +373,8 @@ impl Copy {
         let mut held = 0;
         let mut out = Vec::new();
         let mut last = 0;
-        loop {
+        let mut failed = None;
+        while failed.is_none() {
             let total: u64 = received.iter().sum();
             while progress.len() as u64 * SECOND / 10 <= now {
                 progress.push(total);
@@ -446,6 +453,10 @@ impl Copy {
                 let clock = now + if end == 1 { skew } else { 0 };
                 while engines[end].transmit(clock, &mut out).is_some() {
                     for datagram in out.chunks(engines[end].sent_segment()) {
+                        let id = super::packet::header(datagram).map(|(id, _)| id);
+                        if cut.is_some_and(|(from, cut)| now >= from && id == Some(cut)) {
+                            continue;
+                        }
                         let link = &mut links[1 - end];
                         let mut copies = 1;
                         if link.duplicate > 0.0 && rng.unit() < link.duplicate {
@@ -463,8 +474,7 @@ impl Copy {
                         }
                     }
                 }
-                let failed = engines[end].take_failed();
-                assert!(failed.is_empty(), "end {end} at {now}: {failed:?}");
+                failed = failed.or(engines[end].take_failed().pop());
                 // Otherwise the reactor would spin.
                 assert!(engines[end].deadline(clock) > clock, "end {end} at {now}");
             }
@@ -516,7 +526,7 @@ impl Copy {
                         let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
                         let slot = match engines[end].receive(clock, clock, &mut datagram) {
                             Received::Ignored | Received::Probe(_) => continue,
-                            Received::Known { slot, .. } => slot,
+                            Received::Known(slot) => slot,
                             Received::Opened(slot) => {
                                 assert_eq!(slot, slots.len());
                                 slots.push(Some(id));
@@ -558,6 +568,7 @@ impl Copy {
             queued: links[1].waited / links[1].offered as f64 * 1000.0,
             rival_rate: rival_packets as f64 * 1500.0 / seconds,
             held,
+            failed: failed.map(|(_, super::connection::Broken(reason))| reason),
         }
     }
 }
