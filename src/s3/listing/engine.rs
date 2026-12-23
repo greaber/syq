@@ -14,7 +14,7 @@ use std::{
 
 pub(in crate::s3) mod levels;
 mod parts;
-mod split;
+pub(in crate::s3) mod split;
 
 const MAX_CHILDREN: usize = 256;
 const SPLIT_QUEUE_LIMIT: usize = 4096;
