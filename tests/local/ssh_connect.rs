@@ -266,6 +266,40 @@ fn every_login_of_a_copy_asks_for_signs_of_life() {
     }
 }
 
+/// The first login lasts as long as the copy, which the source coordinates.
+#[test]
+fn every_login_of_a_copy_between_servers_asks_for_signs_of_life() {
+    for (config, fails) in [("", true), ("proxyjump bastion", false)] {
+        let t = Tmp::new();
+        let (_server, port) = listen();
+        fake_ssh(&t, port, config);
+        write(&t.path("source"), b"payload");
+        let mut copy = syq(&t);
+        copy.args(["cp", "--peer-auth", "full-agent", "--no-tcp"])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--from", "one"])
+            .arg(t.path("source"))
+            .args(["--to", "two", "--as"])
+            .arg(t.path("copy"));
+        if fails {
+            copy.env("FAKE_NO_FETCH", "1");
+        }
+        assert_output_ok(&copy.capture_output().unwrap());
+        let asks = lines_of(&t.path("rsh.log.asks"));
+        assert!(asks.len() > 1, "{config:?}: {asks:?}");
+        let all = asks.iter().all(|asks| {
+            let limits = [(30, 30), (15, 3)];
+            limits.iter().any(|(every, times)| {
+                let options = [
+                    format!("ServerAliveInterval={every}"),
+                    format!("ServerAliveCountMax={times}"),
+                ];
+                *asks == format!("ssh asks {}", options.join(" "))
+            })
+        });
+        assert!(all, "{config:?}: {asks:?}");
+    }
+}
+
 /// Whatever interrupted ssh is about to end syq as well.
 #[test]
 fn an_interrupted_login_does_not_start_again() {

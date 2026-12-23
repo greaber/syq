@@ -2893,19 +2893,23 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
 fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
     let temporary = crate::test_support::tempdir().unwrap();
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let options = |config: &str, option: Option<&str>| {
+    let endpoint = |config: &str, option: Option<&str>| {
         let mut spec = RemoteSpec::local_receiver(true);
         spec.local_process = false;
         spec.rsh = vec![ssh_with_configuration(temporary.path(), &server, config)];
         spec.rsh.extend(option.map(str::to_owned));
+        spec
+    };
+    let added = |spec: &RemoteSpec, remote: &str| {
         let mut login = spec.ssh_command(SshConnection::Separate, false);
-        login.arg("syq --server");
+        login.arg(remote);
         let (command, _) = spec.offer_connection(SshConnection::Separate, &login, None)?;
         let arguments = command.get_args().map(|a| a.to_str().unwrap().to_owned());
         let added = command.get_args().len() - login.get_args().len();
         assert!(command.get_args().skip(added).eq(login.get_args()));
         Some(arguments.take(added).collect::<Vec<_>>())
     };
+    let options = |config: &str, option| added(&endpoint(config, option), "syq --server");
     let unset = "echo 'serveraliveinterval 0'\necho 'serveralivecountmax 3'";
     let asks = [
         "-o",
@@ -2921,6 +2925,12 @@ fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
     assert_eq!(options(chosen, None), None);
     // One that does not say is left alone.
     assert_eq!(options("exit 255", None), None);
+    // As with `Match command`, each login has settings of its own.
+    let differs = format!("case \"$*\" in *chosen) {chosen} ;; esac\n{unset}");
+    let spec = endpoint(&differs, None);
+    assert_eq!(added(&spec, "one").unwrap(), asks);
+    assert_eq!(added(&spec, "chosen"), None);
+    assert_eq!(added(&spec, "one").unwrap(), asks);
 }
 
 /// Each has settings of its own, such as the socket of its agent.
