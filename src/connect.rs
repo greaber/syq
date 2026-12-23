@@ -208,8 +208,8 @@ fn race<T: Send + 'static>(
             }
             Ok((_, Err(error))) => {
                 running -= 1;
-                // Any other reason says more than that one was silent.
-                if failed.is_none() || !matches!(error, Error::Timeout(_)) {
+                // Any other reason says more than that an address was silent.
+                if !matches!(error, Error::Timeout(_)) {
                     failed = Some(error);
                 }
                 if running == 0 && waiting.len() == 0 {
@@ -219,8 +219,9 @@ fn race<T: Send + 'static>(
             Err(_) if left().is_some_and(|left| left.is_zero()) => {
                 return failed.map_or(Ok(None), Err);
             }
-            Err(_) => wait = NEXT * 2,
+            Err(_) => {}
         }
+        wait = NEXT * 2;
     }
 }
 
