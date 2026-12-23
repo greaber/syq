@@ -123,9 +123,11 @@ upload is retried if its connection is dead, for example because your computer
 changed networks. That can take a quarter of an hour to notice; if you don't
 want to wait, interrupt the copy and rerun the command. A transfer that keeps
 making progress has no time limit. If 8 requests in a row still fail, syq stops;
-rerun the command once the service is back. In an upload or a download, one
-object that the service can't store or read doesn't stop the others by itself,
-however many parts it has.
+rerun the command once the service is back. If the service refuses requests
+(HTTP 429 or 503), syq first gives it about a minute to answer any other. That
+time grows with the number of retries. In an upload or a download, one object
+that the service can't store or read doesn't stop the others by itself, however
+many parts it has.
 
 A few requests can be much slower than the others, for example on a crowded
 network. If the copy would end up waiting for one, syq sends it again. A
@@ -139,8 +141,9 @@ with `--s3-retries 0`, a bandwidth limit or a fixed
 
 When a service refuses requests because there are too many (HTTP 429 or 503),
 syq finds how many it accepts, keeps to about that many, and tries a few more
-from time to time. A fixed [request count](tuning.md#s3-copies) doesn't adapt,
-so leave it automatic for a service that does this.
+from time to time. If it keeps refusing only some objects, the others usually go
+on meanwhile. A fixed [request count](tuning.md#s3-copies) doesn't adapt, so
+leave it automatic for a service that does this.
 
 ### Listing large prefixes
 
