@@ -162,6 +162,12 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&upload, &files).1, 64);
     assert_eq!(upload.part_size(500 * MIB), 8 * MIB);
 
+    // The documentation names this for copies that should take less.
+    let (fewer, _temp) = route_engine("upload", &["--resource-limits", "s3-objects=32"]);
+    let mut files = [4 * MIB + 1; 400];
+    files[7] = 20 * MIB;
+    assert_eq!(plan(&fewer, &files), (32, 37, 32));
+
     // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
