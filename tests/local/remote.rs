@@ -3903,18 +3903,19 @@ fn shared_ssh_upload_retries_a_lost_companion_batch_reply() {
     assert_eq!(read(&t.path("dst/note")), b"small");
 }
 
-/// The receiver can still be busy with a block when its connection fails. By the time
-/// it is written, others have sent the whole file again.
+/// The receiver can still be busy with a request when its connection fails. By the time
+/// that takes effect, the file has been sent again.
 #[cfg(debug_assertions)]
 #[test]
-fn a_block_of_a_lost_connection_stays_out_of_the_finished_file() {
-    let t = Tmp::new();
-    let rsh = t.path("rsh");
-    // The second login is the first worker's. It goes through two processes that
-    // the test can end.
-    executable(
-        &rsh,
-        br#"#!/bin/sh
+fn a_request_of_a_lost_connection_leaves_the_finished_file_alone() {
+    for (request, size) in [("write", 5 << 20), ("put-small-batch", 30_000)] {
+        let t = Tmp::new();
+        let rsh = t.path("rsh");
+        // The second login is the worker's. It goes through two processes that the
+        // test can end.
+        executable(
+            &rsh,
+            br#"#!/bin/sh
 shift
 echo >> "$LOGINS"
 [ "$(wc -l < "$LOGINS")" -eq 2 ] || exec /bin/sh -c "$1"
@@ -3924,55 +3925,54 @@ cat < "$LOGINS.out" &
 echo $! $$ > "$LOGINS.relay"
 exec cat > "$LOGINS.in"
 "#,
-    );
-    let source = t.path("src/file");
-    let mut contents = prng(5 << 20, 6796);
-    write(&source, &contents);
-    set_mtime(&source, 1_000_000_000);
-    fs::create_dir(t.path("dst")).unwrap();
-    let (writing, go_on) = (t.path("writing"), t.path("go-on"));
-    let mut child = compat_command()
-        .arg("-e")
-        .arg(&rsh)
-        .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
-        .args(["-a", "--no-progress", "--syq-no-tcp"])
-        .args(["--performance-tuning", "workers=1"])
-        .arg(&source)
-        .arg(format!("127.0.0.1:{}/", t.s("dst")))
-        .env("LOGINS", t.path("logins"))
-        .env("XDG_CONFIG_HOME", t.path("config"))
-        .env("XDG_CACHE_HOME", t.path("cache"))
-        .env("SYQ_TEST_FIRST_WRITE_READY_FILE", &writing)
-        .env("SYQ_TEST_FIRST_WRITE_CONTINUE_FILE", &go_on)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    wait_for_confinement_marker(&mut child, &writing, "the first write");
-    let relay = fs::read_to_string(t.path("logins.relay")).unwrap();
-    let ended = Command::new("kill").args(relay.split_whitespace()).status();
-    assert!(ended.unwrap().success(), "{relay}");
-    contents[..1 << 20].fill(7);
-    write(&source, &contents);
-    set_mtime(&source, 1_100_000_000);
-    while fs::read(t.path("logins")).unwrap().len() < 3 {
-        assert!(child.try_wait().unwrap().is_none());
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        );
+        let source = t.path("src/file");
+        write(&source, &prng(size, 1));
+        set_mtime(&source, 1_000_000_000);
+        fs::create_dir(t.path("dst")).unwrap();
+        let (held, go_on) = (t.path("held"), t.path("go-on"));
+        let mut child = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["-a", "--no-progress", "--syq-no-tcp"])
+            .args(["--performance-tuning", "workers=1"])
+            .arg(&source)
+            .arg(format!("127.0.0.1:{}/", t.s("dst")))
+            .env("LOGINS", t.path("logins"))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_HOLD_REQUEST", request)
+            .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+            .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &held, "the request");
+        let relay = fs::read_to_string(t.path("logins.relay")).unwrap();
+        let ended = Command::new("kill").args(relay.split_whitespace()).status();
+        assert!(ended.unwrap().success(), "{relay}");
+        let changed = prng(size, 2);
+        write(&source, &changed);
+        set_mtime(&source, 1_100_000_000);
+        while fs::read(t.path("logins")).unwrap().len() < 3 {
+            assert!(child.try_wait().unwrap().is_none(), "{request}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // More than it takes to send the file again.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let finished = t.path("dst/file");
+        assert!(!finished.exists(), "{request}: finished too early");
+        release_confinement_barrier(&go_on);
+        let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
+        assert_output_ok(&out);
+        let stderr = stderr_of(&out);
+        assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
+        assert!(read(&finished) == changed, "{request}: an old version");
+        let time = fs::metadata(&finished).unwrap().mtime();
+        assert_eq!(time, 1_100_000_000, "{request}");
     }
-    // More than it takes to copy the file.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let finished = t.path("dst/file");
-    assert!(
-        !finished.exists(),
-        "finished while a block was being written"
-    );
-    release_confinement_barrier(&go_on);
-    let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
-    assert_output_ok(&out);
-    let stderr = stderr_of(&out);
-    assert!(stderr.contains("connection dropped; reopening"), "{stderr}");
-    assert!(read(&finished) == contents);
-    assert_eq!(fs::metadata(&finished).unwrap().mtime(), 1_100_000_000);
 }
 
 #[cfg(debug_assertions)]

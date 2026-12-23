@@ -2188,6 +2188,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 w.write_msg(&response)?;
             }
             mut other => {
+                #[cfg(debug_assertions)]
+                hold_for_test(&other)?;
                 let resp = if let Some(source) = source_permit.as_ref().filter(|_| {
                     matches!(other, Request::FileHash { .. } | Request::FileHashBatch(_))
                 }) {
@@ -2643,11 +2645,11 @@ impl TcpConnectionId<'_> {
 static TEST_DROP_MATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(debug_assertions)]
-fn drop_after_handling_for_test(request: &Request) -> bool {
-    let Some(kind) = std::env::var_os("SYQ_TEST_DROP_AFTER_REQUEST") else {
+fn is_kind_for_test(variable: &str, request: &Request) -> bool {
+    let Some(kind) = std::env::var_os(variable) else {
         return false;
     };
-    let matches = match kind.to_string_lossy().as_ref() {
+    match kind.to_string_lossy().as_ref() {
         "read" => matches!(
             request,
             Request::ReadRange { .. } | Request::ReadComparedRange { .. }
@@ -2663,8 +2665,26 @@ fn drop_after_handling_for_test(request: &Request) -> bool {
         "finalize" => matches!(request, Request::Finalize { .. }),
         "patch-data" => matches!(request, Request::PatchData { .. }),
         _ => false,
-    };
-    if !matches {
+    }
+}
+
+/// Hold the first request of a kind before it takes effect, as slow storage does.
+#[cfg(debug_assertions)]
+fn hold_for_test(request: &Request) -> Result<()> {
+    static LATER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !is_kind_for_test("SYQ_TEST_HOLD_REQUEST", request) || LATER.swap(true, Relaxed) {
+        return Ok(());
+    }
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_HOLD_REQUEST_READY_FILE",
+        "SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE",
+        "held request",
+    )
+}
+
+#[cfg(debug_assertions)]
+fn drop_after_handling_for_test(request: &Request) -> bool {
+    if !is_kind_for_test("SYQ_TEST_DROP_AFTER_REQUEST", request) {
         return false;
     }
     let target = std::env::var_os("SYQ_TEST_DROP_AFTER_N_REQUESTS")

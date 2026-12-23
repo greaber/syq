@@ -375,8 +375,9 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
     let root = crate::test_support::tempdir().unwrap();
     let markers = crate::test_support::tempdir().unwrap();
     let (ready, go_on) = (markers.path().join("ready"), markers.path().join("go-on"));
-    std::env::set_var("SYQ_TEST_FIRST_WRITE_READY_FILE", &ready);
-    std::env::set_var("SYQ_TEST_FIRST_WRITE_CONTINUE_FILE", &go_on);
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST", "write");
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_READY_FILE", &ready);
+    std::env::set_var("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on);
     let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
     let connect = || {
         let (socket, served) = tcp_test_pair();

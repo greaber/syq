@@ -3386,22 +3386,10 @@ impl FsOps {
             }
             let writing = operation.span(crate::transfer_observations::Stage::DestinationWrite);
             #[cfg(debug_assertions)]
-            {
-                record_test_event(
-                    "SYQ_TEST_DESTINATION_WRITES",
-                    format_args!("write {off} {len}"),
-                )?;
-                // Only the first one waits.
-                static LATER: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !LATER.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    test_race_barrier(
-                        "SYQ_TEST_FIRST_WRITE_READY_FILE",
-                        "SYQ_TEST_FIRST_WRITE_CONTINUE_FILE",
-                        "first write",
-                    )?;
-                }
-            }
+            record_test_event(
+                "SYQ_TEST_DESTINATION_WRITES",
+                format_args!("write {off} {len}"),
+            )?;
             let result = apply(file);
             #[cfg(target_os = "linux")]
             let result = result.and_then(|dirty| {
