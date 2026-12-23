@@ -438,6 +438,7 @@ impl Seen {
     /// Note where a listing found the objects under `prefix`.
     pub fn found(&self, prefix: &str, places: Option<Expected>) {
         let mut found = self.found.lock().unwrap();
+        found.retain(|(listed, _)| listed != prefix);
         found.push((prefix.to_owned(), places));
     }
     /// The object last seen at `key` ([`Record::object`]). With `metadata`,
@@ -456,6 +457,13 @@ impl Seen {
         // Of two pages that show different objects, one is out of date.
         self.current[index].fetch_max(if same { SAME } else { CHANGED }, Relaxed);
         same
+    }
+    /// Take back that listings have shown objects to be as they were: one of
+    /// them did not hold, and another one follows.
+    pub fn forget(&self) {
+        for current in &self.current {
+            let _ = current.compare_exchange(SAME, 0, Relaxed, Relaxed);
+        }
     }
     /// [`Self::object`], if a listing has shown that it is still there.
     pub fn current(&self, key: &str, metadata: bool) -> Option<Object> {
@@ -634,6 +642,19 @@ mod tests {
         Seen::open_at(Some(directory.join("seen")), "a prefix", None)
     }
 
+    struct Bucket;
+    impl crate::s3::listing::engine::Store for Bucket {
+        async fn page(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<crate::s3::listing::engine::Page> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn places_last_until_a_listing_finds_others() {
         let temp = tempfile::tempdir().unwrap();
@@ -643,7 +664,7 @@ mod tests {
                 .iter()
                 .flat_map(|name| (0..count).map(move |i| format!("{prefix}{name}/{i:04}")));
             let keys: Vec<_> = keys.collect();
-            Expected::new(prefix, keys.len(), |at| &keys[at])
+            Expected::new(&Bucket, prefix, keys.len(), |at| &keys[at])
         };
         let (one, other) = (place("p/", ["a", "b"], 300), place("q/", ["c", "d"], 300));
         let seen = open();

@@ -1,7 +1,10 @@
 mod region;
 mod transport;
 
-use super::{listing::engine::split::Expected, Header, Options};
+use super::{
+    listing::engine::{split::Expected, Store},
+    Header, Options,
+};
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
@@ -1527,11 +1530,15 @@ impl ListingObjects {
         }
     }
     /// Where these objects are, once sorted.
-    fn places(&self, prefix: &str) -> Option<Expected> {
-        match self {
-            Self::Plain(objects) => Expected::new(prefix, objects.len(), |at| &objects[at].0),
-            Self::Timed(objects) => Expected::new(prefix, objects.len(), |at| &objects[at].0),
-        }
+    fn places(&self, store: &impl Store, prefix: &str) -> Option<Expected> {
+        let count = match self {
+            Self::Plain(objects) => objects.len(),
+            Self::Timed(objects) => objects.len(),
+        };
+        Expected::new(store, prefix, count, |at| match self {
+            Self::Plain(objects) => &objects[at].0,
+            Self::Timed(objects) => &objects[at].0,
+        })
     }
 }
 impl Listing {
@@ -1649,6 +1656,12 @@ pub(super) async fn list_limited(
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    /// Whether the service could not be reached or failed, however it was asked.
+    fn unanswered(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<RequestFailure>()
+            .is_some_and(|failure| failure.status.is_none_or(|status| status >= 500))
+    }
     fn denied(error: &anyhow::Error) -> bool {
         error
             .downcast_ref::<RequestFailure>()
@@ -1704,7 +1717,6 @@ pub(super) async fn list_limited(
     // One that filters does not list everything, and one that has a first page
     // already has no use for this.
     let mut places = seen.filter(|_| matcher.is_none() && first.is_none());
-    let mut expected = places.and_then(|seen| seen.expected(prefix));
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
@@ -1726,6 +1738,10 @@ pub(super) async fn list_limited(
         Some(Exclusion::Subtree(boundary)) => Some(boundary.len()),
         _ => None,
     };
+    let requests = concurrency.min(LISTING_REQUESTS);
+    let mut plan = places
+        .and_then(|seen| seen.expected(prefix))
+        .and_then(|expected| expected.plan(&store, requests));
     let mut fallback = false;
     loop {
         let prune = matcher.map(|_| Prune {
@@ -1733,7 +1749,7 @@ pub(super) async fn list_limited(
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times);
-        if let Some(expected) = expected.take() {
+        if let Some(plan) = plan.take() {
             let mut emit = |entry: engine::Entry| {
                 if let Some(seen) = seen {
                     seen.listed(&entry);
@@ -1741,12 +1757,11 @@ pub(super) async fn list_limited(
                 objects.push(entry.key, entry.size, entry.last_modified);
                 Ok(())
             };
-            let concurrency = concurrency.min(LISTING_REQUESTS);
-            match engine::split::list_expected(&store, &expected, concurrency, &mut emit).await {
+            match engine::split::list_expected(&store, plan, requests, &mut emit).await {
                 Ok(()) => {
                     objects.sort();
                     if let Some(seen) = places {
-                        seen.found(prefix, objects.places(prefix));
+                        seen.found(prefix, objects.places(&store, prefix));
                     }
                     return Ok(Listing {
                         found: !objects.is_empty(),
@@ -1754,13 +1769,15 @@ pub(super) async fn list_limited(
                         excluded: 0,
                     });
                 }
-                Err(error) if !denied(&error) && error.is::<RequestFailure>() => return Err(error),
-                // The ordinary listing can still find out what is there.
+                Err(error) if unanswered(&error) => return Err(error),
+                // The ordinary listing can still find out what is there. A
+                // service may refuse only what it does not need.
                 Err(_) => {
                     fallback = store.discovery_denied.load(Relaxed);
                     places = None;
                     if let Some(seen) = seen {
                         seen.found(prefix, None);
+                        seen.forget();
                     }
                 }
             }
@@ -1771,11 +1788,7 @@ pub(super) async fn list_limited(
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
-            if fallback {
-                1
-            } else {
-                concurrency.min(LISTING_REQUESTS)
-            },
+            if fallback { 1 } else { requests },
             prune.as_ref(),
             |entry| {
                 let directory = is_directory_marker(&entry.key, entry.size);
@@ -1810,7 +1823,10 @@ pub(super) async fn list_limited(
                 // which concurrent subtrees complete.
                 objects.sort();
                 if let Some(seen) = places {
-                    seen.found(prefix, objects.places(prefix));
+                    let places = objects.places(&store, prefix);
+                    // Where a policy refuses such requests, they are no use.
+                    let refused = store.discovery_denied.load(Relaxed);
+                    seen.found(prefix, places.filter(|_| !refused));
                 }
                 return Ok(Listing {
                     found: !objects.is_empty() || excluded > 0,

@@ -1179,14 +1179,14 @@ fn place(keys: &[String], root: &str) -> Expected {
     let mut keys = keys.to_vec();
     keys.sort();
     // Small trees are not worth it, and are here for their shapes.
-    let mut expected = Expected::new(root, keys.len().max(EXPECTED_LEAST), |at| {
+    let store = Fake::new([], Order::Bytes);
+    let mut expected = Expected::new(&store, root, keys.len().max(EXPECTED_LEAST), |at| {
         &keys[at.min(keys.len() - 1)]
     })
     .unwrap_or(Expected {
         levels: vec![root.to_owned()],
         children: Vec::new(),
         keys: 0,
-        largest: 0,
     });
     expected.keys = expected.keys.max(PAGE);
     expected
@@ -1202,13 +1202,13 @@ async fn list_at(
         keys.push(entry.key);
         Ok(())
     };
-    match list_expected(store, expected, concurrency, &mut emit).await {
+    let Some(plan) = expected.clone().plan(store, concurrency) else {
+        return Ok(None);
+    };
+    match list_expected(store, plan, concurrency, &mut emit).await {
         Ok(()) => Ok(Some(keys)),
         Err(error) if error.is::<crate::s3::client::RequestFailure>() => Err(error),
-        Err(_) => {
-            assert!(keys.is_empty(), "refused too late");
-            Ok(None)
-        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -1308,16 +1308,26 @@ async fn an_expected_listing_needs_whole_pages_that_agree() {
         }
     }));
     assert!(list_at(&store, &expected, 32).await.unwrap().is_none());
-    // A directory that was written after its own page was read.
-    let mut store = Fake::new(keys.clone(), Order::Bytes);
-    let (prefix, sent) = (part.clone(), std::cell::Cell::new(false));
+    // A directory that its own page shows empty: once, or always.
+    for always in [false, true] {
+        let mut store = Fake::new(keys.clone(), Order::Bytes);
+        let (prefix, sent) = (part.clone(), std::cell::Cell::new(false));
+        store.rewrite_flat = Some(Box::new(move |asked, page| {
+            if asked == prefix && (always || !sent.replace(true)) {
+                page.entries.clear();
+            }
+        }));
+        assert!(list_at(&store, &expected, 32).await.unwrap().is_none());
+    }
+    // One that was not expected.
+    let more = [keys.clone(), vec!["t/new/1".to_owned()]].concat();
+    let mut store = Fake::new(more, Order::Bytes);
     store.rewrite_flat = Some(Box::new(move |asked, page| {
-        if asked == prefix && !sent.replace(true) {
+        if asked == "t/new/" {
             page.entries.clear();
         }
     }));
-    let found = list_at(&store, &expected, 32).await.unwrap();
-    exact(found.unwrap(), &keys, "a late directory");
+    assert!(list_at(&store, &expected, 32).await.unwrap().is_none());
     // Nor a later one, also of a directory that was not expected.
     let large: Vec<_> = tree(2, 1500).collect();
     for expected in [place(&large, ""), place(&keys, "")] {
@@ -1328,8 +1338,7 @@ async fn an_expected_listing_needs_whole_pages_that_agree() {
                 page.complete = false;
             }
         }));
-        let listed = list_expected(&store, &expected, 32, &mut |_| Ok(())).await;
-        assert!(listed.is_err());
+        assert!(list_at(&store, &expected, 32).await.unwrap().is_none());
     }
     // A directory above that seems empty, though the one above it names it.
     let deep: Vec<_> = keys.iter().map(|key| format!("deep/{key}")).collect();
@@ -1384,22 +1393,33 @@ async fn an_expected_listing_is_not_for_every_service() {
     let found = list_at(&store, &place(&both, ""), 32).await.unwrap();
     assert!(found.is_none());
     // Keys in byte order, which also divides a directory without others in it.
+    store.divides = true;
     for (large, used) in [(PAGE, true), (PAGE + 1, false)] {
         let keys = (0..large).map(|i| format!("a/{i:05}"));
         let keys: Vec<_> = keys.chain(["b/1".to_owned()]).collect();
-        let mut store = Fake::new(keys.clone(), Order::Bytes);
-        store.divides = true;
-        let found = list_at(&store, &place(&keys, ""), 32).await.unwrap();
-        assert_eq!(found.is_some(), used);
-        assert_eq!(store.calls.borrow().is_empty(), !used);
+        let places = Expected::new(&store, "", keys.len(), |at| &keys[at]);
+        assert_eq!(places.is_some(), used);
     }
+    // Few requests at once, or names that have nothing in common.
+    let letters = (0..20).map(|i| char::from(b'a' + i));
+    let keys: Vec<_> = letters
+        .flat_map(|name| (0..30).map(move |i| format!("{name}/{i:02}")))
+        .collect();
+    let store = Fake::new([], Order::Bytes);
+    assert!(place(&both, "").plan(&store, 4).is_some());
+    assert!(place(&both, "").plan(&store, 2).is_none());
+    let mut many = place(&keys, "");
+    many.keys = keys.len();
+    assert!(many.plan(&store, 32).is_none());
 }
 
 #[test]
 fn a_listing_shows_where_to_look_next_time() {
     let places = |keys: Vec<String>, root: &str| {
         let at = |at: usize| keys[at].as_str();
-        Expected::new(root, keys.len(), at).map(|found| (found.levels.len(), found.children))
+        let store = Fake::new([], Order::Bytes);
+        Expected::new(&store, root, keys.len(), at)
+            .map(|found| (found.levels.len(), found.children))
     };
     let two = |root: &str| {
         let keys = ["a", "b"].map(|name| (0..300).map(move |i| format!("{name}/{i:03}")));

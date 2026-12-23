@@ -19,7 +19,8 @@ impl Stored {
     }
 }
 
-type Change = fn(&mut BTreeMap<String, Stored>);
+/// Told what was listed: a prefix, and `*` for all that is below it.
+type Change = fn(&str, &mut BTreeMap<String, Stored>);
 
 struct State {
     objects: Mutex<BTreeMap<String, Stored>>,
@@ -35,8 +36,10 @@ struct State {
     slow: AtomicUsize,
     /// Refuse a listing that starts after a key.
     from_start_only: AtomicBool,
-    /// Refuse every listing.
+    /// Refuse every listing, or those of less than a directory, with this
+    /// status.
     unlisted: AtomicBool,
+    undivided: AtomicUsize,
     /// What another client does right after a page of a listing.
     then: Mutex<Option<Change>>,
 }
@@ -176,9 +179,18 @@ fn respond(
         "LIST" => {
             let text = |name: &str| query.get(name).cloned().unwrap_or_default();
             let (prefix, delimiter) = (text("prefix"), text("delimiter"));
-            let most: usize = text("max-keys").parse().unwrap_or(1000);
+            let most: usize = match delimiter.is_empty() {
+                true => text("max-keys").parse().unwrap_or(1000),
+                // No test has a thousand directories.
+                false => 100_000,
+            };
             let mut keys: Vec<_> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
             let mut after = text("start-after");
+            let status = state.undivided.load(Ordering::Relaxed);
+            if status != 0 && (!delimiter.is_empty() || prefix != "backup/tree/") {
+                let text = b"<Error><Code>Refused</Code></Error>";
+                return reply(socket, status as u16, &[date], text, false);
+            }
             if state.unlisted.load(Ordering::Relaxed) {
                 let text = b"<Error><Code>AccessDenied</Code></Error>";
                 return reply(socket, 403, &[date], text, false);
@@ -231,7 +243,7 @@ fn respond(
             );
             reply(socket, 200, &[date], text.as_bytes(), false);
             if let Some(then) = *state.then.lock().unwrap() {
-                then(&mut objects);
+                then(&about, &mut objects);
             }
         }
         "COPY" => {
@@ -300,6 +312,7 @@ impl Store {
             slow: AtomicUsize::new(0),
             from_start_only: AtomicBool::new(false),
             unlisted: AtomicBool::new(false),
+            undivided: AtomicUsize::new(0),
             then: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -645,8 +658,8 @@ fn an_object_of_another_kind_with_the_same_bytes_is_asked_about() {
 /// unchanged ones, and knows better.
 #[test]
 fn a_changed_file_is_uploaded_when_its_object_has_gone_or_changed() {
-    let gone: Change = |objects| objects.clear();
-    let changed: Change = |objects| {
+    let gone: Change = |_, objects| objects.clear();
+    let changed: Change = |_, objects| {
         for object in objects.values_mut() {
             object.bytes[0] = b'X';
             object.metadata.remove("syq-blake3");
@@ -924,7 +937,7 @@ fn objects_named_one_by_one_leave_no_records() {
 #[test]
 fn a_rerun_of_a_download_lists_its_directories_at_once() {
     let store = Store::new();
-    for (directory, count) in [("a", 300), ("b", 300), ("c/deep", 10)] {
+    for (directory, count) in [("a", 700), ("b", 700), ("c/deep", 10)] {
         let directory = store.path("tree").join(directory);
         std::fs::create_dir_all(&directory).unwrap();
         for i in 0..count {
@@ -955,6 +968,13 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
         "--as",
         "out",
     ];
+    let kept = || {
+        use std::os::unix::fs::MetadataExt as _;
+        let entry = std::fs::read_dir(store.path("cache/syq/s3-seen")).unwrap();
+        let files = entry.map(|entry| entry.unwrap().metadata().unwrap().ino());
+        files.collect::<Vec<_>>()
+    };
+    let before = kept();
     for limit in [2, 4] {
         let limits = format!("s3-requests={limit}");
         let limited = [&download[..], &["--resource-limits", &limits]].concat();
@@ -962,6 +982,7 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
         let most = store.state.most.swap(0, Ordering::Relaxed);
         assert!(most <= limit, "{most} of {limit}");
     }
+    assert_eq!(kept(), before, "nothing new was worth writing");
     store.cp(&download);
     let log = store.state.log.lock().unwrap().join("\n");
     assert!(!log.contains("private"), "{log}");
@@ -998,6 +1019,58 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     drop(objects);
     store.download();
     assert_eq!(asked(&store.download(), "LIST"), 1);
+}
+
+/// 600 files in three directories.
+fn three_directories() -> Store {
+    let store = Store::new();
+    for i in 0..600 {
+        let directory = store.path(&format!("tree/{}", i % 3));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{i:03}")), "contents").unwrap();
+    }
+    store.upload(&[]);
+    store
+}
+
+/// A service can refuse to list less than the directory, which a listing
+/// without notes would not ask it for.
+#[test]
+fn a_service_that_lists_only_whole_directories_is_asked_for_that() {
+    let store = three_directories();
+    store.wait(10);
+    for status in [400, 403] {
+        store.state.undivided.store(0, Ordering::Relaxed);
+        store.download();
+        store.state.undivided.store(status, Ordering::Relaxed);
+        for _ in 0..2 {
+            let again = store.download();
+            assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (1, 0));
+        }
+    }
+}
+
+/// What a listing showed before it turned out not to hold counts for nothing.
+#[test]
+fn an_upload_that_prunes_forgets_a_listing_that_did_not_hold() {
+    let store = three_directories();
+    store.wait(10);
+    store.upload(&["--prune"]);
+    only_lists(&store.upload(&["--prune"]));
+    // A directory goes after a page has named it, and an object after a page
+    // has shown it.
+    store.edit("backup/tree/0/000", |object| object.bytes.clear());
+    let mut objects = store.state.objects.lock().unwrap();
+    let odd = objects["backup/tree/0/003"].clone();
+    objects.insert("backup/tree/odd/".into(), odd);
+    drop(objects);
+    *store.state.then.lock().unwrap() = Some(|listed, objects| match listed {
+        "backup/tree/" => drop(objects.remove("backup/tree/odd/")),
+        "backup/tree/1/*" => drop(objects.remove("backup/tree/1/001")),
+        _ => {}
+    });
+    let again = store.upload(&["--prune"]);
+    assert_eq!(asked(&again, "PUT"), 2, "{again:?}");
 }
 
 /// Objects from other tools have no stored time: a download gives them their
