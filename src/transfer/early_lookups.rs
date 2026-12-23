@@ -373,6 +373,8 @@ impl Planner<'_> {
         let response = response.ok().filter(|response| match response {
             Response::BatchPlan { .. } => current,
             Response::BatchPlanDeferred => current || self.opts.inode_preservation.any(),
+            // A preview then asks in another way (`batch_stats`).
+            Response::Err(_) | Response::EndpointError(_) => self.opts.dry_run && current,
             _ => false,
         });
         #[cfg(debug_assertions)]
@@ -383,7 +385,8 @@ impl Planner<'_> {
                 match &response {
                     Some(Response::BatchPlan { .. }) => "used",
                     Some(Response::BatchPlanDeferred) => "deferred",
-                    _ => "repeated",
+                    Some(_) => "refused",
+                    None => "repeated",
                 }
             ),
         );

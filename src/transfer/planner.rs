@@ -2856,6 +2856,9 @@ impl Planner<'_> {
             // An inaccessible child must not be taken for absent.
             || self.container_access.is_some()
             || self.compares_two_lookups()
+            || self.previews_access_times()
+            // A preview uses nothing in a destination that it cannot search.
+            || self.opts.dry_run && self.blocked_directory_paths.contains(&self.dst_root)
         {
             return Ok(false);
         }
@@ -5336,6 +5339,7 @@ impl Planner<'_> {
     pub(super) fn batch_lookups_configured(&self) -> bool {
         self.opts.dst_remote
             && !self.compares_two_lookups()
+            && !self.previews_access_times()
             && self.buffer.is_none()
             && !self.destination_children_known_missing
     }
@@ -5392,6 +5396,13 @@ impl Planner<'_> {
             mapped.other_stats = stats.others;
         }
         Ok(())
+    }
+
+    /// Looking at a symlink can change its access time. A preview that
+    /// compares those must not look twice, as it has to if a lookup of a whole
+    /// batch fails.
+    fn previews_access_times(&self) -> bool {
+        self.opts.dry_run && self.opts.inode_preservation.atimes
     }
 
     /// With both options stat_many compares the strict observation's
@@ -6825,7 +6836,6 @@ impl Planner<'_> {
 
         let mut results = vec![None; dirs.len()];
         for indexes in by_depth.into_values() {
-            let mut visible = Vec::new();
             let mut visible_indexes = Vec::new();
             for &index in &indexes {
                 let path = &dirs[index].0;
@@ -6834,12 +6844,12 @@ impl Planner<'_> {
                     (existing || ignore_existing) && Self::under_any(&missing, path, dst_root);
                 if !hidden_by_conflict && !hidden_by_option {
                     visible_indexes.push(index);
-                    visible.push(path.clone());
                 }
             }
+            let visible = visible_indexes.iter();
             let found = match &known {
-                Some(known) => visible_indexes.iter().map(|&i| known[i].clone()).collect(),
-                None => self.stat_many(visible)?,
+                Some(known) => visible.map(|&index| known[index].clone()).collect(),
+                None => self.stat_many(visible.map(|&index| dirs[index].0.clone()).collect())?,
             };
             for (index, entry) in visible_indexes.into_iter().zip(found) {
                 results[index] = entry;

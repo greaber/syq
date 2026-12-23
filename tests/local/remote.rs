@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(debug_assertions)]
-fn confinement_remote_command(t: &Tmp, tcp: bool) -> Command {
+pub(super) fn confinement_remote_command(t: &Tmp, tcp: bool) -> Command {
     let rsh = fake_rsh(t);
     t.expose_remote_syq();
 
