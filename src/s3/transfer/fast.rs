@@ -313,14 +313,15 @@ impl Engine {
             } else {
                 self.part_size(largest)
             };
-        // More objects in progress take more open files and memory. A nearby
-        // endpoint needs no more to keep a few large downloads busy, which
-        // reserve disk space from the start.
+        // More objects in progress take more open files and memory, and reserve
+        // disk space for downloads from the start. They only pay where objects
+        // wait for the endpoint, not where it is nearby.
         let more_objects = !single_request
             && !tiny
+            && !self.tuning.local()
             && match route {
                 Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
-                Route::Download => !self.tuning.local(),
+                Route::Download => true,
                 Route::ServerCopy { .. } | Route::Relay { .. } => false,
             }
             && tuning::small_object_capacity_reserving(0, reserve)
@@ -416,10 +417,17 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        // Some objects in parts do not make a batch start with more requests, if
-        // others hold most of its bytes.
-        let mostly_single = single_request || more_objects && divided.1 < bytes - divided.1;
-        let (initial, gradual) = self.initial_requests(tiny, small_upload, mostly_single, capacity);
+        let (initial, gradual) =
+            self.initial_requests(tiny, small_upload, single_request, capacity);
+        let initial = if more_objects {
+            // Objects of one request fill a path with fewer. How many to start
+            // with goes by the share of the bytes that others hold.
+            let more = initial.saturating_sub(tuning::INITIAL_REQUESTS) as f64;
+            let share = divided.1 as f64 / bytes as f64;
+            tuning::INITIAL_REQUESTS + (more * share).round() as usize
+        } else {
+            initial
+        };
         self.tuning.configure(initial, capacity, gradual);
         self.configure_source(initial, capacity, gradual);
         if let (divided @ 1.., bytes) = divided {

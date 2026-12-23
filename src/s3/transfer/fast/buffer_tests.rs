@@ -153,6 +153,9 @@ fn objects_in_progress_have_enough_parts_together() {
     assert_eq!(plan(&upload, &files), (51, 32, 256));
     files[7] = 20 * MIB;
     assert_eq!(plan(&upload, &files), (51, 32, 255));
+    // A batch starts with more requests the more of its bytes are in parts.
+    files[..100].fill(20 * MIB);
+    assert_eq!(plan(&upload, &files), (68, 52, 204));
     // A large file with a few small ones gets all requests.
     let mut files = [1024; 41];
     files[7] = 500 * MIB;
@@ -162,8 +165,12 @@ fn objects_in_progress_have_enough_parts_together() {
     // The usual part of a download is 8 MiB.
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
-    download.tuning.observe_control(Duration::from_millis(1));
-    assert_eq!(plan(&download, &[100 * MIB; 1000]).2, 32);
+
+    // Nearby, objects hardly wait for an answer.
+    for engine in [upload, download] {
+        engine.tuning.observe_control(Duration::from_millis(1));
+        assert_eq!(plan(&engine, &[100 * MIB; 1000]), (32, 64, 32));
+    }
 }
 
 /// Files that are read in full before they are sent take turns for that, unless
@@ -184,8 +191,8 @@ async fn whole_files_are_read_in_turn() {
     assert!(next.await.unwrap().is_some());
 }
 
-/// Where memory or open files are scarce, objects of few parts are in progress
-/// in the same number as those of many.
+/// Where memory or open files are scarce, and between two services, objects of
+/// few parts are in progress in the same number as those of many.
 #[test]
 fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
@@ -200,6 +207,12 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     upload.tuning =
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
     assert_eq!(objects(&upload), MULTIPART_OBJECTS);
+
+    let mut relay = planning_engine(&[]);
+    relay.options.route = Route::Relay {
+        source_bucket: "source".into(),
+    };
+    assert_eq!(objects(&relay), MULTIPART_OBJECTS);
 
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(objects(&download), 85);
