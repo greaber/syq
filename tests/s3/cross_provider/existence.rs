@@ -69,15 +69,18 @@ struct Ended {
     asked: Vec<String>,
 }
 
-/// Each kind of object there can be, by turns: missing at the destination, the
-/// same there, with other contents of the same size or of another, symlinks,
-/// and directory markers. And objects that only the destination has.
-fn objects() -> Vec<(
+/// A bucket, key, body, and the headers the object was written with.
+type Object = (
     String,
     String,
     Vec<u8>,
     &'static [(&'static str, &'static str)],
-)> {
+);
+
+/// Each kind of object there can be, by turns: missing at the destination, the
+/// same there, with other contents of the same size or of another, symlinks,
+/// and directory markers. And objects that only the destination has.
+fn objects() -> Vec<Object> {
     let mut objects = Vec::new();
     let mut put = |bucket: &str, key: String, body: &[u8], headers| {
         objects.push((bucket.to_owned(), key, body.to_vec(), headers));

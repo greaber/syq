@@ -816,9 +816,7 @@ fn serve(
                 } else {
                     // No other destination here can match by checksum: none is
                     // listed with the source's size, or it is kept anyway.
-                    // Only-existing copies list nothing, so syq cannot tell
-                    // before the HEADs.
-                    assert!(fault.ends_with("missing") || fault.ends_with("denied") || !checksums);
+                    assert!(fault.ends_with("denied") || !checksums);
                     let mut fields = vec![
                         ("Content-Length".into(), "4".into()),
                         ("ETag".into(), "\"source\"".into()),
@@ -7958,9 +7956,12 @@ fn server_copy_automatic_sizing_uses_one_copy_request() {
 
 #[test]
 fn server_copy_prune_protects_keys_under_skip_options() {
-    for (fault, option) in [
-        ("server-tree-skipped", "--if-exists=keep"),
-        ("server-tree-missing", "--only-existing"),
+    for (fault, option, requests) in [
+        // The listing leaves out two objects. Before it writes one, a copy that
+        // must keep what is there asks, and finds them.
+        ("server-tree-skipped", "--if-exists=keep", 7),
+        // The name of the source, and a listing of each side.
+        ("server-tree-missing", "--only-existing", 3),
     ] {
         let server = Server::start(fault);
         let temp = crate::test_support::tempdir().unwrap();
@@ -7980,8 +7981,7 @@ fn server_copy_prune_protects_keys_under_skip_options() {
             ],
         );
         assert!(output.status.success(), "{fault}: {}", output_text(&output));
-        // The name of the source, and a listing of each side.
-        assert_eq!(server.requests.load(Ordering::Relaxed), 3);
+        assert_eq!(server.requests.load(Ordering::Relaxed), requests);
     }
 }
 
