@@ -52,6 +52,7 @@ fn prepare(
     plan: &Plan,
     controls: &Controls,
     input_meta: Option<crate::proto::Meta>,
+    single: bool,
 ) -> Result<Option<Prepared>> {
     let args = &session.args;
     let endpoint = &session.endpoint;
@@ -153,6 +154,9 @@ fn prepare(
     let first = if args.transfer.connections_default
         && plan.source.is_some()
         && over_ssh
+        // Where the first worker has to log in, too, the others of a mapping's
+        // entry would do so one login later.
+        && (single || endpoint.first_worker_needs_no_login())
         // With a set depth, a worker waits for replies.
         && args.transfer.tuning_options.is_none_or(|tuning| tuning.pipeline_depth.is_none())
         && length.is_none_or(|length| length <= ONE_LOGIN)
@@ -167,6 +171,19 @@ fn prepare(
     if args.tcp_congestion.is_some() && !endpoint.is_remote() {
         bail!("--tcp-congestion applies only to copies with a remote endpoint");
     }
+    say_workers(args, first);
+    Ok(Some(Prepared {
+        entry,
+        ticket,
+        size,
+        source_meta,
+        workers,
+        worker_limit,
+        first,
+    }))
+}
+
+fn say_workers(args: &Args, workers: usize) {
     if args.verbose > 0 && !args.quiet {
         crate::output::diagnostic!(
             "stream: {workers} data worker{}{}",
@@ -178,15 +195,6 @@ fn prepare(
             }
         );
     }
-    Ok(Some(Prepared {
-        entry,
-        ticket,
-        size,
-        source_meta,
-        workers,
-        worker_limit,
-        first,
-    }))
 }
 
 #[derive(Clone)]
@@ -485,11 +493,12 @@ pub(crate) async fn execute(
 ) -> Result<()> {
     let _cancel = fd::CancelOnDrop(cancelled.clone());
     let args = &session.args;
+    let single = callback.is_none();
     let prepared = if !session.endpoint.is_remote() {
-        prepare(session.clone(), &plan, &controls, input_meta)?
+        prepare(session.clone(), &plan, &controls, input_meta, single)?
     } else {
         let (s, p, c) = (session.clone(), plan.clone(), controls.clone());
-        tokio::task::spawn_blocking(move || prepare(s, &p, &c, input_meta)).await??
+        tokio::task::spawn_blocking(move || prepare(s, &p, &c, input_meta, single)).await??
     };
     let Some(mut prepared) = prepared else {
         return Ok(());
@@ -544,7 +553,7 @@ pub(crate) async fn execute(
     let gate = tune::Gate::new(prepared.workers);
     if let Some(history) = controls.progress.tuning_history.get() {
         gate.set_history(history.clone());
-        history.event("workers_start",serde_json::json!({"workers":prepared.workers,"active":prepared.workers,"automatic":args.transfer.connections_default}));
+        history.event("workers_start",serde_json::json!({"workers":prepared.workers,"active":prepared.first,"automatic":args.transfer.connections_default}));
     }
     let draining = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(tokio::sync::Notify::new());
@@ -563,8 +572,11 @@ pub(crate) async fn execute(
         runtime: tokio::runtime::Handle::current(),
     };
     let mut tasks = tokio::task::JoinSet::new();
+    // How many workers no longer care whether the stream drains.
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let spawn = |tasks: &mut tokio::task::JoinSet<Result<()>>, id| {
         let worker = workers.clone();
+        let started = started.clone();
         tasks.spawn(async move {
             let result = async {
                 let Some(permit) = worker
@@ -574,6 +586,7 @@ pub(crate) async fn execute(
                 else {
                     return Ok(());
                 };
+                started.fetch_add(1, Relaxed);
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let running = worker.clone();
                 // Reserve shared capacity before creating a thread. Workers
@@ -599,7 +612,7 @@ pub(crate) async fn execute(
         spawn(&mut tasks, id);
     }
     let alone = prepared.first < prepared.workers;
-    let reads_ahead = alone && callback.is_none();
+    let reads_ahead = alone && single;
     let behind = Arc::new(tokio::sync::Notify::new());
     let first_is_behind = behind.clone();
     let mut policy = tune::Policy::new(prepared.workers, 1, prepared.worker_limit);
@@ -621,14 +634,16 @@ pub(crate) async fn execute(
             ready.notified().await;
         }
         let size = if let Some(mut input) = input {
-            let (controls, budget, session, cancelled) = (
+            // It may block for as long as the producer does, so it must not
+            // hold the session.
+            let (controls, budget, resources, cancelled) = (
                 controls.clone(),
                 budget.clone(),
-                session.clone(),
+                session.resources(),
                 cancelled.clone(),
             );
             let runtime = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || -> Result<u64> {
+            tokio::task::spawn_blocking(move || -> Result<(u64, Option<fd::Descriptor>)> {
                 let mut off = 0u64;
                 let mut check = controls.expected.start();
                 // One worker is at it, and may get others.
@@ -650,7 +665,7 @@ pub(crate) async fn execute(
                     };
                     let data = input.read_while(
                         controls.settings.request_size,
-                        session.buffer(),
+                        resources.buffer(),
                         |piece| {
                             let others_wait = jobs_tx.capacity() < jobs_tx.max_capacity();
                             if alone && others_wait && unsent(piece) <= ONE_LOGIN {
@@ -681,7 +696,7 @@ pub(crate) async fn execute(
                         .checked_add(len as u64)
                         .context("stream length overflow")?;
                 }
-                check.finish()
+                Ok((check.finish()?, Some(input)))
             })
             .await??
         } else {
@@ -733,19 +748,29 @@ pub(crate) async fn execute(
                 Ok::<_, anyhow::Error>(())
             };
             tokio::try_join!(feeder, writer)?;
-            size
+            (size, None)
         };
         Ok::<_, anyhow::Error>(size)
     };
     let mut transfer = Box::pin(transfer);
     let result = async {
-        let size = loop {
+        // While workers may still start ssh, `input` keeps the caller's own
+        // descriptor from it.
+        let mut others_start = !alone;
+        let start_others = |tasks: &mut tokio::task::JoinSet<Result<()>>| {
+            say_workers(args, prepared.workers);
+            for id in gate.begin_warming(prepared.workers) {
+                spawn(tasks, id);
+            }
+        };
+        let (size, input) = loop {
             tokio::select! {
+                _ = behind.notified(), if !others_start => {
+                    others_start = true;
+                    start_others(&mut tasks);
+                }
                 value = &mut transfer => break value?,
                 value = tasks.join_next(), if !tasks.is_empty() => { value.unwrap()??; }
-                _ = behind.notified(), if alone => {
-                    for id in gate.begin_warming(prepared.workers) { spawn(&mut tasks, id); }
-                }
                 _ = interval.tick(), if args.transfer.connections_default => {
                     let now = (Instant::now(), controls.progress.bytes_done.load(Relaxed));
                     let elapsed = now.0.duration_since(last.0).as_secs_f64();
@@ -780,17 +805,27 @@ pub(crate) async fn execute(
                 }
             }
         };
-        // While draining, no worker starts any more. One has to write what was
-        // read ahead, unless it has done so by now.
-        if reads_ahead && size > 0 {
+        // The input can end before others were asked for.
+        let unsent = || size.saturating_sub(controls.progress.bytes_done.load(Relaxed));
+        if !others_start && unsent() > ONE_LOGIN {
+            others_start = true;
+            start_others(&mut tasks);
+        }
+        // While draining, no worker starts any more. The first has to write
+        // what was read ahead, and the others help while much still waits.
+        let missing = || match started.load(Relaxed) {
+            0 => size > 0,
+            started => others_start && started < prepared.workers && unsent() > ONE_LOGIN,
+        };
+        while alone && missing() {
             tokio::select! {
-                biased;
-                () = ready.notified() => {}
-                value = tasks.join_next() => value.context("the stream has no worker")???,
+                value = tasks.join_next(), if !tasks.is_empty() => { value.unwrap()??; }
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
             }
         }
         draining.store(true, Relaxed);
         while let Some(result) = tasks.join_next().await { result??; }
+        drop(input);
         let mut commit = commit;
         if workers.upload {
             fd::await_commit(commit.take()).await?;
