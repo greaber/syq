@@ -13,8 +13,9 @@
 //!   they have not finished. If it closed instead, it could leave the last part
 //!   to one that is not up to speed yet. It also needs nothing more from a
 //!   server that stops sending ranges.
-//! - Where one connection fills the link, others only take from it. So before
-//!   they ask for more than a little, it is seen what they add.
+//! - Where one connection fills a slow link, others only take from it. So before
+//!   they ask for more than a little, it is seen what they add. If one seems
+//!   to be enough, that holds as long as it stays fast.
 //! - Once nothing else is left, an idle connection takes the end off the part
 //!   that would take longest. If a part has been silent for long, it asks for
 //!   the same, and whichever response comes first is used. Neither is given
