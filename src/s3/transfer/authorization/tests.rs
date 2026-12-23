@@ -38,8 +38,10 @@ struct Bucket {
     /// look up.
     slow: Option<&'static str>,
     slow_lookup: Option<&'static str>,
-    /// A listed object that is gone when it is looked up.
+    /// A listed object that is gone when it is looked up, and one that is gone
+    /// after it has been looked up once.
     gone: Option<String>,
+    goes: Option<&'static str>,
     /// The method, key and version of each request, in the order they came.
     requests: Mutex<Vec<(String, String, Option<String>)>>,
     versions: Mutex<BTreeMap<String, String>>,
@@ -99,8 +101,10 @@ impl HttpConnector for Service {
                 bucket.interrupted.get().unwrap().store(true, Relaxed);
             }
             let version = asked.unwrap_or_else(|| format!("v{}", requests.len()));
+            let before = requests.iter().filter(|request| request.1 == key).count();
             drop(requests);
-            if bucket.gone.as_ref() == Some(&key) {
+            let gone = bucket.goes == Some(&key[..]) && before > 1;
+            if gone || bucket.gone.as_ref() == Some(&key) {
                 HttpResponse::new(404.try_into().unwrap(), SdkBody::empty())
             } else {
                 let contents = contents(&key);
@@ -590,5 +594,32 @@ async fn an_object_looked_up_by_its_name_is_not_looked_up_again() {
             let pinned = request.query.get("versionId") == Some(&looked_up);
             assert!(pinned || version.is_none() && request.method == "HEAD");
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pruning_first_looks_again_for_an_object_named_by_its_key() {
+    for goes in [Some("named"), None] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let into = temp.path().join("into");
+        std::fs::create_dir_all(into.join("tree")).unwrap();
+        std::fs::write(into.join("tree/extra"), BODY).unwrap();
+        let argv = ["cp", "--from", "s3://fixture", "named", "--src-dir", "tree"];
+        let argv = [
+            &argv[..],
+            &["--prune-before", "--into", into.to_str().unwrap()],
+        ]
+        .concat();
+        let bucket = Arc::new(Bucket {
+            goes,
+            ..Bucket::holding(3)
+        });
+        let (engine, _, result) = copy(&bucket, &argv, Signs).await;
+        result.unwrap();
+        let gone = goes.is_some();
+        assert_eq!(engine.progress.errors.load(Relaxed), gone as u64);
+        assert_eq!(into.join("tree/extra").exists(), gone);
+        assert_eq!(into.join("named").exists(), !gone);
+        assert!(into.join("tree/00002").exists());
     }
 }

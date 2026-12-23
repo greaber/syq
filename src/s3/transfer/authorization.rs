@@ -213,8 +213,7 @@ impl Engine {
             let found = found;
             let jobs = stream::poll_fn(move |cx| to_look_up.poll_recv(cx));
             let lookups = jobs.map(|mut job| {
-                // An object named by its key was looked up to plan the copy.
-                if job.source_object.is_some() {
+                if self.is_looked_up(&job) {
                     return Either::Left(Ok((job, Ok(()))));
                 }
                 let (engine, requests) = (self.clone(), requests.clone());
@@ -288,10 +287,16 @@ impl Engine {
         }
         Ok(())
     }
+    /// An object named by its key has been looked up to plan the copy. Look
+    /// again before pruning, which must not delete anything for one that has
+    /// gone meanwhile.
+    fn is_looked_up(&self, job: &Download) -> bool {
+        job.source_object.is_some() && !self.args.copy_policy.prune_before
+    }
     /// The HEAD of each of `jobs` that has yet to be looked up.
     fn lookups_of(&self, jobs: &[Download]) -> Vec<Unsigned> {
         jobs.iter()
-            .filter(|job| job.source_object.is_none())
+            .filter(|job| !self.is_looked_up(job))
             .map(|job| {
                 let head = Unsigned::new("HEAD", &job.key);
                 match &self.options.source_version {
