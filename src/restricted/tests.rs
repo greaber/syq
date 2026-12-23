@@ -3084,6 +3084,11 @@ pub(crate) fn keep_test_authority_widening(
     authority
 }
 
+/// Have the signed copy compare in blocks of `block` bytes.
+pub(crate) fn set_hash_block(authority: &mut RestrictedAuthority, block: u64) {
+    authority.rules.copy.limits.hash_block_bytes = block;
+}
+
 /// A signed-grant authority over `root/target` that lets the copy update
 /// existing files in place (`--in-place=update`), preserving times, for up
 /// to `entries` paths, for other modules' tests.
@@ -16209,4 +16214,1075 @@ fn a_state_directory_must_be_a_real_directory() {
             "{error:#}"
         );
     }
+}
+
+/// What a sender learns about files in the destination of a signed copy: the
+/// hashes of whole units (`proto::MIN_HASH_BLOCK_BYTES`), and of what a file
+/// holds past its last one. Hashes of less would let it find the contents by
+/// trying every value of a byte at a time, whether it asks for them outright
+/// or has old bytes mixed with its own.
+#[test]
+fn a_sender_gets_no_hash_of_part_of_a_unit() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let secret: Vec<u8> = (0..2 * UNIT + 1000)
+        .map(|at| (at % 251 + 1) as u8)
+        .collect();
+    // One byte into the second unit.
+    let cut = UNIT + 1;
+    let mut attempts = 0;
+    // A new authority for each route, for a file of its own.
+    let mut fresh = |in_place: bool| {
+        attempts += 1;
+        let path = target.join(format!("secret{attempts}"));
+        fs::write(&path, &secret).unwrap();
+        let mut authority = if in_place {
+            in_place_update_test_authority_for(&root, 100)
+        } else {
+            test_authority(&root, DeletionPolicy::Forbid, 64 << 20)
+        };
+        authority.rules.copy.limits.hash_block_bytes = UNIT as u64;
+        let ops = authority.test_ops();
+        (authority, ops, path)
+    };
+    fn call(
+        authority: &RestrictedAuthority,
+        ops: &mut crate::fsops::FsOps,
+        mut request: Request,
+    ) -> Result<proto::Response> {
+        let settlement = authority.authorize(&mut request, false)?;
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        match response {
+            proto::Response::Err(error) => bail!("{error}"),
+            proto::Response::EndpointError(error) => bail!("{}", error.message),
+            response => Ok(response),
+        }
+    }
+    let id = [7; 16];
+    let window =
+        |path: &Path, final_basis, off: usize, len: usize, block: usize| Request::HashWindow {
+            final_basis,
+            path: path_bytes(path),
+            copy_id: id,
+            off: off as u64,
+            len: len as u32,
+            block: block as u64,
+            attempt: 0,
+        };
+    let stage = |path: &Path, len: usize| Request::StageBasis {
+        path: path_bytes(path),
+        copy_id: id,
+        len: len as u64,
+        block: UNIT as u64,
+        allow_final: true,
+        attempt: 0,
+    };
+    let write = |path: &Path, inplace, off: usize, data: &[u8]| Request::WriteRange {
+        path: path_bytes(path),
+        inplace,
+        copy_id: id,
+        attempt: 0,
+        off: off as u64,
+        hash: crate::fsops::content_digest(data),
+        data: data.to_vec().into(),
+    };
+    let prepare = |path: &Path, size: usize| Request::Prepare {
+        path: path_bytes(path),
+        size: size as u64,
+        inplace: true,
+        copy_id: id,
+        mode: 0o600,
+        flags: 0,
+        acl: false,
+        scanned: proto::ScannedDestination::Unknown,
+        attempt: 0,
+        create_if_missing: true,
+        group: None,
+        update: Some(Box::new(proto::InPlaceUpdate {
+            meta: plain_meta(),
+            flags: 0,
+            only: None,
+        })),
+    };
+    let hashes = |response: proto::Response| match response {
+        proto::Response::Hashes(hashes)
+        | proto::Response::HeldHashes { hashes, .. }
+        | proto::Response::SeededBasis(proto::SeededBasis { hashes, .. }) => hashes,
+        other => panic!("unexpected response {other:?}"),
+    };
+    let (authority, mut ops, path) = fresh(false);
+    let digest = |bytes: &[u8]| authority.hash_policy().algorithm.hash(bytes);
+    let first = digest(&secret[..UNIT]);
+    let part = digest(&secret[UNIT..cut]);
+
+    // Whole units, and the file's own end, are hashed.
+    let whole = window(&path, true, 0, 2 * UNIT, UNIT);
+    assert_eq!(
+        hashes(call(&authority, &mut ops, whole).unwrap()),
+        [first, digest(&secret[UNIT..2 * UNIT])]
+    );
+    let end = window(&path, true, 2 * UNIT, 1000, UNIT);
+    assert_eq!(
+        hashes(call(&authority, &mut ops, end).unwrap()),
+        [digest(&secret[2 * UNIT..])]
+    );
+    // Smaller blocks, and blocks that start or end elsewhere, are not.
+    for (off, len, block) in [
+        (0, 1024, 1),
+        (1, UNIT, UNIT),
+        (0, 2 * UNIT, UNIT + 1),
+        (UNIT - 1, 1, UNIT),
+    ] {
+        let request = window(&path, true, off, len, block);
+        assert!(
+            call(&authority, &mut authority.test_ops(), request).is_err(),
+            "{off} {len} {block}"
+        );
+    }
+    // A block that the file ends in does not show that end.
+    let past = Request::HashBlocks {
+        off: 2 * UNIT as u64,
+        path: path_bytes(&path),
+        source: None,
+        which: proto::Which::Final,
+        copy_id: id,
+        block: UNIT as u64,
+        len: UNIT as u64,
+        attempt: 0,
+    };
+    assert_eq!(
+        hashes(call(&authority, &mut ops, past).unwrap()),
+        [digest(b"")]
+    );
+    let request = window(&path, true, UNIT, 1, UNIT);
+    let mut other = authority.test_ops();
+    assert!(!hashes(call(&authority, &mut other, request).unwrap()).contains(&part));
+
+    // Nor are they for a new file that would be shorter.
+    let hold = Request::HashAndHold {
+        off: 0,
+        path: path_bytes(&path),
+        copy_id: id,
+        block: UNIT as u64,
+        len: cut as u64,
+        condition: proto::TargetCondition::Any,
+        update: None,
+    };
+    assert_eq!(hashes(call(&authority, &mut ops, hold).unwrap()), [first]);
+    let blocks = Request::HashBlocks {
+        off: 0,
+        path: path_bytes(&path),
+        source: None,
+        which: proto::Which::Final,
+        copy_id: id,
+        block: UNIT as u64,
+        len: cut as u64,
+        attempt: 0,
+    };
+    assert_eq!(hashes(call(&authority, &mut ops, blocks).unwrap()), [first]);
+    let batch = Request::HashExistingBatch {
+        block: UNIT as u64,
+        files: vec![existing_read(&path, cut as u64)],
+        batch: 1,
+        check_only: false,
+    };
+    let proto::Response::ExistingHashes(existing) = call(&authority, &mut ops, batch).unwrap()
+    else {
+        panic!("no hashes of existing files");
+    };
+    assert_eq!(existing[0].as_ref().unwrap().hashes, [first]);
+
+    // A staged file that takes over old contents holds none of a unit it cuts.
+    let zero = digest(&[0]);
+    for seeds in [false, true] {
+        let (authority, mut ops, path) = fresh(false);
+        let request = if seeds {
+            Request::SeedBasis {
+                path: path_bytes(&path),
+                copy_id: id,
+                len: cut as u64,
+                final_ranges: None,
+                block: UNIT as u64,
+                attempt: 0,
+                clone_final: true,
+            }
+        } else {
+            stage(&path, cut)
+        };
+        let response = call(&authority, &mut ops, request).unwrap();
+        if seeds {
+            assert_eq!(hashes(response), [first]);
+        }
+        let request = window(&path, false, UNIT, 1, UNIT);
+        assert_eq!(hashes(call(&authority, &mut ops, request).unwrap()), [zero]);
+        // Nor does one that is staged again, shorter than before.
+        let mut longer = stage(&path, 2 * UNIT);
+        let mut shorter = stage(&path, cut);
+        for (attempt, request) in [(1, &mut longer), (2, &mut shorter)] {
+            let Request::StageBasis { attempt: at, .. } = request else {
+                unreachable!()
+            };
+            *at = attempt;
+            call(&authority, &mut ops, request.clone()).unwrap();
+        }
+        let mut request = window(&path, false, UNIT, 1, UNIT);
+        if let Request::HashWindow { attempt, .. } = &mut request {
+            *attempt = 2;
+        }
+        assert_eq!(hashes(call(&authority, &mut ops, request).unwrap()), [zero]);
+    }
+
+    // Nor does one that goes on past the old file's end hold what the old file
+    // had of that unit. A write of a few zeros could leave the last bytes alone
+    // among them, and the old file is there to try again with.
+    let stage_of = |path: &Path| {
+        let partial = format!(".{}.syq-tmp.", path.file_name().unwrap().to_str().unwrap());
+        let mut names = fs::read_dir(&target)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        names.find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with(&partial)
+        })
+    };
+    for route in 0..4 {
+        let (authority, mut ops, path) = fresh(false);
+        let long = 3 * UNIT;
+        let prepare = |size: usize, attempt: u32| {
+            let mut request = prepare(&path, size);
+            if let Request::Prepare {
+                inplace,
+                update,
+                attempt: at,
+                create_if_missing,
+                ..
+            } = &mut request
+            {
+                (*inplace, *update, *at) = (false, None, attempt);
+                *create_if_missing = false;
+            }
+            request
+        };
+        let seed = |clone_final| Request::SeedBasis {
+            path: path_bytes(&path),
+            copy_id: id,
+            len: long as u64,
+            final_ranges: None,
+            block: UNIT as u64,
+            attempt: 0,
+            clone_final,
+        };
+        let requests = match route {
+            0 => vec![stage(&path, long)],
+            1 => vec![seed(false)],
+            2 => vec![seed(true)],
+            // The stage of the same length has the old end. It is prepared again.
+            _ => vec![stage(&path, secret.len()), prepare(long, 1)],
+        };
+        for request in requests {
+            call(&authority, &mut ops, request).unwrap();
+        }
+        let held = fs::read(stage_of(&path).unwrap()).unwrap();
+        assert_eq!(held.len(), long, "{route}");
+        // Without a clone, the stage may wait for the comparison to fill it.
+        for (new, old) in held.chunks(UNIT).zip(secret.chunks(UNIT)).take(2) {
+            assert!(new == old || new.iter().all(|byte| *byte == 0), "{route}");
+        }
+        assert!(held[2 * UNIT..].iter().all(|byte| *byte == 0), "{route}");
+    }
+
+    // The sender writes over whole units of it only.
+    let (authority, mut ops, path) = fresh(false);
+    call(&authority, &mut ops, stage(&path, secret.len())).unwrap();
+    for (off, len) in [(0, 100), (1, UNIT), (UNIT, UNIT - 1), (2 * UNIT, 999)] {
+        let request = write(&path, false, off, &vec![0; len]);
+        assert!(call(&authority, &mut ops, request).is_err(), "{off} {len}");
+    }
+    for (off, len) in [(0, UNIT), (UNIT, UNIT + 1000), (2 * UNIT, 1000)] {
+        let request = write(&path, false, off, &vec![0; len]);
+        call(&authority, &mut ops, request).unwrap();
+    }
+
+    // A patch confirms no guess about part of a unit, staged or in place, in a
+    // batch or streamed, and keeps nothing of it, whatever hash it gives. That
+    // the file compared earlier is no longer the one at the name, which now
+    // ends where the patch does, changes nothing.
+    let bits = |bit: u8| [bit & 1 != 0, bit & 2 != 0, bit & 4 != 0];
+    for (guess, [in_place, streamed, swapped]) in [part, zero]
+        .into_iter()
+        .flat_map(|guess| (0..8).map(move |bit| (guess, bits(bit))))
+    {
+        if in_place && streamed {
+            // Refused outright.
+            continue;
+        }
+        let case = format!("in_place={in_place} streamed={streamed} swapped={swapped}");
+        let (authority, mut ops, path) = fresh(in_place);
+        let read = Request::HashExistingBatch {
+            block: UNIT as u64,
+            files: vec![existing_read(&path, cut as u64)],
+            batch: 1,
+            check_only: false,
+        };
+        let proto::Response::ExistingHashes(existing) = call(&authority, &mut ops, read).unwrap()
+        else {
+            panic!("no hashes of existing files");
+        };
+        let mut left = secret.clone();
+        if swapped {
+            left = vec![1; cut];
+            let other = path.with_extension("other");
+            fs::write(&other, &left).unwrap();
+            fs::rename(&other, &path).unwrap();
+        }
+        let mut patch = small_patch(
+            &path,
+            cut as u64,
+            UNIT as u64,
+            vec![None, Some(guess)],
+            &vec![0; UNIT],
+        );
+        patch.basis = existing[0].as_ref().unwrap().fingerprint;
+        patch.update_in_place = in_place;
+        let request = if streamed {
+            patch.data.clear();
+            Request::PatchBegin {
+                patch: Box::new(patch),
+                data_len: UNIT as u64,
+                compared_in: 1,
+            }
+        } else {
+            Request::PatchSmallBatch(vec![patch])
+        };
+        let mut response = call(&authority, &mut ops, request).unwrap();
+        if streamed && matches!(response, proto::Response::Ok) {
+            let data = vec![0; UNIT];
+            let piece = Request::PatchData {
+                hash: crate::fsops::content_digest(&data),
+                data: data.into(),
+            };
+            response = call(&authority, &mut ops, piece).unwrap();
+            if matches!(response, proto::Response::Ok) {
+                let end = Request::PatchEnd { commit: true };
+                response = call(&authority, &mut ops, end).unwrap();
+            }
+        }
+        let proto::Response::PatchedBatch(outcome) = response else {
+            panic!("{case}: no patch outcome: {response:?}");
+        };
+        let error = outcome[0].as_ref().unwrap_err();
+        assert!(
+            error
+                .error
+                .message
+                .contains("changed after it was compared"),
+            "{case}: {error:?}"
+        );
+        assert!(!error.written, "{case}");
+        assert_eq!(fs::read(&path).unwrap(), left, "{case}");
+    }
+
+    // Nor does the stage of a streamed patch hold a unit of both before the
+    // patch ends, or the end of a file of another length. It has a name that
+    // other connections can ask about.
+    for (old_len, len) in [
+        (32 * UNIT, 18 * UNIT - 1),
+        (18 * UNIT - 1, 18 * UNIT - 1),
+        (17 * UNIT + 4097, 18 * UNIT - 1),
+        (17 * UNIT + 4097, 18 * UNIT),
+    ] {
+        let long: Vec<u8> = (0..old_len).map(|at| (at % 251 + 1) as u8).collect();
+        let (authority, mut ops, path) = fresh(false);
+        fs::write(&path, &long).unwrap();
+        let read = Request::HashExistingBatch {
+            block: UNIT as u64,
+            files: vec![existing_read(&path, len as u64)],
+            batch: 1,
+            check_only: false,
+        };
+        let proto::Response::ExistingHashes(existing) = call(&authority, &mut ops, read).unwrap()
+        else {
+            panic!("no hashes of existing files");
+        };
+        let existing = existing[0].as_ref().unwrap();
+        let mut reuse: Vec<_> = existing.hashes.iter().copied().map(Some).collect();
+        reuse.resize(18, None);
+        reuse[17] = None;
+        let mut patch = small_patch(&path, len as u64, UNIT as u64, reuse, &[]);
+        patch.basis = existing.fingerprint;
+        let begin = Request::PatchBegin {
+            patch: Box::new(patch),
+            data_len: (len - 17 * UNIT) as u64,
+            compared_in: 1,
+        };
+        assert!(matches!(
+            call(&authority, &mut ops, begin).unwrap(),
+            proto::Response::Ok
+        ));
+        let check = || {
+            let stage = stage_of(&path).expect("the patch has a stage");
+            // Pieces can wait in the receiver, so the unit may be missing.
+            let held = fs::read(&stage).unwrap();
+            assert!(held[..17 * UNIT] == long[..17 * UNIT]);
+            let own_end = old_len == len && held[17 * UNIT..] == long[17 * UNIT..];
+            assert!(own_end || held[17 * UNIT..].iter().all(|byte| *byte == 0));
+        };
+        check();
+        let data = vec![0; len - 17 * UNIT];
+        let piece = Request::PatchData {
+            hash: crate::fsops::content_digest(&data),
+            data: data.clone().into(),
+        };
+        assert!(matches!(ops.handle(&piece), proto::Response::Ok));
+        check();
+    }
+
+    // Connections of one copy can disagree about a staged file's length. One
+    // that knows a shorter one writes no end inside a unit that another has
+    // since filled with old contents.
+    {
+        let almost = 2 * UNIT - 1;
+        let (authority, mut ops, path) = fresh(false);
+        // The first staging takes nothing over, so the file only grows.
+        let mut other = authority.test_ops();
+        let mut short = stage(&path, almost);
+        if let Request::StageBasis { allow_final, .. } = &mut short {
+            *allow_final = false;
+        }
+        call(&authority, &mut other, short).unwrap();
+        call(
+            &authority,
+            &mut other,
+            write(&path, false, 0, &vec![0; UNIT]),
+        )
+        .unwrap();
+        call(&authority, &mut ops, stage(&path, secret.len())).unwrap();
+        let compare = window(&path, true, UNIT, UNIT, UNIT);
+        call(&authority, &mut ops, compare).unwrap();
+        let reuse = Request::ReuseComparedRange {
+            path: path_bytes(&path),
+            copy_id: id,
+            attempt: 0,
+            off: UNIT as u64,
+            len: UNIT as u32,
+        };
+        call(&authority, &mut ops, reuse).unwrap();
+        let end = write(&path, false, UNIT, &vec![0; UNIT - 1]);
+        assert!(call(&authority, &mut other, end).is_err());
+        let request = window(&path, false, UNIT, UNIT, UNIT);
+        assert_eq!(
+            hashes(call(&authority, &mut ops, request).unwrap()),
+            [digest(&secret[UNIT..2 * UNIT])]
+        );
+    }
+
+    // One that knows a longer one writes no unit past the new end, which
+    // would then be hashed for its first bytes.
+    {
+        let (authority, mut ops, path) = fresh(false);
+        let mut other = authority.test_ops();
+        call(&authority, &mut other, stage(&path, 2 * UNIT)).unwrap();
+        call(
+            &authority,
+            &mut other,
+            write(&path, false, 0, &vec![0; UNIT]),
+        )
+        .unwrap();
+        let compare = window(&path, true, UNIT, UNIT, UNIT);
+        call(&authority, &mut other, compare).unwrap();
+        call(&authority, &mut ops, stage(&path, cut)).unwrap();
+        let reuse = Request::ReuseComparedRange {
+            path: path_bytes(&path),
+            copy_id: id,
+            attempt: 0,
+            off: UNIT as u64,
+            len: UNIT as u32,
+        };
+        assert!(call(&authority, &mut other, reuse).is_err());
+        let request = window(&path, false, UNIT, 1, UNIT);
+        assert_eq!(hashes(call(&authority, &mut ops, request).unwrap()), [zero]);
+    }
+
+    // A file updated in place holds no unit of both either, before it is
+    // finished. It keeps its length until then.
+    {
+        let almost = 2 * UNIT - 1;
+        let (authority, mut ops, path) = fresh(true);
+        call(&authority, &mut ops, prepare(&path, almost)).unwrap();
+        call(
+            &authority,
+            &mut ops,
+            write(&path, true, UNIT, &vec![0; UNIT - 1]),
+        )
+        .unwrap();
+        let held = fs::read(&path).unwrap();
+        assert!(held[UNIT..2 * UNIT].iter().all(|byte| *byte == 0));
+        assert!(held[2 * UNIT..] == secret[2 * UNIT..]);
+    }
+
+    // Nor does it when what it held after the new end was zeros anyway.
+    {
+        let (authority, mut ops, path) = fresh(true);
+        let mut old = secret.clone();
+        old[cut..].fill(0);
+        fs::write(&path, &old).unwrap();
+        call(&authority, &mut ops, prepare(&path, cut)).unwrap();
+        let mut finalize = finalize_request(&path, proto::TargetCondition::Any);
+        if let Request::Finalize {
+            inplace, copy_id, ..
+        } = &mut finalize
+        {
+            *inplace = true;
+            *copy_id = id;
+        }
+        let error = call(&authority, &mut ops, finalize)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was not written"), "{error}");
+        assert!(fs::read(&path).unwrap() == old);
+    }
+
+    // A file updated in place ends in bytes the sender wrote.
+    for wrote_end in [false, true] {
+        let (authority, mut ops, path) = fresh(true);
+        call(&authority, &mut ops, prepare(&path, cut)).unwrap();
+        call(&authority, &mut ops, write(&path, true, 0, &vec![0; UNIT])).unwrap();
+        if wrote_end {
+            call(&authority, &mut ops, write(&path, true, UNIT, b"x")).unwrap();
+        }
+        let mut finalize = finalize_request(&path, proto::TargetCondition::Any);
+        if let Request::Finalize {
+            inplace, copy_id, ..
+        } = &mut finalize
+        {
+            *inplace = true;
+            *copy_id = id;
+        }
+        let finished = call(&authority, &mut ops, finalize);
+        if wrote_end {
+            finished.unwrap();
+            assert_eq!(fs::read(&path).unwrap()[UNIT..], *b"x");
+        } else {
+            let error = finished.unwrap_err().to_string();
+            assert!(error.contains("was not written"), "{error}");
+            assert_eq!(fs::metadata(&path).unwrap().len(), secret.len() as u64);
+        }
+    }
+}
+
+/// Where the new end of an existing file updated in place comes, the rest of
+/// its unit is cleared first. Once the file has another name, or its own leads
+/// elsewhere, those bytes are not the copy's to clear.
+#[test]
+fn an_in_place_update_clears_nothing_of_a_file_that_has_another_name() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    for renamed in [false, true] {
+        for patched in [false, true] {
+            let case = format!("renamed={renamed} patched={patched}");
+            let temporary = crate::test_support::tempdir().unwrap();
+            let root = temporary.path().join("root");
+            let target = root.join("target");
+            fs::create_dir_all(&target).unwrap();
+            let (path, other) = (target.join("file"), root.join("other"));
+            let old = vec![7; 3 * UNIT];
+            fs::write(&path, &old).unwrap();
+            let mut authority = in_place_update_test_authority_for(&root, 100);
+            set_hash_block(&mut authority, UNIT as u64);
+            let mut ops = authority.test_ops();
+            let mut run = |mut request: Request| {
+                let settlement = authority.authorize(&mut request, false).unwrap();
+                let response = ops.handle(&request);
+                authority.settle(settlement, &response);
+                response
+            };
+            let give_name = || {
+                if renamed {
+                    fs::rename(&path, &other).unwrap();
+                    fs::write(&path, &old).unwrap();
+                } else {
+                    fs::hard_link(&path, &other).unwrap();
+                }
+            };
+            let end = vec![1; 100];
+            let response = if patched {
+                give_name();
+                let mut patch = small_patch(
+                    &path,
+                    2 * UNIT as u64 + 100,
+                    UNIT as u64,
+                    vec![None; 3],
+                    &vec![1; 2 * UNIT + 100],
+                );
+                patch.update_in_place = true;
+                run(Request::PatchSmallBatch(vec![patch]))
+            } else {
+                let prepared = run(Request::Prepare {
+                    path: path_bytes(&path),
+                    size: 2 * UNIT as u64 + 100,
+                    inplace: true,
+                    copy_id: [7; 16],
+                    mode: 0o600,
+                    flags: 0,
+                    acl: false,
+                    scanned: proto::ScannedDestination::Unknown,
+                    attempt: 0,
+                    create_if_missing: true,
+                    group: None,
+                    update: Some(Box::new(proto::InPlaceUpdate {
+                        meta: plain_meta(),
+                        flags: 0,
+                        only: None,
+                    })),
+                });
+                assert!(matches!(prepared, proto::Response::Prepared(_)), "{case}");
+                give_name();
+                let response = run(Request::WriteRange {
+                    path: path_bytes(&path),
+                    inplace: true,
+                    copy_id: [7; 16],
+                    attempt: 0,
+                    off: 2 * UNIT as u64,
+                    hash: crate::fsops::content_digest(&end),
+                    data: end.into(),
+                });
+                assert!(
+                    matches!(
+                        response,
+                        proto::Response::Err(_) | proto::Response::EndpointError(_)
+                    ),
+                    "{case}: {response:?}"
+                );
+                response
+            };
+            assert!(fs::read(&other).unwrap() == old, "{case}: {response:?}");
+        }
+    }
+}
+
+/// An in-place update that fails after its writes leaves the file as long as
+/// it was, also where the new end is inside a unit, so that a later copy does
+/// not take it for finished.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_in_place_update_keeps_the_old_length_at_a_restricted_receiver() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    for len in [2 * UNIT, 2 * UNIT + 100] {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let path = target.join("late-error");
+        fs::write(&path, vec![7; 5 * UNIT]).unwrap();
+        let mut authority = in_place_update_test_authority_for(&root, 100);
+        set_hash_block(&mut authority, UNIT as u64);
+        let mut ops = authority.test_ops();
+        for fails in [true, false] {
+            if fails {
+                std::env::set_var("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error");
+            } else {
+                std::env::remove_var("SYQ_TEST_FAIL_WRITER_CLOSE");
+            }
+            let blocks = len.div_ceil(UNIT);
+            let new = vec![1; len];
+            let mut patch = small_patch(&path, len as u64, UNIT as u64, vec![None; blocks], &new);
+            patch.update_in_place = true;
+            let mut request = Request::PatchSmallBatch(vec![patch]);
+            let settlement = authority.authorize(&mut request, false).unwrap();
+            let response = ops.handle(&request);
+            authority.settle(settlement, &response);
+            let proto::Response::PatchedBatch(outcome) = response else {
+                panic!("no patch outcome: {response:?}");
+            };
+            assert_eq!(outcome[0].is_err(), fails, "{len}: {outcome:?}");
+            let after = fs::read(&path).unwrap();
+            assert!(after[..len] == new, "{len}");
+            if fails {
+                assert_eq!(after.len(), 5 * UNIT, "{len}");
+                assert!(after[3 * UNIT..] == vec![7; 2 * UNIT], "{len}");
+            } else {
+                assert_eq!(after.len(), len);
+            }
+        }
+    }
+}
+
+/// Two files can report one inode number, as on CephFS with `ino32`. A stage
+/// that would take over the contents of such a file does without them, and
+/// waits for nothing.
+#[test]
+fn a_stage_does_without_a_donor_it_cannot_tell_apart() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    for seeds in [false, true] {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let path = target.join("file");
+        fs::write(&path, vec![7; 2 * UNIT]).unwrap();
+        let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
+        set_hash_block(&mut authority, UNIT as u64);
+        let mut ops = authority.test_ops();
+        let mut request = if seeds {
+            Request::SeedBasis {
+                path: path_bytes(&path),
+                copy_id: [7; 16],
+                len: 2 * UNIT as u64,
+                final_ranges: None,
+                block: UNIT as u64,
+                attempt: 0,
+                clone_final: true,
+            }
+        } else {
+            Request::StageBasis {
+                path: path_bytes(&path),
+                copy_id: [7; 16],
+                len: 2 * UNIT as u64,
+                block: UNIT as u64,
+                allow_final: true,
+                attempt: 0,
+            }
+        };
+        crate::write_gate::INODES_COLLIDE.set(true);
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        crate::write_gate::INODES_COLLIDE.set(false);
+        match response {
+            proto::Response::SeededBasis(basis) => assert!(seeds && basis.hashes.is_empty()),
+            proto::Response::BasisStaged { compare_final } => assert!(!seeds && !compare_final),
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+}
+
+/// Two copies of one session update the same file in place. The one that
+/// declared its length first cannot finish it, or take the length back, while
+/// the other writes.
+#[test]
+fn an_older_in_place_update_leaves_a_newer_one_its_length() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join("file");
+    fs::write(&path, vec![7; 3 * UNIT]).unwrap();
+    let mut authority = in_place_update_test_authority_for(&root, 100);
+    set_hash_block(&mut authority, UNIT as u64);
+    let mut ops = authority.test_ops();
+    let mut run = |mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        match response {
+            proto::Response::Err(error) => Err(error),
+            proto::Response::EndpointError(error) => Err(error.message),
+            response => Ok(response),
+        }
+    };
+    let prepare = |copy_id: [u8; 16], size: usize| Request::Prepare {
+        path: path_bytes(&path),
+        size: size as u64,
+        inplace: true,
+        copy_id,
+        mode: 0o600,
+        flags: 0,
+        acl: false,
+        scanned: proto::ScannedDestination::Unknown,
+        attempt: 0,
+        create_if_missing: true,
+        group: None,
+        update: Some(Box::new(proto::InPlaceUpdate {
+            meta: plain_meta(),
+            flags: 0,
+            only: None,
+        })),
+    };
+    let finalize = |id: [u8; 16]| {
+        let mut request = finalize_request(&path, proto::TargetCondition::Any);
+        if let Request::Finalize {
+            inplace, copy_id, ..
+        } = &mut request
+        {
+            *inplace = true;
+            *copy_id = id;
+        }
+        request
+    };
+    run(prepare([1; 16], UNIT)).unwrap();
+    run(prepare([2; 16], 2 * UNIT)).unwrap();
+    for _ in 0..2 {
+        let error = run(finalize([1; 16])).unwrap_err();
+        assert!(error.contains("another copy writes"), "{error}");
+    }
+    let data = vec![1; UNIT];
+    for off in [0, UNIT] {
+        run(Request::WriteRange {
+            path: path_bytes(&path),
+            inplace: true,
+            copy_id: [2; 16],
+            attempt: 0,
+            off: off as u64,
+            hash: crate::fsops::content_digest(&data),
+            data: data.clone().into(),
+        })
+        .unwrap();
+    }
+    run(finalize([2; 16])).unwrap();
+    assert!(fs::read(&path).unwrap() == vec![1; 2 * UNIT]);
+}
+
+/// A sender updates none of syq's unfinished files in place by its own name,
+/// where the stage of another file may be taking over old contents. A file of
+/// the sender's with such a name is replaced instead.
+#[test]
+fn an_unfinished_file_is_not_updated_in_place_by_its_name() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join(".file.syq-tmp.abcdefghijklmnop");
+    fs::write(&path, b"old!").unwrap();
+    let authority = in_place_update_test_authority_for(&root, 100);
+    let mut ops = authority.test_ops();
+    let mut run = |mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        response
+    };
+    let response = run(Request::Prepare {
+        path: path_bytes(&path),
+        size: 4,
+        inplace: true,
+        copy_id: [7; 16],
+        mode: 0o600,
+        flags: 0,
+        acl: false,
+        scanned: proto::ScannedDestination::Unknown,
+        attempt: 0,
+        create_if_missing: true,
+        group: None,
+        update: Some(Box::new(proto::InPlaceUpdate {
+            meta: plain_meta(),
+            flags: 0,
+            only: None,
+        })),
+    });
+    let proto::Response::EndpointError(error) = response else {
+        panic!("unexpected response {response:?}");
+    };
+    assert_eq!(
+        error.io_kind,
+        Some(proto::WireIoKind::ReplaceRequired(
+            proto::ReplaceReason::NotWritable
+        ))
+    );
+    let before = fs::metadata(&path).unwrap().ino();
+    let mut patch = small_patch(&path, 4, proto::MIN_HASH_BLOCK_BYTES, vec![None], b"new!");
+    patch.update_in_place = true;
+    let response = run(Request::PatchSmallBatch(vec![patch]));
+    let proto::Response::PatchedBatch(outcome) = response else {
+        panic!("no patch outcome: {response:?}");
+    };
+    let patched = outcome[0].as_ref().unwrap();
+    assert_eq!(patched.replaced, Some(proto::ReplaceReason::NotWritable));
+    assert_eq!(fs::read(&path).unwrap(), b"new!");
+    assert_ne!(fs::metadata(&path).unwrap().ino(), before);
+}
+
+/// A write sent again after its reply was lost can still be at work when the
+/// file is finished, or fail with no one to hear of it. At no point does it take
+/// back what the first one wrote. Nor does any write leave old bytes in a unit
+/// beside new ones.
+#[test]
+fn a_write_sent_again_takes_nothing_back() {
+    use crate::sparse::BEFORE_REQUEST;
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let run = |authority: &RestrictedAuthority,
+               ops: &mut crate::fsops::FsOps,
+               mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        match response {
+            proto::Response::Err(error) => panic!("{error}"),
+            proto::Response::EndpointError(error) => panic!("{}", error.message),
+            proto::Response::PatchedBatch(outcomes) => assert!(outcomes[0].is_ok(), "{outcomes:?}"),
+            _ => {}
+        }
+    };
+    let lengths = [
+        (2 * UNIT + 9000, UNIT + 20_000),
+        (UNIT + 20_000, UNIT + 20_000),
+        (UNIT + 100, 2 * UNIT + 20_000),
+        (UNIT + 100, 2 * UNIT),
+    ];
+    let mut requests = 0;
+    for (case, ((in_place, sparse), (old_len, len))) in [false, true]
+        .into_iter()
+        .flat_map(|in_place| [(in_place, false), (in_place, true)])
+        .flat_map(|how| lengths.map(|lengths| (how, lengths)))
+        .enumerate()
+    {
+        // Data, a hole and data again in each unit.
+        let new: Vec<u8> = (0..len)
+            .map(|at| u8::from(!(4096..16_384).contains(&(at % UNIT))))
+            .collect();
+        for route in 0..3 {
+            let label = format!("in_place={in_place} sparse={sparse} {old_len} {len} {route}");
+            if route == 2 && !in_place {
+                // Such a patch has a stage of its own each time.
+                continue;
+            }
+            let path = target.join(format!("file{case}-{route}"));
+            fs::write(&path, vec![9; old_len]).unwrap();
+            let mut authority = if in_place {
+                in_place_update_test_authority_for(&root, 100)
+            } else {
+                test_authority(&root, DeletionPolicy::Forbid, 64 << 20)
+            };
+            set_hash_block(&mut authority, UNIT as u64);
+            authority.rules.copy.options.sparse = sparse;
+            let [mut lost, mut ops] = [(); 2].map(|()| {
+                let mut ops = authority.test_ops();
+                let configure = Request::ConfigurePreservation {
+                    selection: Default::default(),
+                    sparse,
+                    destination: true,
+                    narrow_new_directories: false,
+                    own_links: false,
+                    skips_unmet_conditions: false,
+                    unchecked_keep: false,
+                };
+                assert!(matches!(ops.handle(&configure), proto::Response::Ok));
+                ops
+            });
+            let write = match route {
+                0 => Request::WriteRange {
+                    path: path_bytes(&path),
+                    inplace: in_place,
+                    copy_id: [1; 16],
+                    attempt: 0,
+                    off: 0,
+                    hash: crate::fsops::content_digest(&new),
+                    data: new.clone().into(),
+                },
+                1 => {
+                    let extents: Vec<_> = (0..len)
+                        .step_by(UNIT)
+                        .flat_map(|unit| [(unit, unit + 4096), (unit + 16_384, unit + UNIT)])
+                        .map(|(start, end)| proto::SparseExtent {
+                            off: start as u32,
+                            data: new[start..end.min(len)].to_vec(),
+                        })
+                        .collect();
+                    Request::WriteSparseRange {
+                        path: path_bytes(&path),
+                        inplace: in_place,
+                        copy_id: [1; 16],
+                        attempt: 0,
+                        off: 0,
+                        len: len as u32,
+                        hash: authority
+                            .hash_policy()
+                            .payload_algorithm()
+                            .hash_sparse(len as u64, &extents),
+                        extents,
+                    }
+                }
+                _ => {
+                    let blocks = len.div_ceil(UNIT);
+                    let mut patch =
+                        small_patch(&path, len as u64, UNIT as u64, vec![None; blocks], &new);
+                    patch.update_in_place = true;
+                    Request::PatchSmallBatch(vec![patch])
+                }
+            };
+            if route < 2 {
+                let prepare = if in_place {
+                    Request::Prepare {
+                        path: path_bytes(&path),
+                        size: len as u64,
+                        inplace: true,
+                        copy_id: [1; 16],
+                        mode: 0o600,
+                        flags: 0,
+                        acl: false,
+                        scanned: proto::ScannedDestination::Unknown,
+                        attempt: 0,
+                        create_if_missing: true,
+                        group: None,
+                        update: Some(Box::new(proto::InPlaceUpdate {
+                            meta: plain_meta(),
+                            flags: 0,
+                            only: None,
+                        })),
+                    }
+                } else {
+                    Request::StageBasis {
+                        path: path_bytes(&path),
+                        copy_id: [1; 16],
+                        len: len as u64,
+                        block: UNIT as u64,
+                        allow_final: true,
+                        attempt: 0,
+                    }
+                };
+                run(&authority, &mut lost, prepare);
+            }
+            let written = if in_place {
+                path.clone()
+            } else {
+                fs::read_dir(&target)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.to_str().unwrap().contains(".syq-tmp."))
+                    .unwrap()
+            };
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (counted, read) = (count.clone(), written.clone());
+            BEFORE_REQUEST.set(Some(Box::new(move || {
+                counted.set(counted.get() + 1);
+                let mixes = fs::read(&read)
+                    .unwrap()
+                    .chunks(UNIT)
+                    .any(|unit| unit.contains(&9) && unit.iter().any(|byte| *byte != 9));
+                // A sparse copy writes holes and data one by one.
+                assert!(!mixes || sparse);
+            })));
+            run(&authority, &mut lost, write.clone());
+            // Again, before the file is finished and after.
+            for finished in [false, true] {
+                let (counted, right) = (count.clone(), new.clone());
+                let read = if finished { &path } else { &written }.clone();
+                BEFORE_REQUEST.set(Some(Box::new(move || {
+                    counted.set(counted.get() + 1);
+                    assert!(fs::read(&read).unwrap()[..right.len()] == right);
+                })));
+                run(&authority, &mut lost, write.clone());
+                if !finished && route < 2 {
+                    let mut finalize = finalize_request(&path, proto::TargetCondition::Any);
+                    if let Request::Finalize { inplace, .. } = &mut finalize {
+                        *inplace = in_place;
+                    }
+                    run(&authority, &mut ops, finalize);
+                }
+                if finished || route == 2 {
+                    assert!(fs::read(&path).unwrap() == new, "{label}");
+                }
+            }
+            BEFORE_REQUEST.set(None);
+            requests += count.get();
+        }
+    }
+    assert!(requests > 200, "{requests}");
 }

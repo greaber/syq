@@ -451,10 +451,14 @@ fn hold_request(kind: &str, directory: &Path) -> [PathBuf; 2] {
 #[cfg(debug_assertions)]
 #[test]
 fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
+    // A restricted receiver takes whole blocks of this size.
+    const BLOCK: usize = crate::proto::MIN_HASH_BLOCK_BYTES as usize;
+    let (old, new) = ([b'o'; BLOCK], [b'n'; BLOCK]);
     let root = crate::test_support::tempdir().unwrap();
     let markers = crate::test_support::tempdir().unwrap();
     let [ready, go_on] = hold_request("write", markers.path());
-    let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
+    let authority = crate::restricted::tests::time_preserving_test_authority(root.path());
+    let authority = Arc::new(authority);
     let connect = || TestWorker::new(&authority, &Arc::default());
     let target = root.path().join("target");
     let path = target.as_os_str().as_bytes().to_vec();
@@ -473,7 +477,7 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
     slow.writer
         .write_msg(&Request::Prepare {
             path: path.clone(),
-            size: 8,
+            size: 2 * BLOCK as u64,
             inplace: false,
             copy_id,
             mode: 0o600,
@@ -488,17 +492,17 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
         .unwrap();
     let prepared = slow.reader.read_msg::<Response>().unwrap();
     assert!(matches!(prepared, Response::Prepared(_)), "{prepared:?}");
-    slow.writer.write_msg(&write(0, b"old!")).unwrap();
-    slow.writer.write_msg(&write(4, b"old!")).unwrap();
+    slow.writer.write_msg(&write(0, &old)).unwrap();
+    slow.writer.write_msg(&write(BLOCK as u64, &old)).unwrap();
     slow.wait_until(|| ready.exists());
 
     let mut other = connect();
     let gave_up = Request::GaveUp(vec![slow.number]);
     other.writer.write_msg(&gave_up).unwrap();
-    other.writer.write_msg(&write(0, b"new!")).unwrap();
+    other.writer.write_msg(&write(0, &new)).unwrap();
     other.wait_until(|| given_up::is_given_up(slow.number));
     let partial = fsops::partial_path(&target, &copy_id).unwrap();
-    assert_eq!(std::fs::read(&partial).unwrap(), [0; 8]);
+    assert!(std::fs::read(&partial).unwrap() == [0; 2 * BLOCK]);
     std::fs::write(&go_on, b"").unwrap();
     // Its client may have lost only the source, and still listen.
     for worker in [&mut other, &mut slow] {
@@ -506,7 +510,7 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
         assert!(matches!(written, Response::Ok), "{written:?}");
     }
     slow.server.join().unwrap().unwrap();
-    assert_eq!(std::fs::read(&partial).unwrap(), b"new!\0\0\0\0");
+    assert!(std::fs::read(&partial).unwrap() == [new, [0; BLOCK]].concat());
 }
 
 /// A client that still listens would blame the file for it.

@@ -309,6 +309,7 @@ fn failed_attached_emit_cancels_pending_mutation() {
                 parent: PinnedParent::File(directory.into()),
                 name: component_cstring(b"victim").unwrap(),
                 identity,
+                looks: Looks::default(),
             },
             _object: None,
             label: b"victim".to_vec(),
@@ -642,6 +643,7 @@ fn cancellation_within_a_sibling_batch_leaves_remaining_files_and_drains_account
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         emptied: Mutex::default(),
+        renumbers: OnceLock::new(),
     });
     let mut names = Vec::new();
     let entries = (0..16)
@@ -702,6 +704,7 @@ fn scan_job(directory: &std::path::Path) -> Arc<DirectoryJob> {
         shared: Arc::default(),
         descendant_kept: AtomicBool::new(false),
         emptied: Mutex::default(),
+        renumbers: OnceLock::new(),
     })
 }
 
@@ -933,11 +936,11 @@ fn list_then_remove(
     let mut listed = Listed::default();
     for outcome in run(true, None) {
         if outcome.disposition == NativeRemoveDisposition::WouldRemove {
-            listed.insert(
-                outcome
-                    .listed_key
-                    .expect("a dry run keys what it would remove"),
-            );
+            let (key, other) = outcome
+                .listed_keys
+                .expect("a dry run keys what it would remove");
+            listed.insert(key);
+            other.into_iter().for_each(|key| listed.insert(key));
         }
     }
     change();
@@ -1308,7 +1311,9 @@ fn a_copy_calls_what_it_finds_what_a_listing_calls_it() {
                 2,
                 &mut |_| Ok(()),
                 &mut |batch| {
-                    listed.extend(batch.into_iter().filter_map(|outcome| outcome.listed_key));
+                    // Nothing here can get another inode number, so none has another key.
+                    let keys = batch.into_iter().filter_map(|outcome| outcome.listed_keys);
+                    listed.extend(keys.map(|(key, other)| (key, other.is_some())));
                     Ok(())
                 },
             )
@@ -1321,12 +1326,43 @@ fn a_copy_calls_what_it_finds_what_a_listing_calls_it() {
                 let metadata = fs::symlink_metadata(tree.join(relative)).unwrap();
                 let identity = (metadata.dev(), metadata.ino(), metadata.mode());
                 let (source, relative) = (source.as_bytes(), relative.as_bytes());
-                found.push(source_key(source, relative, identity));
+                found.push((source_key(source, relative, identity), false));
             }
             listed.sort();
             found.sort();
             assert_eq!(listed, found, "{source} {kind:?}");
         }
+    }
+}
+
+/// Where inode numbers do not last, a file is also known by its size and time, and
+/// a directory by its name.
+#[test]
+fn what_can_get_another_inode_number_has_a_key_without_it() {
+    let looks = (3, (4, 5));
+    let file = (1, 2, MODE_REGULAR | 0o644);
+    let key = |identity, looks, path: &[u8]| source_lookalike_key(b"tree", path, identity, looks);
+    let known = key(file, looks, b"file").unwrap();
+    for (same, identity) in [
+        (true, (1, 9, MODE_REGULAR | 0o644)),
+        (true, (1, 2, MODE_REGULAR | 0o400)),
+        (false, (9, 2, MODE_REGULAR | 0o644)),
+        (false, (1, 2, MODE_DIRECTORY | 0o755)),
+    ] {
+        let found = key(identity, looks, b"file").unwrap();
+        assert_eq!(found == known, same, "{identity:?}");
+    }
+    for looks in [(9, (4, 5)), (3, (9, 5)), (3, (4, 9))] {
+        assert_ne!(key(file, looks, b"file"), Some(known), "{looks:?}");
+        let directory = |looks| key((1, 2, MODE_DIRECTORY), looks, b"file");
+        assert_eq!(directory(looks), directory(Looks::default()), "{looks:?}");
+    }
+    assert_ne!(key(file, looks, b"other"), Some(known));
+    assert_ne!(source_key(b"tree", b"file", file), known);
+    let named = source_lookalike_key(b"tree/file", b"", file, looks);
+    assert_eq!(named, Some(known));
+    for file_type in [MODE_SYMLINK, crate::sys::MODE_FIFO] {
+        assert!(key((1, 2, file_type), looks, b"file").is_none());
     }
 }
 
@@ -2122,6 +2158,7 @@ fn letting_go_of_a_deep_directory_takes_little_stack() {
                 ino: 0,
                 file_type: MODE_DIRECTORY,
             },
+            looks: Looks::default(),
         });
         inside.parent = Some(job);
         job = below;

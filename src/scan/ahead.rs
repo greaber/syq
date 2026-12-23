@@ -27,6 +27,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
+use syq_rooted::fs_caps::renumbers_files;
 
 /// How long the walk reads by itself before other threads join it.
 const PATIENCE: Duration = Duration::from_micros(500);
@@ -101,7 +102,9 @@ pub(crate) struct Reading {
     /// Asked about each entry that the patterns leave.
     pub selects: Option<Arc<Selects>>,
     pub order: Order,
-    /// Let tests hold the reading of a directory, of a source or not.
+    /// Whether this scans a copy's source or its destination, if either. Tests can
+    /// hold the reading of a directory of one of them. And a directory of a source
+    /// can have got another inode number since it was seen, as on a memory card.
     pub hold: Option<bool>,
 }
 
@@ -332,7 +335,15 @@ impl Reading {
             }
         }
         let path = RelativePath::new(&join(base, &path))?;
-        let file = root.open_directory_verified(&path, directory.seen)?;
+        let file = root.open_directory_verified(&path, directory.seen);
+        let file = file.or_else(|error| {
+            let renumbered = |file: &File| {
+                let same_device = |found: std::fs::Metadata| found.dev() == directory.seen.dev;
+                file.metadata().is_ok_and(same_device) && renumbers_files(file)
+            };
+            let found = (self.hold == Some(true)).then(|| root.open_directory(&path));
+            found.and_then(Result::ok).filter(renumbered).ok_or(error)
+        })?;
         Ok(Arc::new(file))
     }
 
