@@ -1025,9 +1025,9 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     assert_eq!(asked(&store.download(), "LIST"), 1);
 }
 
-/// So does a rerun for several names, although the first page of each is read
-/// before its turn. Here that page shows all of `a` and part of `b`, and an
-/// ordinary listing would go on from there.
+/// So does a rerun for several names. The first copy reads the first page of
+/// each before its turn. That page shows all of `a` and part of `b`, and an
+/// ordinary listing goes on from there. The rerun has no use for it.
 #[test]
 fn a_rerun_for_several_names_lists_their_directories_at_once() {
     let store = Store::new();
@@ -1054,6 +1054,9 @@ fn a_rerun_for_several_names_lists_their_directories_at_once() {
         store.cp(&args);
         let again = store.cp(&args);
         assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (3, 0));
+        // For each large name its own page and one for each directory below it,
+        // and for the small one its only page.
+        assert_eq!(asked(&again, "LIST"), 7, "{names:?} {again:?}");
         let log = store.state.log.lock().unwrap();
         for part in ["one/a", "one/b", "two/a", "two/b"] {
             let listed = format!("LIST backup/tree/{part}/*");
