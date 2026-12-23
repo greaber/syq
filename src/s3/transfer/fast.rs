@@ -12,7 +12,7 @@ pub(super) const MULTIPART_OBJECTS: usize = 32;
 /// object sends no parts while it is started or completed.
 pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
-/// small objects on a near endpoint.
+/// small objects on a near endpoint, unless `far_start` applies.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 /// The bytes that a new connection usually sends in its first round trip.
 const FIRST_TRIP: u64 = 14_600;
@@ -457,9 +457,10 @@ impl Engine {
             }
             capacity.min(requests)
         };
-        let (initial, gradual) =
-            self.initial_requests(tiny, small_upload, single_request, capacity);
-        let initial = if more_objects {
+        let far = self.far_start(&mix);
+        let (initial, gradual) = far
+            .unwrap_or_else(|| self.initial_requests(tiny, small_upload, single_request, capacity));
+        let initial = if more_objects && far.is_none() {
             // Objects of one request fill a path with fewer. There can be one
             // more for each part that the others can be divided into, the
             // short last ones included.
@@ -611,6 +612,17 @@ impl Engine {
         Ok(Some(self.unless_cancelled(TURNS.acquire()).await??))
     }
 
+    /// How a download from a far endpoint starts (see `initial_requests`), unless
+    /// its objects are small. Doubling so many requests is too much at once for
+    /// some paths. But each step waits for the requests under way, and those of
+    /// larger objects take so long that smaller steps would take too many.
+    fn far_start(&self, mix: &Mix) -> Option<(usize, bool)> {
+        let far = self.options.route == Route::Download && !mix.tiny() && self.tuning.far();
+        let gradual = mix.bytes / mix.count <= tuning::DOWNLOAD_PART;
+        (far && tuning::part_room() >= tuning::FAR_REQUESTS)
+            .then_some((tuning::FAR_REQUESTS, gradual))
+    }
+
     /// Requests in flight when a batch starts, and whether they grow from
     /// there gradually. The limit then moves with what the batch's own
     /// requests measure, so the start only saves the windows it would take
@@ -645,10 +657,6 @@ impl Engine {
             // it holds thousands it would barely use, and a long one still
             // reaches what its requests show pays.
             return tuning::small_object_requests(true);
-        }
-        if self.options.route == Route::Download && self.tuning.far() {
-            // Doubling these would be too many at once.
-            return (tuning::FAR_REQUESTS, true);
         }
         if single_request && !tiny {
             // Objects of a megabyte or more fill a path with fewer requests.

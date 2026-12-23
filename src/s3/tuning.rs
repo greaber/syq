@@ -137,9 +137,10 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 /// upload starts on a far endpoint.
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
 /// Requests in flight when a download of other objects starts from a far
-/// endpoint. A new connection is slow until its data has gone back and forth
-/// many times, so at first more of them move more. Too many overflow the
-/// queues of a path at the same moment, and lose more than they gain.
+/// endpoint, if there is room for so many parts. A new connection is slow until
+/// its data has gone back and forth many times, so at first more of them move
+/// more. Too many overflow the queues of a path at the same moment, and lose
+/// more than they gain.
 pub(super) const FAR_REQUESTS: usize = 96;
 /// With fewer retries, the limit does not go back soon after an outage. It may
 /// have been a quota that was used up, and then many requests are refused again.
@@ -155,7 +156,8 @@ pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
 }
 
 /// The parts one object has in flight at most when a batch has others to
-/// fill the request limit, and the requests a batch in parts starts with.
+/// fill the request limit, and the requests a batch in parts starts with,
+/// unless it is a download from a far endpoint.
 pub(super) const OBJECT_PARTS: usize = 64;
 /// The usual upload part, which is also the largest file sent in one
 /// request, and the smallest part S3 accepts.
