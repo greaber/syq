@@ -434,70 +434,84 @@ impl<W: Write> Mapping<'_, W> {
             Ok::<_, anyhow::Error>(Some((key, keys)))
         });
         let source_path = &source_path;
-        let records = keys
-            .map(|entry| async move {
-                let entry = entry?;
-                let marker = client::is_directory_marker(&entry.key, entry.size);
-                if contents && entry.key == prefix {
-                    return Ok(None);
-                }
-                let relative = entry
-                    .key
-                    .strip_prefix(prefix)
-                    .context("S3 listing returned a key outside the requested prefix")?;
-                let suffix = if marker {
-                    relative.strip_suffix('/').unwrap_or(relative)
-                } else {
-                    relative
-                };
-                let src = if contents {
-                    suffix.to_owned()
-                } else {
-                    local::join(source_path, suffix)
-                };
-                let dst = local::join(destination, suffix);
-                let object_time = entry.last_modified.filter(|_| service_time);
-                let expression_path =
-                    crate::expression::source_path(source_path.as_bytes(), suffix.as_bytes());
-                let selected = args.selection.expressions.selects_known(
-                    crate::expression::Facts::S3Listing {
-                        size: entry.size,
-                        directory_marker: marker,
-                        last_modified: object_time,
-                    },
-                    expression_path,
-                )?;
-                if selected == Some(false) {
-                    return Ok(None);
-                }
-                let object = if details || selected.is_none() {
-                    let head = lookups.head(store, &entry.key, None).await?;
-                    let head = head.context("S3 source disappeared during mapping generation")?;
-                    Some(client::from_head(&entry.key, &head)?)
-                } else {
-                    None
-                };
-                if selected.is_none()
-                    && !args.selection.expressions.selects(
-                        &object
-                            .as_ref()
-                            .expect("expression metadata")
-                            .expression_file(),
-                        expression_path,
-                    )?
-                {
-                    return Ok(None);
-                }
-                Ok::<_, anyhow::Error>(Some(Record {
-                    path: suffix.to_owned(),
-                    relative: relative.to_owned(),
-                    src: src.into_bytes(),
-                    dst: dst.into_bytes(),
+        // Each entry as the listing shows it. One that needs a lookup comes
+        // with its key, and with whether the lookup decides if it is selected.
+        let listed = keys.map(|entry| {
+            let entry = entry?;
+            let marker = client::is_directory_marker(&entry.key, entry.size);
+            if contents && entry.key == prefix {
+                return Ok(None);
+            }
+            let relative = entry
+                .key
+                .strip_prefix(prefix)
+                .context("S3 listing returned a key outside the requested prefix")?;
+            let suffix = if marker {
+                relative.strip_suffix('/').unwrap_or(relative)
+            } else {
+                relative
+            };
+            let src = if contents {
+                suffix.to_owned()
+            } else {
+                local::join(source_path, suffix)
+            };
+            let dst = local::join(destination, suffix);
+            let object_time = entry.last_modified.filter(|_| service_time);
+            let expression_path =
+                crate::expression::source_path(source_path.as_bytes(), suffix.as_bytes());
+            let selected = args.selection.expressions.selects_known(
+                crate::expression::Facts::S3Listing {
                     size: entry.size,
-                    object,
-                    object_time,
-                    marker,
-                }))
+                    directory_marker: marker,
+                    last_modified: object_time,
+                },
+                expression_path,
+            )?;
+            if selected == Some(false) {
+                return Ok(None);
+            }
+            let lookup =
+                (details || selected.is_none()).then(|| (entry.key.clone(), selected.is_none()));
+            let record = Record {
+                path: suffix.to_owned(),
+                relative: relative.to_owned(),
+                src: src.into_bytes(),
+                dst: dst.into_bytes(),
+                size: entry.size,
+                object: None,
+                object_time,
+                marker,
+            };
+            Ok::<_, anyhow::Error>(Some((record, lookup)))
+        });
+        // As in `find`, one entry at a time waits for a slot.
+        let records = listed
+            .then(|listed| async move {
+                let slot = match &listed {
+                    Ok(Some((_, Some(_)))) => Some(lookups.slot().await),
+                    _ => None,
+                };
+                (listed, slot)
+            })
+            .map(|(listed, slot)| async move {
+                let Some((mut record, lookup)) = listed? else {
+                    return Ok(None);
+                };
+                let Some((key, undecided)) = lookup else {
+                    return Ok(Some(record));
+                };
+                let head = lookups.head(store, &key, slot).await?;
+                let head = head.context("S3 source disappeared during mapping generation")?;
+                let object = client::from_head(&key, &head)?;
+                let (root, relative) = (source_path.as_bytes(), record.path.as_bytes());
+                let path = crate::expression::source_path(root, relative);
+                let expressions = &args.selection.expressions;
+                if undecided && !expressions.selects(&object.expression_file(), path)? {
+                    return Ok(None);
+                }
+                record.object = Some(object);
+                Ok::<_, anyhow::Error>(Some(record))
             })
             .buffered(ahead);
         let mut records = std::pin::pin!(records);

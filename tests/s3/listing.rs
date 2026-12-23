@@ -1529,8 +1529,6 @@ fn lookups_made_together_keep_the_order_of_the_expression() {
         );
         assert_eq!(output.status.success(), skipped, "{}", output_text(&output));
         assert!(output.stdout.is_empty());
-        let requests = bucket.take();
-        assert_eq!((count(&requests, "HEAD"), count(&requests, "TAGS")), (1, 1));
     }
 }
 

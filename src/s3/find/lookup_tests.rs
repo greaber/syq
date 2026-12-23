@@ -217,6 +217,11 @@ async fn a_fixed_count_covers_listing_and_lookups() {
         assert_eq!(found, owned(1500));
         assert_eq!((seen.lists, seen.heads, seen.peak), (2, 1500, fixed));
     }
+    // Two lookups that an object always needs then follow each other.
+    let both = options("s3_meta('owner') = s3_tag('owner')");
+    let (found, _, seen) = find(Service::new(1500), both, Some(1)).await;
+    assert_eq!(found, owned(1500));
+    assert_eq!((seen.heads, seen.tags, seen.peak), (1500, 1500, 1));
 }
 
 #[tokio::test(start_paused = true)]
