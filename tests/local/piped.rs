@@ -301,6 +301,29 @@ fn the_workers_of_a_long_stream_log_in_together() {
     assert_eq!(log, all_workers());
 }
 
+/// If they cannot, the first worker goes on, and syq says so once.
+#[test]
+fn a_long_stream_goes_on_with_the_workers_it_gets() {
+    let t = Tmp::new();
+    write(&t.path("refuses"), b"");
+    let target = t.s("target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let small = ["--performance-tuning", "request-size=32K"];
+    let data = prng(5 << 20, 14);
+    let (input, go) = (data.clone(), go_at(&t, 9));
+    let mut child = command(&t, &[&small[..], &place].concat()).start().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let written = std::thread::spawn(move || pipe.write_all(&input).unwrap());
+    go();
+    let output = child.wait_with_output().unwrap();
+    written.join().unwrap();
+    assert_output_ok(&output);
+    assert_eq!(read(&t.path("target")), data);
+    let told = String::from_utf8_lossy(&output.stderr);
+    let told = told.matches("cannot open more SSH connections").count();
+    assert_eq!(told, 1, "{output:?}");
+}
+
 /// Also if the first of them was refused before.
 #[test]
 fn a_stream_that_becomes_long_gets_the_workers_that_were_refused() {

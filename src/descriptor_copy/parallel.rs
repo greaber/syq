@@ -278,12 +278,12 @@ impl Workers {
             return Ok(Joining::Connects);
         }
         let Some(turn) = self.turn(&self.logins).await else {
-            return Ok(Joining::Connects);
+            return Ok(self.join_long());
         };
         let mut login = self.after_first(turn, self.log_in(id)).await?;
         if let Login::Failed = login {
             let Some(turn) = self.turn(&self.channels).await else {
-                return Ok(Joining::Connects);
+                return Ok(self.join_long());
             };
             login = self.after_first(turn, self.open_channel(id)).await?;
         }
@@ -291,11 +291,17 @@ impl Workers {
             Login::Made(conn) => Joining::Joined(conn),
             Login::Unneeded => Joining::Unneeded,
             Login::Failed => tokio::select! {
-                biased;
                 () = self.has_ended() => Joining::Unneeded,
-                () = self.is_long() => Joining::Connects,
+                () = self.is_long() => self.join_long(),
             },
         })
+    }
+    fn join_long(&self) -> Joining {
+        if self.none_left() {
+            Joining::Unneeded
+        } else {
+            Joining::Connects
+        }
     }
     /// Wait for what became of the first attempt, but no longer once the stream
     /// is long.
@@ -862,7 +868,7 @@ pub(crate) async fn execute(
                 let mut off = 0u64;
                 let mut check = controls.expected.start();
                 // One worker is at it, and may get others.
-                let mut alone = alone;
+                let (began_alone, mut alone) = (alone, alone);
                 loop {
                     let needed = controls.settings.request_size.div_ceil(GRANULE);
                     let waiting = off - controls.progress.bytes_done.load(Relaxed).min(off);
@@ -879,9 +885,10 @@ pub(crate) async fn execute(
                         controls.settings.request_size,
                         &cancelled,
                     ))?;
-                    // How much waits for that worker shows whether it keeps up.
-                    // Small pieces would fill the queue before, and while
-                    // others wait, one can as well become larger.
+                    // How much waits for that worker shows whether it keeps up,
+                    // and later, whether the stream is long. Small pieces would
+                    // fill the queue before, and while others wait, one can as
+                    // well become larger.
                     let unsent = |more: usize| {
                         let sent = controls.progress.bytes_done.load(Relaxed);
                         (off + more as u64).saturating_sub(sent)
@@ -890,8 +897,10 @@ pub(crate) async fn execute(
                         controls.settings.request_size,
                         resources.buffer(),
                         |piece| {
-                            let others_wait = jobs_tx.capacity() < jobs_tx.max_capacity();
-                            if alone && others_wait && unsent(piece) <= one_login {
+                            let room = jobs_tx.capacity();
+                            if alone && room < QUEUE && unsent(piece) <= one_login
+                                || began_alone && room <= QUEUE / 2
+                            {
                                 fd::More::Wait
                             } else {
                                 fd::More::Stop
