@@ -1,4 +1,5 @@
 use super::*;
+use crate::s3::outage::Outage;
 use futures_util::FutureExt;
 use std::{future::Future, task::Context};
 
@@ -559,7 +560,22 @@ async fn long_requests_do_not_show_that_others_are_refused_for_what_they_ask() {
     }
     let sent = sent.load(Relaxed);
     assert!(sent > 40, "{sent}");
-    assert!(!budget.state.lock().unwrap().apart.selective());
+    let kind = Default::default();
+    assert!(!budget.state.lock().unwrap().apart.selective(kind));
+}
+
+/// With few retries, requests that are refused by chance may never be accepted.
+#[tokio::test(start_paused = true)]
+async fn with_few_retries_every_refusal_lowers_the_limit() {
+    for (retries, lowers) in [(3, true), (4, false)] {
+        let budget = Arc::new(Budget::new(None, None).retries(retries));
+        budget.configure(64, 4096, false);
+        let _others = accept_others(&budget);
+        let (_requests, _) = refuse_always(&budget, 20).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let state = budget.state.lock().unwrap();
+        assert_eq!(!state.apart.selective(Default::default()), lowers);
+    }
 }
 
 /// Nor does a request that is refused for what it asks change the measurements.
@@ -568,10 +584,10 @@ async fn refusals_by_a_selective_service_leave_the_measurements_alone() {
     let budget = new_budget(None, None);
     budget.configure(64, 4096, false);
     for _ in 0..20 {
-        let apart = &mut budget.state.lock().unwrap().apart;
-        apart.another_try(true);
-        let others = apart.send_first();
-        apart.first_try(false, others);
+        let (apart, kind) = (&mut budget.state.lock().unwrap().apart, Default::default());
+        apart.another_try(kind, true);
+        let first = apart.send_first();
+        apart.first_try(kind, false, first);
     }
     let (_other, request) = (budget.acquire().await, budget.acquire().await);
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -579,8 +595,9 @@ async fn refusals_by_a_selective_service_leave_the_measurements_alone() {
     let state = budget.state.lock().unwrap();
     let control = state.control.as_ref().unwrap();
     assert!(state.pressure.is_none() && !control.policy.throttled);
-    // Two requests were in flight for a second.
-    assert_eq!((state.limit, control.window.area), (64, 2.0));
+    // Two requests were in flight for a second. The slot of one is free now.
+    let window = &control.window;
+    assert_eq!((state.limit, window.area, window.covered), (64, 2.0, 1.0));
 }
 
 /// Those in flight for long count as accepted, and others can go beside them.
@@ -999,6 +1016,9 @@ struct Copied {
     refused: usize,
     failed: usize,
     most_attempts: u32,
+    /// How many files were copied after the time when the copy would have stopped,
+    /// as if the service were down.
+    lost: usize,
 }
 /// Copy `files` small files that take `took` each once accepted, starting at
 /// `limit` requests, with the SDK's backoffs for up to ten retries.
@@ -1038,9 +1058,17 @@ async fn copy_retrying(
     budget.configure(limit, 4096, true);
     let start = Instant::now();
     let service = limiter.lock().unwrap().limit;
+    let outage = Arc::new(Outage::new(retries));
+    let stops = tokio::spawn({
+        let outage = outage.clone();
+        async move {
+            outage.stopped().await;
+            start.elapsed().as_secs_f64()
+        }
+    });
     let mut tasks = tokio::task::JoinSet::new();
     for file in 0..files {
-        let (budget, limiter) = (budget.clone(), limiter.clone());
+        let (budget, limiter, outage) = (budget.clone(), limiter.clone(), outage.clone());
         tasks.spawn(async move {
             let mut permit = budget.acquire().await;
             for attempt in 0..=retries {
@@ -1071,9 +1099,11 @@ async fn copy_retrying(
                     limiter.lock().unwrap().busy -= usize::from(counts);
                     answer(&permit, 200);
                     permit.completed(4096);
+                    outage.responded();
                     return (attempt, true, start.elapsed().as_secs_f64());
                 }
                 answer(&permit, 503);
+                outage.refused();
                 if attempt < retries {
                     // As the SDK waits, or as `retry::delay` says.
                     let (first, least) = match service {
@@ -1085,14 +1115,16 @@ async fn copy_retrying(
                     permit.back_off(Duration::from_secs_f64(delay)).await;
                 }
             }
+            outage.exhausted();
             (retries, false, start.elapsed().as_secs_f64())
         });
     }
     let (mut refused, mut failed, mut most_attempts) = (0, 0, 0);
-    let mut times = Vec::new();
+    let (mut times, mut copies) = (Vec::new(), Vec::new());
     while let Some(result) = tasks.join_next().await {
         let (retries, copied, time) = result.unwrap();
         times.push(time);
+        copies.extend(copied.then_some(time));
         refused += retries as usize + usize::from(!copied);
         failed += usize::from(!copied);
         most_attempts = most_attempts.max(retries + 1);
@@ -1101,12 +1133,20 @@ async fn copy_retrying(
     let state = budget.state.lock().unwrap();
     assert_eq!((state.active, state.refused), (0, 0));
     times.sort_by(f64::total_cmp);
+    let lost = match stops.is_finished() {
+        true => {
+            let stopped = stops.await.unwrap();
+            copies.iter().filter(|time| **time > stopped).count()
+        }
+        false => 0,
+    };
     let copied = Copied {
         seconds,
         most: times[files - 1 - files / 50],
         refused,
         failed,
         most_attempts,
+        lost,
     };
     eprintln!("{files} files: {copied:?}");
     copied
@@ -1371,7 +1411,7 @@ async fn files_refused_for_good_do_not_hold_long_requests_up() {
     for (files, limit, count) in [(3200, 64, 8), (400, 8, 8), (800, 16, 16), (1600, 32, 4)] {
         let took = Duration::from_secs(2);
         let copied = copy(files, limit, took, Limit::PartNever(count, 0)).await;
-        assert_eq!(copied.failed, files / count);
+        assert_eq!((copied.failed, copied.lost), (files / count, 0));
         // The others take up to 100 s, and these about as long to give up. If they
         // lowered the limit, the copy would take at least 270 s, or up to an hour.
         assert!(copied.seconds < 240.0, "{copied:?}");

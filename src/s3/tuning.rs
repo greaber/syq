@@ -21,8 +21,8 @@
 //!   unless the service has asked for fewer requests in this batch.
 //! - When the service refuses requests (HTTP 429 or 503), `pressure` finds how
 //!   many it accepts, and these measurements resume once that is as many as
-//!   they had chosen. If it refuses some requests for what they ask, that says
-//!   nothing about the limit (`apart`).
+//!   they had chosen. If it refuses some requests for the files that they are for,
+//!   that says nothing about the limit (`apart`).
 //! - A long request that would hold the copy up goes again (`overdue`), with
 //!   one fewer in flight from then on.
 //! - The limit no longer grows once the last long requests will soon have a slot
@@ -139,6 +139,7 @@ pub(super) const LOCAL_LATENCY: Duration = Duration::from_millis(3);
 pub(super) const FAR_SMALL_REQUESTS: usize = 256;
 /// With fewer retries, the limit does not go back soon after an outage. It may
 /// have been a quota that was used up, and then many requests are refused again.
+/// Nor is a service taken to refuse some requests for the files that they are for.
 const ENOUGH_RETRIES: u32 = 4;
 /// The requests in flight when lookups or downloads of small objects start,
 /// and whether they grow from there gradually.
@@ -720,6 +721,15 @@ impl Window {
             self.begin(now);
         }
     }
+    /// Account for the slot of a request sent at `started`, which is free now.
+    /// Returns when the window started, unless the request belongs before it, as
+    /// one does that finished as it started.
+    fn release(&mut self, started: Instant, now: Instant) -> Option<Instant> {
+        let start = self.start.filter(|start| *start != now)?;
+        let took = now.saturating_duration_since(started.max(start));
+        self.covered += took.as_secs_f64();
+        Some(start)
+    }
     /// The window's sample, once it has run long enough to describe the limit.
     fn sample(&self, now: Instant) -> Option<(Sample, Duration)> {
         let elapsed = now.saturating_duration_since(self.start?);
@@ -791,9 +801,10 @@ struct State {
     /// `None` when the user fixed the count.
     control: Option<Control>,
     /// Sets the limit from the service's first refusal until it accepts as
-    /// many requests as before, which may be `soon` after an outage.
+    /// many requests as before.
     pressure: Option<Pressure>,
-    soon: bool,
+    /// Whether requests are sent again at least `ENOUGH_RETRIES` times.
+    persistent: bool,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
     /// Refused requests that will be sent again.
@@ -840,11 +851,8 @@ impl State {
             return;
         };
         let window = &mut control.window;
-        // As for one that finished, it belongs before a window that starts now.
-        if let Some(start) = window.start.filter(|start| *start != now) {
-            let took = |from| now.saturating_duration_since(from).as_secs_f64();
-            window.covered += took(started.max(start));
-            window.responses += took(started);
+        if window.release(started, now).is_some() {
+            window.responses += now.saturating_duration_since(started).as_secs_f64();
         }
     }
     /// Account for the slot of a request sent at `started`, which `permit`
@@ -861,13 +869,9 @@ impl State {
             return;
         }
         let window = &mut control.window;
-        // A request that finished as the window started belongs before it.
-        let Some(start) = window.start.filter(|start| *start != now) else {
+        let Some(start) = window.release(started, now) else {
             return;
         };
-        window.covered += now
-            .saturating_duration_since(started.max(start))
-            .as_secs_f64();
         if permit.unused {
             return;
         }
@@ -935,9 +939,9 @@ impl State {
         let took = now.saturating_duration_since(place.since);
         let jitter = super::retry::jitter;
         if place.refusals == 0 {
-            self.apart.first_try(refused, place.others);
-        } else {
-            self.apart.another_try(refused);
+            self.apart.first_try(place.kind, refused, place.first);
+        } else if self.persistent {
+            self.apart.another_try(place.kind, refused);
         }
         if !refused {
             self.apart.accepts(now);
@@ -946,8 +950,11 @@ impl State {
             self.apart.answered(refused, flight, took, jitter, now);
         }
         if refused {
-            // If it was for what it asks, fewer requests would not help.
-            if self.apart.selective() {
+            // If it was for the file, fewer requests would not help.
+            if self.apart.selective(place.kind) {
+                if let Some(control) = &mut self.control {
+                    control.window.release(place.since, now);
+                }
                 return;
             }
             if let Some(control) = &mut self.control {
@@ -955,7 +962,8 @@ impl State {
                 control.window.start = None;
                 control.opening = None;
             }
-            let (limit, in_flight, soon) = (self.limit, self.active + 1, self.soon);
+            let (limit, in_flight) = (self.limit, self.active + 1);
+            let soon = self.persistent;
             self.pressure
                 .get_or_insert_with(|| Pressure::new(limit, in_flight, soon, now));
         }
@@ -1059,7 +1067,7 @@ impl State {
         }
         self.active += 1;
         if place.refusals == 0 {
-            place.others = self.apart.send_first();
+            place.first = self.apart.send_first();
         }
         place.apart = self.apart.sent(place.refusals, now);
         place.status = Status::Sent;
@@ -1105,11 +1113,12 @@ struct Place {
     /// of its own.
     accepted: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
-    /// known there about the last time it was sent. When it was sent for the first
-    /// time, so many others had been refused since the request before.
+    /// known there about the last time it was sent. And what it does, and what is
+    /// known about the first time.
     refusals: u32,
     apart: Option<apart::Flight>,
-    others: u32,
+    kind: apart::Kind,
+    first: apart::First,
     /// Retries left after the next one, how often it went again before its
     /// backoff ended, whether such a try has no answer yet, how much time they
     /// saved, and until when the service asked it to wait.
@@ -1137,6 +1146,13 @@ enum Status {
 tokio::task_local! {
     /// The request for which the current task makes an SDK call.
     static CURRENT: Arc<Turn>;
+}
+
+/// The request being made is sent with this HTTP method.
+pub(super) fn sends(method: &str) {
+    let _ = CURRENT.try_with(|turn| {
+        turn.place.lock().unwrap().kind = apart::Kind::of(method);
+    });
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1205,6 +1221,11 @@ impl Permit {
     /// Release a slot without counting a request we no longer need to send.
     pub fn unused(mut self) {
         self.unused = true;
+    }
+    /// What the request does.
+    #[cfg(test)]
+    pub fn kind(&self) -> String {
+        format!("{:?}", self.turn.place.lock().unwrap().kind)
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -1348,7 +1369,7 @@ impl Budget {
                 old: 0,
                 control,
                 pressure: None,
-                soon: super::DEFAULT_RETRIES >= ENOUGH_RETRIES,
+                persistent: super::DEFAULT_RETRIES >= ENOUGH_RETRIES,
                 alarm: None,
                 refused: 0,
                 room: limit,
@@ -1368,7 +1389,7 @@ impl Budget {
     /// Expect each request to be sent again up to `retries` times.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
-        self.state.get_mut().unwrap().soon = retries >= ENOUGH_RETRIES;
+        self.state.get_mut().unwrap().persistent = retries >= ENOUGH_RETRIES;
         self
     }
     /// Admit requests only within `ceiling` as well, which other budgets
@@ -1505,7 +1526,8 @@ impl Budget {
                         accepted: false,
                         refusals: 0,
                         apart: None,
-                        others: 0,
+                        kind: Default::default(),
+                        first: Default::default(),
                         retries: self.retries,
                         skipped: 0,
                         early: false,

@@ -23,7 +23,8 @@ use aws_smithy_runtime_api::{
             context::{
                 BeforeDeserializationInterceptorContextRef,
                 BeforeSerializationInterceptorContextRef, BeforeTransmitInterceptorContextMut,
-                FinalizerInterceptorContextRef, InterceptorContext,
+                BeforeTransmitInterceptorContextRef, FinalizerInterceptorContextRef,
+                InterceptorContext,
             },
             Intercept,
         },
@@ -214,6 +215,15 @@ impl Intercept for ObserveOutage {
     fn name(&self) -> &'static str {
         "SyqS3Outage"
     }
+    fn read_before_transmit(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        super::tuning::sends(context.request().method());
+        Ok(())
+    }
     // Once an attempt is over, with the body of a refusal, and before the wait
     // for the next one. S3 answers 503 when asked to slow down, and HEAD
     // carries no error code.
@@ -234,6 +244,9 @@ impl Intercept for ObserveOutage {
         // An answer that begins with 200 can end with an error.
         let accepted = context.output_or_error().is_some_and(|r| r.is_ok());
         let refused = matches!(status, Some(429 | 503)).then_some(wait);
+        if refused.is_some() {
+            self.0.refused();
+        }
         super::tuning::Peers::attempted(accepted, refused);
         Ok(())
     }
