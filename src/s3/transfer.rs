@@ -454,9 +454,9 @@ impl DestinationListing {
 }
 
 /// Finish both responses for every directory in a group before walking any
-/// of them. A paused LIST can otherwise fill the HTTP/2 connection window
-/// and block the very continuation that would let us resume reading it.
-/// Each walk then has its usual listing concurrency.
+/// of them. A LIST that nobody reads meanwhile would otherwise stay in flight
+/// for as long as the walks before it take. Each walk then has its usual
+/// listing concurrency.
 fn directory_checks<T>(
     checks: impl Iterator<Item = impl std::future::Future<Output = Result<T>>>,
     pairs: usize,
@@ -5783,7 +5783,7 @@ mod tests {
     #[tokio::test]
     async fn directory_checks_drain_the_group_before_any_continuation() {
         // A ready first directory needs a continuation. A slower response
-        // in the same group could fill a shared HTTP/2 connection window.
+        // in the same group would stay unread meanwhile.
         let started = std::cell::Cell::new(0);
         let release = tokio::sync::Notify::new();
         let checks = (0..5).map(|i| {

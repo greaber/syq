@@ -1,4 +1,5 @@
 mod region;
+mod transport;
 
 use super::{listing::engine::split::Expected, Header, Options};
 use anyhow::{bail, Context, Result};
@@ -6,9 +7,15 @@ use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
     Client,
 };
+use aws_smithy_http_client::{
+    proxy::ProxyConfig,
+    tls::{self, rustls_provider::CryptoMode, TlsContext, TrustStore},
+    ConnectorBuilder,
+};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
+        http::{http_client_fn, HttpClient, SharedHttpClient},
         interceptors::{
             context::{
                 BeforeDeserializationInterceptorContextRef,
@@ -24,6 +31,7 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::config_bag::ConfigBag;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::atomic::AtomicBool, time::Duration};
+pub(super) use transport::http_client;
 
 // The SDK retries throttling only by known error codes in an XML body. HEAD
 // responses have no body, and some providers send HTTP 429 with other codes,
@@ -636,7 +644,8 @@ async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
     if !options.ambient() {
         return isolated_config(options).await;
     }
-    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    let mut loader =
+        aws_config::defaults(aws_config::BehaviorVersion::latest()).http_client(sdk_http_client());
     if let Some(profile) = &options.profile {
         loader = loader.profile_name(profile);
     }
@@ -649,6 +658,30 @@ async fn local_config(options: &Options) -> Result<aws_types::SdkConfig> {
     Ok(loader.load().await)
 }
 
+/// The SDK's own client, for services that hand out credentials or name the
+/// region. Unlike the one for S3, it follows the proxy settings in the
+/// environment. It is made once it is needed, with the same certificates, since
+/// some systems take long to load them.
+fn sdk_http_client() -> SharedHttpClient {
+    static CLIENT: std::sync::LazyLock<SharedHttpClient> = std::sync::LazyLock::new(|| {
+        let trusted = TrustStore::empty().with_pem_certificate(crate::tls::pem());
+        let context = TlsContext::builder().with_trust_store(trusted).build();
+        let context = context.expect("nothing else is set");
+        aws_smithy_http_client::Builder::new().build_with_connector_fn(
+            move |settings, components| {
+                let mut connector = ConnectorBuilder::default()
+                    .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+                    .tls_context(context.clone())
+                    .proxy_config(ProxyConfig::from_env());
+                connector.set_connector_settings(settings.cloned());
+                connector.set_sleep_impl(components.and_then(|components| components.sleep_impl()));
+                connector.build()
+            },
+        )
+    });
+    http_client_fn(|settings, components| CLIENT.http_connector(settings, components))
+}
+
 /// A prefix other than `s3` uses only its own settings: its access keys or
 /// its profile, and its region, or the profile's. Nothing comes from the AWS
 /// environment variables or the default profile, so that one service's
@@ -659,9 +692,12 @@ async fn isolated_config(options: &Options) -> Result<aws_types::SdkConfig> {
         (Some(credentials), _) => Some(credentials.provider()),
         (None, Some(profile)) => {
             check_isolated_profile(&options.prefix, profile).await?;
+            let provider = aws_config::provider_config::ProviderConfig::default()
+                .with_http_client(sdk_http_client());
             Some(
                 aws_credential_types::provider::SharedCredentialsProvider::new(
                     aws_config::profile::ProfileFileCredentialsProvider::builder()
+                        .configure(&provider)
                         .profile_name(profile)
                         .build(),
                 ),
@@ -736,13 +772,8 @@ async fn connect_with(
     outage: Option<std::sync::Arc<super::outage::Outage>>,
     fixed_region: bool,
 ) -> Result<Connection> {
-    let transport = aws_smithy_http_client::Builder::new()
-        .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
-            aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLc,
-        ))
-        .build_with_resolver(super::dns::CoalescingDns::default());
     let sleep = aws_sdk_s3::config::SharedAsyncSleep::new(super::cancel::Sleep(uploads.clone()));
-    let transport = super::cancel::client(transport, uploads);
+    let transport = super::cancel::client(http_client(), uploads);
     let transport = match authorization {
         Some(authorization) => super::authorization::http_client(transport, authorization),
         None => transport,
