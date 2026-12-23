@@ -2594,7 +2594,7 @@ pub(crate) struct SelectedDestination {
 
 /// Destinations to look up as `PlanBatch` does.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct PlannedNames {
+pub(crate) struct PlannedNames {
     #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
     pub directories: Vec<PathBytes>,
     #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
@@ -2604,7 +2604,7 @@ pub struct PlannedNames {
 
 /// What `BatchPlan` says of them.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct FoundEntries {
+pub(crate) struct FoundEntries {
     pub directories: Vec<Option<Entry>>,
     pub others: Option<Vec<Option<Entry>>>,
 }
