@@ -276,7 +276,7 @@ impl Engine {
         self.tuning.usual_parts();
         for (i, size) in sizes.enumerate() {
             let part = self.part_size(size);
-            if size > part && !self.options.route.between_buckets() {
+            if size > part && !self.options.route.is_server_copy() {
                 divided = (divided.0 + 1, divided.1.saturating_add(size));
                 requests += size.div_ceil(part);
             } else {
@@ -331,13 +331,19 @@ impl Engine {
         // More objects in progress take more open files and memory, and reserve
         // disk space for downloads from the start. They only pay where objects
         // wait for the endpoint, not where it is nearby.
+        let nearby = self.tuning.local()
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|source| source.tuning.local());
         let more_objects = !single_request
             && !tiny
-            && !self.tuning.local()
+            && !nearby
             && match route {
                 Route::Upload => budget == tuning::UPLOAD_BUFFER_BYTES,
                 Route::Download => true,
-                Route::ServerCopy { .. } | Route::Relay { .. } => false,
+                Route::Relay { .. } => self.tuning.relay_room,
+                Route::ServerCopy { .. } => false,
             }
             && tuning::small_object_capacity_reserving(0, reserve)
                 .is_ok_and(|objects| objects >= PARTS_IN_PROGRESS);

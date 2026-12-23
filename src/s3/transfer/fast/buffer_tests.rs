@@ -168,6 +168,13 @@ fn objects_in_progress_have_enough_parts_together() {
     files[7] = 20 * MIB;
     assert_eq!(plan(&fewer, &files), (32, 37, 32));
 
+    // Between two services, each part passes through memory.
+    let relay = relay_engine(u64::MAX);
+    assert_eq!(plan(&relay, &[17 * MIB; 1000]), (128, 64, 128));
+    let mut files = [5 * MIB; 400];
+    files[7] = 20 * MIB;
+    assert_eq!(plan(&relay, &files), (74, 37, 255));
+
     // The usual part of a download is 8 MiB, and the smallest is 4 MiB.
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(plan(&download, &[17 * MIB; 1000]), (85, 64, 85));
@@ -203,8 +210,8 @@ async fn whole_files_are_read_in_turn() {
     assert!(engine.turn_to_read_first().await.is_err());
 }
 
-/// Where memory or open files are scarce, and between two services, objects of
-/// few parts are in progress in the same number as those of many.
+/// Where memory or open files are scarce, objects of few parts are in progress
+/// in the same number as those of many.
 #[test]
 fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
     if !in_own_process("few_objects_in_parts_are_in_progress_where_resources_are_scarce") {
@@ -220,11 +227,9 @@ fn few_objects_in_parts_are_in_progress_where_resources_are_scarce() {
         tuning::Tuning::with_memory(&upload.options, &upload.args, Arc::default(), tight);
     assert_eq!(objects(&upload), MULTIPART_OBJECTS);
 
-    let mut relay = planning_engine(&[]);
-    relay.options.route = Route::Relay {
-        source_bucket: "source".into(),
-    };
-    assert_eq!(objects(&relay), MULTIPART_OBJECTS);
+    for (memory, expected) in [(4 << 30, 128), ((4 << 30) - 1, MULTIPART_OBJECTS)] {
+        assert_eq!(objects(&relay_engine(memory)), expected);
+    }
 
     let (download, _temp) = route_engine("download", &[]);
     assert_eq!(objects(&download), 85);
@@ -581,6 +586,17 @@ fn route_engine(route: &str, extra: &[&str]) -> (Engine, Option<tempfile::TempDi
             None,
         ),
     }
+}
+
+/// An engine for a copy between two services, with this much memory.
+fn relay_engine(memory: u64) -> Engine {
+    let mut engine = planning_engine(&[]);
+    engine.options.route = Route::Relay {
+        source_bucket: "source".into(),
+    };
+    engine.tuning =
+        tuning::Tuning::with_memory(&engine.options, &engine.args, Arc::default(), || memory);
+    engine
 }
 
 #[test]
