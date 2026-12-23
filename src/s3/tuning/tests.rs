@@ -1125,7 +1125,7 @@ impl Limiter {
             }
             Limit::Part(count, most) => !file.is_multiple_of(count) || self.busy < most,
             Limit::PartNever(count, _) => !file.is_multiple_of(count),
-            Limit::ScatteredNever(percent) => (file * 2_654_435_761 >> 7) % 100 >= percent,
+            Limit::ScatteredNever(percent) => ((file * 2_654_435_761) >> 7) % 100 >= percent,
             Limit::PartUntil(count, seconds) => {
                 !file.is_multiple_of(count) || (now - self.start).as_secs_f64() >= seconds
             }
