@@ -1705,9 +1705,10 @@ pub(super) async fn list_limited(
                 })
         }
     }
-    // One that filters does not list everything, and one that has a first page
-    // already has no use for this.
-    let mut places = seen.filter(|_| matcher.is_none() && first.is_none());
+    // One that filters does not list everything, and one whose first page is
+    // all there is has no use for this.
+    let goes_on = first.as_ref().is_none_or(|page| page.next.is_some());
+    let mut places = seen.filter(|_| matcher.is_none() && goes_on);
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),

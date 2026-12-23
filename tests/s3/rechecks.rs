@@ -1024,6 +1024,41 @@ fn a_rerun_of_a_download_lists_its_directories_at_once() {
     assert_eq!(asked(&store.download(), "LIST"), 1);
 }
 
+/// So does a rerun for several names, although the first page of each is read
+/// before its turn. Here that page shows all of `a` and part of `b`, and an
+/// ordinary listing would go on from there.
+#[test]
+fn a_rerun_for_several_names_lists_their_directories_at_once() {
+    let store = Store::new();
+    for tree in ["one", "two"] {
+        for directory in ["a", "b"] {
+            let directory = store.path("tree").join(tree).join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            for i in 0..700 {
+                std::fs::write(directory.join(format!("{i:05}")), "contents").unwrap();
+            }
+        }
+    }
+    store.upload(&[]);
+    store.wait(10);
+    for names in [
+        &["one", "two"][..],
+        &["--src-dir", "one", "--src-dir", "two"],
+    ] {
+        let from = ["--from", "s3://bucket", "-C", "backup/tree"];
+        let args = [&from[..], names, &["--into", "copies"]].concat();
+        // The second name's note is written beside the first's.
+        store.cp(&args);
+        let again = store.cp(&args);
+        assert_eq!((asked(&again, "HEAD"), asked(&again, "GET")), (2, 0));
+        let log = store.state.log.lock().unwrap();
+        for part in ["one/a", "one/b", "two/a", "two/b"] {
+            let listed = format!("LIST backup/tree/{part}/*");
+            assert!(log.contains(&listed), "{listed} {names:?} {log:?}");
+        }
+    }
+}
+
 /// 600 files in three directories.
 fn three_directories() -> Store {
     let store = Store::new();
