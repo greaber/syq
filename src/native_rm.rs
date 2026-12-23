@@ -54,9 +54,12 @@ const DIRECTORY_REMOVERS: usize = 2;
 /// many are at a time, and fewer where few descriptors are allowed.
 const WAITING_DIRECTORIES: usize = 64;
 /// Freeing the blocks of files from this size on takes longer than removing
-/// their names, and needs no lock. A worker that does it does not count as
-/// one of the few in the directory, and another can take its place.
+/// their names, and needs no lock. Where most files are that large, a few
+/// workers are not enough.
 const LARGE_FILE: u64 = 128 << 10;
+/// This takes so long that another worker can take the place of the one that
+/// does it.
+const HUGE_FILE: u64 = 1 << 20;
 
 /// Outcomes go to the coordinator together: waking it for each one costs
 /// more than removing a small file does. The next outcome after this long
@@ -649,10 +652,12 @@ struct Contents {
     entries: Vec<Found>,
     /// How many were taken of each part.
     taken: [AtomicUsize; DIRECTORY_WORKERS],
+    /// How many of those were large files.
+    large: AtomicUsize,
     /// How many workers have begun.
     begun: AtomicUsize,
     /// How many workers are on them or were asked to join, without those that
-    /// are freeing a large file.
+    /// are freeing a huge file.
     workers: AtomicUsize,
 }
 
@@ -663,6 +668,7 @@ impl Contents {
             names,
             entries,
             taken: Default::default(),
+            large: AtomicUsize::new(0),
             begun: AtomicUsize::new(0),
             workers: AtomicUsize::new(1),
         })
@@ -689,18 +695,35 @@ impl Contents {
         self.parts().map(left).sum()
     }
 
-    /// Count one more worker in, unless there are enough. Entries leave a
-    /// directory one at a time, but any number of workers can look at them,
-    /// which is all that a dry run does.
-    fn step_in(&self, pool: &Pool) -> bool {
-        let enough = if pool.dry_run {
+    /// How many workers are enough. Entries leave a directory one at a time, but
+    /// any number of workers can look at them, which is all that a dry run does,
+    /// or free large files.
+    fn enough(&self, pool: &Pool) -> usize {
+        let large = self.large.load(Ordering::Relaxed);
+        let mostly_large =
+            large >= DIRECTORY_WORKERS && large > (self.entries.len() - self.left()) / 2;
+        if pool.dry_run || mostly_large {
             usize::MAX
         } else {
             DIRECTORY_WORKERS
-        };
+        }
+    }
+
+    /// Count one more worker in, unless there are enough.
+    fn step_in(&self, pool: &Pool) -> bool {
+        let enough = self.enough(pool);
         let one_more = |workers| (workers < enough).then_some(workers + 1);
         self.workers
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)
+            .is_ok()
+    }
+
+    /// Count this worker out if there are too many.
+    fn step_aside(&self, pool: &Pool) -> bool {
+        let enough = self.enough(pool);
+        let one_less = |workers| (workers > enough).then(|| workers - 1);
+        self.workers
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_less)
             .is_ok()
     }
 
@@ -748,7 +771,6 @@ impl Iterator for Directories {
         Some(Task::Directory {
             parent: self.parent.clone(),
             name: found_name(&self.names, start).to_owned(),
-            identity: None,
         })
     }
 }
@@ -762,8 +784,6 @@ enum Task {
     Directory {
         parent: Arc<DirectoryJob>,
         name: CString,
-        /// What it was when it was looked at, if it was.
-        identity: Option<Identity>,
     },
     /// Do that with all of these.
     Directories(Directories),
@@ -1157,11 +1177,7 @@ fn do_task(worker: &mut Worker, task: Task) {
             });
         }
         Task::Scan(job) => empty_directory(worker, job),
-        Task::Directory {
-            parent,
-            name,
-            identity,
-        } => enter_directory(worker, parent, name, identity),
+        Task::Directory { parent, name } => enter_directory(worker, parent, name),
         Task::Directories(mut rest) => {
             // Once others have these, they can finish the directory. What this
             // worker found in it is reported before that.
@@ -1192,19 +1208,10 @@ fn look_at(directory: &File, name: &CStr) -> io::Result<RootMetadata> {
 /// Empty a directory that was found in `parent`, as one part of the removal of
 /// that. It is looked up right before it is opened: it can have been replaced
 /// since it was listed, and opening a mount point can give another one.
-fn enter_directory(
-    worker: &mut Worker,
-    parent: Arc<DirectoryJob>,
-    name: CString,
-    identity: Option<Identity>,
-) {
+fn enter_directory(worker: &mut Worker, parent: Arc<DirectoryJob>, name: CString) {
     let label = join_label(&parent.label, name.as_bytes());
-    let found = match identity {
-        Some(identity) => Ok(identity),
-        None => look_at(&parent.directory, &name).map(identity_from_root),
-    };
-    let found = match found {
-        Ok(found) => found,
+    let found = match look_at(&parent.directory, &name) {
+        Ok(metadata) => identity_from_root(metadata),
         Err(error) => {
             if error.kind() != io::ErrorKind::NotFound {
                 worker.report_failed(&parent, label, None, error.into());
@@ -1333,7 +1340,12 @@ fn work_through(worker: &mut Worker, contents: Arc<Contents>) {
                 break;
             }
         }
-        if stepped_out && !contents.step_in(pool) {
+        let leaves = if stepped_out {
+            !contents.step_in(pool)
+        } else {
+            contents.step_aside(pool)
+        };
+        if leaves {
             // Enough others are on what is left.
             return contents_done(worker, contents);
         }
@@ -1356,7 +1368,7 @@ fn contents_done(worker: &mut Worker, contents: Arc<Contents>) {
 
 /// Look at an entry, and remove it if it is to go. Nothing happens in between,
 /// so it does not matter what had its name when the directory was listed.
-/// Returns whether this worker has stepped out, as it does for a large file.
+/// Returns whether this worker has stepped out, as it does for a huge file.
 fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, entry: &Found) -> bool {
     let pool = worker.pool;
     let job = &contents.job;
@@ -1390,7 +1402,6 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, entry: &Found) -> bo
             let directory = Task::Directory {
                 parent: job.clone(),
                 name: name.to_owned(),
-                identity: Some(current),
             };
             worker.later.extend(pool.submit(directory).err());
             break;
@@ -1402,8 +1413,11 @@ fn deal_with(worker: &mut Worker, contents: &Arc<Contents>, entry: &Found) -> bo
             worker.report(would_remove(job.selector, label, current));
             break;
         }
+        if metadata.len >= LARGE_FILE && !stepped_out {
+            contents.large.fetch_add(1, Ordering::Relaxed);
+        }
         let others_wait = contents.left() > 0 || !worker.outcomes.is_empty();
-        if metadata.len >= LARGE_FILE && others_wait && !stepped_out {
+        if metadata.len >= HUGE_FILE && others_wait && !stepped_out {
             // Neither the other entries nor what is there to report need wait
             // until it is freed. Seeing to that takes a moment.
             worker.send();

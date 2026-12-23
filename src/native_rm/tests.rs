@@ -1476,16 +1476,18 @@ fn found_in(job: &Arc<DirectoryJob>) -> Arc<Contents> {
 }
 
 /// Small files leave a directory one at a time, so a few workers do for them.
-/// Large ones are freed outside its lock: any number of workers can do that
+/// Huge ones are freed outside its lock: any number of workers can do that
 /// meanwhile, and they are asked to before the first is removed.
 #[test]
-fn a_few_workers_remove_small_files_while_any_number_free_large_ones() {
+fn a_few_workers_remove_small_files_while_any_number_free_huge_ones() {
     const LARGE: usize = 8;
     let temp = crate::test_support::tempdir().unwrap();
     let tree = temp.path().join("tree");
     fs::create_dir(&tree).unwrap();
-    for i in 0..120 {
-        let (kind, size) = [("small", 1), ("large", LARGE_FILE)][usize::from(i % 5 == 0)];
+    // So few that more than half of those seen first are hardly ever huge.
+    for i in 0..408 {
+        let huge = usize::from(i % (408 / LARGE) == 0);
+        let (kind, size) = [("small", 1), ("large", HUGE_FILE)][huge];
         let file = File::create(tree.join(format!("{kind}{i}"))).unwrap();
         file.set_len(size).unwrap();
     }
@@ -1540,7 +1542,8 @@ fn a_few_workers_remove_small_files_while_any_number_free_large_ones() {
     assert!(!tree.exists());
     let state = shared.0.lock().unwrap();
     assert!(!state.late, "too few workers were on the large files");
-    assert!(state.most_small > 1 && state.most_small <= DIRECTORY_WORKERS);
+    let most = state.most_small;
+    assert!((2..=DIRECTORY_WORKERS).contains(&most), "{most} at once");
 }
 
 /// Workers begin in different parts of a directory. Together they take each
@@ -1568,6 +1571,42 @@ fn workers_take_each_entry_once_from_different_parts() {
         taken.sort();
         assert_eq!(taken, (0..count).collect::<Vec<_>>());
     }
+}
+
+/// Where files are mostly large, any number of workers can free them. Those
+/// that came for that leave when others follow, but never too many of them.
+#[test]
+fn workers_stay_only_as_long_as_files_are_mostly_large() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let entries = (0..100).map(|name| Found {
+        name,
+        file_type: None,
+    });
+    let contents = Contents::new(scan_job(temp.path()), Arc::default(), entries.collect());
+    let (mut pool, _queued, _sent) = pool_of(1, 4);
+    let taken = |count| assert_eq!((0..count).filter_map(|_| contents.take(0)).count(), count);
+    // The first one says little, and neither does every other one.
+    for (more, large, enough) in [
+        (1, 1, DIRECTORY_WORKERS),
+        (3, 4, usize::MAX),
+        (4, 4, DIRECTORY_WORKERS),
+        (1, 6, usize::MAX),
+    ] {
+        taken(more);
+        contents.large.store(large, Ordering::Relaxed);
+        assert_eq!(contents.enough(&pool), enough);
+    }
+    for _ in 1..10 {
+        assert!(contents.step_in(&pool));
+    }
+    assert!(!contents.step_aside(&pool));
+    taken(50);
+    let left = (0..20).filter(|_| contents.step_aside(&pool)).count();
+    assert_eq!(left, 10 - DIRECTORY_WORKERS);
+    assert!(!contents.step_in(&pool));
+    // In a dry run they only look.
+    Arc::get_mut(&mut pool).unwrap().dry_run = true;
+    assert!(contents.step_in(&pool) && !contents.step_aside(&pool));
 }
 
 /// A worker takes only its share of a few slow entries. With all of them it
@@ -1622,12 +1661,12 @@ fn workers_share_even_a_few_slow_entries() {
     assert_eq!(outcomes.len(), 1 + 16 + 1);
 }
 
-/// Before a large file goes, others are asked to join in. That can take a
+/// Before a huge file goes, others are asked to join in. That can take a
 /// moment, and something else can take the file's place meanwhile.
 #[test]
-fn a_large_file_is_checked_again_after_asking_others_to_join() {
+fn a_huge_file_is_checked_again_after_asking_others_to_join() {
     let temp = crate::test_support::tempdir().unwrap();
-    for (name, size) in [("large", LARGE_FILE), ("small", 1)] {
+    for (name, size) in [("large", HUGE_FILE), ("small", 1)] {
         let file = File::create(temp.path().join(name)).unwrap();
         file.set_len(size).unwrap();
     }
@@ -1671,14 +1710,14 @@ fn a_large_file_is_checked_again_after_asking_others_to_join() {
     assert_eq!(fs::read(temp.path().join("large")).unwrap(), b"not copied");
 }
 
-/// If nobody can join in, the worker must not do their part before the large
+/// If nobody can join in, the worker must not do their part before the huge
 /// file that it has just checked.
 #[test]
-fn nothing_else_is_removed_between_checking_and_removing_a_large_file() {
+fn nothing_else_is_removed_between_checking_and_removing_a_huge_file() {
     let temp = crate::test_support::tempdir().unwrap();
     for i in 0..5 {
         let file = File::create(temp.path().join(format!("f{i}"))).unwrap();
-        file.set_len(LARGE_FILE).unwrap();
+        file.set_len(HUGE_FILE).unwrap();
     }
     // This queue is always full.
     let (pool, _queued, _sent) = pool_of(0, 4);
