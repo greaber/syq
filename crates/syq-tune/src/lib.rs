@@ -799,6 +799,7 @@ impl Policy {
                 tick: self.tick,
                 wall_clock: self.wall_clock,
                 empty_start: self.empty_start,
+                comparisons: self.comparisons,
                 first_files: self.first_files,
                 due: [self.tick + PROBE_EVERY; 2],
                 history: std::mem::take(&mut self.history),
@@ -823,7 +824,7 @@ impl Policy {
         };
     }
 
-    /// The active count stays for now, and this is what it delivers.
+    /// The active count is the settled one, and this is what it delivers.
     fn settle(&mut self, speed: history::Speed) {
         self.found = Some(Remembered {
             workers: self.active,
@@ -2444,7 +2445,7 @@ pub fn run_with_interval<S: WorkSource>(
                         trace.observe(&mut policy, rate, "first_files");
                         // This count stays, or the next trial has to beat it.
                         // After a failed trial, that is the count before.
-                        if policy.n == active || policy.probe_base() == Some(rate) {
+                        if policy.settled() == active {
                             first.rated(active, &score);
                             policy.settle(score.speed());
                         }
@@ -2476,19 +2477,16 @@ pub fn run_with_interval<S: WorkSource>(
                     continue;
                 };
                 let score = evidence::Score { rate, ..score };
-                if matches!(policy.state, State::Hold) && score.rate > 0.0 {
-                    // Storage that serves far less now needs an answer soon:
-                    // so many requests at once can make it slower still.
-                    let time = Duration::from_secs_f64(score.seconds);
-                    let slow = (sched.slow_reads())
-                        .is_some_and(|slow| first_files::slow_within(gate.now(), slow, time));
-                    if slow && next_search.is_some() && policy.became_slow(&observations.scored) {
-                        policy.search_again();
-                        first_files = Some(FirstFiles::new(gate.now(), delivered()));
-                        next_search = None;
-                        continue;
-                    }
-                    policy.settle(observations.scored);
+                // Storage that serves far less now needs an answer soon: so many
+                // requests at once can make it slower still.
+                let time = Duration::from_secs_f64(score.seconds);
+                let slow = (sched.slow_reads())
+                    .is_some_and(|slow| first_files::slow_within(gate.now(), slow, time));
+                if slow && next_search.is_some() && policy.became_slow(&observations.scored) {
+                    policy.search_again();
+                    first_files = Some(FirstFiles::new(gate.now(), delivered()));
+                    next_search = None;
+                    continue;
                 }
                 policy.defer_ssh_reduction(score.rate, sample, |workers, needed| {
                     score.seconds >= sample.as_secs_f64()
@@ -2507,6 +2505,9 @@ pub fn run_with_interval<S: WorkSource>(
                     congestion,
                     "sequential_evidence",
                 );
+                if policy.settled() == active && score.rate > 0.0 {
+                    policy.settle(observations.scored);
+                }
                 apply_now = accelerate && policy.n > active && gate.ready_through(policy.n);
                 if policy.n != active && crate::output::debug() {
                     if let Some(assessment) = policy.last_congestion_rejection() {

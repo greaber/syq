@@ -552,10 +552,17 @@ fn a_cancelled_trial_ends_the_search() {
 
 #[test]
 fn a_first_copy_soon_gives_up_workers_when_storage_serves_far_less() {
-    // During the first search and after it, with 256 requests on their way.
-    // Without a search right then, these take 570 and 165 seconds.
-    for (files, change, most) in [(4000, (700_000, 4), 220.), (16000, (2_500_000, 8), 110.)] {
+    // During the first search and after it, with 256 requests on their way,
+    // and after an ordinary trial raised the count from 64 to 96. Without a
+    // search right then, these take 570, 165 and 295 seconds.
+    for (files, read_us, read_slots, change, most) in [
+        (4000, 60_000, 0, (700_000, 4), 220.),
+        (16000, 60_000, 0, (2_500_000, 8), 110.),
+        (12000, 400_000, 80, (55_000_000, 12), 240.),
+    ] {
         let spec = Spec {
+            read_us,
+            read_slots,
             contention_pct: 60,
             change: Some(change),
             ..first_copy(files)

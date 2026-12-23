@@ -2292,6 +2292,7 @@ fn a_count_that_became_far_slower_in_a_copy_is_searched_again_and_dropped() {
     assert!(!policy.became_slow(&speed(1e5, 260.)));
     let slow = speed(0.9e6, 240.);
     assert!(policy.became_slow(&slow));
+    policy.comparisons = 2;
 
     // Storage that only paused is as fast as before.
     let mut paused = policy.clone();
@@ -2304,6 +2305,7 @@ fn a_count_that_became_far_slower_in_a_copy_is_searched_again_and_dropped() {
         assert_eq!(policy.check_remembered(1., slow), None);
         assert_eq!(policy.n, workers);
     }
+    assert_eq!(policy.comparisons, 2);
     // The usual count is no lower than this.
     let mut usual = Policy::new(START_LOCAL, 1, 256);
     usual.settle(speed(4e6, 1000.));

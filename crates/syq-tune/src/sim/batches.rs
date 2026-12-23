@@ -673,13 +673,11 @@ impl Transfer {
                 Event::Delivered(Side::Write, id) => self.write_file(gate, id),
             }
             // The first slow read wakes the driver too, once the scan is done.
-            if self.visible == self.spec.files
-                && std::mem::take(&mut self.unseen_slow_read)
-                && until != u64::MAX
-            {
+            if self.visible == self.spec.files && self.unseen_slow_read && until != u64::MAX {
                 break;
             }
         }
+        self.unseen_slow_read &= self.visible < self.spec.files;
         self.set_clock(gate);
     }
 
