@@ -254,6 +254,7 @@ class ParallelRunnerTests(unittest.TestCase):
         for case, setup_env in (
             ("unset", lambda root: None),
             ("other-path", lambda root: str(root / "target/debug/syq")),
+            ("unrelated-package-identity-dir", lambda root: str(root / "package-identity/unrelated/syq")),
             ("existing-package-identity", lambda root: self._write_executable(
                 root / "target/package-identity/debug/syq")),
         ):
@@ -282,6 +283,54 @@ class ParallelRunnerTests(unittest.TestCase):
         path.chmod(0o755)
         return str(path)
 
+    @staticmethod
+    def _pid_alive(pid):
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                               capture_output=True, text=True).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    def _wait_pids_dead(self, alive_pids, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while alive_pids and time.monotonic() < deadline:
+            for pid in list(alive_pids):
+                if not self._pid_alive(pid):
+                    alive_pids.discard(pid)
+            if alive_pids:
+                time.sleep(0.05)
+        self.assertEqual(alive_pids, set(), f"processes survived: {alive_pids}")
+
+    @staticmethod
+    def _runner_driver(root, jobs, grace=None):
+        grace_line = f"runner.SHUTDOWN_GRACE_SECONDS = {grace!r}\n" if grace is not None else ""
+        return (
+            "import importlib.util, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            f"spec = importlib.util.spec_from_file_location('runner', {str(SCRIPTS / 'run-tooling-tests.py')!r})\n"
+            "runner = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(runner)\n"
+            + grace_line
+            + f"root = Path({str(root)!r})\n"
+            f"sys.exit(runner.run_tests(runner.discover(root), root, jobs={jobs!r}))\n"
+        )
+
+    def _wait_for_pidfiles(self, proc, paths, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            values = []
+            for path in paths:
+                if path.exists():
+                    text = path.read_text().strip()
+                    if text:
+                        values.append(int(text))
+            if len(values) == len(paths):
+                return values
+            if proc.poll() is not None:
+                stdout, stderr = proc.communicate()
+                self.fail(f"runner exited early ({proc.returncode}): {stdout}{stderr}")
+            time.sleep(0.05)
+        self.fail(f"pidfiles did not appear within {timeout}s: {paths}")
+
     def test_parallel_forwards_signal_to_child_process_groups(self):
         with tempfile.TemporaryDirectory(prefix="syq-tooling-sig-") as temporary:
             root = Path(temporary)
@@ -292,63 +341,262 @@ class ParallelRunnerTests(unittest.TestCase):
                 "Path({pidfile!r}).write_text(str(child.pid))\n"
                 "child.wait()\n"
             )
-            first = root / "test-a.py"
-            second = root / "test-b.py"
-            third = root / "test-c.py"
-            first.write_text(sleeper.format(pidfile="a.pid"))
-            second.write_text(sleeper.format(pidfile="b.pid"))
-            third.write_text("from pathlib import Path; Path('third-ran').write_text('yes')\n")
-            driver = (
-                "import importlib.util, sys\n"
-                "from pathlib import Path\n"
-                f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
-                f"spec = importlib.util.spec_from_file_location('runner', {str(SCRIPTS / 'run-tooling-tests.py')!r})\n"
-                "runner = importlib.util.module_from_spec(spec)\n"
-                "spec.loader.exec_module(runner)\n"
-                f"root = Path({str(root)!r})\n"
-                "sys.exit(runner.run_tests(runner.discover(root), root, jobs=2))\n"
-            )
-            proc = subprocess.Popen([sys.executable, "-c", driver],
+            (root / "test-a.py").write_text(sleeper.format(pidfile="a.pid"))
+            (root / "test-b.py").write_text(sleeper.format(pidfile="b.pid"))
+            (root / "test-c.py").write_text("from pathlib import Path; Path('third-ran').write_text('yes')\n")
+            proc = subprocess.Popen([sys.executable, "-c", self._runner_driver(root, jobs=2)],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            pids = []
+            alive_pids = set()
             try:
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline:
-                    if (root / "a.pid").exists() and (root / "b.pid").exists():
-                        a_text = (root / "a.pid").read_text().strip()
-                        b_text = (root / "b.pid").read_text().strip()
-                        if a_text and b_text:
-                            pids = [int(a_text), int(b_text)]
-                            break
-                    if proc.poll() is not None:
-                        stdout, stderr = proc.communicate()
-                        self.fail(f"runner exited early ({proc.returncode}): {stdout}{stderr}")
-                    time.sleep(0.05)
-                self.assertEqual(len(pids), 2, "child processes did not start in time")
+                alive_pids.update(self._wait_for_pidfiles(proc, [root / "a.pid", root / "b.pid"]))
                 proc.send_signal(signal.SIGTERM)
                 stdout, stderr = proc.communicate(timeout=10)
                 self.assertEqual(proc.returncode, 128 + signal.SIGTERM, stdout + stderr)
                 self.assertFalse((root / "third-ran").exists())
-                for pid in pids:
-                    reap_deadline = time.monotonic() + 2
-                    state = ""
-                    while time.monotonic() < reap_deadline:
-                        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
-                                               capture_output=True, text=True).stdout.strip()
-                        if not state or state.startswith("Z"):
-                            break
-                        time.sleep(0.05)
-                    self.assertTrue(not state or state.startswith("Z"),
-                                    f"grandchild {pid} survived with state {state!r}")
+                self._wait_pids_dead(alive_pids)
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
-                for pid in pids:
+                for pid in list(alive_pids):
                     try:
                         os.kill(pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+
+    def test_parallel_escalates_sigkill_when_child_ignores_sigterm(self):
+        with tempfile.TemporaryDirectory(prefix="syq-tooling-sigkill-") as temporary:
+            root = Path(temporary)
+            stubborn = (
+                "from pathlib import Path\n"
+                "import os, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "Path({pidfile!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            )
+            (root / "test-a.py").write_text(stubborn.format(pidfile="a.pid"))
+            (root / "test-b.py").write_text(stubborn.format(pidfile="b.pid"))
+            (root / "test-c.py").write_text("from pathlib import Path; Path('third-ran').write_text('yes')\n")
+            proc = subprocess.Popen(
+                [sys.executable, "-c", self._runner_driver(root, jobs=2, grace=0.2)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            alive_pids = set()
+            try:
+                alive_pids.update(self._wait_for_pidfiles(proc, [root / "a.pid", root / "b.pid"]))
+                started = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=5)
+                self.assertLess(time.monotonic() - started, 5.0)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM, stdout + stderr)
+                self.assertFalse((root / "third-ran").exists())
+                self._wait_pids_dead(alive_pids)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for pid in list(alive_pids):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_grandchild_surviving_leader_exit_is_killed_in_group(self):
+        for jobs in (2, 1):
+            with self.subTest(jobs=jobs), tempfile.TemporaryDirectory(prefix="syq-tooling-orphan-") as temporary:
+                root = Path(temporary)
+                grandchild_code = (
+                    "import os, pathlib, signal, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "pathlib.Path('grandchild.pid').write_text(str(os.getpid())); "
+                    "time.sleep(30)"
+                )
+                leader = (
+                    "import signal, subprocess, sys, time\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                    f"subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
+                    "time.sleep(30)\n"
+                )
+                (root / "test-a.py").write_text(leader)
+                (root / "test-b.py").write_text("import time; time.sleep(30)\n")
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", self._runner_driver(root, jobs=jobs, grace=0.2)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                alive_pids = set()
+                try:
+                    alive_pids.update(self._wait_for_pidfiles(proc, [root / "grandchild.pid"]))
+                    started = time.monotonic()
+                    proc.send_signal(signal.SIGTERM)
+                    stdout, stderr = proc.communicate(timeout=5)
+                    self.assertLess(time.monotonic() - started, 5.0)
+                    self.assertEqual(proc.returncode, 128 + signal.SIGTERM, stdout + stderr)
+                    self._wait_pids_dead(alive_pids)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    for pid in list(alive_pids):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_serial_jobs_1_forwards_signal_and_bounds_inner_jobs(self):
+        with tempfile.TemporaryDirectory(prefix="syq-tooling-serial-sig-") as temporary:
+            root = Path(temporary)
+            (root / "test-a.py").write_text(
+                "from pathlib import Path\n"
+                "import subprocess\n"
+                "child = subprocess.Popen(['sleep', '30'])\n"
+                "Path('child.pid').write_text(str(child.pid))\n"
+                "child.wait()\n"
+            )
+            (root / "test-b.py").write_text("from pathlib import Path; Path('second-ran').write_text('yes')\n")
+            proc = subprocess.Popen(
+                [sys.executable, "-c", self._runner_driver(root, jobs=1, grace=0.2)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            alive_pids = set()
+            try:
+                alive_pids.update(self._wait_for_pidfiles(proc, [root / "child.pid"]))
+                proc.send_signal(signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM, stdout + stderr)
+                self.assertFalse((root / "second-ran").exists())
+                self._wait_pids_dead(alive_pids)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for pid in list(alive_pids):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+        # SYQ_TOOLING_INNER_JOBS: 1 for --jobs 1, bounded for parallel multi-test,
+        # unset for single-test parallel invocation.
+        with tempfile.TemporaryDirectory(prefix="syq-tooling-inner-") as temporary:
+            root = Path(temporary)
+            probe = (
+                "from pathlib import Path\n"
+                "import os\n"
+                "Path({out!r}).write_text(os.environ.get('SYQ_TOOLING_INNER_JOBS', 'UNSET'))\n"
+            )
+            t1 = root / "test-one.py"
+            t2 = root / "test-two.py"
+            t1.write_text(probe.format(out="one.txt"))
+            t2.write_text(probe.format(out="two.txt"))
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SYQ_TOOLING_INNER_JOBS", None)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(runner.run_tests([t1, t2], root, jobs=1), 0)
+                self.assertEqual((root / "one.txt").read_text(), "1")
+                self.assertEqual((root / "two.txt").read_text(), "1")
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(runner.run_tests([t1, t2], root, jobs=4), 0)
+                self.assertEqual((root / "one.txt").read_text(), "2")
+                self.assertEqual((root / "two.txt").read_text(), "2")
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(runner.run_tests([t1], root, jobs=4), 0)
+                self.assertEqual((root / "one.txt").read_text(), "UNSET")
+
+    def test_try_benchmark_parallel_discovery_skips_and_signal_cancellation(self):
+        bench_path = SCRIPTS.parent / "tests/tooling/test-try-benchmark.py"
+        with tempfile.TemporaryDirectory(prefix="syq-bench-parallel-") as temporary:
+            root = Path(temporary)
+            # 1) Dynamic discovery across multiple TestCase classes + skip reporting.
+            fixture = root / "fixture_discover.py"
+            fixture.write_text(
+                "import importlib.util, os, sys, unittest\n"
+                f"sys.path.insert(0, {str(SCRIPTS.parent / 'tests/tooling')!r})\n"
+                f"spec = importlib.util.spec_from_file_location('tb', {str(bench_path)!r})\n"
+                "tb = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(tb)\n"
+                "class FirstSuite(unittest.TestCase):\n"
+                "    def test_ok_one(self): pass\n"
+                "    @unittest.skip('expected skip')\n"
+                "    def test_skipped(self): self.fail('should skip')\n"
+                "class SecondSuite(unittest.TestCase):\n"
+                "    def test_ok_two(self): pass\n"
+                "if __name__ == '__main__':\n"
+                "    if os.environ.get('_SYQ_TRY_BENCHMARK_WORKER') == '1':\n"
+                "        sys.exit(tb.run_worker(sys.argv[1:], module=sys.modules[__name__]))\n"
+                "    sys.exit(tb.run_parallel(max_workers=2, module=sys.modules[__name__],\n"
+                "                             script_path=__file__, batch_size=1))\n"
+            )
+            result = subprocess.run([sys.executable, str(fixture)],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Ran 3 tests", result.stderr)
+            self.assertIn("OK (skipped=1)", result.stderr)
+
+            # 2) SIGINT and SIGTERM cancel queued batches and reap active workers.
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(signal=sig.name):
+                    markers = root / f"markers-{sig.name}"
+                    markers.mkdir()
+                    cancel_fixture = root / f"fixture_cancel_{sig.name}.py"
+                    cancel_fixture.write_text(
+                        "import importlib.util, os, pathlib, subprocess, sys, unittest\n"
+                        f"sys.path.insert(0, {str(SCRIPTS.parent / 'tests/tooling')!r})\n"
+                        f"spec = importlib.util.spec_from_file_location('tb', {str(bench_path)!r})\n"
+                        "tb = importlib.util.module_from_spec(spec)\n"
+                        "spec.loader.exec_module(tb)\n"
+                        f"MARKERS = pathlib.Path({str(markers)!r})\n"
+                        "class SlowSuite(unittest.TestCase):\n"
+                        "    def _hang(self, name):\n"
+                        "        child = subprocess.Popen(['sleep', '30'])\n"
+                        "        (MARKERS / f'{name}.pid').write_text(str(child.pid))\n"
+                        "        child.wait()\n"
+                        "    def test_1(self): self._hang('t1')\n"
+                        "    def test_2(self): self._hang('t2')\n"
+                        "    def test_3(self): self._hang('t3')\n"
+                        "    def test_4(self): self._hang('t4')\n"
+                        "    def test_5(self): self._hang('t5')\n"
+                        "    def test_6(self): self._hang('t6')\n"
+                        "if __name__ == '__main__':\n"
+                        "    if os.environ.get('_SYQ_TRY_BENCHMARK_WORKER') == '1':\n"
+                        "        sys.exit(tb.run_worker(sys.argv[1:], module=sys.modules[__name__]))\n"
+                        "    sys.exit(tb.run_parallel(max_workers=2, module=sys.modules[__name__],\n"
+                        "                             script_path=__file__, batch_size=1,\n"
+                        "                             grace_seconds=0.3))\n"
+                    )
+                    proc = subprocess.Popen([sys.executable, str(cancel_fixture)],
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    alive_pids = set()
+                    try:
+                        deadline = time.monotonic() + 10
+                        while time.monotonic() < deadline:
+                            pidfiles = sorted(markers.glob("*.pid"))
+                            pids = [int(p.read_text().strip()) for p in pidfiles if p.read_text().strip()]
+                            if len(pids) >= 2:
+                                alive_pids.update(pids)
+                                break
+                            if proc.poll() is not None:
+                                out, err = proc.communicate()
+                                self.fail(f"exited early ({proc.returncode}): {out}{err}")
+                            time.sleep(0.05)
+                        self.assertEqual(len(alive_pids), 2)
+                        proc.send_signal(sig)
+                        out, err = proc.communicate(timeout=5)
+                        self.assertEqual(proc.returncode, 128 + sig, out + err)
+                        # Queued batches (3..6) must never have launched.
+                        started_files = list(markers.glob("*.pid"))
+                        self.assertLessEqual(len(started_files), 2, started_files)
+                        self._wait_pids_dead(alive_pids)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                        for pid in list(alive_pids):
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
 
     def test_parallel_progress_and_launch_error_handling(self):
         with tempfile.TemporaryDirectory(prefix="syq-tooling-progress-") as temporary:

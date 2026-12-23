@@ -2,7 +2,6 @@
 """The provider order probe tells byte order from other orders and skipped keys."""
 from support import SCRIPTS
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import importlib.util
 
 import http.server
@@ -11,7 +10,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 import unittest
 import unicodedata
 import urllib.parse
@@ -250,50 +248,5 @@ class ProbeTests(unittest.TestCase):
             self.assertGreaterEqual(len(ends), 2, size)
 
 
-def run_parallel(verbosity=1):
-    names = unittest.defaultTestLoader.getTestCaseNames(ProbeTests)
-    workers = max(1, min(len(names), max(2, os.cpu_count() or 2)))
-    env = dict(os.environ, _SYQ_PROBE_WORKER="1")
-    started = time.monotonic()
-
-    def run_one(name):
-        cmd = [sys.executable, os.path.abspath(__file__), f"ProbeTests.{name}"]
-        if verbosity > 1:
-            cmd.insert(2, "-v")
-        return name, subprocess.run(cmd, env=env, capture_output=True, text=True)
-
-    failed = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(run_one, name) for name in names]
-        for future in as_completed(futures):
-            name, result = future.result()
-            if result.returncode != 0:
-                failed.append((name, result))
-                print("F", end="", file=sys.stderr, flush=True)
-            elif verbosity > 1:
-                print(f"{name} ... ok", file=sys.stderr, flush=True)
-            else:
-                print(".", end="", file=sys.stderr, flush=True)
-    if verbosity <= 1:
-        print(file=sys.stderr)
-    for name, result in failed:
-        print(f"\n--- {name} (exit {result.returncode}) ---", file=sys.stderr)
-        if result.stdout:
-            print(result.stdout, end="", file=sys.stderr)
-        if result.stderr:
-            print(result.stderr, end="", file=sys.stderr)
-    elapsed = time.monotonic() - started
-    print(f"----------------------------------------------------------------------\n"
-          f"Ran {len(names)} tests in {elapsed:.3f}s\n", file=sys.stderr)
-    if failed:
-        print(f"FAILED (failures={len(failed)})", file=sys.stderr)
-        return 1
-    print("OK", file=sys.stderr)
-    return 0
-
-
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    if os.environ.get("_SYQ_PROBE_WORKER") != "1" and all(a in ("-v", "--verbose") for a in args):
-        sys.exit(run_parallel(verbosity=2 if args else 1))
     unittest.main()

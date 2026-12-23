@@ -16,6 +16,8 @@ from tooling import ForwardSignals, ToolError, report_errors
 ROOT = Path(__file__).resolve().parent.parent
 INTERPRETERS = {".py": [sys.executable], ".sh": ["sh"], ".cjs": ["node", "--test"]}
 PROGRESS_INTERVAL = 20
+SHUTDOWN_GRACE_SECONDS = 5.0
+POST_KILL_WAIT_SECONDS = 2.0
 
 # Tests that must wait for another selected test to finish first.
 # ci.yml sets SYQ_RELEASE_TOOLS_SYQ to target/package-identity/debug/syq,
@@ -172,23 +174,150 @@ def missing_package_identity_syq(test, failed_names, env, root):
     except OSError:
         in_package_identity = False
     if not in_package_identity:
-        in_package_identity = "package-identity" in candidate.parts
+        in_package_identity = candidate.parts[-3:] == ("package-identity", "debug", "syq")
     if in_package_identity and not (candidate.is_file() and os.access(candidate, os.X_OK)):
         return (f"prerequisite test-cargo-package.py failed and "
                 f"SYQ_RELEASE_TOOLS_SYQ does not exist: {syq_path}")
     return None
 
 
-def signal_group(pid, signum):
+def signal_group(pgid, signum):
     try:
-        os.killpg(pid, signum)
+        os.killpg(pgid, signum)
+        return True
     except ProcessLookupError:
-        pass
+        return False
     except PermissionError:
         try:
-            os.kill(pid, signum)
+            os.kill(pgid, signum)
+            return True
         except ProcessLookupError:
-            pass
+            return False
+
+
+class _ProcessGroupSignals:
+    """Forward SIGINT/SIGTERM/SIGHUP to active child process groups with a
+    bounded grace period before escalating to SIGKILL, keeping each interrupted
+    group tracked until every process in that group has exited."""
+
+    _KILL = float("inf")
+
+    def __init__(self, grace_seconds=None):
+        self.grace_seconds = SHUTDOWN_GRACE_SECONDS if grace_seconds is None else grace_seconds
+        self.received = []
+        self.shutdown_deadline = None
+        self.escalated = False
+        self.post_kill_deadline = None
+        self.active_pgids = set()
+        self._signaled = {}
+        self._previous = {}
+
+    def __enter__(self):
+        self._previous = {sig: signal.getsignal(sig) for sig in ForwardSignals.SIGNALS}
+        for sig in ForwardSignals.SIGNALS:
+            signal.signal(sig, self._receive)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        for sig, handler in self._previous.items():
+            signal.signal(sig, handler)
+        return False
+
+    def _receive(self, signum, frame):
+        self.received.append(signum)
+        now = time.monotonic()
+        if self.shutdown_deadline is None:
+            self.shutdown_deadline = now + self.grace_seconds
+        if len(self.received) >= 2 and not self.escalated:
+            self.escalated = True
+            self.post_kill_deadline = now + POST_KILL_WAIT_SECONDS
+        self.notify_groups()
+
+    def register(self, pgid):
+        self.active_pgids.add(pgid)
+        if self.received:
+            self.notify_groups()
+
+    def mark_child_exited(self, pgid):
+        if not self.received:
+            self.active_pgids.discard(pgid)
+            self._signaled.pop(pgid, None)
+
+    def notify_groups(self):
+        count = len(self.received)
+        if not count:
+            return
+        if self.escalated:
+            for pgid in list(self.active_pgids):
+                if self._signaled.get(pgid, 0) < self._KILL:
+                    self._signaled[pgid] = self._KILL
+                    if not signal_group(pgid, signal.SIGKILL):
+                        self.active_pgids.discard(pgid)
+                        self._signaled.pop(pgid, None)
+            return
+        signum = self.received[0]
+        for pgid in list(self.active_pgids):
+            prev = self._signaled.get(pgid, 0)
+            if prev < count:
+                self._signaled[pgid] = max(prev, count)
+                if not signal_group(pgid, signum):
+                    self.active_pgids.discard(pgid)
+                    self._signaled.pop(pgid, None)
+
+    def poll_shutdown(self, running_pids):
+        if not self.received:
+            return
+        now = time.monotonic()
+        if not self.escalated and self.shutdown_deadline is not None and now >= self.shutdown_deadline:
+            self.escalated = True
+            self.post_kill_deadline = now + POST_KILL_WAIT_SECONDS
+            self.notify_groups()
+        for pgid in list(self.active_pgids):
+            if pgid not in running_pids and not signal_group(pgid, 0):
+                self.active_pgids.discard(pgid)
+                self._signaled.pop(pgid, None)
+
+    def kill_wait_expired(self, running_pids):
+        return (self.escalated and not running_pids
+                and self.post_kill_deadline is not None
+                and time.monotonic() >= self.post_kill_deadline)
+
+    def force_cleanup(self, running_children):
+        if not running_children and not self.active_pgids:
+            return
+        pgids = set(self.active_pgids) | {child.pid for child in running_children}
+        if self.escalated:
+            for pgid in list(pgids):
+                signal_group(pgid, signal.SIGKILL)
+            for child in running_children:
+                child.wait()
+            self.active_pgids.clear()
+            return
+        for pgid in list(pgids):
+            if not signal_group(pgid, signal.SIGTERM):
+                pgids.discard(pgid)
+        deadline = time.monotonic() + self.grace_seconds
+        remaining = list(running_children)
+        while remaining or pgids:
+            for child in remaining[:]:
+                if child.poll() is not None:
+                    remaining.remove(child)
+            pgids = {pgid for pgid in pgids if signal_group(pgid, 0)}
+            if not remaining and not pgids:
+                break
+            if time.monotonic() >= deadline:
+                for pgid in list(pgids):
+                    signal_group(pgid, signal.SIGKILL)
+                for child in remaining:
+                    child.wait()
+                kill_end = time.monotonic() + POST_KILL_WAIT_SECONDS
+                while pgids and time.monotonic() < kill_end:
+                    pgids = {pgid for pgid in pgids if signal_group(pgid, 0)}
+                    if pgids:
+                        time.sleep(0.05)
+                break
+            time.sleep(0.05)
+        self.active_pgids.clear()
 
 
 def print_summary(total, failures, skipped, started):
@@ -204,43 +333,67 @@ def print_summary(total, failures, skipped, started):
 
 
 def _run_serial(tests, root, env):
-    previous = {sig: signal.getsignal(sig) for sig in ForwardSignals.SIGNALS}
-    children = ForwardSignals()
     prerequisites = build_prerequisites(tests)
     waiting = list(tests)
     completed = set()
     failed_names = set()
     failures = []
     skipped = []
+    running = []
     started = time.monotonic()
-    try:
-        while waiting:
-            test = pop_ready(waiting, completed, prerequisites)
-            if test is None:
-                raise ToolError("cyclic test dependencies: " +
-                                ", ".join(item.name for item in waiting))
-            reason = missing_package_identity_syq(test, failed_names, env, root)
-            if reason is not None:
-                print(f"{test.name}: skipped ({reason})", flush=True)
-                skipped.append(test.name)
+    with _ProcessGroupSignals() as signals:
+        try:
+            while waiting and not signals.received:
+                test = pop_ready(waiting, completed, prerequisites)
+                if test is None:
+                    raise ToolError("cyclic test dependencies: " +
+                                    ", ".join(item.name for item in waiting))
+                reason = missing_package_identity_syq(test, failed_names, env, root)
+                if reason is not None:
+                    print(f"{test.name}: skipped ({reason})", flush=True)
+                    skipped.append(test.name)
+                    completed.add(test.name)
+                    continue
+                print(f"Running {test.name}", flush=True)
+                test_started = time.monotonic()
+                sys.stdout.flush()
+                try:
+                    child = subprocess.Popen(
+                        [*INTERPRETERS[test.suffix], str(test)],
+                        cwd=root,
+                        env=env,
+                        start_new_session=True,
+                    )
+                except OSError as error:
+                    print(f"{test.name}: {error}", file=sys.stderr, flush=True)
+                    status = 1
+                else:
+                    running.append(child)
+                    signals.register(child.pid)
+                    status = 0
+                    while running or (signals.received and signals.active_pgids):
+                        if running and running[0].poll() is not None:
+                            finished = running.pop(0)
+                            status = finished.returncode
+                            signals.mark_child_exited(finished.pid)
+                        running_pids = {proc.pid for proc in running}
+                        signals.poll_shutdown(running_pids)
+                        if signals.kill_wait_expired(running_pids):
+                            break
+                        if running or (signals.received and signals.active_pgids):
+                            time.sleep(0.05)
+                if signals.received:
+                    break
                 completed.add(test.name)
-                continue
-            print(f"Running {test.name}", flush=True)
-            test_started = time.monotonic()
-            try:
-                status, _ = children.run(*INTERPRETERS[test.suffix], str(test), cwd=root, env=env)
-            except OSError as error:
-                print(f"{test.name}: {error}", file=sys.stderr, flush=True)
-                status = 1
-            completed.add(test.name)
-            if status:
-                failures.append(test.name)
-                failed_names.add(test.name)
-            print(f"{test.name}: {'FAILED' if status else 'passed'} "
-                  f"({time.monotonic() - test_started:.2f}s)", flush=True)
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+                if status:
+                    failures.append(test.name)
+                    failed_names.add(test.name)
+                print(f"{test.name}: {'FAILED' if status else 'passed'} "
+                      f"({time.monotonic() - test_started:.2f}s)", flush=True)
+        finally:
+            signals.force_cleanup(running)
+    if signals.received:
+        raise SystemExit(128 + signals.received[0])
     print_summary(len(tests), failures, skipped, started)
     return int(bool(failures))
 
@@ -258,140 +411,125 @@ def _run_parallel(tests, root, env, jobs):
     failed_names = set()
     failures = []
     skipped = []
-    received = []
-    signaled = {}
-
-    def tell_children():
-        count = len(received)
-        if not count:
-            return
-        signum = received[count - 1]
-        for child, *_ in list(running):
-            if signaled.get(child.pid, 0) < count and child.poll() is None:
-                signaled[child.pid] = max(signaled.get(child.pid, 0), count)
-                signal_group(child.pid, signum)
-
-    def receive(signum, frame):
-        received.append(signum)
-        tell_children()
-
-    previous = {sig: signal.getsignal(sig) for sig in ForwardSignals.SIGNALS}
-    for sig in ForwardSignals.SIGNALS:
-        signal.signal(sig, receive)
 
     started = time.monotonic()
     next_report = started + PROGRESS_INTERVAL
     max_jobs = min(jobs, len(tests))
     print(f"Running {len(tests)} tooling tests with up to {max_jobs} parallel jobs", flush=True)
     launch_index = 0
-    try:
-        with tempfile.TemporaryDirectory(prefix="syq-tooling-logs-") as log_root:
-            log_dir = Path(log_root)
-            while running or (waiting and not received):
-                progressed = False
-                while waiting and len(running) < max_jobs and not received:
-                    test = pop_ready(waiting, completed, prerequisites)
-                    if test is None:
-                        if not running:
-                            raise ToolError("cyclic test dependencies: " +
-                                            ", ".join(item.name for item in waiting))
-                        break
-                    reason = missing_package_identity_syq(test, failed_names, env, root)
-                    if reason is not None:
-                        print(f"{test.name}: skipped ({reason})", flush=True)
-                        skipped.append(test.name)
+    with _ProcessGroupSignals() as signals:
+        try:
+            with tempfile.TemporaryDirectory(prefix="syq-tooling-logs-") as log_root:
+                log_dir = Path(log_root)
+                while running or (waiting and not signals.received) or (signals.received and signals.active_pgids):
+                    progressed = False
+                    while waiting and len(running) < max_jobs and not signals.received:
+                        test = pop_ready(waiting, completed, prerequisites)
+                        if test is None:
+                            if not running:
+                                raise ToolError("cyclic test dependencies: " +
+                                                ", ".join(item.name for item in waiting))
+                            break
+                        reason = missing_package_identity_syq(test, failed_names, env, root)
+                        if reason is not None:
+                            print(f"{test.name}: skipped ({reason})", flush=True)
+                            skipped.append(test.name)
+                            completed.add(test.name)
+                            progressed = True
+                            continue
+                        launch_index += 1
+                        log_path = log_dir / f"{launch_index:03d}-{test.name}.log"
+                        began = time.monotonic()
+                        try:
+                            with open(log_path, "wb") as log_file:
+                                # Each test runs in its own session so Ctrl-C reaches
+                                # it once via this runner and signal forwarding stops
+                                # the entire child process group.
+                                child = subprocess.Popen(
+                                    [*INTERPRETERS[test.suffix], str(test)],
+                                    cwd=root,
+                                    env=env,
+                                    stdout=log_file,
+                                    stderr=subprocess.STDOUT,
+                                    start_new_session=True,
+                                )
+                        except OSError as error:
+                            log_path.unlink(missing_ok=True)
+                            print(f"Running {test.name}", flush=True)
+                            print(f"{test.name}: {error}", file=sys.stderr, flush=True)
+                            print(f"{test.name}: FAILED ({time.monotonic() - began:.2f}s)", flush=True)
+                            failures.append(test.name)
+                            failed_names.add(test.name)
+                            completed.add(test.name)
+                            progressed = True
+                            continue
+                        running.append((child, test, log_path, began))
+                        signals.register(child.pid)
+                        progressed = True
+
+                    for entry in running[:]:
+                        child, test, log_path, began = entry
+                        status = child.poll()
+                        if status is None:
+                            continue
+                        running.remove(entry)
+                        signals.mark_child_exited(child.pid)
                         completed.add(test.name)
                         progressed = True
-                        continue
-                    launch_index += 1
-                    log_path = log_dir / f"{launch_index:03d}-{test.name}.log"
-                    began = time.monotonic()
-                    try:
-                        with open(log_path, "wb") as log_file:
-                            # Each test runs in its own session so Ctrl-C reaches
-                            # it once via this runner and signal forwarding stops
-                            # the entire child process group.
-                            child = subprocess.Popen(
-                                [*INTERPRETERS[test.suffix], str(test)],
-                                cwd=root,
-                                env=env,
-                                stdout=log_file,
-                                stderr=subprocess.STDOUT,
-                                start_new_session=True,
-                            )
-                    except OSError as error:
-                        log_path.unlink(missing_ok=True)
+                        if status:
+                            failures.append(test.name)
+                            failed_names.add(test.name)
                         print(f"Running {test.name}", flush=True)
-                        print(f"{test.name}: {error}", file=sys.stderr, flush=True)
-                        print(f"{test.name}: FAILED ({time.monotonic() - began:.2f}s)", flush=True)
-                        failures.append(test.name)
-                        failed_names.add(test.name)
-                        completed.add(test.name)
-                        progressed = True
-                        continue
-                    running.append((child, test, log_path, began))
-                    progressed = True
-                    if received:  # signal arrived while the child was starting
-                        tell_children()
+                        try:
+                            with open(log_path, encoding="utf-8", errors="replace") as log:
+                                shutil.copyfileobj(log, sys.stdout)
+                            if log_path.stat().st_size:
+                                with open(log_path, "rb") as raw:
+                                    raw.seek(-1, os.SEEK_END)
+                                    if raw.read(1) != b"\n":
+                                        print()
+                        finally:
+                            log_path.unlink(missing_ok=True)
+                        print(f"{test.name}: {'FAILED' if status else 'passed'} "
+                              f"({time.monotonic() - began:.2f}s)", flush=True)
+                        next_report = time.monotonic() + PROGRESS_INTERVAL
 
-                for entry in running[:]:
-                    child, test, log_path, began = entry
-                    status = child.poll()
-                    if status is None:
-                        continue
-                    running.remove(entry)
-                    signaled.pop(child.pid, None)
-                    completed.add(test.name)
-                    progressed = True
-                    if status:
-                        failures.append(test.name)
-                        failed_names.add(test.name)
-                    print(f"Running {test.name}", flush=True)
-                    try:
-                        with open(log_path, encoding="utf-8", errors="replace") as log:
-                            shutil.copyfileobj(log, sys.stdout)
-                        if log_path.stat().st_size:
-                            with open(log_path, "rb") as raw:
-                                raw.seek(-1, os.SEEK_END)
-                                if raw.read(1) != b"\n":
-                                    print()
-                    finally:
-                        log_path.unlink(missing_ok=True)
-                    print(f"{test.name}: {'FAILED' if status else 'passed'} "
-                          f"({time.monotonic() - began:.2f}s)", flush=True)
-                    next_report = time.monotonic() + PROGRESS_INTERVAL
+                    running_pids = {child.pid for child, *_ in running}
+                    signals.poll_shutdown(running_pids)
+                    if signals.kill_wait_expired(running_pids):
+                        break
 
-                now = time.monotonic()
-                if running and not received and now >= next_report:
-                    next_report = now + PROGRESS_INTERVAL
-                    active = ", ".join(
-                        f"{test.name} ({now - began:.0f}s)" for _, test, _, began in running
-                    )
-                    print(f"[{now - started:.0f}s] {len(completed)}/{len(tests)} done, "
-                          f"{len(running)} running: {active}; {len(waiting)} waiting",
-                          flush=True)
+                    now = time.monotonic()
+                    if running and not signals.received and now >= next_report:
+                        next_report = now + PROGRESS_INTERVAL
+                        active = ", ".join(
+                            f"{test.name} ({now - began:.0f}s)" for _, test, _, began in running
+                        )
+                        print(f"[{now - started:.0f}s] {len(completed)}/{len(tests)} done, "
+                              f"{len(running)} running: {active}; {len(waiting)} waiting",
+                              flush=True)
 
-                if not progressed and (running or (waiting and not received)):
-                    time.sleep(0.05)
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        if running:
-            for child, *_ in running:
-                signal_group(child.pid, signal.SIGTERM)
-            deadline = time.monotonic() + 5
-            for child, *_ in running:
-                remaining = max(0.0, deadline - time.monotonic())
-                try:
-                    child.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    signal_group(child.pid, signal.SIGKILL)
-                    child.wait()
+                    if not progressed and (
+                            running or (waiting and not signals.received)
+                            or (signals.received and signals.active_pgids)):
+                        time.sleep(0.05)
+        finally:
+            signals.force_cleanup([child for child, *_ in running])
 
-    if received:
-        raise SystemExit(128 + received[0])
+    if signals.received:
+        raise SystemExit(128 + signals.received[0])
     print_summary(len(tests), failures, skipped, started)
     return int(bool(failures))
+
+
+def inner_jobs_for(jobs, test_count):
+    """Bound nested parallelism inside child test scripts so running multiple
+    tooling scripts concurrently does not oversubscribe small CI runners."""
+    if jobs == 1:
+        return 1
+    if test_count <= 1:
+        return None
+    return max(1, min(4, jobs // 2))
 
 
 def run_tests(tests, root, jobs=None):
@@ -403,6 +541,16 @@ def run_tests(tests, root, jobs=None):
         jobs = default_jobs()
     if jobs < 1:
         raise ToolError(f"--jobs must be at least 1, not {jobs}")
+    inner = inner_jobs_for(jobs, len(tests))
+    if inner is not None:
+        existing = env.get("SYQ_TOOLING_INNER_JOBS")
+        try:
+            existing_int = int(existing) if existing is not None else None
+        except ValueError:
+            existing_int = None
+        if existing_int is not None and existing_int >= 1:
+            inner = min(inner, existing_int)
+        env["SYQ_TOOLING_INNER_JOBS"] = str(inner)
     if jobs == 1 or len(tests) <= 1:
         return _run_serial(tests, root, env)
     return _run_parallel(tests, root, env, jobs)
