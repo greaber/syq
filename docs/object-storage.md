@@ -52,6 +52,9 @@ Pass customer-provided encryption key headers
 need them too. See [S3 copies](tuning.md#s3-copies) for concurrency and part
 sizes.
 
+Syq sends all requests over HTTP/1.1, so a service that accepts only HTTP/2
+doesn't work.
+
 ## Other storage services
 
 Name any S3-compatible service with a prefix of your choosing, such as
@@ -120,8 +123,8 @@ If 8 requests in a row still fail, syq stops; rerun the command once the
 service is back. In an upload or a download, one object that the service can't
 store or read doesn't stop the others by itself, however many parts it has.
 
-On a crowded network, a few requests can get stuck at a small part of the
-others' speed. If the copy would end up waiting for one, syq sends it again. A
+A few requests can be much slower than the others, for example on a crowded
+network. If the copy would end up waiting for one, syq sends it again. A
 download goes on from about where it was. An upload starts its part over, or
 its file if that takes only one request, so a copy can send up to an eighth
 more data. The service counts it as another request, which some charge for,

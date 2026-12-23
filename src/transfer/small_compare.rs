@@ -1082,7 +1082,34 @@ impl Worker {
         )?;
         self.begin_stream(streams, states, 0, &mut destination)?;
         loop {
-            while source.len() < reads && reading < streams.len() {
+            loop {
+                if reading == streams.len() {
+                    let Some(compared_in) = take_back else { break };
+                    // A connection can have several files' worth of reads
+                    // outstanding. Near the end of a new download, let a
+                    // faster peer take the next file until we need it to
+                    // keep this connection busy across the recheck.
+                    if buffered > STREAM_READ_AHEAD_BYTES
+                        && states[reading - 1].new_file
+                        && self.opts.src_remote
+                        && !self.opts.dst_remote
+                        && self.sched.download_tail(self.gate.active())
+                    {
+                        break;
+                    }
+                    if self.sched.is_aborted()
+                        || !self.take_back_patch(batch, compared_in, streams, states, outcomes)
+                    {
+                        take_back = None;
+                        break;
+                    }
+                }
+                // With a synchronous reader, the recheck can be the
+                // only pending reply. Claim the following patch before
+                // handling it so that the recheck can start that patch.
+                if source.len() >= reads {
+                    break;
+                }
                 // The next patch's pieces are read ahead, before it begins.
                 // Once the copy is aborted, no further patch begins, and
                 // none is published with pieces left unread.
@@ -1148,15 +1175,6 @@ impl Worker {
                 })?;
                 source.push_back((StreamStep::Recheck(reading), std::time::Instant::now()));
                 reading += 1;
-                // The next patch is taken before the recheck's reply ends
-                // this one, so that it begins as this one ends.
-                if let (true, Some(compared_in)) = (reading == streams.len(), take_back) {
-                    if self.sched.is_aborted()
-                        || !self.take_back_patch(batch, compared_in, streams, states, outcomes)
-                    {
-                        take_back = None;
-                    }
-                }
             }
             let from_source = match (source.front(), destination.front()) {
                 (Some(_), Some(_)) if self.src.reply_ready() => true,
