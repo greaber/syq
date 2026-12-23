@@ -4155,7 +4155,8 @@ impl RestrictedAuthority {
             Request::TransportStats
             | Request::ReceiverUser
             | Request::Shutdown
-            | Request::WriteStreamFence => {}
+            | Request::WriteStreamFence
+            | Request::GaveUp(_) => {}
         }
         Ok(())
     }

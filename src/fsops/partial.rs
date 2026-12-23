@@ -1538,7 +1538,8 @@ impl FsOps {
                     }
                 } else {
                     let donor = input.metadata()?;
-                    super::basis_copy::seed_stage(input, &output, len, !self.sparse, || {
+                    let stop = Some(&self.stop.clone());
+                    super::basis_copy::seed_stage(input, &output, len, !self.sparse, stop, || {
                         // Preserve sparse extents and successful clones. Dense
                         // donors still reserve capacity before copying begins.
                         if donor.blocks().saturating_mul(512) >= donor.len() {
@@ -1637,6 +1638,7 @@ impl FsOps {
             let mut buffer = vec![0; block.min(len) as usize];
             'ranges: for &(start, end) in ranges {
                 for off in (start..end).step_by(block as usize) {
+                    self.stop.check()?;
                     let bytes = &mut buffer[..(len - off).min(block) as usize];
                     if reader.read_exact_at(bytes, off).is_err() {
                         // An absent trailing hash means the controller must transfer
@@ -3045,7 +3047,9 @@ impl FsOps {
         } else {
             HASH_READ_BYTES
         };
-        self.hash_reader(&mut ReadAt { file, pos: off }, block, len, limit)
+        let stop = self.stop.clone();
+        let mut reader = stop.reading(ReadAt { file, pos: off });
+        self.hash_reader(&mut reader, block, len, limit)
     }
 
     fn hash_window(
@@ -3533,9 +3537,13 @@ impl FsOps {
         path: &[u8],
         expected: &crate::hashing::ExpectedHashes,
     ) -> Result<()> {
+        self.stop.check()?;
         let target = self.destination_mutation_target(path)?;
         let file = target.root.open_regular_read(&target.relative)?;
-        Self::verify_expected_file(&file, expected)
+        let mut reader = self.stop.reading(file);
+        expected
+            .verify_reader(&mut reader)
+            .context("expected file digest mismatch")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3904,6 +3912,7 @@ impl FsOps {
         source: Option<&RegisteredPath>,
         check: &mut impl FnMut(&File, u64) -> Result<()>,
     ) -> Result<(u64, ContentDigest)> {
+        self.stop.check()?;
         let f = if source.is_some()
             || (self.destination_root.is_none() && !self.source_roots.is_empty())
         {
@@ -3921,7 +3930,11 @@ impl FsOps {
         check(&f, 0)?;
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
         let mut h = self.hash_policy.algorithm.hasher();
-        let size = crate::hashing::sequential_file_hash(&f, &mut h, 1 << 20, check)?;
+        let mut check = |file: &File, size| {
+            self.stop.check()?;
+            check(file, size)
+        };
+        let size = crate::hashing::sequential_file_hash(&f, &mut h, 1 << 20, &mut check)?;
         Ok((size, h.finalize()))
     }
 
@@ -4787,6 +4800,7 @@ impl FsOps {
             | Request::UdpListen { .. }
             | Request::ReadStream(_)
             | Request::WriteStreamFence
+            | Request::GaveUp(_)
             | Request::ShrinkReadStream { .. }
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }

@@ -547,6 +547,7 @@ fn completion_transport() -> (RemoteConn, std::os::unix::net::UnixStream) {
             platform: crate::identity::platform(),
             supports_confined_socket_nodes: false,
             ssh_worker_ticket: None,
+            number: None,
         })
         .unwrap();
     let session = crate::session_pool::PooledSession {
@@ -560,6 +561,7 @@ fn completion_transport() -> (RemoteConn, std::os::unix::net::UnixStream) {
         0,
         false,
         "completion test".into(),
+        &Default::default(),
     )
     .unwrap();
     assert!(matches!(

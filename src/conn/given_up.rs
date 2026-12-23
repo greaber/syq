@@ -1,0 +1,86 @@
+//! Worker connections to a receiver that were given up. What they were asked for
+//! and did not answer is done again over others, but the receiver may still have
+//! it, or be busy with it. So each of the others first names those that were
+//! given up (`Request::GaveUp`), and the receiver changes nothing more for them.
+
+use crate::proto::Request;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// The ones to one receiver, by the numbers it gave them.
+#[derive(Debug, Default)]
+pub(crate) struct GivenUp {
+    numbers: Mutex<Vec<u64>>,
+    count: AtomicUsize,
+}
+
+/// A connection to a receiver whose work others can take over.
+#[derive(Clone)]
+pub(crate) struct Replaced {
+    given_up: Arc<GivenUp>,
+    number: u64,
+}
+
+impl Replaced {
+    fn give_up(&self) {
+        let mut numbers = self.given_up.numbers.lock().unwrap();
+        if !numbers.contains(&self.number) {
+            numbers.push(self.number);
+            self.given_up.count.store(numbers.len(), Ordering::Release);
+        }
+    }
+}
+
+/// One connection's part in that.
+#[derive(Default)]
+pub(super) struct Membership {
+    given_up: Arc<GivenUp>,
+    /// How many of them were named over this connection.
+    named: usize,
+    /// This connection, if it goes to a receiver and is not the control.
+    itself: Option<Replaced>,
+    /// The one to the receiver that is of no use without this one.
+    partner: Option<Replaced>,
+}
+
+impl Membership {
+    pub(super) fn new(given_up: &Arc<GivenUp>) -> Self {
+        Self {
+            given_up: given_up.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn set_number(&mut self, number: Option<u64>) {
+        let given_up = &self.given_up;
+        self.itself = number.map(|number| Replaced {
+            given_up: given_up.clone(),
+            number,
+        });
+    }
+
+    pub(super) fn itself(&self) -> Option<Replaced> {
+        self.itself.clone()
+    }
+
+    pub(super) fn set_partner(&mut self, partner: Option<Replaced>) {
+        self.partner = partner;
+    }
+
+    /// This connection failed. Say so before anybody can take over its work.
+    pub(super) fn failed(&self) {
+        let both = self.itself.iter().chain(&self.partner);
+        both.for_each(Replaced::give_up);
+    }
+
+    /// What the receiver must hear over this connection before its next request.
+    pub(super) fn news(&mut self) -> Option<Request> {
+        if self.given_up.count.load(Ordering::Acquire) == self.named {
+            return None;
+        }
+        let numbers = self.given_up.numbers.lock().unwrap();
+        let news = numbers[self.named..].to_vec();
+        self.named = numbers.len();
+        Some(Request::GaveUp(news))
+    }
+}
