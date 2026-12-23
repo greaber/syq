@@ -127,41 +127,67 @@ impl SourceSelector {
     }
 }
 
-/// Resolve each of `selections` beneath `base`, in order, as source
-/// registration does. Each selection keeps its own failure, so registration
-/// reports the first one as it would have found it.
+/// The selections of a copy, to be resolved beneath one base as source
+/// registration does.
+pub(crate) struct SourceSelections<'a> {
+    base: &'a SourceRootBase,
+    selector: SourceSelector,
+    selections: &'a [SourceRootSelection],
+    paths: Vec<PathBuf>,
+}
+
+impl<'a> SourceSelections<'a> {
+    pub(crate) fn new(
+        base: &'a SourceRootBase,
+        outer_root: Option<&[u8]>,
+        symlink_policy: OperatorSymlinkPolicy,
+        selections: &'a [SourceRootSelection],
+    ) -> Result<Self> {
+        let paths = selections
+            .iter()
+            .map(|selection| {
+                if selection.path.is_empty() {
+                    bail!("source selectors may not be empty");
+                }
+                if selection.path.contains(&0) {
+                    bail!("source selector contains NUL");
+                }
+                Ok(resolve(&selection.path))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let needs_base = paths.iter().any(|path| !path.is_absolute());
+        Ok(Self {
+            base,
+            selector: SourceSelector::new(base, outer_root, symlink_policy, needs_base)?,
+            selections,
+            paths,
+        })
+    }
+
+    pub(crate) fn resolve(&self, index: usize) -> Result<PinnedPath> {
+        let (selection, path) = (&self.selections[index], &self.paths[index]);
+        self.selector.resolve(path, selection.follow_root, || {
+            if crate::output::debug() {
+                return format!("resolve source selection {}", path.display());
+            }
+            source_path_label(self.base.path.as_deref(), &selection.path, path)
+        })
+    }
+}
+
+/// Resolve each of `selections` beneath `base`, in order. Each keeps its own
+/// failure, so registration reports the first one as it would have found it.
+/// This stays on the calling thread, which may yet confine itself.
+#[cfg(target_os = "linux")]
 pub(crate) fn resolve_source_selections(
     base: &SourceRootBase,
     outer_root: Option<&[u8]>,
     symlink_policy: OperatorSymlinkPolicy,
     selections: &[SourceRootSelection],
 ) -> Result<Vec<Result<PinnedPath>>> {
-    let paths = selections
-        .iter()
-        .map(|selection| {
-            if selection.path.is_empty() {
-                bail!("source selectors may not be empty");
-            }
-            if selection.path.contains(&0) {
-                bail!("source selector contains NUL");
-            }
-            Ok(resolve(&selection.path))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let needs_base = paths.iter().any(|path| !path.is_absolute());
-    let selector = SourceSelector::new(base, outer_root, symlink_policy, needs_base)?;
-    Ok(selections
-        .iter()
-        .zip(paths)
-        .map(|(selection, path)| {
-            selector.resolve(&path, selection.follow_root, || {
-                if crate::output::debug() {
-                    return format!("resolve source selection {}", path.display());
-                }
-                source_path_label(base.path.as_deref(), &selection.path, &path)
-            })
-        })
-        .collect())
+    let selections = SourceSelections::new(base, outer_root, symlink_policy, selections)?;
+    let each = 0..selections.paths.len();
+    Ok(each.map(|index| selections.resolve(index)).collect())
 }
 
 /// One pinned selection, represented by the smallest directory that preserves

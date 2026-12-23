@@ -399,7 +399,13 @@ fn run() {
             if local_receiver && argv.len() > 3 {
                 fsops::snapshots::configure(&argv[3..])?;
             }
-            server::run(local_receiver)
+            let hello = match argv.get(2..4) {
+                Some([flag, hello]) if flag == "--hello" => {
+                    Some(conn::decoded_hello(&hello.to_string_lossy())?)
+                }
+                _ => None,
+            };
+            server::run(local_receiver, hello)
         };
         if let Err(e) = run() {
             if e.is::<server::ClientGone>() {

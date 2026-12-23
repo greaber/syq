@@ -1704,6 +1704,18 @@ fn existing_destination_tree(t: &Tmp, changed: bool) {
     }
 }
 
+/// A leaked directory stays; a helper's own cleanup may trail its exit.
+#[cfg(debug_assertions)]
+fn assert_nothing_left(temporary: &Path, context: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut left = private_temporary_leftovers(temporary);
+    while !left.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        left = private_temporary_leftovers(temporary);
+    }
+    assert!(left.is_empty(), "{context}: left {left:?}");
+}
+
 /// For an existing destination, the worker that connects during planning
 /// waits until planning queues a file to send, so an unchanged copy opens no
 /// worker connection. No copy leaves private temporary directories behind.
@@ -1732,15 +1744,7 @@ fn an_early_worker_connects_only_for_a_file_to_send() {
             .count();
         assert_eq!(started.exists(), changed, "{case}: {out:?}");
         assert_eq!(connected > 0, changed, "{case}: {out:?}");
-        // A leaked directory stays; a helper's own cleanup may trail its exit.
-        let leftovers = || private_temporary_leftovers(&temporary);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut left = leftovers();
-        while !left.is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            left = leftovers();
-        }
-        assert!(left.is_empty(), "{case}: left {left:?}: {out:?}");
+        assert_nothing_left(&temporary, &format!("{case}: {out:?}"));
     }
 }
 
@@ -1763,6 +1767,9 @@ fn an_early_worker_connects_before_planning_finishes() {
             .env("SYQ_TEST_QUICK_META_READY_FILE", &held)
             .env("SYQ_TEST_QUICK_META_CONTINUE_FILE", &release)
             .env("SYQ_TEST_WORKER_EVENTS", &events)
+            // Settle the route before planning, which a plan this small
+            // would otherwise start without.
+            .envs(tcp.then_some(("SYQ_TEST_REQUIRE_TCP", "1")))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1819,6 +1826,7 @@ fn a_worker_rejected_after_the_last_file_does_not_fail_the_copy() {
         .env("FAKE_RSH_LOG", t.path("rsh.log"))
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &started)
         .env("SYQ_TEST_FAIL_WORKER_AFTER_COPY", "reject")
         .run()
@@ -1860,6 +1868,7 @@ fn a_failed_copy_does_not_retry_a_worker_connection() {
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_FAIL_APPLY_ENOSPC", "z-full")
+        .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
         .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &started)
         .env("SYQ_TEST_FAIL_WORKER_AFTER_COPY", "fail")
         .run()
@@ -2495,7 +2504,9 @@ exec '{}' "$@"
 fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    write(&t.path("src"), b"tcp default");
+    // Too large for one worker on the control connection.
+    let contents = prng(64 << 10, 1616);
+    write(&t.path("src"), &contents);
     let remote = format!("127.0.0.1:{}", t.s("dst"));
 
     let dry = compat_command()
@@ -2541,7 +2552,7 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
         .expect("run syq over TCP through fake remote shell");
 
     assert_output_ok(&out);
-    assert_eq!(read(&t.path("dst")), b"tcp default");
+    assert_eq!(read(&t.path("dst")), contents);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("connections: auto: settled at 16 (path 16, peak 16)"),
@@ -2677,6 +2688,450 @@ fn delayed_upload(t: &Tmp, ssh: &Path) -> Command {
     command
 }
 
+/// One pull or push of `src` into `dst` with `delayed_upload_command`.
+#[cfg(debug_assertions)]
+fn small_plan_copy(t: &Tmp, ssh: &Path, pull: bool) -> Command {
+    let (src, dst) = if pull { ("fake:", "") } else { ("", "fake:") };
+    let mut command = delayed_upload_command(t, ssh);
+    command
+        .arg("--stats")
+        .arg(format!("{src}{}/", t.s("src")))
+        .arg(format!("{dst}{}/", t.s("dst")));
+    command
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_plan_is_copied_on_the_control_connection() {
+    // (pull, bytes per file, files, whether the control carries them)
+    for (pull, size, files, on_control) in [
+        (false, 32 << 10, 8, true),
+        (false, 33 << 10, 8, false),
+        (true, 64 << 10, 8, true),
+        (true, 65 << 10, 8, false),
+        (false, 100, 128, true),
+        (false, 100, 129, false),
+        (true, 100, 129, false),
+        (false, 100, 16, true),
+        (true, 100, 17, true),
+        (true, 100, 18, true),
+    ] {
+        // Into a new directory, beside other files, or over most of them.
+        for (existing, update) in [(false, false), (true, false), (true, true)] {
+            // More replacements keep several workers.
+            let on_control = on_control && (!update || files <= 17);
+            let context = format!(
+                "pull={pull} {files} files of {size}, existing={existing}, update={update}"
+            );
+            let t = Tmp::new();
+            let ssh = fake_ssh(&t);
+            for i in 0..files {
+                write(&t.path(&format!("src/d{}/f{i}", i % 3)), &prng(size, i));
+            }
+            if existing {
+                write(&t.path("dst/kept"), b"kept");
+            }
+            if update {
+                // One new file, and all others changed.
+                for i in 1..files {
+                    write(
+                        &t.path(&format!("dst/d{}/f{i}", i % 3)),
+                        &prng(size, i + 9999),
+                    );
+                    set_mtime(&t.path(&format!("dst/d{}/f{i}", i % 3)), 1);
+                }
+            }
+            let out = small_plan_copy(&t, &ssh, pull).run().unwrap();
+            assert_output_ok(&out);
+            for i in 0..files {
+                assert_eq!(
+                    read(&t.path(&format!("dst/d{}/f{i}", i % 3))),
+                    prng(size, i),
+                    "{context}"
+                );
+            }
+            let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+            let sessions = log.lines().filter(|line| line.contains("--server")).count();
+            assert_eq!(sessions == 1, on_control, "{context}: {log}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout)
+                    .contains("connections: none (small files sent on the control connection)"),
+                on_control,
+                "{context}: {out:?}"
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
+    for (pull, request) in [(false, "put-small-batch"), (true, "read-small-batch")] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/one"), b"one");
+        write(&t.path("src/two"), b"two");
+        let marker = t.path("dropped");
+        let out = small_plan_copy(&t, &ssh, pull)
+            .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
+            .env("SYQ_TEST_DROP_MARKER", &marker)
+            .run()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert!(marker.exists(), "pull={pull}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "pull={pull}: {out:?}");
+        assert!(
+            stderr.contains("copy on the control connection") && !stderr.contains("panicked"),
+            "pull={pull}: {stderr}"
+        );
+        assert_output_ok(&small_plan_copy(&t, &ssh, pull).run().unwrap());
+        assert_eq!(read(&t.path("dst/one")), b"one");
+        assert_eq!(read(&t.path("dst/two")), b"two");
+    }
+}
+
+/// Over TCP only what one new stream carries quickly goes that way. The
+/// workers that waited to connect end without doing so.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_plan_needs_no_tcp_workers() {
+    for pull in [false, true] {
+        for (size, on_control) in [(8 << 10, true), (9 << 10, false)] {
+            let t = Tmp::new();
+            let rsh = fake_rsh(&t);
+            for i in 0..4 {
+                write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
+            }
+            let (src, dst) = if pull {
+                ("127.0.0.1:", "")
+            } else {
+                ("", "127.0.0.1:")
+            };
+            let out = compat_command()
+                .arg("-e")
+                .arg(&rsh)
+                .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+                .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+                .args(["-a", "--stats", "--no-progress"])
+                .arg(format!("{src}{}/", t.s("src")))
+                .arg(format!("{dst}{}/", t.s("dst")))
+                .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                .env("XDG_CONFIG_HOME", t.path("config"))
+                .env("XDG_CACHE_HOME", t.path("cache"))
+                .env("SYQ_TEST_REQUIRE_TCP", "1")
+                // Workers wait for planning in proportion to this.
+                .env("SYQ_TEST_SSH_SETUP_MS", "90")
+                .env("SYQ_TEST_WORKER_EVENTS", t.path("events"))
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            for i in 0..4 {
+                assert_eq!(read(&t.path(&format!("dst/d{i}/file"))), prng(size, i));
+            }
+            let events = fs::read_to_string(t.path("events")).unwrap();
+            assert!(
+                !on_control || events.matches("connected ").count() == 1,
+                "pull={pull} {size}: {events}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout)
+                    .contains("connections: none (small files sent on the control connection)"),
+                on_control,
+                "pull={pull} {size}: {out:?}"
+            );
+        }
+    }
+}
+
+/// Where a firewall admits only SSH, no data address ever answers.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_copy_does_not_wait_for_a_data_route() {
+    for pull in [false, true] {
+        // The larger ones would use TCP if it can be reached.
+        for (size, waits) in [(0, false), (16 << 10, false), (17 << 10, true)] {
+            let t = Tmp::new();
+            let ssh = fake_ssh(&t);
+            let context = format!("pull={pull} size={size}");
+            for i in 0..2 {
+                write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
+            }
+            let temporary = t.runtime();
+            fs::create_dir(&temporary).unwrap();
+            let copy = |remote: &str| {
+                let (src, dst) = if pull { (remote, "") } else { ("", remote) };
+                let mut command = compat_command();
+                command
+                    .arg("-e")
+                    .arg(&ssh)
+                    .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+                    .args(["-a", "--stats", "--no-progress"])
+                    .arg(format!("{src}{}/", t.s("src")))
+                    .arg(format!("{dst}{}/", t.s("dst")))
+                    .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+                    .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+                    .env("FAKE_RSH_LOG", t.path("rsh.log"))
+                    .env("XDG_CONFIG_HOME", t.path("config"))
+                    .env("XDG_CACHE_HOME", t.path("cache"))
+                    .env("SYQ_TUNING_CACHE", "")
+                    .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
+                    .env("XDG_RUNTIME_DIR", &temporary)
+                    .env("TMPDIR", &temporary);
+                command
+            };
+            if size == 0 {
+                // Nothing to copy.
+                assert_output_ok(&copy("127.0.0.1:").arg("--syq-no-tcp").run().unwrap());
+            }
+            let (ready, proceed) = (t.path("probing"), t.path("answer"));
+            let mut child = copy("127.0.0.1:")
+                .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+                .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", &ready)
+                .env("SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE", &proceed)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            if waits {
+                wait_for_confinement_marker(&mut child, &ready, "the route probe");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(child.try_wait().unwrap().is_none(), "{context}");
+                release_confinement_barrier(&proceed);
+            }
+            let out = wait_for_child_output(child, std::time::Duration::from_secs(5));
+            assert_output_ok(&out);
+            // No notice of a route it did not need.
+            let stderr = stderr_of(&out);
+            assert!(!stderr.contains("syq: "), "{context}: {stderr}");
+            for i in 0..2 {
+                assert_eq!(
+                    read(&t.path(&format!("dst/d{i}/file"))),
+                    prng(size, i),
+                    "{context}"
+                );
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                stdout.contains("tcp retransmissions (loss signal):"),
+                waits,
+                "{context}: {stdout}"
+            );
+            if waits && !pull {
+                // A new tree over TCP starts them all, as if never delayed.
+                assert!(stdout.contains("settled at 16 "), "{context}: {stdout}");
+            }
+            assert_nothing_left(&temporary, &context);
+        }
+    }
+}
+
+/// A copy that would have used TCP says once that it could not.
+#[cfg(debug_assertions)]
+#[test]
+fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
+    for (size, reported) in [(100, 0), (40 << 10, 1)] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        write(&t.path("src/file"), &prng(size, 5));
+        let out = compat_command()
+            .arg("-e")
+            .arg(&rsh)
+            .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+            .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            .args(["-a", "--no-progress"])
+            .arg(format!("{}/", t.s("src")))
+            .arg(format!("setup.invalid:{}/", t.s("dst")))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("FAKE_SSH_CONNECTION", "192.0.2.1 40000 192.0.2.1 22")
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_eq!(read(&t.path("dst/file")), prng(size, 5));
+        // Where the test runs, the address may be refused before planning
+        // ends. Only the larger copy has to report it.
+        let reports = stderr_of(&out)
+            .matches("sending file data over SSH instead")
+            .count();
+        assert!(
+            reports == reported || (reported == 0 && reports <= 1),
+            "{size}: {out:?}"
+        );
+    }
+}
+
+/// `ssh -G` runs `Match exec` commands, which can take a while. A copy that
+/// needs no data route still waits for them, and then connects nowhere.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_without_a_data_route_leaves_no_lookup_behind() {
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    let script = fs::read_to_string(&ssh).unwrap();
+    let lookup = format!(
+        "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = -G ]; then\n        : > '{}'\n        /bin/sh -c 'sleep 1; : > \"$1\"' exec '{}'\n        exit 0\n    fi\ndone\n",
+        t.s("started"),
+        t.s("finished")
+    );
+    executable(&ssh, script.replacen("#!/bin/sh\n", &lookup, 1).as_bytes());
+    write(&t.path("src/file"), b"contents");
+    let temporary = t.runtime();
+    fs::create_dir(&temporary).unwrap();
+    // The copy ends only once the lookup runs.
+    let (planned, proceed) = (t.path("planned"), t.path("proceed"));
+    let mut child = compat_command()
+        .arg("-e")
+        .arg(&ssh)
+        .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
+        .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+        .args(["-a", "--no-progress"])
+        .arg(format!("{}/", t.s("src")))
+        .arg(format!("127.0.0.1:{}/", t.s("dst")))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_RUNTIME_DIR", &temporary)
+        .env("TMPDIR", &temporary)
+        .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &planned)
+        .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &proceed)
+        .env("SYQ_TEST_ROUTE_PROBE_READY_FILE", t.path("connecting"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &planned, "the planned copy");
+    wait_for("the lookup", std::time::Duration::from_secs(5), || {
+        t.path("started").exists()
+    });
+    release_confinement_barrier(&proceed);
+    let out = wait_for_child_output(child, std::time::Duration::from_secs(10));
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path("dst/file")), b"contents");
+    assert!(t.path("finished").exists(), "the lookup outlived the copy");
+    assert!(!t.path("connecting").exists(), "{out:?}");
+    assert_nothing_left(&temporary, "after the lookup");
+}
+
+/// Planning can start workers for a network filesystem before it is over.
+/// They have connections of their own, and one worker would be slow there.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_plan_keeps_its_workers_on_a_network_filesystem() {
+    // --existing does not look up the destination's filesystem.
+    for (pull, existing) in [(false, false), (true, false), (false, true), (true, true)] {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        for i in 0..4 {
+            write(&t.path(&format!("src/new-{}/f{i}", i % 3)), &prng(5000, i));
+        }
+        write(&t.path("dst/other"), b"kept");
+        if existing {
+            for i in 0..4 {
+                write(&t.path(&format!("dst/new-{}/f{i}", i % 3)), b"old");
+            }
+        }
+        let out = small_plan_copy(&t, &rsh, pull)
+            .args(existing.then_some("--existing"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("SYQ_TEST_NETWORK_FILESYSTEM", "1")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for i in 0..4 {
+            assert_eq!(
+                read(&t.path(&format!("dst/new-{}/f{i}", i % 3))),
+                prng(5000, i),
+                "pull={pull} existing={existing}"
+            );
+        }
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("connections: none"),
+            "pull={pull} existing={existing}: {out:?}"
+        );
+    }
+}
+
+/// The one worker of a small copy can meet a file that is small no longer.
+#[cfg(debug_assertions)]
+#[test]
+fn a_small_file_that_grows_large_is_copied_on_the_control_connection() {
+    for pull in [false, true] {
+        let t = Tmp::new();
+        let ssh = fake_ssh(&t);
+        write(&t.path("src/file"), b"small");
+        let (ready, proceed) = (t.path("ready"), t.path("continue"));
+        let mut child = small_plan_copy(&t, &ssh, pull)
+            .arg("--whole-file")
+            .env("SYQ_TEST_WORKER_CONNECT_READY_FILE", &ready)
+            .env("SYQ_TEST_WORKER_CONNECT_CONTINUE_FILE", &proceed)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "the planned copy");
+        let grown = prng(20 << 20, 77);
+        write(&t.path("src/file"), &grown);
+        release_confinement_barrier(&proceed);
+        let out = child.wait_with_output().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == grown, "pull={pull}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("connections: none"),
+            "pull={pull}: {out:?}"
+        );
+    }
+}
+
+/// An `authorized_keys` entry can run its own command in place of the one syq
+/// asks for, without the copy of the Hello in it, or admit only the command
+/// that `--syq-path` names.
+#[test]
+fn a_forced_server_command_is_answered_without_the_hello_in_its_arguments() {
+    for named in [false, true] {
+        let t = Tmp::new();
+        let ssh = t.path("forced/ssh");
+        executable(
+            &ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' --server\n",
+                t.s("ssh.log"),
+                env!("CARGO_BIN_EXE_syq")
+            )
+            .as_bytes(),
+        );
+        write(&t.path("src/file"), b"contents");
+        let mut command = compat_command();
+        command.arg("-e").arg(&ssh);
+        if named {
+            command.args(["--rsync-path", env!("CARGO_BIN_EXE_syq")]);
+        }
+        let mut child = command
+            .args(["--syq-no-tcp", "-a", "--no-progress"])
+            .arg(format!("{}/", t.s("src")))
+            .arg(format!("fake:{}/", t.s("dst")))
+            .env("XDG_CONFIG_HOME", t.path("config"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for(
+            "a copy through a forced command",
+            std::time::Duration::from_secs(20),
+            || child.try_wait().unwrap().is_some(),
+        );
+        assert_output_ok(&child.wait_with_output().unwrap());
+        assert_eq!(read(&t.path("dst/file")), b"contents");
+        let log = fs::read_to_string(t.path("ssh.log")).unwrap();
+        assert_eq!(log.contains("--server --hello "), !named, "{log}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn small_ssh_updates_share_the_login_but_keep_their_workers() {
@@ -2708,6 +3163,7 @@ fn small_ssh_updates_share_the_login_but_keep_their_workers() {
             .arg(format!("{src}{}/", t.s("src")))
             .arg(format!("{dst}{}/", t.s("dst")))
             .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
             .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
             .stdout(Stdio::piped())
@@ -2762,6 +3218,7 @@ fn short_ssh_updates_start_at_most_one_worker_per_file() {
             .arg(format!("{src}{}/", t.s("src")))
             .arg(format!("{dst}{}/", t.s("dst")))
             .env("SYQ_TEST_SSH_SETUP_MS", ms)
+            .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_FULL_SSH_CAPACITY", "1")
             .env("SYQ_TEST_SMALL_HASHED_READY_FILE", t.path("hashed"))
             .env("SYQ_TEST_SMALL_HASHED_CONTINUE_FILE", &release)
@@ -4391,6 +4848,8 @@ fn streaming_remote_scan_starts_after_transport_setup() {
                 },
             )
             .env("XDG_CONFIG_HOME", t.path("config"))
+            // A small plan needs no data route.
+            .env("SYQ_TEST_DISABLE_SMALL_COPY", "1")
             .env("SYQ_TEST_SETUP_EVENTS", &events)
             .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1");
         if require_tcp {
@@ -6496,6 +6955,75 @@ fn named_uploads_batch_directory_runs_in_an_empty_container() {
     }
 }
 
+/// The receiver holds a destination directory that the copy created, so
+/// however many sources are named, nothing asks for that directory again,
+/// and directories are created together as in one that was empty.
+#[cfg(debug_assertions)]
+#[test]
+fn named_uploads_into_a_new_directory_take_no_request_each() {
+    let files: Vec<_> = (0..90).map(|i| format!("file{i:02}")).collect();
+    let directories: Vec<_> = (0..70).map(|i| format!("dir{i:02}")).collect();
+    let both: Vec<_> = files.iter().chain(&directories).cloned().collect();
+    for (names, creations) in [(&files, ""), (&directories, "64\n6\n"), (&both, "64\n6\n")] {
+        let t = Tmp::new();
+        for name in names {
+            let inner = if name.starts_with("dir") { "/in" } else { "" };
+            write(&t.path(&format!("src/{name}{inner}")), name.as_bytes());
+        }
+        let logs = ["lookups", "requests"].map(|name| t.path(name));
+        for log in &logs {
+            fs::write(log, b"").unwrap();
+        }
+        let out = named_file_push(&t, names)
+            .env("SYQ_TEST_DIRECTORY_REQUESTS", &logs[1])
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let [lookups, requests] = logs.map(|log| fs::read_to_string(log).unwrap());
+        assert!(destination_lookup_count(&lookups) <= 5, "{lookups}");
+        assert_eq!(requests, creations);
+        for name in names {
+            let copied = t.path(&format!("dst/{name}"));
+            let copied = if copied.is_dir() {
+                copied.join("in")
+            } else {
+                copied
+            };
+            assert_eq!(read(&copied), name.as_bytes());
+        }
+    }
+}
+
+/// A directory the copy created stays its destination when another takes its
+/// name.
+#[cfg(debug_assertions)]
+#[test]
+fn a_new_destination_directory_stays_the_same_when_it_is_moved() {
+    let t = Tmp::new();
+    let names: Vec<_> = (0..5).map(|i| format!("file{i}")).collect();
+    for name in &names {
+        write(&t.path(&format!("src/{name}")), name.as_bytes());
+    }
+    fs::create_dir(t.path("outside")).unwrap();
+    let (ready, continuation) = (t.path("ready"), t.path("continue"));
+    let mut child = named_file_push(&t, &names)
+        .env("SYQ_TEST_DESTINATION_ANCHORED_FILE", &ready)
+        .env("SYQ_TEST_DESTINATION_ANCHOR_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "the new destination");
+    fs::rename(t.path("dst"), t.path("moved")).unwrap();
+    std::os::unix::fs::symlink(t.path("outside"), t.path("dst")).unwrap();
+    release_confinement_barrier(&continuation);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    for name in &names {
+        assert_eq!(read(&t.path(&format!("moved/{name}"))), name.as_bytes());
+    }
+    assert_eq!(fs::read_dir(t.path("outside")).unwrap().count(), 0);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn named_uploads_keep_empty_container_lookups_off_for_short_or_alternating_runs() {
@@ -7300,10 +7828,11 @@ fn empty_remote_directory_skips_redundant_destination_batch_lookup() {
             "{destination} {policy:?}: widest lookup {widest}\n{lookups}"
         );
         // Preflight stats the root once. A missing root is then created and
-        // identity-checked per batch; an empty one is re-read once for its
-        // metadata; a populated one takes the batch lookup plus leaf stats.
+        // read once, and held open from then on; an empty one is re-read once
+        // for its metadata; a populated one takes the batch lookup plus leaf
+        // stats.
         let expected = match destination {
-            "missing" => 3,
+            "missing" => 2,
             "empty" => 2,
             _ => 3,
         };

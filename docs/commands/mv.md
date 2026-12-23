@@ -36,7 +36,8 @@ whole copy succeeded: a failed file, a refused file, or an entry the copy
 left out, such as a named pipe without `--copy-metadata=specials`, keeps
 every source where it was, and the command fails. Fix the problem and run the
 same command again; files that already reached the destination are not copied
-again. `--dry-run` previews the copy and the source removal separately.
+again if their contents match, as described below.
+`--dry-run` previews the copy and the source removal separately.
 It can still [install syq on a server](../install.md#automatic-installation-on-ssh-servers).
 Interrupting `syq mv`, with Ctrl-C or a signal such as SIGTERM, stops the copy
 or removal it is running too; an interrupted copy removes nothing.
@@ -50,6 +51,9 @@ them, for example with `--copy-metadata=ownership,xattrs,acls,hardlinks`; see
 A destination file that already exists counts as copied only if its contents
 match. Use `--compare` to select a digest. A move refuses `size` and
 `metadata`, because different files can have the same size and timestamp.
+To compare a local file with an object that has
+[no stored hash](../integrity-checking.md#comparison), such as a large file
+that `syq cp` uploaded, syq downloads the object, which can incur charges.
 Between two places in S3, where the provider copies objects without syq
 reading them, the match has to come from what the provider stores: syq's own
 hash or a whole-object checksum. An equal ETag is not enough; without such a

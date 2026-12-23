@@ -277,6 +277,12 @@ impl Intercept for ControlLatency {
     ) -> std::result::Result<(), BoxError> {
         let response = context.response();
         let status = response.status().as_u16();
+        // Another machine on the way can answer with an error of its own.
+        if (200..300).contains(&status) || status == 404 {
+            if let Some(date) = response.headers().get("date") {
+                self.samples.observe_date(date);
+            }
+        }
         if let Some(ControlStart(start)) = cfg.load::<ControlStart>() {
             if (200..300).contains(&status) || status == 404 {
                 let signing = response
@@ -1052,6 +1058,23 @@ impl Object {
             ..Default::default()
         }
     }
+    /// The stored metadata, or what a copy gives an object without any.
+    pub fn metadata_or_plain(&self) -> Metadata {
+        self.metadata.clone().unwrap_or(Metadata {
+            kind: self.kind(),
+            mode: if self.kind() == ObjectKind::Dir {
+                0o777
+            } else {
+                0o666
+            },
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            mtime: self.mtime,
+            nsec: 0,
+            hash: None,
+            hash_algorithm: crate::hashing::HashAlgorithm::Blake3,
+        })
+    }
     pub fn kind(&self) -> ObjectKind {
         self.metadata.as_ref().map_or(
             if is_directory_marker(&self.key, self.size) {
@@ -1560,6 +1583,7 @@ pub(super) async fn list_sharing(
     prefix: &str,
     concurrency: usize,
     slots: &tokio::sync::Semaphore,
+    seen: Option<&super::seen::Seen>,
 ) -> Result<Listing> {
     list_limited(
         client,
@@ -1569,6 +1593,7 @@ pub(super) async fn list_sharing(
         concurrency,
         ListOptions {
             slots: Some(slots),
+            seen,
             ..Default::default()
         },
     )
@@ -1582,6 +1607,8 @@ pub(super) struct ListOptions<'a> {
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The first recursive page of this prefix, read ahead of its turn.
     pub first: Option<super::listing::engine::Page>,
+    /// Told of each listed object.
+    pub seen: Option<&'a super::seen::Seen>,
 }
 
 /// Delimiter requests a filtered listing may spend looking past a first page
@@ -1607,6 +1634,7 @@ pub(super) async fn list_limited(
         retain_times,
         slots,
         first,
+        seen,
     } = options;
     use super::listing::{
         self,
@@ -1716,7 +1744,12 @@ pub(super) async fn list_limited(
                         }
                         excluded += exclusion.count(&mut subtrees);
                     }
-                    None => objects.push(entry.key, entry.size, entry.last_modified),
+                    None => {
+                        if let Some(seen) = seen {
+                            seen.listed(&entry);
+                        }
+                        objects.push(entry.key, entry.size, entry.last_modified);
+                    }
                 }
                 Ok(())
             },

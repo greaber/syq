@@ -763,6 +763,56 @@ fn pinned_s3_copy_checks_decoded_delegated_keys() {
     assert!(error.contains("trailing /"), "{error}");
 }
 
+/// A receiver parses the command it approves before it confines itself, and
+/// `main` changes the environment after parsing. Threads that are left would
+/// escape the one and could read what the other changes.
+#[cfg(target_os = "linux")]
+#[test]
+fn parsing_many_sources_leaves_no_threads() {
+    use crate::process::CommandExt as _;
+    const CHILD: &str = "SYQ_TEST_PARSING_THREADS_CHILD";
+    const NAME: &str = "cli::tests::parsing_many_sources_leaves_no_threads";
+    // Other tests of this process may start some.
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .status_guarded()
+            .unwrap();
+        assert!(status.success(), "the parsing subprocess failed");
+        return;
+    }
+    let mut args: Vec<_> = (0..20_000)
+        .map(|index| format!("missing/{index}").into())
+        .collect();
+    args.push("--into=dst".into());
+    for probe in [
+        super::SourceProbe::AssumeFiles,
+        super::SourceProbe::Filesystem,
+    ] {
+        let parsed = super::parse_native_copy_with_env("cp", &args, probe, &|_| None).unwrap();
+        assert_eq!(parsed.native.locations.len(), 20_001);
+        assert!(!crate::fsops::metadata_pool_started_for_test());
+        // One that has been joined can be listed for a moment.
+        let left = || {
+            let tasks = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+            let names = tasks.flat_map(|task| std::fs::read(task.path().join("comm")));
+            names
+                .filter(|name| name.starts_with(b"syq-metadata"))
+                .count()
+        };
+        let since = std::time::Instant::now();
+        while left() > 0 {
+            assert!(
+                since.elapsed().as_secs() < 10,
+                "{} threads are left",
+                left()
+            );
+            std::thread::yield_now();
+        }
+    }
+}
+
 #[test]
 fn native_rm_lowers_remote_helper_selection() {
     let argv = ["--on=backup", "--syq-path=/opt/syq", "old"].map(std::ffi::OsString::from);

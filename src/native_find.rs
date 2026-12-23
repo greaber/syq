@@ -624,8 +624,7 @@ impl<W: Sink> Walk<'_, W> {
             );
         }
         let reading = Reading {
-            root: selection.root.clone(),
-            base: selection.relative.clone(),
+            bases: vec![(selection.root.clone(), selection.relative.clone())],
             ignore: self.ignore.clone(),
             report_ignored: false,
             link_targets: self.read_link_targets,
@@ -788,7 +787,9 @@ impl<W: Sink> Walk<'_, W> {
         pending: &mut Vec<Work>,
     ) -> Result<()> {
         let listed = reading.open(&directory).and_then(|file| {
-            let entries = reading.root.read_open_directory_entries(&file)?;
+            let entries = reading
+                .root(&directory)
+                .read_open_directory_entries(&file)?;
             Ok((file, entries))
         });
         let (file, mut entries) = match listed {

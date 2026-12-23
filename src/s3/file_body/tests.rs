@@ -85,6 +85,34 @@ async fn chunks_read_the_range_and_reuse_released_buffers() {
     assert_eq!(pool.idle().len(), 1);
 }
 
+/// The hash is that of the body's own range, and there is none before the
+/// body has handed over its last bytes.
+#[tokio::test]
+async fn a_body_sent_to_its_end_leaves_its_hash() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let data = patterned(4 * CHUNK + 300);
+    let opened = opened(temp.path(), &data);
+    let (offset, length) = (100, 2 * CHUNK + 7);
+    let expected = blake3::hash(&data[offset..][..length]).to_hex().to_string();
+    let hash = SentHash::default();
+    let mut body = body(&opened, offset as u64, length as u64, Some(hash.clone()));
+    for sent in [CHUNK, CHUNK, 7] {
+        assert_eq!(hash.get(), None);
+        assert_eq!(frame(&mut body).await.unwrap().unwrap().len(), sent);
+    }
+    assert_eq!(hash.get(), Some(expected.clone()));
+    // A rerun gets the same from the file, unless it is stopped.
+    let read = |go_on: fn() -> anyhow::Result<()>| {
+        let hash = opened.blake3(offset as u64, length as u64, go_on);
+        hash.map_err(|e| e.to_string())
+    };
+    assert_eq!(read(|| Ok(())), Ok(expected));
+    assert_eq!(read(|| anyhow::bail!("stopped")), Err("stopped".into()));
+    std::fs::write(temp.path().join("source"), b"short").unwrap();
+    let error = read(|| Ok(())).unwrap_err();
+    assert!(error.contains("source changed"), "{error}");
+}
+
 #[tokio::test]
 async fn an_empty_pool_allocates_and_keeps_at_most_its_cap() {
     let temp = crate::test_support::tempdir().unwrap();
@@ -120,7 +148,7 @@ async fn copies_of_the_body_start_from_the_beginning() {
     let temp = crate::test_support::tempdir().unwrap();
     let data = patterned(3 * CHUNK);
     let opened = opened(temp.path(), &data);
-    let mut body = body(&opened, CHUNK as u64, 2 * CHUNK as u64);
+    let mut body = body(&opened, CHUNK as u64, 2 * CHUNK as u64, None);
     let first = frame(&mut body).await.unwrap().unwrap();
     assert_eq!(first, data[CHUNK..2 * CHUNK]);
     let mut copy = body.try_clone().expect("the body can be sent again");
@@ -264,6 +292,7 @@ async fn the_sdk_sends_the_body_that_matches_its_request_checksum() {
             &opened,
             0,
             data.len() as u64,
+            None,
         )))
         .content_length(data.len() as i64)
         .checksum_sha256(&checksum)
@@ -357,7 +386,7 @@ async fn sdk_upload(
             .bucket("bucket")
             .key("object")
             .body(aws_sdk_s3::primitives::ByteStream::new(body(
-                &opened, 0, length,
+                &opened, 0, length, None,
             )))
             .content_length(length as i64)
             .customize()
@@ -487,6 +516,26 @@ fn held_contents_shorter_than_a_chunk_do_not_use_the_pool() {
     );
 }
 
+/// A copy that has ended waits for one read of each part at most, however
+/// large the parts are.
+#[test]
+fn hashing_asks_before_each_read_whether_to_go_on() {
+    use std::cell::Cell;
+    let temp = crate::test_support::tempdir().unwrap();
+    // The third read would find the end of the file and report that instead.
+    let opened = opened(temp.path(), &patterned(2 * CHUNK));
+    let (asked, read) = (Cell::new(0), Cell::new(0));
+    let go_on = || {
+        asked.set(asked.get() + 1);
+        anyhow::ensure!(asked.get() < 3, "stopped");
+        Ok(())
+    };
+    let each = |bytes: &[u8]| read.set(read.get() + bytes.len());
+    let error = opened.scan(0, 4 * CHUNK as u64, go_on, each).unwrap_err();
+    assert_eq!(error.to_string(), "stopped");
+    assert_eq!(read.get(), 2 * CHUNK);
+}
+
 /// Content-MD5 reads the range through the opened file and fails once the
 /// source no longer matches what was selected.
 #[test]
@@ -497,7 +546,9 @@ fn content_md5_reads_the_opened_range_and_checks_the_source() {
     let opened = opened(temp.path(), &data);
     let range = CHUNK + 3..data.len();
     assert_eq!(
-        opened.md5(range.start as u64, range.len() as u64).unwrap(),
+        opened
+            .md5(range.start as u64, range.len() as u64, || Ok(()))
+            .unwrap(),
         crate::s3::checksum::Algorithm::Md5
             .digest(&data[range.clone()])
             .unwrap()
@@ -509,7 +560,7 @@ fn content_md5_reads_the_opened_range_and_checks_the_source() {
         .write_all_at(b"changed", 0)
         .unwrap();
     let error = opened
-        .md5(range.start as u64, range.len() as u64)
+        .md5(range.start as u64, range.len() as u64, || Ok(()))
         .unwrap_err();
     assert!(error.is::<crate::s3::local::SourceChanged>(), "{error:#}");
 }

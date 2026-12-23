@@ -29,7 +29,7 @@ use std::{
     task::{Context, Poll},
 };
 
-const CHUNK: usize = 1024 * 1024;
+pub(super) const CHUNK: usize = 1024 * 1024;
 
 /// Idle buffers kept for reuse: two per request at the default ceiling of 256
 /// requests in flight. Idle buffers were all in use at once at some point,
@@ -139,20 +139,76 @@ impl Opened {
             _retained: retained,
         })
     }
-    /// The Content-MD5 of `length` bytes from `offset`, failing if the source
-    /// no longer matches what was selected once they are read.
-    pub fn md5(&self, offset: u64, length: u64) -> anyhow::Result<String> {
-        let mut hash = super::checksum::Algorithm::Md5.hasher().unwrap();
+    /// Pass `length` bytes from `offset` to `each`. `go_on` can end this before
+    /// each read with an error.
+    fn scan(
+        &self,
+        offset: u64,
+        length: u64,
+        go_on: impl Fn() -> anyhow::Result<()>,
+        mut each: impl FnMut(&[u8]),
+    ) -> anyhow::Result<()> {
         let mut buffer = scratch();
         let mut done = 0;
         while done < length {
+            go_on()?;
             let n = buffer.len().min((length - done) as usize);
-            self.file.read_exact_at(&mut buffer[..n], offset + done)?;
-            hash.update(&buffer[..n]);
+            self.file
+                .read_exact_at(&mut buffer[..n], offset + done)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::UnexpectedEof => self.source.changed(),
+                    _ => e.into(),
+                })?;
+            each(&buffer[..n]);
             done += n as u64;
         }
+        Ok(())
+    }
+    /// Read a range into memory, where the body that sends it then finds it.
+    /// Any failure is left for that body to report, which reads it again.
+    pub fn read_ahead(&self, offset: u64, length: u64, go_on: impl Fn() -> anyhow::Result<()>) {
+        let _ = self.scan(offset, length, go_on, |_| ());
+    }
+    /// The Content-MD5 of `length` bytes from `offset`.
+    pub fn md5(
+        &self,
+        offset: u64,
+        length: u64,
+        go_on: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<String> {
+        let mut hash = super::checksum::Algorithm::Md5.hasher().unwrap();
+        self.scan(offset, length, go_on, |bytes| hash.update(bytes))?;
         self.source.check(&self.file)?;
         Ok(hash.finish())
+    }
+    /// The hash that a body of `length` bytes from `offset` would leave in its
+    /// [`SentHash`].
+    pub fn blake3(
+        &self,
+        offset: u64,
+        length: u64,
+        go_on: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<String> {
+        let mut hash = blake3::Hasher::new();
+        self.scan(offset, length, go_on, |bytes| {
+            hash.update(bytes);
+        })?;
+        self.source.check(&self.file)?;
+        Ok(hash.finalize().to_hex().to_string())
+    }
+}
+
+/// The BLAKE3 hash of what a body has sent, once it handed over its last
+/// bytes. Each request needs its own: the read of an earlier one may go on
+/// after it has failed.
+#[derive(Clone, Default)]
+pub(super) struct SentHash(Arc<Mutex<Option<blake3::Hash>>>);
+impl SentHash {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<blake3::Hash>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn get(&self) -> Option<String> {
+        self.slot().map(|hash| hash.to_hex().to_string())
     }
 }
 
@@ -161,11 +217,17 @@ impl Opened {
 /// rather than finish once the source no longer matches what was selected: a
 /// short read, or a changed size or timestamp when the last chunk has been
 /// read. That failure is marked [`super::retry::Permanent`], so the upload is
-/// not retried.
-pub(super) fn body(opened: &Arc<Opened>, offset: u64, length: u64) -> SdkBody {
+/// not retried. A copy that is sent to its end leaves its hash in `hash`.
+pub(super) fn body(
+    opened: &Arc<Opened>,
+    offset: u64,
+    length: u64,
+    hash: Option<SentHash>,
+) -> SdkBody {
     let opened = opened.clone();
     SdkBody::retryable(move || {
-        SdkBody::from_body_1_x(Chunks::new(opened.clone(), offset, length, &POOL))
+        let chunks = Chunks::new(opened.clone(), offset, length, &POOL);
+        SdkBody::from_body_1_x(chunks.hashed(hash.clone()))
     })
 }
 
@@ -308,7 +370,12 @@ impl http_body::Body for HeldBody {
     }
 }
 
-type Read = tokio::task::JoinHandle<std::io::Result<Buffer>>;
+/// Hashes a body's chunks in order, on the threads that read them.
+struct Hashing {
+    state: Box<blake3::Hasher>,
+    result: SentHash,
+}
+type Read = tokio::task::JoinHandle<std::io::Result<(Buffer, Option<Hashing>)>>;
 
 struct Chunks {
     opened: Arc<Opened>,
@@ -317,6 +384,8 @@ struct Chunks {
     /// Bodies shorter than a chunk use one buffer of their own size.
     pool: Option<&'static Pool>,
     pending: Option<Read>,
+    /// With the read in `pending` while there is one.
+    hashing: Option<Hashing>,
 }
 impl Chunks {
     fn new(opened: Arc<Opened>, offset: u64, length: u64, pool: &'static Pool) -> Self {
@@ -326,12 +395,22 @@ impl Chunks {
             end: offset + length,
             pool: (length >= CHUNK as u64).then_some(pool),
             pending: None,
+            hashing: None,
         }
     }
-    fn read(&self) -> Read {
+    /// Leave the hash of all chunks in `result`.
+    fn hashed(mut self, result: Option<SentHash>) -> Self {
+        self.hashing = result.map(|result| Hashing {
+            state: Box::default(),
+            result,
+        });
+        self
+    }
+    fn read(&mut self) -> Read {
         let n = (self.end - self.offset).min(CHUNK as u64) as usize;
         let (opened, offset, pool) = (self.opened.clone(), self.offset, self.pool);
         let last = offset + n as u64 == self.end;
+        let mut hashing = self.hashing.take();
         tokio::task::spawn_blocking(move || {
             let mut buffer = match pool {
                 Some(pool) => pool.take(),
@@ -358,7 +437,10 @@ impl Chunks {
             })?;
             read?;
             buffer.len = n;
-            Ok(buffer)
+            if let Some(hashing) = &mut hashing {
+                hashing.state.update(buffer.as_ref());
+            }
+            Ok((buffer, hashing))
         })
     }
 }
@@ -388,13 +470,18 @@ impl http_body::Body for Chunks {
             return Poll::Ready(None);
         }
         if self.pending.is_none() {
-            self.pending = Some(self.read());
+            let read = self.read();
+            self.pending = Some(read);
         }
         let read = self.pending.as_mut().expect("read started");
         let result = std::task::ready!(Pin::new(read).poll(cx));
         self.pending = None;
-        let buffer = result?.map_err(ReadFailure)?;
+        let (buffer, hashing) = result?.map_err(ReadFailure)?;
+        self.hashing = hashing;
         self.offset += buffer.len as u64;
+        if let Some(hashing) = self.hashing.as_ref().filter(|_| self.is_end_stream()) {
+            *hashing.result.slot() = Some(hashing.state.finalize());
+        }
         Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_owner(buffer)))))
     }
     fn is_end_stream(&self) -> bool {

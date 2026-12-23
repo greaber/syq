@@ -288,7 +288,7 @@ fn request(before: u64, bytes: u64, piece: Piece, level: Pace, allowance: u64) -
     }
 }
 
-fn page_size() -> u64 {
+pub(crate) fn page_size() -> u64 {
     static PAGE: OnceLock<u64> = OnceLock::new();
     *PAGE.get_or_init(|| {
         // SAFETY: this reads a process-independent system parameter.
@@ -532,6 +532,44 @@ fn optional(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// Whether [`write_out`] and [`check_written`] work and know of all writes to
+/// the file. On overlayfs those reach a file of another filesystem, and NFS
+/// reports the failure of one write to the next. A sandbox can refuse both.
+pub(crate) fn on_local_disk(file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let disk = file
+        .metadata()
+        .is_ok_and(|m| Target::on_file(file, m.dev()) == Some(Target::Disk));
+    // Called without a file, this shows a refusal and takes no error that
+    // Linux may have to report about this one.
+    // SAFETY: the call has no memory to touch.
+    let refused = || {
+        unsafe { libc::sync_file_range(-1, 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE) };
+        io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+    };
+    disk && !refused()
+}
+
+/// Write part of a file to the disk and wait for that part.
+pub(crate) fn write_out(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let flags = libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    sync_range(file, offset, len, flags)
+}
+
+/// Any error that Linux has met while writing the file to the disk by itself
+/// and not reported yet. It reports one to whoever waits for any part.
+pub(crate) fn check_written(file: &File) -> io::Result<()> {
+    sync_range(file, 0, 1, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
+}
+
+fn sync_range(file: &File, offset: u64, len: u64, flags: libc::c_uint) -> io::Result<()> {
+    // SAFETY: the file stays open for the whole call.
+    match unsafe { libc::sync_file_range(file.as_raw_fd(), offset as _, len as _, flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn release_pages(file: &File, offset: u64, len: u64) {
     // SAFETY: the descriptor stays open. Use this only on our own
     // unpublished stages. The kernel can ignore this advice.
@@ -550,6 +588,20 @@ mod tests {
     use super::*;
     use std::io::{Seek, Write};
     use std::os::fd::OwnedFd;
+
+    #[test]
+    fn a_range_is_written_out_and_checked_only_where_that_is_possible() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[1; 10_000]).unwrap();
+        write_out(&file, 0, 10_000).unwrap();
+        write_out(&file, 4096, 1).unwrap();
+        check_written(&file).unwrap();
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let pipe = File::from(OwnedFd::from(writer));
+        write_out(&pipe, 0, 1).unwrap_err();
+        check_written(&pipe).unwrap_err();
+        assert!(!on_local_disk(&pipe));
+    }
 
     #[test]
     fn only_measured_linux_file_systems_are_paced() {
