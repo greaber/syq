@@ -3747,7 +3747,13 @@ impl FsOps {
         // (`create_inplace_output`), which is published as any stage is.
         let in_place = inplace && held.relative == target.relative;
         // What is known of its length outlives an attempt that fails.
-        let _length = self.guarded_length(&held.file, held.opened.as_ref())?;
+        let length = self.guarded_length(&held.file, held.opened.as_ref())?;
+        if let Some(length) = &length {
+            // A write of the file's end that was sent again can still be at
+            // work, between emptying that end and filling it. Wait for it. No
+            // other begins: the file is not held any more (`write_held_range`).
+            drop(length.alone());
+        }
         let kept = (
             held.file.try_clone()?,
             held.opened.clone(),

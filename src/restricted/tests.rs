@@ -17037,3 +17037,65 @@ fn an_unfinished_file_is_not_updated_in_place_by_its_name() {
     assert_eq!(fs::read(&path).unwrap(), b"new!");
     assert_ne!(fs::metadata(&path).unwrap().ino(), before);
 }
+
+/// A file is not published while its end is being written. The write may be one
+/// sent again after its reply was lost, and has emptied the end by then.
+#[test]
+fn a_file_is_published_only_after_a_write_of_its_end() {
+    const UNIT: usize = proto::MIN_HASH_BLOCK_BYTES as usize;
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let path = target.join("file");
+    fs::write(&path, b"old").unwrap();
+    let mut authority = test_authority(&root, DeletionPolicy::Forbid, 1 << 20);
+    set_hash_block(&mut authority, UNIT as u64);
+    let mut ops = authority.test_ops();
+    let mut run = |mut request: Request| {
+        let settlement = authority.authorize(&mut request, false).unwrap();
+        let response = ops.handle(&request);
+        authority.settle(settlement, &response);
+        assert!(
+            !matches!(
+                response,
+                proto::Response::Err(_) | proto::Response::EndpointError(_)
+            ),
+            "{response:?}"
+        );
+    };
+    let new = vec![1; UNIT + 100];
+    run(Request::StageBasis {
+        path: path_bytes(&path),
+        copy_id: [1; 16],
+        len: new.len() as u64,
+        block: UNIT as u64,
+        allow_final: false,
+        attempt: 0,
+    });
+    run(Request::WriteRange {
+        path: path_bytes(&path),
+        inplace: false,
+        copy_id: [1; 16],
+        attempt: 0,
+        off: 0,
+        hash: crate::fsops::content_digest(&new),
+        data: new.clone().into(),
+    });
+    let stage = fs::read_dir(&target)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|found| *found != path)
+        .unwrap();
+    let stage = fs::File::open(stage).unwrap();
+    let length = crate::write_gate::length_of(&stage, None).unwrap();
+    let writing = length.alone();
+    std::thread::scope(|scope| {
+        let publishing = scope.spawn(|| run(finalize_request(&path, proto::TargetCondition::Any)));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        drop(writing);
+        publishing.join().unwrap();
+    });
+    assert!(fs::read(&path).unwrap() == new);
+}
