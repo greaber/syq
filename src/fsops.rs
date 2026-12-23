@@ -2599,6 +2599,7 @@ impl FsOps {
             let relative = target.map_or(&[][..], |target| target.relative_path.as_slice());
             lookups.record_empty(root, relative, &directory);
         }
+        let profile = fs_caps::profile(&directory);
         Ok(DestinationFilesystemInfo {
             filesystem: filesystem_hint(&directory),
             device: metadata.dev(),
@@ -2606,7 +2607,9 @@ impl FsOps {
             available_inodes,
             empty,
             network: on_network_file_system(&directory, metadata.dev()),
-            link_counts_trusted: fs_caps::profile(&directory).link_counts_trusted,
+            link_counts_trusted: profile.link_counts_trusted,
+            // FAT has no hard links.
+            inode_numbers_trusted: profile.link_counts_trusted && profile.hard_links,
         })
     }
 

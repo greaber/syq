@@ -1,7 +1,10 @@
 mod region;
 mod transport;
 
-use super::{Header, Options};
+use super::{
+    listing::engine::{split::Expected, Store},
+    Header, Options,
+};
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
     config::{retry::RetryConfig, timeout::TimeoutConfig, Region, RequestChecksumCalculation},
@@ -1526,6 +1529,17 @@ impl ListingObjects {
             Self::Timed(objects) => objects.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
+    /// Where these objects are, once sorted.
+    fn places(&self, store: &impl Store, prefix: &str) -> Option<Expected> {
+        let count = match self {
+            Self::Plain(objects) => objects.len(),
+            Self::Timed(objects) => objects.len(),
+        };
+        Expected::new(store, prefix, count, |at| match self {
+            Self::Plain(objects) => &objects[at].0,
+            Self::Timed(objects) => &objects[at].0,
+        })
+    }
 }
 impl Listing {
     pub fn into_objects(self) -> Vec<(String, u64)> {
@@ -1607,7 +1621,7 @@ pub(super) struct ListOptions<'a> {
     pub slots: Option<&'a tokio::sync::Semaphore>,
     /// The first recursive page of this prefix, read ahead of its turn.
     pub first: Option<super::listing::engine::Page>,
-    /// Told of each listed object.
+    /// Told of each listed object, and tells where a listing found them.
     pub seen: Option<&'a super::seen::Seen>,
 }
 
@@ -1642,6 +1656,12 @@ pub(super) async fn list_limited(
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    /// Whether the service could not answer, however it was asked.
+    fn unanswered(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<RequestFailure>()
+            .is_some_and(|failure| failure.status.is_none_or(super::outage::transient_status))
+    }
     fn denied(error: &anyhow::Error) -> bool {
         error
             .downcast_ref::<RequestFailure>()
@@ -1694,6 +1714,9 @@ pub(super) async fn list_limited(
                 })
         }
     }
+    // One that filters does not list everything, and one that has a first page
+    // already has no use for this.
+    let mut places = seen.filter(|_| matcher.is_none() && first.is_none());
     let store = Checked {
         inner: listing::S3 {
             client: client.clone(),
@@ -1715,23 +1738,62 @@ pub(super) async fn list_limited(
         Some(Exclusion::Subtree(boundary)) => Some(boundary.len()),
         _ => None,
     };
+    let requests = concurrency.min(LISTING_REQUESTS);
+    let mut plan = places
+        .and_then(|seen| seen.expected(prefix))
+        .and_then(|expected| expected.plan(&store, requests));
     let mut fallback = false;
+    let forget = || {
+        if let Some(seen) = seen {
+            seen.forget();
+        }
+    };
     loop {
         let prune = matcher.map(|_| Prune {
             subtree: &subtree,
             probes: AtomicUsize::new(if fallback { 0 } else { LOOKAHEAD_PROBES }),
         });
         let mut objects = ListingObjects::new(retain_times);
+        if let Some(plan) = plan.take() {
+            let mut emit = |entry: engine::Entry| {
+                if let Some(seen) = seen {
+                    seen.listed(&entry);
+                }
+                objects.push(entry.key, entry.size, entry.last_modified);
+                Ok(())
+            };
+            match engine::split::list_expected(&store, plan, requests, &mut emit).await {
+                Ok(()) => {
+                    objects.sort();
+                    if let Some(seen) = places {
+                        seen.found(prefix, objects.places(&store, prefix));
+                    }
+                    return Ok(Listing {
+                        found: !objects.is_empty(),
+                        objects,
+                        excluded: 0,
+                    });
+                }
+                Err(error) if unanswered(&error) => return Err(error),
+                // The ordinary listing can still find out what is there. A
+                // service may refuse only what it does not need.
+                Err(_) => {
+                    fallback = store.discovery_denied.load(Relaxed);
+                    places = None;
+                    if let Some(seen) = seen {
+                        seen.found(prefix, None);
+                    }
+                    forget();
+                }
+            }
+            objects = ListingObjects::new(retain_times);
+        }
         let mut excluded = 0;
         let mut subtrees = HashSet::new();
         let outcome = engine::enumerate_prefix(
             &store,
             prefix,
-            if fallback {
-                1
-            } else {
-                concurrency.min(LISTING_REQUESTS)
-            },
+            if fallback { 1 } else { requests },
             prune.as_ref(),
             |entry| {
                 let directory = is_directory_marker(&entry.key, entry.size);
@@ -1765,6 +1827,12 @@ pub(super) async fn list_limited(
                 // Keep planning and claim order independent of the order in
                 // which concurrent subtrees complete.
                 objects.sort();
+                if let Some(seen) = places {
+                    let places = objects.places(&store, prefix);
+                    // Where a policy refuses such requests, they are no use.
+                    let refused = store.discovery_denied.load(Relaxed);
+                    seen.found(prefix, places.filter(|_| !refused));
+                }
                 return Ok(Listing {
                     found: !objects.is_empty() || excluded > 0,
                     objects,
@@ -1776,11 +1844,13 @@ pub(super) async fn list_limited(
             // plan yet.
             Err(error) if !fallback && store.discovery_denied.load(Relaxed) && denied(&error) => {
                 fallback = true;
+                forget();
             }
             // The engine relies on key order only when it lists a prefix in
             // parts. List it whole instead.
             Err(error) if !fallback && error.is::<engine::Unordered>() => {
                 fallback = true;
+                forget();
             }
             Err(error) => return Err(error),
         }
