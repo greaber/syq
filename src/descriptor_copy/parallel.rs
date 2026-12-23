@@ -676,7 +676,10 @@ impl Workers {
         };
         let mut ended = false;
         loop {
-            while !ended && pending.len() < window {
+            // The output waits for the slowest worker, so none may take more than
+            // its share of the requests that there is memory for.
+            let share = BUFFER_BYTES / self.controls.settings.request_size / self.gate.active();
+            while !ended && pending.len() < window.min(share.max(1)) {
                 let job = if first.is_some() {
                     first.take()
                 } else if pending.is_empty() {
