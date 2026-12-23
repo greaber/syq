@@ -2929,6 +2929,7 @@ fn shared_patch(sched: &Sched, idx: usize, compared_in: u64) -> SharedPatch {
             unchanged_flags: 0,
             condition: crate::proto::TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         },
         sent: 20 << 20,
         reused: 0,

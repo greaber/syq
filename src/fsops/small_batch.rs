@@ -1210,9 +1210,10 @@ impl FsOps {
         if let Some((target, file)) = &old {
             require_open_target(file, &target.label, patch.condition)
                 .map_err(failed(false, true))?;
-            if self
-                .whole_match(patch, file)
-                .map_err(failed(false, false))?
+            if !patch.replace
+                && self
+                    .whole_match(patch, file)
+                    .map_err(failed(false, false))?
             {
                 let kept = self
                     .keep_open_small(
@@ -2683,6 +2684,7 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         }
     }
 
@@ -2814,6 +2816,7 @@ mod tests {
                 unchanged_flags: flags::TIMES,
                 condition: TargetCondition::Any,
                 update_in_place: false,
+                replace: false,
             };
         let reuse_all: Vec<_> = expected.iter().copied().map(Some).collect();
         let mut new_tail = vec![7u8; block as usize];
@@ -3039,6 +3042,7 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         };
         CLONED_PATCHES.set(0);
         let results = ops.patch_small_batch(&[patch]).unwrap();
@@ -3296,6 +3300,7 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         };
         let results = refusing_clones(true, || ops.patch_small_batch(&[patch])).unwrap();
         assert!(results[0].is_ok(), "{:?}", results[0]);
@@ -3308,6 +3313,51 @@ mod tests {
         if holes {
             let published = fs::metadata(directory.join("file")).unwrap();
             assert!(published.blocks() * 512 < len / 2, "{published:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_must_replace_its_file_does_not_keep_matching_contents() {
+        for replace in [false, true] {
+            let tree = crate::test_support::tempdir().unwrap();
+            let directory = tree.path();
+            let mut ops = receiver(directory);
+            // Two groups of the source share this file at the destination.
+            let old = vec![7; 3 * MIN_HASH_BLOCK_BYTES as usize];
+            for name in ["one", "two"] {
+                if name == "one" {
+                    fs::write(directory.join(name), &old).unwrap();
+                } else {
+                    fs::hard_link(directory.join("one"), directory.join(name)).unwrap();
+                }
+            }
+            let shared = fs::metadata(directory.join("one")).unwrap().ino();
+            let algorithm = ops.hash_policy.algorithm;
+            let mut published = Vec::new();
+            for name in ["one", "two"] {
+                let hashed = ops.hash_existing_batch(
+                    MIN_HASH_BLOCK_BYTES,
+                    &[ExistingRead {
+                        path: name.as_bytes().to_vec(),
+                        len: old.len() as u64,
+                        condition: TargetCondition::Any,
+                    }],
+                    0,
+                );
+                let hashed = hashed[0].as_ref().unwrap();
+                let mut patch = patch_from(name, &old, MIN_HASH_BLOCK_BYTES, hashed, algorithm);
+                assert!(patch.data.is_empty());
+                patch.replace = replace;
+                let results = ops.patch_small_batch(&[patch]).unwrap();
+                assert_eq!(results[0].as_ref().unwrap().kept.is_some(), !replace);
+                assert_eq!(fs::read(directory.join(name)).unwrap(), old);
+                published.push(fs::metadata(directory.join(name)).unwrap().ino());
+            }
+            if replace {
+                assert!(published[0] != published[1] && published[0] != shared);
+            } else {
+                assert_eq!(published, [shared; 2]);
+            }
         }
     }
 
@@ -3638,6 +3688,7 @@ mod tests {
                 unchanged_flags: 0,
                 condition: TargetCondition::Any,
                 update_in_place: false,
+                replace: false,
             };
             let malformed = |change: &dyn Fn(&mut SmallPatch)| {
                 let mut patch = valid.clone();
@@ -3704,6 +3755,7 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         };
         let patches = [
             patch("touched", hashed[0].as_ref().unwrap()),
@@ -3765,6 +3817,7 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         };
         let mut ops = receiver(directory);
         let error = ops
@@ -3829,6 +3882,7 @@ mod tests {
             unchanged_flags: 0,
             condition: TargetCondition::Any,
             update_in_place: false,
+            replace: false,
         };
         let results = ops.patch_small_batch(&[patch]).unwrap();
         assert!(results[0].is_err(), "{:?}", results[0]);
