@@ -69,6 +69,8 @@ class ContainerTests(unittest.TestCase):
 
 class FailureTests(unittest.TestCase):
     def test_a_failed_script_does_not_stop_the_others(self):
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
         with tempfile.TemporaryDirectory(prefix='syq-s3-runner-') as temporary:
             directory = Path(temporary)
             for script in Path(runner.__file__).parent.glob('*.py'):
