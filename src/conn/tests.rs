@@ -5172,9 +5172,11 @@ fn a_timed_request_is_not_waited_for_and_reports_its_round_trip_once_read() {
     let arrived_within = before_send.elapsed();
     // The time ends when the reply arrives, however much later it is read.
     std::thread::sleep(std::time::Duration::from_millis(100));
+    let seen = conn.timed_round_trip();
     let round_trip = conn
         .take_timed_round_trip()
         .expect("the arrived reply is read without a later one");
+    assert_eq!(seen, Some(round_trip), "it is still there to take");
     assert!(round_trip >= wait, "{round_trip:?}");
     assert!(
         round_trip <= arrived_within,

@@ -28,9 +28,9 @@ const PATH_BYTES: usize = 64 << 10;
 const SENT_BYTES: usize = 12 << 10;
 
 /// How long the request that prepares the destination waits for the scan of
-/// the source, which goes on meanwhile and afterwards. Less if a reply to an
-/// earlier request shows that a round trip takes less: then there is no more
-/// to save.
+/// the source, which goes on meanwhile and afterwards. No longer than a round
+/// trip takes, once the reply to an earlier request has shown that: there is
+/// no more to save.
 const WAIT: std::time::Duration = std::time::Duration::from_millis(4);
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_micros(250);
 
@@ -57,16 +57,15 @@ pub(super) fn scan_ahead(
     // Should this fail, the scan that is not started here reports it.
     src.scan_in_advance(source, ignore).ok()?;
     let most = ENTRIES.min(crate::scan::batch_entries());
-    let until = std::time::Instant::now() + WAIT;
+    let began = std::time::Instant::now();
     loop {
-        let now = std::time::Instant::now();
-        match src.peek_scan(most, until.min(now + LOOK_EVERY)) {
+        match src.peek_scan(most, std::time::Instant::now() + LOOK_EVERY) {
             Peeked::All(_) => break,
-            Peeked::NotYet if now < until && !dst.has_timed_round_trip() => {}
+            Peeked::NotYet if is_worth_waiting(began.elapsed(), dst.timed_round_trip()) => {}
             Peeked::NotYet | Peeked::No => return None,
         }
     }
-    let Peeked::All(entries) = src.peek_scan(most, until) else {
+    let Peeked::All(entries) = src.peek_scan(most, began) else {
         return None;
     };
     let mut names = PlannedNames::default();
@@ -88,6 +87,11 @@ pub(super) fn scan_ahead(
     (sent_bytes(&names, telling.compress) <= SENT_BYTES).then_some(names)
 }
 
+/// Whether the round trip that can be saved may still take longer than this has.
+fn is_worth_waiting(waited: std::time::Duration, round_trip: Option<std::time::Duration>) -> bool {
+    waited < round_trip.map_or(WAIT, |time| time.min(WAIT))
+}
+
 /// About what the paths take on the way.
 fn sent_bytes(names: &PlannedNames, compress: bool) -> usize {
     let paths = || names.directories.iter().chain(&names.others);
@@ -104,5 +108,26 @@ fn sent_bytes(names: &PlannedNames, compress: bool) -> usize {
     match crate::compression::Compressor::new().encode(&together) {
         Ok(Some((_, sent))) => sent,
         _ => bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_for_a_scan_takes_no_longer_than_what_it_can_save() {
+        let just_before = |time: Duration| time - Duration::from_nanos(1);
+        for (round_trip, most) in [
+            // Not known yet, or long: that it is known already says nothing.
+            (None, WAIT),
+            (Some(Duration::from_millis(100)), WAIT),
+            (Some(Duration::from_micros(300)), Duration::from_micros(300)),
+        ] {
+            assert!(is_worth_waiting(Duration::ZERO, round_trip));
+            assert!(is_worth_waiting(just_before(most), round_trip));
+            assert!(!is_worth_waiting(most, round_trip), "{round_trip:?}");
+        }
     }
 }

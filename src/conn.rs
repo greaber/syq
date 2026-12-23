@@ -183,9 +183,9 @@ pub trait Conn: Send {
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
-    /// Whether `take_timed_round_trip` has one to give.
-    fn has_timed_round_trip(&mut self) -> bool {
-        false
+    /// What `take_timed_round_trip` has to give, which it still does.
+    fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
+        None
     }
     fn call(&mut self, req: Request) -> Result<Response> {
         let expected = reply_shape(&req);
@@ -1802,10 +1802,10 @@ impl Conn for RemoteConn {
         Ok(None)
     }
     fn take_timed_round_trip(&mut self) -> Option<std::time::Duration> {
-        self.has_timed_round_trip();
+        self.timed_round_trip();
         self.deferred.round_trip.take()
     }
-    fn has_timed_round_trip(&mut self) -> bool {
+    fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
         // Read the timed reply if it has arrived, without waiting for it,
         // and nothing behind it. A failure is kept for the next reply that
         // is read.
@@ -1833,7 +1833,7 @@ impl Conn for RemoteConn {
                 }
             }
         }
-        self.deferred.round_trip.is_some()
+        self.deferred.round_trip
     }
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);
