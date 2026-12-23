@@ -27,6 +27,9 @@
 //! - The limit no longer grows once the last long requests will soon have a slot
 //!   anyway. They end sooner on connections that are up to speed than on new
 //!   ones.
+//! - Uploads and checks of tiny files at a distant service have as many requests in
+//!   flight as can be sent while a usual one waits for its answer (`opening`), instead
+//!   of all this.
 //!
 //! A refused request gives its slot up and waits in line for another, rather
 //! than sleep through a backoff of its own in it. The backoffs of requests
@@ -58,6 +61,7 @@
 use super::{Options, Route};
 use apart::Apart;
 use early::Early;
+use opening::Opening;
 pub(super) use overdue::Attempt;
 use overdue::Overdue;
 pub(super) use peers::Peers;
@@ -78,6 +82,7 @@ use tokio::{
 
 mod apart;
 mod early;
+mod opening;
 mod overdue;
 mod peers;
 mod pressure;
@@ -376,6 +381,18 @@ impl Tuning {
     pub fn expect(&self, requests: usize) {
         let requests = requests.min(self.request_capacity());
         self.control.ahead.expect(requests);
+    }
+    /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
+    /// and descriptors allow `ceiling` requests in flight at once. Returns whether
+    /// the connections that were opened ahead tell how many of these pay.
+    pub fn open(&self, files: usize, size: u64, ceiling: usize) -> bool {
+        let ahead = self.control.ahead.clone();
+        let Some(round) = ahead.tells() else {
+            return false;
+        };
+        let opening = Opening::new(files, size, round);
+        self.requests.open(opening, ceiling, move || ahead.cost());
+        true
     }
     #[cfg(test)]
     pub fn ahead(&self) -> &Arc<super::client::Ahead> {
@@ -745,6 +762,8 @@ struct Control {
     ceiling: Option<usize>,
     policy: Policy,
     window: Window,
+    /// Sets the limit for a batch of tiny files, until a request is refused.
+    opening: Option<Opening>,
 }
 impl Control {
     fn new(max: usize, ceiling: Option<usize>, now: Instant) -> Self {
@@ -753,6 +772,7 @@ impl Control {
             ceiling,
             policy: Policy::default(),
             window: Window::new(now),
+            opening: None,
         }
     }
 }
@@ -835,6 +855,9 @@ impl State {
         let Some(control) = &mut self.control else {
             return;
         };
+        if control.opening.is_some() {
+            return;
+        }
         let window = &mut control.window;
         // A request that finished as the window started belongs before it.
         let Some(start) = window.start.filter(|start| *start != now) else {
@@ -1350,6 +1373,9 @@ impl Budget {
     /// say little about this one's, nor do earlier refusals, which the
     /// requests that drew them have answered.
     pub fn configure(&self, initial: usize, ceiling: usize, gradual: bool) {
+        self.start(initial, ceiling, |control| control.policy.settled = gradual);
+    }
+    fn start(&self, initial: usize, ceiling: usize, with: impl FnOnce(&mut Control)) {
         let mut state = self.state.lock().unwrap();
         let Some(control) = &mut state.control else {
             return;
@@ -1357,7 +1383,7 @@ impl Budget {
         let max = ceiling.min(control.ceiling.unwrap_or(usize::MAX)).max(1);
         let now = Instant::now();
         *control = Control::new(max, control.ceiling, now);
-        control.policy.settled = gradual;
+        with(control);
         state.pressure = None;
         state.apart.restart(max, now);
         state.early.restart();
@@ -1491,6 +1517,7 @@ impl Budget {
         };
         control.policy.refused();
         control.window.start = None;
+        control.opening = None;
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
         let in_flight = state.active;

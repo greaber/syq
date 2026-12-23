@@ -27,6 +27,7 @@ use aws_smithy_runtime_api::{
     },
 };
 use aws_smithy_types::{body::SdkBody, retry::ErrorKind};
+use hyper::body::Body;
 use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
 use hyper_util::{
     client::legacy::{
@@ -50,8 +51,8 @@ use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
 
 mod ahead;
-pub(in crate::s3) use ahead::Ahead;
 use ahead::Turn;
+pub(in crate::s3) use ahead::{Ahead, Cost};
 
 #[cfg(test)]
 pub(in crate::s3) fn http_client() -> SharedHttpClient {
@@ -148,6 +149,11 @@ impl HttpConnector for Transport {
         let response = self.client.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
+            // Its connection is free once the task that runs it has noticed. The next
+            // request would open another one before that.
+            if response.body().is_end_stream() {
+                tokio::task::yield_now().await;
+            }
             HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
                 .map_err(|error| ConnectorError::other(error.into(), None))
         })

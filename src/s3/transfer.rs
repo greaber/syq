@@ -2002,7 +2002,7 @@ impl Engine {
             permit.unused();
             return Ok(None);
         }
-        permit.run(head()).await
+        permit.check(head).await
     }
 
     async fn reserve_upload_buffer(

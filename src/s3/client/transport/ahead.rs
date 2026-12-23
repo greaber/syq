@@ -71,6 +71,20 @@ struct State {
     /// request has taken yet, with the time when they were opened.
     opened: usize,
     unused: VecDeque<(Instant, Opening)>,
+    /// The last ones that were opened together.
+    together: Option<Arc<Together>>,
+}
+
+/// What it takes to open one of many connections, in seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Cost {
+    /// What its handshake takes of the path at most, going by when they were there, and
+    /// whether it surely takes as much. This machine may have started them as far apart.
+    pub path: f64,
+    pub spaced: bool,
+    /// What it costs in all, going by when those were ready that went on to TLS at once. It
+    /// is known once most of these were.
+    pub all: Option<f64>,
 }
 
 /// Connections that are opened together.
@@ -81,11 +95,20 @@ struct Together {
     round: Duration,
 }
 struct Seen {
-    /// The places of those that have been started, in that order, and when each was there.
-    started: Vec<usize>,
+    /// The places of those that have been started, in that order, with the time. And when
+    /// each was there.
+    started: Vec<(usize, Instant)>,
     there: Vec<Option<Instant>>,
-    /// Whether the path is so fast that all may go on, once that is known.
+    /// Whether the path is so fast that all may go on, once that is known, and how much
+    /// later each was there than the one before.
     fast: Option<bool>,
+    each: Duration,
+    /// Whether they were not started as far apart, so that it was the path.
+    spaced: bool,
+    /// The places of those that have gone on to TLS, in that order, and when each was
+    /// ready to be used.
+    went_on: Vec<usize>,
+    ready: Vec<Option<Instant>>,
 }
 impl Together {
     fn new(connections: usize, round: Duration) -> Arc<Self> {
@@ -95,6 +118,10 @@ impl Together {
             started: Vec::with_capacity(connections),
             there: vec![None; connections],
             fast: None,
+            each: Duration::ZERO,
+            spaced: false,
+            went_on: Vec::with_capacity(connections),
+            ready: vec![None; connections],
         };
         let seen = Mutex::new(seen);
         Arc::new(Self { seen, go, round })
@@ -109,7 +136,7 @@ impl Together {
         let times: Vec<_> = seen
             .started
             .iter()
-            .map(|place| seen.there[*place])
+            .map(|(place, _)| seen.there[*place])
             .collect();
         let Some(each) = spread(&times) else {
             return;
@@ -118,8 +145,11 @@ impl Together {
         if fast {
             self.go.iter().for_each(Notify::notify_one);
         }
-        seen.fast = Some(fast);
-        diagnostics::connections_ahead(times.len(), each, self.round, fast);
+        (seen.fast, seen.each) = (Some(fast), each);
+        let started: Vec<_> = seen.started.iter().map(|(_, at)| Some(*at)).collect();
+        let pace = spread(&started).unwrap_or_default();
+        seen.spaced = each >= pace * 3 / 2;
+        diagnostics::connections_ahead(times.len(), each, pace, self.round, fast);
     }
 }
 /// One of them.
@@ -133,13 +163,15 @@ impl fmt::Debug for Turn {
 impl Turn {
     /// The connection is opened now. Tasks may run in another order than they were made.
     pub fn starts(&self) {
-        self.0.seen.lock().unwrap().started.push(self.1);
+        let started = &mut self.0.seen.lock().unwrap().started;
+        started.push((self.1, Instant::now()));
     }
     /// The connection is there. Returns when it may go on to TLS.
     pub async fn comes(self) {
         let Self(together, place) = self;
         together.comes(place);
         together.go[place].notified().await;
+        together.seen.lock().unwrap().went_on.push(place);
     }
 }
 /// How much later each of these was than the one before, if most have a time. Whatever
@@ -186,6 +218,50 @@ impl Ahead {
     pub fn expected(&self) -> usize {
         self.state.lock().unwrap().wanted
     }
+    /// As if as many `connections` had been opened together, a `round` trip away, that
+    /// each cost so much.
+    #[cfg(test)]
+    pub fn opened(&self, connections: u32, round: Duration, cost: Duration) {
+        let ready = (0..connections).map(|i| Some(Instant::now() + i * cost));
+        self.ready(ready.collect(), round, cost / HANDSHAKE, false);
+    }
+    #[cfg(test)]
+    fn ready(&self, ready: Vec<Option<Instant>>, round: Duration, each: Duration, fast: bool) {
+        let together = Together::new(ready.len(), round);
+        let seen = &mut *together.seen.lock().unwrap();
+        (seen.each, seen.fast, seen.spaced) = (each, Some(fast), true);
+        (seen.went_on, seen.ready) = ((0..ready.len()).collect(), ready);
+        let mut state = self.state.lock().unwrap();
+        state.to = Some(http::Uri::from_static("https://storage.example/"));
+        state.together = Some(together.clone());
+    }
+    /// The round trip to the service, if enough connections have been opened together for
+    /// `cost`. Without certificates, they do not tell.
+    pub fn tells(&self) -> Option<Duration> {
+        let state = self.state.lock().unwrap();
+        let tls = |to: &http::Uri| to.scheme() == Some(&http::uri::Scheme::HTTPS);
+        let together = state
+            .together
+            .as_ref()
+            .filter(|together| together.go.len() >= FEW && state.to.as_ref().is_some_and(tls))?;
+        Some(together.round)
+    }
+    /// What each of those takes, once most of them were there.
+    pub fn cost(&self) -> Option<Cost> {
+        let together = self.state.lock().unwrap().together.clone()?;
+        let seen = together.seen.lock().unwrap();
+        let fast = seen.fast?;
+        // On a slow path, the others wait for requests.
+        let at_once = if fast { seen.ready.len() } else { FEW };
+        let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
+        let ready = ready.chain(std::iter::repeat(None)).take(at_once);
+        let all = spread(&ready.collect::<Vec<_>>());
+        Some(Cost {
+            path: (HANDSHAKE * seen.each).as_secs_f64(),
+            spaced: seen.spaced,
+            all: all.map(|all| all.as_secs_f64()),
+        })
+    }
     /// A request goes to `to`.
     pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) {
         let mut state = self.state.lock().unwrap();
@@ -229,9 +305,16 @@ impl Ahead {
         };
         state.opened += missing;
         let together = Together::new(missing, round);
+        state.together = Some(together.clone());
         for place in 0..missing {
             let turn = Turn(together.clone(), place);
-            let opening = tokio::spawn(open(to.clone(), turn.clone()));
+            let (opening, together) = (open(to.clone(), turn.clone()), together.clone());
+            let opening = tokio::spawn(async move {
+                let opened = opening.await;
+                let ready = opened.is_ok().then(Instant::now);
+                together.seen.lock().unwrap().ready[place] = ready;
+                opened
+            });
             state
                 .unused
                 .push_back((Instant::now(), Opening(opening, turn)));

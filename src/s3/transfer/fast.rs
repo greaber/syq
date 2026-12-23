@@ -14,6 +14,8 @@ pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
+/// The bytes that a new connection usually sends in its first round trip.
+const FIRST_TRIP: u64 = 14_600;
 
 /// About how many files of `average` size are sent at once at first if the service is
 /// some way off.
@@ -481,8 +483,14 @@ impl Engine {
         } else {
             initial
         };
-        self.tuning.configure(initial, capacity, gradual);
-        self.configure_source(initial, capacity, gradual);
+        // Tiny files mostly wait for the service, and their connections cost about as
+        // much as they do themselves.
+        let tiny_uploads = small_upload && average <= FIRST_TRIP;
+        let opens = tiny_uploads && fixed_workers.is_none() && self.tuning.far();
+        if !opens || !self.tuning.open(count as usize, average, capacity) {
+            self.tuning.configure(initial, capacity, gradual);
+            self.configure_source(initial, capacity, gradual);
+        }
         if let (divided @ 1.., bytes) = divided {
             let active = objects.min(divided);
             self.tuning.share(active, tuning::part_room);

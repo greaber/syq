@@ -369,12 +369,82 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
                 Vec::from_iter(0..go_on),
                 "{all} {each:?} {varies}"
             );
+            // That tells what a handshake takes of the path.
+            let (path, takes) = (ahead.cost().unwrap().path, HANDSHAKE * each);
+            let about = (path / takes.as_secs_f64() - 1.0).abs() < 0.1;
+            assert!(about || varies > 0, "{all} {each:?} {path}");
             // Each of the others goes on when a request takes it.
             let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri).unwrap()).collect();
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(went_on(), Vec::from_iter(0..go_on.max(taken.len() as u32)));
         }
     }
+}
+
+/// What a connection costs shows from how much later those were ready that were opened
+/// later, once most of them are. How long each took does not matter, nor do a few that
+/// were lost.
+#[tokio::test(start_paused = true)]
+async fn connections_opened_ahead_tell_what_one_costs() {
+    let ahead = Ahead::default();
+    let (few, millis) = (FEW as u32, Duration::from_millis);
+    ahead.opened(few - 1, millis(30), millis(6));
+    assert_eq!(ahead.tells(), None);
+    ahead.opened(few, millis(30), millis(6));
+    ahead.state.lock().unwrap().to = Some(http::Uri::from_static("http://storage.example/"));
+    assert_eq!(ahead.tells(), None);
+    ahead.opened(few, millis(30), millis(6));
+    assert_eq!(ahead.tells(), Some(millis(30)));
+    let cost = || {
+        let Cost { path, all, .. } = ahead.cost()?;
+        let millis = |seconds: f64| (seconds * 1e9).round() / 1e6;
+        Some((millis(path), all.map(millis)))
+    };
+    assert_eq!(cost(), Some((6.0, Some(6.0))));
+    // It is not known yet whether the others go on to TLS at once.
+    let undecided = ahead.state.lock().unwrap().together.clone().unwrap();
+    undecided.seen.lock().unwrap().fast = None;
+    assert_eq!(cost(), None);
+    let micros = |some: std::ops::Range<u32>, each| {
+        let start = Instant::now();
+        let ready = some.map(|i| {
+            // The first ones waited as long as the last ones.
+            let varies = Duration::from_millis(u64::from(i % 10) * 7);
+            (i % 25 != 24).then(|| start + varies + i * Duration::from_micros(each))
+        });
+        ready.collect::<Vec<_>>()
+    };
+    for each in [0, 20, 100, 1000] {
+        ahead.ready(micros(0..200, each), millis(30), millis(1), true);
+        let cost = cost().unwrap().1.unwrap() * 1e3;
+        assert!((cost - each as f64).abs() < 15.0, "{each} {cost}");
+    }
+    // Less than half of the later ones are ready.
+    let mut some = micros(0..200, 100);
+    some[149..].fill(None);
+    ahead.ready(some, millis(30), millis(1), true);
+    assert_eq!(cost(), Some((60.0, None)));
+    // On a slow path, only the first few go on to TLS at once.
+    let start = Instant::now();
+    let few = (0..few).map(|i| Some(start + i * millis(2)));
+    let waiting = few.chain(std::iter::repeat_n(None, 200));
+    ahead.ready(waiting.collect(), millis(30), millis(1), false);
+    assert_eq!(cost(), Some((60.0, Some(2.0))));
+    // They need not go on in the order in which they were made.
+    let together = ahead.state.lock().unwrap().together.clone().unwrap();
+    let order = (0..FEW / 2).flat_map(|place| [place, place + FEW / 2]);
+    let order = Vec::from_iter(order);
+    {
+        let seen = &mut *together.seen.lock().unwrap();
+        for (nth, place) in order.iter().enumerate() {
+            seen.ready[*place] = Some(start + nth as u32 * millis(3));
+        }
+        seen.went_on = order;
+    }
+    assert_eq!(cost(), Some((60.0, Some(3.0))));
+    // Too few have gone on yet.
+    together.seen.lock().unwrap().went_on.truncate(3 * FEW / 4);
+    assert_eq!(cost(), Some((60.0, None)));
 }
 
 /// On a busy machine, the first connections may be there before others have been started.
@@ -392,4 +462,26 @@ async fn a_path_is_not_judged_before_all_connections_have_been_started() {
     (48..64).for_each(|place| turn(place).starts());
     assert!(turn(48).comes().now_or_never().is_some());
     assert_eq!(fast(), Some(true));
+}
+
+/// A slow machine may start connections as far apart as a slow path would let them come.
+#[tokio::test(start_paused = true)]
+async fn a_path_only_holds_up_what_was_started_sooner() {
+    let millis = |millis| Duration::from_millis(millis);
+    // They are started 10 ms apart, and the path lets one pass each `path` ms.
+    for (path, spaced) in [(1, false), (10, false), (14, false), (16, true), (90, true)] {
+        let together = Together::new(64, millis(30));
+        for place in 0..64 {
+            let turn = Turn(together.clone(), place);
+            tokio::spawn(async move {
+                let place = place as u64;
+                tokio::time::sleep(millis(10 * place)).await;
+                turn.starts();
+                tokio::time::sleep(millis(30 + path.max(10) * place - 10 * place)).await;
+                turn.comes().await;
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert_eq!(together.seen.lock().unwrap().spaced, spaced, "{path}");
+    }
 }

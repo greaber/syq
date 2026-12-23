@@ -188,14 +188,22 @@ pub(super) fn record(value: Value) {
     }
 }
 /// So many `connections` were opened together, each of which arrived so much later than
-/// the one before. If the path is `fast`, all go on to TLS at once.
-pub(super) fn connections_ahead(connections: usize, each: Duration, round: Duration, fast: bool) {
+/// the one before, after it was started `pace` later. If the path is `fast`, all go on to
+/// TLS at once.
+pub(super) fn connections_ahead(
+    connections: usize,
+    each: Duration,
+    pace: Duration,
+    round: Duration,
+    fast: bool,
+) {
     if let Some(trace) = trace() {
         record(json!({
             "phase": "connections_ahead",
             "at_s": trace.start.elapsed().as_secs_f64(),
             "connections": connections,
             "each_s": each.as_secs_f64(),
+            "pace_s": pace.as_secs_f64(),
             "round_s": round.as_secs_f64(),
             "fast": fast,
         }));
@@ -245,6 +253,28 @@ pub(super) fn request_window(
             "rate": sample.rate,
             "completed": completed,
             "elapsed_s": elapsed.as_secs_f64(),
+        }));
+    }
+}
+
+/// The S3 request limit for an upload of tiny files after so many `checks` and `uploads`,
+/// and the seconds that each connection seems to cost.
+pub(super) fn request_opening(
+    before: usize,
+    after: usize,
+    (checks, uploads): (usize, usize),
+    costs: Option<(f64, f64)>,
+) {
+    if let Some(trace) = trace() {
+        record(json!({
+            "phase": "request_opening",
+            "at_s": trace.start.elapsed().as_secs_f64(),
+            "before": before,
+            "after": after,
+            "checks": checks,
+            "uploads": uploads,
+            "check_s": costs.map(|(check, _)| check),
+            "upload_s": costs.map(|(_, upload)| upload),
         }));
     }
 }
