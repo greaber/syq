@@ -12912,6 +12912,42 @@ fn compact_comparison_bounds_requests_even_at_the_lowest_bandwidth() {
     assert_eq!(total, size);
 }
 
+/// A window never ends inside a block, whatever the configured sizes: what is
+/// left of the block there would have no hash, and be sent for nothing.
+#[test]
+fn comparison_windows_hold_whole_blocks_of_any_size() {
+    let (block, size) = (1_000_000, 70_000_123);
+    let (mut worker, handle, _, _, dst) = adaptive_comparison(
+        size,
+        true,
+        true,
+        std::time::Duration::ZERO,
+        |_| true,
+        Default::default(),
+    );
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.block = block;
+    opts.tuning = crate::transfer_tuning::TransferTuning {
+        comparison_block_size: Some(block),
+        pipeline_depth: Some(64),
+        ..Default::default()
+    };
+    let mut credited = 0;
+    worker.transfer_range(&handle, &mut credited).unwrap();
+    let mut total = 0;
+    for request in &dst.lock().unwrap().requests {
+        if let Request::HashWindow { off, len, .. } = request {
+            assert_eq!(*off, total);
+            total += u64::from(*len);
+            assert!(
+                total == size || u64::from(*len).is_multiple_of(block),
+                "{len}"
+            );
+        }
+    }
+    assert_eq!(total, size);
+}
+
 #[test]
 fn automatic_upload_counts_changed_range_writes_separately_from_hashes() {
     let size = 10 << 20;

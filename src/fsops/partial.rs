@@ -3208,7 +3208,7 @@ impl FsOps {
                 let reading = self
                     .operation
                     .span(crate::transfer_observations::Stage::SourceRead);
-                if ends_short(n as u64, block) {
+                if self.whole_unit_writes && ends_short(n as u64, block) {
                     let known = file.metadata()?;
                     self.read_end(&file, &known, end, || Ok(file.read_exact_at(bytes, pos)?))?
                         .context("invalid hash window")?;

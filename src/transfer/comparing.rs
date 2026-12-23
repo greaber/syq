@@ -306,6 +306,8 @@ impl Worker {
                 .saturating_mul(depth as u64)
                 .min(crate::proto::MAX_READ_BYTES / 2)
                 .max(configured);
+            // Whole blocks: a short one inside a file is not hashed.
+            let window = window / configured * configured;
             return Sizes {
                 adaptive: false,
                 block: configured,
