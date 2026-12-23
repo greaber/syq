@@ -73,11 +73,17 @@ fn a_download_stays_in_the_directory_it_created() {
 }
 
 /// A new directory that is gone before syq has opened it ends the download.
-/// What has its name later gets nothing.
+/// What has its name later gets nothing, and nobody waits for objects that
+/// have nowhere to go.
 #[cfg(debug_assertions)]
 #[test]
 fn a_download_ends_once_its_new_directory_is_lost() {
-    for (lost, placement) in [("new", "--into"), ("new/dst", "--into-new")] {
+    for (lost, placement, replaced, stalls) in [
+        ("new", "--into", true, false),
+        ("new", "--into-new", false, false),
+        ("new/dst", "--into-new", true, true),
+        ("new/dst", "--into", false, false),
+    ] {
         let temp = crate::test_support::tempdir().unwrap();
         let path = |name: &str| temp.path().join(name);
         let source = tree();
@@ -92,19 +98,34 @@ fn a_download_ends_once_its_new_directory_is_lost() {
         let mut child = start(temp.path(), &source, &args, &env);
         wait_until(&mut child, || path("ready").exists());
         std::fs::rename(path(lost), path("moved")).unwrap();
-        std::fs::write(path(lost), b"").unwrap();
+        if replaced {
+            std::fs::write(path(lost), b"").unwrap();
+        }
         std::fs::write(path("continue"), b"").unwrap();
-        wait_until(&mut child, || path("lost").exists());
-        std::fs::remove_file(path(lost)).unwrap();
+        // It may end before anything else can be tried.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !path("lost").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        if replaced {
+            std::fs::remove_file(path(lost)).unwrap();
+        }
         std::fs::create_dir_all(path("new/dst")).unwrap();
-        released.store(true, Ordering::SeqCst);
+        released.store(!stalls, Ordering::SeqCst);
+        let began = std::time::Instant::now();
         let output = child.wait_with_output().unwrap();
+        let took = began.elapsed();
+        released.store(true, Ordering::SeqCst);
         let text = output_text(&output);
-        assert_eq!(output.status.code(), Some(1), "{text}");
-        assert!(text.contains("open a new directory"), "{text}");
+        let case = format!("{lost} {placement} {took:?}: {text}");
+        assert_eq!(output.status.code(), Some(1), "{case}");
+        assert!(text.contains("open a new directory"), "{case}");
+        // The server holds a read for a minute.
+        assert!(took < Duration::from_secs(20), "{case}");
         for directory in ["new/dst", "moved"] {
             let entries = std::fs::read_dir(path(directory)).unwrap();
-            assert_eq!(entries.count(), 0, "{lost} {directory}: {text}");
+            assert_eq!(entries.count(), 0, "{directory}: {case}");
         }
     }
 }

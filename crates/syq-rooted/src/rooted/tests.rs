@@ -3712,10 +3712,10 @@ fn a_new_destination_stays_the_directory_that_was_created() {
         }
         assert_eq!(root.read_directory(&path(name)).is_err(), new, "{name}");
         assert_eq!(root.open_regular_read(&file).is_err(), new, "{name}");
-        assert!(!root.destination_lost());
+        assert!(root.destination_lost().is_none());
         let created = root.create_missing_parents(&file, 0o755);
         assert_eq!(created.is_err(), new, "{name}");
-        assert_eq!(root.destination_lost(), new);
+        assert_eq!(root.destination_lost().is_some(), new);
         fs::rename(at(name), at("other")).unwrap();
         fs::remove_file(at("other/file")).unwrap();
         fs::rename(at("other"), at(name)).unwrap();
@@ -3730,14 +3730,49 @@ fn a_new_destination_stays_the_directory_that_was_created() {
     let root = Root::from_nearest_directory(nearest, &path("b/three"), true).unwrap();
     let orphan = root.create_directory(&path("b/three"), 0o700).unwrap_err();
     assert_eq!(kind(orphan), Some(io::ErrorKind::NotFound));
-    assert!(!at("b").exists() && !root.destination_lost());
+    assert!(!at("b").exists() && root.destination_lost().is_none());
     root.create_missing_parents(&path("b/three"), 0o755)
         .unwrap();
     root.create_directory(&path("b/three"), 0o700).unwrap();
     assert!(root.opened_at(&path("b/three")).unwrap().is_some());
     assert!(root.create_directory(&path("b/three"), 0o700).is_err());
-    assert!(!root.destination_lost());
-    // A directory in the way of its parents leaves it possible.
+    assert!(root.destination_lost().is_none());
+    // Each of the awaited directories can be created so.
+    let nearest = File::open(directory.path()).unwrap();
+    let root = Root::from_nearest_directory(nearest, &path("d/five"), true).unwrap();
+    for name in ["d", "d/five"] {
+        // What is not there yet can hold any name that its parent can.
+        let limit = root.name_max_for_parent(&path("d/five/file")).unwrap();
+        assert!(limit >= 100, "{limit}");
+        root.create_directory(&path(name), 0o755).unwrap();
+        assert!(root.opened_at(&path(name)).unwrap().is_some());
+        let again = root.create_directory(&path(name), 0o755).unwrap_err();
+        assert_eq!(kind(again), Some(io::ErrorKind::AlreadyExists));
+    }
+    // A failure once one was created is final. It keeps its error code, also
+    // for those who come later and for a directory further down.
+    let long = "n".repeat(300);
+    for new in [false, true] {
+        let first = format!("e-{new}");
+        let nearest = File::open(directory.path()).unwrap();
+        let place = path(&format!("{first}/{long}/last"));
+        let root = Root::from_nearest_directory(nearest, &place, new).unwrap();
+        let file = path(&format!("{first}/{long}/last/file"));
+        let code = |error: anyhow::Error| {
+            let mut causes = error.chain();
+            causes.find_map(|cause| cause.downcast_ref::<io::Error>()?.raw_os_error())
+        };
+        let too_long = Some(libc::ENAMETOOLONG);
+        let failed = root.create_missing_parents(&file, 0o755).unwrap_err();
+        assert_eq!(code(failed), too_long);
+        assert!(at(&first).is_dir());
+        assert_eq!(code(root.destination_lost().unwrap()), too_long);
+        assert_eq!(code(root.metadata_optional(&file).unwrap_err()), too_long);
+        assert_eq!(code(root.metadata(&place).unwrap_err()), too_long);
+        let again = root.create_directory(&place, 0o755).unwrap_err();
+        assert_eq!(code(again), too_long);
+    }
+    // A file in the way of its parents leaves it possible.
     let nearest = File::open(directory.path()).unwrap();
     let root = Root::from_nearest_directory(nearest, &path("c/four"), true).unwrap();
     fs::write(at("c"), b"").unwrap();
