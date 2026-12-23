@@ -162,7 +162,7 @@ impl Engine {
             && small_object_capacity(1).is_ok_and(|room| room >= ROOM)
     }
     /// The number of requests that the user fixed, and the most they allow.
-    fn request_limits(&self) -> (Option<usize>, Option<usize>) {
+    pub(super) fn request_limits(&self) -> (Option<usize>, Option<usize>) {
         let transfer = &self.args.transfer;
         let limits = transfer.resource_limits.as_ref();
         (

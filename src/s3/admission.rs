@@ -27,7 +27,8 @@ const OBJECTS_PER_REQUEST: usize = 2;
 
 pub(super) struct Concurrency {
     /// The most objects in progress: what the batch's memory and
-    /// descriptors allow, or a count the user fixed.
+    /// descriptors allow, or a count the user fixed. `requests` can say
+    /// otherwise later (`Budget::fit`).
     pub objects: usize,
     /// The most objects in progress that may be getting ready beside those
     /// the request limit already allows, such as files to upload that the
@@ -49,7 +50,7 @@ impl Concurrency {
                     .saturating_mul(OBJECTS_PER_REQUEST)
                     .min(self.ready)
                     .max(limit)
-                    .min(self.objects)
+                    .min(requests.objects().unwrap_or(self.objects))
             }
             None => self.objects,
         }

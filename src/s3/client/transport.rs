@@ -81,10 +81,16 @@ pub(in crate::s3) fn http_client_for(
         };
         within_time(connect_to(to, tcp, https.clone()))
     });
-    let client = legacy::Client::builder(TokioExecutor::new())
-        .pool_timer(TokioTimer::new())
-        .build(connect);
-    SharedHttpClient::new(Transport { client, ahead })
+    let pool = || {
+        legacy::Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .build(connect.clone())
+    };
+    SharedHttpClient::new(Transport {
+        usual: pool(),
+        apart: pool(),
+        ahead,
+    })
 }
 
 /// What the kernel takes of an upload before it can send it, where memory is
@@ -119,9 +125,24 @@ fn keep_little_unsent(stream: &TcpStream) {
 const ASKS_EVERY: Duration = Duration::from_secs(30);
 const ASKS: u32 = 30;
 
+tokio::task_local! {
+    /// Present while the current task makes a request [`apart`].
+    static APART: ();
+}
+
+/// Make `request` on a connection that only such requests use. A page of a
+/// listing takes several round trips on a connection that has moved nothing but
+/// small objects, and copies beside the listing would leave it no other.
+pub(in crate::s3) fn apart<F: Future>(request: F) -> impl Future<Output = F::Output> {
+    APART.scope((), request)
+}
+
+/// The connections that are open, those for requests made [`apart`] by
+/// themselves.
 #[derive(Clone, Debug)]
 struct Transport {
-    client: legacy::Client<Connect, SdkBody>,
+    usual: legacy::Client<Connect, SdkBody>,
+    apart: legacy::Client<Connect, SdkBody>,
     ahead: Arc<Ahead>,
 }
 impl HttpClient for Transport {
@@ -146,7 +167,11 @@ impl HttpConnector for Transport {
             capture.set_connection_retriever(move || metadata(&connection));
         }
         self.ahead.asked(request.uri());
-        let response = self.client.request(request);
+        let pool = match APART.try_with(|()| ()) {
+            Ok(()) => &self.apart,
+            Err(_) => &self.usual,
+        };
+        let response = pool.request(request);
         HttpConnectorFuture::new(async move {
             let response = response.await.map_err(classify)?;
             // Its connection is free once the task that runs it has noticed. The next
