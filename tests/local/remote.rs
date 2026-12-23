@@ -3060,6 +3060,10 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
         let ssh = fake_ssh(&t);
         write(&t.path("src/one"), b"one");
         write(&t.path("src/two"), b"two");
+        if pull {
+            // One into an empty directory needs no request for the files.
+            write(&t.path("dst/other"), b"other");
+        }
         let marker = t.path("dropped");
         let out = small_plan_copy(&t, &ssh, pull)
             .env("SYQ_TEST_DROP_AFTER_REQUEST", request)
@@ -3411,6 +3415,10 @@ fn a_small_file_that_grows_large_is_copied_on_the_control_connection() {
         let t = Tmp::new();
         let ssh = fake_ssh(&t);
         write(&t.path("src/file"), b"small");
+        if pull {
+            // One into an empty directory gets the file with its listing.
+            write(&t.path("dst/other"), b"other");
+        }
         let (ready, proceed) = (t.path("ready"), t.path("continue"));
         let mut child = small_plan_copy(&t, &ssh, pull)
             .arg("--whole-file")

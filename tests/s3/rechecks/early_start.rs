@@ -254,12 +254,13 @@ fn modes(store: &Store, name: &str, args: &[&str]) -> (Output, Vec<u32>) {
     std::thread::scope(|scope| {
         let copy = scope.spawn(|| store.run(args));
         let mut seen = std::collections::BTreeSet::new();
+        let look = || std::fs::metadata(&directory).ok();
         while !copy.is_finished() {
-            if let Ok(found) = std::fs::metadata(&directory) {
-                seen.insert(found.permissions().mode() & 0o777);
-            }
+            seen.extend(look().map(|found| found.mode() & 0o777));
             thread::sleep(Duration::from_micros(200));
         }
+        // On a busy machine, the copy can end before this thread runs.
+        seen.extend(look().map(|found| found.mode() & 0o777));
         (copy.join().unwrap(), seen.into_iter().collect())
     })
 }
@@ -304,12 +305,17 @@ fn a_directory_is_never_more_open_than_its_marker_beside_known_directories() {
             store.put(&file, file.as_bytes(), &[]);
         }
         store.state.log.lock().unwrap().clear();
-        // The new directory has two pages. Six files in the others are copied, and
-        // five on its first page.
-        store.hold_all(|state, request, from| {
-            let log = state.log.lock().unwrap();
-            let reads = log.iter().filter(|entry| entry.starts_with("GET")).count();
-            !request.starts_with("LIST d/n") || reads >= from.map_or(6, |_| 11)
+        // The new directory has two pages. Six files in the others are copied before
+        // the first one comes, and five on that before the second.
+        let copied: Vec<_> = (0..3)
+            .flat_map(|d| [0, 100].map(|f| format!("two/e{d}/{f:03}")))
+            .chain((0..5).map(|f| format!("two/new/{f}00")))
+            .map(|file| store.path(&file))
+            .collect();
+        let files = copied.clone();
+        store.hold_all(move |_, request, from| {
+            let files = &files[..from.map_or(6, |_| 11)];
+            !request.starts_with("LIST d/n") || files.iter().all(|file| file.exists())
         });
         if fails {
             store.state.refused.store(500, Ordering::Relaxed);
@@ -321,8 +327,7 @@ fn a_directory_is_never_more_open_than_its_marker_beside_known_directories() {
         assert_eq!(output.status.success(), !fails, "{text}");
         assert_eq!(seen, [0o700], "{fails}");
         assert_eq!(text.contains("AccessDenied"), fails, "{text}");
-        assert!(store.path("two/e0/000").exists());
-        assert!(store.path("two/new/400").exists());
+        assert!(copied.iter().all(|file| file.exists()));
     }
 }
 

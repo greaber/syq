@@ -90,6 +90,20 @@ use crate::transfer_tuning::COMPARE_WINDOW;
 /// (`Request::HashExistingBatch::batch`).
 static NEXT_COMPARE_BATCH: AtomicU64 = AtomicU64::new(1);
 
+/// The size of the blocks that grouped comparisons hash. An explicit
+/// comparison block size applies here too.
+pub(super) fn patch_block(opts: &Opts) -> u64 {
+    if opts.block_explicit || opts.tuning.comparison_block_size.is_some() {
+        opts.block
+    } else if opts.restricted_source && !opts.reuses_blocks() {
+        // One comparison block covers any whole file that fits in the reply,
+        // so a change sends the entire file exactly once.
+        crate::proto::MAX_DIFFERING_FILE_BYTES
+    } else {
+        opts.block.min(PATCH_BLOCK)
+    }
+}
+
 /// Most piece data a worker reads ahead of sending it while streaming a
 /// patch: as much as a group's patches hold.
 const STREAM_BUFFER_BYTES: u64 = crate::proto::MAX_DIFFERING_FILE_BYTES;
@@ -391,17 +405,8 @@ impl Worker {
         }
     }
 
-    /// An explicit comparison block size applies here too.
     pub(super) fn patch_block(&self) -> u64 {
-        if self.opts.block_explicit || self.opts.tuning.comparison_block_size.is_some() {
-            self.opts.block
-        } else if self.opts.restricted_source && !self.opts.reuses_blocks() {
-            // One comparison block covers any whole file that fits in
-            // the reply, so a change sends the entire file exactly once.
-            crate::proto::MAX_DIFFERING_FILE_BYTES
-        } else {
-            self.opts.block.min(PATCH_BLOCK)
-        }
+        patch_block(&self.opts)
     }
 
     /// Whether the grouped comparison hashes `job`'s destination: always for
@@ -859,6 +864,9 @@ impl Worker {
         type Pending = std::collections::VecDeque<(usize, Stage, std::time::Instant)>;
         let mut source = Pending::new();
         let mut destination = Pending::new();
+        // Files whose hashes came along with the preparation of the
+        // destination (`HashedAhead`): replies that wait for nothing.
+        let mut known = std::collections::VecDeque::new();
         let result = (|| -> Result<()> {
             loop {
                 // Once the copy is aborted, the groups in flight send nothing
@@ -896,9 +904,22 @@ impl Worker {
                     source.push_back((group, Stage::Read, std::time::Instant::now()));
                 }
                 while in_flight < window && !self.retires() && !self.sched.is_aborted() {
-                    let Some(files) = unissued.pop_front() else {
+                    let Some(mut files) = unissued.pop_front() else {
                         break;
                     };
+                    let ahead = self.opts.hashed_ahead.take(&jobs, &mut files);
+                    if let Some((hashed, reply)) = ahead {
+                        known.push_back((groups.len(), reply));
+                        groups.push(Group {
+                            files: hashed,
+                            ..Default::default()
+                        });
+                        in_flight += 1;
+                        if !files.is_empty() {
+                            unissued.push_front(files);
+                        }
+                        continue;
+                    }
                     let existing = files
                         .iter()
                         .map(|&i| {
@@ -939,10 +960,11 @@ impl Worker {
                 // behind the hash replies of the groups issued before it,
                 // then counts its files at once rather than after a source
                 // reply whose patch may first wait for the bandwidth limit.
-                // Next comes a source reply that has arrived, as an
-                // in-process source's has, so that the data it holds moves
-                // on at once; otherwise wait for the reply whose request went
-                // out first.
+                // After it go hashes that are known without a request, for
+                // which there is nothing to wait. Next comes a source reply
+                // that has arrived, as an in-process source's has, so that
+                // the data it holds moves on at once; otherwise wait for the
+                // reply whose request went out first.
                 let arrived = if destination.is_empty() {
                     None
                 } else {
@@ -951,6 +973,8 @@ impl Worker {
                 let (group, stage, response) = if let Some(response) = arrived {
                     let (group, stage, _) = destination.pop_front().expect("pending reply");
                     (group, stage, response)
+                } else if let Some((group, response)) = known.pop_front() {
+                    (group, Stage::Hash, response)
                 } else {
                     let from_source = match (source.front(), destination.front()) {
                         (Some(_), Some(_)) if self.src.reply_ready() => true,

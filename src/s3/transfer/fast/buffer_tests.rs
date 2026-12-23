@@ -657,6 +657,51 @@ fn relay_engine(memory: u64, extra: &[&str]) -> Engine {
     engine
 }
 
+/// The requests that a download of files of a few megabytes starts with from far away
+/// if this machine has room for them, and whether it has.
+fn from_afar(usual: usize) -> (usize, bool) {
+    match tuning::part_room() >= 96 {
+        true => (96, true),
+        false => (usual, false),
+    }
+}
+
+/// A download from far away starts with more requests, and adds some at a time, if
+/// most of it is in files of up to 4 MiB. A few larger ones do not matter.
+#[test]
+fn distant_downloads_of_medium_files_start_with_more_requests() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    // Where few files can be open, those in parts count like others.
+    let roomy = tuning::small_object_capacity(0).unwrap() >= PARTS_IN_PROGRESS;
+    let few_parts = if roomy { 35 } else { 64 };
+    for (count, size, other, usual, medium) in [
+        (900, MIB, MIB, 32, true),
+        (900, 4 * MIB, 4 * MIB, 32, true),
+        (900, 5 * MIB, 5 * MIB, 32, false),
+        (900, MIB, 9 * MIB, few_parts, true),
+        (900, 2 * MIB, 1 << 30, 64, true),
+        (900, 3 * MIB, 1 << 30, 64, false),
+        (900, MIB, 1 << 30, 64, false),
+        (100, 17 * MIB, MIB, 64, false),
+        (3, 1 << 30, 1 << 30, 64, false),
+    ] {
+        for ms in [10, 100] {
+            let engine = planning_engine(&[]);
+            engine.tuning.observe_control(Duration::from_millis(ms));
+            let sizes = std::iter::repeat_n(size, count).chain([other]);
+            engine.object_workers(sizes).unwrap();
+            let start = match medium && ms == 100 {
+                true => from_afar(usual),
+                false => (usual, false),
+            };
+            let requests = &engine.tuning.requests;
+            let found = (requests.limit(), requests.gradual());
+            assert_eq!(found, start, "{count} × {size} and {other}, {ms} ms");
+        }
+    }
+}
+
 #[test]
 fn transfers_start_by_route_endpoint_and_explicit_limits() {
     const MIB: u64 = 1 << 20;
@@ -1074,7 +1119,7 @@ async fn pending_read_exact_keeps_consumed_bytes_across_observations() {
 /// service start with all requests that their memory and descriptors allow.
 #[tokio::test(start_paused = true)]
 async fn tiny_uploads_start_by_what_their_connections_cost() {
-    // So that uploads' descriptor budget allows this many objects.
+    // As the binary does at startup, so that descriptors allow thousands of uploads.
     crate::raise_nofile();
     let limits = |size, connections, ms, extra: &[&str]| {
         let (engine, _temp) = route_engine("upload", extra);
@@ -1082,26 +1127,29 @@ async fn tiny_uploads_start_by_what_their_connections_cost() {
         engine.tuning.observe_control(round);
         let ahead = engine.tuning.ahead();
         ahead.opened(connections, round, Duration::from_micros(750));
+        // What memory and descriptors allow. A process can have fewer of them on macOS.
+        let most = crate::s3::tuning::small_object_capacity(size).unwrap();
+        assert!(most > 80, "{most}");
         let files = std::iter::repeat_n(size, 10_000);
         engine.object_workers(files).unwrap();
         async move {
             let first = engine.tuning.request_limit();
             tokio::time::sleep(Duration::from_secs(1)).await;
-            (first, engine.tuning.request_limit())
+            (first, engine.tuning.request_limit(), most)
         }
     };
     // 133 connections take a round trip, and fewer requests.
-    let (first, then) = limits(6000, 256, 100, &[]).await;
+    let (first, then, _) = limits(6000, 256, 100, &[]).await;
     assert_eq!((first, then), (80, 80));
     for (size, connections, ms) in [(6000, 31, 100), (15_000, 256, 100), (6000, 256, 10)] {
-        let (first, then) = limits(size, connections, ms, &[]).await;
-        let start = if ms < 20 { 64 } else { 4096 };
+        let (first, then, most) = limits(size, connections, ms, &[]).await;
+        let start = if ms < 20 { 64 } else { most };
         assert_eq!((first, then), (start, start), "{size} {connections} {ms}");
     }
     // The user knows how many objects are to be in progress.
     let fixed = ["--performance-tuning", "s3-objects=500"];
-    let (first, _) = limits(6000, 256, 100, &fixed).await;
-    assert_eq!(first, 4096);
+    let (first, _, most) = limits(6000, 256, 100, &fixed).await;
+    assert_eq!(first, most);
 }
 
 #[test]
@@ -1293,7 +1341,8 @@ fn files_get_ready_ahead_of_their_requests_only_as_far_as_upload_buffers_hold() 
 }
 
 #[tokio::test]
-async fn whole_object_batches_start_conservatively_and_can_tune_higher() {
+async fn whole_object_batches_start_by_distance_and_can_tune_higher() {
+    crate::raise_nofile();
     let initial = crate::s3::tuning::INITIAL_REQUESTS;
     for count in [16, 32, 33, 128, 4096] {
         let engine = planning_engine(&[]);
@@ -1308,16 +1357,28 @@ async fn whole_object_batches_start_conservatively_and_can_tune_higher() {
         requests.set_limit(1000);
         assert_eq!(concurrency.limit(), 256);
     }
-    for size_mib in [1, 2, 4, 8] {
-        for flags in [&[][..], &["--dry-run"][..]] {
-            let engine = planning_engine(flags);
-            engine.tuning.observe_control(Duration::from_millis(100));
-            let concurrency = engine
-                .object_workers(std::iter::repeat_n(size_mib * 1024 * 1024, 512))
-                .unwrap();
-            assert_eq!(concurrency.limit(), 2 * initial);
-            assert_eq!(engine.tuning.request_limit(), initial);
-            assert_eq!(concurrency.objects, 256);
+    let more = from_afar(initial).0;
+    for (route, ms, sizes, start) in [
+        ("download", 10, &[1, 2, 4, 8][..], initial),
+        ("download", 20, &[1, 2, 4], more),
+        ("download", 100, &[1, 2, 4], more),
+        ("download", 100, &[5, 8], initial),
+        ("upload", 100, &[1, 2, 4, 8], initial),
+        ("copy", 100, &[1, 2, 4, 8], initial),
+    ] {
+        for &size_mib in sizes {
+            for flags in [&[][..], &["--dry-run"][..]] {
+                let (engine, _temp) = route_engine(route, flags);
+                engine.tuning.observe_control(Duration::from_millis(ms));
+                let objects = std::iter::repeat_n(size_mib * 1024 * 1024, 512);
+                let concurrency = engine.object_workers(objects).unwrap();
+                let case = format!("{route} {ms} ms {size_mib} MiB {flags:?}");
+                assert_eq!(engine.tuning.request_limit(), start, "{case}");
+                if route == "download" {
+                    assert_eq!(concurrency.limit(), 2 * start, "{case}");
+                    assert_eq!(concurrency.objects, 256, "{case}");
+                }
+            }
         }
     }
     let engine = planning_engine(&["--performance-tuning", "s3-requests=64"]);

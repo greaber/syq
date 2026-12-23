@@ -385,6 +385,7 @@ fn approved_sources_never_admit_mutation_or_pathname_authority() {
             root: path.as_os_str().as_bytes().to_vec(),
             follow_root: false,
             refuses_directory: false,
+            contents: 0,
         },
         Request::CreateSendBudget { rate: 1 },
         Request::TcpListen {
