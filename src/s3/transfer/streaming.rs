@@ -502,12 +502,7 @@ impl Engine {
                 let exact = if key.is_empty() {
                     None
                 } else if directory {
-                    if client::head(self.source_client(), source_bucket, &key)
-                        .await?
-                        .is_some()
-                    {
-                        return Err(report::ObjectAtPrefix(key).into());
-                    }
+                    self.check_prefix(source_bucket, &key).await?;
                     None
                 } else {
                     self.source_head(&key, false).await?

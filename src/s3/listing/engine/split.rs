@@ -526,6 +526,10 @@ impl Expected {
             keys: self.keys,
         }
     }
+    /// Whether there were more keys than a page shows.
+    pub fn goes_on(&self) -> bool {
+        self.keys > PAGE
+    }
     /// Whether both name the same directories, with about as much in them.
     pub fn agrees(&self, other: &Self) -> bool {
         let (few, many) = (self.keys.min(other.keys), self.keys.max(other.keys));

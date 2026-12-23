@@ -18,7 +18,7 @@ use super::super::{
     },
     local::{self, Source},
     report::{MatchBasis, Outcome},
-    seen::{Seen, Shown, COMPARED, FEW},
+    seen::{Seen, Shown, COMPARED, FEW, LARGE},
     Route,
 };
 use super::{
@@ -45,7 +45,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Semaphore;
 
 /// The most and the fewest keys to ask for on a page. A connection starts out
 /// slowly, so over a long distance several small pages arrive sooner than a
@@ -119,8 +118,7 @@ impl Engine {
     /// whether that listed the destination.
     pub(super) async fn recall_uploads(&self, plan: &[Source]) -> Result<bool> {
         let few = plan.len() < FEW;
-        if !self.remembers() || (few && plan.iter().all(|source| source.object_size() <= COMPARED))
-        {
+        if !self.remembers() || (few && plan.iter().all(|source| source.object_size() <= LARGE)) {
             return Ok(false);
         }
         let prefix = &self.destination_prefixes()?[0];
@@ -442,11 +440,6 @@ impl Engine {
         );
         self.expect_copies(&sources, &copies)?;
         let _ = (self.sources.set(sources), self.seen.set(copies));
-        // Beside these, one request asks about the source's name.
-        let requests = self.tuning.request_limit() - 1;
-        if !self.args.delete && requests > 2 {
-            let _ = self.listings.set(Semaphore::new(requests));
-        }
         Ok(())
     }
     /// Expect the copies where a listing found the sources, or is about to.
@@ -456,10 +449,13 @@ impl Engine {
         let one = self.args.native.locations.len() == 2;
         Ok(one && copies.expect_copies(&self.copies_prefix()?, sources))
     }
-    /// The requests that both listings of a copy between buckets share, if they
-    /// run at the same time.
-    pub(super) fn shared_listings(&self) -> Option<&Semaphore> {
-        self.listings.get()
+    /// Whether to list the destination of a copy beside its source.
+    pub(super) fn lists_both(&self) -> bool {
+        self.sources.get().is_some() && !self.args.delete && self.tuning.request_limit() > 3
+    }
+    /// What is noted about the objects that a copy reads, if anything.
+    pub(super) fn source_records(&self) -> Option<&Arc<Seen>> {
+        self.sources.get().or_else(|| self.seen.get())
     }
     /// Where all that a copy between buckets plans will be.
     fn copies_prefix(&self) -> Result<String> {
@@ -497,7 +493,10 @@ impl Engine {
             self.listing.notified().await;
             // A few keys show whether there is anything.
             let store = self.destination_pages(discovery::SAMPLE);
-            let page = listing::engine::read(&store, &prefix, false, None).await?;
+            let slot = self.tuning.requests.acquire().await;
+            let page = listing::engine::read(&store, &prefix, false, None);
+            let page = slot.run(page).await?;
+            drop(slot);
             if page.complete && page.entries.len() <= discovery::SAMPLE {
                 page.entries.iter().for_each(|entry| {
                     seen.listed(entry);
@@ -523,7 +522,7 @@ impl Engine {
             .destination_listing_concurrency()
             .min(self.tuning.request_limit() - 1);
         let options = client::ListOptions {
-            slots: self.shared_listings(),
+            requests: Some(&self.tuning.requests),
             seen: Some(seen),
             again: true,
             decided: true,
@@ -545,7 +544,7 @@ impl Engine {
         &self,
         plan: impl Future<Output = Result<super::DownloadPlan>>,
     ) -> Result<super::DownloadPlan> {
-        let both = self.shared_listings().and(self.sources.get());
+        let both = self.sources.get().filter(|_| self.lists_both());
         let Some((sources, seen)) = both.zip(self.seen.get()) else {
             return plan.await;
         };
@@ -689,6 +688,13 @@ impl Engine {
                 self.open_seen(&names.join("\n"), None)
             });
         }
+    }
+    /// Whether an earlier download noted where to list `prefix`, and found more
+    /// there than a page shows. A page of it read ahead would be of no use.
+    pub(super) fn notes_pages(&self, prefix: &str) -> bool {
+        let records = self.source_records();
+        let expected = records.and_then(|seen| seen.expected(prefix));
+        expected.is_some_and(|expected| expected.goes_on())
     }
     /// Whether an earlier copy found objects under what this download names, or
     /// left files here, so that it lists there before it knows that no object
@@ -850,12 +856,12 @@ fn in_memory(file: &File, size: usize) -> bool {
 }
 
 /// Whether there are files in the directory at `path`.
-pub(super) fn holds_files(destination: Option<&Root>, path: &str) -> bool {
+pub(super) fn holds_files(destination: Option<&Arc<super::Destination>>, path: &str) -> bool {
     let empty = |root: &Root| {
         let directory = root.open_directory(&RelativePath::new(path.as_bytes())?)?;
         root.open_directory_is_empty(&directory)
     };
-    destination.is_some_and(|root| empty(root).is_ok_and(|empty| !empty))
+    destination.is_some_and(|destination| empty(&destination.root).is_ok_and(|empty| !empty))
 }
 
 /// Pages of at most so many keys.
