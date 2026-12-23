@@ -77,9 +77,6 @@ const FEW: usize = 8;
 /// share of the path.
 const SECOND_TRIES: usize = 3;
 const ROOM: f64 = 0.3;
-/// The speed of the first try is that of its last few megabytes, since a connection
-/// takes an upload in steps.
-const SOME_STEPS: f64 = (3 << 20) as f64;
 
 /// What the budget knows of the long requests in flight.
 #[derive(Default)]
@@ -308,14 +305,11 @@ impl Moving {
         if !self.upload || rest == 0 || moved.again || moved.second_try {
             return None;
         }
-        let took = moved.took(now);
-        let took = took.filter(|took| *took >= RAMP * pace.round)?;
-        let mark = pace.mark(took, moved.bytes);
-        let average = moved.bytes as f64 / took;
-        let span = (SOME_STEPS / average.max(1.0)).max(LAST_ROUNDS * pace.round);
-        let speed = moved.trail.back(mark, span).map_or(average, |then| {
-            (mark.bytes - then.bytes) as f64 / (mark.took - then.took)
-        });
+        let mark = pace.mark(moved.took(now)?, moved.bytes);
+        let span = (STEPS / pace.usual).max(LAST_ROUNDS * pace.round);
+        let then = moved.trail.back(mark, span);
+        let then = then.filter(|then| then.took >= RAMP * pace.round)?;
+        let speed = (mark.bytes - then.bytes) as f64 / (mark.took - then.took);
         let left = rest as f64 / speed.max(1.0);
         let next = (CONNECT + RAMP) * pace.round + self.size as f64 / path;
         (left > next).then_some(left)
@@ -484,15 +478,14 @@ impl Overdue {
     /// Give the upload that will take longest a second try with this share of the
     /// `path` if that would be done sooner, unless uploads have sent enough in vain.
     fn try_twice(&mut self, now: Instant, pace: Pace, path: f64) {
+        // One of both tries will be. The others are left to `outlasts`, and to the marks
+        // that it needs.
+        let affords = |moving: &&Arc<Moving>| self.affords(moving.size);
         let late = |moving: &Arc<Moving>| Some((moving.late(now, pace, path)?, moving.clone()));
-        let late = self.moving.iter().filter_map(late);
+        let late = self.moving.iter().filter(affords).filter_map(late);
         let Some((left, moving)) = late.max_by(|a, b| a.0.total_cmp(&b.0)) else {
             return;
         };
-        // One of both tries will be.
-        if !self.affords(moving.size) {
-            return;
-        }
         self.vain += moving.size;
         let mut progress = moving.progress();
         progress.second_try = true;
@@ -712,11 +705,11 @@ impl Permit {
         }
         // It has a slot of its own, and takes kilobytes that other uploads do not need.
         let mut second = Box::pin(async {
-            let slot = budget.acquire().await;
+            let mut slot = budget.acquire().await;
+            // The first one counts as the request.
+            slot.unused = true;
             let sending = SECOND_TRY.scope((), send(attempt.report_second()));
-            let result = slot.run(sending).await;
-            slot.unused();
-            result
+            slot.run(sending).await
         });
         Some(tokio::select! {
             biased;

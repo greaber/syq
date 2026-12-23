@@ -526,6 +526,65 @@ async fn the_last_slow_uploads_have_a_second_try() {
     assert!(last.last(true).is_empty(), "{:?}", last.late());
 }
 
+/// A connection that comes up to speed, or gets faster once the others are done, needs no
+/// second try. One that stays slow does.
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_gains_speed_has_no_second_try() {
+    for (speeds, late) in [([1, 200], vec![]), ([1, 1], vec![0])] {
+        let mut copy = Fixture::new(16, 100_000 * MIB);
+        copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+        for i in 0..16 {
+            let speed = if i == 0 { speeds[0] } else { 20 };
+            copy.send(true, 64 * MIB, speed * MIB).await;
+        }
+        copy.run(3.0).await;
+        copy.requests.truncate(1);
+        copy.left.store(64 * MIB, Relaxed);
+        copy.requests[0].speed = speeds[1] * MIB;
+        // At its speed until now, the rest would take a minute.
+        copy.run(0.25).await;
+        assert_eq!(copy.last(true), late, "{speeds:?}");
+    }
+    let mut copy = Fixture::new(16, 100_000 * MIB);
+    copy.budget.state.lock().unwrap().overdue.done = 1 << 40;
+    for _ in 0..16 {
+        copy.send(true, 64 * MIB, 20 * MIB).await;
+    }
+    copy.run(3.0).await;
+    copy.requests.truncate(1);
+    copy.left.store(2 * 64 * MIB, Relaxed);
+    // A new one doubles its speed in each round trip.
+    copy.send(true, 64 * MIB, MIB / 4).await;
+    copy.requests.remove(0);
+    copy.left.store(64 * MIB, Relaxed);
+    for _ in 0..8 {
+        copy.run(0.02).await;
+        copy.requests[0].speed *= 2;
+        assert!(copy.last(true).is_empty(), "{:?}", copy.late());
+    }
+}
+
+/// An upload that is too large for a second try is not kept from going again by looking
+/// for one, nor does it keep a smaller one from having it.
+#[tokio::test(start_paused = true)]
+async fn one_that_is_too_large_for_a_second_try_stands_in_nobodys_way() {
+    let mut copy = Fixture::new(16, 100_000 * MIB);
+    for i in 0..16 {
+        let (size, speed) = match i {
+            0 => (64, 5),
+            1 => (16, 2),
+            _ => (64, 40),
+        };
+        copy.send(true, size * MIB, speed * MIB).await;
+    }
+    copy.run(0.4).await;
+    copy.requests.truncate(2);
+    copy.left.store(80 * MIB, Relaxed);
+    copy.budget.state.lock().unwrap().overdue.done = 8 * 40 * MIB;
+    copy.run(3.0).await;
+    assert_eq!((copy.late(), copy.overdue()), (vec![1], vec![0]));
+}
+
 /// One of both tries of an upload is in vain.
 #[tokio::test(start_paused = true)]
 async fn second_tries_count_as_sent_in_vain() {
