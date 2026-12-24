@@ -2606,8 +2606,13 @@ pub(crate) enum WireResponse<Data> {
 /// What `Request::JudgeNames` tells about a group of names, by their places in it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NameVerdict {
-    /// Each is an entry of its own.
+    /// Each is an entry of its own, as are others in the directory that differ in the same
+    /// way.
     Apart,
+    /// Each is an entry of its own, but that tells nothing about others. Samba can have
+    /// two names that were put there in another way, and still take two new ones for the
+    /// same.
+    Alone,
     /// These two are one.
     One(u32, u32),
     /// These two can be one, but nothing tells.

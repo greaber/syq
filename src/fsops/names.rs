@@ -16,7 +16,8 @@ pub(crate) fn judge_names(
     groups: &[u32],
     minimum: usize,
 ) -> Result<Vec<NameVerdict>> {
-    let mut found = look_up(root, paths, minimum)?.into_iter();
+    let found = look_up(root, paths, minimum).into_iter();
+    let mut found = found.collect::<Result<Vec<_>>>()?.into_iter();
     let mut verdicts = Vec::with_capacity(groups.len());
     let mut unsure = Vec::new();
     for size in groups {
@@ -42,13 +43,15 @@ pub(crate) fn judge_names(
     }
     ensure!(paths.is_empty(), "names without a group");
     // If a directory does not take yet another spelling of a name for it, it takes none.
+    // If this cannot be found out, as where that is a directory of somebody else, it
+    // tells nothing.
     let others = unsure.iter().map(|(_, group, _)| other_spelling(group));
     let others: Vec<_> = others.collect();
     let known: Vec<_> = others.iter().flatten().cloned().collect();
-    let mut known = look_up(root, &known, minimum)?.into_iter();
+    let mut known = look_up(root, &known, minimum).into_iter();
     let mut sets = Vec::new();
     for ((verdict, group, found), other) in unsure.into_iter().zip(others) {
-        if other.is_some() && known.next().flatten().is_none() {
+        if other.is_some() && matches!(known.next(), Some(Ok(None))) {
             continue;
         }
         sets.extend(found.into_iter().map(|set| (verdict, group, set)));
@@ -59,18 +62,18 @@ pub(crate) fn judge_names(
     let mut all: Vec<_> = all.collect();
     follow(root, &mut all)?;
     for routes in all {
-        if let Some(verdict) = routes.judge() {
-            verdicts[routes.verdict] = verdict;
-        }
+        verdicts[routes.verdict] = match routes.judge() {
+            Some(verdict) => verdict,
+            None if routes.numbered => continue,
+            None => NameVerdict::Alone,
+        };
     }
     Ok(verdicts)
 }
 
-fn look_up(root: &Arc<Root>, paths: &[PathBytes], minimum: usize) -> Result<Vec<Option<Entry>>> {
+fn look_up(root: &Arc<Root>, paths: &[PathBytes], minimum: usize) -> Vec<Result<Option<Entry>>> {
     let look = |parent: &mut _, path: &PathBytes| strict_stat_with_parent(root, parent, path);
-    let parallelism = Parallelism::PoolForLookups;
-    let found = parallel_map_init_in(parallelism, minimum, paths, || None, look);
-    found.into_iter().collect()
+    parallel_map_init_in(Parallelism::PoolForLookups, minimum, paths, || None, look)
 }
 
 /// Some of the names in a group, which inode numbers do not tell apart.
@@ -133,10 +136,10 @@ fn same_directories(
     let paths = numbered.flat_map(|(_, group, set)| set.members.iter().map(|at| &group[*at]));
     let directories: BTreeSet<_> = paths.map(|path| split_name(path).0.to_vec()).collect();
     let directories: Vec<_> = directories.into_iter().collect();
-    let found = look_up(root, &directories, minimum)?;
+    let found = look_up(root, &directories, minimum);
     let mut first = HashMap::new();
-    let same = directories.iter().zip(&found).map(|(path, entry)| {
-        let entry = entry.as_ref().context("a directory is gone")?;
+    let same = directories.iter().zip(found).map(|(path, entry)| {
+        let entry = entry?.context("a directory is gone")?;
         let first = first.entry((entry.dev, entry.ino)).or_insert(path);
         Ok((path.clone(), first.to_vec()))
     });
@@ -172,6 +175,7 @@ fn other_spelling(paths: &[PathBytes]) -> Option<PathBytes> {
 struct Routes<'a> {
     verdict: usize,
     members: Vec<usize>,
+    numbered: bool,
     /// What their paths consist of.
     names: Vec<Vec<&'a [u8]>>,
     /// The first part in which two of them differ.
@@ -216,6 +220,7 @@ impl<'a> Routes<'a> {
         Self {
             verdict,
             places,
+            numbered: set.numbered,
             settled: names.iter().all(|names| names.len() == first),
             unsure: None,
             members: set.members,
@@ -384,7 +389,12 @@ mod tests {
                 (&["b/A", "b/a", "b/A"], NameVerdict::One(0, 2)),
             ] {
                 let judged = judge_names(&root, &bytes(group), &[group.len() as u32], 2);
-                assert_eq!(judged.unwrap(), [verdict], "{group:?} {trusted}");
+                let judged = judged.unwrap().into_iter().map(|verdict| match verdict {
+                    // Only the numbers and another spelling tell about others.
+                    NameVerdict::Alone if !trusted => NameVerdict::Apart,
+                    other => other,
+                });
+                assert_eq!(judged.collect::<Vec<_>>(), [verdict], "{group:?} {trusted}");
             }
         }
         // Several groups, and sizes that do not fit.
@@ -467,6 +477,27 @@ mod tests {
         ];
         let one = Some(NameVerdict::One(0, 1));
         assert_eq!(listed(&root, &groups).unwrap(), [one, one, None, one, None]);
+    }
+
+    /// A directory with another spelling that is closed to us is no reason to fail.
+    #[test]
+    fn what_cannot_be_looked_up_tells_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if is_superuser() {
+            return;
+        }
+        let there = ["Photos/sub/x", "photos/sub/x", "PhotoS/other"];
+        let (directory, root) = root_with(&there);
+        root.assume_profile_for_test(Profile {
+            link_counts_trusted: false,
+            ..Profile::LOCAL
+        });
+        let closed = directory.path().join("PhotoS");
+        let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        let judged = judge_names(&root, &bytes(&["Photos/sub", "photos/sub"]), &[2], 2);
+        mode(0o700);
+        assert_eq!(judged.unwrap(), [NameVerdict::Alone]);
     }
 
     #[test]

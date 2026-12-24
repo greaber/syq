@@ -6947,11 +6947,8 @@ fn run_transfer(
         dst_seen: DestinationClaims::new(
             automatic_scan && opts.src_remote && !opts.delete && args.mapping.input.is_none(),
         ),
-        lookalikes: (opts.moving && !opts.dry_run).then(|| {
-            // Those whose inode numbers can be trusted treat all names alike.
-            let uniform = numbered_device.is_some();
-            lookalikes::Lookalikes::new(!multiple_distinct_sources, uniform)
-        }),
+        lookalikes: (opts.moving && !opts.dry_run)
+            .then(|| lookalikes::Lookalikes::new(!multiple_distinct_sources)),
         all_directories_new: true,
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),

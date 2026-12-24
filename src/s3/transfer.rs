@@ -1210,9 +1210,7 @@ impl Engine {
                 let moves = self.args.copy_policy.moving && !self.args.dry_run;
                 let paths = plan.iter().filter(|_| moves);
                 let paths = paths.map(|job| (job.path.as_bytes(), job.kind == ObjectKind::Dir));
-                let profile = destination.root.profile();
-                let uniform = profile.link_counts_trusted && profile.hard_links;
-                let alike = lookalikes::among(paths, uniform);
+                let alike = lookalikes::among(paths);
                 let mut timed = |job| (job, service_times.next().flatten());
                 let mut end_if_failed = |result: Result<()>| {
                     if result.is_err() && !self.cancelled.load(Relaxed) {
@@ -1244,14 +1242,11 @@ impl Engine {
                 }
                 finishes = true;
                 self.progress.finish_transfer();
-                if !alike.is_empty() {
-                    let root = &destination.root;
+                let root = &destination.root;
+                lookalikes::settle(alike, b"", &self.progress, |paths, sizes| {
                     let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
-                    let (paths, sizes) = lookalikes::paths(&alike);
-                    let verdicts = judge_names(root, &paths, &sizes, minimum)
-                        .context("look for the moved files")?;
-                    lookalikes::report_conflicts(&alike, &verdicts, b"", &self.progress)?;
-                }
+                    judge_names(root, &paths, sizes, minimum).context("look for the moved files")
+                })?;
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
                     "SYQ_TEST_FINALIZATION_READY_FILE",

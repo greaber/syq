@@ -3623,8 +3623,8 @@ impl RestrictedAuthority {
                 }
             }
             Request::JudgeNames { paths, .. } => {
-                // This reads the directories that they are in, but tells nothing about
-                // other names there. A mapping names all that may be looked at.
+                // This also looks for other spellings and reads directories, but tells only
+                // what these are to each other. A mapping names all that may be looked at.
                 if self.mapping.is_some() {
                     bail!("mapping grants do not authorize judging names");
                 }
