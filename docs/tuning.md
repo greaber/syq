@@ -58,10 +58,10 @@ directories when it writes small files there, unless it writes them in
 place. On NFS and FUSE mounts such as SSHFS, workers that add many new files
 to the same directory put their temporary files in hidden directories of
 their own there, and remove those again. That is often much faster. If files
-do not arrive faster that way, because the server has too much to do, syq
-notices and does it less or not at all for a while. Thousands of files in a
-single directory still take much longer than the same files in several, and
-more workers help little.
+arrive too slowly that way, for example because the server has too much to do,
+syq does it less, or not at all for a while. Thousands of files in a single
+directory still take much longer than the same files in several, and more
+workers help little.
 
 To limit workers while keeping automatic adjustments for
 [low memory](resource-limits.md#when-resources-are-scarce) and slow

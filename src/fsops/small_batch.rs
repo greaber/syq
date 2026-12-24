@@ -2355,6 +2355,7 @@ impl FsOps {
         // Closing a file is a round trip on NFS too, so on a network
         // filesystem the files are finished and closed on threads as well.
         let finish = |(index, stage, staged): (usize, SmallStage, PublishedStage)| {
+            let _step = under_way.step();
             let result = self
                 .finish_small_stage(&puts[index], stage, staged)
                 .map_err(|error| wire_error(&error));

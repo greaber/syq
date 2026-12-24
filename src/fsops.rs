@@ -797,11 +797,6 @@ pub struct FsOps {
     deletions: Option<crate::deletion::Batch>,
     prepared_small_copy: Option<PreparedSmallCopy>,
     small_writers: OnceLock<Option<rayon::ThreadPool>>,
-    /// Runs do not get a directory of their own for new files any more, as
-    /// one could not have any or could link nothing from it
-    /// (`small_batch::apart`).
-    #[cfg(target_os = "linux")]
-    stages_beside: bool,
     /// How the current batch's turns in directories went, if they are on a
     /// network filesystem.
     directory_turns: Option<crate::proto::DirectoryTurns>,
@@ -1357,8 +1352,6 @@ impl FsOps {
             inherited_acls: Default::default(),
             prepared_small_copy: None,
             small_writers: OnceLock::new(),
-            #[cfg(target_os = "linux")]
-            stages_beside: false,
             directory_turns: None,
             patch_stream: None,
             compared_files: Default::default(),

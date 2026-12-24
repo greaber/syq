@@ -44,6 +44,10 @@ const MOST: usize = 64;
 /// there is none, since files come in bursts, and slowly at first.
 const SAMPLE: usize = 64;
 
+/// Once it was too much for the server, more runs may stage apart only when the
+/// copy has so many times as many files. So trying takes less and less of it.
+const AGAIN: usize = 4;
+
 /// Files are to come into a directory faster than one for so many changes.
 /// The usual way takes two, and some filesystems ask their servers something
 /// else in between. If it takes longer, the server has too much to do.
@@ -107,9 +111,12 @@ impl Trial {
     /// that says nothing. Return whether counting begins again.
     fn note(&mut self, files: usize, seconds: Option<f64>, now: Instant) -> bool {
         self.total += files;
-        if self.most == 0 && self.total >= self.next {
+        if self.most == 0 {
+            if self.total < self.next {
+                return false;
+            }
             // The server can be faster or slower by now.
-            self.change = Change::Unknown;
+            self.change = Change::Wanted;
             return self.set(FEWEST, now);
         }
         let Some(seconds) = seconds else {
@@ -131,9 +138,8 @@ impl Trial {
             if self.files < 2 * SAMPLE {
                 return false;
             }
-            // Too much for the server. Try more again when the copy is twice as
-            // far, so that this takes less and less of it.
-            self.next = 2 * self.total;
+            // Too much for the server.
+            self.next = AGAIN * self.total;
             let half = self.most / 2;
             return self.set(if half < FEWEST { 0 } else { half }, now);
         }
@@ -150,6 +156,11 @@ impl Trial {
         true
     }
 
+    /// No run stages apart from now on.
+    fn give_up(&mut self) {
+        (self.most, self.next) = (0, usize::MAX);
+    }
+
     /// Whether the caller is the one to find out how long a change takes.
     fn seeks(&mut self) -> bool {
         let wanted = self.change == Change::Wanted;
@@ -159,14 +170,12 @@ impl Trial {
         wanted
     }
 
-    /// So many changes took so many seconds, with nobody else about.
-    fn note_alone(&mut self, changes: usize, seconds: f64) {
-        self.change = if changes == 0 {
-            Change::Unknown
-        } else {
-            let seconds = seconds / changes as f64;
-            Change::Takes { seconds }
-        };
+    /// Changes `took` so many seconds each, with nobody else about.
+    fn note_alone(&mut self, mut took: Vec<f64>) {
+        took.sort_by(f64::total_cmp);
+        // Not the mean, since the server can be late with one of them.
+        let middle = took.get(took.len() / 2);
+        self.change = middle.map_or(Change::Unknown, |&seconds| Change::Takes { seconds });
         (self.files, self.seconds) = (0, 0.0);
     }
 }
@@ -205,12 +214,14 @@ static STATE: Mutex<State> = Mutex::new(State::new());
 static STEPS: RwLock<()> = RwLock::new(());
 
 /// To be held for a step. Nothing waits for a directory's turn meanwhile,
-/// since whoever has it needs a step to go on.
+/// since whoever has it needs a step to go on. A step may not enter a thread
+/// pool either, where a thread that waits can begin another step.
 pub(super) type Step = (RwLockReadGuard<'static, ()>, Turn);
 
-fn step() -> Step {
-    let steps = STEPS.read().unwrap_or_else(PoisonError::into_inner);
-    (steps, directory_gate::without_turns())
+/// Begin a step. None, without waiting, if the receiver is to stop.
+fn step() -> Option<Step> {
+    let steps = || STEPS.read().unwrap_or_else(PoisonError::into_inner);
+    (!sidecars::stopping()).then(|| (steps(), directory_gate::without_turns()))
 }
 
 /// A run of changes to one directory, which others count while it goes on.
@@ -240,7 +251,7 @@ impl Run {
 
     /// Begin a step of the run, for which it has its turn if it needs one.
     pub(super) fn step(&self) -> Option<Step> {
-        self.directory.is_some().then(step)
+        self.directory.as_ref().and_then(|_| step())
     }
 
     /// How many runs may stage apart at a time, if this one may.
@@ -365,6 +376,14 @@ impl OwnDirectory {
     }
 }
 
+/// Let no run stage apart any more, rather than have each one find out.
+fn give_up(why: &str) {
+    STATE.lock().unwrap().trial.give_up();
+    if crate::output::debug() {
+        crate::output::diagnostic!("syq: staging all new files beside their names: {why}");
+    }
+}
+
 impl FsOps {
     /// Put the new files of `run`, which all are for one directory, by way of
     /// a directory of their own, if that spares time. Return those that are
@@ -372,7 +391,7 @@ impl FsOps {
     pub(super) fn put_run_apart(
         &mut self,
         puts: &[SmallPut],
-        run: Vec<(usize, RootedTarget)>,
+        mut run: Vec<(usize, RootedTarget)>,
         under_way: &Run,
         results: &mut [SmallOutcome],
     ) -> Vec<(usize, RootedTarget)> {
@@ -385,7 +404,6 @@ impl FsOps {
         let most = under_way.most();
         let worth_it = run.len() >= LEAST
             && most > 0
-            && !self.stages_beside
             && !self.restricted_destination()
             && run.iter().all(|&(index, _)| is_new(&puts[index]))
             && self.small_writer_pool().is_some();
@@ -397,49 +415,53 @@ impl FsOps {
         };
         let (root, path) = (first.root.clone(), first.relative.clone());
         let created = if root.stages_apart() {
+            let _step = step();
             OwnDirectory::create(first, apart)
         } else {
             Err(anyhow!("not on this filesystem"))
         };
-        let own = match created {
-            Ok(Some(own)) => own,
+        let directory = match created {
+            Ok(Some(directory)) => directory,
             Ok(None) => return run,
             Err(error) => {
-                self.stage_beside(&format!("{error:#}"));
+                give_up(&format!("{error:#}"));
                 return run;
             }
         };
         for (_, target) in &run {
             self.uncache_rooted(&root, &target.relative);
         }
-        let (this, own) = (&*self, &own);
+        let (this, own) = (&*self, &directory);
         let pool = this.small_writer_pool().expect("it is there");
         let writing = this
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
         let bytes = AtomicU64::new(0);
-        let created = this.create_alone(own, puts, &run);
-        let created = created.into_iter().chain(std::iter::repeat_with(|| None));
-        let run = run.into_iter().zip(created).collect();
-        let staged = map_writes(Some(pool), run, |((index, target), created)| {
+        let stage = |((index, target), created): ((usize, RootedTarget), _)| {
             let put = &puts[index];
             let (target, staged) = this.stage_apart(own, index, put, target, created, &bytes);
             (index, target, staged)
-        });
+        };
+        // Those that are open already first, so that no more than
+        // `PARALLEL_WRITES` ever are.
+        let created = this.create_alone(own, puts, &run);
+        let others = run.split_off(created.len());
+        let mut staged = map_writes(Some(pool), run.into_iter().zip(created).collect(), stage);
+        let others = others.into_iter().map(|file| (file, None)).collect();
+        staged.append(&mut map_writes(Some(pool), others, stage));
         writing.bytes(bytes.into_inner());
         drop(writing);
         let mut clock = TurnClock(Some((Instant::now(), Default::default())));
         let (mut linked, mut left) = (0, Vec::new());
         pool.in_place_scope(|scope| {
             // A run that is to stop only cleans up, without waiting.
-            let goes_on = || !sidecars::stopping();
-            let _turn = goes_on().then(|| root.mutation_turn(&path).ok());
+            let _turn = (!sidecars::stopping()).then(|| root.mutation_turn(&path).ok());
             clock.lap(|turns| &mut turns.waited);
             // As it is now, like for any publication.
-            let siblings = (goes_on().then(|| root.sibling_directory(&path).ok())).flatten();
+            let siblings = step().and_then(|_step| root.sibling_directory(&path).ok());
             for (index, target, staged) in staged {
-                let siblings = siblings.as_ref().filter(|_| goes_on());
-                let _step = step();
+                let goes_on = step();
+                let siblings = siblings.as_ref().filter(|_| goes_on.is_some());
                 let is_linked = staged.as_ref().zip(siblings).is_some_and(|(staged, to)| {
                     let (_, leaf) = target.relative.leaf().expect("the name of a file");
                     own.directory.link(&staged.0, to, leaf).is_ok()
@@ -459,7 +481,7 @@ impl FsOps {
                 // directory.
                 if let Some((handle, _)) = staged {
                     scope.spawn(move |_| {
-                        let _step = (!sidecars::stopping()).then(step);
+                        let _step = step();
                         // An NFS client keeps a removed file that is in use,
                         // under another name.
                         drop(handle);
@@ -476,17 +498,11 @@ impl FsOps {
         self.note_turns(clock);
         if linked == 0 {
             // Hardly because all names were taken.
-            self.stage_beside("no hard link was possible");
+            give_up("no hard link was possible");
         }
+        let _step = step();
+        drop(directory);
         left
-    }
-
-    /// Give up on directories for runs, rather than try again each time.
-    fn stage_beside(&mut self, why: &str) {
-        self.stages_beside = true;
-        if crate::output::debug() {
-            crate::output::diagnostic!("syq: staging all new files beside their names: {why}");
-        }
     }
 
     /// If this run is to find out how long a change takes on a server that has
@@ -502,15 +518,17 @@ impl FsOps {
             return Vec::new();
         }
         let _alone = STEPS.write().unwrap_or_else(PoisonError::into_inner);
-        let began = Instant::now();
+        let mut took = Vec::new();
         let first = run.iter().take(LEAST);
-        let created: Vec<_> = first
-            .map(|&(index, _)| own.create_file(index, &puts[index]).ok())
-            .collect();
-        let changes = created.iter().flatten().count();
-        let took = began.elapsed().as_secs_f64();
+        let created = first.map(|&(index, _)| {
+            let began = Instant::now();
+            let created = own.create_file(index, &puts[index]).ok()?;
+            took.push(began.elapsed().as_secs_f64());
+            Some(created)
+        });
+        let created = created.collect();
         let mut state = STATE.lock().unwrap();
-        state.trial.note_alone(changes, took);
+        state.trial.note_alone(took);
         state
             .directories
             .values_mut()
@@ -654,6 +672,10 @@ mod tests {
         }
     }
 
+    fn gave_up() -> bool {
+        STATE.lock().unwrap().trial.next == usize::MAX
+    }
+
     fn names(files: usize) -> Vec<String> {
         (10..10 + files).map(|n| n.to_string()).collect()
     }
@@ -676,7 +698,7 @@ mod tests {
             assert!(results.iter().all(Result::is_ok), "{results:?}");
             assert_eq!(published(tree.path()), (names(files), apart));
             assert_eq!(told, apart == 1);
-            assert!(!ops.stages_beside);
+            assert!(!gave_up());
         }
     }
 
@@ -715,24 +737,35 @@ mod tests {
         for most in [AT_FIRST, FEWEST, 0] {
             assert!(!came_in(&mut trial, SAMPLE, 3.1));
             assert!(came_in(&mut trial, SAMPLE, 3.1));
-            assert_eq!((trial.most, trial.next), (most, 2 * trial.total));
+            assert_eq!((trial.most, trial.next), (most, AGAIN * trial.total));
         }
-        // There are some again when the copy is twice as far, and with a new
-        // look at the server. Until then, files are put the usual way.
-        trial.note(trial.next - trial.total - 1, None, Instant::now());
+        // There are some again when the copy is that much further, and with a
+        // new look at the server, however files come in until then.
+        let next = trial.next;
+        came_in(&mut trial, 2 * SAMPLE, 3.1);
+        let left = next - trial.total;
+        came_in(&mut trial, left - 1, 1.0);
         assert_eq!(trial.most, 0);
         trial.note(1, None, Instant::now());
-        assert_eq!((trial.most, trial.change), (FEWEST, Change::Unknown));
+        assert_eq!((trial.most, trial.change), (FEWEST, Change::Wanted));
+        // But never once it was found to be impossible.
+        trial.change = Change::Takes { seconds: 1.0 };
+        trial.give_up();
+        for changes in [1.0, 4.0, 4.0, 1.0] {
+            came_in(&mut trial, 100 * SAMPLE, changes);
+            assert_eq!(trial.most, 0);
+        }
     }
 
     #[test]
-    fn there_are_not_more_runs_until_the_copy_is_twice_as_far() {
+    fn there_are_not_more_runs_until_the_copy_is_much_further() {
         let mut trial = trial_with_known_change();
         came_in(&mut trial, 2 * SAMPLE, 3.1);
-        assert_eq!((trial.most, trial.next), (FEWEST, 4 * SAMPLE));
-        came_in(&mut trial, SAMPLE, 1.0);
-        assert_eq!(trial.most, FEWEST);
-        came_in(&mut trial, SAMPLE, 1.0);
+        assert_eq!((trial.most, trial.total), (FEWEST, 2 * SAMPLE));
+        while trial.total < AGAIN * 2 * SAMPLE {
+            assert_eq!(trial.most, FEWEST);
+            came_in(&mut trial, SAMPLE, 1.0);
+        }
         assert_eq!(trial.most, 2 * FEWEST);
     }
 
@@ -745,14 +778,14 @@ mod tests {
         // Nothing is decided until it has.
         came_in(&mut trial, 2 * SAMPLE, 100.0);
         assert!(trial.most == AT_FIRST && !trial.seeks());
-        trial.note_alone(8, 4.0);
+        trial.note_alone(vec![0.6, 0.1, 9.0, 0.5, 0.4]);
         let takes = Change::Takes { seconds: 0.5 };
         assert_eq!((trial.change, trial.files), (takes, 0));
         // If it fails, another one is to try.
         let mut trial = Trial::new();
         came_in(&mut trial, SAMPLE, 1.0);
         assert!(trial.seeks());
-        trial.note_alone(0, 1.0);
+        trial.note_alone(Vec::new());
         came_in(&mut trial, SAMPLE, 1.0);
         assert!(trial.seeks());
     }
@@ -892,10 +925,10 @@ mod tests {
             hard_links: false,
             ..Profile::LOCAL
         });
-        assert!(!ops.stages_beside);
+        assert!(!gave_up());
         write(&mut ops, puts(12));
         assert_eq!(published(tree.path()), (names(12), 0));
-        assert!(ops.stages_beside);
+        assert!(gave_up());
     }
 
     #[test]
@@ -919,7 +952,7 @@ mod tests {
             }
             // Nothing is left of the run's directory, and there can be more.
             assert_eq!(fs::read_dir(tree.path().join("many")).unwrap().count(), 9);
-            assert!(!ops.stages_beside);
+            assert!(!gave_up());
         }
     }
 
@@ -1016,6 +1049,6 @@ mod tests {
         assert!(results.iter().all(Result::is_ok), "{results:?}");
         assert_eq!(fs::read_dir(many).unwrap().count(), 9);
         // Other directories can still have one beside their files.
-        assert_eq!((CREATED.get(), ops.stages_beside), (0, false));
+        assert_eq!((CREATED.get(), gave_up()), (0, false));
     }
 }
