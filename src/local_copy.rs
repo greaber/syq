@@ -32,17 +32,20 @@ impl Zfs {
     pub(crate) fn here() -> Self {
         static HERE: OnceLock<Zfs> = OnceLock::new();
         *HERE.get_or_init(|| {
+            // A container can hide this as an empty file or directory.
             let modules = std::path::Path::new("/sys/module");
             let set = |name: &str| {
-                let value = std::fs::read(modules.join("zfs/parameters").join(name)).ok()?;
-                Some(value.trim_ascii() != b"0")
+                let path = modules.join("zfs/parameters").join(name);
+                let value = std::fs::read_to_string(path).ok()?;
+                value.trim_ascii().parse().ok().map(|value: i64| value != 0)
             };
+            let seen = |module| modules.join(module).is_dir();
             Self {
-                loaded: match (modules.join("zfs").try_exists(), modules.try_exists()) {
-                    (Ok(true), _) => Some(true),
-                    // Without any module, they are hidden.
-                    (Ok(false), Ok(true)) => Some(false),
-                    _ => None,
+                loaded: match (seen("zfs"), seen("kernel")) {
+                    (true, _) => Some(true),
+                    // There is always the other one.
+                    (false, true) => Some(false),
+                    (false, false) => None,
                 },
                 clones: set("zfs_bclone_enabled"),
                 syncs: set("zfs_dmu_offset_next_sync"),
