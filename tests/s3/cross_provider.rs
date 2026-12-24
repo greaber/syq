@@ -2213,6 +2213,123 @@ fn two_prefixes_naming_one_bucket_cannot_overlap() {
     assert_eq!(store.object("data", "copy/a.txt").unwrap().body, b"alpha");
 }
 
+/// Nothing tells that two endpoints lead to one bucket, as the public and the
+/// internal address of a service do, but that both have the same objects.
+#[test]
+fn one_bucket_behind_two_endpoints_is_noticed_before_anything_is_deleted() {
+    for (args, copies) in [
+        (
+            &[
+                "mv",
+                "--from",
+                "a://data",
+                "--srcs-in",
+                "logs",
+                "--to",
+                "b://data/logs",
+            ][..],
+            false,
+        ),
+        (
+            &[
+                "mv",
+                "--from",
+                "a://data",
+                "--srcs-in",
+                "logs",
+                "--to",
+                "b://data/logs/sub",
+            ],
+            false,
+        ),
+        // The copies are made, and the sources are what `--prune` finds beside them.
+        (
+            &[
+                "cp",
+                "--prune",
+                "--from",
+                "a://data/logs/sub",
+                "--to",
+                "b://data/logs",
+            ],
+            true,
+        ),
+        (
+            &[
+                "cp",
+                "--prune-before",
+                "--from",
+                "a://data/logs/sub",
+                "--to",
+                "b://data/logs",
+            ],
+            false,
+        ),
+    ] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let store = Store::start(
+            "one-key",
+            &[
+                ("data", "logs/a.txt", b"alpha", &[]),
+                ("data", "logs/sub/b.txt", b"bravo", &[]),
+            ],
+        );
+        let before = store.keys("data");
+        let other_name = store.address.replace("127.0.0.1", "localhost");
+        assert_ne!(other_name, store.address);
+        let output = syq(temp.path())
+            .env(
+                "SYQ_S3_ENDPOINT",
+                format!("a={}|b={other_name}", store.address),
+            )
+            .env("SYQ_S3_ACCESS_KEY_ID", "a=one-key|b=one-key")
+            .env("SYQ_S3_SECRET_ACCESS_KEY", "a=c2VjcmV0|b=c2VjcmV0")
+            .args(args)
+            .arg("--no-progress")
+            .capture_output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            output_text(&output).contains("one bucket under two names"),
+            "{args:?}: {}",
+            output_text(&output)
+        );
+        let after = store.keys("data");
+        assert!(after.is_superset(&before), "{args:?}: {after:?}");
+        assert_eq!(after != before, copies, "{args:?}: {after:?}");
+    }
+}
+
+/// The same keys in two buckets are no reason to refuse.
+#[test]
+fn a_move_replaces_an_older_object_at_the_same_key_of_another_service() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let from = Store::start("a-key", &[("data", "logs/a.txt", b"alpha", &[])]);
+    let to = Store::start("b-key", &[("data", "logs/a.txt", b"older", &[])]);
+    let output = syq(temp.path())
+        .env(
+            "SYQ_S3_ENDPOINT",
+            format!("a={}|b={}", from.address, to.address),
+        )
+        .env("SYQ_S3_ACCESS_KEY_ID", "a=a-key|b=b-key")
+        .env("SYQ_S3_SECRET_ACCESS_KEY", "a=c2VjcmV0|b=c2VjcmV0")
+        .args([
+            "mv",
+            "--no-progress",
+            "--from",
+            "a://data",
+            "--srcs-in",
+            "logs",
+            "--to",
+            "b://data/logs",
+        ])
+        .capture_output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(from.keys("data").is_empty());
+    assert_eq!(to.object("data", "logs/a.txt").unwrap().body, b"alpha");
+}
+
 /// The URL of `store` under an AWS endpoint's host name, which debug builds
 /// resolve to the loopback address when told to.
 #[cfg(debug_assertions)]

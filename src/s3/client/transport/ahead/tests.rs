@@ -112,7 +112,7 @@ async fn a_request_can_take_a_connection_while_another_is_opening() {
         () = Service::settle(&service.connections, 1) => {}
     }
     let stalled = tokio::spawn(std::future::pending());
-    let turn = Turn(Together::new(1, ANY), 0);
+    let turn = Turn(Together::new(1, SURE, ANY), 0);
     ahead
         .state
         .lock()
@@ -217,7 +217,7 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     Service::settle(&service.open, 0).await;
     let failed = tokio::spawn(async { Err("no connection".into()) });
     let stalled = tokio::spawn(std::future::pending());
-    let turn = Turn(Together::new(1, ANY), 0);
+    let turn = Turn(Together::new(1, SURE, ANY), 0);
     for one in [failed, stalled] {
         let unused = &mut ahead.state.lock().unwrap().unused;
         unused.push_back((Instant::now(), Opening(one, turn.clone())));
@@ -226,6 +226,83 @@ async fn connections_that_are_of_no_use_are_not_taken() {
     let (others, ()) = tokio::join!(others, service.answer(4, 7));
     assert!(others.into_iter().all(|other| other.is_ok()));
     assert_eq!(unused(&ahead), 0);
+}
+
+/// A service may refuse more than so many connections, or leave them waiting. Requests go over
+/// those that it has accepted.
+#[tokio::test]
+async fn a_request_takes_a_connection_that_is_ready() {
+    let (service, ahead) = (Service::start().await, ahead(ANY));
+    ahead.opens_with(|to, Turn(_, place)| {
+        Box::pin(async move {
+            match place {
+                0 => std::future::pending().await,
+                1 => Err("refused".into()),
+                _ => {
+                    let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
+                    Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
+                }
+            }
+        })
+    });
+    let client = http_client_for(ahead.clone(), None, false);
+    ahead.expect(5);
+    let first = get(&client, &service.url);
+    tokio::join!(first, service.answer(1, 3)).0.unwrap();
+    let ready = || {
+        let state = ahead.state.lock().unwrap();
+        let ready = state.unused.iter().filter(|(_, one)| one.stage() > 0);
+        ready.count()
+    };
+    while ready() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // One goes over the connection of the first request, and the others over these.
+    let others = futures_util::future::join_all((0..3).map(|_| get(&client, &service.url)));
+    let (others, ()) = tokio::join!(others, service.answer(3, 3));
+    assert!(others.into_iter().all(|other| other.is_ok()));
+    assert_eq!(unused(&ahead), 2);
+}
+
+/// If that has been refused after all, it goes on to another one that has been accepted. If there
+/// is none, it opens its own, and does not wait for one that may be stuck.
+#[tokio::test]
+async fn a_request_takes_the_next_connection_if_one_has_failed() {
+    for one_is_accepted in [true, false] {
+        let service = Service::start().await;
+        let ahead = Arc::new(Ahead {
+            far: ANY,
+            kept: Duration::from_secs(1000),
+            ..Ahead::default()
+        });
+        let client = http_client_for(ahead.clone(), None, false);
+        let first = get(&client, &service.url);
+        tokio::join!(first, service.answer(1, 1)).0.unwrap();
+        let to: http::Uri = service.url.parse().unwrap();
+        let refused = || tokio::spawn(async { Err("refused".into()) });
+        let stuck = tokio::spawn(std::future::pending());
+        let mut opened = vec![(stuck, false), (refused(), true), (refused(), true)];
+        if one_is_accepted {
+            let accepted = tokio::spawn(async move {
+                let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
+                Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
+            });
+            opened.push((accepted, true));
+        }
+        for (one, there) in opened {
+            let together = Together::new(1, SURE, ANY);
+            together.seen.lock().unwrap().there[0] = there.then(Instant::now);
+            let opening = Opening(one, Turn(together, 0));
+            let unused = &mut ahead.state.lock().unwrap().unused;
+            unused.push_back((Instant::now(), opening));
+        }
+        // One goes over the connection of the first request.
+        let others = [(); 2].map(|()| get(&client, &service.url));
+        let others = futures_util::future::join_all(others);
+        let (others, ()) = tokio::join!(others, service.answer(2, 2));
+        assert!(others.into_iter().all(|other| other.is_ok()));
+        assert_eq!(unused(&ahead), 1);
+    }
 }
 
 /// Over HTTPS, a service may send session tickets before it gets a request.
@@ -301,7 +378,7 @@ async fn the_first_connection_tells_how_far_away_the_service_is() {
         let open = counted(&ahead);
         ahead.expect(4);
         ahead.asked(&uri);
-        assert!(ahead.take(&uri).is_none());
+        assert!(ahead.take(&uri, 0).is_none());
         ahead.connected(&elsewhere, FAR);
         assert_eq!(count(&open), 0);
         ahead.connected(&uri, first);
@@ -363,7 +440,7 @@ async fn unused_connections_close_after_a_while() {
     // No others take their place.
     ahead.asked(&uri);
     assert_eq!(unused(&ahead), 0);
-    assert!(ahead.take(&uri).is_none());
+    assert!(ahead.take(&uri, 0).is_none());
 }
 
 /// On a slow path, the handshakes of all connections would hold up the answers that the
@@ -414,7 +491,7 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
             });
             ahead.expect(all as usize + 1);
             ahead.asked(&uri);
-            assert!(ahead.take(&uri).is_none());
+            assert!(ahead.take(&uri, 0).is_none());
             ahead.connected(&uri, round);
             tokio::time::sleep(kept / 2).await;
             let went_on = || {
@@ -433,10 +510,46 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
             let about = (path / takes.as_secs_f64() - 1.0).abs() < 0.1;
             assert!(about || varies > 0, "{all} {each:?} {path}");
             // Each of the others goes on when a request takes it.
-            let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri).unwrap()).collect();
+            let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri, 0).unwrap()).collect();
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(went_on(), Vec::from_iter(0..go_on.max(taken.len() as u32)));
         }
+    }
+}
+
+/// If they may turn out not to be needed, none goes on unless all handshakes fit into one round
+/// trip.
+#[tokio::test(start_paused = true)]
+async fn none_goes_on_to_tls_on_a_slow_path_if_it_may_not_be_needed() {
+    let uri: http::Uri = "https://storage.example/".parse().unwrap();
+    let (all, round) = (15, Duration::from_secs(10_000));
+    let fits = round / (all * HANDSHAKE);
+    for (each, go_on) in [(fits - fits / 10, all), (fits + fits / 10, 0)] {
+        let (usual, kept) = (Ahead::default(), 10 * round);
+        let ahead = Arc::new(Ahead { kept, ..usual });
+        let (opened, gone_on) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+        let went_on = gone_on.clone();
+        ahead.opens_with(move |_, turn| {
+            let place = opened.fetch_add(1, Relaxed) as u32;
+            let gone_on = gone_on.clone();
+            Box::pin(async move {
+                turn.starts();
+                tokio::time::sleep(round + place * each).await;
+                turn.comes().await;
+                gone_on.fetch_add(1, Relaxed);
+                std::future::pending().await
+            })
+        });
+        ahead.may_expect(all as usize + 1);
+        ahead.asked(&uri);
+        assert!(ahead.take(&uri, 0).is_none());
+        ahead.connected(&uri, round);
+        tokio::time::sleep(kept / 2).await;
+        assert_eq!(went_on.load(Relaxed), go_on as usize, "{each:?}");
+        // Each of them goes on when a request takes it.
+        let taken: Vec<_> = (0..3).map(|_| ahead.take(&uri, 0).unwrap()).collect();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(went_on.load(Relaxed), taken.len().max(go_on as usize));
     }
 }
 
@@ -509,7 +622,7 @@ async fn connections_opened_ahead_tell_what_one_costs() {
 /// On a busy machine, the first connections may be there before others have been started.
 #[tokio::test(start_paused = true)]
 async fn a_path_is_not_judged_before_all_connections_have_been_started() {
-    let together = Together::new(64, Duration::from_millis(30));
+    let together = Together::new(64, SURE, Duration::from_millis(30));
     let turn = |place| Turn(together.clone(), place);
     let fast = || together.seen.lock().unwrap().fast;
     (0..48).for_each(|place| turn(place).starts());
@@ -529,7 +642,7 @@ async fn a_path_only_holds_up_what_was_started_sooner() {
     let millis = |millis| Duration::from_millis(millis);
     // They are started 10 ms apart, and the path lets one pass each `path` ms.
     for (path, spaced) in [(1, false), (10, false), (14, false), (16, true), (90, true)] {
-        let together = Together::new(64, millis(30));
+        let together = Together::new(64, SURE, millis(30));
         for place in 0..64 {
             let turn = Turn(together.clone(), place);
             tokio::spawn(async move {

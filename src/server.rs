@@ -552,6 +552,21 @@ fn handed_worker_ticket(hello: &Request) -> Option<crate::descriptor_broker::Des
     }
 }
 
+/// The answer of a worker that cannot start. A new SSH login can land on a
+/// different host, where the helper that the copy started with is absent.
+/// Distinguish that from one that refused the worker, and from anything else
+/// that is missing. The client decides (`receive_hello`): without a word, it
+/// would take the server for a busy one.
+fn worker_failure(error: &anyhow::Error) -> Response {
+    let mut failure = crate::fsops::wire_error(error);
+    if error.is::<crate::descriptor_broker::NoHelper>() {
+        failure.io_kind = Some(WireIoKind::NotFound);
+        Response::EndpointError(failure)
+    } else {
+        Response::Err(failure.message)
+    }
+}
+
 /// Give an SSH session's worker connection to the copy's receiver, which
 /// serves it on a thread as it serves a TCP worker, and wait until it has.
 /// The bytes already read (`prefix`) go with it.
@@ -562,17 +577,9 @@ fn hand_off_worker(
     let handed = match crate::descriptor_broker::hand_off_pipes(ticket, prefix, 0, 1) {
         Ok(handed) => handed,
         Err(error) => {
-            // A new SSH login can land on a different host where the
-            // original receiver's socket is absent. Distinguish that
-            // from a broker that actually refused the worker.
+            let error = error.context("hand the worker connection to the receiver");
             let mut writer = FrameWriter::new(io::stdout().lock(), false);
-            let mut failure = crate::fsops::wire_error(&error);
-            failure.message = format!("hand the worker connection to the receiver: {error:#}");
-            let _ = writer.write_msg(&if failure.io_kind == Some(WireIoKind::NotFound) {
-                Response::EndpointError(failure)
-            } else {
-                Response::Err(failure.message)
-            });
+            let _ = writer.write_msg(&worker_failure(&error));
             return Err(error);
         }
     };
@@ -1298,6 +1305,16 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
         .then(|| given_up::Worker::new(&ops));
     let stop = ops.stop();
+    // The copy, or this process, is about to end.
+    let ending = {
+        let lost = lost.clone();
+        move || {
+            lost.load(std::sync::atomic::Ordering::Acquire)
+                || crate::process::termination::is_terminating()
+                || crate::process::signals::service_is_ending()
+        }
+    };
+    ops.stop_removals_when(ending.clone());
     // The files a copy is writing are let go when its control ends; a
     // receiver that serves many copies would otherwise keep those that never
     // reached Finalize.
@@ -1325,19 +1342,21 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             bail!("restricted receiver rejected supplied source roots");
         }
         ConnectionRole::SourceWorker { roots, send_budget } => {
-            if let Some(ticket) = send_budget.as_ref().filter(|_| source_authority.is_none()) {
-                anyhow::ensure!(over_ssh, "SSH sender budget supplied over TCP");
-                anyhow::ensure!(ticket.is_bandwidth(), "not a bandwidth budget ticket");
-                let file = descriptor_session.acquire(ticket)?;
-                initial_sending_budget = Some(Arc::new(
-                    crate::bwlimit::transport::Budget::from_shared(&file)?,
-                ));
-            }
-            if let Err(error) = ops.initialize_sources(roots) {
-                w.write_msg(&Response::Err(format!(
-                    "initialize source worker: {error:#}"
-                )))?;
-                return Err(error).context("initialize source worker");
+            let mut initialize = || -> Result<()> {
+                if let Some(ticket) = send_budget.as_ref().filter(|_| source_authority.is_none()) {
+                    anyhow::ensure!(over_ssh, "SSH sender budget supplied over TCP");
+                    anyhow::ensure!(ticket.is_bandwidth(), "not a bandwidth budget ticket");
+                    let file = descriptor_session.acquire(ticket)?;
+                    initial_sending_budget = Some(Arc::new(
+                        crate::bwlimit::transport::Budget::from_shared(&file)?,
+                    ));
+                }
+                ops.initialize_sources(roots)
+            };
+            if let Err(error) = initialize() {
+                let error = error.context("initialize source worker");
+                w.write_msg(&worker_failure(&error))?;
+                return Err(error);
             }
         }
         ConnectionRole::DestinationWorker { copy_sources, .. }
@@ -1492,14 +1511,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         let next_ops = applies.as_mut().and_then(|left| left.requests.pop_front());
         let one_of_applies = next_ops.is_some();
         let pending = match next_ops {
-            // The copy, or this process, is about to end.
-            Some(_)
-                if lost.load(std::sync::atomic::Ordering::Acquire)
-                    || crate::process::termination::is_terminating()
-                    || crate::process::signals::service_is_ending() =>
-            {
-                break
-            }
+            Some(_) if ending() => break,
             Some(_) if applies_failed => {
                 w.write_msg(&Response::NotApplied)?;
                 continue;

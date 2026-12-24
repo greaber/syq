@@ -1095,9 +1095,15 @@ mod tests {
 
         /// One that does not answer yet.
         fn silent(tcp: bool) -> Self {
-            let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let (_, sockets) = udp::bind(port, port, true).unwrap();
+            // Another test can have a port that is free for TCP for UDP.
+            let (listener, port, sockets) = (0..100)
+                .find_map(|_| {
+                    let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let (_, sockets) = udp::bind(port, port, true).ok()?;
+                    Some((listener, port, sockets))
+                })
+                .unwrap();
             Self {
                 port,
                 secret: crate::tcp_records::random_bytes(udp::SECRET_LEN),
@@ -1134,6 +1140,15 @@ mod tests {
 
         fn probed(&self, addresses: &[&str], listener: UdpListener) -> ProbedRoutes {
             self.probed_for(Duration::from_millis(500), addresses, listener)
+        }
+
+        /// The same for a test that needs the answer over UDP. A copy waits for
+        /// that in proportion to the round trip.
+        fn answered(&self, ssh: Option<(String, u16)>) -> ProbedRoutes {
+            let long = Duration::from_secs(20);
+            let mut listener = self.listener(long.as_millis() as u64, 0);
+            listener.ssh = ssh;
+            self.probed_for(long, &["127.0.0.1"], listener)
         }
 
         fn probed_for(
@@ -1184,10 +1199,9 @@ mod tests {
     #[test]
     fn data_goes_over_udp_where_tcp_does_not_get_through() {
         let server = Server::start(false);
-        let mut listener = server.listener(20, 0);
-        listener.ssh = Some(("127.0.0.1".into(), 2222));
-        let probed = server.probed(&["127.0.0.1"], listener);
-        assert_eq!(probed.candidates[0].reachable, Some(false));
+        let probed = server.answered(Some(("127.0.0.1".into(), 2222)));
+        // UDP can have answered before this copy learns that TCP is refused.
+        assert_ne!(probed.candidates[0].reachable, Some(true));
         assert!(probed.tried_udp.is_some());
         let route = probed.udp.unwrap();
         assert!(route.works());
@@ -1298,8 +1312,7 @@ mod tests {
         }
 
         look_up().did_not_answer();
-        let probed = server.probed(&["127.0.0.1"], server.listener(20, 0));
-        assert_eq!(finish(probed), None);
+        assert_eq!(finish(server.answered(None)), None);
         assert!(!look_up().is_remembered());
         // Nobody needs an answer from a server that is too near.
         let probed = || server.probed(&["127.0.0.1"], server.listener(20_000, 8000));
@@ -1350,6 +1363,8 @@ mod tests {
         // Only TCP listens at the first one.
         let probed = server.probed(&["127.0.0.2", "127.0.0.1"], server.listener(20, 0));
         let route = probed.udp.unwrap();
+        // Which takes a while on a busy machine.
+        route.choose(Instant::now() + HELLO_WAIT, false);
         assert!(route.works());
         let answered = format!("UDP {}:{}: answered", Ipv4Addr::LOCALHOST, server.port);
         assert!(route.describe().starts_with(&answered));

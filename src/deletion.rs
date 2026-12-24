@@ -263,10 +263,10 @@ pub(crate) struct Selected {
     pub size: Option<u64>,
 }
 
-struct SelectedTask(
-    Vec<(usize, Selected)>,
-    Option<Arc<std::sync::atomic::AtomicBool>>,
-);
+/// Whether to start on no further entry.
+type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct SelectedTask(Vec<(usize, Selected)>, Option<Stop>);
 impl workers::Work for SelectedTask {
     const THREAD_NAME: Option<&'static str> = Some("syq-delete");
     type Outcome = Vec<(usize, anyhow::Result<()>)>;
@@ -274,12 +274,7 @@ impl workers::Work for SelectedTask {
         let mut parent = DirectoryBatch::default();
         let mut results = Vec::with_capacity(self.0.len());
         for (index, entry) in self.0 {
-            if pool.is_cancelled()
-                || self
-                    .1
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-            {
+            if pool.is_cancelled() || self.1.as_ref().is_some_and(|stop| stop()) {
                 break;
             }
             let result = parent.remove(
@@ -328,37 +323,43 @@ pub(crate) fn spread<T>(items: Vec<T>, path: impl Fn(&T) -> &[u8]) -> Vec<T> {
 #[derive(Default)]
 pub(crate) struct Batch {
     executor: Option<workers::Executor<SelectedTask>>,
-    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    stop: Option<Stop>,
 }
 
 impl Batch {
     pub fn with_cancellation(cancelled: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self::until(move || cancelled.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// One that starts on no further entry once `stop` says so.
+    pub fn until(stop: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             executor: None,
-            cancelled: Some(cancelled),
+            stop: Some(Arc::new(stop)),
         }
     }
 
-    fn check_cancelled(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self
-                .cancelled
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
-            "pruning cancelled"
-        );
-        Ok(())
-    }
+    /// Remove all of these, or fail if it was stopped before that.
     pub fn run(
         &mut self,
         items: Vec<anyhow::Result<Selected>>,
     ) -> anyhow::Result<Vec<anyhow::Result<()>>> {
+        let results = self.run_until_stopped(items)?;
+        let results: Option<Vec<_>> = results.into_iter().collect();
+        results.context("pruning cancelled")
+    }
+
+    /// The outcome of each, or `None` for one that it did not start on.
+    pub fn run_until_stopped(
+        &mut self,
+        items: Vec<anyhow::Result<Selected>>,
+    ) -> anyhow::Result<Vec<Option<anyhow::Result<()>>>> {
         let mut results = Vec::with_capacity(items.len());
         let mut tasks = Vec::new();
         let mut group: Vec<(usize, Selected)> = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
             match item {
-                Err(error) => results.push(Err(error)),
+                Err(error) => results.push(Some(Err(error))),
                 Ok(entry) => {
                     let siblings = group.last().is_none_or(|(_, previous)| {
                         Arc::ptr_eq(&previous.root, &entry.root)
@@ -366,31 +367,31 @@ impl Batch {
                                 == entry.path.leaf().ok().map(|(p, _)| p)
                     });
                     if !siblings || group.len() == 64 {
-                        tasks.push(SelectedTask(
-                            std::mem::take(&mut group),
-                            self.cancelled.clone(),
-                        ));
+                        let group = std::mem::take(&mut group);
+                        tasks.push(SelectedTask(group, self.stop.clone()));
                     }
-                    results.push(Ok(()));
+                    results.push(None);
                     group.push((index, entry));
                 }
             }
         }
         if !group.is_empty() {
-            tasks.push(SelectedTask(group, self.cancelled.clone()));
+            tasks.push(SelectedTask(group, self.stop.clone()));
         }
         if results.len() < 32 {
             for SelectedTask(entries, _) in tasks {
                 let mut parent = DirectoryBatch::default();
                 for (index, entry) in entries {
-                    self.check_cancelled()?;
-                    results[index] = parent.remove(
+                    if self.stop.as_ref().is_some_and(|stop| stop()) {
+                        return Ok(results);
+                    }
+                    results[index] = Some(parent.remove(
                         &entry.root,
                         &entry.path,
                         &entry.label,
                         entry.directory,
                         entry.size,
-                    );
+                    ));
                 }
             }
             return Ok(results);
@@ -406,11 +407,10 @@ impl Batch {
                 * 2;
         executor.run(tasks, backlogged, &mut |batches| {
             for (index, result) in batches.into_iter().flatten() {
-                results[index] = result;
+                results[index] = Some(result);
             }
             Ok(())
         })?;
-        self.check_cancelled()?;
         Ok(results)
     }
 }
@@ -718,5 +718,43 @@ mod tests {
         })]);
         assert!(results.is_err());
         assert_eq!(fs::read(temp.path().join("keep")).unwrap(), b"keep");
+    }
+    /// Few entries are removed here, many by several threads.
+    #[test]
+    fn a_stopped_batch_tells_which_entries_it_did_not_start_on() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        for count in [20, 2_000] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let root = Arc::new(Root::open(temp.path()).unwrap());
+            let paths: Vec<_> = (0..count)
+                .map(|i| temp.path().join(i.to_string()))
+                .collect();
+            let selected = || {
+                let paths = paths.iter().enumerate();
+                let entries = paths.map(|(i, path)| {
+                    Ok(Selected {
+                        root: root.clone(),
+                        path: RelativePath::new(i.to_string().as_bytes())?,
+                        label: path.clone(),
+                        directory: false,
+                        size: None,
+                    })
+                });
+                entries.collect()
+            };
+            for path in &paths {
+                fs::write(path, b"").unwrap();
+            }
+            let asked = AtomicUsize::new(0);
+            let mut batch = Batch::until(move || asked.fetch_add(1, Relaxed) >= count / 2);
+            let outcomes = batch.run_until_stopped(selected()).unwrap();
+            let removed = outcomes.iter().flatten().filter(|one| one.is_ok()).count();
+            assert_eq!(removed, count / 2);
+            for (path, outcome) in paths.iter().zip(&outcomes) {
+                assert_eq!(path.exists(), outcome.is_none(), "{path:?}: {outcome:?}");
+            }
+            assert!(batch.run(selected()).is_err());
+            assert_eq!(paths.iter().filter(|path| path.exists()).count(), count / 2);
+        }
     }
 }
