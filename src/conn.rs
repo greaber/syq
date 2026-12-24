@@ -6158,4 +6158,4 @@ pub(crate) fn data_address(address: &str, port: u16) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

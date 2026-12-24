@@ -826,10 +826,15 @@ fn drop_end_requested() -> bool {
 /// The test hooks a syq passes on to the remote coordinator it starts.
 #[cfg(debug_assertions)]
 pub(crate) fn test_environment() -> Vec<(&'static str, String)> {
-    [DROP_END_ENV, crate::results::ALTER_FAILURES_ENV]
-        .into_iter()
-        .filter_map(|name| Some((name, std::env::var(name).ok()?)))
-        .collect()
+    [
+        DROP_END_ENV,
+        crate::results::ALTER_FAILURES_ENV,
+        "SYQ_TEST_ROUTE_PROBE_READY_FILE",
+        "SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, std::env::var(name).ok()?)))
+    .collect()
 }
 
 /// Lines carrying results from a remote coordinator to the syq that started

@@ -8902,6 +8902,37 @@ fn arrived_range_writes_update_progress_before_the_next_source_reply() {
 }
 
 /// Answers each request as it is sent, in order.
+/// The receiver is asked to create a restricted copy's directory and to look
+/// at it at once. A refusal, or a connection that is lost before either reply,
+/// is told as that.
+#[test]
+fn a_new_root_tells_a_refusal_from_a_lost_connection() {
+    let made = || Response::Applied(vec![Ok(crate::proto::Applied::Done)]);
+    let refused = || Response::Err("not in the grant".into());
+    let lost = "connection";
+    for (replies, expected) in [
+        (vec![], lost),
+        (vec![made()], lost),
+        (vec![refused()], "mkdir: not in the grant"),
+        (
+            vec![refused(), Response::Stats(vec![None])],
+            "mkdir: not in the grant",
+        ),
+        (vec![made(), refused()], "stat: not in the grant"),
+        (
+            vec![made(), Response::Stats(vec![None])],
+            "created target shown is not a directory",
+        ),
+    ] {
+        let mut connection = crate::conn::tests::connection_replaying(&replies);
+        let root = (&b"/new"[..], "shown");
+        let error = mkdir_root(&mut connection, root, TargetCondition::Any, 0o777).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(expected), "{replies:?}: {error}");
+        assert!(!error.contains("already taken"), "{replies:?}: {error}");
+    }
+}
+
 struct AnsweringConn<F> {
     answer: F,
     replies: std::collections::VecDeque<Response>,
