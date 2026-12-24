@@ -35,7 +35,19 @@ impl Session {
             Operation::Finish { entry, .. } | Operation::Abort { entry } => *entry,
         };
         let mut file = slot.entries.remove(&entry);
-        let result = FileSession::handle(&mut file, operation, Some(descriptors), ops, || Ok(()));
+        // For a copy within the process that handles its signals.
+        let check_cancelled = || {
+            let is_cancelled = crate::process::signals::operation_is_cancelled();
+            anyhow::ensure!(!is_cancelled, "stream cancelled");
+            Ok(())
+        };
+        let result = FileSession::handle(
+            &mut file,
+            operation,
+            Some(descriptors),
+            ops,
+            check_cancelled,
+        );
         if let Some(file) = file {
             slot.entries.insert(entry, file);
         }
@@ -530,6 +542,12 @@ impl FileSession {
                         }
                     }
                     stream.file.sync_all()?;
+                    #[cfg(debug_assertions)]
+                    crate::fsops::test_race_barrier(
+                        "SYQ_TEST_STREAM_PUBLISH_READY_FILE",
+                        "SYQ_TEST_STREAM_PUBLISH_CONTINUE_FILE",
+                        "a stream's publication",
+                    )?;
                     check_cancelled()?;
                     if protected {
                         destination.root.publish_new_regular(

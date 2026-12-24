@@ -1406,11 +1406,9 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                         }
                     };
                     let handing_on = || {
-                        // Debug output would go on after the command, and an
-                        // operation that handles signals itself might not end
-                        // its login when it is interrupted.
+                        // Debug output would go on after the command.
                         let ends = crate::output::debug()
-                            || crate::process::signals::operation_cancels_on_signals();
+                            || crate::process::signals::operation_may_leave_its_login();
                         let multiplexer = (keep && !ends)
                             .then(|| SshMultiplexer::handing_on().ok())
                             .flatten()?;

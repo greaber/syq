@@ -506,11 +506,17 @@ for copy in 1 2 3; do
     # shellcheck disable=SC2029
     ssh destination "cmp - /tmp/syq-real-ssh/loop-$copy" </tmp/syq-loop.txt
 done
+# Copies from and to pipes, too.
+syq cp --no-tcp --rsh /usr/bin/ssh --syq-path /tmp/syq-real-ssh/login-helper \
+    --from destination /tmp/syq-real-ssh/loop-3 --as-fd 1 | cmp - /tmp/syq-loop.txt
+syq cp --no-tcp --rsh /usr/bin/ssh --syq-path /tmp/syq-real-ssh/login-helper \
+    --src-fd 0 --to destination --as /tmp/syq-real-ssh/loop-piped </tmp/syq-loop.txt
+ssh destination 'cmp /tmp/syq-real-ssh/loop-3 /tmp/syq-real-ssh/loop-piped'
 logins=$(ssh destination 'sort -u /tmp/syq-real-ssh/logins.log | wc -l' | tr -d '[:space:]')
 # With one session for each login, a command that starts before the last one's
 # session has ended needs a login of its own.
 if [ "$logins" -ne 1 ] && [ "${SYQ_REAL_SSH_PROFILE:-default}" != max-sessions-1 ]; then
-    echo "three copies in a loop: expected 1 login, observed $logins" >&2
+    echo "five copies in a row: expected 1 login, observed $logins" >&2
     ssh destination 'cat /tmp/syq-real-ssh/logins.log' >&2
     exit 1
 fi

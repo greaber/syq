@@ -12,6 +12,7 @@ pub(crate) use controls::validate_controls;
 use controls::Controls;
 
 use crate::cli::{Args, Location};
+use crate::process::signals;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -132,27 +133,70 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let result = runtime.block_on(async {
-        let mut signals = crate::process::signals::interrupt_and_terminate()?;
+    // They belong to this copy until it has cleaned up. When a terminal is
+    // closed, two signals can come, and the second would end the process first.
+    let (mut signals, mut hang_up) = {
+        let _entered = runtime.enter();
+        let signals = signals::interrupt_and_terminate()?;
+        (signals, signals::hang_up()?)
+    };
+    signals::mark_operation_ends_its_login();
+    let is_remote = (plan.location.as_ref()).is_some_and(|location| location.host.is_some());
+    // Parts of it can block, for instance while a connection closes. A signal
+    // has to get through nevertheless. The copy has a thread that is not one of
+    // the runtime's: there, a short copy would start more of its workers.
+    let copy = parallel::run(args, plan, controls.clone(), cancelled.clone());
+    let (copy, stop) = futures_util::future::abortable(copy);
+    let on = runtime.handle().clone();
+    let mut copy = runtime.spawn_blocking(move || on.block_on(copy));
+    let ended = runtime.block_on(async {
         let (sigint, term) = &mut *signals;
         tokio::select! {
-            result = parallel::run(args, plan, controls.clone(), cancelled.clone()) => result,
-            _ = sigint.recv() => { Err(anyhow::anyhow!("descriptor copy cancelled")) },
-            _ = term.recv() => Err(anyhow::anyhow!("descriptor copy cancelled")),
+            ended = &mut copy => Some(ended),
+            _ = sigint.recv() => None,
+            _ = term.recv() => None,
+            _ = hang_up.recv() => None,
         }
     });
     cancelled.store(true, Relaxed);
-    controls.progress.stop();
-    if let Some(ticker) = ticker {
-        let _ = ticker.join();
-    }
-    controls.finish(result.as_ref().err());
+    let limit = std::time::Duration::from_millis(200);
+    let ended = ended.or_else(|| {
+        stop.abort();
+        runtime.block_on(async {
+            // Its end removes a partial file here, however long the disk takes.
+            // Only a closed terminal does not wait for that.
+            if !is_remote && !signals::operation_was_hung_up() {
+                tokio::select! {
+                    ended = &mut copy => return Some(ended),
+                    _ = hang_up.recv() => {}
+                }
+            }
+            tokio::time::timeout(limit, copy).await.ok()
+        })
+    });
+    let result = match ended {
+        // What failed may have noticed the signal first.
+        Some(Ok(Ok(result))) if result.is_ok() || !signals::operation_is_cancelled() => result,
+        Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        _ if signals::operation_is_complete() => Ok(()),
+        _ => Err(anyhow::anyhow!("descriptor copy cancelled")),
+    };
     // A caller-owned quiet pipe cannot be interrupted by changing its shared
     // flags, so after a signal, workers can still be waiting here. They would
     // panic without the runtime's timer, and they keep the session, whose end
     // would remove its private directories. The process ends soon after this.
     std::mem::forget(runtime);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-    crate::private_broker::clean_up(deadline);
+    crate::private_broker::clean_up(std::time::Instant::now() + limit);
+    // What follows can wait for someone to read it. Another signal ends that.
+    drop((signals, hang_up));
+    if signals::operation_was_hung_up() {
+        // As without a listener.
+        let _ = signal_hook::low_level::emulate_default_handler(libc::SIGHUP);
+    }
+    controls.progress.stop();
+    if let Some(ticker) = ticker {
+        let _ = ticker.join();
+    }
+    controls.finish(result.as_ref().err());
     result.map(|()| 0)
 }

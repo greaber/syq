@@ -148,7 +148,7 @@ pub(crate) fn run_first(limit: Duration) {
 
 /// Whether a termination signal is about to end this process.
 pub(crate) fn is_terminating() -> bool {
-    STARTED.load(SeqCst)
+    STARTED.load(SeqCst) || super::signals::operation_is_ending()
 }
 
 /// While a termination signal is being handled, wait for its cleanup to end
