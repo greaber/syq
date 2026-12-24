@@ -268,7 +268,9 @@ impl Compressor {
     /// Every eligible frame is attempted, including after incompressible data.
     /// A compressed representation must save at least 1%, including its prefix.
     pub fn encode(&mut self, input: &[u8]) -> io::Result<Option<(u8, usize)>> {
-        self.link.begin();
+        if !self.large_file {
+            self.link.begin();
+        }
         // Another channel can find the link to be fast at any moment.
         let mode = self.mode();
         let bound = Self::bound(mode, input.len())?;
@@ -324,9 +326,12 @@ impl Compressor {
         }
     }
 
-    /// A frame was written, however long it took.
+    /// A frame was written, however long it took. Parts of large files do not
+    /// count: they can fill all send buffers at once, also on a slow link.
     pub fn sent(&self, bytes: usize) {
-        self.link.sent(bytes);
+        if !self.large_file {
+            self.link.sent(bytes);
+        }
     }
 
     pub fn observe_write(&mut self, bytes: usize, elapsed: Duration) -> bool {
@@ -497,6 +502,11 @@ mod tests {
         channels[0].observe_write(MIN_SAMPLE_BYTES, SAMPLE_TIME);
         assert_eq!(channels[0].name(), "zstd level 3");
         channels[0].observe_write(1 << 30, Duration::from_millis(1));
+        // Nor do they tell anything about the link.
+        channels[0].set_large_file(true);
+        channels[0].sent(FAST_BYTES);
+        channels[0].set_large_file(false);
+        assert_eq!(codecs(&mut channels, &text), [ZSTD; 2]);
         // Both change back once the link is found to be fast.
         let now = Instant::now();
         for channel in &channels {
