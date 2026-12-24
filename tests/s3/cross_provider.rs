@@ -2429,7 +2429,7 @@ fn cancelling_during_a_retry_wait_aborts_an_upload_that_was_not_saved() {
     assert!(!status.success());
     assert!(stopped < Duration::from_secs(8), "{stopped:?}");
     assert_eq!(
-        text.matches("cannot use S3 recovery cache").count(),
+        text.matches("cannot use the recovery cache").count(),
         1,
         "{text}"
     );

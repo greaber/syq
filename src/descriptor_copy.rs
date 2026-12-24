@@ -99,7 +99,9 @@ pub(crate) enum Operation {
         entry: u64,
     },
 }
-pub(crate) use file::{resolve_source, write_local_stream, FileWorker, Session, StreamWrite};
+pub(crate) use file::{
+    resolve_source, write_local_stream, FileWorker, Session, StagePlace, StreamWrite,
+};
 
 pub(crate) fn run(mut args: Args) -> Result<i32> {
     crate::process::signals::mark_operation_cancels_on_signals();

@@ -22,7 +22,8 @@ or `--results FILE`, see [Removal records](../automation.md#removal-records).
 ## Which files are removed
 
 It removes regular files named `.FILENAME.syq-tmp.RANDOM`, left by copies,
-including [descriptor copies](cp.md#completion-and-failures), and
+including [descriptor copies](cp.md#completion-and-failures) and
+[downloads from a URL](../copy-files.md#download-a-url), and
 `.syq-s3-HASH.partial`, left by [S3 downloads](../object-storage.md), including
 any file of yours with such a name. It does not follow symlinks, and it leaves
 alone the `.syq-stream-*` files that descriptor copies of older versions
