@@ -206,16 +206,20 @@ def main():
     found.parent.mkdir(parents=True, exist_ok=True)
 
     def follow(process):
-        for line in process.stdout:
-            record = json.loads(line)
-            with lock:
-                totals[record["verb"], record["route"], record["kind"]] += 1
-                if "text" in record:
-                    records.append(record)
-                    with found.open("a") as out:
-                        out.write(line)
+        try:
+            for line in process.stdout:
+                record = json.loads(line)
+                with lock:
+                    totals[record["verb"], record["route"], record["kind"]] += 1
+                    if "text" in record:
+                        records.append(record)
+                        with found.open("a") as out:
+                            out.write(line)
+        except (OSError, ValueError) as error:
+            problems.append(error)
+            process.kill()
 
-    workers, threads, broken = [], [], 0
+    workers, threads, problems, broken = [], [], [], 0
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda *_: sys.exit(1))
     try:
@@ -247,8 +251,8 @@ def main():
     print(f"{sum(totals.values())} cases, {len(wrong)} wrong, {len(errors)} errors of the tester")
     if unexplained := len(records) - len(wrong) - len(errors):
         print(f"{unexplained} commands failed for reasons the model does not know, but left nothing wrong")
-    if broken:
-        raise ToolError(f"{broken} sandboxes failed")
+    if broken or problems:
+        raise ToolError(f"{broken} sandboxes failed" + "".join(f"\n{problem}" for problem in problems))
     return bool(wrong or errors)
 
 

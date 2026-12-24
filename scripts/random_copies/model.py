@@ -268,7 +268,9 @@ def expect(op, src, dst):
         for names in groups.values():
             allowed = set().union(*(out.final[to] for to in names))
             for to in names:
-                out.final[to] = allowed
+                # What is there stays under these policies, linked or not.
+                if to not in dst or op.exists in ("update", "update-if-older"):
+                    out.final[to] = allowed
     for to, others in out.either.items():
         # One of several names that are one there wins, or a conflict is reported.
         if to in out.final:

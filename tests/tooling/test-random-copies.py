@@ -122,6 +122,26 @@ class RandomCopiesTests(unittest.TestCase):
                 wrong = self.judge(op, src, dst).judge_failure(expect(op, src, dst), src, dst, src, src)
                 self.assert_found("b'a' is", wrong)
 
+    def test_hard_links_do_not_excuse_a_replaced_file_that_was_to_be_kept(self):
+        root = self.root / "linked"
+        write_tree(str(root).encode(), {name: Node("file", b"new", group="g") for name in (b"a", b"b")})
+        src, dst = look(str(root).encode()), self.seen("dst", a=(b"old", 9))
+        for policy in ("keep", "error"):
+            op = self.copy(exists=policy, hardlinks=True)
+            wrong = self.judge(op, src, dst).judge_failure(expect(op, src, dst), src, dst, src, src)
+            self.assert_found("b'a' is", wrong)
+
+    def test_a_repeat_that_fails_may_not_delete_anything(self):
+        src, dst = self.seen("src", a=b"new"), self.seen("dst", a=(b"old", 9), extra=b"x")
+        op = self.copy()
+        judge = self.judge(op, src, dst)
+        judge.execute, judge.say = lambda: (23, "some error"), lambda text: None
+        fault = Fault(SimpleNamespace(rng=None))
+        fault.touched, fault.versions = set(), {}
+        states = [(src, dst, {}), (src, self.seen("left", a=(b"old", 9)), {})]
+        judge.look = lambda: states.pop(0)
+        self.assert_found("b'extra' is gone", judge.judge_changes(expect(op, src, dst), fault, 23)[1])
+
     def test_files_that_did_not_change_have_to_arrive_while_others_do(self):
         src, outside = self.seen("src", a=b"a", b=b"b"), self.seen("outside", canary=b"c")
         for hardlinks in (False, True):

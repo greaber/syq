@@ -50,7 +50,7 @@ class Judge:
         if op.hardlinks and not second and not self.fat:
             wrong += self.judge_links(model, after_dst)
         if op.verb != "mv":
-            return wrong + self.judge_source(after_src)
+            return wrong + self.judge_source(src, after_src)
         moved = set(model.origin.values())
         for path in src:
             if path in after_src and path in moved:
@@ -103,8 +103,7 @@ class Judge:
         return [f"hard link group {ino} became {seen}" for ino, seen in groups.items()
                 if len(seen) != 1 and ino not in seen]
 
-    def judge_source(self, after_src):
-        src = self.before[0]
+    def judge_source(self, src, after_src):
         return [] if alike(src, after_src) else ["the source changed: " + differences(src, after_src)]
 
     def judge_failure(self, model, src, dst, after_src, after_dst):
@@ -131,7 +130,7 @@ class Judge:
             if identity(now) not in allowed:
                 wrong.append(f"{path} is {now} after a failure, was {was}, source {src.get(origin)}")
         if op.verb != "mv":
-            return wrong + self.judge_source(after_src)
+            return wrong + self.judge_source(src, after_src)
         copies = collections.defaultdict(list)
         for path, origin in model.origin.items():
             copies[origin].append(path)
@@ -186,13 +185,14 @@ class Judge:
         # The source rests now, so the same command has to copy what it is.
         code, text = self.execute()
         self.say(f"again: exit {code}\n{text[:3000]}")
-        _, final, outside = self.look()
+        final_src, final, outside = self.look()
         wrong += ["again: " + w for w in self.judge_surroundings(code, outside)]
         named = [path for _, path in op.sources] + [path for path, _ in op.mapping or ()]
         if any(path and path not in after_src for path in named):
             return "source gone", wrong
         again = expect(op, after_src, after_dst)
         if code != 0:
+            wrong += ["again: " + w for w in self.judge_failure(again, after_src, after_dst, final_src, final)]
             return "failure" if again.fails or refused(text) else "failure, and again", wrong
         for path, origin in again.origin.items():
             new, was, between, now = after_src[origin], dst.get(path), after_dst.get(path), final.get(path)
