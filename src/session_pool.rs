@@ -59,6 +59,17 @@ const BRIEFLY: Duration = Duration::from_millis(200);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MESSAGE: usize = 8192;
 
+/// `RETRY_AFTER_FAILURE` on a login that goes on to the next command. Where it
+/// may have one session, the last command's can still be ending.
+fn retry_on_kept_login() -> Duration {
+    // Tests of a command that finds no session may be slow to start it.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_NO_SESSION_RETRY").is_some() {
+        return IDLE;
+    }
+    HOUSEKEEPING / 2
+}
+
 /// What the pool needs to open a session for one endpoint. The program is
 /// the exact remote command a command would run itself, so a command that
 /// would run something else (another `--syq-path`, say) gets no session.
@@ -620,10 +631,8 @@ impl Pool {
         if !self.server.is_bound() {
             return Verdict::Exit;
         }
-        // Where a login may have one session, the last command's can still be
-        // ending.
         let retry = match self.login {
-            Some(_) => HOUSEKEEPING / 2,
+            Some(_) => retry_on_kept_login(),
             None => RETRY_AFTER_FAILURE,
         };
         while self.spares.len() < self.depth()
