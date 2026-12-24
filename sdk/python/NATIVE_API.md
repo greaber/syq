@@ -113,6 +113,7 @@ what they do.
 | `s3_write_header` | Like `s3_header`, but only on requests that create or replace objects |
 | `s3_directory_markers` | `"all"` (default), `"empty"`, or `"none"`: which directories get 0-byte `dir/` markers on an S3 destination |
 | `s3_retries` | Retries per S3 request after a temporary failure or throttling, 0 to 100; default 10 |
+| `data_via`, `link` | A host or ordered sequence of SSH helpers and per-link settings, as in [Choose where the data travels](https://greaber.github.io/syq/copy-files.html#choose-where-the-data-travels). For example, `data_via=["west", "east"], link="west->east,transport=tcp"`. Use `"."` for this machine between two remote endpoints. |
 | `coordinate_at`, `rsh`, `peer_auth` | As `--coordinate-at`, `--rsh`, and `--peer-auth` |
 | `pscope` | A [persistence scope](https://greaber.github.io/syq/persistence-reference.html#isolated-script-scopes) for connections and saved authorization choices |
 | `syq_path`, `no_bootstrap` | Use this remote syq, or the one on the remote `PATH`, instead of installing one |
@@ -123,7 +124,8 @@ what they do.
 To copy between two SSH servers, `cp` uses
 [restricted copying](https://greaber.github.io/syq/remote-to-remote.html) on
 the destination (the first copy sets it up, as in the CLI), approved account
-access to both servers, or `coordinate_at="local"`. For `--detach` and
+access to both servers, or your direct logins with `data_via="."` or
+`coordinate_at="local"`. For `--detach` and
 human-readable output options, use `run`.
 
 `IgnoreFrom(path)` names a rule file, so you can interleave files and patterns:
@@ -419,7 +421,8 @@ A skip policy or dry run never calls the callbacks of entries it excludes,
 but a selected callback always transfers. Callback mappings cannot use size or digest comparison,
 content comparison, `in_place`, pruning, or ignore rules; leave unwanted
 entries out instead. Callbacks run on this machine, so a mapping that also
-copies paths between two SSH servers needs `coordinate_at="local"`.
+copies paths between two SSH servers needs this machine on its data path
+(`data_via="."` or `coordinate_at="local"`).
 
 Each callback entry is reported as a `MappingStreamResult` event, using
 automation schema version 5:

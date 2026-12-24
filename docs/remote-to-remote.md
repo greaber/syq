@@ -117,11 +117,13 @@ Syq never silently relays file data through your machine when the servers
 cannot connect directly. To relay explicitly:
 
 ```sh
-syq cp --coordinate-at local --from hostA --srcs-in data --to hostB --into /archive
+syq cp --from hostA --srcs-in data --data-via . --to hostB --into /archive
 ```
 
 This sends the data through your machine, using its bandwidth and your usual
-SSH logins to both servers.
+SSH logins to both servers. You can also name [one or more SSH helpers](copy-files.md#choose-where-the-data-travels)
+to carry the data. Use `--coordinate-at local` to run the copy on this
+machine without naming a data path.
 
 Changing authentication changes what hostA can do. For example,
 `--peer-auth broker` gives it full access to your hostB account instead of
