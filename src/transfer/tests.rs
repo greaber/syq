@@ -127,6 +127,7 @@ struct PipelineState {
     peer: Option<Arc<Mutex<PipelineState>>>,
     peer_sent_at_receive: Vec<usize>,
     synchronous: bool,
+    ssh: bool,
     fail_send: Option<usize>,
     fail_receive: Option<usize>,
     gate_changes: Vec<(usize, Arc<Gate>, usize)>,
@@ -281,6 +282,10 @@ impl PipelineConn {
 }
 
 impl Conn for PipelineConn {
+    fn uses_ssh(&self) -> bool {
+        self.0.lock().unwrap().ssh
+    }
+
     fn observe(
         &mut self,
         _observations: &crate::transfer_observations::Observations,
@@ -2431,6 +2436,44 @@ fn a_worker_does_not_wait_for_its_hashing_configuration() {
         allowance
     );
     assert_eq!(worker.settle_setup_latency(), None, "settled once");
+}
+
+#[test]
+fn a_streaming_ssh_download_uses_the_deferred_setup_latency_before_sharing() {
+    use std::time::Duration;
+    let (sched, range, _) = pipeline_ranges(&[(0, 4096)]);
+    let src = Arc::new(Mutex::new(PipelineState {
+        ssh: true,
+        auto_ranges: true,
+        timed: Some(Duration::from_millis(250)),
+        ..Default::default()
+    }));
+    let dst = Arc::new(Mutex::new(PipelineState {
+        auto_ranges: true,
+        timed_round_trip: Some(Duration::ZERO),
+        ..Default::default()
+    }));
+    let mut worker = pipeline_worker(&sched, &src, &dst, true);
+    let opts = Arc::get_mut(&mut worker.opts).unwrap();
+    opts.src_remote = true;
+    opts.dst_remote = false;
+    let configure = Request::ConfigureHashing(opts.hash_policy);
+    worker
+        .src
+        .send_timing_ok(configure, "configure hashing")
+        .unwrap();
+    worker.setup_latency = Some(Default::default());
+    assert_eq!(worker.settle_setup_latency(), None);
+    assert_eq!(
+        worker.batch_budget.latency_target(),
+        Duration::from_millis(250)
+    );
+
+    // Opening the stream reads the outstanding configuration reply.
+    worker.transfer_range(&range, &mut 0).unwrap();
+    assert_eq!(worker.benchmark.streaming_ranges, 1);
+    assert_eq!(worker.batch_budget.latency_target(), Duration::from_secs(1));
+    assert!(worker.setup_latency.is_none());
 }
 
 #[test]

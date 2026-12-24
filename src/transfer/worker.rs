@@ -4241,6 +4241,9 @@ impl Worker {
             && self.src.uses_ssh()
             && !self.src.transport_paced())
         .then(|| {
+            // Opening the stream can read the deferred configuration
+            // reply. Use its round trip for the first handoff as well.
+            self.settle_setup_latency();
             (
                 job.done().load(Relaxed),
                 self.gate.active() as u64,
