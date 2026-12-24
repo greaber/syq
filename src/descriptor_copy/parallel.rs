@@ -645,8 +645,9 @@ impl Workers {
                 if !streaming {
                     pending += 1;
                     if pending >= self.controls.pipeline {
-                        conn::ok(connection.recv()?, "write stream range")?;
+                        let reply = connection.recv()?;
                         pending -= 1;
+                        conn::ok(reply, "write stream range")?;
                     }
                 }
                 self.controls.add_bytes(job.len as u64);
@@ -661,7 +662,13 @@ impl Workers {
             let finish = connection.finish_streaming_writes(sent, fence);
             result.and(finish)
         } else {
-            let finish = conn::drain_range_replies(connection, pending, "write stream range");
+            let finish = conn::drain_range_replies(connection, pending, "write stream range")
+                .and_then(|()| {
+                    // The fence also says whether the writes were kept.
+                    connection.begin_streaming_writes()?;
+                    let fence = connection.fence_streaming_writes();
+                    connection.finish_streaming_writes(0, fence)
+                });
             result.and(finish)
         }
     }
@@ -1172,7 +1179,10 @@ pub(crate) async fn execute(
                     }
                 }
                 check.finish()?;
-                Ok::<_, anyhow::Error>(())
+                if output.metadata().is_none() {
+                    return Ok(());
+                }
+                tokio::task::spawn_blocking(move || output.check_writes()).await?
             };
             tokio::try_join!(feeder, writer)?;
             size

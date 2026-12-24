@@ -385,6 +385,32 @@ impl std::fmt::Display for CorruptedInTransit {
 
 impl std::error::Error for CorruptedInTransit {}
 
+impl std::fmt::Display for NotCloned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ThisFile => "the source could not be cloned",
+            Self::ItsDevice => "nothing on the source's device can be cloned to this filesystem",
+        })
+    }
+}
+
+impl std::error::Error for NotCloned {}
+
+/// Whether the receiver reported `NotCloned`.
+pub(crate) fn not_cloned(error: &anyhow::Error) -> Option<NotCloned> {
+    match crate::conn::wire_error_of(error)?.io_kind {
+        Some(WireIoKind::NotCloned(refusal)) => Some(refusal),
+        _ => None,
+    }
+}
+
+/// The devices of sources that an earlier file showed to be on another
+/// filesystem than the destination, as with two btrfs filesystems.
+fn unclonable_devices() -> &'static Mutex<HashSet<u64>> {
+    static DEVICES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    DEVICES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 /// Whether `error` is, or came from, data corrupted in transit, here or as
 /// the receiver reported it.
 pub(crate) fn corrupted_in_transit(error: &anyhow::Error) -> bool {
@@ -594,10 +620,15 @@ fn errstr(e: &anyhow::Error) -> String {
 
 pub(crate) fn wire_error(error: &anyhow::Error) -> WireError {
     let condition_not_met = is_condition_not_met(error);
-    if error.chain().any(|cause| cause.is::<CorruptedInTransit>()) {
+    let marked = if error.chain().any(|cause| cause.is::<CorruptedInTransit>()) {
+        Some(WireIoKind::CorruptedInTransit)
+    } else {
+        (error.downcast_ref::<NotCloned>()).map(|refusal| WireIoKind::NotCloned(*refusal))
+    };
+    if marked.is_some() {
         return WireError {
             message: errstr(error),
-            io_kind: Some(WireIoKind::CorruptedInTransit),
+            io_kind: marked,
             raw_os_error: None,
             condition_not_met,
         };
@@ -2559,6 +2590,15 @@ impl FsOps {
         Ok(())
     }
 
+    /// Fail if anything this worker wrote for a stream was not kept. The control
+    /// connection cannot find that out when it finishes the file: closing this
+    /// worker's descriptor can be what is told.
+    pub(crate) fn check_stream_writes(&self) -> Result<()> {
+        self.stream_worker
+            .as_ref()
+            .map_or(Ok(()), crate::descriptor_copy::FileWorker::check_writes)
+    }
+
     pub(crate) fn initialize_destination(&mut self, destination: &DestinationRoot) -> Result<()> {
         let directory = self.descriptor_session.acquire(&destination.ticket)?;
         self.install_destination(directory, &destination.request_prefix)
@@ -3538,7 +3578,7 @@ impl FsOps {
         location: FileLocation,
         attempt: u32,
         private: bool,
-    ) -> io::Result<Option<File>> {
+    ) -> io::Result<Option<crate::write_gate::HeldFile>> {
         let key = FdKey {
             location,
             attempt,
@@ -3550,23 +3590,16 @@ impl FsOps {
             .transpose()
     }
 
-    fn uncache_rooted(&mut self, root: &Root, relative: &RelativePath) -> Option<File> {
-        self.uncache_rooted_entry(root, relative)
-            .map(CachedFile::into_file)
-    }
-
-    fn uncache_rooted_entry(&mut self, root: &Root, relative: &RelativePath) -> Option<CachedFile> {
-        self.uncache_entry(&FileLocation::Rooted {
+    /// Close what this connection caches for a file. What the close of a file
+    /// it wrote reports stays with that file (`HeldFile`).
+    fn uncache_rooted(&mut self, root: &Root, relative: &RelativePath) {
+        self.uncache_location(&FileLocation::Rooted {
             root: root.identity(),
             relative: relative.clone(),
-        })
+        });
     }
 
-    fn uncache_location(&mut self, location: &FileLocation) -> Option<File> {
-        self.uncache_entry(location).map(CachedFile::into_file)
-    }
-
-    fn uncache_entry(&mut self, location: &FileLocation) -> Option<CachedFile> {
+    fn uncache_location(&mut self, location: &FileLocation) -> Option<CachedFile> {
         let mut removed = None;
         self.fd_order.retain(|key| {
             if &key.location == location {
@@ -3603,10 +3636,8 @@ impl FsOps {
             let got = stages::get(held)?.ok_or_else(|| stages::not_held(label))?;
             if !self.fds.contains_key(&key(&got.relative)) {
                 self.make_cache_room();
-                self.fds.insert(
-                    key(&got.relative),
-                    CachedFile::held(got.file, got.in_use, got.declared),
-                );
+                self.fds
+                    .insert(key(&got.relative), CachedFile::held(got.file, got.declared));
                 self.fd_order.push(key(&got.relative));
             }
             found = got.relative;
@@ -3827,30 +3858,7 @@ impl FsOps {
                 minimum,
                 &targets,
                 || None,
-                |parent, (_, _, source, target)| {
-                    let Some(expected) = target.expected_leaf.as_ref() else {
-                        return Ok(stat_with_parent(&target.root, parent, source.relative()));
-                    };
-                    let relative = RelativePath::new(source.relative())?;
-                    let metadata = target
-                        .root
-                        .metadata(&relative)
-                        .context("inspect registered source leaf")?;
-                    require_source_leaf_identity(expected, metadata)?;
-                    let entry = rooted_source_entry(
-                        &target.root,
-                        &relative,
-                        Vec::new(),
-                        metadata,
-                        Some(expected),
-                    )?;
-                    let after = target
-                        .root
-                        .metadata(&relative)
-                        .context("recheck registered source leaf")?;
-                    require_source_leaf_identity(expected, after)?;
-                    Ok(Some(entry))
-                },
+                |parent, (_, _, source, target)| stat_registered(target, parent, source),
             );
             // Scatter before collecting so the first error, as well as each
             // successful entry, follows request order rather than lookup order.
@@ -4400,6 +4408,36 @@ fn strict_stat_with_parent(
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Look a registered source up by its path, without following a symlink.
+fn stat_registered(
+    target: &SourceRootHandle,
+    parent: &mut Option<HeldMetadataParent>,
+    source: &RegisteredPath,
+) -> Result<Option<Entry>> {
+    let Some(expected) = target.expected_leaf.as_ref() else {
+        return Ok(stat_with_parent(&target.root, parent, source.relative()));
+    };
+    let relative = RelativePath::new(source.relative())?;
+    let metadata = target
+        .root
+        .metadata(&relative)
+        .context("inspect registered source leaf")?;
+    require_source_leaf_identity(expected, metadata)?;
+    let entry = rooted_source_entry(
+        &target.root,
+        &relative,
+        Vec::new(),
+        metadata,
+        Some(expected),
+    )?;
+    let after = target
+        .root
+        .metadata(&relative)
+        .context("recheck registered source leaf")?;
+    require_source_leaf_identity(expected, after)?;
+    Ok(Some(entry))
 }
 
 fn stat_with_parent(

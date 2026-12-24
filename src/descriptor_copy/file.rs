@@ -804,6 +804,25 @@ fn same_contents(left: &File, right: &File) -> Result<bool> {
     Ok(true)
 }
 
+/// `file` opened again, unless it is not on a FUSE filesystem. That can say only once
+/// that a write failed, to whatever closes a descriptor of the same open file
+/// next. It would be another worker, or the process that passed `file` on.
+fn opened_apart(file: File) -> Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        let (_, file_system) = crate::fsops::opened_file_system(&file)?;
+        // 0 is one that could not be told.
+        if [crate::fsops::FUSE_SUPER_MAGIC, 0].contains(&file_system.file_system_type) {
+            let name = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file));
+            return File::options()
+                .write(true)
+                .open(name)
+                .context("open the stream's file for a worker of its own");
+        }
+    }
+    Ok(file)
+}
+
 /// Uses the ordinary range frames and direct payload encoding, confined to
 /// the already-open file. No worker can choose a different pathname or publish.
 pub(crate) struct FileWorker {
@@ -822,10 +841,18 @@ impl FileWorker {
             "invalid stream request size"
         );
         Ok(Self {
-            file,
+            file: if write { opened_apart(file)? } else { file },
             write,
             settings,
         })
+    }
+    /// Fail if the filesystem did not keep what was written, as far as closing a
+    /// descriptor says so (`fsops::check_destination_writes`).
+    pub(crate) fn check_writes(&self) -> Result<()> {
+        if !self.write {
+            return Ok(());
+        }
+        crate::fsops::check_destination_writes(&self.file, std::path::Path::new("stream"))
     }
     pub(crate) fn handle(&self, request: &crate::proto::Request) -> Result<Response> {
         use crate::proto::Request;

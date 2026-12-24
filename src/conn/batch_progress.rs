@@ -63,7 +63,7 @@ impl BatchReceipts {
                 anyhow::bail!("only batch writes are valid while batch progress is active");
             };
             // Register before writing: a fast helper may reply before send returns.
-            let sizes = puts.iter().map(|put| put.data.len() as u64).collect();
+            let sizes = puts.iter().map(|put| put.size()).collect();
             active
                 .pending
                 .push_back((sizes, std::mem::take(&mut active.next_initial)));
@@ -190,6 +190,7 @@ pub(super) fn test_request(sizes: &[usize]) -> Request {
                 condition: TargetCondition::Any,
                 replaces: false,
                 scanned: crate::proto::ScannedDestination::Unknown,
+                clone_of: None,
                 expected_hash: None,
             })
             .collect(),

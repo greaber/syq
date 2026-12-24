@@ -198,6 +198,7 @@ fn owned_messages_frame_as_borrowed_ones_do() {
                     condition: TargetCondition::Any,
                     replaces: false,
                     scanned: crate::proto::ScannedDestination::Unknown,
+                    clone_of: None,
                     expected_hash: None,
                 }])
             };

@@ -842,6 +842,10 @@ pub struct Opts {
     /// `syq rsync --remove-source-files`: the source files this copy
     /// settled, removed once it finishes.
     pub source_removals: Option<source_removal::SourceRemovals>,
+    /// Small files are cloned as well (`Worker::clones_small`).
+    pub clones_small_files: AtomicBool,
+    /// The devices of sources that cannot be cloned (`NotCloned::ItsDevice`).
+    pub unclonable_devices: Mutex<std::collections::HashSet<u64>>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
     pub moving: bool,
     /// The devices of a move's sources on which another inode number is another
@@ -3380,7 +3384,7 @@ pub(crate) fn wire_os_kind(error: &WireError) -> Option<&'static str> {
         WireIoKind::NoSpace => "no_space",
         WireIoKind::QuotaExceeded => "quota_exceeded",
         WireIoKind::ReadOnly => "read_only",
-        WireIoKind::Other | WireIoKind::ReplaceRequired(_) => "other",
+        WireIoKind::Other | WireIoKind::ReplaceRequired(_) | WireIoKind::NotCloned(_) => "other",
     })
 }
 
@@ -4030,6 +4034,8 @@ fn run_transfer(
         itemize: args.itemize_changes > 0 && !args.quiet,
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
+        clones_small_files: Default::default(),
+        unclonable_devices: Default::default(),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
         cards: Default::default(),
@@ -5932,6 +5938,22 @@ fn run_transfer(
     if let Some(filesystem) = destination_filesystem.as_ref().filter(numbers) {
         let _ = opts.numbered_destination.set(filesystem.device);
     }
+    // On btrfs a clone takes no longer than writing even the smallest file,
+    // and its contents need not be read. On XFS a clone takes longer than
+    // copying what is in the page cache.
+    let on_btrfs = |it: Option<&FilesystemHint>| it.is_some_and(|it| it.kind == "btrfs");
+    let clones_small = on_btrfs(destination_filesystem.as_ref())
+        && (source_roots.get().into_iter().flatten())
+            .all(|root| on_btrfs(root.filesystem.as_ref()));
+    #[cfg(debug_assertions)]
+    let clones_small = match std::env::var("SYQ_TEST_CLONE_SMALL_FILES").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => clones_small,
+    };
+    if clones_small {
+        opts.clones_small_files.store(true, Relaxed);
+    }
     if opts.moving && opts.same_host {
         let sources = source_roots.get().into_iter().flatten();
         let filesystems = sources
@@ -6817,9 +6839,17 @@ fn run_transfer(
     }
     // A remote receiver's workers wait for the link too, which its turns do
     // not show, and files written in place take none.
+    let source_on_disk = source_filesystem.as_ref().is_some_and(|fs| !fs.network);
     if network_destination && opts.same_host && !opts.inplace {
-        let reads_fast = source_filesystem.as_ref().is_some_and(|fs| !fs.network);
-        sched.spread_over_directories(streaming_batch_limit, reads_fast);
+        sched.spread_over_directories(streaming_batch_limit, source_on_disk);
+    }
+    if source_on_disk {
+        sched.read_by_inode();
+        if opts.same_host {
+            // Copying each of them takes about as long, and each fits a batch.
+            let limit = streaming_batch_limit.min(LOCAL_FAST_FILE_BYTES);
+            sched.keep_small_files_in_order(limit);
+        }
     }
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);
