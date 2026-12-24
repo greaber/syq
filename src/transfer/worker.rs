@@ -4599,17 +4599,17 @@ impl Worker {
     }
 
     pub(super) fn retry_credited_range(&self, handle: &RangeHandle, start: u64, credited: u64) {
-        if self.was_ended() {
-            // The receiver has written what it acknowledged, and keeps it.
-            return self.sched.retry_range(handle, start + credited);
-        }
-        // Remove uncertain credit before making work visible to another worker.
         let (idx, start) = {
             let range = handle.lock().unwrap();
             // A search gives away what it has finished.
             let searched = range.split == Some(crate::sched::RangeSplit::SEARCHED);
             (range.idx, if searched { range.pos } else { start })
         };
+        if self.was_ended() {
+            // The receiver has written what it acknowledged, and keeps it.
+            return self.sched.retry_range(handle, start + credited);
+        }
+        // Remove uncertain credit before making work visible to another worker.
         self.undo_progress(idx, credited);
         self.sched.retry_range(handle, start);
     }

@@ -4279,6 +4279,9 @@ fn a_search_gives_parts_away_and_waits_behind_them() {
         .start_ranges_with(idx, vec![(0, 100 * mib)], None, searched)
         .unwrap();
     assert!(sched.try_next().is_none(), "nobody takes a part of it");
+    // Not even who must not be idle: what a search fills must not have been
+    // compared before.
+    assert!(sched.take_part().is_none());
     // From its end and from its start, for any worker.
     sched.give_part(&first, (90 * mib, 100 * mib), Some(RangeSplit::SEEDED));
     sched.give_part(&first, (0, 5 * mib), None);

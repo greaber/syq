@@ -2096,6 +2096,10 @@ impl Sched {
 
     /// The same, for parts of `least` or more if that is less.
     fn split_point_down_to(&self, least: u64, range: &RangeState) -> Option<u64> {
+        if range.split == Some(RangeSplit::SEARCHED) {
+            // Two searches could fill what was compared already.
+            return None;
+        }
         let (block, minimum) = range
             .split
             .map_or((self.block, self.min_split), |s| (s.block, s.minimum));

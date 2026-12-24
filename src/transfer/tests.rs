@@ -4857,6 +4857,35 @@ fn a_download_keeps_what_an_ended_connection_has_brought() {
     }
 }
 
+/// The next worker goes on with a search where it was, and does not search and fill
+/// again what others may have compared by now.
+#[test]
+fn an_ended_connection_leaves_a_search_what_it_has_not_given_away() {
+    let connection = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
+    connection.can_end(true);
+    connection.end();
+    let searched = Some(crate::sched::RangeSplit::SEARCHED);
+    let (sched, h, _) = pipeline_ranges(&[(0, 8192)]);
+    h.lock().unwrap().split = searched;
+    let (src, dst) = <(Arc<Mutex<PipelineState>>, Arc<Mutex<PipelineState>>)>::default();
+    src.lock().unwrap().replaceable = Some(connection);
+    let worker = pipeline_worker(&sched, &src, &dst, true);
+    assert!(worker.was_ended());
+    sched.give_part(&h, (0, 2048), None);
+    sched.give_part(&h, (6144, 8192), None);
+    worker.retry_credited_range(&h, 0, 0);
+    let mut left = Vec::new();
+    while let Some(Item::Range(range)) = sched.try_next() {
+        let range = range.lock().unwrap();
+        left.push((range.pos, range.end, range.split));
+    }
+    left.sort_by_key(|&(from, ..)| from);
+    assert_eq!(
+        left,
+        [(0, 2048, None), (2048, 6144, searched), (6144, 8192, None)]
+    );
+}
+
 #[test]
 fn multiblock_ranges_refill_windows_and_retry_only_unfinished_shares() {
     for source_sync in [false, true] {
