@@ -819,6 +819,9 @@ mod tests {
         assert_eq!(counted(), (5, 45));
         runs[1].note(5);
         assert_eq!(counted(), (5, 50));
+        // Nor does it say when the next ones begin to be waited for.
+        later[0].note(5);
+        assert_eq!(counted(), (5, 55));
     }
 
     #[test]
