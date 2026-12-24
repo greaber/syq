@@ -149,14 +149,23 @@ impl SourceHoles<'_> {
                 let mut output = crate::sparse::HoleWrite::Punch.writer(output);
                 output.gap(at, old.saturating_sub(at)).map(|_| true)
             } else if self.old_len != 0 {
-                // What this cannot do for old bytes, writing zeros may still.
-                Ok(allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at).unwrap_or(false))
+                match allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at) {
+                    // Zeros may still fit into the old blocks. But it can also have been
+                    // an earlier write that found no room, and that must not get lost.
+                    Err(error)
+                        if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) =>
+                    {
+                        writeback::check_written(output).map(|()| false)
+                    }
+                    cleared => cleared,
+                }
             } else if self.reserved {
                 Ok(true)
             } else {
-                // Room for the whole file takes no longer than that for one hole, and
-                // shows at once if there is too little.
-                allocate(output, libc::FALLOC_FL_KEEP_SIZE, 0, self.size)
+                // Room for all the rest takes no longer than that for one hole, and shows
+                // at once if there is too little. XFS would count what is written already
+                // once more.
+                allocate(output, libc::FALLOC_FL_KEEP_SIZE, at, self.size - at)
             };
             self.reserved =
                 has_room.with_context(|| format!("write {}", self.target_label.display()))?;

@@ -461,11 +461,7 @@ fn sparse_wire_transport_avoids_shipping_holes_and_preserves_integrity() {
         &[(0, &ext0), ((16 << 20) + 4096, &ext1), (31 << 20, &ext2)],
     );
     let rsh = counting_rsh(&t);
-    // The holes of a file on tmpfs are not relied on (`reliable_extent_map`).
-    #[cfg(target_os = "linux")]
-    let scanned = file_system_magic(&t.0) != 0x0102_1994;
-    #[cfg(not(target_os = "linux"))]
-    let scanned = true;
+    let scanned = holes_are_relied_on(&t.0);
 
     // Uncompressed SSH push & pull for both streaming and pipelined ranges
     // must ship only the 192 KiB of allocated data plus compact framing.
@@ -783,11 +779,11 @@ fn sparse_in_place_update_overwrites_nonzero_data_over_wire() {
     }
 }
 
-/// Whether a copy on one machine relies on this filesystem for the holes of a file: ext4,
-/// XFS and btrfs. (A file of an ext4 filesystem left from ext3 is not in extents.)
+/// Whether a copy on one machine relies on this filesystem for the holes of a file: ext4
+/// with extents, XFS and btrfs.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 fn tells_holes(dir: &Path) -> bool {
-    [0xef53, 0x5846_5342, 0x9123_683e].contains(&file_system_magic(dir))
+    [0xef53, 0x5846_5342, 0x9123_683e].contains(&file_system_magic(dir)) && holes_are_relied_on(dir)
 }
 
 /// Whether syq reserves room there. On compressed btrfs that would end compression, so
@@ -1016,6 +1012,34 @@ fn a_local_copy_without_room_for_holes_is_not_published() {
     }
 }
 
+/// An update in place writes zeros if there is no room to clear a hole of its source, but
+/// a failed write, which the attempt may be the first to report, ends the copy.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_write_error_at_a_hole_ends_an_update_in_place() {
+    let t = Tmp::new();
+    let total = 40 << 20;
+    let expected = write_sparse_extents(&t.path("src"), total, &[(9 << 20, &prng(9000, 22))]);
+    for errno in [libc::ENOSPC, libc::EDQUOT, libc::EOPNOTSUPP, libc::EIO] {
+        write(&t.path("dst"), &prng(30 << 20, 23));
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--in-place=update"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            // A clone has the holes anyway.
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
+            .run()
+            .unwrap();
+        if errno == libc::EIO && tells_holes(&t.0) && reserves_room(&t.0) {
+            assert!(!out.status.success(), "{out:?}");
+            assert!(stderr_of(&out).contains("Input/output error"), "{out:?}");
+        } else {
+            assert_output_ok(&out);
+            assert!(read(&t.path("dst")) == expected, "{errno}");
+        }
+    }
+}
+
 /// Without extents, as in a file that is left from ext3, `SEEK_DATA` can miss data that is
 /// not written out yet.
 #[cfg(target_os = "linux")]
@@ -1023,7 +1047,6 @@ fn a_local_copy_without_room_for_holes_is_not_published() {
 fn new_data_in_a_file_without_extents_is_copied() {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
-    const FS_EXTENT_FL: libc::c_int = 0x0008_0000;
     let t = Tmp::new();
     if file_system_magic(&t.0) != 0xef53 {
         return;
