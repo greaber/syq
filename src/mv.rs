@@ -1971,6 +1971,7 @@ mod signals {
             for &signal in &signals {
                 // Only atomics and kill(2) run here.
                 let action = move || {
+                    crate::output::stop_waiting();
                     let _ = RECEIVED.compare_exchange(0, signal, SeqCst, SeqCst);
                     for child in &CHILDREN {
                         let pid = child.load(SeqCst);

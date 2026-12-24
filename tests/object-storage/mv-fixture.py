@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socketserver
 import subprocess
 import sys
@@ -580,6 +581,42 @@ def undecided(s3):
             assert (failures > 1) == (name != 'upload'), (case, failures)
 
 
+def unread(s3):
+    """A cancelled move ends although nobody reads what it says, on a full pipe
+    in which a write fails instead of waiting for room."""
+    OBJECTS.update({f'moved/{index}': b'x' for index in range(20)})
+    for sent in (signal.SIGTERM, signal.SIGINT):
+        LISTED.clear()
+        reader, writer = os.pipe()
+        os.set_blocking(writer, False)
+        # Single bytes last: more fails while there is room for less.
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(writer, b'.' * size)
+            except BlockingIOError:
+                pass
+        child = subprocess.Popen(
+            [SYQ, 'mv', '--from', 's3://bucket', *s3, '--src-dir', 'moved', '--as', 'there', '-nv'],
+            stdin=subprocess.DEVNULL, stdout=writer, stderr=writer, env=ENV, cwd=TEMP, start_new_session=True)
+        os.close(writer)
+        try:
+            # The copy handles the signals before it lists.
+            deadline = time.monotonic() + 30
+            while LISTED['moved/'] < 1:
+                assert child.poll() is None and time.monotonic() < deadline, (child.returncode, LISTED)
+                time.sleep(0.01)
+            time.sleep(0.2)  # and has something to say by now.
+            assert child.poll() is None, child.returncode
+            child.send_signal(sent)
+            assert child.wait(20) == -sent, child.returncode
+        finally:
+            if child.returncode is None:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+            os.close(reader)
+
+
 def one_entry(s3):
     """Two objects whose names the destination takes for the same: both stay."""
     # The mount is gone with its namespace, so this also says what is there.
@@ -622,5 +659,5 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'away': away_during_upload, 'changed': changed_during_comparison,
-     'undecided': undecided, 'one-entry': one_entry}[CASE](connection(server.server_port))
+     'undecided': undecided, 'unread': unread, 'one-entry': one_entry}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')
