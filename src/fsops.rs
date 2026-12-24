@@ -137,21 +137,27 @@ fn require_only_name(target: &RootedTarget, current: &fs::Metadata) -> Result<()
     Ok(())
 }
 
-/// Whether `file` may be on ZFS. An overlay does not say what is below it, nor
-/// a network filesystem what the server has.
-pub(crate) fn may_be_zfs(file: &File) -> bool {
+/// Whether the kernel can share or copy blocks between files where `file` is, and
+/// several threads can write into the result at once. On ZFS they cannot, see
+/// `s3::seed_download_parts`. An overlay, FUSE or the server of a network
+/// filesystem can pass a clone on to ZFS, so only these count.
+pub(crate) fn shares_blocks_safely(file: &File) -> bool {
     #[cfg(target_os = "linux")]
     {
-        const OVERLAY: u32 = libc::OVERLAYFS_SUPER_MAGIC as u32;
-        is_zfs(file)
-            || opened_file_system(file).map_or(true, |(_, traits)| {
-                traits.network || [0, OVERLAY].contains(&traits.file_system_type)
-            })
+        const SAFE: [u32; 4] = [
+            fs_caps::BTRFS_SUPER_MAGIC,
+            fs_caps::XFS_SUPER_MAGIC,
+            libc::EXT4_SUPER_MAGIC as u32,
+            libc::TMPFS_MAGIC as u32,
+        ];
+        !is_zfs(file)
+            && opened_file_system(file)
+                .is_ok_and(|(_, traits)| SAFE.contains(&traits.file_system_type))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = file;
-        false
+        true
     }
 }
 

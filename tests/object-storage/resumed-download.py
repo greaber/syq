@@ -171,7 +171,12 @@ def on_zfs(download):
     """There nothing is cut out of the partial file, or cloned: OpenZFS can lose data then."""
     before = kept(download.stop(SYQ_TEST_DESTINATION_ZFS='1'))
     [partial] = download.partials()
-    assert partial.stat().st_size == SIZE, partial.stat()
+    # Where room is reserved, all of it is still there.
+    probe = download.directory / 'probe'
+    with probe.open('wb') as file:
+        os.posix_fallocate(file.fileno(), 0, MIB)
+    reserves = probe.stat().st_blocks * 512 >= MIB
+    assert partial.stat().st_size == SIZE and (not reserves or partial.stat().st_blocks * 512 >= SIZE), partial.stat()
     download.case.pace = 64 * MIB
     process = download.start(SYQ_TEST_DESTINATION_ZFS='1')
     output = process.communicate(timeout=60)[1]

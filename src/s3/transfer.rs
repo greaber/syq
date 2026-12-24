@@ -5997,7 +5997,7 @@ pub(crate) fn seed_download_parts(
     // `output` soon, and OpenZFS can corrupt its lists of changed blocks when they
     // write into one that was just cloned (openzfs/zfs#19739). Before 2.4.5 it can
     // also free blocks twice that were cut out of the donor shortly before (#18853).
-    let shares = !crate::fsops::may_be_zfs(output);
+    let shares = crate::fsops::shares_blocks_safely(output);
     let cloned =
         shares && crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));
     let parts: Vec<(u64, &String)> = parts
