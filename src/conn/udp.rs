@@ -165,6 +165,8 @@ impl Awaited {
 pub(crate) struct UdpRoute {
     listener: UdpListener,
     instead: Instead,
+    /// When the probes began, or later.
+    since: Instant,
     choice: Mutex<Choice>,
     /// Whether the other way is faster, or UDP fails.
     comparison: Comparison,
@@ -235,15 +237,41 @@ enum Trouble {
 impl UdpRoute {
     /// A route to the first of `addresses` that answers the probes, if those are
     /// the `choice`. They all accept TCP connections.
-    pub(super) fn new(listener: UdpListener, choice: Choice, addresses: Vec<SocketAddr>) -> Self {
+    /// The probes began at `since`.
+    pub(super) fn new(
+        listener: UdpListener,
+        choice: Choice,
+        addresses: Vec<SocketAddr>,
+        since: Instant,
+    ) -> Self {
         let wait = if listener.answers_in_test() {
             HELLO_WAIT
         } else {
             listener.grace()
         };
-        let route = Self::with(listener, Instead::Tcp(addresses), choice);
+        let mut route = Self::with(listener, Instead::Tcp(addresses), choice);
+        route.since = since;
         route.choose(Instant::now() + wait, false);
         route
+    }
+
+    /// A TCP connection is ready already. Wait for as long as an answer can take,
+    /// but for no longer than another connection would have.
+    pub(super) fn wait_for_answer(&self) {
+        let Instead::Tcp(addresses) = &self.instead else {
+            return;
+        };
+        // Other workers go on meanwhile.
+        let probes = match &*self.choice.lock().unwrap() {
+            Choice::Open(probes) => probes.clone(),
+            _ => return,
+        };
+        let mut time = self.listener.answer_time();
+        if !self.listener.answers_in_test() {
+            time = time.min(2 * self.listener.round_trip);
+        }
+        let listening = self.listener.at(addresses.iter().copied());
+        probes.first(&listening, self.since + time);
     }
 
     /// The first of `addresses` that answers `probes`, which began at `since`, if
@@ -270,6 +298,7 @@ impl UdpRoute {
         Self {
             listener,
             instead,
+            since: Instant::now(),
             choice: Mutex::new(choice),
             comparison,
             login: OnceLock::new(),
@@ -709,7 +738,7 @@ fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<std::sync::m
 
 /// Whether `error`, of a new connection of one kind, would meet one of the
 /// other kind too, or the copy was stopped.
-fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
+pub(super) fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
     is_worker_initialization_error(error)
         || crate::resources::exhausted(error)
         || info.pacing.as_ref().is_some_and(TransportPacing::is_over)
@@ -1137,6 +1166,51 @@ mod tests {
         // Unless the server is near.
         let probed = server.probed(&["127.0.0.1"], server.listener(20, 8000));
         assert!(probed.udp.is_none() && probed.tried_udp.is_none());
+    }
+
+    /// A TCP connection that nobody needs does not wait at the server.
+    #[test]
+    fn the_connection_that_showed_the_way_is_kept_unless_udp_works() {
+        let server = Server::start(true);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let probed = server.probed(&["127.0.0.1"], server.listener(20, 0));
+            if probed.tested.take("127.0.0.1").is_none() {
+                assert!(probed.udp.unwrap().works());
+                break;
+            }
+            // On a busy machine the answer can come too late for that.
+            assert!(Instant::now() < deadline);
+        }
+        // It is too near for UDP.
+        let probed = server.probed(&["127.0.0.1"], server.listener(20, 8000));
+        assert!(!probed.udp.is_some_and(|udp| udp.works()));
+        assert!(probed.tested.take("127.0.0.1").is_some());
+    }
+
+    /// Its worker waits with a TCP connection at hand. The others do not.
+    #[test]
+    fn one_worker_waits_for_an_answer_over_udp() {
+        let mut server = Server::silent(true);
+        let long = Duration::from_secs(20);
+        let listener = server.listener(long.as_millis() as u64, 0);
+        let route = server.probed_for(long, &["127.0.0.1"], listener).udp;
+        let route = Arc::new(route.unwrap());
+        assert!(!route.works());
+        let waits = route.clone();
+        let waiting = std::thread::spawn(move || waits.wait_for_answer());
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(100) {
+            assert!(!route.works());
+            assert!(!waiting.is_finished());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.answer();
+        waiting.join().unwrap();
+        assert!(route.works());
+        assert!(started.elapsed() < long / 2);
+        // It is settled, so there is nothing to wait for.
+        route.wait_for_answer();
     }
 
     #[test]

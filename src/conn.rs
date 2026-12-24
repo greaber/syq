@@ -36,6 +36,7 @@ mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
 mod ssh_multiplexer;
 mod tcp_socket;
+mod tested;
 mod udp;
 mod udp_or_tcp;
 pub(crate) use replies::Replies;
@@ -2984,6 +2985,8 @@ impl PendingTcpSetup {
 /// What the route probes found.
 pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
+    /// Connections to those that data is to go to.
+    pub(crate) tested: tested::Tested,
     /// How long they waited, when some address gave no answer in that time.
     pub(crate) unanswered_after: Option<std::time::Duration>,
     /// UDP was tried where TCP does not get through. An answer may still come.
@@ -4755,6 +4758,7 @@ impl RemoteSpec {
         } = pending;
         let ProbedRoutes {
             candidates,
+            tested,
             unanswered_after,
             tried_udp,
             slow_udp,
@@ -4815,6 +4819,7 @@ impl RemoteSpec {
             failed: false,
             failure: None,
             next: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tested: std::sync::Arc::new(tested),
         });
         Ok(())
     }
@@ -4904,25 +4909,40 @@ impl RemoteSpec {
         }
         let over_udp = self.try_udp(info, false, compress, &role)?;
         if over_udp.is_some() || info.lacks_tcp() {
+            info.tested.clear();
             return Ok(over_udp);
         }
-        let stream = info.connect_socket().map_err(|error| {
-            if is_tcp_congestion_error(&error) {
-                error.context(format!(
-                    "coordinator could not configure the connecting data socket to {}",
-                    self.label()
-                ))
-            } else {
-                error
-            }
-        })?;
+        let connect = |tested: bool| {
+            info.connect_socket_or(tested).map_err(|error| {
+                if is_tcp_congestion_error(&error) {
+                    error.context(format!(
+                        "coordinator could not configure the connecting data socket to {}",
+                        self.label()
+                    ))
+                } else {
+                    error
+                }
+            })
+        };
+        let (stream, tested) = connect(true)?;
         if let Some(udp) = &info.udp {
+            if tested {
+                udp.wait_for_answer();
+            }
             if let Some(conn) = self.try_udp(info, true, compress, &role)? {
+                info.tested.clear();
                 return Ok(Some(conn));
             }
             udp.explain(&stream, &role);
         }
-        self.open_tcp(info, stream, None, compress, role).map(Some)
+        match self.open_tcp(info, stream, None, compress, role.clone()) {
+            // The server may have given that one up.
+            Err(error) if tested && !udp::fails_either_way(info, &error) => {
+                self.open_tcp(info, connect(false)?.0, None, compress, role)
+            }
+            opened => opened,
+        }
+        .map(Some)
     }
 
     /// Open a data connection over `stream`, in place of one over `udp` if that
@@ -5254,19 +5274,22 @@ fn probe_candidates(
         });
     };
     let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again, over_udp)?;
+    let chosen = select_tcp_candidates(candidates.clone());
+    let selected = || {
+        let chosen = chosen.iter().zip(&resolved);
+        chosen.filter(|(candidate, _)| candidate.selected)
+    };
     let (mut tried_udp, mut slow_udp) = (None, false);
     let udp = udp.and_then(|(listener, choice, asked, ssh)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
-        let chosen = select_tcp_candidates(candidates.clone());
-        let chosen = chosen.iter().zip(resolved);
-        let addresses: Vec<SocketAddr> = chosen
-            .filter(|(candidate, _)| candidate.selected)
-            .flat_map(|(_, addresses)| addresses)
-            .filter(|address| accepted.contains(address))
+        let is_accepted = |address: &SocketAddr| accepted.iter().any(|one| one.address == *address);
+        let addresses: Vec<SocketAddr> = selected()
+            .flat_map(|(_, addresses)| addresses.iter().copied())
+            .filter(is_accepted)
             .collect();
         if !addresses.is_empty() {
-            return Some(UdpRoute::new(listener, choice, addresses));
+            return Some(UdpRoute::new(listener, choice, addresses, since));
         }
         let udp::Choice::Open(probes) = choice else {
             slow_udp = true;
@@ -5282,8 +5305,14 @@ fn probe_candidates(
         });
         route
     });
+    let tested = if udp.as_ref().is_some_and(UdpRoute::works) {
+        Default::default()
+    } else {
+        tested::Tested::keep(selected(), accepted)
+    };
     Ok(ProbedRoutes {
         candidates,
+        tested,
         unanswered_after: unanswered.then_some(wait),
         tried_udp,
         slow_udp,
@@ -5410,10 +5439,15 @@ enum ProbeAnswer {
     NoAnswer,
 }
 
-/// Whether `address` accepts a connection within `wait`. The system sends a lost
-/// packet again only after a second, which is longer than probes wait. So they
-/// ask `again` themselves once an answer is overdue, and then once more.
-fn probe_address(address: SocketAddr, wait: std::time::Duration, again: bool) -> ProbeAnswer {
+/// Whether `address` accepts a connection within `wait`, and that connection. The
+/// system sends a lost packet again only after a second, which is longer than
+/// probes wait. So they ask `again` themselves once an answer is overdue, and
+/// then once more.
+fn probe_address(
+    address: SocketAddr,
+    wait: std::time::Duration,
+    again: bool,
+) -> (ProbeAnswer, Option<socket2::Socket>) {
     probe_with(wait, again, || begin_to_connect(address))
 }
 
@@ -5436,7 +5470,7 @@ fn probe_with(
     wait: std::time::Duration,
     again: bool,
     mut ask: impl FnMut() -> std::io::Result<socket2::Socket>,
-) -> ProbeAnswer {
+) -> (ProbeAnswer, Option<socket2::Socket>) {
     let begun = std::time::Instant::now();
     let mut asked = Vec::new();
     let parts: &[f64] = if again { &[0.4, 0.7, 1.0] } else { &[1.0] };
@@ -5448,7 +5482,7 @@ fn probe_with(
         }
         match ask() {
             Ok(socket) => asked.push(socket),
-            Err(_) if asked.is_empty() => return ProbeAnswer::Failed,
+            Err(_) if asked.is_empty() => return (ProbeAnswer::Failed, None),
             Err(_) => {}
         }
         loop {
@@ -5466,28 +5500,27 @@ fn probe_with(
                 unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, milliseconds) };
             let error = std::io::Error::last_os_error();
             if polled < 0 && error.kind() != std::io::ErrorKind::Interrupted {
-                return ProbeAnswer::Failed;
+                return (ProbeAnswer::Failed, None);
             }
             // One that is refused says nothing about those that still wait.
-            let mut accepted = false;
-            let mut states = waiting.iter();
-            asked.retain(|socket| {
-                let events = states.next().map_or(0, |state| state.revents);
-                accepted |= events == libc::POLLOUT && matches!(socket.take_error(), Ok(None));
-                events == 0
+            let states: Vec<_> = waiting.iter().map(|state| state.revents).collect();
+            let opened = asked.iter().zip(&states).position(|(socket, events)| {
+                *events == libc::POLLOUT && matches!(socket.take_error(), Ok(None))
             });
-            if accepted {
-                return ProbeAnswer::Accepted;
+            if let Some(opened) = opened {
+                return (ProbeAnswer::Accepted, Some(asked.swap_remove(opened)));
             }
+            let mut states = states.into_iter();
+            asked.retain(|_| states.next() == Some(0));
             if asked.is_empty() {
-                return ProbeAnswer::Failed;
+                return (ProbeAnswer::Failed, None);
             }
             if left.is_zero() {
                 break;
             }
         }
     }
-    ProbeAnswer::NoAnswer
+    (ProbeAnswer::NoAnswer, None)
 }
 
 fn look_up(name: &str, port: u16) -> Vec<SocketAddr> {
@@ -5574,7 +5607,7 @@ fn resolve_candidates(
 /// Concurrently probe which candidates accept a TCP connection at one of
 /// their `resolved` addresses within `wait`, preserving the server's priority
 /// order. Used once per endpoint. Returns whether some address gave no answer
-/// at all, and which ones accepted a connection by the time that settled it.
+/// at all, and the connections that were accepted by the time that settled it.
 /// `over_udp` is to have it told if UDP gets through.
 fn probe_resolved(
     candidates: &mut [TcpCandidate],
@@ -5582,7 +5615,7 @@ fn probe_resolved(
     wait: std::time::Duration,
     again: bool,
     over_udp: impl FnOnce(std::sync::mpsc::Sender<Found>),
-) -> Result<(bool, Vec<SocketAddr>)> {
+) -> Result<(bool, Vec<tested::Accepted>)> {
     // Probe each distinct socket address once. An advertised literal and the
     // ssh target name commonly resolve to the same address; one probe answers
     // for every candidate that led there.
@@ -5612,9 +5645,13 @@ fn probe_resolved(
         let accepted = accepted.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let answer = probe_address(addr, wait, again);
-                if answer == ProbeAnswer::Accepted {
-                    accepted.lock().unwrap().push(addr);
+                let (answer, socket) = probe_address(addr, wait, again);
+                if let Some(socket) = socket {
+                    accepted.lock().unwrap().push(tested::Accepted {
+                        address: addr,
+                        socket,
+                        opened: std::time::Instant::now(),
+                    });
                 }
                 let _ = tx.send(Found::Tcp(t, answer));
             })
@@ -5630,7 +5667,7 @@ fn probe_resolved(
         rx,
         std::time::Instant::now() + wait + TCP_PROBE_COLLECTION,
     );
-    let accepted = accepted.lock().unwrap().clone();
+    let accepted = std::mem::take(&mut *accepted.lock().unwrap());
     Ok((unanswered, accepted))
 }
 
@@ -5792,6 +5829,8 @@ pub struct TcpInfo {
     pub failure: Option<String>,
     /// Round-robin cursor so successive data connections use different addresses.
     pub next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Connections that are open already.
+    pub(crate) tested: std::sync::Arc<tested::Tested>,
     /// The UDP path that data takes instead while it works.
     pub(crate) udp: Option<std::sync::Arc<UdpRoute>>,
 }
@@ -5808,11 +5847,24 @@ impl TcpInfo {
     }
 
     pub(crate) fn connect_socket(&self) -> Result<TcpStream> {
+        Ok(self.connect_socket_or(false)?.0)
+    }
+
+    /// The same, or a connection that was `tested` if there is one to the address
+    /// whose turn it is. Also says whether it is one.
+    fn connect_socket_or(&self, tested: bool) -> Result<(TcpStream, bool)> {
         let n = self.addrs.len();
         let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n.max(1);
         let mut last = anyhow!("no data address");
         for k in 0..n {
             let addr = &self.addrs[(start + k) % n];
+            if let Some(stream) = tested.then(|| self.tested.take(addr)).flatten() {
+                configure_tcp_congestion(&stream, self.congestion_control.as_deref())
+                    .with_context(|| {
+                        format!("could not configure the connecting data socket to {addr}")
+                    })?;
+                return Ok((stream, true));
+            }
             let resolved: Vec<_> = match (addr.as_str(), self.port).to_socket_addrs() {
                 Ok(it) => it.collect(),
                 Err(_) => {
@@ -5842,7 +5894,7 @@ impl TcpInfo {
                 }
             }
             if let Some(stream) = got {
-                return Ok(stream);
+                return Ok((stream, false));
             }
         }
         Err(last)
