@@ -1016,6 +1016,138 @@ fn copies_share_a_path_100m_q15_2_copies_5pct_loss() {
     check_shared_path(lossy_shared_crowd(0.05), 0.5, 0.0);
 }
 
+/// The same crowd on paths that carry a little more or less. The least difference
+/// can change what a copy gets, so what counts is what comes of all of them.
+fn on_similar_paths(megabits: f64, crowd: impl Fn(f64) -> Crowd) -> Vec<Shares> {
+    let paths = (0..8).map(|n| megabits * (0.98 + 0.005 * n as f64));
+    let crowds: Vec<Crowd> = paths.map(crowd).collect();
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = crowds
+            .into_iter()
+            .map(|crowd| scope.spawn(|| crowd.run()))
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    })
+}
+
+fn slowest(shares: &Shares) -> f64 {
+    shares.copies.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let count = values.len() as f64;
+    values.sum::<f64>() / count
+}
+
+/// Packets that arrive in batches make a path look faster than it is, and what a
+/// copy has of it smaller.
+fn check_batches(copies: u64, cubic: usize, batch: u64, most_dropped: f64, least_tcp: f64) {
+    let shares = on_similar_paths(100.0, |megabits| {
+        let mut crowd = crowd(megabits, (60, 15), copies, cubic, 0);
+        crowd.there.batch = batch * MILLISECOND;
+        crowd
+    });
+    let dropped = mean(shares.iter().map(|shares| shares.dropped));
+    let tcp = mean(shares.iter().map(|shares| shares.cubic));
+    assert!(
+        dropped <= most_dropped && tcp >= least_tcp,
+        "{dropped:.3} dropped, Cubic {tcp:.1} Mbit/s: {shares:?}"
+    );
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_10ms_1_copy() {
+    check_batches(1, 0, 10, 0.02, 0.0);
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_10ms_2_copies() {
+    check_batches(2, 0, 10, 0.04, 0.0);
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_4ms_3_copies_with_4_cubic() {
+    check_batches(3, 4, 4, 0.04, 7.0);
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_10ms_1_copy_with_4_cubic() {
+    check_batches(1, 4, 10, 0.03, 14.0);
+}
+
+/// When several copies begin on a slow path, it seems to lose a lot anyway. They
+/// must not all make up for that.
+fn check_slow_shared_path(megabits: f64, times: (u64, u64)) {
+    let shares = on_similar_paths(megabits, |megabits| crowd(megabits, times, 4, 0, 0));
+    let slowest = mean(shares.iter().map(slowest)) / (megabits / 4.0);
+    let dropped = mean(shares.iter().map(|shares| shares.dropped));
+    assert!(
+        slowest >= 0.35 && dropped <= 0.26,
+        "{megabits} Mbit/s, {times:?} ms: the slowest gets {slowest:.2} of its part, {dropped:.3} dropped"
+    );
+}
+
+#[test]
+fn copies_share_a_slow_path_5m_60ms_q60() {
+    check_slow_shared_path(5.0, (60, 60));
+}
+
+#[test]
+fn copies_share_a_slow_path_10m_120ms_q30() {
+    check_slow_shared_path(10.0, (120, 30));
+}
+
+/// Of many copies each has little of the path. Not all of them may ask for more
+/// all the time.
+#[test]
+fn copies_share_a_path_50m_100ms_q30_8_copies() {
+    let shares = on_similar_paths(50.0, |megabits| crowd(megabits, (100, 30), 8, 0, 0));
+    let dropped = mean(shares.iter().map(|shares| shares.dropped));
+    assert!(dropped <= 0.165, "{dropped:.3} dropped");
+}
+
+/// BBR takes all that others leave who slow down when packets are lost, as Cubic
+/// does. Beside it, a copy that did so would have next to nothing.
+fn check_beside_bbr(megabits: f64, times: (u64, u64), bbr: usize, least: f64) {
+    let shares = on_similar_paths(megabits, |megabits| crowd(megabits, times, 1, 0, bbr));
+    let copies: Vec<f64> = shares.iter().map(slowest).collect();
+    let dropped = mean(shares.iter().map(|shares| shares.dropped));
+    assert!(
+        copies.iter().all(|rate| *rate >= least * megabits) && dropped <= 0.1,
+        "{megabits} Mbit/s, {times:?} ms, {bbr} BBR: {copies:.1?}, {dropped:.3} dropped"
+    );
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q15_1_bbr() {
+    check_beside_bbr(100.0, (60, 15), 1, 0.12);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_1_bbr() {
+    check_beside_bbr(100.0, (60, 60), 1, 0.12);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_2_bbr() {
+    check_beside_bbr(100.0, (60, 60), 2, 0.1);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_90ms_q45_2_bbr() {
+    check_beside_bbr(130.0, (90, 45), 2, 0.07);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q30_2_bbr() {
+    check_beside_bbr(130.0, (120, 30), 2, 0.08);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q150_2_bbr() {
+    check_beside_bbr(130.0, (120, 150), 2, 0.12);
+}
+
 /// Paths that several copies share, by themselves or with TCP: a name, what the
 /// path carries in megabits a second, and who is on it.
 fn crowds() -> Vec<(String, f64, Crowd)> {
@@ -1033,6 +1165,8 @@ fn crowds() -> Vec<(String, f64, Crowd)> {
         (20.0, 100, 30, 1, 8, 0),
         (100.0, 60, 15, 4, 0, 0),
         (100.0, 60, 60, 4, 0, 0),
+        (100.0, 60, 15, 8, 0, 0),
+        (100.0, 60, 60, 8, 0, 0),
         (100.0, 60, 200, 4, 0, 0),
         (100.0, 60, 15, 2, 1, 0),
         (100.0, 60, 15, 1, 8, 0),
@@ -1047,9 +1181,20 @@ fn crowds() -> Vec<(String, f64, Crowd)> {
         (100.0, 60, 60, 1, 0, 8),
         (100.0, 60, 200, 1, 0, 8),
         (100.0, 60, 15, 1, 0, 16),
+        (100.0, 120, 15, 1, 0, 2),
+        (130.0, 120, 30, 1, 0, 1),
+        (130.0, 120, 30, 1, 0, 2),
+        (130.0, 120, 150, 1, 0, 2),
+        (130.0, 120, 30, 1, 4, 0),
+        (130.0, 120, 150, 1, 4, 0),
         // What TCP does by itself.
         (100.0, 60, 15, 0, 24, 0),
         (100.0, 60, 15, 0, 0, 24),
+        (130.0, 120, 30, 0, 0, 1),
+        (130.0, 120, 30, 0, 0, 2),
+        (130.0, 120, 30, 0, 0, 3),
+        (130.0, 120, 150, 0, 0, 2),
+        (130.0, 120, 15, 0, 0, 8),
         (100.0, 60, 15, 0, 16, 8),
         (100.0, 60, 60, 0, 16, 8),
         (100.0, 60, 15, 0, 8, 16),
@@ -1174,6 +1319,18 @@ longer_path_tests! {
     a_path_that_becomes_much_longer_is_still_filled_20m_30_to_150_s3 => (20.0, 30, 150, 3),
 }
 
+/// The longer way is not taken for a queue that others fill either.
+#[test]
+fn a_path_that_becomes_much_longer_is_soon_used_again_40m_30_to_330() {
+    let mut crowd = crowd(40.0, (30, 60), 1, 0, 0);
+    for link in [&mut crowd.there, &mut crowd.back] {
+        link.longer = Some((5 * SECOND, 150 * MILLISECOND));
+    }
+    (crowd.time, crowd.counted) = (20 * SECOND, 7 * SECOND);
+    let shares = crowd.run();
+    assert!(shares.copies[0] > 0.3 * 40.0, "{shares:?}");
+}
+
 /// Old measurements must not count for long behind a queue that takes seconds
 /// to empty.
 fn check_slower_path(from: f64, to: f64, megabytes: f64, round_trip: u64) {
@@ -1277,6 +1434,15 @@ held_back_policed_tests! {
     a_copy_notices_that_it_is_held_back_policed_200_to_20_60ms_loss => (200.0, 20.0, 60, 0.01),
 }
 
+/// Uneven delays look as if packets queued.
+#[test]
+fn a_copy_notices_that_it_is_held_back_policed_200_to_20_60ms_jitter() {
+    let mut crowd = crowd(200.0, (60, 50), 1, 0, 0);
+    crowd.there.policer = Some((20.0 * 125_000.0, 128e3));
+    crowd.there.jitter = 8 * MILLISECOND;
+    check_held_back(crowd, true);
+}
+
 // Three copies on one path would each get as little as counts as held back.
 macro_rules! held_back_normal_tests {
     ($( $name:ident => ($copies:expr, $cubic:expr, $bbr:expr, $megabits:expr, $times:expr) ),* $(,)?) => {
@@ -1299,9 +1465,15 @@ held_back_normal_tests! {
     a_copy_notices_that_it_is_held_back_normal_cubic8_100m_60ms_q5 => (1, 8, 0, 100.0, (60, 5)),
     a_copy_notices_that_it_is_held_back_normal_cubic8_50m_60ms_q60 => (1, 8, 0, 50.0, (60, 60)),
     a_copy_notices_that_it_is_held_back_normal_cubic8_100m_20ms_q10 => (1, 8, 0, 100.0, (20, 10)),
-    a_copy_notices_that_it_is_held_back_normal_bbr1_100m_60ms_q5 => (1, 0, 1, 100.0, (60, 5)),
+    a_copy_notices_that_it_is_held_back_normal_bbr1_100m_60ms_q15 => (1, 0, 1, 100.0, (60, 15)),
     a_copy_notices_that_it_is_held_back_normal_bbr1_50m_60ms_q60 => (1, 0, 1, 50.0, (60, 60)),
     a_copy_notices_that_it_is_held_back_normal_bbr1_100m_20ms_q10 => (1, 0, 1, 100.0, (20, 10)),
+}
+
+/// With loss that has nothing to do with the load, there would be a false alarm.
+#[test]
+fn a_copy_notices_that_it_is_held_back_normal_bbr1_100m_60ms_q5() {
+    check_held_back(crowd(100.0, (60, 5), 1, 0, 1), false);
 }
 
 /// Long bursts tell what the link carries, but one whose queue is short drops
@@ -1346,4 +1518,11 @@ fn a_slow_path_with_a_short_queue_is_used_well_20m_40ms_q4() {
 #[test]
 fn a_slow_path_with_a_short_queue_is_used_well_50m_120ms_q2() {
     check_slow_short_queue(50.0, 120, 2);
+}
+
+/// Where only a few packets arrive in a round trip, chance decides how many. That
+/// does not mean that others are there.
+#[test]
+fn a_slow_path_with_a_short_queue_is_used_well_2m_8ms_q20() {
+    check_slow_short_queue(2.0, 8, 20);
 }
