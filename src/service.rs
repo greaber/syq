@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -113,10 +113,15 @@ impl Server {
             || {
                 let mut registrations = crate::process::signals::Registrations::default();
                 for signal in [libc::SIGINT, libc::SIGTERM] {
-                    // First, for the connections that it serves.
-                    let note = crate::process::signals::mark_service_is_ending;
+                    // The connections that it serves and the service itself hear of it
+                    // together: otherwise a signal that comes in between, and does
+                    // not end the process, would stop the former for good.
+                    let stop = stop.clone();
+                    let note = move || {
+                        crate::process::signals::mark_service_is_ending();
+                        stop.store(true, Ordering::SeqCst);
+                    };
                     registrations.push(unsafe { signal_hook::low_level::register(signal, note) }?);
-                    registrations.push(signal_hook::flag::register(signal, stop.clone())?);
                     registrations.push(signal_hook::low_level::pipe::register(
                         signal,
                         sender.try_clone()?,
