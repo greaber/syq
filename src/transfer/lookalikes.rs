@@ -74,6 +74,8 @@ pub(crate) struct Look {
     /// Those others: the same names in directories that `paths` are.
     /// Empty if it is about `paths` themselves.
     beneath: PathBytes,
+    /// How the names differ, if this answers for others that do so.
+    way: Option<Way>,
     /// How many more this answers for.
     more: usize,
 }
@@ -166,6 +168,19 @@ pub(crate) fn among<'a>(paths: impl Iterator<Item = &'a [u8]>) -> Vec<Look> {
     let mut names = Names::new(false);
     paths.for_each(|path| names.add(path, false));
     names.finish()
+}
+
+/// Leave one look for each way in which names differ. That is enough in directories
+/// that the copy created: they treat names as the one does that they were created in.
+fn leave_one_for_each_way(looks: &mut Vec<Look>) {
+    let mut first = HashMap::new();
+    for look in std::mem::take(looks) {
+        let known = look.way.map(|way| first.entry(way).or_insert(looks.len()));
+        match known.and_then(|place| looks.get_mut(*place)) {
+            Some(first) => first.more += 1 + look.more,
+            None => looks.push(look),
+        }
+    }
 }
 
 /// All paths of `looks`, in order.
@@ -579,7 +594,7 @@ impl Looks {
         };
         let rest = first[end(first)..].to_vec();
         if paths.iter().any(|path| path[end(path)..] != rest) {
-            self.looks.push(Look::new(paths, Vec::new()));
+            self.looks.push(Look::new(paths, Vec::new(), None));
             return;
         }
         // So they are different entries only if those names are.
@@ -587,33 +602,35 @@ impl Looks {
             path.truncate(end(path));
         }
         let names: Vec<_> = paths.iter().map(|path| &path[start..]).collect();
-        let about = match Way::among(&names) {
+        let way = Way::among(&names);
+        let about = match way {
             // One look tells about all names in the directory that differ like that.
-            Some(way) => {
+            Some(_) => {
                 paths.truncate(2);
-                (paths[0][..start].to_vec(), Some(way))
+                paths[0][..start].to_vec()
             }
             None if rest.is_empty() => {
-                self.looks.push(Look::new(paths, rest));
+                self.looks.push(Look::new(paths, rest, None));
                 return;
             }
-            None => (paths.join(&0), None),
+            None => paths.join(&0),
         };
-        match self.known.entry(about) {
+        match self.known.entry((about, way)) {
             hash_map::Entry::Occupied(look) => self.looks[*look.get()].more += 1,
             hash_map::Entry::Vacant(place) => {
                 place.insert(self.looks.len());
-                self.looks.push(Look::new(paths, rest));
+                self.looks.push(Look::new(paths, rest, way));
             }
         }
     }
 }
 
 impl Look {
-    fn new(paths: Vec<PathBytes>, beneath: PathBytes) -> Self {
+    fn new(paths: Vec<PathBytes>, beneath: PathBytes, way: Option<Way>) -> Self {
         Self {
             paths,
             beneath,
+            way,
             more: 0,
         }
     }
@@ -649,7 +666,10 @@ impl Planner<'_> {
         let Some(lookalikes) = self.lookalikes.take() else {
             return Ok(());
         };
-        let looks = lookalikes.finish()?;
+        let mut looks = lookalikes.finish()?;
+        if self.all_directories_new {
+            leave_one_for_each_way(&mut looks);
+        }
         let paths = paths(&looks);
         let paths = paths.iter().map(|path| join(&self.dst_root, path));
         let found = find_names(&mut *self.dst, paths.collect())?;
@@ -692,10 +712,13 @@ mod tests {
         lookalikes.finish().unwrap()
     }
 
-    fn look(paths: &[&str], beneath: &str, more: usize) -> Look {
+    const CASE: Option<Way> = Some(Way::Case(1));
+
+    fn look(paths: &[&str], beneath: &str, way: Option<Way>, more: usize) -> Look {
         Look {
             paths: paths.iter().map(|path| path.as_bytes().to_vec()).collect(),
             beneath: beneath.into(),
+            way,
             more,
         }
     }
@@ -720,7 +743,7 @@ mod tests {
                 paths.push("d/3/name".into());
                 for one_source in [true, false] {
                     let found = looks(one_source, batch, &paths);
-                    assert_eq!(found, [look(&["d/3/Name", "d/3/name"], "", 0)]);
+                    assert_eq!(found, [look(&["d/3/Name", "d/3/name"], "", CASE, 0)]);
                 }
             }
         }
@@ -728,7 +751,10 @@ mod tests {
         let mut paths = strings(&["top/A"]);
         paths.extend((0..100).map(|number| format!("{number}/x")));
         paths.push("top/a".into());
-        assert_eq!(looks(false, 9, &paths), [look(&["top/A", "top/a"], "", 0)]);
+        assert_eq!(
+            looks(false, 9, &paths),
+            [look(&["top/A", "top/a"], "", CASE, 0)]
+        );
         assert_eq!(looks(true, 9, &paths), []);
     }
 
@@ -738,8 +764,8 @@ mod tests {
         let paths = strings(&["d/\u{ff21}", "d/A", "d/a", "d/b", "e/\u{e9}a", "e/e\u{e1}"]);
         for one_source in [true, false] {
             let expected = [
-                look(&["d/A", "d/a", "d/\u{ff21}"], "", 0),
-                look(&["e/e\u{e1}", "e/\u{e9}a"], "", 0),
+                look(&["d/A", "d/a", "d/\u{ff21}"], "", None, 0),
+                look(&["e/e\u{e1}", "e/\u{e9}a"], "", None, 0),
             ];
             assert_eq!(looks(one_source, 9, &paths), expected);
         }
@@ -763,16 +789,23 @@ mod tests {
             "e/Z",
             "e/\u{ff3a}",
         ]));
+        let composition = Some(Way::Composition);
         let expected = [
-            look(&["d/A0", "d/a0"], "", 49),
-            look(&["d/e\u{301}0", "d/\u{e9}0"], "", 49),
-            look(&["e/X", "e/x"], "", 0),
-            look(&["e/Z", "e/z", "e/\u{ff3a}"], "", 0),
-            look(&["e/y", "e/y."], "", 0),
+            look(&["d/A0", "d/a0"], "", CASE, 49),
+            look(&["d/e\u{301}0", "d/\u{e9}0"], "", composition, 49),
+            look(&["e/X", "e/x"], "", CASE, 0),
+            look(&["e/Z", "e/z", "e/\u{ff3a}"], "", None, 0),
+            look(&["e/y", "e/y."], "", None, 0),
         ];
         for one_source in [true, false] {
             assert_eq!(looks(one_source, 4096, &paths), expected);
         }
+        // Where all directories are new, not even the one tells anything else.
+        let mut found = looks(true, 4096, &paths);
+        leave_one_for_each_way(&mut found);
+        let [mut case, composed, _, compatible, dot] = expected;
+        case.more += 1;
+        assert_eq!(found, [case, composed, compatible, dot]);
     }
 
     /// Directories that look alike are only looked at if what they hold does too,
@@ -788,8 +821,8 @@ mod tests {
                 paths.push(format!("d/{number}/x"));
             }
             for (inside, expected) in [
-                ("s/x", vec![look(&["d/A", "d/a"], "/s/x", 0)]),
-                ("s/X", vec![look(&["d/A/s/x", "d/a/s/X"], "", 0)]),
+                ("s/x", vec![look(&["d/A", "d/a"], "/s/x", CASE, 0)]),
+                ("s/X", vec![look(&["d/A/s/x", "d/a/s/X"], "", None, 0)]),
                 ("s/v", vec![]),
             ] {
                 let mut paths = paths.clone();
@@ -803,7 +836,7 @@ mod tests {
         // Without entries for them, as for objects.
         let paths = ["A/b/x", "a/b/x", "a/b/y", "A/b/y", "a/z"].map(str::as_bytes);
         let found = among(paths.into_iter());
-        assert_eq!(found, [look(&["A", "a"], "/b/x", 1)]);
+        assert_eq!(found, [look(&["A", "a"], "/b/x", CASE, 1)]);
     }
 
     /// Only what can still turn out to matter is remembered.
@@ -828,9 +861,9 @@ mod tests {
             Some(FoundName { dev, ino, listed })
         };
         let (yes, no) = (Some(true), Some(false));
-        let two = look(&["d/A", "d/a"], "", 0);
-        let three = look(&["d/A", "d/a", "d/\u{ff21}"], "", 0);
-        let folders = look(&["d/A/x", "d/a/x"], "", 0);
+        let two = look(&["d/A", "d/a"], "", CASE, 0);
+        let three = look(&["d/A", "d/a", "d/\u{ff21}"], "", None, 0);
+        let folders = look(&["d/A/x", "d/a/x"], "", None, 0);
         for (look, found, conflict) in [
             (&two, vec![found(5, None), found(6, None)], None),
             (&two, vec![found(5, None), found(5, None)], Some((0, 1))),

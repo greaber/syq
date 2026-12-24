@@ -41,6 +41,8 @@ pub(super) struct Planner<'a> {
     pub(super) dst_seen: DestinationClaims,
     /// What a move puts into each directory, to notice names that can be one.
     pub(super) lookalikes: Option<super::lookalikes::Lookalikes>,
+    /// The destination held no directories that the copy needs, but for its root.
+    pub(super) all_directories_new: bool,
     /// Directories this run will not create — --existing: they don't exist
     /// (or aren't directories); --ignore-existing: an existing non-directory
     /// sits at their path. Nothing under them is touched.
@@ -3147,9 +3149,12 @@ impl Planner<'_> {
             if opts.moving {
                 // Before the copy changes anything about them, such as their mode.
                 for ((path, _, source), found) in dirs.iter().zip(&stats) {
-                    if let Some(found) = found.as_ref().filter(|it| opts.is_itself(source, it)) {
+                    let Some(found) = found else { continue };
+                    if opts.is_itself(source, found) {
                         self.skip_itself(&opts.display_target(path), source, found);
                     }
+                    self.all_directories_new &=
+                        path == dst_root || self.created_dirs.contains(path);
                 }
             }
             let fill = self.fill_access();

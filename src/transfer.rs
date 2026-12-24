@@ -6923,6 +6923,7 @@ fn run_transfer(
         ),
         lookalikes: (opts.moving && !opts.dry_run)
             .then(|| lookalikes::Lookalikes::new(!multiple_distinct_sources)),
+        all_directories_new: true,
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
         start_streaming: &start_streaming,
