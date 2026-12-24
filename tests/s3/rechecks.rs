@@ -1942,7 +1942,9 @@ fn what_exists_among_many_others_is_asked_about() {
                     count
                 };
                 let said = store.said.lock().unwrap();
-                assert_eq!(said.contains("Would copy"), new > 0, "{case} {said}");
+                let would = said.split_once("Would copy ").map_or("0", |(_, rest)| rest);
+                let would = would.split(' ').next().unwrap().replace(',', "");
+                assert_eq!(would.parse(), Ok(new), "{case} {said}");
             }
         }
     }

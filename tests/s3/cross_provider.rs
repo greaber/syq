@@ -32,6 +32,8 @@ struct State {
     log: Vec<Request>,
     /// Prefixes in the bucket `backup` that were listed to the end.
     listed: Vec<String>,
+    /// Pages that [`Faults::fail_listing_from`] refused.
+    refused_pages: usize,
     /// The number of each UploadPart whose body has begun to arrive.
     arriving: Vec<u32>,
     aborted: Vec<String>,
@@ -636,6 +638,7 @@ fn serve_store(
                 .zip(fails)
                 .is_some_and(|((start, _), fails)| *start >= fails)
             {
+                state.lock().unwrap().refused_pages += 1;
                 let text = b"<Error><Code>InvalidArgument</Code></Error>";
                 return reply(&mut socket, 400, &[], text, false);
             }

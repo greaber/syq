@@ -53,8 +53,6 @@ enum Fault {
     Unordered,
     /// All pages after the first fail.
     FirstPageOnly,
-    /// All after the third do.
-    ThreePagesOnly,
     /// Only the directories are named.
     Grouped,
 }
@@ -69,8 +67,9 @@ struct Ended {
     /// Of files that it left alone, how many it counts.
     unchanged: u64,
     objects: BTreeMap<String, (Vec<u8>, BTreeMap<String, String>)>,
-    /// The prefixes it listed at the destination.
+    /// The prefixes it listed at the destination, and how many pages failed.
     listed: Vec<String>,
+    refused_pages: usize,
     /// The keys it asked about at the destination, and at the source.
     asked: Vec<String>,
     asked_source: Vec<String>,
@@ -149,10 +148,6 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
         Fault::FirstPageOnly => {
             faults.page_size = Some(20);
             faults.fail_listing_from = Some(20);
-        }
-        Fault::ThreePagesOnly => {
-            faults.page_size = Some(20);
-            faults.fail_listing_from = Some(60);
         }
         Fault::Grouped => faults.name_directories = true,
     });
@@ -268,6 +263,7 @@ fn run(
             .filter(|request| request.query.contains_key("list-type"))
             .map(|request| request.query["prefix"].clone())
             .collect(),
+        refused_pages: state.refused_pages,
         asked: asked(&state.log, "backup"),
         asked_source,
         text,
@@ -310,7 +306,6 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 Fault::Paged,
                 Fault::Unordered,
                 Fault::FirstPageOnly,
-                Fault::ThreePagesOnly,
                 Fault::Grouped,
             ] {
                 // The source is in the same store then, and a copy that takes
@@ -322,7 +317,7 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 // What a listing leaves out does not depend on other options, and
                 // some plans differ no more than in how they list the source.
                 let main = matches!(plan, Plan::Streamed | Plan::Undocumented);
-                let tells = main || !matches!(fault, Fault::Refused | Fault::ThreePagesOnly);
+                let tells = main || fault != Fault::Refused;
                 let plain = more.is_empty() || (main && fault == Fault::None);
                 if !tells || !plain {
                     continue;
@@ -333,6 +328,10 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 assert_eq!(ended.objects, asks.objects, "{case}");
                 assert_eq!(ended.said, asks.said, "{case}");
                 assert_eq!(ended.reported, asks.reported, "{case}");
+                // Only this plan reads one page after another of all there is.
+                if plan == Plan::StreamedToUndocumented && fault == Fault::FirstPageOnly {
+                    assert_eq!(ended.refused_pages, 1, "{case}");
+                }
                 // Nobody asked for the listing that it does without.
                 assert!(!case.contains("listing stopped"), "{case}");
                 // A listing does not tell that an object is a symlink, which
@@ -923,6 +922,49 @@ fn what_a_listing_showed_before_it_failed_is_kept_without_asking() {
         "{}",
         output_text(&output)
     );
+}
+
+/// So is what the listing that follows the plan has shown by then. It goes on for
+/// as long as each page spares enough requests.
+#[test]
+fn a_listing_that_fails_late_leaves_only_the_rest_to_be_asked_about() {
+    let names: Vec<_> = (0..193).map(|i| format!("tree/f{i:03}")).collect();
+    let seeds = |bucket| -> Vec<Seed<'_>> {
+        let seeds = names.iter();
+        seeds
+            .map(|name| (bucket, name.as_str(), &b"body"[..], &[][..]))
+            .collect()
+    };
+    let source = Store::start("source-key", &seeds("data"));
+    let destination = Store::start("destination-key", &seeds("backup"));
+    {
+        let mut faults = destination.faults.lock().unwrap();
+        faults.page_size = Some(64);
+        faults.fail_listing_from = Some(192);
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .env("SYQ_TEST_S3_DIVIDE_LISTINGS", "1")
+        .env("SYQ_TEST_S3_REPORT_PLAN", "1")
+        .args(["cp", "--no-progress", "--from", "src://data/tree"])
+        .args(["--to", "dst://backup/tree", "--if-exists=keep"])
+        .capture_output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(destination.state.lock().unwrap().refused_pages, 1, "{text}");
+    let asked = |log: Vec<Request>| -> Vec<_> {
+        let asked = log.into_iter().filter(|request| request.method == "HEAD");
+        let asked = asked.filter(|request| request.key.contains("/f"));
+        asked.map(|request| request.key).collect()
+    };
+    assert_eq!(asked(destination.log()), ["tree/f192"], "{text}");
+    assert_eq!(asked(source.log()), ["tree/f192"], "{text}");
+    // Nothing but what the test asked for.
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(said, "syq: test hook: copy plans as it lists\n", "{text}");
 }
 
 /// A preview of a few objects asks which kind each is.
