@@ -3725,9 +3725,9 @@ impl FsOps {
         let sparse = self.sparse;
         let units = self.writes_units_at_once();
         // APFS fills holes when a file grows, as one can that is written in place.
-        let keeps_holes = !self.fills_holes && !(inplace && cfg!(target_os = "macos"));
+        let fills_holes = self.fills_holes || inplace && cfg!(target_os = "macos");
         self.write_held_range(target, inplace, attempt, off, len, |file, padding| {
-            if keeps_holes {
+            if !fills_holes {
                 file.keep_holes();
             }
             let len = len + padding as u64;
