@@ -10101,17 +10101,20 @@ fn unconsumed_comparison_windows_do_not_pin_deleted_donors_after_failure() {
 #[cfg(target_os = "macos")]
 #[test]
 fn staged_basis_uses_apfs_clone_and_keeps_an_independent_snapshot() {
-    for len in [4097, 8192, 16384] {
+    let unit = MIN_HASH_BLOCK_BYTES;
+    let old = 3 * unit;
+    // A shorter file takes over whole units only.
+    for (len, kept) in [(old - 1, old - unit), (old, old), (old * 2, old)] {
         let tree = crate::test_support::tempdir().unwrap();
         let path = tree.path().join("file");
-        fs::write(&path, vec![7; 8192]).unwrap();
+        fs::write(&path, vec![7; old as usize]).unwrap();
         let id = [105; 16];
         let mut ops = destination_ops(tree.path());
         let response = ops.handle(&Request::StageBasis {
             path: path_bytes(&path),
             copy_id: id,
             len,
-            block: MIN_HASH_BLOCK_BYTES,
+            block: unit,
             allow_final: true,
             attempt: 0,
         });
@@ -10127,10 +10130,10 @@ fn staged_basis_uses_apfs_clone_and_keeps_an_independent_snapshot() {
             "APFS clone was not used: {response:?}"
         );
         let partial = partial_path(&path, &id).unwrap();
-        fs::write(&path, vec![9; 8192]).unwrap();
-        let mut expected = vec![7; 8192];
+        fs::write(&path, vec![9; old as usize]).unwrap();
+        let mut expected = vec![7; kept as usize];
         expected.resize(len as usize, 0);
-        assert_eq!(fs::read(partial).unwrap(), expected);
+        assert!(fs::read(partial).unwrap() == expected, "{len}");
     }
 }
 
