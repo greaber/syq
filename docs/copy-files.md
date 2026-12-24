@@ -430,9 +430,12 @@ give directories the first run created their source permissions, add
 When a rerun finishes a file, it removes its partial files only if it can
 tell that no other program has them open for writing. If a writer is
 still active or syq can't tell, as on macOS and network filesystems, syq
-leaves them and reports how many files have leftovers. It doesn't look for
-partial files of files under 1 MiB, which only a killed copy leaves. Let all
-copies into the directory finish, then preview the cleanup.
+leaves them and reports how many files have leftovers. It does the same when
+one of them could be a file the copy reads: when the source and destination
+directories overlap, when you follow source symlinks within one machine, or
+when a source you name has such a name itself. Partial files of files
+under 1 MiB, which only a killed copy leaves, can stay without a report. Let
+all copies into the directory finish, then preview the cleanup.
 
 ```sh
 syq clean-partials --dry-run -v backup

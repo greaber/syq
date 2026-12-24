@@ -239,7 +239,7 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
         (&[SAVED, "--as", "y"], SAVED, Some("y")),
         (&["--follow-src", "link", "--as", "y"], SAVED, Some("y")),
         (
-            &["--mapping-fd=0", "-C", "t", "--into", "."],
+            &["--mapping=mapping", "-C", "t", "--into", "."],
             "t/.y.syq-tmp.aaaaaaaaaaaaaaaa",
             Some("t/recovered"),
         ),
@@ -288,14 +288,13 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
                 .args(["cp", "--no-progress"])
                 .args(command)
                 .args(options)
-                .stdin(File::open(t.path("mapping")).unwrap())
                 .run()
                 .unwrap();
             let context = format!("{command:?} {options:?}: {out:?}");
             assert!(out.status.success(), "{context}");
-            assert!(read(&t.path(source)) == data, "{context}");
-            if let Some(copied) = copied {
-                assert!(read(&t.path(copied)) == data, "{context}");
+            for name in [Some(source), copied].into_iter().flatten() {
+                let kept = fs::read(t.path(name)).is_ok_and(|kept| kept == data);
+                assert!(kept, "{name}, {context}");
             }
             assert!(left.exists(), "{context}");
             assert!(
