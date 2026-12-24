@@ -1172,7 +1172,7 @@ pub(crate) async fn execute(
                     }
                 }
                 check.finish()?;
-                output.check_writes()
+                tokio::task::spawn_blocking(move || output.check_writes()).await?
             };
             tokio::try_join!(feeder, writer)?;
             size

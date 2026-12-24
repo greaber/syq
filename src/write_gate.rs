@@ -294,7 +294,8 @@ fn first_close_error_for_test(file: &File) -> Option<io::Error> {
 /// SMB, FUSE and other filesystems report that a write failed when a descriptor
 /// is next closed, whichever that is, and then no more. So whatever closes one
 /// of a held file, its error stays with the file, and Finalize finds it there
-/// (`FileWrites::close`).
+/// (`FileWrites::close`). Only what a program that syq starts is told, as it
+/// closes the descriptors it got, is lost.
 #[derive(Debug)]
 pub(crate) struct HeldFile {
     /// Taken only when it is closed.
