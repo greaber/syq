@@ -230,10 +230,10 @@ impl Compressor {
     }
 
     fn mode(&self) -> Mode {
-        if !self.large_file && self.link.is_slow() {
-            Mode::Zstd1
-        } else {
-            self.policy.mode
+        match self.policy.mode {
+            Mode::Lz4 if !self.large_file && self.link.is_slow() => Mode::Zstd1,
+            // Writes that did take long can have led to an even stronger one.
+            mode => mode,
         }
     }
 
@@ -452,6 +452,11 @@ mod tests {
         channels[0].set_large_file(true);
         assert_eq!(codecs(&mut channels, &text), [LZ4, ZSTD]);
         channels[0].set_large_file(false);
+        // What its own writes showed counts if it is stronger.
+        assert_eq!(channels[0].name(), "zstd level 1");
+        channels[0].observe_write(MIN_SAMPLE_BYTES, SAMPLE_TIME);
+        assert_eq!(channels[0].name(), "zstd level 3");
+        channels[0].observe_write(1 << 30, Duration::from_millis(1));
         // Neither channel sends that much, but both together do. A machine
         // that stops in between makes it start over.
         let together = |channels: &mut [Compressor; 2]| {
