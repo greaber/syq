@@ -4,10 +4,11 @@
 //! What came in front of a failed request is right. But the bytes of a request that fails
 //! after some have been passed on may be wrong, as a checksum at its end can show. Then all
 //! of the range has to come again.
-use super::Permanent;
+use super::{Engine, Permanent};
 use crate::s3::{
     client::{self, Object},
     retry,
+    source_version::SourceVersion,
     tuning::{Flight, Permit, Piece, VAIN},
 };
 use anyhow::Result;
@@ -45,16 +46,29 @@ const ENOUGH: u64 = 64 << 10;
 
 /// What it takes to ask for a part of an object.
 pub(super) struct Source {
-    pub client: Client,
-    pub bucket: String,
-    pub object: Object,
+    client: Client,
+    bucket: String,
+    object: Object,
     /// The version that the user named.
-    pub version: Option<String>,
+    version: Option<String>,
+    /// Whether requests name that of the object.
+    source_version: Arc<SourceVersion>,
     /// Whether the copy is to end.
-    pub cancelled: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Source {
+    pub fn new(engine: &Engine, object: &Object) -> Self {
+        Self {
+            client: engine.client.clone(),
+            bucket: engine.options.bucket.clone(),
+            object: object.clone(),
+            version: engine.options.source_version.clone(),
+            source_version: engine.source_version.clone(),
+            cancelled: engine.cancelled.clone(),
+        }
+    }
+
     /// Wait for the `delay`, unless the copy ends meanwhile.
     async fn is_left_alone(&self, delay: Duration) -> Result<(), BoxError> {
         let until = Instant::now() + delay;
@@ -441,16 +455,20 @@ async fn fetch(
     sender: &mpsc::Sender<Result<Bytes, Failure>>,
 ) -> Result<(), Failure> {
     let (start, object) = (range.start, &source.object);
-    let request = source
-        .client
-        .get_object()
-        .bucket(&source.bucket)
-        .key(&object.key)
-        .range(format!("bytes={}-{}", start, range.end - 1))
-        .set_version_id(object.version.clone())
-        .customize()
-        .config_override(client::without_sdk_retries())
-        .send();
+    let part = format!("bytes={}-{}", start, range.end - 1);
+    let version = object.version.as_deref();
+    let request = source.source_version.request(version, |version| {
+        source
+            .client
+            .get_object()
+            .bucket(&source.bucket)
+            .key(&object.key)
+            .range(&part)
+            .set_version_id(version)
+            .customize()
+            .config_override(client::without_sdk_retries())
+            .send()
+    });
     let response = slot.run(request).await.map_err(|error| Failure {
         delay: retry::error_delay(0, &error),
         error: client::get_error(error).into(),

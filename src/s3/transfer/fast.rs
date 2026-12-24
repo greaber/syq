@@ -1130,13 +1130,7 @@ impl Engine {
                 let shares = |flight: &&Arc<tuning::Flight>| flight.answered(answer.whole);
                 let body = match flight.as_ref().filter(shares) {
                     Some(flight) => {
-                        let source = Source {
-                            client: self.client.clone(),
-                            bucket: self.options.bucket.clone(),
-                            object: object.clone(),
-                            version: self.options.source_version.clone(),
-                            cancelled: self.cancelled.clone(),
-                        };
+                        let source = Source::new(self, object);
                         held.take().into_iter().for_each(|slot| flight.holds(slot));
                         shared_range::shared(answer, attempt_offset, flight.clone(), source.into())
                     }

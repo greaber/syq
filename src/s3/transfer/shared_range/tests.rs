@@ -1,6 +1,6 @@
 //! Downloads whose ranges several requests bring, with the code of real copies, but scripted
 //! connections and a virtual clock.
-use super::super::{fast, subtrees, Engine};
+use super::super::{fast, subtrees};
 use super::*;
 use crate::s3::part_sum::PartCheck;
 use aws_smithy_runtime_api::client::{
@@ -75,7 +75,8 @@ fn usual() -> Reply {
 
 type Replies = dyn Fn(usize, &Range<u64>, &Random) -> Reply + Send + Sync;
 
-/// A service that is 20 ms away, and does what `replies` says for the nth request.
+/// A service that is 20 ms away, and does what `replies` says for the nth request. It tells
+/// the version of the object, but refuses requests that name one.
 #[derive(Clone)]
 struct Store {
     data: Bytes,
@@ -129,6 +130,11 @@ impl http_body::Body for Body {
 }
 impl HttpConnector for Store {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        if request.uri().contains("versionId=") {
+            let error = SdkBody::from("<Error><Code>AccessDenied</Code></Error>");
+            let refused = HttpResponse::new(403.try_into().unwrap(), error);
+            return HttpConnectorFuture::ready(Ok(refused));
+        }
         let range = request.headers().get("range").unwrap();
         let (from, to) = range
             .strip_prefix("bytes=")
@@ -178,6 +184,7 @@ impl HttpConnector for Store {
             };
             let headers = response.headers_mut();
             headers.insert("etag", etag);
+            headers.insert("x-amz-version-id", "v1");
             headers.insert("content-length", (range.end - range.start).to_string());
             let part = format!("bytes {}-{}/{size}", range.start, range.end - 1);
             headers.insert("content-range", part);
@@ -374,6 +381,22 @@ fn sums(sum: ChecksumAlgorithm) -> Reply {
         sum: Some(sum),
         ..usual()
     }
+}
+
+/// Naming the version of an object needs a permission of its own.
+#[tokio::test(start_paused = true)]
+async fn others_help_without_the_permission_for_versions() {
+    let replies = |nth, _: &Range<u64>, _: &Random| Reply {
+        speed: if nth == 0 { SLOW } else { FAST },
+        ..usual()
+    };
+    let mut copy = copy(1, "1", replies);
+    copy.1.version = Some("v1".into());
+    let (asked, took) = download(copy).await.unwrap();
+    assert!(
+        asked.len() > PARTS as usize && took < 0.5,
+        "{took} {asked:?}"
+    );
 }
 
 /// The bytes that a request passed on before its checksum turned out to differ are wrong.
@@ -657,13 +680,7 @@ async fn the_service_is_left_alone_for_as_long_as_it_says_to_any() {
         flight.takes_back(PART - 1000, true);
         flight.leaves_alone(Duration::from_secs(earlier));
         let rests = seconds.map(|seconds| rest(vec![Ok(data.slice(..9)), failure(seconds)]));
-        let source = Source {
-            client: engine.client.clone(),
-            bucket: "bucket".into(),
-            object: object.clone(),
-            version: None,
-            cancelled: engine.cancelled.clone(),
-        };
+        let source = Source::new(&engine, &object);
         let mut shared = SharedRange {
             own: None,
             sum: None,
@@ -876,13 +893,7 @@ async fn nobody_waits_for_others_once_all_is_there() {
             piece: 400_000,
             keeps: 1000,
         });
-        let source = Source {
-            client: engine.client.clone(),
-            bucket: "bucket".into(),
-            object,
-            version: None,
-            cancelled: engine.cancelled.clone(),
-        };
+        let source = Source::new(&engine, &object);
         let mut body = shared(ByteStream::new(own).into(), 0, flight, source.into());
         let mut brought = 0;
         while brought < PART as usize {
@@ -921,13 +932,7 @@ async fn an_end_can_be_given_away_while_it_comes() {
             piece,
             keeps,
         });
-        let source = Source {
-            client: engine.client.clone(),
-            bucket: "bucket".into(),
-            object,
-            version: None,
-            cancelled: engine.cancelled.clone(),
-        };
+        let source = Source::new(&engine, &object);
         let answer = ByteStream::new(own).into();
         let body = shared(answer, PART, flight.clone(), source.into());
         let bytes = body.collect().await.unwrap().into_bytes();
@@ -984,13 +989,7 @@ async fn ends_can_be_given_away_at_any_time() {
                 gives.may_give(chance.below(PART / 4), chance.one_in(4));
             }
         });
-        let source = Source {
-            client: engine.client.clone(),
-            bucket: "bucket".into(),
-            object,
-            version: None,
-            cancelled: engine.cancelled.clone(),
-        };
+        let source = Source::new(&engine, &object);
         let mut body = shared(
             ByteStream::new(own).into(),
             0,
