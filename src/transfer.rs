@@ -5253,6 +5253,7 @@ fn run_transfer(
         *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
     };
     let mut foreseen = None;
+    let mut root_before = None;
     // One source directory that is copied entirely. The paths are a guess
     // where the destination's type decides them. The receiver is told no names
     // for a copy that will not take place, or that leaves some of them out.
@@ -5411,6 +5412,9 @@ fn run_transfer(
                     Some((created, selected.ahead.take()?))
                 });
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                if found.is_none() && matches!(done, Some((false, _))) {
+                    root_before.clone_from(&prepared.entry);
+                }
                 if let (Some(names), Some(directories), Some(done), Some(sent)) =
                     (&names, directories, done, dst_ctl.requests_sent())
                 {
@@ -5671,8 +5675,9 @@ fn run_transfer(
         && !args.existing;
     let mut prepared_anchor = None;
     // The destination directory itself, where the receiver holds the one it
-    // has just created open: every request reaches that very directory.
-    let mut new_root = None;
+    // has just created open: every request reaches that very directory. An
+    // empty one that something went to ahead needs no other look, either.
+    let mut new_root = root_before.filter(|entry| dst_is_dir && entry.kind == Kind::Dir);
     let mut prepared_filesystem = None;
     let mut directory_selection = if let Some(prepared) = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)

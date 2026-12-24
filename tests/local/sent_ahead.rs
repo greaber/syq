@@ -11,6 +11,7 @@ use super::*;
 /// receiver did ahead.
 fn push(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
     let _ = fs::remove_file(t.path("log"));
+    let _ = fs::remove_file(t.path("requests"));
     let rsh = fake_rsh(t);
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command.current_dir(&t.0).args(args);
@@ -28,6 +29,8 @@ fn push(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_SENT_AHEAD", t.path("log"))
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("requests"))
+        .env("SYQ_TEST_DIRECTORY_METADATA_REQUESTS", t.path("requests"))
         // However busy the machine is.
         .env("SYQ_TEST_LISTED_READING_MS", "60000")
         .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
@@ -36,6 +39,17 @@ fn push(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
         .unwrap();
     let log = fs::read_to_string(t.path("log")).unwrap_or_default();
     (output, log.trim_end().to_owned())
+}
+
+/// The last upload has looked at the destination only as it prepared that, and
+/// has not asked for directory metadata later.
+fn assert_asked_once(t: &Tmp) {
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    let mut lines = requests.lines();
+    assert_eq!(lines.next(), Some("lookup 1"));
+    // The names that it was told.
+    assert!(lines.next().is_none_or(|line| line.starts_with("batch ")));
+    assert_eq!(lines.next(), None, "{requests}");
 }
 
 /// The destination is as the source, with the times of its files, and of its
@@ -110,6 +124,7 @@ fn a_next_upload_sends_what_has_changed_ahead() {
             false => vec!["cp", "--srcs-in", &*src, "--into", &*dst],
             true => vec!["rsync", "-a", &*src, &*remote],
         };
+        let finished = if directories { " and finished" } else { "" };
         let copy = |transferred: usize, expected: &str| {
             let (output, log) = push(&t, &args, &[]);
             assert_output_ok(&output);
@@ -120,8 +135,10 @@ fn a_next_upload_sends_what_has_changed_ahead() {
             );
             assert_eq!(log, expected, "{args:?}");
             assert_same(&t, "src", "dst", directories);
+            if expected == format!("wrote {transferred}{finished}") {
+                assert_asked_once(&t);
+            }
         };
-        let finished = if directories { " and finished" } else { "" };
         copy(40, "");
         copy(0, &format!("wrote 0{finished}"));
         // Other contents of the same size, shorter, new, and with an old time.
@@ -201,6 +218,7 @@ fn a_first_upload_of_little_goes_along() {
         let (output, log) = copy(target);
         assert_output_ok(&output);
         assert_eq!(log, expected, "{target}");
+        assert_asked_once(&t);
         assert_eq!(
             summary(&output),
             format!(
@@ -211,6 +229,13 @@ fn a_first_upload_of_little_goes_along() {
     }
     assert_same(&t, "src", "new", true);
     assert_same(&t, "src", "empty", false);
+    fs::create_dir(t.path("another")).unwrap();
+    let destination = format!("host:{}/", t.s("another"));
+    let (output, log) = push(&t, &["rsync", "-a", &t.s("src/"), &destination], &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 5 and finished");
+    assert_asked_once(&t);
+    assert_same(&t, "src", "another", true);
     assert_eq!(read(&t.path("other/mine")), b"mine");
     // More than fits along is copied as usual.
     change(&t, "src/f5", &prng(20_000, 9), 1_600_000_009);
