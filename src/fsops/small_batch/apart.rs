@@ -44,8 +44,9 @@ const MOST: usize = 64;
 /// there is none, since files come in bursts, and slowly at first.
 const SAMPLE: usize = 64;
 
-/// Once it was too much for the server, more runs may stage apart only when the
-/// copy has so many times as many files. So trying takes less and less of it.
+/// Once it was too much for the server, or failed, more runs may stage apart
+/// only when the copy has so many times as many files. So trying takes less and
+/// less of it.
 const AGAIN: usize = 4;
 
 /// Files are to come into a directory faster than one for so many changes.
@@ -156,9 +157,9 @@ impl Trial {
         true
     }
 
-    /// No run stages apart from now on.
+    /// No run stages apart for a while, since one could not.
     fn give_up(&mut self) {
-        (self.most, self.next) = (0, usize::MAX);
+        (self.most, self.next) = (0, AGAIN * self.total.max(SAMPLE));
     }
 
     /// Whether the caller is the one to find out how long a change takes.
@@ -376,11 +377,11 @@ impl OwnDirectory {
     }
 }
 
-/// Let no run stage apart any more, rather than have each one find out.
+/// Let no run stage apart for a while, rather than have each one find out.
 fn give_up(why: &str) {
     STATE.lock().unwrap().trial.give_up();
     if crate::output::debug() {
-        crate::output::diagnostic!("syq: staging all new files beside their names: {why}");
+        crate::output::diagnostic!("syq: staging new files beside their names for now: {why}");
     }
 }
 
@@ -420,8 +421,8 @@ impl FsOps {
         } else {
             Err(anyhow!("not on this filesystem"))
         };
-        let directory = match created {
-            Ok(Some(directory)) => directory,
+        let own = match created {
+            Ok(Some(own)) => own,
             Ok(None) => return run,
             Err(error) => {
                 give_up(&format!("{error:#}"));
@@ -431,7 +432,7 @@ impl FsOps {
         for (_, target) in &run {
             self.uncache_rooted(&root, &target.relative);
         }
-        let (this, own) = (&*self, &directory);
+        let (this, own) = (&*self, &own);
         let pool = this.small_writer_pool().expect("it is there");
         let writing = this
             .operation
@@ -500,8 +501,6 @@ impl FsOps {
             // Hardly because all names were taken.
             give_up("no hard link was possible");
         }
-        let _step = step();
-        drop(directory);
         left
     }
 
@@ -514,7 +513,7 @@ impl FsOps {
         puts: &[SmallPut],
         run: &[(usize, RootedTarget)],
     ) -> Vec<Option<(File, fs::Metadata)>> {
-        if !STATE.lock().unwrap().trial.seeks() {
+        if sidecars::stopping() || !STATE.lock().unwrap().trial.seeks() {
             return Vec::new();
         }
         let _alone = STEPS.write().unwrap_or_else(PoisonError::into_inner);
@@ -673,7 +672,7 @@ mod tests {
     }
 
     fn gave_up() -> bool {
-        STATE.lock().unwrap().trial.next == usize::MAX
+        STATE.lock().unwrap().trial.most == 0
     }
 
     fn names(files: usize) -> Vec<String> {
@@ -748,12 +747,15 @@ mod tests {
         assert_eq!(trial.most, 0);
         trial.note(1, None, Instant::now());
         assert_eq!((trial.most, trial.change), (FEWEST, Change::Wanted));
-        // But never once it was found to be impossible.
-        trial.change = Change::Takes { seconds: 1.0 };
-        trial.give_up();
-        for changes in [1.0, 4.0, 4.0, 1.0] {
-            came_in(&mut trial, 100 * SAMPLE, changes);
+        // The same if a run could not do it, even the first one.
+        for (files, next) in [(0, AGAIN * SAMPLE), (300, AGAIN * 300)] {
+            let mut trial = Trial::new();
+            came_in(&mut trial, files, 1.0);
+            trial.give_up();
+            came_in(&mut trial, next - files - 1, 1.0);
             assert_eq!(trial.most, 0);
+            came_in(&mut trial, 1, 1.0);
+            assert_eq!(trial.most, FEWEST);
         }
     }
 

@@ -261,7 +261,7 @@ fn map_writes<T: Send, R: Send>(
     each: impl Fn(T) -> R + Sync + Send,
 ) -> Vec<R> {
     use rayon::prelude::*;
-    match pool {
+    match pool.filter(|_| !items.is_empty()) {
         Some(pool) => pool.install(|| items.into_par_iter().map(each).collect()),
         None => items.into_iter().map(each).collect(),
     }
