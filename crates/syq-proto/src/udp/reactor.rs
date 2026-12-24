@@ -1,6 +1,6 @@
 //! The thread that moves packets for all of one end's connections.
 
-use super::connection::{Broken, Connection, SILENCE, STUCK, UNHEARD};
+use super::connection::{Broken, Connection, STUCK};
 use super::doorbell::{Doorbell, AHEAD, REPEATS};
 use super::engine::{Engine, Received};
 use super::packet::Side;
@@ -38,13 +38,6 @@ const UNASKED: Time = 30 * SECOND;
 /// How long, at least, a port may take to be let in before a connection gets
 /// another one.
 const SHUT_OUT: Time = 500 * MILLISECOND;
-/// How often a server has its firewall let in the client's first port, over
-/// which that asks for more, unless it hears from there.
-pub(super) const REMIND: Time = if cfg!(test) {
-    100 * MILLISECOND
-} else {
-    UNHEARD
-};
 
 /// A reactor asks for help when it had less than one part in `SPARE_TIME` of
 /// the last `WATCH_TIME` left.
@@ -67,7 +60,6 @@ pub(super) struct Accepting {
     pub(super) stopped: Box<dyn Fn() -> bool + Send>,
     /// Since when it waits for a client's first packet.
     pub(super) unasked_since: Option<Time>,
-    pub(super) caller: Option<Caller>,
 }
 
 struct Entry {
@@ -102,22 +94,6 @@ impl Outside {
             asked: 0,
             sends: false,
         }
-    }
-}
-
-/// The port from which a client asks to have others let in.
-pub(super) struct Caller {
-    pub(super) peer: Peer,
-    /// Which of the listeners it asks.
-    pub(super) listener: usize,
-    /// When it was last heard from, and let in.
-    pub(super) heard_at: Time,
-    pub(super) let_in_at: Time,
-}
-
-impl Caller {
-    fn is_due(&self, now: Time) -> bool {
-        now >= self.heard_at.max(self.let_in_at) + REMIND && now < self.heard_at + SILENCE
     }
 }
 
@@ -220,7 +196,6 @@ impl Reactor {
         while !self.stopped() {
             self.read_messages();
             self.ring();
-            self.keep_let_in();
             self.receive(&watched);
             self.send();
             self.drop_failed();
@@ -386,20 +361,6 @@ impl Reactor {
         for slot in ready {
             self.engine.connection(slot).ask_again(now);
             self.exchange(now, slot);
-        }
-    }
-
-    /// Without this the firewall forgets the port that the client asks from,
-    /// before the first connection opens, or while the network is down.
-    fn keep_let_in(&mut self) {
-        let Some(accepting) = &mut self.accepting else {
-            return;
-        };
-        let (listeners, caller) = (&accepting.listeners, &mut accepting.caller);
-        let now = now();
-        if let Some(caller) = caller.as_mut().filter(|one| one.is_due(now)) {
-            caller.let_in_at = now;
-            let _ = socket::let_in(&listeners[caller.listener], &caller.peer);
         }
     }
 
@@ -643,7 +604,6 @@ impl Reactor {
         let mut opened = Vec::new();
         let mut replies = Vec::new();
         let mut callers = Vec::new();
-        let mut asking = None;
         let mut found = Vec::new();
         let mut known: Vec<usize> = Vec::new();
         let time = now();
@@ -654,14 +614,8 @@ impl Reactor {
                 *arrived += 1;
                 match engine.receive(time.max(at), at, packet) {
                     Received::Ignored => {}
-                    Received::Probe(reply) => {
-                        asking = from.or(asking);
-                        replies.extend(from.map(|from| (reply, from)));
-                    }
-                    Received::LetIn(port) => {
-                        asking = from.or(asking);
-                        callers.extend(from.map(|from| (port, from)));
-                    }
+                    Received::Probe(reply) => replies.extend(from.map(|from| (reply, from))),
+                    Received::LetIn(port) => callers.extend(from.map(|from| (port, from))),
                     Received::Opened(slot) => opened.extend(from.map(|from| (slot, from))),
                     Received::Known(slot, from_peer) => {
                         if from_peer {
@@ -678,23 +632,9 @@ impl Reactor {
         for (reply, from) in replies {
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
-        let mut leaves = false;
         for (port, from) in callers {
-            leaves |= port == 0;
-            if port != 0 {
-                let address = SocketAddr::new(from.address.ip(), port);
-                let _ = socket::let_in(socket, &Peer { address, ..from });
-            }
-        }
-        if let (Some(accepting), Some(from)) = (&mut self.accepting, asking) {
-            let is_it = |one: &mut Caller| one.peer.address == from.address;
-            match accepting.caller.take_if(is_it) {
-                Some(caller) if !leaves => {
-                    let heard_at = time;
-                    accepting.caller = Some(Caller { heard_at, ..caller });
-                }
-                _ => {}
-            }
+            let address = SocketAddr::new(from.address.ip(), port);
+            let _ = socket::let_in(socket, &Peer { address, ..from });
         }
         if let (Err(error), Some(slot)) = (&result, slot) {
             if error.kind() == io::ErrorKind::ConnectionRefused {
@@ -982,7 +922,6 @@ mod tests {
                 accept: Box::new(|_| true),
                 stopped: Box::new(|| false),
                 unasked_since,
-                caller: None,
             };
             let engine = Engine::new(Side::Server, &[1; 32], now(), None, 1200);
             let mailbox = Mailbox::new().unwrap();

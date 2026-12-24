@@ -224,25 +224,14 @@ fn a_copy_uses_tcp_where_udp_does_not_get_through() {
 }
 
 /// A copy with a server whose firewall lets in SSH, and else only what answers
-/// something that the server has sent. This ssh says where it connects, and can
-/// refuse logins that must not ask for a password.
+/// something that the server has sent.
 fn guarded(t: &Tmp, pull: bool) -> Command {
-    let ssh = t.path("guarded/ssh");
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = -G ]; then printf 'hostname 127.0.0.1
-port 22
-%s
-' "$FAKE_SSH_CONFIG"; exit; fi
-case "$FAKE_SSH_ASKS $*" in
-    1*BatchMode=yes*) echo "$*" >> "$FAKE_RSH_LOG"; echo 'Permission denied' >&2; exit 255 ;;
-esac
-exec '{}' "$@"
-"#,
-        fake_ssh(t).display()
-    );
-    executable(&ssh, script.as_bytes());
-    let mut command = command_over(&ssh, t, pull);
+    guarded_over(&fake_ssh(t), t, pull)
+}
+
+/// Workers can share the login only of ssh itself.
+fn guarded_over(ssh: &Path, t: &Tmp, pull: bool) -> Command {
+    let mut command = command_over(ssh, t, pull);
     command
         .env("SYQ_TEST_TCP_BLOCKED", "1")
         .env("SYQ_TEST_UDP_FIREWALL", "60000")
@@ -322,8 +311,21 @@ fn a_copy_goes_on_over_ssh_when_udp_fails() {
     }
 }
 
-/// Where only UDP and SSH get through, SSH may be faster as well. Finding out
-/// must not ask for a password.
+/// How often the fake ssh was called for the login of the copy, for a session on
+/// that to see how fast SSH is, and for a login of a worker's own.
+fn logins(t: &Tmp) -> [usize; 3] {
+    let log = fs::read_to_string(t.path("rsh.log")).unwrap();
+    let count = |what: &str| log.lines().filter(|line| line.contains(what)).count();
+    let shares = |line: &&str| line.contains("ProxyCommand=false") && line.contains("-S ");
+    [
+        count("ControlMaster=yes"),
+        log.lines().filter(shares).count(),
+        count("ControlPath=none"),
+    ]
+}
+
+/// Where only UDP and SSH get through, SSH may be faster as well. One worker finds
+/// out, over the login that is there.
 #[test]
 fn a_copy_tries_ssh_when_udp_seems_held_back() {
     for (pull, faster) in [(false, "udp"), (true, "tcp"), (false, "tcp")] {
@@ -346,11 +348,10 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
         assert!(!said.contains(" 0 B/s"), "{said}");
         let changed = said.contains("sending file data over SSH now");
         assert_eq!(changed, faster == "tcp", "{log}");
-        // Those that try SSH ask nothing. The first of them does nothing else.
-        let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
-        let asks = logins.lines().map(|login| !login.contains("BatchMode=yes"));
-        let asks: Vec<bool> = asks.take(4).collect();
-        assert_eq!(asks, [true, false, false, false], "{logins}");
+        // The others log in only once SSH has shown that it is faster.
+        let [first, shared, others] = logins(&t);
+        assert_eq!((first, shared), (1, 1), "{log}");
+        assert_eq!(others > 0, changed, "{log}");
         for trouble in [
             "dropped",
             "UDP failed",
@@ -363,30 +364,38 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
     }
 }
 
+/// Then ssh would have to log in again to find out, for which it may need the user.
 #[test]
-fn a_copy_stays_with_udp_where_trying_ssh_would_ask_for_something() {
-    for (name, value, logins) in [
-        ("FAKE_SSH_ASKS", "1", 2),
-        // The ssh to a jump host does not hear that it must not ask.
-        ("FAKE_SSH_CONFIG", "proxyjump jump", 1),
-    ] {
-        let t = Tmp::new();
-        tree(&t);
-        let out = guarded(&t, false)
-            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
-            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
-            .env(name, value)
-            .args(paths(&t, false))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
-        assert_copied(&t);
-        let log = stderr_of(&out);
-        assert!(!log.contains("Permission denied"), "{log}");
-        assert!(!log.contains("over SSH"), "{log}");
-        let tried = fs::read_to_string(t.path("rsh.log")).unwrap();
-        assert_eq!(tried.lines().count(), logins, "{tried}");
-    }
+fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
+    let t = Tmp::new();
+    tree(&t);
+    let ssh = t.path("one-session/ssh");
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+    *ProxyCommand=false*) echo "$*" >> "$FAKE_RSH_LOG"; exit 255 ;;
+esac
+exec '{}' "$@"
+"#,
+        fake_ssh(&t).display()
+    );
+    executable(&ssh, script.as_bytes());
+    let out = guarded_over(&ssh, &t, false)
+        .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+        .args(["--performance-tuning", "request-size=256K"])
+        .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+        .args(paths(&t, false))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_copied(&t);
+    let log = stderr_of(&out);
+    assert!(!log.contains("over SSH"), "{log}");
+    let [first, shared, others] = logins(&t);
+    assert!(
+        first == 1 && (1..=3).contains(&shared) && others == 0,
+        "{log}"
+    );
 }
 
 /// Workers move from UDP to TCP to find out which is faster, and back if it is

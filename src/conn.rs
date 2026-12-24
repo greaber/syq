@@ -2487,9 +2487,6 @@ impl Drop for RemoteConn {
     }
 }
 
-/// How long an `SshConnection::Trial` may take to be ready.
-const TRIAL_LOGIN: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// How many *data* ssh sessions may be establishing at once. Starts high:
 /// on a server tuned for syq (`MaxStartups 100`) a burst of 32 handshakes
 /// takes 14 s where four rounds of 8 would take 26. sshd's default
@@ -2746,20 +2743,6 @@ impl SetupWatch {
         self.setups.wake.notify_all();
     }
 
-    /// End the login if the connection is not ready after this `time`.
-    fn end_after(&self, time: std::time::Duration) {
-        let (setups, id) = (self.setups.clone(), self.id);
-        let watch = std::thread::Builder::new().name("syq-end-trial".into());
-        let _ = watch.spawn(move || {
-            let state = setups.state.lock().unwrap();
-            let under_way = |state: &mut SetupState| state.logins.contains_key(&id);
-            let waited = setups.wake.wait_timeout_while(state, time, under_way);
-            if let Some(Some((pid, group))) = waited.unwrap().0.logins.get(&id) {
-                end_login(*pid, *group);
-            }
-        });
-    }
-
     /// The connection is ready: from now on the copy keeps it, unless the
     /// copy ended first.
     fn finish(self) -> Result<()> {
@@ -3003,8 +2986,9 @@ enum SshConnection {
     /// The first session on a login that the command before left. If it does
     /// not work, ssh ends, and syq makes a login of its own.
     TakenControl,
-    /// A login of its own that shows how fast SSH is where data goes over UDP. The
-    /// copy can do without it, so ssh asks the user nothing and says nothing.
+    /// One more session on the copy's login, to see how fast SSH is where data
+    /// goes over UDP. It cannot ask the user for anything, for ssh ends if it does
+    /// not get that session.
     Trial,
     /// A login that the copy can do without and that can outlast syq. OpenSSH
     /// counts one that ends before it is through against this address, so it
@@ -3188,7 +3172,7 @@ impl RemoteSpec {
         let mut cmd = Command::new(&self.rsh[0]);
         if matches!(
             connection,
-            SshConnection::OptionalUpload | SshConnection::OptionalChannel | SshConnection::Trial
+            SshConnection::OptionalUpload | SshConnection::OptionalChannel
         ) {
             cmd.args(["-o", "BatchMode=yes"]);
         }
@@ -3201,7 +3185,10 @@ impl RemoteSpec {
                 .env_remove("SSH_ASKPASS")
                 .env_remove("DISPLAY");
         }
-        if connection == SshConnection::TakenControl {
+        if matches!(
+            connection,
+            SshConnection::TakenControl | SshConnection::Trial
+        ) {
             cmd.args(["-q", "-o", "ProxyCommand=false"]);
         }
         cmd.args(&self.rsh[1..]);
@@ -3223,9 +3210,10 @@ impl RemoteSpec {
                 (SshConnection::Control | SshConnection::TakenControl, Some(multiplexer)) => {
                     Some((multiplexer, true))
                 }
-                (SshConnection::Worker | SshConnection::OptionalChannel, Some(multiplexer)) => {
-                    Some((multiplexer, false))
-                }
+                (
+                    SshConnection::Worker | SshConnection::OptionalChannel | SshConnection::Trial,
+                    Some(multiplexer),
+                ) => Some((multiplexer, false)),
                 _ => None,
             };
             if let Some((multiplexer, master)) = multiplex {
@@ -3345,7 +3333,7 @@ impl RemoteSpec {
         // is there.
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         match connection {
-            SshConnection::Independent | SshConnection::OptionalUpload | SshConnection::Trial => {}
+            SshConnection::Independent | SshConnection::OptionalUpload => {}
             SshConnection::Separate => return self.connections.by_itself(login, &cancelled),
             SshConnection::Control => match mux {
                 Some(mux) if mux.persistent => {
@@ -3359,7 +3347,7 @@ impl RemoteSpec {
                 return self.connections.joining(login);
             }
             // Its ssh makes no connection.
-            SshConnection::TakenControl => return None,
+            SshConnection::TakenControl | SshConnection::Trial => return None,
         }
         let directory = mux.and_then(|mux| mux.directory.as_ref());
         let kept = mux
@@ -3957,7 +3945,7 @@ impl RemoteSpec {
             && self.rsh == ["ssh"];
         let mux = self.ssh_multiplexer.as_ref();
         let another = match ssh_connection {
-            SshConnection::Worker | SshConnection::OptionalChannel => true,
+            SshConnection::Worker | SshConnection::OptionalChannel | SshConnection::Trial => true,
             SshConnection::Control => mux.is_some_and(|mux| mux.login_is_open()),
             _ => false,
         };
@@ -4110,9 +4098,7 @@ impl RemoteSpec {
             crate::process::new_session(&mut cmd);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if ssh_connection == SshConnection::Separate
-                || ssh_connection == SshConnection::Trial && !crate::output::debug()
-            {
+            if ssh_connection == SshConnection::Separate {
                 Stdio::null()
             } else if matches!(
                 ssh_connection,
@@ -4173,9 +4159,6 @@ impl RemoteSpec {
         }
         if let Some(setup) = &worker_setup {
             setup.started(child.id(), independent_approved);
-            if ssh_connection == SshConnection::Trial {
-                setup.end_after(TRIAL_LOGIN);
-            }
         }
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
@@ -4208,7 +4191,7 @@ impl RemoteSpec {
             worker_setup,
             multiplexed_ssh: matches!(
                 ssh_connection,
-                SshConnection::Worker | SshConnection::OptionalChannel
+                SshConnection::Worker | SshConnection::OptionalChannel | SshConnection::Trial
             ),
             own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
@@ -4528,7 +4511,7 @@ impl RemoteSpec {
                             udp.ssh = ssh
                                 .filter(|ssh| ssh.direct)
                                 .map(|ssh| (ssh.hostname, ssh.port));
-                            udp.login = spec.trial_login();
+                            udp.can_try_ssh = spec.can_share_login();
                             udp
                         });
                         (Ok(candidates), udp)

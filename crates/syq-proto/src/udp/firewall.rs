@@ -40,12 +40,6 @@ pub(super) fn protect(port: u16, remembers: Time, refuses: usize) {
     ON.store(true, Ordering::SeqCst);
 }
 
-/// Do not protect `port` any more.
-#[cfg(test)]
-pub(super) fn open(port: u16) {
-    FIREWALLS.lock().unwrap().retain(|one| one.port != port);
-}
-
 fn with<T>(socket: &UdpSocket, act: impl FnOnce(&mut Firewall) -> T) -> Option<T> {
     if !ON.load(Ordering::Relaxed) {
         return None;

@@ -510,6 +510,11 @@ impl Worker {
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
             };
+            if self.replaceable().any(|conn| conn.leaves_work()) {
+                self.sched.return_unstarted(item);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
             self.work_on(item)?;
         }
     }

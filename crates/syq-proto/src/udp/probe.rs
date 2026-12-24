@@ -1,6 +1,6 @@
 //! Finding out which of a server's addresses answer over UDP.
 
-use super::doorbell::{AHEAD, REPEATS};
+use super::doorbell::{AHEAD, KEEPALIVE, REPEATS};
 use super::engine::{LARGEST_SEGMENT, SMALL_SEGMENT};
 use super::packet::{self, Keys, Packet, Side};
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
@@ -8,7 +8,6 @@ use super::{Time, MILLISECOND};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,10 +36,11 @@ pub struct Route {
     pub guarded: bool,
 }
 
-/// Probes that run in the background until this is dropped.
+/// Probes that run in the background until this is dropped. After that, a firewall
+/// that has to let in every port soon forgets the one it knows, unless there is a
+/// [`super::Client`] with the [`Self::doorbell`].
 pub struct Probes {
     found: Arc<(Mutex<Found>, Condvar)>,
-    dropped: Arc<AtomicBool>,
     let_in: Vec<UdpSocket>,
 }
 
@@ -49,6 +49,8 @@ struct Found {
     routes: Vec<Route>,
     /// Nobody asks any more.
     over: bool,
+    /// Nobody wants to know any more.
+    dropped: bool,
 }
 
 impl Probes {
@@ -76,18 +78,13 @@ impl Probes {
         };
         let probes = Self {
             found: Arc::default(),
-            dropped: Arc::new(AtomicBool::new(false)),
             let_in,
         };
         let keys = Keys::new(secret, Side::Client);
-        let (found, dropped) = (probes.found.clone(), probes.dropped.clone());
+        let found = probes.found.clone();
         std::thread::Builder::new()
             .name("syq-udp-probe".into())
-            .spawn(move || {
-                run(&addresses, &sockets, &keys, wait, &found, &dropped);
-                found.0.lock().unwrap().over = true;
-                found.1.notify_all();
-            })?;
+            .spawn(move || run(&addresses, &sockets, &keys, wait, &found))?;
         Ok(probes)
     }
 
@@ -121,7 +118,8 @@ impl Probes {
 
 impl Drop for Probes {
     fn drop(&mut self) {
-        self.dropped.store(true, Ordering::Relaxed);
+        self.found.0.lock().unwrap().dropped = true;
+        self.found.1.notify_all();
     }
 }
 
@@ -246,15 +244,6 @@ impl Asker<'_> {
         }
     }
 
-    /// The server need not keep open the port that this comes from.
-    fn dismiss(&mut self, candidate: &Candidate) {
-        let to = candidate.address;
-        if let Some(let_in) = of_family(&self.sockets.let_in, &to) {
-            let packet = packet::let_in(self.keys, self.number(), 0);
-            Self::send(let_in, to, &packet);
-        }
-    }
-
     /// Once that has had time to be on its way before this: does the next port
     /// get past the firewall as well?
     fn ask_next(&mut self, candidate: &Candidate) {
@@ -272,7 +261,6 @@ fn run(
     keys: &Keys,
     wait: Duration,
     result: &(Mutex<Found>, Condvar),
-    dropped: &AtomicBool,
 ) {
     let candidates = addresses.iter().map(|address| Candidate::new(*address));
     let mut candidates: Vec<Candidate> = candidates.collect();
@@ -289,9 +277,9 @@ fn run(
     let mut receiver = Receiver::new();
     loop {
         let time = now();
-        publish(&candidates, time, result);
+        let is_wanted = publish(&candidates, time, result);
         if time >= deadline
-            || dropped.load(Ordering::Relaxed)
+            || !is_wanted
             || candidates.iter().all(|candidate| {
                 candidate.segment == candidate.largest()
                     && candidate.known_from().is_some_and(|at| at <= time)
@@ -349,8 +337,25 @@ fn run(
             });
         }
     }
-    for candidate in candidates.iter().filter(|one| one.open) {
-        asker.dismiss(candidate);
+    let (found, changed) = result;
+    let mut found = found.lock().unwrap();
+    found.over = true;
+    changed.notify_all();
+    // Until a client does, keep the port known from which it will ask to have
+    // others let in. The answers do not matter.
+    candidates.retain(|candidate| !candidate.open && candidate.known_from().is_some());
+    let interval = Duration::from_nanos(KEEPALIVE);
+    while !candidates.is_empty() {
+        let is_wanted = |found: &mut Found| !found.dropped;
+        let waited = changed.wait_timeout_while(found, interval, is_wanted);
+        found = waited.unwrap().0;
+        if found.dropped {
+            return;
+        }
+        for candidate in &candidates {
+            let to = candidate.address;
+            asker.probe(of_family(&sockets.let_in, &to), to, 0);
+        }
     }
 }
 
@@ -359,7 +364,12 @@ fn same(a: SocketAddr, b: SocketAddr) -> bool {
     a.ip() == b.ip() && a.port() == b.port()
 }
 
-fn publish(candidates: &[Candidate], time: Time, (found, changed): &(Mutex<Found>, Condvar)) {
+/// Returns whether anybody still wants to know.
+fn publish(
+    candidates: &[Candidate],
+    time: Time,
+    (found, changed): &(Mutex<Found>, Condvar),
+) -> bool {
     let known = |candidate: &&Candidate| candidate.known_from().is_some_and(|at| at <= time);
     let routes = candidates.iter().filter(known).map(|candidate| Route {
         address: candidate.address,
@@ -367,6 +377,8 @@ fn publish(candidates: &[Candidate], time: Time, (found, changed): &(Mutex<Found
         segment: candidate.segment,
         guarded: !candidate.open,
     });
-    found.lock().unwrap().routes = routes.collect();
+    let mut found = found.lock().unwrap();
+    found.routes = routes.collect();
     changed.notify_all();
+    !found.dropped
 }

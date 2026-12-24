@@ -46,7 +46,7 @@ const KEEPALIVE: Time = 5 * SECOND;
 pub(super) const UNHEARD: Time = 10 * SECOND;
 /// A peer not heard from for this long is gone. TCP waits about as long, so
 /// that a copy outlasts an interruption of the network.
-pub(super) const SILENCE: Time = 900 * SECOND;
+const SILENCE: Time = 900 * SECOND;
 /// How long a connection may get nowhere although the path works: it is not
 /// answered while others are, or answers arrive but no data does.
 pub(super) const STUCK: Time = 30 * SECOND;
