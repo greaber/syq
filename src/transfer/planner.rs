@@ -6860,7 +6860,8 @@ impl Planner<'_> {
                         )
                     };
                     let mut rest = in_flight.into_iter().map(|(reply, ..)| reply);
-                    if !(refused && rest.all(unapplied)) && !self.dst.is_dead() {
+                    let in_step = refused && rest.all(unapplied);
+                    if !in_step && !self.dst.is_dead() {
                         self.dst.abandon();
                     }
                     return Err(failure.unwrap_or(error));
