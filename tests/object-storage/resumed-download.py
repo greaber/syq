@@ -477,6 +477,8 @@ def check(binary, directory, server):
     if 'release' in binary.parts:
         # Only a debug build records sooner than after ten seconds, or fails on demand.
         cases = [case for case in cases if case not in (killed, together, flushed, resuming, full, unreadable, on_zfs)]
+    elif sys.platform != 'linux':
+        cases.remove(on_zfs)
     with ThreadPoolExecutor(len(cases)) as pool:
         running = {case.__name__: pool.submit(case, Download(binary, directory, server, case.__name__)) for case in cases}
         failed = {name: run.exception() for name, run in running.items() if run.exception()}

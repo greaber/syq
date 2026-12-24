@@ -137,17 +137,16 @@ fn require_only_name(target: &RootedTarget, current: &fs::Metadata) -> Result<()
     Ok(())
 }
 
-/// Whether `file` may be on ZFS. An overlay does not say what is below it.
+/// Whether `file` may be on ZFS. An overlay does not say what is below it, nor
+/// a network filesystem what the server has.
 pub(crate) fn may_be_zfs(file: &File) -> bool {
     #[cfg(target_os = "linux")]
     {
-        #[cfg(debug_assertions)]
-        if std::env::var_os("SYQ_TEST_DESTINATION_ZFS").is_some() {
-            return true;
-        }
-        opened_file_system(file).map_or(true, |(_, traits)| {
-            [0, fs_caps::ZFS_SUPER_MAGIC, 0x794c_7630].contains(&traits.file_system_type)
-        })
+        const OVERLAY: u32 = libc::OVERLAYFS_SUPER_MAGIC as u32;
+        is_zfs(file)
+            || opened_file_system(file).map_or(true, |(_, traits)| {
+                traits.network || [0, OVERLAY].contains(&traits.file_system_type)
+            })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -156,13 +155,27 @@ pub(crate) fn may_be_zfs(file: &File) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_zfs(file: &File) -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_DESTINATION_ZFS").is_some() {
+        return true;
+    }
+    opened_file_system(file)
+        .is_ok_and(|(_, traits)| traits.file_system_type == fs_caps::ZFS_SUPER_MAGIC)
+}
+
 /// Whether `preallocate_download` can have reserved room for `file`.
 pub(crate) fn reserves_room(file: &File) -> bool {
     #[cfg(target_os = "linux")]
-    if opened_file_system(file).is_ok_and(|(_, traits)| traits.is_nfs) {
-        return false;
+    {
+        !is_zfs(file) && !opened_file_system(file).is_ok_and(|(_, traits)| traits.is_nfs)
     }
-    !may_be_zfs(file)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        true
+    }
 }
 
 /// Clone all of `input` into `output`, if the filesystem can.
