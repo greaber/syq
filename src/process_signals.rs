@@ -53,6 +53,25 @@ pub(super) fn operation_is_ending() -> bool {
     OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed) && operation_is_cancelled()
 }
 
+/// Handle a termination signal that this process has received, but none of its
+/// threads yet. On a busy machine, what the signal did to another process of the
+/// group, such as an ssh, can be noticed first.
+pub(crate) fn handle_pending() {
+    // SAFETY: both sets are initialized before they are read.
+    unsafe {
+        let mut signals: libc::sigset_t = std::mem::zeroed();
+        let mut previous = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut signals, signal);
+        }
+        // What is pending is delivered before the call that unblocks it returns.
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous) == 0 {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        }
+    }
+}
+
 struct State {
     signal: i32,
     owners: AtomicUsize,

@@ -353,11 +353,19 @@ fn an_interrupted_copy_from_a_pipe_ends_its_login() {
         if signal == libc::SIGHUP {
             assert_eq!(output.status.signal(), Some(signal), "{output:?}");
             assert_eq!(told, "");
-        } else {
+        } else if output.status.signal() != Some(signal) {
+            // Otherwise, the second signal came when all was cleaned up.
             assert_eq!(output.status.code(), Some(1), "{output:?}");
-            assert_eq!(told, "syq: descriptor copy cancelled\n");
+            let told = told
+                .lines()
+                .any(|line| line == "syq: descriptor copy cancelled");
+            assert!(told, "{output:?}");
         }
-        assert_eq!(server.logged(), ["joins", "joins", "is told to end"]);
+        // A worker can begin to connect just then, and that and the server can
+        // say what went wrong.
+        let mut log = server.logged();
+        log.retain(|line| line != "another login");
+        assert_eq!(log, ["joins", "joins", "is told to end"], "{output:?}");
         assert_eq!(server.copy(|_| ()), [KEPT]);
     }
 }
