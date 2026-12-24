@@ -2987,8 +2987,9 @@ enum SshConnection {
     /// not work, ssh ends, and syq makes a login of its own.
     TakenControl,
     /// One more session on the copy's login, to see how fast SSH is where data
-    /// goes over UDP. It cannot ask the user for anything, for ssh ends if it does
-    /// not get that session.
+    /// goes over UDP. The user does not notice it: ssh ends if it does not get that
+    /// session, so it cannot ask for anything, and its messages are dropped. The
+    /// first session has shown what the server prints in each.
     Trial,
     /// A login that the copy can do without and that can outlast syq. OpenSSH
     /// counts one that ends before it is through against this address, so it
@@ -3185,13 +3186,16 @@ impl RemoteSpec {
                 .env_remove("SSH_ASKPASS")
                 .env_remove("DISPLAY");
         }
+        let options = &self.rsh[1..];
         if matches!(
             connection,
             SshConnection::TakenControl | SshConnection::Trial
         ) {
             cmd.args(["-q", "-o", "ProxyCommand=false"]);
+            cmd.args(jumps_as_settings(options));
+        } else {
+            cmd.args(options);
         }
-        cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
             // A persistent master keeps verbose stderr open after detaching;
@@ -4098,7 +4102,9 @@ impl RemoteSpec {
             crate::process::new_session(&mut cmd);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(
-            if ssh_connection == SshConnection::Separate {
+            if ssh_connection == SshConnection::Separate
+                || ssh_connection == SshConnection::Trial && !crate::output::debug()
+            {
                 Stdio::null()
             } else if matches!(
                 ssh_connection,
@@ -4184,14 +4190,18 @@ impl RemoteSpec {
             }
         }
         let carried = std::sync::Arc::new(AtomicU64::new(0));
+        let trial = (ssh_connection == SshConnection::Trial)
+            .then(|| std::time::Instant::now() + kept_login::trial_answer_time());
         let transport = Transport {
             carried: carried.clone(),
             child: Some(child),
             approved_login,
             worker_setup,
+            // A worker that tries SSH stays on the copy's login. If it logged in
+            // on its own like others that share it, that would go over UDP.
             multiplexed_ssh: matches!(
                 ssh_connection,
-                SshConnection::Worker | SshConnection::OptionalChannel | SshConnection::Trial
+                SshConnection::Worker | SshConnection::OptionalChannel
             ),
             own_ssh: shareable_ssh_options(&self.rsh).is_some(),
             admission,
@@ -4199,7 +4209,7 @@ impl RemoteSpec {
                 counted(
                     kept_login::Answer {
                         output,
-                        by: answer_by,
+                        by: answer_by.or(trial),
                     },
                     &carried,
                 ),

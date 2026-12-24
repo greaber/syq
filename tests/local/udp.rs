@@ -358,44 +358,56 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
             "setup failed",
             "retrying",
             "cannot try",
+            // The one that finds out would go back to UDP with that.
+            "logging in on its own",
         ] {
             assert!(!log.contains(trouble), "{log}");
         }
     }
 }
 
-/// Then ssh would have to log in again to find out, for which it may need the user.
+/// If the server refuses the session, ssh would have to log in again to find out,
+/// for which it may need the user. If it does not get to it, even a copy with only
+/// one worker goes on soon.
 #[test]
 fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
-    let t = Tmp::new();
-    tree(&t);
-    let ssh = t.path("one-session/ssh");
-    let script = format!(
-        r#"#!/bin/sh
+    for (session, tuning) in [
+        ("exit 255", "request-size=256K"),
+        ("exec sleep 60", "request-size=256K"),
+        ("exec sleep 60", "request-size=256K,workers=1"),
+    ] {
+        let t = Tmp::new();
+        tree(&t);
+        let ssh = t.path("one-session/ssh");
+        let script = format!(
+            r#"#!/bin/sh
 case "$*" in
-    *ProxyCommand=false*) echo "$*" >> "$FAKE_RSH_LOG"; exit 255 ;;
+    *ProxyCommand=false*) echo "$*" >> "$FAKE_RSH_LOG"; echo unasked >&2; {session} ;;
 esac
 exec '{}' "$@"
 "#,
-        fake_ssh(&t).display()
-    );
-    executable(&ssh, script.as_bytes());
-    let out = guarded_over(&ssh, &t, false)
-        .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
-        .args(["--performance-tuning", "request-size=256K"])
-        .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
-        .args(paths(&t, false))
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert_copied(&t);
-    let log = stderr_of(&out);
-    assert!(!log.contains("over SSH"), "{log}");
-    let [first, shared, others] = logins(&t);
-    assert!(
-        first == 1 && (1..=3).contains(&shared) && others == 0,
-        "{log}"
-    );
+            fake_ssh(&t).display()
+        );
+        executable(&ssh, script.as_bytes());
+        let started = std::time::Instant::now();
+        let out = guarded_over(&ssh, &t, false)
+            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+            .args(["--performance-tuning", tuning])
+            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+            .env("SYQ_TEST_ANSWER_SECONDS", "1")
+            .args(paths(&t, false))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert_copied(&t);
+        let log = stderr_of(&out);
+        assert!(
+            !log.contains("over SSH") && !log.contains("unasked"),
+            "{log}"
+        );
+        assert_eq!(logins(&t), [1, 1, 0], "{log}");
+        assert!(started.elapsed().as_secs() < 40, "{log}");
+    }
 }
 
 /// Workers move from UDP to TCP to find out which is faster, and back if it is

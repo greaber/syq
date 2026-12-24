@@ -172,6 +172,30 @@ pub(crate) fn rsh_persists_connections(rsh: &str) -> bool {
         .is_ok_and(|words| shareable_ssh_options(&words).is_some_and(|sharing| sharing.persist))
 }
 
+/// `options` with each `-J` as the setting that it stands for. After a
+/// `ProxyCommand`, which takes precedence over both, ssh refuses only `-J`.
+pub(super) fn jumps_as_settings(options: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut options = options.iter();
+    while let Some(argument) = options.next() {
+        let mut letters = argument.bytes();
+        let Some(at) = letters.position(|letter| VALUED.contains(&letter)) else {
+            found.push(argument.clone());
+            continue;
+        };
+        let (flags, value) = (&argument[..at], &argument[at + 1..]);
+        let next = value.is_empty().then(|| options.next()).flatten();
+        if argument.as_bytes()[at] == b'J' {
+            found.extend((flags != "-").then(|| flags.to_owned()));
+            let jumps = next.map_or(value, String::as_str);
+            found.push(format!("-oProxyJump={jumps}"));
+        } else {
+            found.extend([argument.clone()].into_iter().chain(next.cloned()));
+        }
+    }
+    found
+}
+
 /// `options` with the relative files of `-i` and `-F` found from `directory`,
 /// so that they also work in another one. Everything else stays as it is: only
 /// ssh knows whether another value is a path, and how to quote it.

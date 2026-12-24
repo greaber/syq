@@ -34,15 +34,15 @@ TCP, and say so if the sender's TCP is one that loss slows down.
 
 Some networks limit UDP to a low speed. When something seems to hold a copy back,
 one or two of its connections try TCP. Where TCP is blocked, one tries SSH, over
-the login that the copy already has, so it asks you for nothing. If the other way
-is faster, the whole copy changes over and says so. Over SSH, the other
-connections then log in as they would without UDP. If it soon falls behind, as it
-can where packets are lost, the copy changes back. Over long distances all this
-can take ten seconds or more, and a minute or more if the files have a few
-megabytes each. Every copy starts anew, so if you see that message often for a
-server, use `--no-udp`, which keeps data off UDP from the start. Streams from
-`--src-fd` or to `--as-fd` don't change, and neither do copies whose login takes
-no second session, for example through a remote shell other than `ssh`.
+the login that the copy already has, so it asks you for nothing. Only if SSH then
+looks faster do the others log in as well, as they would without UDP. If the other
+way is faster, the whole copy changes over and says so. If the new way soon falls
+behind, as it can where packets are lost, the copy changes back. Over long
+distances all this can take ten seconds or more, and a minute or more if the files
+have a few megabytes each. Every copy starts anew, so if you see that message often
+for a server, use `--no-udp`, which keeps data off UDP from the start. Streams from
+`--src-fd` or to `--as-fd` don't change, and neither do copies whose login takes no
+second session, for example through a remote shell other than `ssh`.
 
 TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU

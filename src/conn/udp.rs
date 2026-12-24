@@ -9,7 +9,7 @@
 //! Many servers are behind a firewall that lets in little more than SSH. It
 //! lets in answers, though. So the request for the listener names the port that
 //! this end is going to ask from, and the server sends something there first
-//! (`syq_proto::udp::serve`). Where that works and TCP does not get through, the
+//! (`syq_proto::udp::let_in`). Where that works and TCP does not get through, the
 //! copy's data goes over UDP for as long as it can, and else over SSH.
 
 use super::udp_or_tcp::{this_worker, Comparison, Connection, Kind, Outcome, Times};
@@ -398,6 +398,8 @@ impl UdpRoute {
             match udp::Client::new(*route, secret, doorbell, tcp_works, held_back) {
                 Ok(new) => (*client, *probes) = (Some(Arc::new(new)), None),
                 Err(error) => {
+                    // Nothing will come through the way that they keep open.
+                    *probes = None;
                     self.connection_failed(&error.into());
                     return None;
                 }
@@ -508,10 +510,11 @@ impl Replaceable {
         connection.is_some_and(|connection| connection.is_outdated())
     }
 
-    /// Whether its worker should leave what it could do next to another.
-    pub(crate) fn leaves_work(&self) -> bool {
+    /// Whether its worker has to have something to do, for what this carries to
+    /// show how fast SSH is.
+    pub(crate) fn needs_work(&self) -> bool {
         let connection = self.connection.as_ref();
-        connection.is_some_and(|connection| self.route.comparison.leaves_work(connection))
+        connection.is_some_and(|connection| self.route.comparison.tries_alone(connection))
     }
 
     /// Its worker begins to work, or has nothing to do for now.
@@ -755,8 +758,8 @@ impl RemoteSpec {
         if !udp.comparison.tries_tcp(this_worker()) {
             return Ok(None);
         }
-        // The first sees how fast SSH is over the login that is there. Once it has
-        // shown that this is faster, the others log in as they would without UDP.
+        // One sees how fast SSH is over the login that is there. Once it has shown
+        // that this may be faster, the others log in as they would without UDP.
         let login = if udp.comparison.all_try_tcp() {
             self.ssh_connection(true, false)
         } else {

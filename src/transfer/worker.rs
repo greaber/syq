@@ -489,7 +489,15 @@ impl Worker {
                     .observation
                     .as_ref()
                     .map(|a| a.span(crate::transfer_observations::Stage::AwaitingWork));
-                self.sched.take(false, upload_only).unwrap_or_else(|| {
+                let mut item = self.sched.take(false, upload_only);
+                if item.is_none() && self.replaceable().any(|conn| conn.needs_work()) {
+                    item = self.sched.take_part();
+                    if item.is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
+                }
+                item.unwrap_or_else(|| {
                     // A worker waiting for work keeps no range read buffer.
                     self.src.release_read_buffer();
                     self.job_access = None;
@@ -510,11 +518,6 @@ impl Worker {
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
             };
-            if self.replaceable().any(|conn| conn.leaves_work()) {
-                self.sched.return_unstarted(item);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                continue;
-            }
             self.work_on(item)?;
         }
     }
