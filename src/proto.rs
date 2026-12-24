@@ -2315,6 +2315,32 @@ impl Request {
         )
     }
 
+    /// Whether a server that has carried this out answers it in the same way over
+    /// another connection, so that it does not matter if only the answer was lost.
+    /// A patch does so if it is a new file that may replace what is there.
+    pub(crate) fn can_be_repeated(&self) -> bool {
+        self.allowed_on_source_worker()
+            || matches!(
+                self,
+                Request::Prepare { .. }
+                    | Request::ProbePartial { .. }
+                    | Request::StageBasis { .. }
+                    | Request::SeedBasis { .. }
+                    | Request::HashAndHold { .. }
+                    | Request::HashExistingBatch { .. }
+                    | Request::HashWindow { .. }
+                    | Request::ReuseComparedRange { .. }
+                    | Request::ValidateDigest { .. }
+                    | Request::TrySnapshots { .. }
+                    | Request::WriteRange { .. }
+                    | Request::WriteSparseRange { .. }
+                    | Request::WriteStreamFence
+                    | Request::PatchBegin { .. }
+                    | Request::PatchData { .. }
+                    | Request::PatchEnd { .. }
+            )
+    }
+
     pub(crate) fn writes_small_files(&self) -> bool {
         matches!(
             self,

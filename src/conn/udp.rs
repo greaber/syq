@@ -1073,6 +1073,24 @@ mod tests {
         }
     }
 
+    impl Replaceable {
+        pub(crate) fn new_for_test() -> Self {
+            let listener = Server::silent(false).listener(20, 0);
+            let route = UdpRoute::with(listener, Instead::Ssh(Vec::new()), Choice::Tcp);
+            let connection = route.comparison.add_for(0, Kind::Udp, || None, || ());
+            Self {
+                route: Arc::new(route),
+                connection: Some(connection),
+            }
+        }
+
+        /// As if its worker had taken too long to replace it. It can only be ended if
+        /// the worker said so.
+        pub(crate) fn end(&self) {
+            self.connection.as_ref().unwrap().end_if_it_can_be();
+        }
+    }
+
     #[test]
     fn data_goes_over_udp_where_tcp_does_not_get_through() {
         let server = Server::start(false);

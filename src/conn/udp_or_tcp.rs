@@ -208,7 +208,7 @@ pub(super) struct Connection {
     worker: u64,
     /// For how many milliseconds it should have.
     overdue: AtomicU64,
-    /// It can be ended. This changes only while the state is locked.
+    /// It can be ended for now. This changes only while the state is locked.
     can_end: AtomicBool,
     ended: AtomicBool,
     end: Box<dyn Fn() + Send + Sync>,
@@ -311,8 +311,7 @@ impl Comparison {
             outdated: AtomicBool::new(false),
             worker,
             overdue: AtomicU64::new(0),
-            // Nothing came over it yet.
-            can_end: AtomicBool::new(true),
+            can_end: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             end: Box::new(end),
         });
@@ -600,7 +599,7 @@ impl Comparison {
                     asked = now;
                 }
                 trial.has_precedence = trial.changing == 0 && now < asked + SETTLING;
-                now >= asked + patience
+                now >= asked + patience && !trial.all
             })?;
             if asks {
                 // Those that were to try it may have been parked, or have nothing
@@ -756,6 +755,13 @@ mod tests {
     const TICK: Duration = Duration::from_millis(10);
     const NONE: f64 = f64::INFINITY;
     const ENDLESS: f64 = 1e15;
+
+    impl Connection {
+        pub(in crate::conn) fn end_if_it_can_be(&self) {
+            let can_end = self.can_end.load(Ordering::Relaxed);
+            self.ended.fetch_or(can_end, Ordering::Relaxed);
+        }
+    }
 
     /// How many bytes a second a network lets through: over UDP, over TCP, over
     /// one TCP connection, and in all, of which UDP takes nearly everything.
@@ -1717,6 +1723,29 @@ mod tests {
                 assert_eq!(copy.workers.iter().filter(|one| one.parked).count(), 1);
                 assert!(copy.now() < 4 * PATIENCE, "{:?}", copy.now());
             }
+        }
+    }
+
+    /// Then each of them opens its own, and nobody would take one that is there.
+    #[test]
+    fn no_connection_is_opened_ahead_once_all_try_tcp() {
+        for all in [false, true] {
+            let comparison = Comparison::with_one_first();
+            let limits = Limits::new(10.0, NONE, 50.0, NONE);
+            let mut copy = Copy::new(&comparison, limits, 1, &[]);
+            // It is not over, but there is nothing to do for now.
+            copy.done = Some(Duration::ZERO);
+            copy.wait(Duration::from_secs(1));
+            comparison.state.lock().unwrap().stage = Stage::Trying(Trial {
+                all,
+                ..Trial::default()
+            });
+            let times = Times::new(copy.round_trip, false);
+            let end = copy.now() + 2 * PATIENCE;
+            comparison
+                .wait_for_tcp(&mut copy, &times, 1, end, &Copy::open_ahead)
+                .unwrap();
+            assert_eq!(copy.tcp_tried, usize::from(!all));
         }
     }
 

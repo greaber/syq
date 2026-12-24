@@ -33,6 +33,7 @@ pub(super) struct RangeFlight {
     pub(super) handle: RangeHandle,
     pub(super) start: u64,
     pub(super) pending: usize,
+    /// How much of it from `start` on the receiver has written, without a gap.
     pub(super) credited: u64,
     split_block: Option<u64>,
 }
@@ -254,6 +255,7 @@ impl Worker {
 
     pub(super) fn run(&mut self, setup: Option<crate::progress::Measuring<'_>>) -> Result<()> {
         let r = (|| {
+            self.can_end(true);
             // Neither reply is waited for on a remote connection: the first
             // file's requests travel right behind, and a refusal fails the
             // first reply read from that connection.
@@ -304,6 +306,7 @@ impl Worker {
                 .observation
                 .as_ref()
                 .map(|a| a.span(crate::transfer_observations::Stage::Work));
+            self.can_end(false);
             self.run_inner()?;
             if self.cached_clone_staging {
                 match self.dst.call(Request::Apply { ops: Vec::new() })? {
@@ -437,8 +440,9 @@ impl Worker {
     }
 
     /// Whether they can be ended from now on, since the worker can send all that it
-    /// has under way again. If that may include a file that must not exist yet, it
-    /// cannot, for that may be there already, and only the answer lost.
+    /// has under way again. Before anything is sent for which that is not so, as to
+    /// publish a file or set its times, the connection sees to it that it cannot be
+    /// ended any more (`Request::can_be_repeated`).
     pub(super) fn can_end(&self, can: bool) {
         let can = can && self.publications.is_empty();
         self.replaceable().for_each(|conn| conn.can_end(can));
@@ -549,8 +553,6 @@ impl Worker {
     }
 
     fn work_on(&mut self, item: Item) -> Result<()> {
-        // This may be a kind of work that says otherwise.
-        self.can_end(false);
         // Publishing alone carries next to nothing.
         let works = !matches!(item, Item::Finish { .. });
         self.replaceable().for_each(|conn| conn.works(works));
@@ -3896,13 +3898,17 @@ impl Worker {
         job: &WorkerJob,
         flights: &mut [Option<RangeFlight>],
         slot: usize,
-        n: u64,
+        (off, n): (u64, u64),
     ) {
         let flight = flights[slot].as_mut().expect("pending range write");
         flight.pending -= 1;
-        flight.credited += n;
-        progress.add_bytes(n);
-        job.done().fetch_add(n, Relaxed);
+        if off == flight.start + flight.credited {
+            flight.credited += n;
+            progress.add_bytes(n);
+            job.done().fetch_add(n, Relaxed);
+        }
+        // Otherwise one before it has failed. Whoever sends that again does so with
+        // all that follows it.
         if slot != 0 && flight.pending == 0 && {
             let range = flight.handle.lock().unwrap();
             range.pos == range.end
@@ -3919,7 +3925,7 @@ impl Worker {
         &mut self,
         job: &WorkerJob,
         flights: &mut [Option<RangeFlight>],
-        (slot, n, started): (usize, u64, std::time::Instant),
+        (slot, (off, n), started): (usize, (u64, u64), std::time::Instant),
         budget: &mut WorkBudget,
         adaptive: bool,
         received: Option<Result<(Response, std::time::Instant)>>,
@@ -3939,7 +3945,8 @@ impl Worker {
             change_ok(self.dst.recv()?, "write")?;
             false
         };
-        Self::acknowledge_range_write(&self.sched, &self.progress, job, flights, slot, n);
+        let written = (off, n);
+        Self::acknowledge_range_write(&self.sched, &self.progress, job, flights, slot, written);
         Ok(slow)
     }
 
@@ -4187,10 +4194,10 @@ impl Worker {
                     break;
                 }
                 self.send_range_write(write)?;
-                pending_writes.push_back((slot, expected_len, started));
+                pending_writes.push_back((slot, (expected_off, expected_len), started));
                 while pending_writes.len() >= write_window || {
                     let most = upload.as_ref().map_or(u64::MAX, |upload| upload.window());
-                    let pending = pending_writes.iter().map(|(_, n, _)| *n).sum::<u64>();
+                    let pending = pending_writes.iter().map(|(_, (_, n), _)| *n).sum::<u64>();
                     pending >= most.min(self.trial_limits().1)
                 } {
                     let write = pending_writes.pop_front().expect("pending write");
@@ -4220,14 +4227,14 @@ impl Worker {
                 &mut *self.dst,
                 pending_writes,
                 "write",
-                |(slot, n, _)| {
+                |(slot, written, _)| {
                     Self::acknowledge_range_write(
                         &self.sched,
                         &self.progress,
                         job,
                         &mut flights,
                         slot,
-                        n,
+                        written,
                     );
                 },
             );

@@ -5154,6 +5154,109 @@ fn closing_a_copys_setups_ends_a_login_left_behind() {
         .is_err_and(|error| error.is::<SetupCancelled>()));
 }
 
+/// OpenSSH gives a session's pipes to the process that has the login. That keeps
+/// them for as long as it waits for the server to open the session, even if the ssh
+/// that asked for it has ended.
+#[test]
+fn a_copy_does_not_wait_for_a_session_whose_output_stays_open() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let there = directory.path().join("there");
+    let ssh = directory.path().join("ssh");
+    let quoted = shell_words::quote(there.to_str().unwrap()).into_owned();
+    crate::test_support::write_executable(
+        &ssh,
+        format!("#!/bin/sh\nwhile [ -e {quoted} ]; do sleep 0.1; done &\necho > {quoted}\nwait\n"),
+        0o755,
+    );
+    std::fs::write(&there, "").unwrap();
+    let spec = RemoteSpec::new(
+        None,
+        "example".into(),
+        None,
+        vec![ssh.to_str().unwrap().into()],
+    );
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let (copy, role) = (setups.clone(), ConnectionRole::Control);
+    let opening = std::thread::spawn(move || {
+        let trial = SshConnection::Trial;
+        spec.connect_once(false, trial, role, false, Some(&copy))
+            .map(drop)
+            .unwrap_err()
+    });
+    while std::fs::read(&there).unwrap().is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let started = std::time::Instant::now();
+    drop(CloseSetups(setups));
+    opening.join().unwrap();
+    assert!(started.elapsed() < login_patience(std::time::Duration::ZERO));
+    std::fs::remove_file(there).unwrap();
+}
+
+#[test]
+fn a_connection_that_was_ended_sends_nothing_more() {
+    let (mut conn, _replies, mut requests) = connection_with_peer();
+    conn.udp = Some(Replaceable::new_for_test());
+    // Nobody ends one whose worker has not said that it can go on without it.
+    conn.udp.as_ref().unwrap().end();
+    conn.send(Request::TransportStats).unwrap();
+    let request = requests.read_msg().unwrap();
+    assert!(matches!(request, Request::TransportStats));
+    conn.udp.as_ref().unwrap().can_end(true);
+    conn.udp.as_ref().unwrap().end();
+    assert!(conn.send(Request::TransportStats).is_err());
+    assert!(conn.is_dead());
+    drop(conn);
+    let end = requests.read_msg::<Request>().unwrap_err();
+    assert_eq!(end.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+/// If only the answer were lost, the receiver would answer otherwise the next time.
+#[test]
+fn a_connection_that_changes_a_file_for_good_cannot_be_ended() {
+    let (path, copy_id) = (b"file".to_vec(), [0; 16]);
+    let condition = crate::proto::TargetCondition::Any;
+    for request in [
+        Request::Apply { ops: Vec::new() },
+        Request::FinishBasis {
+            expected_hash: None,
+            path: path.clone(),
+            copy_id,
+            meta: Default::default(),
+            flags: 0,
+            condition,
+        },
+        Request::Finalize {
+            expected_hash: None,
+            path,
+            inplace: false,
+            copy_id,
+            meta: Default::default(),
+            flags: 0,
+            scanned: Default::default(),
+            condition,
+            earlier_partials: false,
+        },
+        Request::PublishSnapshots(Vec::new()),
+        Request::PutSmallBatch(Vec::new()),
+        Request::PatchSmallBatch(Vec::new()),
+    ] {
+        let name = format!("{request:?}");
+        let (mut conn, _replies, _requests) = connection_with_peer();
+        conn.udp = Some(Replaceable::new_for_test());
+        let is_ended = |conn: &RemoteConn| conn.udp.as_ref().unwrap().was_ended();
+        conn.udp.as_ref().unwrap().can_end(true);
+        conn.send(request).unwrap();
+        conn.udp.as_ref().unwrap().end();
+        assert!(!is_ended(&conn), "{name}");
+        // It can be again once its worker says so.
+        conn.udp.as_ref().unwrap().can_end(true);
+        conn.send(Request::TransportStats).unwrap();
+        conn.udp.as_ref().unwrap().end();
+        assert!(is_ended(&conn), "{name}");
+    }
+}
+
 /// The server does not mind when a session on a login that is there ends.
 #[test]
 fn closing_a_copys_setups_ends_a_session_at_once() {

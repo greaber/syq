@@ -1788,6 +1788,9 @@ impl Conn for RemoteConn {
                     "syq: {}: telemetry unavailable; continuing copy",
                     self.label
                 ),
+                Err(error) if self.udp.as_ref().is_some_and(Replaceable::was_ended) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     // Lost framing cannot be ignored. Let the normal connection
                     // recovery reopen it, without repeating the subscription.
@@ -1810,6 +1813,15 @@ impl Conn for RemoteConn {
     }
     fn send_recycling(&mut self, req: Request) -> Result<Option<Vec<u8>>> {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(true));
+        if let Some(udp) = &self.udp {
+            if !req.can_be_repeated() {
+                udp.can_end(false);
+            }
+            if udp.was_ended() {
+                // This could still get there, and nobody would hear what came of it.
+                return Err(self.io_err(anyhow!("another connection replaces it")));
+            }
+        }
         anyhow::ensure!(self.deferred.scans.is_empty(), "unconsumed source scans");
         anyhow::ensure!(
             self.write_stream.is_none()
@@ -4266,6 +4278,9 @@ impl RemoteSpec {
                     kept_login::Answer {
                         output,
                         by: answer_by,
+                        copy: setups
+                            .filter(|_| ssh_connection == SshConnection::Trial)
+                            .cloned(),
                     },
                     &carried,
                 ),

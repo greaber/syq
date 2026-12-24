@@ -185,6 +185,7 @@ struct PipelineState {
     fail_observe: bool,
     /// The addresses of the actors telemetry was set up with, in order.
     observed_by: Vec<usize>,
+    replaceable: Option<&'static crate::conn::Replaceable>,
 }
 
 struct PipelineConn(Arc<Mutex<PipelineState>>);
@@ -291,6 +292,10 @@ impl PipelineConn {
 }
 
 impl Conn for PipelineConn {
+    fn replaceable(&self) -> Option<&crate::conn::Replaceable> {
+        self.0.lock().unwrap().replaceable
+    }
+
     fn uses_ssh(&self) -> bool {
         self.0.lock().unwrap().ssh
     }
@@ -4678,6 +4683,73 @@ fn scattered_ranges_pipeline_and_recover_with_bounded_ownership() {
                 }
                 sched.range_done(&h);
             }
+        }
+    }
+}
+
+/// Another connection goes on after what the receiver has written. If a write
+/// failed, that is before the failed one, whatever was written after it.
+#[test]
+fn what_an_ended_connection_did_not_write_is_sent_again() {
+    let connection = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
+    connection.can_end(true);
+    connection.end();
+    let apart = (0..4).map(|n| (n * 1024, n * 1024 + 512)).collect();
+    for spans in [vec![(0, 2048)], vec![(0, 1024), (2048, 3072)], apart] {
+        let blocks: Vec<u64> = spans
+            .iter()
+            .flat_map(|&(from, to)| (from..to).step_by(512))
+            .collect();
+        // How many replies come before it is ended, and which report a failure.
+        let cases =
+            (0..4).flat_map(|replies| (0..1u32 << replies).map(move |fail| (replies, fail)));
+        for (replies, fail) in cases {
+            let failed = |block: usize| fail >> block & 1 == 1;
+            let (sched, h, job) = pipeline_ranges(&spans);
+            let (src, dst) = <(Arc<Mutex<PipelineState>>, Arc<Mutex<PipelineState>>)>::default();
+            for (block, &off) in blocks.iter().enumerate() {
+                let data = vec![block as u8; 512];
+                src.lock().unwrap().replies.push_back(Response::Block {
+                    off,
+                    hash: content_digest(&data),
+                    data: data.into(),
+                });
+                let reply = if failed(block) {
+                    Response::Err("injected write error".into())
+                } else {
+                    Response::Ok
+                };
+                dst.lock().unwrap().replies.push_back(reply);
+            }
+            dst.lock().unwrap().fail_receive = Some(replies + 1);
+            dst.lock().unwrap().replaceable = Some(connection);
+            let mut worker = pipeline_worker(&sched, &src, &dst, false);
+            let mut credited = 0;
+            assert!(worker.transfer_range(&h, &mut credited).is_err());
+            assert!(worker.transport_dead() && worker.was_ended());
+            worker.retry_credited_range(&h, 0, credited);
+            let mut again = Vec::new();
+            loop {
+                let Item::Range(range) = sched.next() else {
+                    panic!("lost retry range");
+                };
+                let (from, to) = {
+                    let range = range.lock().unwrap();
+                    (range.pos, range.end)
+                };
+                again.extend((from..to).step_by(512));
+                if sched.range_done(&range) {
+                    break;
+                }
+            }
+            let case = format!("{spans:?}, {replies} replies, failed {fail:b}, again {again:?}");
+            for (block, off) in blocks.iter().enumerate() {
+                let written = block < replies && !failed(block);
+                assert!(written || again.contains(off), "{off} is missing: {case}");
+            }
+            let kept = job.done().load(Relaxed);
+            assert_eq!(kept + 512 * again.len() as u64, 2048, "{case}");
+            assert!(fail > 0 || again.len() == 4 - replies, "{case}");
         }
     }
 }

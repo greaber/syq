@@ -388,13 +388,16 @@ exec '{}' "$@"
 
 /// If the server refuses the session, ssh would have to log in again to find out,
 /// for which it may need the user. If the server never gets to it, not even a copy
-/// with only one worker waits for that.
+/// with only one worker waits for that, nor if the process that has the login keeps
+/// the session's output open.
 #[test]
 fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
+    let kept = r#"while [ -e "$FAKE_RSH_LOG" ]; do sleep 0.1; done & wait"#;
     for (session, tuning) in [
         ("exit 255", "request-size=256K"),
         ("exec sleep 60", "request-size=256K"),
         ("exec sleep 60", "request-size=256K,workers=1"),
+        (kept, "request-size=256K"),
     ] {
         let t = Tmp::new();
         tree(&t);
@@ -465,9 +468,12 @@ time.sleep(60)
         for (n, data) in files.iter().enumerate() {
             assert!(read(&t.path(&format!("dst/{n}"))) == *data, "{log}");
         }
-        let [first, _, others] = logins(&t);
-        assert_eq!((first, others), (1, 0), "{log}");
-        assert!(!log.contains("dropped"), "{log}");
+        // If the first one does nothing, another worker tries it.
+        let [first, shared, others] = logins(&t);
+        assert_eq!((first, shared > 0, others), (1, true, 0), "{log}");
+        for trouble in ["dropped", "telemetry"] {
+            assert!(!log.contains(trouble), "{log}");
+        }
         assert!(started.elapsed().as_secs() < 45, "{log}");
     };
     // Before its worker has anything to do, before that knows what there is of a

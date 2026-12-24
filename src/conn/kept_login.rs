@@ -603,15 +603,29 @@ pub(super) struct Answer {
     pub(super) output: std::process::ChildStdout,
     /// Until something came.
     pub(super) by: Option<std::time::Instant>,
+    /// The same for a session that this copy does not need. Reading times out if
+    /// the copy ends first.
+    pub(super) copy: Option<std::sync::Arc<super::WorkerSetups>>,
 }
 
 impl Read for Answer {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use crate::agent_socket::wait;
         if let Some(by) = self.by {
-            crate::agent_socket::wait(&self.output, libc::POLLIN, by)?;
+            wait(&self.output, libc::POLLIN, by)?;
+        }
+        while let Some(copy) = &self.copy {
+            let soon = std::time::Instant::now() + Duration::from_millis(50);
+            match wait(&self.output, libc::POLLIN, soon) {
+                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !copy.cancelled() => {}
+                waited => {
+                    waited?;
+                    break;
+                }
+            }
         }
         let read = self.output.read(out)?;
-        self.by = None;
+        (self.by, self.copy) = (None, None);
         Ok(read)
     }
 }
