@@ -57,6 +57,10 @@ const REQUEST: Duration = if cfg!(debug_assertions) {
 /// How often a wait looks for an interrupt, in milliseconds.
 const LOOK: libc::c_int = 20;
 
+/// How long, in milliseconds, a process may take to receive a connection. Before
+/// version 7.2, ssh does not say that it has.
+const RECEIPT: libc::c_int = 5_000;
+
 /// ssh starts a `ProxyCommand` with this shell instead of the user's. That
 /// one may print something as it starts, which would go to ssh in place of
 /// the socket, may be slow to start, or may run no commands at all.
@@ -299,13 +303,24 @@ impl Offer {
     /// Connect for the process that asks, unless ssh has `ended`.
     fn hand_over(&self, asking: Option<&UnixStream>, ended: &mut dyn FnMut() -> bool) -> bool {
         asking.is_some_and(|asking| {
-            self.route.connect(ended).is_some_and(|connection| {
-                let descriptors = [connection.as_raw_fd()];
-                crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &descriptors)
-                    .is_ok()
-            })
+            self.route
+                .connect(ended)
+                .is_some_and(|connection| hand_to(asking.as_raw_fd(), &[0], &connection))
         })
     }
+}
+
+/// Send `connection` to the process at the other end of `socket`, and keep it open
+/// here until that has it, and so closes its end. While a connection is on its way
+/// and no process has it open, macOS may shut it down when any program closes a
+/// Unix socket.
+fn hand_to(socket: RawFd, payload: &[u8], connection: &impl AsFd) -> bool {
+    let descriptors = [connection.as_fd().as_raw_fd()];
+    let sent = crate::descriptor_broker::send_message(socket, payload, &descriptors).is_ok();
+    if sent && cfg!(target_os = "macos") {
+        wait(socket, libc::POLLIN, RECEIPT);
+    }
+    sent
 }
 
 /// Wait up to `milliseconds` until `descriptor` is ready for `events`.
@@ -618,12 +633,11 @@ pub(crate) fn run(argv: &[OsString]) -> bool {
     let [socket] = argv else {
         return false;
     };
+    // This closes the socket, by which syq sees that the connection is here.
     let connection = UnixStream::connect(socket)
         .and_then(|syq| crate::descriptor_broker::receive_message(&syq, 1));
     connection.is_ok_and(|(payload, connection)| {
-        connection.len() == 1
-            && crate::descriptor_broker::send_message(1, &payload, &[connection[0].as_raw_fd()])
-                .is_ok()
+        connection.len() == 1 && hand_to(1, &payload, &connection[0])
     })
 }
 
