@@ -965,12 +965,15 @@ fn a_download_can_get_fewer_workers() {
     write(&t.path("source"), &vec![7; 60 << 20]);
     let (history, source) = (t.path("history.sqlite"), t.s("source"));
     // There can be no more than it starts with, so it tries fewer first.
-    let limits = ["--resource-limits", "bandwidth=30M,workers=8"];
-    let small = ["--performance-tuning", "request-size=256K"];
+    // Leave the pipe reader room to keep up on a busy machine. The tuner
+    // discards samples while output backs up. At this rate a 100 ms sample
+    // spans 16 requests, limiting the effect of any one late reply.
+    let limits = ["--resource-limits", "bandwidth=10M,workers=8"];
+    let small = ["--performance-tuning", "request-size=64K"];
     let place = ["--from", "server", &source, "--as-fd", "1"];
     let output = command(&t, &[&limits[..], &small, &place].concat())
         .env("SYQ_TUNING_HISTORY", &history)
-        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "100")
         .run()
         .unwrap();
     assert_output_ok(&output);
