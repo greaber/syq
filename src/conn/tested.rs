@@ -85,18 +85,22 @@ pub(super) struct Accepted {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::{mpsc, Arc};
 
-    const WAIT: Duration = Duration::from_secs(20);
+    pub(in super::super) const WAIT: Duration = Duration::from_secs(20);
 
     /// What a server does with a connection.
-    #[derive(Clone, Copy, Debug)]
-    enum Serves {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(in super::super) enum Serves {
         /// It answers the Hello.
         Well,
+        /// The same, but reads a request before that, and says `Ok` to it.
+        Late,
+        /// It says why it does not serve it.
+        Refuses,
         /// It ends the connection before that, or once it has begun.
         NotAtAll,
         Badly,
@@ -106,7 +110,9 @@ mod tests {
 
     /// A server that takes a connection for each of `serves`. It says when it has
     /// taken one that it does not serve at all.
-    fn server(serves: Vec<Serves>) -> (u16, mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+    pub(in super::super) fn server(
+        serves: Vec<Serves>,
+    ) -> (u16, mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
         let (listener, port) = listener();
         let (ended, has_ended) = mpsc::channel();
         let server = std::thread::spawn(move || {
@@ -125,10 +131,17 @@ mod tests {
                 socket.set_read_timeout(Some(WAIT)).unwrap();
                 socket.read_exact(&mut [0; 4]).unwrap();
                 let incoming = RecordReader::new(socket.try_clone().unwrap(), None);
-                let hello: Request = FrameReader::new(incoming).read_msg().unwrap();
+                let mut reader = FrameReader::new(incoming);
+                let hello: Request = reader.read_msg().unwrap();
                 assert!(matches!(hello, Request::Hello { .. }));
-                if matches!(serves, Serves::Well) {
-                    let mut writer = FrameWriter::new(RecordWriter::new(socket, None), false);
+                let mut writer = FrameWriter::new(RecordWriter::new(socket, None), false);
+                if serves == Serves::Refuses {
+                    writer.write_msg(&Response::Err("no room".into())).unwrap();
+                }
+                if serves == Serves::Late {
+                    let _: Request = reader.read_msg().unwrap();
+                }
+                if matches!(serves, Serves::Well | Serves::Late) {
                     let answer = Response::HelloOk {
                         descriptors: None,
                         platform: String::new(),
@@ -137,6 +150,9 @@ mod tests {
                         number: None,
                     };
                     writer.write_msg(&answer).unwrap();
+                }
+                if serves == Serves::Late {
+                    writer.write_msg(&Response::Ok).unwrap();
                 }
             }
             // Nobody asks for more.
@@ -158,7 +174,7 @@ mod tests {
     }
 
     /// The data route to a server on this machine, as probes find it.
-    fn found(port: u16) -> TcpInfo {
+    pub(in super::super) fn found(port: u16) -> TcpInfo {
         let candidates = vec![candidate("127.0.0.1")];
         let probed = probe_candidates(candidates, port, WAIT, true, None).unwrap();
         TcpInfo {

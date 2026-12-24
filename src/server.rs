@@ -1254,6 +1254,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 None => None,
             };
             role = requested_role;
+            #[cfg(debug_assertions)]
+            if !over_ssh {
+                refuse_data_connection_for_test(&role, &mut w)?;
+            }
             w.compress = compress;
         }
         _ => bail!("expected Hello"),
@@ -2542,6 +2546,29 @@ fn tcp_listen(
             .context("start TCP accept thread")?;
     }
     Ok((port, families, effective_congestion_control))
+}
+
+/// Tests have the first data connections of a download end instead of an answer
+/// to their Hello, or refused: `ends 2`, `refuses 1`.
+#[cfg(debug_assertions)]
+fn refuse_data_connection_for_test<W: Write>(
+    role: &ConnectionRole,
+    w: &mut FrameWriter<W>,
+) -> Result<()> {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let wanted = std::env::var("SYQ_TEST_DATA_HELLO").unwrap_or_default();
+    let Some((what, count)) = wanted.split_once(' ') else {
+        return Ok(());
+    };
+    if !matches!(role, ConnectionRole::SourceWorker { .. })
+        || SEEN.fetch_add(1, Relaxed) >= count.parse()?
+    {
+        return Ok(());
+    }
+    if what == "refuses" {
+        w.write_msg(&Response::Err("no room for it".into()))?;
+    }
+    bail!("a test {what} this data connection");
 }
 
 #[allow(clippy::too_many_arguments)]

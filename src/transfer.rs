@@ -2962,11 +2962,11 @@ struct WorkerConnector {
 
 impl WorkerConnector {
     fn source(&self, reuse_control: bool) -> Result<Box<dyn Conn>> {
-        self.src_ep.connect_with_sources(
+        self.src_ep.connect_source_worker(
             self.compress && !self.opts.same_host,
             self.sources.clone(),
             reuse_control,
-            Some(&self.setups),
+            &self.setups,
         )
     }
 
@@ -4505,6 +4505,8 @@ fn run_transfer(
                 let mut setup = Some(progress.clock.setup.begin());
                 gate.mark_warming(id);
                 let mut failures = 0u32;
+                // Of a connection that this worker had begun to use.
+                let mut not_opened = None;
                 let mut allow_planned_sharing = true;
                 loop {
                     // Once every file is finished or the copy has failed, a
@@ -4517,7 +4519,9 @@ fn run_transfer(
                     // On reconnect the copy may already need separate logins.
                     let reuse_control = allow_planned_sharing
                         && (startup || opts.ssh_channels.share_at_start(id, &progress));
-                    let src = if control.is_some_and(|lent| lent.source) {
+                    let src = if let Some(error) = not_opened.take() {
+                        Err(error)
+                    } else if control.is_some_and(|lent| lent.source) {
                         Ok(None)
                     } else {
                         connector.source(reuse_control).map(Some)
@@ -4771,6 +4775,7 @@ fn run_transfer(
                         transport_stats.lock().unwrap().extend(stats);
                     }
                     let dropped = result.is_err() && !invalid_range && worker.transport_dead();
+                    let unopened = worker.src.unopened().filter(|_| dropped);
                     match result {
                         Ok(()) if worker.leaving_shared_login => {
                             // Use the ordinary login retry limit even if the
@@ -4801,6 +4806,20 @@ fn run_transfer(
                             drop(worker.dst);
                             drop(worker.src);
                             gate.mark_warming(id);
+                        }
+                        Err(error) if unopened.is_some() => {
+                            // As if it had not connected. The next connection
+                            // goes another way, if there is one.
+                            let (unopened, reason) = unopened.expect("just seen");
+                            let error = reason.unwrap_or(error);
+                            drop(worker.dst);
+                            drop(worker.src);
+                            gate.mark_warming(id);
+                            if !sched.finished() && !sched.is_aborted() {
+                                let failed =
+                                    src_ep.failed_to_open(unopened, error, &connector.setups);
+                                not_opened = failed.err();
+                            }
                         }
                         Err(error) if dropped => {
                             // A lost source can leave an open destination

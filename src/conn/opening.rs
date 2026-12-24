@@ -1,0 +1,296 @@
+//! Data connections that are used before the server has said that they are open.
+//!
+//! The answer to a connection's Hello takes a round trip. A worker that downloads
+//! does not wait for it: what it asks for follows the Hello at once. By then the
+//! path is known to work, from the probes. So that the server does not accept the
+//! connection is rare, but it can happen, and then
+//!
+//! - whatever the worker does next with the connection fails, with what the server
+//!   said if it said anything (`RemoteConn::read_hello`),
+//! - the worker gives back the files that it has begun, as when a connection is
+//!   lost later on, and
+//! - the next connection goes another way, or the copy fails, as if the worker had
+//!   waited (`Endpoint::failed_to_open`).
+//!
+//! All that such a worker asks of the server is to read, which can be repeated.
+
+use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// What becomes of a copy that has begun to use a data connection before the
+/// server has answered its Hello, if no answer comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unopened {
+    Udp,
+    /// `tested` if it was opened to find out whether the server can be reached.
+    Tcp {
+        tested: bool,
+    },
+}
+
+/// How long a server may take to answer the Hello on a TCP connection that is in
+/// use already.
+pub(super) const UNANSWERED_FOR: Duration = Duration::from_secs(20);
+
+/// A data connection to open.
+#[derive(Clone)]
+pub(super) struct Wanted {
+    pub(super) compress: bool,
+    pub(super) role: ConnectionRole,
+    /// Whoever wants it deals with one that turns out not to work
+    /// (`Conn::unopened`), and need not wait for the answer to its Hello.
+    pub(super) unanswered: bool,
+}
+
+/// Send the Hello of a worker's connection, whose answer is read before the next
+/// reply.
+pub(super) fn begin(
+    mut conn: RemoteConn,
+    compress: bool,
+    token: Vec<u8>,
+    role: ConnectionRole,
+    unopened: Unopened,
+) -> Result<RemoteConn> {
+    conn.send(hello_request(compress, crate::output::debug(), token, role))?;
+    conn.deferred.pending.push_back(Deferred::Hello);
+    conn.deferred.hello = Some(unopened);
+    Ok(conn)
+}
+
+impl RemoteConn {
+    /// Read the answer to the Hello if nobody has yet, which comes before any
+    /// other. False if it has not arrived.
+    pub(super) fn read_hello(&mut self, wait: bool) -> Result<bool> {
+        if let Some(error) = self.deferred.refused.take() {
+            return Err(error);
+        }
+        if !matches!(self.deferred.pending.front(), Some(Deferred::Hello)) {
+            return Ok(true);
+        }
+        let answer = if wait {
+            self.receive_next_response()
+        } else {
+            match self.try_receive_next_response() {
+                Ok(None) => return Ok(false),
+                Ok(Some(answer)) => Ok(answer),
+                Err(error) => Err(error),
+            }
+        };
+        self.deferred.pending.pop_front();
+        self.take_hello(answer.map(ReceivedResponse::into_inner), true)
+            .inspect_err(|_| self.die())?;
+        self.deferred.hello = None;
+        Ok(true)
+    }
+}
+
+impl RemoteSpec {
+    /// A connection over TCP with this `error` was not what the server speaks, or
+    /// the server cannot be reached any more. Data goes over SSH from now on.
+    /// Returns the error if that would not help, or the copy is over.
+    pub(super) fn tcp_failed(
+        &self,
+        info: &TcpInfo,
+        error: anyhow::Error,
+        setups: Option<&Arc<WorkerSetups>>,
+    ) -> Result<()> {
+        if is_tcp_congestion_error(&error)
+            || is_worker_initialization_error(&error)
+            || crate::resources::exhausted(&error)
+        {
+            return Err(error);
+        }
+        // The copy ended; this is no reason to stop using TCP.
+        if setups.is_some_and(|setups| setups.cancelled()) {
+            return Err(SetupCancelled.into());
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_some() {
+            return Err(error).context("TCP data transport required by test");
+        }
+        let mut g = self.tcp.lock().unwrap();
+        let mut warning = None;
+        if let Some(i) = g.as_mut() {
+            if !i.failed {
+                i.failed = true;
+                i.failure = Some(format!("{error:#}"));
+                if !self.quiet || crate::output::debug() {
+                    let congestion_note =
+                        tcp_congestion_fallback_note(info.congestion_control.as_deref());
+                    warning = Some(format!(
+                        "syq: {}: data over ssh (TCP port {} stopped answering: {error:#}{congestion_note})",
+                        self.label(),
+                        info.port
+                    ));
+                }
+            }
+        }
+        drop(g);
+        if let Some(warning) = warning {
+            crate::output::diagnostic!("{warning}");
+        }
+        Ok(())
+    }
+}
+
+impl Endpoint {
+    /// [`Self::connect_with_sources`] for a worker that goes on if the connection
+    /// turns out not to work (`Conn::unopened`).
+    pub(crate) fn connect_source_worker(
+        &self,
+        compress: bool,
+        roots: Vec<RegisteredSourceRoot>,
+        first_worker: bool,
+        setups: &Arc<WorkerSetups>,
+    ) -> Result<Box<dyn Conn>> {
+        let role = ConnectionRole::SourceWorker {
+            roots,
+            send_budget: None,
+        };
+        let wanted = Wanted {
+            compress,
+            role,
+            unanswered: true,
+        };
+        self.connect_wanted(wanted, first_worker, Some(setups))
+    }
+
+    /// Prepare for the next connection after one that did not work, with this
+    /// `error`. Returns the error if another one would not either.
+    pub(crate) fn failed_to_open(
+        &self,
+        unopened: Unopened,
+        error: anyhow::Error,
+        setups: &Arc<WorkerSetups>,
+    ) -> Result<()> {
+        let info = match self {
+            Endpoint::Remote(spec) => spec.tcp.lock().unwrap().clone().map(|info| (spec, info)),
+            Endpoint::Local { .. } => None,
+        };
+        let Some((spec, info)) = info else {
+            return Err(error);
+        };
+        match unopened {
+            Unopened::Tcp { tested: false } => spec.tcp_failed(&info, error, Some(setups)),
+            _ if udp::fails_either_way(&info, &error) => Err(error),
+            // The next one is new, and goes to the same address.
+            Unopened::Tcp { tested: true } => {
+                info.next.fetch_sub(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Unopened::Udp => {
+                let udp = info.udp.iter();
+                udp.for_each(|udp| udp.connection_failed(&error));
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tested::tests::{found, server, Serves};
+    use super::*;
+
+    /// A connection to a server whose answer nobody has waited for, or the next
+    /// one like that.
+    fn begun(info: &TcpInfo) -> RemoteConn {
+        let role = ConnectionRole::SourceWorker {
+            roots: Vec::new(),
+            send_budget: None,
+        };
+        let wanted = Wanted {
+            compress: false,
+            role,
+            unanswered: true,
+        };
+        let spec = RemoteSpec::local_receiver(false);
+        spec.connect_data(info, wanted).unwrap().unwrap()
+    }
+
+    fn configure(conn: &mut RemoteConn) -> Result<Option<Duration>> {
+        conn.send_timing_ok(Request::ConfigureHashing(Default::default()), "configure")
+    }
+
+    #[test]
+    fn requests_follow_the_hello_at_once() {
+        let (port, _, server) = server(vec![Serves::Late]);
+        let mut conn = begun(&found(port));
+        assert!(conn.peer.is_none());
+        assert!(matches!(
+            conn.call(Request::ConfigureHashing(Default::default())),
+            Ok(Response::Ok)
+        ));
+        assert!(conn.peer.is_some());
+        server.join().unwrap();
+        // That it ends later is something else.
+        assert!(conn.recv().is_err());
+        assert!(conn.is_dead() && conn.unopened().is_none());
+    }
+
+    /// However the worker finds out, and as often as it asks.
+    #[test]
+    fn a_connection_that_does_not_open_says_why() {
+        for serves in [Serves::Refuses, Serves::Badly] {
+            for looks_first in [false, true] {
+                let (port, _, server) = server(vec![serves]);
+                let mut conn = begun(&found(port));
+                assert!(conn.unopened().is_none());
+                let _ = configure(&mut conn);
+                server.join().unwrap();
+                let error = if looks_first {
+                    while !conn.is_dead() {
+                        assert!(conn.take_timed_round_trip().is_none());
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let (_, reason) = conn.unopened().unwrap();
+                    reason.unwrap()
+                } else {
+                    conn.recv().unwrap_err()
+                };
+                let refused = serves == Serves::Refuses;
+                assert_eq!(is_worker_initialization_error(&error), refused);
+                assert_eq!(format!("{error:#}").contains("no room"), refused);
+                let tested = Unopened::Tcp { tested: true };
+                assert_eq!(conn.unopened().unwrap().0, tested);
+                assert!(conn.recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_connection_goes_another_way_only_if_that_can_help() {
+        let (port, _, server) = server(vec![Serves::Badly, Serves::Badly]);
+        let info = found(port);
+        let spec = RemoteSpec::local_receiver(false);
+        *spec.tcp.lock().unwrap() = Some(info.clone());
+        let endpoint = Endpoint::Remote(spec.clone());
+        let setups = Arc::new(WorkerSetups::default());
+        let gave_up_tcp = || spec.tcp.lock().unwrap().as_ref().unwrap().failed;
+        // The tested one can have been idle for too long. The next goes there too.
+        for tested in [true, false] {
+            let mut conn = begun(&info);
+            let error = conn.recv().unwrap_err();
+            let (unopened, _) = conn.unopened().unwrap();
+            assert_eq!(unopened, Unopened::Tcp { tested });
+            assert!(!gave_up_tcp());
+            let turns = info.next.load(Ordering::Relaxed);
+            endpoint.failed_to_open(unopened, error, &setups).unwrap();
+            assert_eq!(gave_up_tcp(), !tested);
+            let turn = info.next.load(Ordering::Relaxed);
+            assert_eq!(turns - turn, usize::from(tested));
+        }
+        server.join().unwrap();
+        // What the server refuses it would refuse on any connection.
+        let refused = || WorkerInitializationError("no room".into()).into();
+        for unopened in [
+            Unopened::Udp,
+            Unopened::Tcp { tested: true },
+            Unopened::Tcp { tested: false },
+        ] {
+            let error = endpoint.failed_to_open(unopened, refused(), &setups);
+            assert!(is_worker_initialization_error(&error.unwrap_err()));
+        }
+    }
+}
