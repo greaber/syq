@@ -1125,30 +1125,42 @@ fn a_local_copy_without_room_for_holes_is_not_published() {
     }
 }
 
-/// An update in place writes zeros if there is no room to clear a hole of its source, but
-/// a failed write, which the attempt may be the first to report, ends the copy.
+/// An update in place writes zeros if there is no room to clear or make a hole, but a
+/// failed write, which the attempt may be the first to report, ends the copy.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn a_write_error_at_a_hole_ends_an_update_in_place() {
     let t = Tmp::new();
     let total = 40 << 20;
     let expected = write_sparse_extents(&t.path("src"), total, &[(9 << 20, &prng(9000, 22))]);
-    for errno in [libc::ENOSPC, libc::EDQUOT, libc::EOPNOTSUPP, libc::EIO] {
-        write(&t.path("dst"), &prng(30 << 20, 23));
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "--no-progress", "--in-place=update"])
-            .args([&t.s("src"), "--as", &t.s("dst")])
-            // A clone has the holes anyway.
-            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
-            .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
-            .run()
-            .unwrap();
-        if errno == libc::EIO && tells_holes(&t.0) && reserves_room(&t.0) {
-            assert!(!out.status.success(), "{out:?}");
-            assert!(stderr_of(&out).contains("Input/output error"), "{out:?}");
-        } else {
-            assert_output_ok(&out);
-            assert!(read(&t.path("dst")) == expected, "{errno}");
+    let (from, to) = (t.s("src"), t.s("dst"));
+    for (arguments, asks) in [
+        (
+            &["cp", "--in-place=update", &from, "--as", &to][..],
+            tells_holes(&t.0),
+        ),
+        (
+            &["rsync", "--inplace", &from, &to],
+            tells_holes(&t.0) && reserves_room(&t.0),
+        ),
+    ] {
+        for errno in [libc::ENOSPC, libc::EDQUOT, libc::EOPNOTSUPP, libc::EIO] {
+            write(&t.path("dst"), &prng(30 << 20, 23));
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args(arguments)
+                .arg("--no-progress")
+                // A clone has the holes anyway.
+                .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+                .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
+                .run()
+                .unwrap();
+            if errno == libc::EIO && asks {
+                assert!(!out.status.success(), "{out:?}");
+                assert!(stderr_of(&out).contains("Input/output error"), "{out:?}");
+            } else {
+                assert_output_ok(&out);
+                assert!(read(&t.path("dst")) == expected, "{arguments:?} {errno}");
+            }
         }
     }
 }
