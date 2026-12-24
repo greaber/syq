@@ -224,6 +224,11 @@ impl FsOps {
         .2;
         if seed.clear {
             clear(&output, start, end - start)?;
+            #[cfg(debug_assertions)]
+            record_test_event(
+                "SYQ_TEST_WINDOWS_CLEARED",
+                format_args!("clear {start} {end}"),
+            )?;
         }
         let algorithm = self.hash_policy.algorithm;
         let stop = self.stop.clone();
