@@ -62,7 +62,10 @@ mode=os.environ.get('BENCH_TEST_FAILURE', '') if src.name != 'probe' else ''
 if mode == 'fail': sys.exit(23)
 if mode == 'hang':
     child=subprocess.Popen(['sleep','300'])
-    pathlib.Path(os.environ['BENCH_TEST_PID']).write_text(str(child.pid))
+    pidfile=pathlib.Path(os.environ['BENCH_TEST_PID'])
+    # Whoever sees it can end this process at once.
+    pidfile.with_suffix('.new').write_text(str(child.pid))
+    pidfile.with_suffix('.new').rename(pidfile)
     child.wait(); sys.exit(1)
 copy_start=time.monotonic()
 shutil.copytree(src,dst,dirs_exist_ok=True)
@@ -137,11 +140,22 @@ class BenchmarkTests(unittest.TestCase):
 
     def invoke(self, *args, env=None, scratch=None):
         target = scratch or self.scratch
-        return subprocess.run(
+        with subprocess.Popen(
             ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'local', '--source-dir', str(target),
              '--dest-dir', str(target), '--rounds', '1', '--workload', 'large', '--size', 'quick', *args],
-            env=env or self.env, capture_output=True, text=True, timeout=60,
-        )
+            env=env or self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                output, errors = proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+            except KeyboardInterrupt:
+                # The script got the signal as well, and is ending its copy.
+                # subprocess.run would kill it after a quarter of a second.
+                proc.wait()
+                raise
+        return subprocess.CompletedProcess(proc.args, proc.returncode, output, errors)
 
     def assert_clean(self):
         self.assertEqual(self.sentinel.read_text(), 'existing user data')
@@ -694,25 +708,47 @@ class BenchmarkTests(unittest.TestCase):
         self.check_interruption('push')
         self.check_interruption('pull')
 
-    def check_interruption(self, mode):
-        pidfile = self.root / f'child-{mode}.pid'
+    def test_interruption_without_a_reader_cleans_as_well(self):
+        # Whoever read the output can have ended before the script does.
+        for sig, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with self.subTest(signal=sig.name):
+                self.check_interruption('push', sig=sig, status=status, reader=False)
+
+    def test_losing_the_reader_cleans(self):
+        proc = subprocess.Popen(
+            ['/bin/bash', str(SCRIPT), '--yes', '--mode', 'local', '--source-dir', str(self.scratch),
+             '--dest-dir', str(self.scratch), '--rounds', '1', '--workload', 'large', '--size', 'quick'],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        proc.stdout.readline()
+        proc.stdout.close()
+        self.assertEqual(proc.wait(timeout=30), 141)
+        self.assert_clean()
+
+    def check_interruption(self, mode, sig=signal.SIGTERM, status=143, reader=True):
+        pidfile = self.root / f'child-{mode}-{sig.name}.pid'
         proc = subprocess.Popen(
             ['/bin/bash', str(SCRIPT), '--yes', '--source-dir', str(self.scratch),
              '--dest-dir', str(self.scratch), '--workload', 'large', '--rounds', '1',
              '--mode', mode, '--host', 'test-host'],
             env=dict(self.env, BENCH_TEST_FAILURE='hang', BENCH_TEST_PID=str(pidfile)),
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.DEVNULL if reader else subprocess.PIPE,
+            stderr=subprocess.PIPE if reader else subprocess.STDOUT, text=True,
+            # A shell lets what it starts in the background ignore SIGINT.
+            preexec_fn=lambda: signal.signal(sig, signal.SIG_DFL),
         )
         try:
             deadline = time.monotonic() + 15
             while not pidfile.exists() and time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    self.fail(f'Exited before hang: {proc.stderr.read()}')
+                    self.fail(f'Exited before hang: {(proc.stderr or proc.stdout).read()}')
                 time.sleep(0.05)
             self.assertTrue(pidfile.exists(), 'No child PID within 15 seconds')
-            proc.send_signal(signal.SIGTERM)
-            _, errors = proc.communicate(timeout=10)
-            self.assertEqual(proc.returncode, 143, errors)
+            if not reader:
+                proc.stdout.close()
+            proc.send_signal(sig)
+            errors = proc.communicate(timeout=10)[1] if reader else proc.wait(timeout=10)
+            self.assertEqual(proc.returncode, status, errors)
             pid = int(pidfile.read_text())
             # A reparented zombie is stopped; do not mistake it for a live worker.
             state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
@@ -822,7 +858,9 @@ class BenchmarkTests(unittest.TestCase):
                 pass
 
 
-SHUTDOWN_GRACE_SECONDS = 2.0
+# The script ends its own copies when it is interrupted, which takes time on a
+# busy machine. Killed before that, it leaves them running.
+SHUTDOWN_GRACE_SECONDS = 30.0
 POST_KILL_WAIT_SECONDS = 1.0
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 

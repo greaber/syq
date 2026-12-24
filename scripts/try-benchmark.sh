@@ -106,6 +106,9 @@ terminal_group() {
 cleanup() {
     local status=$? attempt
     trap - EXIT INT TERM HUP
+    # Clean up even if nobody reads the messages any more.
+    trap '' PIPE
+    set +e
     [[ -z $terminal_pgid ]] || terminal_group "$terminal_pgid" || :
     if [[ -n $active_pid ]]; then
         printf 'Stopping benchmark workers...\n' >&2
@@ -586,6 +589,7 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
+    trap 'exit 141' PIPE
     set -m
     local_root=$(mktemp -d "$local_parent/syq-bench.XXXXXXXX")
     if ! command -v syq >/dev/null; then
