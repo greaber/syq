@@ -182,7 +182,7 @@ impl Receiver {
             }
             Err(error) => return Err(error),
         };
-        socket.set_nodelay(true)?;
+        crate::conn::set_up_data_connection(&socket)?;
         socket.set_read_timeout(Some(Duration::from_secs(10)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut proof = vec![0; 16];
