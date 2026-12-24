@@ -296,7 +296,8 @@ pub(crate) struct Entry {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// The device of a device file. For a regular file, see `Entry::holes`.
+    /// The device of a device file. Of a regular file it tells how much less space that
+    /// takes up than it is long (`fsops::rdev_or_holes`).
     pub rdev: u64,
     /// Device and inode, for detecting src==dst (same file / hardlink / alias).
     pub dev: u64,
