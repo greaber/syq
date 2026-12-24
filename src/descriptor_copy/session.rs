@@ -161,9 +161,17 @@ impl Session {
         std::mem::take(&mut *self.abandoned.lock().unwrap())
     }
     pub fn call(&self, request: Request) -> Result<Response> {
+        self.call_unless(&AtomicBool::new(false), request)
+    }
+    /// The same unless the copy is `cancelled` by the time it is this call's
+    /// turn, or all copies are.
+    fn call_unless(&self, cancelled: &AtomicBool, request: Request) -> Result<Response> {
         let mut control = self.control.lock().unwrap();
         control.send_aborts(self.abandoned())?;
         control.drain()?;
+        let is_cancelled =
+            cancelled.load(Relaxed) || crate::process::signals::operation_is_cancelled();
+        anyhow::ensure!(!is_cancelled, "stream cancelled");
         control.connection.call(request)
     }
     fn abandon(&self, entry: u64) {
@@ -203,7 +211,7 @@ impl Session {
                     if conn::is_tcp_congestion_error(&error) {
                         return Err(error);
                     }
-                    if !self.args.quiet {
+                    if !self.args.quiet && !crate::process::signals::operation_is_cancelled() {
                         crate::output::diagnostic!(
                             "syq: stream data over SSH (TCP setup failed: {error:#})"
                         );
@@ -304,13 +312,14 @@ impl Entry {
     pub fn opened(&mut self) {
         self.complete = false;
     }
-    pub fn finish(&mut self, size: u64) -> Result<()> {
+    /// Publish what was copied. A signal does not end the thread that does this.
+    pub fn finish(&mut self, size: u64, cancelled: &AtomicBool) -> Result<()> {
+        let finish = Request::DescriptorCopy(super::Operation::Finish {
+            entry: self.id,
+            size,
+        });
         conn::ok(
-            self.session
-                .call(Request::DescriptorCopy(super::Operation::Finish {
-                    entry: self.id,
-                    size,
-                }))?,
+            self.session.call_unless(cancelled, finish)?,
             "finish stream",
         )?;
         self.complete = true;
@@ -396,18 +405,16 @@ mod tests {
             unreachable!("stream control does not remove paths")
         }
     }
-    #[test]
-    fn abandoned_entry_does_not_wait_for_a_control_reply() {
-        let dir = crate::test_support::tempdir().unwrap();
+    fn upload_to(directory: &std::path::Path) -> Arc<Session> {
         let args = Args::parse_args(&[
             "cp".into(),
             "--src-fd".into(),
             "0".into(),
             "--as".into(),
-            dir.path().join("file").into_os_string(),
+            directory.join("file").into_os_string(),
         ])
         .unwrap();
-        let session = Session::connect(
+        Session::connect(
             &args,
             args.streams
                 .plan
@@ -417,7 +424,34 @@ mod tests {
                 .as_ref()
                 .unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+    #[test]
+    fn a_cancelled_copy_is_not_published() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let session = upload_to(dir.path());
+        let reads = Arc::new(AtomicU64::new(0));
+        session.control.lock().unwrap().connection = Box::new(Unresponsive {
+            reads: reads.clone(),
+        });
+        let mut entry = session.entry().unwrap();
+        entry.opened();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        // Another call takes its time, and the signal comes meanwhile.
+        let turn = session.control.lock().unwrap();
+        let finishes = {
+            let cancelled = cancelled.clone();
+            std::thread::spawn(move || entry.finish(0, &cancelled).unwrap_err().to_string())
+        };
+        cancelled.store(true, Relaxed);
+        drop(turn);
+        assert_eq!(finishes.join().unwrap(), "stream cancelled");
+        assert_eq!(reads.load(Relaxed), 0);
+    }
+    #[test]
+    fn abandoned_entry_does_not_wait_for_a_control_reply() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let session = upload_to(dir.path());
         let reads = Arc::new(AtomicU64::new(0));
         session.control.lock().unwrap().connection = Box::new(Unresponsive {
             reads: reads.clone(),
