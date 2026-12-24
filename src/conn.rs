@@ -32,6 +32,7 @@ pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
 mod blocked_port;
 mod kept_login;
 mod mark;
+mod opening;
 mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
 mod ssh_multiplexer;
@@ -46,6 +47,8 @@ pub(crate) use reverse_tcp::ReverseTcp;
 use bootstrap::*;
 pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
+pub(crate) use opening::Unopened;
+use opening::{begin, may_be_unanswered, Wanted, UNANSWERED_FOR};
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
 pub(crate) use udp::{Replaceable, UdpRoute};
@@ -232,6 +235,17 @@ pub trait Conn: Send {
     /// it was answered when sent, or read while taking a later reply.
     fn reply_arrived(&self, pending: &PendingReply) -> bool {
         matches!(pending, PendingReply::Ready(_))
+    }
+    /// Set if this connection was used before the server had answered its Hello,
+    /// and has failed without that. With the reason if nobody has seen it, since
+    /// something else failed first. `Endpoint::failed_to_open` takes these.
+    fn unopened(&mut self) -> Option<(Unopened, Option<anyhow::Error>)> {
+        None
+    }
+    /// Wait until the server has answered the Hello, for a worker that does
+    /// something next that is of no use without this connection.
+    fn wait_until_open(&mut self) -> Result<()> {
+        Ok(())
     }
     /// True once the transport has failed (remote process gone).
     fn is_dead(&self) -> bool {
@@ -609,6 +623,8 @@ pub(crate) fn is_deferred_request_error(error: &anyhow::Error) -> bool {
 
 /// A request sent without waiting for its reply.
 enum Deferred {
+    /// Any other request comes after it.
+    Hello,
     /// Its reply must be `Ok`. `timed` is when a request whose round trip
     /// is wanted was sent (`Conn::send_timing_ok`).
     Ok {
@@ -663,6 +679,10 @@ struct DeferredReplies {
     /// out.
     scans_ignore: (Vec<String>, bool),
     capacity: crate::resources::Capacity,
+    /// Until the answer to the Hello has been read, if nobody waited for that.
+    hello: Option<Unopened>,
+    /// Why the connection did not open, for whoever uses it next.
+    refused: Option<anyhow::Error>,
     /// Oldest first. Their replies precede any other.
     pending: std::collections::VecDeque<Deferred>,
     /// Replies read ahead of a later one, with when each began to arrive,
@@ -1166,6 +1186,20 @@ fn spawn_observed_reader(
     bytes: Option<usize>,
     observation: std::sync::Arc<crate::transfer_observations::RemoteSample>,
 ) -> Result<ObservedReader> {
+    spawn_opening_reader(input, replies, bytes, observation, || Ok(()), None)
+}
+
+/// The same for a connection that asks `opened` once its Hello is accepted. If it
+/// is not, this ends the `socket`, as the server may read nothing more that is
+/// being sent to it.
+fn spawn_opening_reader(
+    input: Box<dyn Read + Send>,
+    replies: usize,
+    bytes: Option<usize>,
+    observation: std::sync::Arc<crate::transfer_observations::RemoteSample>,
+    opened: impl FnOnce() -> Result<()> + Send + 'static,
+    socket: Option<DataSocket>,
+) -> Result<ObservedReader> {
     let (tx, rx) = std::sync::mpsc::sync_channel(replies);
     let queued = bytes.map(replies::QueuedBytes::new);
     let reader_queued = queued.clone();
@@ -1185,17 +1219,27 @@ fn spawn_observed_reader(
             };
             let mut r = FrameReader::new(input);
             r.set_limit(MAX_HANDSHAKE_FRAME);
-            let hello = r
+            let mut hello = r
                 .read_budgeted_with_start::<Response>()
                 .map(ReceivedResponse::from_frame);
             // Make the same acceptance check as receive_hello before allowing the
             // background reader to allocate any ordinary data frame. This also
             // covers pooled sessions, whose Hello was sent by another process.
-            let accepted = matches!(&hello, Ok(message)
+            let mut accepted = matches!(&hello, Ok(message)
             if matches!(&message.value, Response::HelloOk { .. }));
+            if accepted {
+                if let Err(error) = opened() {
+                    accepted = false;
+                    hello = Err(std::io::Error::other(format!("{error:#}")));
+                }
+            }
             if !send(hello) || !accepted {
+                if let Some(socket) = socket {
+                    socket.abort();
+                }
                 return;
             }
+            drop(socket);
             r.set_limit(MAX_FRAME);
             loop {
                 let msg = r
@@ -1420,6 +1464,8 @@ impl RemoteConn {
 
     /// Note that `error` ended this connection.
     fn lost(&mut self, error: &anyhow::Error) {
+        // It can end for another reason first, and because this copy gave it up.
+        let is_known = self.dead || self.given_up.is_given_up();
         self.die();
         // Stopping the copy cuts its connections short as well.
         let stop = self.transport_stop.as_ref();
@@ -1427,7 +1473,7 @@ impl RemoteConn {
         let Some(DataSocket::Udp(stream)) = &self.data_socket else {
             return;
         };
-        if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
+        if let Some(udp) = self.udp.as_ref().filter(|_| !stopped && !is_known) {
             if stream.report().counters.packets_received == 0 {
                 // This error would blame a server that speaks another protocol.
                 udp.connection_failed(&anyhow!("a new connection got no answer"));
@@ -1569,6 +1615,9 @@ impl RemoteConn {
     }
 
     fn read_deferred(&mut self, until: Option<u64>, wait: bool) -> Result<bool> {
+        if !self.read_hello(wait)? {
+            return Ok(false);
+        }
         let mut all = true;
         while let Some(deferred) = self.deferred.pending.pop_front() {
             let first = if wait {
@@ -1581,6 +1630,7 @@ impl RemoteConn {
                 break;
             };
             match deferred {
+                Deferred::Hello => bail!("a second Hello"),
                 Deferred::Ok {
                     what,
                     timed,
@@ -1794,6 +1844,8 @@ impl Conn for RemoteConn {
                 Err(error) if self.udp.as_ref().is_some_and(Replaceable::was_ended) => {
                     return Err(error);
                 }
+                // That says nothing about the next connection.
+                Err(error) if self.deferred.hello.is_some() => return Err(error),
                 Err(error) => {
                     // Lost framing cannot be ignored. Let the normal connection
                     // recovery reopen it, without repeating the subscription.
@@ -1845,17 +1897,22 @@ impl Conn for RemoteConn {
         self.deferred.sent += 1;
         // The peer may have to send replies before it reads this request.
         let _sending = self.rx.as_ref().and_then(Replies::sending);
-        // It does not know this connection before the Hello.
-        let news = self.peer.as_ref().and_then(|_| self.given_up.news());
-        if let Some(news) = news {
-            let sent = self.w.write_request(news);
-            sent.map_err(|e| self.io_err(e.into()))?;
-        }
-        if self.peer.is_some() && self.w.has_to_tell_far() {
-            let sent = self.w.write_request(Request::IsFar);
-            sent.map_err(|e| self.io_err(e.into()))?;
-        }
-        self.w.write_request(req).map_err(|e| self.io_err(e.into()))
+        // It does not know this connection before the Hello. And a server that
+        // sends a read stream takes neither.
+        let knows = self.peer.is_some() || self.deferred.hello.is_some();
+        let news = knows.then(|| self.given_up.news()).flatten();
+        let far = (knows && self.w.has_to_tell_far()).then_some(Request::IsFar);
+        let write = || {
+            for notice in news.into_iter().chain(far) {
+                self.w.write_request(notice)?;
+            }
+            self.w.write_request(req)
+        };
+        write().or_else(|error| {
+            // The server may have said why it did not accept this connection.
+            self.read_hello(true)?;
+            Err(self.io_err(error.into()))
+        })
     }
     fn capacity(&self) -> crate::resources::Capacity {
         self.deferred.capacity
@@ -1894,6 +1951,14 @@ impl Conn for RemoteConn {
         // Read the timed reply if it has arrived, without waiting for it,
         // and nothing behind it. A failure is kept for the next reply that
         // is read.
+        match self.read_hello(false) {
+            Ok(true) => {}
+            Ok(false) => return self.deferred.round_trip,
+            Err(error) => {
+                self.deferred.refused = Some(error);
+                return self.deferred.round_trip;
+            }
+        }
         while self.deferred.round_trip.is_none()
             && self.deferred.failed.is_none()
             && self.rx.is_some()
@@ -2007,6 +2072,13 @@ impl Conn for RemoteConn {
         let response = self.receive_response()?;
         let waited = response.started_at.saturating_duration_since(start);
         Ok((response.into_inner(), waited))
+    }
+    fn unopened(&mut self) -> Option<(Unopened, Option<anyhow::Error>)> {
+        let unopened = self.deferred.hello.filter(|_| self.dead)?;
+        Some((unopened, self.deferred.refused.take()))
+    }
+    fn wait_until_open(&mut self) -> Result<()> {
+        self.read_hello(true).map(|_| ())
     }
     fn is_dead(&self) -> bool {
         self.dead
@@ -4939,12 +5011,7 @@ impl RemoteSpec {
     /// speed-filtered in setup_tcp, so we just round-robin and fall through on
     /// the rare transient failure. `None` if TCP does not get through and UDP
     /// does not any more, or is slower than SSH.
-    fn connect_tcp(
-        &self,
-        info: &TcpInfo,
-        compress: bool,
-        role: ConnectionRole,
-    ) -> Result<Option<RemoteConn>> {
+    fn connect_data(&self, info: &TcpInfo, wanted: Wanted) -> Result<Option<RemoteConn>> {
         #[cfg(debug_assertions)]
         if !self.local_process && std::env::var_os("SYQ_TEST_TCP_FAIL_AFTER_ONE_WORKER").is_some() {
             static ATTEMPTS: std::sync::atomic::AtomicUsize =
@@ -4956,15 +5023,14 @@ impl RemoteSpec {
         if let Some(reverse) = &info.reverse {
             let pacing = info.pacing.as_ref();
             return self
-                .connect_reverse_tcp(reverse, pacing, compress, role)
+                .connect_reverse_tcp(reverse, pacing, wanted.compress, wanted.role)
                 .map(Some);
         }
-        if let Some(conn) = self.try_tcp_instead_of_udp(info, compress, &role)? {
+        if let Some(conn) = self.try_tcp_instead_of_udp(info, &wanted)? {
             return Ok(Some(conn));
         }
-        let over_udp = self.try_udp(info, false, compress, &role)?;
+        let over_udp = self.try_udp(info, false, &wanted)?;
         if over_udp.is_some() || info.lacks_tcp() {
-            info.tested.clear();
             return Ok(over_udp);
         }
         let connect = |turn, tested| {
@@ -4979,43 +5045,64 @@ impl RemoteSpec {
                 }
             })
         };
-        let opened = connect(info.turn(), true)?;
+        let turn = wanted.turn.unwrap_or_else(|| info.turn());
+        let is_ready = info.tested.has(&info.addrs[turn]);
+        let opened = (!is_ready).then(|| connect(turn, false)).transpose()?;
         if let Some(udp) = &info.udp {
-            if opened.tested {
+            if is_ready {
                 udp.wait_for_answer();
             }
-            if let Some(conn) = self.try_udp(info, true, compress, &role)? {
-                info.tested.clear();
+            // The tested one stays there until UDP is accepted.
+            if let Some(conn) = self.try_udp(info, true, &wanted)? {
                 return Ok(Some(conn));
             }
-            udp.explain(&opened.stream, &role);
         }
-        if opened.tested {
+        let opened = opened.map_or_else(|| connect(turn, true), Ok)?;
+        if let Some(udp) = &info.udp {
+            udp.explain(&opened.stream, &wanted.role);
+        }
+        let (turn, tested) = (opened.turn, opened.tested);
+        match self.open_tcp(info, opened, None, wanted.clone()) {
             // The server may have given that one up, or something on the way has
             // forgotten it.
-            let opening = udp::end_unless_dropped(&opened.stream, udp::HELLO_WAIT)?;
-            let conn = self.open_tcp(info, opened.stream, None, compress, role.clone());
-            match conn.and_then(|conn| opening.has_opened().map(|()| conn)) {
-                Err(error) if !udp::fails_either_way(info, &error) => {}
-                conn => return conn.map(Some),
+            Err(error) if tested && !udp::fails_either_way(info, &error) => {
+                self.open_tcp(info, connect(turn, false)?, None, wanted)
             }
-            let stream = connect(opened.turn, false)?.stream;
-            return self.open_tcp(info, stream, None, compress, role).map(Some);
+            opened => opened,
         }
-        self.open_tcp(info, opened.stream, None, compress, role)
-            .map(Some)
+        .map(Some)
     }
 
-    /// Open a data connection over `stream`, in place of one over `udp` if that
-    /// is given.
+    #[cfg(test)]
+    fn connect_tcp(
+        &self,
+        info: &TcpInfo,
+        compress: bool,
+        role: ConnectionRole,
+    ) -> Result<Option<RemoteConn>> {
+        let wanted = Wanted {
+            compress,
+            role,
+            unanswered: false,
+            turn: None,
+        };
+        self.connect_data(info, wanted)
+    }
+
+    /// Open a data connection over what is `opened`, in place of one over `udp` if
+    /// that is given.
     fn open_tcp(
         &self,
         info: &TcpInfo,
-        stream: TcpStream,
+        opened: tested::Opened,
         udp: Option<std::sync::Arc<UdpRoute>>,
-        compress: bool,
-        role: ConnectionRole,
+        wanted: Wanted,
     ) -> Result<RemoteConn> {
+        let tested::Opened {
+            stream,
+            tested,
+            turn,
+        } = opened;
         let addr_s = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -5024,6 +5111,16 @@ impl RemoteSpec {
             crate::output::diagnostic!("syq: {}: data connection via tcp {addr_s}", self.label());
         }
         set_up_data_connection(&stream)?;
+        let limit = if tested || udp.is_some() {
+            // Something on the way can have forgotten one that was idle, or may let
+            // it open and no more. The copy can go on without it.
+            Some(udp::HELLO_WAIT)
+        } else {
+            // A worker that begins to use it takes work that others could do.
+            wanted.unanswered.then_some(UNANSWERED_FOR)
+        };
+        let opening = limit.map(|time| udp::end_unless_dropped(&stream, time));
+        let opening = opening.transpose()?;
         let conn_id = next_tcp_connection_id(&TCP_CONN_ID)?;
         (&stream).write_all(&conn_id.to_be_bytes())?;
         let ciphers = match &info.key {
@@ -5038,6 +5135,8 @@ impl RemoteSpec {
             data_socket: Some(stream.try_clone()?.into()),
             udp,
             token: info.token.clone(),
+            unanswered: (wanted.unanswered).then_some(Unopened::Tcp { turn, tested }),
+            opened: Box::new(|| opening.map_or(Ok(()), udp::Opening::has_opened)),
             ..Transport::new(
                 stream.try_clone()?,
                 stream,
@@ -5045,7 +5144,7 @@ impl RemoteSpec {
                 info.pacing.clone(),
             )
         };
-        self.open(transport, compress, role, |conn| conn)
+        self.open(transport, wanted.compress, wanted.role, |conn| conn)
     }
 }
 
@@ -5075,6 +5174,11 @@ struct Transport<R, W> {
     admission: Vec<u8>,
     /// The data listener's token, which the Hello carries.
     token: Vec<u8>,
+    /// Called once the Hello is accepted, however long that takes to be noticed.
+    /// This can still fail.
+    opened: Box<dyn FnOnce() -> Result<()> + Send>,
+    /// Do not wait for that.
+    unanswered: Option<Unopened>,
 }
 
 impl<R, W> Transport<R, W> {
@@ -5096,14 +5200,16 @@ impl<R, W> Transport<R, W> {
             carried: Default::default(),
             admission: Vec::new(),
             token: Vec::new(),
+            opened: Box::new(|| Ok(())),
+            unanswered: None,
         }
     }
 }
 
 impl RemoteSpec {
-    /// A connection over `transport`, once its Hello is answered. `finish`
-    /// sees the handshake's result while the handshake is still exempt from
-    /// pacing.
+    /// A connection over `transport`, once its Hello is answered, or sent if it
+    /// is to be used `unanswered`. `finish` sees the handshake's result while the
+    /// handshake is still exempt from pacing.
     fn open<R, W>(
         &self,
         mut transport: Transport<R, W>,
@@ -5166,8 +5272,14 @@ impl RemoteSpec {
                 ConnectionRole::Control => self.given_up.control_input(input),
                 _ => input,
             };
-            let reader =
-                spawn_observed_reader(input, replies, reply_bytes(&role), observation.clone())?;
+            let reader = spawn_opening_reader(
+                input,
+                replies,
+                reply_bytes(&role),
+                observation.clone(),
+                transport.opened,
+                transport.data_socket.clone(),
+            )?;
             anyhow::Ok((output, reader))
         })();
         let (output, (rx, reader, batch_receipts)) = match started {
@@ -5210,7 +5322,11 @@ impl RemoteSpec {
             own_ssh: transport.own_ssh,
             detached: false,
         };
-        let conn = finish(hello(conn, compress, transport.token, role))?;
+        let conn = if let Some(unopened) = transport.unanswered {
+            begin(conn, compress, transport.token, role, unopened)?
+        } else {
+            finish(hello(conn, compress, transport.token, role))?
+        };
         // Authenticate within the fixed handshake deadline even at tiny caps.
         handshake.store(false, std::sync::atomic::Ordering::Release);
         self.record_peer(&conn);
@@ -6038,69 +6154,78 @@ fn hello(
 }
 
 fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
-    match conn.recv() {
-        Ok(Response::HelloOk {
-            descriptors,
-            platform,
-            supports_confined_socket_nodes,
-            ssh_worker_ticket,
-            number,
-        }) => {
-            conn.given_up.set_number(number);
-            conn.peer = Some(PeerInfo {
+    let answer = conn.recv();
+    conn.take_hello(answer, worker)?;
+    Ok(conn)
+}
+
+impl RemoteConn {
+    /// The `answer` to the Hello.
+    fn take_hello(&mut self, answer: Result<Response>, worker: bool) -> Result<()> {
+        match answer {
+            Ok(Response::HelloOk {
                 descriptors,
                 platform,
                 supports_confined_socket_nodes,
                 ssh_worker_ticket,
-            });
+                number,
+            }) => {
+                self.given_up.set_number(number);
+                self.peer = Some(PeerInfo {
+                    descriptors,
+                    platform,
+                    supports_confined_socket_nodes,
+                    ssh_worker_ticket,
+                });
+            }
+            // The worker did not find the helper that the control connection
+            // started. If that is open, the login may have reached another of
+            // several machines with this name, and the next one may not.
+            Ok(Response::EndpointError(error))
+                if worker && error.io_kind == Some(WireIoKind::NotFound) =>
+            {
+                let error = endpoint_error(error);
+                return Err(if self.given_up.control_is_open() {
+                    error.context(self.label.clone())
+                } else {
+                    error.context(WorkerInitializationError(format!(
+                        "{}: the connection that this copy started with has ended",
+                        self.label
+                    )))
+                });
+            }
+            Ok(Response::Err(error)) => {
+                let message = format!("{}: {error}", self.label);
+                return Err(if worker {
+                    WorkerInitializationError(message).into()
+                } else {
+                    anyhow!(message)
+                });
+            }
+            Ok(other) => {
+                let message = format!(
+                    "{}: unexpected handshake response {other:?}; remote syq may be a different version",
+                    self.label
+                );
+                return Err(if worker {
+                    WorkerInitializationError(message).into()
+                } else {
+                    ConnectFailure::UnexpectedHandshake.error(message)
+                });
+            }
+            Err(e)
+                if e.is::<crate::restricted::CopyRefused>()
+                    || crate::restricted::is_other_build(&e) =>
+            {
+                return Err(e)
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("could not start the remote syq on {}", self.label));
+            }
         }
-        // The worker did not find the helper that the control connection
-        // started. If that is open, the login may have reached another of
-        // several machines with this name, and the next one may not.
-        Ok(Response::EndpointError(error))
-            if worker && error.io_kind == Some(WireIoKind::NotFound) =>
-        {
-            let error = endpoint_error(error);
-            return Err(if conn.given_up.control_is_open() {
-                error.context(conn.label.clone())
-            } else {
-                error.context(WorkerInitializationError(format!(
-                    "{}: the connection that this copy started with has ended",
-                    conn.label
-                )))
-            });
-        }
-        Ok(Response::Err(error)) => {
-            let message = format!("{}: {error}", conn.label);
-            return Err(if worker {
-                WorkerInitializationError(message).into()
-            } else {
-                anyhow!(message)
-            });
-        }
-        Ok(other) => {
-            let message = format!(
-                "{}: unexpected handshake response {other:?}; remote syq may be a different version",
-                conn.label
-            );
-            return Err(if worker {
-                WorkerInitializationError(message).into()
-            } else {
-                ConnectFailure::UnexpectedHandshake.error(message)
-            });
-        }
-        Err(e)
-            if e.is::<crate::restricted::CopyRefused>()
-                || crate::restricted::is_other_build(&e) =>
-        {
-            return Err(e)
-        }
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("could not start the remote syq on {}", conn.label));
-        }
+        Ok(())
     }
-    Ok(conn)
 }
 
 /// Makes logins that hold nothing of the copy that they are for.
@@ -6404,6 +6529,22 @@ impl Endpoint {
         first_worker: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<Box<dyn Conn>> {
+        let wanted = Wanted {
+            compress,
+            role,
+            unanswered: false,
+            turn: None,
+        };
+        self.connect_wanted(wanted, first_worker, setups)
+    }
+
+    fn connect_wanted(
+        &self,
+        wanted: Wanted,
+        first_worker: bool,
+        setups: Option<&std::sync::Arc<WorkerSetups>>,
+    ) -> Result<Box<dyn Conn>> {
+        let Wanted { compress, role, .. } = wanted.clone();
         match self {
             Endpoint::Local { descriptor_session } => {
                 // run_transfer substitutes an isolated receiver for every
@@ -6448,7 +6589,11 @@ impl Endpoint {
                     if let Some(conn) = trial {
                         return Ok(Box::new(conn));
                     }
-                    match spec.connect_tcp(&info, compress, role.clone()) {
+                    let wanted = Wanted {
+                        unanswered: wanted.unanswered && may_be_unanswered(&info),
+                        ..wanted
+                    };
+                    match spec.connect_data(&info, wanted) {
                         Ok(Some(c)) => return Ok(Box::new(c)),
                         Ok(None) => {
                             if let Some(info) = spec.tcp.lock().unwrap().as_mut() {
@@ -6456,45 +6601,7 @@ impl Endpoint {
                             }
                             info.udp.iter().for_each(|udp| udp.explain_ssh());
                         }
-                        Err(e)
-                            if is_tcp_congestion_error(&e)
-                                || is_worker_initialization_error(&e)
-                                || crate::resources::exhausted(&e) =>
-                        {
-                            return Err(e);
-                        }
-                        // The copy ended; this is no reason to stop using TCP.
-                        Err(_) if setups.is_some_and(|setups| setups.cancelled()) => {
-                            return Err(SetupCancelled.into());
-                        }
-                        Err(e) => {
-                            #[cfg(debug_assertions)]
-                            if std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_some() {
-                                return Err(e).context("TCP data transport required by test");
-                            }
-                            let mut g = spec.tcp.lock().unwrap();
-                            let mut warning = None;
-                            if let Some(i) = g.as_mut() {
-                                if !i.failed {
-                                    i.failed = true;
-                                    i.failure = Some(format!("{e:#}"));
-                                    if !spec.quiet || crate::output::debug() {
-                                        let congestion_note = tcp_congestion_fallback_note(
-                                            info.congestion_control.as_deref(),
-                                        );
-                                        warning = Some(format!(
-                                            "syq: {}: data over ssh (TCP port {} stopped answering: {e:#}{congestion_note})",
-                                            spec.label(),
-                                            info.port
-                                        ));
-                                    }
-                                }
-                            }
-                            drop(g);
-                            if let Some(warning) = warning {
-                                crate::output::diagnostic!("{warning}");
-                            }
-                        }
+                        Err(error) => spec.tcp_failed(&info, error, setups)?,
                     }
                 }
                 Ok(Box::new(spec.connect_with_role(
