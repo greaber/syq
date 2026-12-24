@@ -1146,7 +1146,9 @@ impl Worker {
     }
 
     fn inspects_destination(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
-        job.compare_per_file || existing.is_some_and(|existing| self.keeps_unread(job, existing))
+        job.compare_per_file
+            || job.comparison == RangeComparison::Moved
+            || existing.is_some_and(|existing| self.keeps_unread(job, existing))
     }
 
     /// Whether `job` is a hardlink representative that the planner found the
@@ -2288,6 +2290,8 @@ impl Worker {
         enum Plan {
             /// A peer can take this known difference before staging starts.
             RequeueDifference,
+            /// A search found little: compare it in a group again.
+            Regroup,
             RequeueForRanges,
             /// These ranges are sent, and then the staged or in-place file
             /// still needs `Finalize`.
@@ -2309,10 +2313,11 @@ impl Worker {
         let size = job.entry.size;
         let opts = self.opts.clone();
         let mut upload_piece = None;
-        // The first range is searched for elsewhere in the old file.
-        let mut searched = false;
+        // A search looks for the first range elsewhere in the old file, or has.
+        let mut searched = None;
 
         let planned: Result<Plan> = (|| {
+            self.end_lost_searches(idx, &job)?;
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
                 anyhow::ensure!(
                     self.opts.if_exists != Some(crate::cli::IfExists::Error),
@@ -2337,9 +2342,11 @@ impl Worker {
                 return Ok(Plan::Matched(outcome));
             }
 
-            if job.comparison == RangeComparison::Moved && self.goes_on_searching() {
-                searched = true;
-                self.stage_comparison(idx, &job, true)?;
+            if job.comparison == RangeComparison::Moved {
+                if !self.search_small(idx, &job)? {
+                    return Ok(Plan::Regroup);
+                }
+                searched = Some(crate::sched::RangeSplit::SEEDED);
                 return Ok(Plan::Send(vec![(0, size)]));
             }
 
@@ -2563,8 +2570,9 @@ impl Worker {
             }
             if let Some(existing) = final_entry.filter(|_| !prepared.has_candidates) {
                 if let Some(from) = self.finds_moved(&job, existing)? {
-                    searched = true;
+                    searched = Some(crate::sched::RangeSplit::SEARCHED);
                     self.stage_comparison(idx, &job, true)?;
+                    self.moves.begin(idx);
                     let mut ranges = vec![(from, size)];
                     ranges.extend((from > 0).then_some((0, from)));
                     return Ok(Plan::Send(ranges));
@@ -2682,6 +2690,13 @@ impl Worker {
                 self.sched.requeue_probed(idx);
                 return Ok(());
             }
+            Plan::Regroup => {
+                let mut jobs = self.sched.jobs.lock().unwrap();
+                jobs[idx].comparison = RangeComparison::SearchedInVain;
+                drop(jobs);
+                self.sched.requeue_probed(idx);
+                return Ok(());
+            }
             Plan::Send(ranges) => (ranges, None),
             Plan::Matched(outcome) => (Vec::new(), Some(outcome)),
             Plan::Linked => {
@@ -2705,13 +2720,9 @@ impl Worker {
         }
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
         let empty_guard = ranges.is_empty().then(|| self.sched.begin_publication(idx));
-        let split = searched.then(|| {
-            self.moves.begin(idx);
-            crate::sched::RangeSplit::SEARCHED
-        });
         match self
             .sched
-            .start_ranges_with(idx, ranges, upload_piece, split)
+            .start_ranges_with(idx, ranges, upload_piece, searched)
         {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
@@ -3171,7 +3182,12 @@ impl Worker {
         })
     }
 
-    fn stage_comparison(&mut self, idx: usize, job: &WorkerJob, allow_final: bool) -> Result<()> {
+    pub(super) fn stage_comparison(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+        allow_final: bool,
+    ) -> Result<()> {
         self.receiver_holds(idx);
         let compare_final = match change_ok(
             self.dst.call(Request::StageBasis {

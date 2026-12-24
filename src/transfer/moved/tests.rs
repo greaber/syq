@@ -20,7 +20,7 @@ fn a_fast_network_nearby_is_not_worth_searching_for() {
 }
 
 fn search(from: u64, size: u64, old_size: u64) -> Search {
-    Search::new(from, size, old_size, LEAST_CHUNK, size <= 32 * MIB)
+    Search::new(from, size, old_size, LEAST_CHUNK)
 }
 
 /// Contents of a window that all come from elsewhere.

@@ -285,9 +285,11 @@ pub enum RangeComparison {
     Off,
     Staged,
     Final,
-    /// The grouped comparison found that the contents seem to have moved
+    /// A grouped comparison found that the contents seem to have moved
     /// (`transfer::moved`). Nothing is staged yet.
     Moved,
+    /// A search then found little. The file is compared in a group again.
+    SearchedInVain,
 }
 
 impl RangeComparison {

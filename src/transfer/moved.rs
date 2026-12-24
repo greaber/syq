@@ -18,6 +18,9 @@
 //! When enough is queued, the worker leaves the search and does such work
 //! itself. The next worker without any goes on with it. Neither end keeps
 //! anything between requests, so a search can move to another connection.
+//!
+//! A file that was compared in a group is searched at once, before anything is
+//! staged for it. If little is found, it goes back into a group.
 
 use super::*;
 use crate::chunks::{self, Part, Piece, Sizes, SEGMENT};
@@ -60,8 +63,11 @@ const SLOW_LINK_MBPS: u32 = 2500;
 pub(super) struct Moves {
     /// Files in a row in which little was found.
     poor: AtomicU32,
-    /// Numbers searches, and each connection that goes on with one.
+    /// Numbers the requests to fill a staged file.
     numbers: AtomicU32,
+    /// Files with such requests that may still be carried out, though the
+    /// connection was lost.
+    lost: Mutex<HashSet<usize>>,
     /// Those that wait in the queue, by file.
     left: Mutex<HashMap<usize, Search>>,
     /// Files searched since they were last published.
@@ -80,6 +86,15 @@ impl Moves {
     /// `searched`, before the file is published or copied again.
     pub fn end(&self, idx: usize) -> bool {
         self.searched.lock().unwrap().remove(&idx)
+    }
+
+    /// A file was searched, and it was worth it or not.
+    fn note(&self, worthwhile: bool) {
+        if worthwhile {
+            self.poor.store(0, Relaxed);
+        } else {
+            self.poor.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -106,15 +121,9 @@ type Span = (u64, u64);
 
 /// What a search knows, whichever worker goes on with it.
 struct Search {
-    number: u32,
-    /// Requests of an earlier number may still be carried out.
-    lost: bool,
     old_size: u64,
     sizes: Sizes,
     least: u32,
-    /// The file is small enough to be searched at once, and compared in the
-    /// smallest blocks whatever is found.
-    small: bool,
     begin: u64,
     backward: bool,
     /// Windows that may still bring little before this direction is given up.
@@ -130,14 +139,11 @@ struct Search {
 }
 
 impl Search {
-    fn new(from: u64, size: u64, old_size: u64, least: u32, small: bool) -> Self {
+    fn new(from: u64, size: u64, old_size: u64, least: u32) -> Self {
         Self {
-            number: 0,
-            lost: false,
             old_size,
             sizes: Sizes::for_file(size, least),
             least,
-            small,
             begin: from,
             backward: true,
             credit: 1,
@@ -155,7 +161,7 @@ impl Search {
         if self.credit == 0 || start >= end {
             return None;
         }
-        let len = if self.small || end - start <= FIRST_WINDOW {
+        let len = if end - start <= FIRST_WINDOW {
             end - start
         } else if self.credit == 1 {
             FIRST_WINDOW
@@ -199,12 +205,12 @@ impl Search {
                 self.near = longest.from + if self.backward { 0 } else { longest.len };
             }
         }
-        self.small || found * USEFUL >= end - start
+        found * USEFUL >= end - start
     }
 
     /// Begin again at the front, where nothing has moved yet.
     fn turn(&mut self) -> bool {
-        let turns = self.credit == 0 && self.backward && !self.small;
+        let turns = self.credit == 0 && self.backward;
         if turns {
             (self.backward, self.credit) = (false, 1);
             (self.shift, self.near) = (0, self.begin.min(self.old_size));
@@ -238,6 +244,19 @@ struct Flow {
     cancelled: bool,
 }
 
+/// How much was found, which `SYQ_DEBUG` shows.
+fn report((start, end): Span, pieces: &[Piece]) -> u64 {
+    let found = pieces.iter().map(|piece| piece.len).sum();
+    if crate::output::debug() {
+        crate::output::emit_diagnostic(format_args!(
+            "found {found} of {} bytes at {start} in {} pieces",
+            end - start,
+            pieces.len(),
+        ));
+    }
+    found
+}
+
 fn malformed(what: &'static str) -> anyhow::Error {
     anyhow::Error::new(RangeReplyMismatch).context(what)
 }
@@ -265,6 +284,7 @@ impl Worker {
             && !self.opts.has_expected_for(job)
             && !job.inplace
             && !job.compared
+            && job.comparison != RangeComparison::SearchedInVain
             && job.attempt == 0
             && matches!(job.target_condition, TargetCondition::Any)
             // With the same size, it was more likely changed in place.
@@ -337,6 +357,83 @@ impl Worker {
         }))
     }
 
+    fn search(&self, job: &WorkerJob, from: u64) -> Result<Search> {
+        let old = job.dst_entry.as_deref().context("no file to search")?;
+        // A source on another machine sees which of its chunks are here. It
+        // learns nothing about smaller parts of a file than a block comparison
+        // would tell it.
+        let least = if self.opts.src_remote {
+            UNIT as u32
+        } else {
+            LEAST_CHUNK
+        };
+        Ok(Search::new(from, job.entry.size, old.size(), least))
+    }
+
+    /// Before a file is compared, see to it that nothing is written any more
+    /// that a search asked for on a connection that was lost.
+    pub(super) fn end_lost_searches(&mut self, idx: usize, job: &WorkerJob) -> Result<()> {
+        if self.moves.lost.lock().unwrap().contains(&idx) {
+            let nothing = self.seed(job, (0, 0), Vec::new());
+            if !matches!(self.dst.call(nothing)?, Response::Ok) {
+                bail!("could not go on with a file after a connection was lost");
+            }
+            self.moves.lost.lock().unwrap().remove(&idx);
+        }
+        Ok(())
+    }
+
+    /// Search a file that was compared in a group all at once. If that is worth
+    /// it, stage the file with what was found, to be compared as it is.
+    pub(super) fn search_small(&mut self, idx: usize, job: &WorkerJob) -> Result<bool> {
+        if !self.goes_on_searching() {
+            return Ok(false);
+        }
+        let search = self.search(job, 0)?;
+        let window = (0, job.entry.size);
+        let old = search.segments(window);
+        let old = (
+            old.start * SEGMENT,
+            (old.end * SEGMENT).min(search.old_size),
+        );
+        let list = |(from, to): Span, old, path, source| Request::ListChunks {
+            path,
+            source,
+            attempt: job.attempt,
+            old,
+            from,
+            to,
+            sizes: search.sizes,
+        };
+        self.dst.send(list(old, true, job.dst(), None))?;
+        self.src
+            .send(list(window, false, job.src(), self.source_reference(job)))?;
+        let (new, old) = (self.src.recv()?, self.dst.recv()?);
+        let (Response::Chunks(new), Response::Chunks(old)) = (new, old) else {
+            // The usual comparison finds out why, and reports it.
+            return Ok(false);
+        };
+        let pieces = chunks::find(old.iter(), &new, window, search.least);
+        let found = report(window, &pieces);
+        let worthwhile = found * WORTHWHILE >= job.entry.size;
+        self.moves.note(worthwhile);
+        if !worthwhile {
+            return Ok(false);
+        }
+        self.moves.begin(idx);
+        self.stage_comparison(idx, job, true)?;
+        // What is asked for below needs the stage's kind.
+        let job = self.job(idx);
+        let filled = self.dst.call(self.seed(&job, window, pieces));
+        if self.dst.is_dead() {
+            self.moves.lost.lock().unwrap().insert(idx);
+            // It goes on with the stage, not in a group.
+            self.sched.jobs.lock().unwrap()[idx].compare_per_file = true;
+        }
+        // Whatever this did, it is compared.
+        filled.map(|_| true)
+    }
+
     pub(super) fn transfer_searching_range(
         &mut self,
         job: &WorkerJob,
@@ -347,23 +444,10 @@ impl Worker {
             (range.idx, (range.pos, range.end))
         };
         let earlier = self.moves.left.lock().unwrap().remove(&idx);
-        let mut search = match (earlier, job.dst_entry.as_deref()) {
-            (Some(search), _) => search,
-            (None, Some(old)) => {
-                // A source on another machine sees which of its chunks are
-                // here. It learns nothing about smaller parts of a file than a
-                // block comparison would tell it.
-                let least = if self.opts.src_remote {
-                    UNIT as u32
-                } else {
-                    LEAST_CHUNK
-                };
-                let small = job.entry.size <= self.compare_group_limits().0;
-                Search::new(left.0, job.entry.size, old.size(), least, small)
-            }
-            (None, None) => bail!("nothing to search for moved contents"),
+        let mut search = match earlier {
+            Some(search) => search,
+            None => self.search(job, left.0)?,
         };
-        search.number = self.moves.numbers.fetch_add(1, Relaxed) + 1;
         let mut flow = Flow {
             left,
             windows: VecDeque::new(),
@@ -371,7 +455,9 @@ impl Worker {
             refused: false,
             cancelled: false,
         };
-        let mut result = self.search_windows(job, handle, idx, &mut search, &mut flow);
+        let mut result = self
+            .end_lost_searches(idx, job)
+            .and_then(|()| self.search_windows(job, handle, idx, &mut search, &mut flow));
         // Read every reply that is still to come. Each is given up before it is
         // waited for, so this ends whatever the connection says.
         while !flow.awaited.is_empty() && !self.dst.is_dead() {
@@ -381,7 +467,7 @@ impl Worker {
             result = result.and(self.take_source(&mut flow));
         }
         if self.transport_dead() {
-            search.lost = true;
+            self.moves.lost.lock().unwrap().insert(idx);
             search.old.retain(|_, part| part.is_some());
             self.moves.left.lock().unwrap().insert(idx, search);
             return result.and_then(|()| bail!("a connection was lost while searching"));
@@ -399,12 +485,8 @@ impl Worker {
             self.moves.left.lock().unwrap().insert(idx, search);
         } else {
             handle.lock().unwrap().split = None;
-            let poor = search.found * WORTHWHILE < search.searched;
-            if poor {
-                self.moves.poor.fetch_add(1, Relaxed);
-            } else {
-                self.moves.poor.store(0, Relaxed);
-            }
+            self.moves
+                .note(search.found * WORTHWHILE >= search.searched);
         }
         self.sched.release_rest(handle);
         Ok(())
@@ -418,14 +500,6 @@ impl Worker {
         search: &mut Search,
         flow: &mut Flow,
     ) -> Result<()> {
-        if search.lost {
-            // Once this is answered, nothing asked for before is still written.
-            let nothing = self.seed(job, search.number, (0, 0), Vec::new());
-            if !matches!(self.dst.call(nothing)?, Response::Ok) {
-                bail!("could not go on with a file after a connection was lost");
-            }
-            search.lost = false;
-        }
         loop {
             flow.cancelled = matches!(
                 self.sched.range_work(idx, None),
@@ -577,24 +651,15 @@ impl Worker {
             window.span,
             search.least,
         );
+        report(window.span, &pieces);
         let useful = search.judge(window.span, &pieces);
-        if crate::output::debug() {
-            crate::output::emit_diagnostic(format_args!(
-                "found {} of {} bytes at {} in {} pieces",
-                pieces.iter().map(|piece| piece.len).sum::<u64>(),
-                window.span.1 - window.span.0,
-                window.span.0,
-                pieces.len(),
-            ));
-        }
         // What the next windows need is near this.
         let near = segments.start.saturating_sub(WINDOW / SEGMENT)..segments.end + WINDOW / SEGMENT;
         search
             .old
             .retain(|segment, part| near.contains(segment) || part.is_none());
         if useful {
-            let request = self.seed(job, search.number, window.span, pieces);
-            self.dst.send(request)?;
+            self.dst.send(self.seed(job, window.span, pieces))?;
             flow.awaited.push_back(Awaited::Seeded(window.span));
         } else {
             // In order, so that the range stays in one piece.
@@ -615,12 +680,12 @@ impl Worker {
         Ok(())
     }
 
-    fn seed(&self, job: &WorkerJob, search: u32, window: Span, pieces: Vec<Piece>) -> Request {
+    fn seed(&self, job: &WorkerJob, window: Span, pieces: Vec<Piece>) -> Request {
         Request::SeedMoved {
             path: job.dst(),
             copy_id: self.copy_id(),
             attempt: job.attempt,
-            search,
+            search: self.moves.numbers.fetch_add(1, Relaxed) + 1,
             window,
             // Otherwise the staged file began as a clone.
             fill: job.comparison == RangeComparison::Final,

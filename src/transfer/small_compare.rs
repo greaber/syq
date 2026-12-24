@@ -592,10 +592,7 @@ impl Worker {
                     self.sched.requeue(i);
                 }
                 Some(Compared::Moved) => {
-                    let mut jobs = self.sched.jobs.lock().unwrap();
-                    jobs[i].compare_per_file = true;
-                    jobs[i].comparison = RangeComparison::Moved;
-                    drop(jobs);
+                    self.sched.jobs.lock().unwrap()[i].comparison = RangeComparison::Moved;
                     self.sched.requeue(i);
                 }
                 Some(Compared::ComparePerFile) => {
