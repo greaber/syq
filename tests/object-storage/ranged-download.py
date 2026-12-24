@@ -78,6 +78,14 @@ class Source(BaseHTTPRequestHandler):
                 again = asked and number > 2
                 if name == 'unrenewed' and again:
                     return self.send(403)
+                if name == 'renewed' and again:
+                    # It is busy when it is asked for a new link at first.
+                    with self.server.lock:
+                        until = self.server.began.setdefault(name, time.monotonic() + 1)
+                        busy = time.monotonic() < until
+                        self.server.refused += busy
+                    if busy:
+                        return self.send(503, {'Retry-After': '1'})
                 path = '/misled/other' if name == 'misled' and again else f'/{name}/file'
                 return self.send(302, {'Location': f'{path}?sv=1&sp=r&se={count}&sig={number}'})
             if count > int(self.path.partition('se=')[2].partition('&')[0]) + 10:
@@ -225,7 +233,10 @@ def download(binary, directory, server, name, error=None):
 def check(binary, directory, server):
     names = ['plain', 'dated', 'limited', 'ignores', 'shifted', 'unlabelled', 'moved', 'queried', 'overlong',
              'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled',
-             'weak', 'unversioned', 'fresh', 'unannounced', 'renewed', 'misled', 'unrenewed']
+             'weak', 'unversioned', 'fresh', 'unannounced']
+    # Only a debug build asks for a new link again within ten seconds.
+    renewals = ['renewed', 'misled', 'unrenewed'] if 'debug' in Path(binary).parts else []
+    names += renewals
     with ThreadPoolExecutor(len(names) + 3) as pool:
         regrown = pool.submit(download, binary, directory, server, 'regrown', 'length differs')
         conflicting = pool.submit(download, binary, directory, server, 'conflicting', 'length differs')
@@ -252,20 +263,21 @@ def check(binary, directory, server):
     assert len(results['broken'][1]) >= (SIZE - 5 * MIB) // (MIB // 4)
     # The first response goes on after its address has expired.
     assert sum(path == '/expiring' for path, _, _ in results['expiring'][0]) == 1, results['expiring']
-    for name in ('renewed', 'misled', 'unrenewed', 'expiring'):
+    for name in ('expiring', *renewals):
         whole, ranged, took = results[name]
         # Never all of it anew, but for the redirect.
         assert len(whole) == 2, (name, whole)
         asked = [path for path, _, _ in ranged if path == f'/{name}']
         links = {path for path, _, _ in ranged if path != f'/{name}'}
-        if name == 'expiring' or 'release' in Path(binary).parts:
-            # Links that are refused in the first seconds have not expired.
-            assert not asked or took > 9, (name, took, asked)
+        if name == 'expiring':
+            # Its links are never to the same place. So it is not asked again soon.
+            assert len(asked) <= 1 or took > 9, (took, asked)
             continue
         assert asked, (name, links)
         if name == 'renewed':
             # The first response broke, too. One connection asks for a new link for all.
-            assert len(links) >= 2 and len(asked) <= len(ranged) / 10 + 1, (len(links), len(asked), len(ranged))
+            assert len(links) >= 2 and len(asked) <= len(ranged) / 10 + 2, (len(links), len(asked), len(ranged))
+            assert server.refused <= 2, server.refused
         elif name == 'misled':
             # There is another file, though with the same ETag and size.
             assert any(path.startswith('/misled/other') for path in links), links
@@ -309,7 +321,7 @@ if __name__ == '__main__':
     # A connection that is turned away tries again only after seconds.
     ThreadingHTTPServer.request_queue_size = 512
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Source) as server:
-        server.seen, server.active, server.began = {}, {}, {}
+        server.seen, server.active, server.began, server.refused = {}, {}, {}, 0
         server.lock, server.release = Condition(), Event()
         server.daemon_threads = True
         thread = Thread(target=server.serve_forever)

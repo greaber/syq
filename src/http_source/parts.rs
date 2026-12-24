@@ -115,8 +115,8 @@ const STALLED: Duration = Duration::from_millis(200);
 /// The header that tells versions of the file apart, and what it says.
 pub(super) type Version = (HeaderName, HeaderValue);
 
-/// A link that is refused sooner than this has not expired. The server may not
-/// allow more connections, or no ranges.
+/// How long to go on with an answer to where the file is. A link that is refused
+/// sooner has not expired. The server may not allow more connections, or ranges.
 fn lasting() -> Duration {
     // Tests do not wait that long.
     #[cfg(debug_assertions)]
@@ -126,14 +126,21 @@ fn lasting() -> Duration {
     Duration::from_secs(10)
 }
 
+/// Where to ask for ranges.
+struct Link {
+    /// It leads to the place that the first response came from.
+    to: Url,
+    /// When the URL was last asked for a new one, and whether it had an answer.
+    asked: Option<(Instant, bool)>,
+}
+
 /// What every range has to belong to.
 pub(super) struct Source {
     agent: ureq::Agent,
     /// What was asked for, and where the first response came from.
     url: Url,
     place: Url,
-    /// Where to ask now, which can be a newer link to that place, and since when.
-    link: Mutex<(Url, Instant)>,
+    link: Mutex<Link>,
     version: Version,
     size: u64,
     /// How long the first connection took to be answered.
@@ -168,7 +175,10 @@ impl Source {
             agent: agent.clone(),
             url,
             place: place.clone(),
-            link: Mutex::new((place.clone(), Instant::now())),
+            link: Mutex::new(Link {
+                to: place.clone(),
+                asked: None,
+            }),
             version,
             size,
             setup,
@@ -184,35 +194,38 @@ impl Source {
 
     /// Ask for `range`, and return its body and where that ends.
     fn open(&self, range: &Range<u64>) -> Result<(ureq::Body, u64)> {
-        let (link, _) = lock(&self.link).clone();
+        let began = Instant::now();
+        let link = lock(&self.link).to.clone();
         let refused = match self.ask(&link, range) {
             Err(error) if self.url != self.place && expired(&error) => error,
             result => return result.map(|(body, end, _)| (body, end)),
         };
         // One asks for a new link. The others wait for it: theirs expired, too.
         let mut current = lock(&self.link);
-        if current.0 != link {
-            let (link, _) = current.clone();
+        if current.to != link {
+            let link = current.to.clone();
             drop(current);
             return self.ask(&link, range).map(|(body, end, _)| (body, end));
         }
-        if current.1.elapsed() < lasting() {
+        // Another one may have asked just now, for this one as well.
+        let known = |(asked, answered): (Instant, bool)| {
+            asked >= began || answered && asked.elapsed() < lasting()
+        };
+        if current.asked.is_some_and(known) {
             return Err(refused);
         }
-        match self.ask(&self.url, range) {
+        let renewed = self.ask(&self.url, range);
+        let refusal = renewed.as_ref().err().map(|error| error.downcast_ref());
+        let answered = !matches!(refusal, Some(None | Some(Refusal::Busy(..))));
+        current.asked = Some((Instant::now(), answered));
+        match renewed {
             Ok((body, end, link)) => {
-                *current = (link, Instant::now());
+                current.to = link;
                 Ok((body, end))
             }
-            Err(error) => {
-                if matches!(error.downcast_ref(), None | Some(Refusal::Busy(..))) {
-                    // It can be asked again soon.
-                    return Err(error);
-                }
-                // It leads elsewhere now, or to another version.
-                current.1 = Instant::now();
-                Err(refused)
-            }
+            // It leads elsewhere now, or to another version.
+            Err(_) if answered => Err(refused),
+            Err(error) => Err(error),
         }
     }
 
@@ -226,6 +239,10 @@ impl Source {
         let mut from = url.clone();
         let (response, _) = request(&self.agent, &mut from, false, &headers)?;
         let end = self.accept(&from, response.status(), response.headers(), range)?;
+        // Only the URL may lead to another link.
+        if from != *url && *url != self.url {
+            return Err(Refusal::Unfit("from another address").into());
+        }
         Ok((response.into_body(), end, from))
     }
 
