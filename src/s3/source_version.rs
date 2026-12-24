@@ -77,29 +77,38 @@ mod tests {
     use aws_sdk_s3::{error::ErrorMetadata, operation::get_object::GetObjectError};
     use std::sync::Mutex;
 
-    type Answer = Result<&'static str, SdkError<GetObjectError, HttpResponse>>;
+    /// What the service gives, or the status and the code of its refusal.
+    type Answer = Result<&'static str, (u16, &'static str)>;
 
-    fn error(status: u16, code: &str) -> Answer {
-        let response = HttpResponse::new(status.try_into().unwrap(), "".into());
-        let error = GetObjectError::generic(ErrorMetadata::builder().code(code).build());
-        Err(SdkError::service_error(error, response))
-    }
+    const REFUSED: Answer = Err((403, "AccessDenied"));
 
     /// Ask for version `v1`. The service gives `named` if a request names it, and
-    /// else `unnamed`. Returns its answer, and the version each request named.
+    /// else `unnamed`. Returns the object or the code of the refusal, and the
+    /// version that each request named.
     async fn ask(
         source_version: &SourceVersion,
-        named: impl Fn() -> Answer,
-        unnamed: impl Fn() -> Answer,
-    ) -> (Answer, Vec<Option<String>>) {
+        named: Answer,
+        unnamed: Answer,
+    ) -> (Result<&'static str, String>, Vec<Option<String>>) {
         let asked = Mutex::new(Vec::new());
         let send = |version: Option<String>| {
-            let answer = version.as_ref().map_or_else(&unnamed, |_| named());
+            let answer = if version.is_some() { named } else { unnamed };
             asked.lock().unwrap().push(version);
-            std::future::ready(answer)
+            async move {
+                answer.map_err(|(status, code)| {
+                    let response = HttpResponse::new(status.try_into().unwrap(), "".into());
+                    let error = ErrorMetadata::builder().code(code).build();
+                    SdkError::service_error(GetObjectError::generic(error), response)
+                })
+            }
         };
         let answer = source_version.request(Some("v1"), send).await;
+        let answer = answer.map_err(|error| error.code().unwrap().to_owned());
         (answer, asked.into_inner().unwrap())
+    }
+
+    fn v1() -> Option<String> {
+        Some("v1".into())
     }
 
     fn source_version(options: &[&str], signed_elsewhere: bool) -> SourceVersion {
@@ -112,34 +121,26 @@ mod tests {
     #[tokio::test]
     async fn a_refused_version_is_not_named_again() {
         let version = source_version(&[], false);
-        let refused = || error(403, "AccessDenied");
-        let v1 = || Some("v1".to_owned());
-        let (answer, asked) = ask(&version, refused, || Ok("current")).await;
-        assert_eq!((answer.unwrap(), asked), ("current", vec![v1(), None]));
-        assert_eq!(version.named(Some("v1")), None);
-        let (answer, asked) = ask(&version, refused, || Ok("current")).await;
-        assert_eq!((answer.unwrap(), asked), ("current", vec![None]));
+        for asked in [vec![v1(), None], vec![None]] {
+            let answer = ask(&version, REFUSED, Ok("current")).await;
+            assert_eq!(answer, (Ok("current"), asked));
+        }
     }
 
     #[tokio::test]
     async fn only_a_refusal_of_the_version_itself_counts() {
         let version = source_version(&[], false);
-        let v1 = || Some("v1".to_owned());
-        // The object is refused altogether.
-        let refused = || error(403, "AccessDenied");
-        let (answer, asked) = ask(&version, refused, || error(403, "Other")).await;
-        let answer = answer.unwrap_err().into_service_error();
-        assert_eq!(answer.code(), Some("Other"));
-        assert_eq!(asked, [v1(), None]);
+        // The object is refused altogether, for the reason given last.
+        let answer = ask(&version, REFUSED, Err((403, "Other"))).await;
+        assert_eq!(answer, (Err("Other".into()), vec![v1(), None]));
         // These would be no different without the version, or bring another one.
         for (status, code) in [
             (403, "InvalidObjectState"),
             (404, "NoSuchVersion"),
             (503, "SlowDown"),
         ] {
-            let (answer, asked) = ask(&version, || error(status, code), || Ok("current")).await;
-            assert_eq!(answer.unwrap_err().into_service_error().code(), Some(code));
-            assert_eq!(asked, [v1()]);
+            let answer = ask(&version, Err((status, code)), Ok("current")).await;
+            assert_eq!(answer, (Err(code.into()), vec![v1()]));
         }
         assert_eq!(version.named(Some("v1")), Some("v1"));
     }
@@ -151,10 +152,8 @@ mod tests {
             source_version(&[], true),
         ] {
             for _ in 0..2 {
-                let refused = || error(403, "AccessDenied");
-                let (answer, asked) = ask(&version, refused, || Ok("current")).await;
-                assert!(answer.is_err());
-                assert_eq!(asked, [Some("v1".to_owned())]);
+                let answer = ask(&version, REFUSED, Ok("current")).await;
+                assert_eq!(answer, (Err("AccessDenied".into()), vec![v1()]));
             }
         }
     }
