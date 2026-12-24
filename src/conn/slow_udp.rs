@@ -1,8 +1,8 @@
-//! Remembers the servers that TCP reached faster than UDP.
+//! Remembers the servers that TCP or SSH reached faster than UDP.
 //!
 //! Some networks let only little UDP through. A copy finds that out and changes to
-//! TCP, but only after some slow seconds. So within a day, copies that go the same
-//! way between the same network and the same server use TCP from the start.
+//! TCP or SSH, but only after some slow seconds. So within a day, copies that go the
+//! same way between the same network and the same server leave UDP out from the start.
 
 use super::mark::Mark;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};

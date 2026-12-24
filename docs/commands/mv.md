@@ -204,7 +204,7 @@ syq mv [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |
 | `--no-tcp-encryption` | Send TCP data without encryption or authentication; use only on trusted networks |
 | `--no-tcp` | Send file data through SSH rather than separate TCP or UDP data connections |
-| `--no-udp` | Send file data over TCP even on long routes where UDP gets through |
+| `--no-udp` | Send file data over TCP or SSH even on long routes where UDP gets through |
 | `--tcp-ports <LO-HI>` | Port range that remote machines listen on for TCP and UDP data connections<br><br>[default: 47600-47699] |
 | `--tcp-congestion <ALGO>` | Use this congestion-control algorithm for TCP data sockets (Linux only) |
 | `--peer-auth <MODE>` | How the server running the copy logs in to the other server; --rsh takes over this choice<br><br>Possible values:<br>- restricted: Let the other server accept only this copy, through restricted copying (see syq receiver); forwards no agent<br>- broker: Let it use your agent for that host and user, with full access to that account<br>- own-credentials: Forward nothing; it must have its own credentials for the other server<br>- full-agent: Forward your whole SSH agent, as ssh -A does<br><br>[default: restricted] |

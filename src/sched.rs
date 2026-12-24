@@ -1034,6 +1034,12 @@ impl Spread {
     /// A batch of small files holds its directory for about this long, so
     /// that other workers soon get their turn there.
     const BATCH: Duration = Duration::from_millis(16);
+    /// The workers for one directory while nothing is known but that the
+    /// source is read in no time.
+    const AT_FIRST: usize = 8;
+    /// With so many workers for a directory, the receiver can stage the files
+    /// of new requests apart (`fsops::small_batch`).
+    const APART: usize = 4;
 
     fn workers_in(&self, directory: usize) -> usize {
         let inside = self.inside.values();
@@ -1052,8 +1058,9 @@ impl Spread {
     /// While a worker reads, writes and closes files, others can hold its
     /// directory. While directories still come, leave the workers that
     /// overlap only a little for those. Afterwards they have nothing better to
-    /// do: let in any number at first, and more than would do if all took
-    /// turns perfectly once that number is known.
+    /// do: let in several at first, or any number if they may wait for the
+    /// source, and more than would do if all took turns perfectly once that
+    /// number is known.
     fn count(&mut self) {
         let (busy, held) = (self.busy.as_secs_f64(), self.held.as_secs_f64());
         // Holding a directory is part of the time, but clocks can say less.
@@ -1065,12 +1072,26 @@ impl Spread {
         self.most = if self.planning {
             needed as usize
         } else if self.files == 0.0 {
-            usize::MAX
+            if self.held.is_zero() {
+                usize::MAX
+            } else {
+                Self::AT_FIRST
+            }
         } else {
             (3.0 * needed).ceil() as usize
         };
         let batch = Self::BATCH.as_secs_f64() * self.files / held;
         self.batch = (needed < 1.5).then_some((batch as usize).clamp(8, 64));
+    }
+
+    /// The files of a request to `directory`. If the receiver stages those
+    /// `apart`, it creates a directory for each request, which pays for more
+    /// of them. It may as long as enough workers fill the same directory.
+    fn batch_in(&self, directory: usize, apart: bool) -> Option<usize> {
+        if apart && self.workers_in(directory) >= Self::APART {
+            return Some(self.batch.unwrap_or(16).max(16));
+        }
+        self.batch
     }
 }
 
@@ -1656,15 +1677,19 @@ impl Sched {
     /// where one of several `active` workers keeps a directory busy. Few
     /// files, so that others soon get their turn. If there is room for only
     /// one, together with the directory's last few files, which would
-    /// otherwise need a batch of their own.
-    pub fn directory_batch(&self, first: usize, active: usize) -> Option<usize> {
+    /// otherwise need a batch of their own. More files if the receiver staged
+    /// those of the worker's last request `apart` (`fsops::small_batch`), but
+    /// not where requests wait for a slow source.
+    pub fn directory_batch(&self, first: usize, active: usize, apart: bool) -> Option<usize> {
         if !self.spreads_over_directories() {
             return None;
         }
+        let apart = apart && self.fills_requests();
         let mut g = self.inner.lock().unwrap();
-        let left = 1 + g.files.groups[g.files.group_of[first]].len();
+        let directory = g.files.group_of[first];
+        let left = 1 + g.files.groups[directory].len();
         let spread = g.files.spread.as_mut()?;
-        let batch = spread.batch.filter(|_| active > 1)?;
+        let batch = spread.batch_in(directory, apart).filter(|_| active > 1)?;
         if let Some(inside) = spread.inside.get_mut(&first) {
             inside.small = true;
         }
@@ -2066,9 +2091,15 @@ impl Sched {
     /// block boundary, leaving each part at least its policy's minimum. None
     /// when it is too short to split.
     fn split_point(&self, range: &RangeState) -> Option<u64> {
+        self.split_point_down_to(u64::MAX, range)
+    }
+
+    /// The same, for parts of `least` or more if that is less.
+    fn split_point_down_to(&self, least: u64, range: &RangeState) -> Option<u64> {
         let (block, minimum) = range
             .split
             .map_or((self.block, self.min_split), |s| (s.block, s.minimum));
+        let minimum = minimum.min(least);
         let rem = range.end.checked_sub(range.pos)?;
         if rem < minimum.saturating_mul(2) {
             return None;
@@ -3253,19 +3284,32 @@ impl Sched {
     /// once locked to split. An owner only moves forward, so a range that no
     /// longer splits never splits again, and the search ends.
     fn steal(&self, g: &mut Inner) -> Option<RangeHandle> {
+        self.steal_down_to(u64::MAX, g)
+    }
+
+    /// Steal for a worker that must not be idle, even what is too short to split
+    /// for others.
+    pub fn take_part(&self) -> Option<Item> {
+        let mut g = self.inner.lock().unwrap();
+        self.steal_down_to(self.block, &mut g).map(Item::Range)
+    }
+
+    fn steal_down_to(&self, least: u64, g: &mut Inner) -> Option<RangeHandle> {
         loop {
             let mut best: Option<(u64, usize)> = None;
             for (i, h) in g.inflight.iter().enumerate() {
                 let r = h.lock().unwrap();
                 let rem = r.end.saturating_sub(r.pos);
-                if best.is_none_or(|(b, _)| rem > b) && self.split_point(&r).is_some() {
+                if best.is_none_or(|(b, _)| rem > b)
+                    && self.split_point_down_to(least, &r).is_some()
+                {
                     best = Some((rem, i));
                 }
             }
             let (_, i) = best?;
             let victim = g.inflight[i].clone();
             let mut r = victim.lock().unwrap();
-            let Some(split) = self.split_point(&r) else {
+            let Some(split) = self.split_point_down_to(least, &r) else {
                 continue;
             };
             let (idx, old_end, policy) = (r.idx, r.end, r.split);

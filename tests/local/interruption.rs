@@ -274,6 +274,146 @@ fn an_interrupted_local_copy_removes_its_staged_small_files() {
     }
 }
 
+/// The directories that runs have for their temporary files in `directory`.
+#[cfg(target_os = "linux")]
+fn stage_directories(directory: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(directory).unwrap().flatten();
+    entries
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Copy many files into one directory with several workers, to what counts as a
+/// network filesystem.
+#[cfg(target_os = "linux")]
+fn copy_into_one_directory(t: &Tmp) -> Command {
+    let mut command = local_copy(t, "workers=8");
+    command.env("SYQ_TEST_NETWORK_FILESYSTEM", "1");
+    command
+}
+
+/// Hold such a copy while it has temporary files in directories of their own.
+#[cfg(target_os = "linux")]
+fn hold_with_stage_directories(t: &Tmp) -> (Child, PathBuf) {
+    hold_command_with_stage_directories(t, copy_into_one_directory(t))
+}
+
+#[cfg(target_os = "linux")]
+fn hold_command_with_stage_directories(t: &Tmp, mut command: Command) -> (Child, PathBuf) {
+    small_tree(t, 600);
+    let (ready, continuation) = (t.path("staged"), t.path("continue"));
+    command
+        .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
+        .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation)
+        .env("SYQ_TEST_SIDECAR_SWEEP_READY_FILE", t.path("sweeping"))
+        .env("SYQ_TEST_SIDECAR_SWEEP_CONTINUE_FILE", t.path("sweep"))
+        // However busy the machine is, runs can end before the process does.
+        .env("SYQ_TEST_TERMINATION_CAP_MS", "30000");
+    let mut child = start_job(&mut command);
+    wait_for_confinement_marker(&mut child, &ready, "staged small files");
+    let mut most = 0;
+    wait_until("files staged in a directory of their own", || {
+        let directories = stage_directories(&t.path("dst/many"));
+        let held = directories.iter().map(|own| own_sidecars(own).len());
+        most = held.max().unwrap_or(0);
+        most > 0
+    });
+    // Each is written and closed before a further one is opened, as a server
+    // may allow only a few open files.
+    assert!(most <= 8, "{most} files at a time");
+    (child, continuation)
+}
+
+/// A mount can show another owner for the files that a copy makes.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_that_show_another_owner_are_staged_in_directories_of_their_own() {
+    let t = Tmp::new();
+    let mut command = copy_into_one_directory(&t);
+    let other = unsafe { libc::geteuid() } + 1;
+    command.env("SYQ_TEST_OWN_UID", other.to_string());
+    let (child, continuation) = hold_command_with_stage_directories(&t, command);
+    release_confinement_barrier(&continuation);
+    let (status, stderr, _) = finish(child, Duration::from_secs(60));
+    assert!(status.success(), "{stderr}");
+    assert!(stage_directories(&t.path("dst/many")).is_empty());
+    assert_published_intact(&t);
+}
+
+/// Another program can put something into such a directory. The copy says so
+/// if it cannot remove it for that.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_of_temporary_files_that_cannot_go_is_reported() {
+    let t = Tmp::new();
+    let (child, continuation) = hold_with_stage_directories(&t);
+    let many = t.path("dst/many");
+    let own = stage_directories(&many).remove(0);
+    write(&own.join("notes"), b"not syq's");
+    release_confinement_barrier(&continuation);
+    let (status, stderr, _) = finish(child, Duration::from_secs(60));
+    assert!(status.success(), "{stderr}");
+    let name = own.file_name().unwrap().to_str().unwrap();
+    let expected = format!("could not remove the temporary directory \"many/{name}\"");
+    assert!(stderr.contains(&expected), "{stderr}");
+    assert_eq!(stage_directories(&many), std::slice::from_ref(&own));
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 1);
+    fs::remove_dir_all(own).unwrap();
+    assert_published_intact(&t);
+}
+
+/// On a network filesystem, several workers that add files to one directory
+/// have temporary files in directories of their own. They go with an
+/// interruption, too, and a killed copy leaves them for `clean-partials`.
+#[cfg(target_os = "linux")]
+#[test]
+fn directories_of_temporary_files_go_with_an_interrupted_copy() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGKILL] {
+        let t = Tmp::new();
+        let (child, continuation) = hold_with_stage_directories(&t);
+        let many = t.path("dst/many");
+        let files = || {
+            let entries = fs::read_dir(&many).unwrap().flatten();
+            let files = entries.filter(|entry| entry.file_type().unwrap().is_file());
+            let mut names: Vec<_> = files
+                .map(|file| file.file_name().into_string().unwrap())
+                .filter(|name| name != FOREIGN)
+                .collect();
+            names.sort();
+            names
+        };
+        signal_group(&child, signal);
+        let mut before = None;
+        if signal != libc::SIGKILL {
+            wait_until("the receiver to begin to clean up", || {
+                t.path("sweeping").exists()
+            });
+            release_confinement_barrier(&t.path("sweep"));
+            wait_until("temporary files beside their names to go", || {
+                !files().iter().any(|name| name.contains(".syq-tmp."))
+            });
+            before = Some(files());
+            release_confinement_barrier(&continuation);
+        }
+        let (status, stderr, _) = finish(child, Duration::from_secs(20));
+        assert_eq!(status.signal(), Some(signal), "{stderr}");
+        let left = stage_directories(&many);
+        assert_eq!(!left.is_empty(), signal == libc::SIGKILL, "{left:?}");
+        if let Some(before) = before {
+            // Whatever was under way was given up.
+            assert_eq!(files(), before);
+        }
+        assert_published_intact(&t);
+        // A rerun leaves them alone.
+        assert_output_ok(&copy_into_one_directory(&t).run().unwrap());
+        assert_eq!(stage_directories(&many), left);
+        run_native_ok(&["clean-partials", &t.s("dst")]);
+        assert!(stage_directories(&many).is_empty());
+        assert_eq!(fs::read_dir(&many).unwrap().count(), 600);
+    }
+}
+
 #[test]
 fn an_interrupted_pull_removes_its_staged_small_files() {
     for signal in [libc::SIGINT, libc::SIGTERM] {

@@ -1,6 +1,7 @@
 //! The thread that moves packets for all of one end's connections.
 
 use super::connection::{Broken, Connection, STUCK};
+use super::doorbell::{Doorbell, AHEAD, REPEATS};
 use super::engine::{Engine, Received};
 use super::packet::Side;
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
@@ -8,7 +9,7 @@ use super::stream::{Mailbox, Message, Report, Shared, Stream, CLOSED};
 use super::{Time, MILLISECOND, SECOND};
 use std::collections::HashMap;
 use std::io;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -34,6 +35,9 @@ const DOUBT: Time = if cfg!(test) {
 const CHECK: Time = 50 * MILLISECOND;
 /// A server that nobody has asked for anything after this long is not needed.
 const UNASKED: Time = 30 * SECOND;
+/// How long, at least, a port may take to be let in before a connection gets
+/// another one.
+const SHUT_OUT: Time = 500 * MILLISECOND;
 
 /// A reactor asks for help when it had less than one part in `SPARE_TIME` of
 /// the last `WATCH_TIME` left.
@@ -69,6 +73,28 @@ struct Entry {
     finished_at: Option<Time>,
     /// Something arrived that the reader does not know of.
     touched: bool,
+    /// Until the server has answered, if its firewall has to let this in.
+    outside: Option<Outside>,
+}
+
+/// A client's connection that the server's firewall may not have let in yet.
+#[derive(Clone, Copy)]
+struct Outside {
+    /// When the server was asked to have this port let in, and how often.
+    since: Time,
+    asked: usize,
+    /// It has begun to send.
+    sends: bool,
+}
+
+impl Outside {
+    fn new(now: Time) -> Self {
+        Self {
+            since: now,
+            asked: 0,
+            sends: false,
+        }
+    }
 }
 
 /// Whether to give up on a server that has gone silent.
@@ -104,6 +130,10 @@ pub(super) struct Reactor {
     slots: HashMap<u32, usize>,
     accepting: Option<Accepting>,
     doubts: Option<Doubts>,
+    /// Asks the server's firewall to let in new connections, if it has to, and
+    /// when to look after that again.
+    doorbell: Option<Doorbell>,
+    ring_at: Time,
     /// When it was last asked whether to give up, and whether that is yet to be
     /// answered.
     asked_at: Time,
@@ -133,6 +163,7 @@ impl Reactor {
         mailbox: Arc<Mailbox>,
         accepting: Option<Accepting>,
         doubts: Option<Doubts>,
+        doorbell: Option<Doorbell>,
     ) -> Self {
         Self {
             engine,
@@ -142,6 +173,8 @@ impl Reactor {
             slots: HashMap::new(),
             accepting,
             doubts,
+            doorbell,
+            ring_at: Time::MAX,
             asked_at: 0,
             asking: false,
             checked_at: 0,
@@ -162,6 +195,7 @@ impl Reactor {
         let mut watched = Vec::new();
         while !self.stopped() {
             self.read_messages();
+            self.ring();
             self.receive(&watched);
             self.send();
             self.drop_failed();
@@ -202,13 +236,18 @@ impl Reactor {
         if first || !busy {
             return;
         }
-        // A connection without a socket of its own depends on the listener.
+        // A connection without a socket of its own depends on the listener, and so
+        // does one whose client may still take another port.
+        let serves = self.accepting.is_some();
         let movable: Vec<usize> = (0..self.entries.len())
             .filter(|slot| self.unsent.is_none_or(|(unsent, _)| unsent != *slot))
             .filter(|slot| {
                 let entry = self.entries[*slot].as_ref();
-                entry.is_some_and(|entry| entry.socket.is_some() && entry.closed_at.is_none())
+                entry.is_some_and(|entry| {
+                    entry.socket.is_some() && entry.closed_at.is_none() && entry.outside.is_none()
+                })
             })
+            .filter(|slot| !serves || self.engine.is_confirmed(*slot))
             .collect();
         if movable.len() < 2 {
             return;
@@ -219,7 +258,7 @@ impl Reactor {
         let Some(engine) = self.engine.another(cores / 2) else {
             return;
         };
-        let Ok(helper) = spawn(engine, None, self.doubts.clone()) else {
+        let Ok(helper) = spawn(engine, None, self.doubts.clone(), None) else {
             return;
         };
         for slot in movable.into_iter().step_by(2) {
@@ -268,6 +307,63 @@ impl Reactor {
         }
     }
 
+    /// Have the server's firewall let in the connections that it has not
+    /// answered yet.
+    fn ring(&mut self) {
+        let Some(doorbell) = &mut self.doorbell else {
+            return;
+        };
+        let now = now();
+        let mut next = doorbell.keep(now);
+        let shut_out = SHUT_OUT.max(4 * self.engine.path().round_trip());
+        let mut ready = Vec::new();
+        for slot in 0..self.entries.len() {
+            let Some(entry) = &mut self.entries[slot] else {
+                continue;
+            };
+            let (Some(own), Some(outside)) = (&mut entry.socket, &mut entry.outside) else {
+                continue;
+            };
+            if self.engine.counters(slot).packets_received > 0 {
+                entry.outside = None;
+                continue;
+            }
+            if now >= outside.since + shut_out {
+                // A router at this end can have given this port another number,
+                // and then the server had the wrong one let in. Try a new one.
+                if let Ok(new) = own.peer_addr().and_then(socket::connected) {
+                    *own = new;
+                }
+                *outside = Outside::new(now);
+            }
+            let due = REPEATS.get(outside.asked);
+            if due.is_some_and(|after| now >= outside.since + after) {
+                if let Ok(own) = own.local_addr() {
+                    doorbell.ring(own.port(), now);
+                }
+                outside.asked += 1;
+            }
+            next = next.min(match REPEATS.get(outside.asked) {
+                Some(after) => outside.since + after,
+                None => outside.since + shut_out,
+            });
+            if !outside.sends {
+                let begins = outside.since + AHEAD;
+                if now >= begins {
+                    outside.sends = true;
+                    ready.push(slot);
+                } else {
+                    next = next.min(begins);
+                }
+            }
+        }
+        self.ring_at = next;
+        for slot in ready {
+            self.engine.connection(slot).ask_again(now);
+            self.exchange(now, slot);
+        }
+    }
+
     fn stopped(&self) -> bool {
         let over = |accepting: &Accepting| {
             let unasked = accepting.unasked_since;
@@ -285,6 +381,10 @@ impl Reactor {
                 Message::Open(shared, socket) => {
                     let slot = self.engine.open(now, shared.id);
                     self.enter(slot, shared, Some(socket), 0, None);
+                    if self.doorbell.is_some() {
+                        let entry = self.entries[slot].as_mut().expect("just entered");
+                        entry.outside = Some(Outside::new(now));
+                    }
                 }
                 Message::Changed(id) => {
                     if let Some(&slot) = self.slots.get(&id) {
@@ -333,6 +433,7 @@ impl Reactor {
             closed_at: None,
             finished_at: None,
             touched: false,
+            outside: None,
         };
         self.settle_in(slot, entry);
     }
@@ -350,6 +451,10 @@ impl Reactor {
         let Some(entry) = &mut self.entries[slot] else {
             return;
         };
+        if entry.outside.is_some_and(|outside| !outside.sends) {
+            // `ring` does this once the server was asked.
+            return;
+        }
         entry.touched = false;
         let connection = self.engine.connection(slot);
         let mut state = entry.shared.state();
@@ -446,6 +551,12 @@ impl Reactor {
 
     fn receive(&mut self, ready: &[libc::pollfd]) {
         for watched in ready.iter().filter(|watched| watched.revents != 0) {
+            if let Some(doorbell) = &self.doorbell {
+                if doorbell.socket.as_raw_fd() == watched.fd {
+                    doorbell.empty(&mut self.receiver);
+                    continue;
+                }
+            }
             let listener = self.accepting.as_ref().and_then(|accepting| {
                 accepting
                     .listeners
@@ -492,6 +603,8 @@ impl Reactor {
         let engine = &mut self.engine;
         let mut opened = Vec::new();
         let mut replies = Vec::new();
+        let mut callers = Vec::new();
+        let mut found = Vec::new();
         let mut known: Vec<usize> = Vec::new();
         let time = now();
         let arrived = &mut self.arrived;
@@ -502,8 +615,12 @@ impl Reactor {
                 match engine.receive(time.max(at), at, packet) {
                     Received::Ignored => {}
                     Received::Probe(reply) => replies.extend(from.map(|from| (reply, from))),
+                    Received::LetIn(port) => callers.extend(from.map(|from| (port, from))),
                     Received::Opened(slot) => opened.extend(from.map(|from| (slot, from))),
-                    Received::Known(slot) => {
+                    Received::Known(slot, from_peer) => {
+                        if from_peer {
+                            found.extend(from.map(|from| (slot, from)));
+                        }
                         if known.last() != Some(&slot) {
                             known.push(slot);
                         }
@@ -515,6 +632,10 @@ impl Reactor {
         for (reply, from) in replies {
             let _ = self.sender.send(socket, Some(&from), &reply, reply.len());
         }
+        for (port, from) in callers {
+            let address = SocketAddr::new(from.address.ip(), port);
+            let _ = socket::let_in(socket, &Peer { address, ..from });
+        }
         if let (Err(error), Some(slot)) = (&result, slot) {
             if error.kind() == io::ErrorKind::ConnectionRefused {
                 self.engine.connection(slot).refused(now());
@@ -525,6 +646,9 @@ impl Reactor {
         }
         for (slot, from) in opened {
             self.accept(slot, listener, from);
+        }
+        for (slot, from) in found {
+            self.follow(slot, listener, from);
         }
         for slot in known {
             if let Some(Some(entry)) = self.entries.get_mut(slot) {
@@ -543,6 +667,21 @@ impl Reactor {
             self.exchange(now(), slot);
         } else {
             self.remove(slot, true);
+        }
+    }
+
+    /// Send to a client where it is now, at once. It takes another port when no
+    /// answer reaches it, for the reason that `ring` has.
+    fn follow(&mut self, slot: usize, listener: usize, from: Peer) {
+        let (Some(accepting), Some(Some(entry))) = (&self.accepting, self.entries.get_mut(slot))
+        else {
+            return;
+        };
+        if entry.peer.is_some_and(|peer| peer.address != from.address) {
+            let listeners = &accepting.listeners;
+            entry.socket = socket::beside(&listeners[listener], from.local, from.address).ok();
+            (entry.peer, entry.listener) = (Some(from), listener);
+            self.engine.connection(slot).ask_again(now());
         }
     }
 
@@ -686,6 +825,7 @@ impl Reactor {
         let own = own.filter_map(|entry| entry.socket.as_ref());
         let shared = self.accepting.iter();
         let shared = shared.flat_map(|accepting| &accepting.listeners);
+        let shared = shared.chain(self.doorbell.as_ref().map(|doorbell| &doorbell.socket));
         watched.extend(own.chain(shared).map(|socket| libc::pollfd {
             fd: socket.as_raw_fd(),
             events: libc::POLLIN,
@@ -719,6 +859,7 @@ impl Reactor {
             Some(_) => now + MILLISECOND,
             None => self.engine.deadline(now),
         };
+        let until = until.min(self.ring_at);
         let most = if self.accepting.is_some() {
             CHECK
         } else {
@@ -749,18 +890,20 @@ pub(super) fn start(
     segment: usize,
     accepting: Option<Accepting>,
     doubts: Option<Doubts>,
+    doorbell: Option<Doorbell>,
 ) -> io::Result<Arc<Mailbox>> {
     let engine = Engine::new(side, secret, now(), round_trip, segment);
-    spawn(engine, accepting, doubts)
+    spawn(engine, accepting, doubts, doorbell)
 }
 
 fn spawn(
     engine: Engine,
     accepting: Option<Accepting>,
     doubts: Option<Doubts>,
+    doorbell: Option<Doorbell>,
 ) -> io::Result<Arc<Mailbox>> {
     let mailbox = Mailbox::new()?;
-    let reactor = Reactor::new(engine, mailbox.clone(), accepting, doubts);
+    let reactor = Reactor::new(engine, mailbox.clone(), accepting, doubts, doorbell);
     std::thread::Builder::new()
         .name("syq-udp".into())
         .spawn(move || reactor.run())?;
@@ -782,7 +925,7 @@ mod tests {
             };
             let engine = Engine::new(Side::Server, &[1; 32], now(), None, 1200);
             let mailbox = Mailbox::new().unwrap();
-            Reactor::new(engine, mailbox, Some(accepting), None).stopped()
+            Reactor::new(engine, mailbox, Some(accepting), None, None).stopped()
         };
         assert!(stopped(Some(now() - UNASKED - 1)));
         assert!(!stopped(Some(now())));

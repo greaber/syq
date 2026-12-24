@@ -614,9 +614,10 @@ fn probes_skip_loopback_addresses_a_remote_host_advertises() {
 #[test]
 fn ssh_destinations_say_when_a_proxy_reaches_the_host() {
     assert_eq!(
-        parse_ssh_destination("user backup\nhostname 10.0.0.5\nport 22\n"),
+        parse_ssh_destination("user backup\nhostname 10.0.0.5\nport 2022\n"),
         Some(SshDestination {
             hostname: "10.0.0.5".into(),
+            port: 2022,
             direct: true,
         })
     );
@@ -625,6 +626,7 @@ fn ssh_destinations_say_when_a_proxy_reaches_the_host() {
             parse_ssh_destination(&format!("hostname localhost\n{proxy}\nport 22\n")),
             Some(SshDestination {
                 hostname: "localhost".into(),
+                port: 22,
                 direct: false,
             })
         );
@@ -1358,6 +1360,7 @@ fn only_the_local_receiver_disables_requested_tcp_compression() {
             };
             let conn = spec
                 .connect_tcp(&info, requested, ConnectionRole::Control)
+                .unwrap()
                 .unwrap();
             let expected = requested && !local_process;
             assert_eq!(conn.w.compress, expected);
@@ -2825,9 +2828,18 @@ fn syq_connects_only_for_new_ssh_logins() {
         assert!(arguments[3].contains(crate::ssh_connect::FLAG));
         assert_eq!(arguments.last().unwrap(), "syq --server");
     }
-    for session in [SshConnection::Worker, SshConnection::OptionalChannel] {
+    for session in [
+        SshConnection::Worker,
+        SshConnection::OptionalChannel,
+        SshConnection::Trial,
+    ] {
         assert!(offered(&spec, session).is_none(), "{session:?}");
     }
+    // One that is only to try SSH must not log in if it gets no session.
+    let trial = spec.ssh_command(SshConnection::Trial, false);
+    let trial: Vec<_> = trial.get_args().map(|one| one.to_str().unwrap()).collect();
+    assert_eq!(trial[..3], ["-q", "-o", "ProxyCommand=false"]);
+    assert!(trial.contains(&"-S") && trial.contains(&"ControlMaster=no"));
     // The first control becomes the persistent master, which a later one
     // joins, and then needs no connection.
     let directory = crate::test_support::short_tempdir().unwrap();
@@ -3525,6 +3537,7 @@ fn only_a_session_on_another_commands_login_must_not_log_in() {
         (SshConnection::Control, false),
         (SshConnection::Worker, false),
         (SshConnection::TakenControl, true),
+        (SshConnection::Trial, true),
     ] {
         assert!(has(connection, "ControlMaster=no"), "{connection:?}");
         assert_eq!(
@@ -3743,7 +3756,7 @@ fn replay_probe_results(
         } else {
             ProbeAnswer::Failed
         };
-        tx.send((target, answer)).unwrap();
+        tx.send(Found::Tcp(target, answer)).unwrap();
     }
     drop(tx);
     collect_probe_results(
@@ -5143,6 +5156,167 @@ fn closing_a_copys_setups_ends_a_login_left_behind() {
         .is_err_and(|error| error.is::<SetupCancelled>()));
 }
 
+/// OpenSSH gives a session's pipes to the process that has the login. That keeps
+/// them for as long as it waits for the server to open the session, even if the ssh
+/// that asked for it has ended.
+#[test]
+fn a_copy_does_not_wait_for_a_session_whose_output_stays_open() {
+    // The server has not said anything yet, or not all of its hello.
+    for said in ["", "SYQWIRE"] {
+        let directory = crate::test_support::tempdir().unwrap();
+        let there = directory.path().join("there");
+        let ssh = directory.path().join("ssh");
+        let quoted = shell_words::quote(there.to_str().unwrap()).into_owned();
+        let script = format!(
+            "#!/bin/sh\nprintf '{said}'\nwhile [ -e {quoted} ]; do sleep 0.1; done &\necho > {quoted}\nwait\n"
+        );
+        crate::test_support::write_executable(&ssh, script, 0o755);
+        std::fs::write(&there, "").unwrap();
+        let ssh = vec![ssh.to_str().unwrap().into()];
+        let spec = RemoteSpec::new(None, "example".into(), None, ssh);
+        let setups = std::sync::Arc::new(WorkerSetups::default());
+        let (copy, role) = (setups.clone(), ConnectionRole::Control);
+        let opening = std::thread::spawn(move || {
+            let trial = SshConnection::Trial;
+            spec.connect_once(false, trial, role, false, Some(&copy))
+                .map(drop)
+                .unwrap_err()
+        });
+        while std::fs::read(&there).unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // It has read that by now, and goes on waiting.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        drop(CloseSetups(setups));
+        opening.join().unwrap();
+        let took = started.elapsed();
+        assert!(took < login_patience(std::time::Duration::ZERO), "{said}");
+        std::fs::remove_file(there).unwrap();
+    }
+}
+
+/// The copy can seem to have ended, and go on with its session.
+#[test]
+fn only_a_copy_that_has_returned_gives_up_on_its_session() {
+    for returned in [false, true] {
+        let copy = std::sync::Arc::new(WorkerSetups::default());
+        copy.set_ended(|| true);
+        copy.closed.store(returned, Ordering::SeqCst);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 0.2; printf hello"])
+            .stdout(Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        let is_open = Default::default();
+        let mut answer = kept_login::Answer {
+            output: child.stdout.take().unwrap(),
+            by: None,
+            opening: Some(kept_login::Opening { copy, is_open }),
+        };
+        let mut said = String::new();
+        let read = answer.read_to_string(&mut said);
+        assert_eq!((read.is_err(), said.is_empty()), (returned, returned));
+        child.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_connection_that_was_ended_sends_nothing_more() {
+    let (mut conn, _replies, mut requests) = connection_with_peer();
+    conn.udp = Some(Replaceable::new_for_test());
+    // Nobody ends one whose worker has not said that it can go on without it.
+    conn.udp.as_ref().unwrap().end();
+    conn.send(Request::TransportStats).unwrap();
+    let request = requests.read_msg().unwrap();
+    assert!(matches!(request, Request::TransportStats));
+    conn.udp.as_ref().unwrap().can_end(true);
+    conn.udp.as_ref().unwrap().end();
+    assert!(conn.send(Request::TransportStats).is_err());
+    assert!(conn.is_dead());
+    drop(conn);
+    let end = requests.read_msg::<Request>().unwrap_err();
+    assert_eq!(end.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+/// If only the answer were lost, the receiver would answer otherwise the next time.
+#[test]
+fn a_connection_that_changes_a_file_for_good_cannot_be_ended() {
+    let (path, copy_id) = (b"file".to_vec(), [0; 16]);
+    let condition = crate::proto::TargetCondition::Any;
+    for request in [
+        Request::Apply { ops: Vec::new() },
+        Request::FinishBasis {
+            expected_hash: None,
+            path: path.clone(),
+            copy_id,
+            meta: Default::default(),
+            flags: 0,
+            condition,
+        },
+        Request::Finalize {
+            expected_hash: None,
+            path,
+            inplace: false,
+            copy_id,
+            meta: Default::default(),
+            flags: 0,
+            scanned: Default::default(),
+            condition,
+            earlier_partials: false,
+        },
+        Request::PublishSnapshots(Vec::new()),
+        Request::PutSmallBatch(Vec::new()),
+        Request::PatchSmallBatch(Vec::new()),
+    ] {
+        let name = format!("{request:?}");
+        let (mut conn, _replies, _requests) = connection_with_peer();
+        conn.udp = Some(Replaceable::new_for_test());
+        let is_ended = |conn: &RemoteConn| conn.udp.as_ref().unwrap().was_ended();
+        conn.udp.as_ref().unwrap().can_end(true);
+        conn.send(request).unwrap();
+        conn.udp.as_ref().unwrap().end();
+        assert!(!is_ended(&conn), "{name}");
+        // It can be again once its worker says so.
+        conn.udp.as_ref().unwrap().can_end(true);
+        conn.send(Request::TransportStats).unwrap();
+        conn.udp.as_ref().unwrap().end();
+        assert!(is_ended(&conn), "{name}");
+    }
+}
+
+/// The server does not mind when a session on a login that is there ends.
+#[test]
+fn closing_a_copys_setups_ends_a_session_at_once() {
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let session = setups.begin().unwrap();
+    session.started_session(child.id());
+    let (over, is_over) = std::sync::mpsc::channel();
+    setups.at_end(move || over.send(()).unwrap());
+    let opening = std::thread::spawn(move || {
+        // Nothing comes before it ends.
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        // Stop watching the process before reaping it.
+        drop(session);
+        child.wait().unwrap()
+    });
+    let started = std::time::Instant::now();
+    drop(CloseSetups(setups));
+    assert!(started.elapsed() < login_patience(std::time::Duration::ZERO));
+    is_over.try_recv().unwrap();
+    let status = opening.join().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
+}
+
 #[test]
 fn route_probes_wait_a_few_ssh_round_trips_within_fixed_bounds() {
     let ms = std::time::Duration::from_millis;
@@ -5279,6 +5453,8 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
         let probed = ProbedRoutes {
             candidates: vec![candidate],
             unanswered_after: (!answers).then_some(std::time::Duration::from_millis(200)),
+            tried_udp: None,
+            slow_udp: false,
             udp: None,
         };
         spec.finish_tcp_setup(PendingTcpSetup {
