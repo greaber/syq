@@ -1091,9 +1091,16 @@ fn a_second_signal_ends_an_interrupted_stream_that_cannot_report() {
     let mut pipe = child.stdin.take().unwrap();
     pipe.write_all(b"data").unwrap();
     wait_for_bytes(&t.path("into"), 4);
+    // macOS waits for room in the buffer unless it gets MSG_NBIO.
+    let flags = libc::MSG_DONTWAIT
+        | if cfg!(target_os = "macos") {
+            0x20000
+        } else {
+            0
+        };
     let send = |piece: &[u8]| unsafe {
         let piece = (piece.as_ptr().cast(), piece.len());
-        libc::send(filled.as_raw_fd(), piece.0, piece.1, libc::MSG_DONTWAIT)
+        libc::send(filled.as_raw_fd(), piece.0, piece.1, flags)
     };
     while send(&[0; 1 << 10]) > 0 {}
     let interrupt = || assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);

@@ -133,7 +133,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let ticker = controls.progress.spawn_ticker();
     let cancelled = Arc::new(AtomicBool::new(false));
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
+        .worker_threads(2)
         .enable_all()
         .build()?;
     // They belong to this copy until it has cleaned up. When a terminal is
@@ -145,9 +145,12 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     };
     signals::mark_operation_ends_its_login();
     // Parts of it can block, for instance while a connection closes. A signal
-    // has to get through nevertheless.
+    // has to get through nevertheless. The copy has a thread that is not one of
+    // the runtime's: there, a short copy would start more of its workers.
     let copy = parallel::run(args, plan, controls.clone(), cancelled.clone());
-    let mut copy = runtime.spawn(copy);
+    let (copy, stop) = futures_util::future::abortable(copy);
+    let on = runtime.handle().clone();
+    let mut copy = runtime.spawn_blocking(move || on.block_on(copy));
     let ended = runtime.block_on(async {
         let (sigint, term) = &mut *signals;
         tokio::select! {
@@ -161,13 +164,13 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let limit = std::time::Duration::from_millis(200);
     let result = match ended {
         // What failed may have noticed the signal first.
-        Some(Ok(result)) if result.is_ok() || !signals::operation_is_cancelled() => result,
+        Some(Ok(Ok(result))) if result.is_ok() || !signals::operation_is_cancelled() => result,
         Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         ended => {
             // Its end removes a partial file here. While this process publishes
             // the copy, which it can do no more after the signal, that has to
             // wait for the disk.
-            copy.abort();
+            stop.abort();
             let publishes = controls.publishes_here.load(SeqCst);
             let limit = if publishes {
                 std::time::Duration::MAX
