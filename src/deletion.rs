@@ -408,8 +408,12 @@ impl Batch {
             return Ok(results);
         }
         let executor = self.executor.get_or_insert_with(|| {
-            // All are beneath the same destination.
-            let one_tree = || tasks[0].0[0].1.root.one_tree();
+            // All are beneath the same destination. There is none if every
+            // entry was refused.
+            let first = tasks
+                .first()
+                .and_then(|SelectedTask(entries, _)| entries.first());
+            let one_tree = || first.is_some_and(|(_, entry)| entry.root.one_tree());
             let concurrency = Concurrency::filesystem(0).in_one_tree(one_tree);
             workers::Executor::new(concurrency, false)
         });
@@ -450,6 +454,16 @@ mod tests {
         assert!(initial(0, false) > ONE_TREE_START);
         assert_eq!(initial(20, true), 20);
         assert_eq!(initial(1, true), 1);
+    }
+
+    #[test]
+    fn a_batch_of_refused_entries_only_reports_them() {
+        let refused = (0..40)
+            .map(|i| Err(anyhow::anyhow!("refused {i}")))
+            .collect();
+        let results = Batch::default().run(refused).unwrap();
+        assert_eq!(results.len(), 40);
+        assert!(results.iter().all(Result::is_err));
     }
 
     fn remove(
