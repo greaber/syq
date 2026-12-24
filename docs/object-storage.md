@@ -618,7 +618,10 @@ here.
 
 Two prefixes can name one bucket, when their endpoints reach the same service.
 Syq then refuses source and destination keys that overlap, as for buckets with
-one prefix.
+one prefix. The endpoints or bucket names may not show it, as when a
+service has a public and an internal address or a bucket has an alias. Then
+`syq mv`, `--prune` and `--prune-before` refuse to delete objects that both
+sides turn out to have in common.
 
 ## Copy between a server and a bucket
 

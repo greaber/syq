@@ -1755,6 +1755,55 @@ fn prune_alias_lookups_are_bounded_and_keep_only_candidate_identities() {
     assert!(malformed.lock().unwrap().replies.is_empty());
 }
 
+/// SSHFS and other FUSE filesystems give each spelling of a name an inode number
+/// of its own, so that numbers do not tell that two names are one entry.
+#[test]
+fn prune_keeps_a_copied_entry_that_is_listed_in_another_spelling() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"contents").unwrap();
+    let template = crate::fsops::lstat_entry(Vec::new(), &file).unwrap();
+    let entry = |path: &str, ino, kind| {
+        let mut entry = template.clone();
+        entry.path = path.into();
+        (entry.ino, entry.kind) = (ino, kind);
+        entry
+    };
+    let claims = [
+        ("dst/Docs", Claim::Dir),
+        ("dst/Docs/Caf\u{e9}.TXT", Claim::Leaf),
+        ("dst/away", Claim::Leaf),
+    ];
+    let seen: std::collections::HashMap<_, _> = claims
+        .iter()
+        .map(|(path, claim)| (path.as_bytes().to_vec(), *claim))
+        .collect();
+    let mut walk = PruneWalk::new(&seen, b"dst", None);
+    for listed in [
+        entry("docs", 1, Kind::Dir),
+        entry("docs/cafe\u{301}.txt", 2, Kind::File),
+        entry("docs/cafe.txt", 3, Kind::File),
+        entry("extra", 4, Kind::File),
+        // Nothing is found under the claimed name, so this is another file.
+        entry("Away", 5, Kind::File),
+    ] {
+        walk.push(listed, b"dst", &[]);
+    }
+    walk.finish_scan(b"dst");
+    let state = Arc::new(Mutex::new(PipelineState::default()));
+    let found = walk.unmatched.iter().map(|path| match path.as_slice() {
+        b"dst/away" => None,
+        b"dst/Docs" => Some(entry("", 11, Kind::Dir)),
+        _ => Some(entry("", 12, Kind::File)),
+    });
+    let reply = Response::Stats(found.collect());
+    state.lock().unwrap().replies.push_back(reply);
+    let aliases = lookup_prune_aliases(&mut PipelineConn(state), &walk).unwrap();
+    let dev = template.dev;
+    let expected = [((dev, 1), Claim::Dir), ((dev, 2), Claim::Leaf)];
+    assert_eq!(aliases, expected.into_iter().collect());
+}
+
 /// Attach a results stream to `worker`, returning the file it writes.
 fn capture_results(worker: &Worker) -> std::fs::File {
     let file = tempfile::tempfile().unwrap();

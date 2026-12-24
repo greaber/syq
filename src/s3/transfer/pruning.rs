@@ -534,6 +534,8 @@ impl Engine {
     }
 
     async fn delete_objects(&self, candidates: &[Candidate]) -> Result<()> {
+        let keys = candidates.iter().filter_map(|c| c.key.as_deref());
+        self.refuse_deleting_sources(keys).await?;
         crate::s3::delete::Deleter {
             client: &self.client,
             bucket: &self.options.bucket,
