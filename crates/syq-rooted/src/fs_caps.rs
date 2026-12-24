@@ -255,6 +255,10 @@ pub struct TypeFacts {
     pub direct_io_tested: bool,
     /// Replacing files is bounded per filesystem (`Root::replacement_turn`).
     pub bounds_replacement: bool,
+    /// All directories keep their entries in one tree, so that changes to
+    /// different directories wait for each other as those to one directory do
+    /// (`Root::mutation_turn`).
+    pub one_tree: bool,
     /// Closing a descriptor reports no write error here, so a written file
     /// need not be checked by closing a duplicate of its descriptor
     /// (`Root::close_reports_writes_on`). `close` returns only what the
@@ -286,6 +290,7 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     measured_local_source: false,
     direct_io_tested: false,
     bounds_replacement: true,
+    one_tree: false,
     quiet_close: false,
 };
 
@@ -396,6 +401,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
     TypeFacts {
         magic: BTRFS_SUPER_MAGIC,
         kind: "btrfs",
+        one_tree: true,
         quiet_close: true,
         ..LOCAL_TYPE
     },

@@ -628,9 +628,25 @@ impl Root {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn mutation_permit(&self, path: &RelativePath) -> Result<directory_gate::Permit> {
+    fn mutation_permit(&self, path: &RelativePath) -> Result<directory_gate::Turn> {
         let (parents, _) = path.leaf()?;
-        Ok(directory_gate::acquire(self.identity, parents))
+        Ok(self.turn_among(parents, false))
+    }
+
+    /// Take a turn among those who change the same directory, or, where all
+    /// directories are in one tree, any directory beneath a root on this one's
+    /// filesystem.
+    #[cfg(any(target_os = "linux", test))]
+    fn turn_among(&self, parents: &[u8], network: bool) -> directory_gate::Turn {
+        #[cfg(target_os = "linux")]
+        if self.type_facts().one_tree {
+            let tree = RootIdentity {
+                ino: 0,
+                ..self.identity
+            };
+            return directory_gate::turn(tree, b"", false);
+        }
+        directory_gate::turn(self.identity, parents, network)
     }
 
     /// Whether replacing files beneath this root is bounded per filesystem.
@@ -1020,7 +1036,7 @@ impl Root {
         let (_parents, _) = path.leaf()?;
         Ok(MutationTurn {
             #[cfg(any(target_os = "linux", test))]
-            _turn: directory_gate::turn(self.identity, _parents, self.on_network_file_system()),
+            _turn: self.turn_among(_parents, self.on_network_file_system()),
         })
     }
 
