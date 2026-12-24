@@ -339,19 +339,24 @@ impl Workers {
     /// The same for a worker that the tuner only tries, which the copy can
     /// always do without.
     async fn try_out(&self, id: usize) -> Result<Joining> {
-        if self.trial_is_over(id) {
+        let first = self.trial.lock().unwrap().clone();
+        // A login can take so long that the tuner is at its next trial.
+        let is_over = || {
+            let last = self.trial.lock().unwrap();
+            self.none_left() || !self.gate.connection_needed(id) || !Arc::ptr_eq(&first, &last)
+        };
+        if is_over() {
             return Ok(Joining::Unneeded);
         }
         // The entries of a mapping hand their connections on.
         if !self.single || self.session.endpoint.separate_logins().is_none() {
             return Ok(Joining::Connects);
         }
-        let first = self.trial.lock().unwrap().clone();
         let turn = tokio::select! {
             () = self.has_ended() => return Ok(Joining::Unneeded),
             turn = first.lock() => turn,
         };
-        if self.trial_is_over(id) {
+        if is_over() {
             return Ok(Joining::Unneeded);
         }
         let mut login = self.after_first(turn, self.log_in(id)).await?;
@@ -360,7 +365,7 @@ impl Workers {
         for _ in 1..conn::CONNECT_ATTEMPTS {
             let again = matches!(login, Login::Failed) && *first.lock().await == Some(true);
             // If the trial is over, it may not even have tried.
-            if !again || self.trial_is_over(id) {
+            if !again || is_over() {
                 break;
             }
             conn::tighten_connect_limit();
@@ -372,7 +377,7 @@ impl Workers {
         }
         Ok(match login {
             Login::Made(conn) => Joining::Joined(conn),
-            Login::Failed if !self.trial_is_over(id) => Joining::Refused,
+            Login::Failed if !is_over() => Joining::Refused,
             _ => Joining::Unneeded,
         })
     }
@@ -488,10 +493,6 @@ impl Workers {
     fn is_trial(&self, id: usize) -> bool {
         id >= self.gate.active()
     }
-    /// Whether the tuner cannot use this worker any more.
-    fn trial_is_over(&self, id: usize) -> bool {
-        self.none_left() || !self.gate.connection_needed(id)
-    }
     /// Whether the stream goes only as fast as its producer or consumer, so that
     /// its speed says nothing about the number of workers.
     fn is_held_up(&self) -> bool {
@@ -566,7 +567,7 @@ impl Workers {
     /// could die unnoticed while nobody uses it. The entries of a mapping hand
     /// theirs on.
     fn release(&self, worker: &mut Worker, id: usize) -> Result<()> {
-        if self.single && !self.gate.connection_needed(id) {
+        if self.single && !self.gate.allowed(id) {
             worker.connection().detach();
             return Ok(());
         }
