@@ -19,19 +19,29 @@ syq cp --mapping entries.jsonl --stream-mapping-fd FD \
 `FD` must be above 2 and differ from both the results descriptor and any
 mapping input descriptor.
 `--stream-concurrency` sets how many entries are active at once, from 1 to 256
-(default 4), separately from network workers. Each entry can have a producer, a
+(default 4 unless the client requests automatic tuning). Each entry can have a producer, a
 consumer, or both, with its own descriptors. Keep reading the control
 connection and results while they run.
 
 To let syq read ahead and send completed uploads together, reply to the
-handshake with `{"version":1,"pipeline":true}`. The Python SDK does this
-by default. With this option the limit counts entries with live callbacks.
+handshake with `{"version":1,"pipeline":true}`. With this option the limit
+counts entries with live callbacks.
 Once a small producer commits and closes both descriptors, another entry can
 start while its upload is still in flight. For filesystem entries syq can
-hold up to 128 MiB of file contents this way besides the range buffers.
-You still receive a separate
-`transferred` message and result for each started entry. With a limit of one,
-syq finishes each entry before starting the next.
+queue up to 128 MiB of short payloads besides the range buffers. For object
+storage the ceiling is 64 MiB besides the part buffers. The space in use
+depends on the entries in flight. You still receive a separate
+`transferred` message and result for each started entry.
+With `--stream-concurrency 1`, syq finishes each entry before starting the next.
+
+To let syq adjust how many entries run callbacks as the copy proceeds, omit
+`--stream-concurrency` and include `max_callbacks` in the reply. For example,
+`{"version":1,"pipeline":true,"max_callbacks":32}` lets syq start with up to
+four entries and try more when other callbacks are waiting. Syq compares
+completed work at different counts and adjusts up or down. The maximum is
+an entry count from 1 to 256. Allow room for both endpoints of a pair to
+run at once. The Python SDK requests this behavior by default. A paced copy
+or one following links retains the original entry limit.
 
 With `"pipeline":false`, syq can batch work within the entry limit. The
 Python SDK uses this when you set `stream_concurrency` explicitly. Omit
@@ -72,7 +82,9 @@ receiving a descriptor and marking it close-on-exec.
 Syq first sends `{"type":"hello","version":1}` without descriptors, and the
 client replies `{"version":1}` the same way. Reject an unsupported version
 before producing bytes. Syq changes the version for any incompatible change.
-Older versions ignore the optional `pipeline` field.
+Older versions ignore the optional `pipeline` and `max_callbacks` fields.
+If your client can handle fewer than four entries at once, also pass that
+limit with `--stream-concurrency` when running an older syq.
 Ignore unknown optional JSON fields, but reject unknown message types and
 unexpected descriptors. A failed handshake can end without an `end` message, so
 still check the process exit and results.

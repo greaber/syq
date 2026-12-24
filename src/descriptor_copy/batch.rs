@@ -131,7 +131,7 @@ pub(crate) async fn execute(
     let upload = plan.source.is_some();
     let limit = controls.settings.request_size.min(BYTES);
     if upload && controls.expected.size.is_some_and(|s| s > limit as u64) {
-        let _slot = payload.admit().await?;
+        let _slot = payload.admit().await;
         return Box::pin(super::parallel::execute(
             session,
             plan,
@@ -169,7 +169,7 @@ pub(crate) async fn execute(
     } else {
         plan.placement.admission = None;
     }
-    let slot = payload.admit().await?;
+    let slot = payload.admit().await;
     ensure!(
         !cancelled.load(std::sync::atomic::Ordering::Relaxed),
         "stream cancelled"

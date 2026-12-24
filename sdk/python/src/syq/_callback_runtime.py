@@ -6,6 +6,7 @@ import inspect
 import io
 import os
 import queue
+import resource
 import signal
 import socket
 import subprocess
@@ -18,20 +19,44 @@ from ._stream_endpoints import StreamSource, StreamDestination
 from .errors import SyqInvocationError, SyqProtocolError
 from .models import MappingEntry
 
+_MAX_CONCURRENCY = 256
+
 
 def _async(function) -> bool:
     return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(getattr(function, "__call__", None))
 
 
+def _capacity(entries: dict[int, MappingEntry]) -> int:
+    # Each endpoint holds a payload and a completion descriptor. Leave
+    # space for the subprocess, stream channel and transient opens. Limit
+    # the pool itself even if the process has millions of descriptors.
+    endpoints = 2 if any(isinstance(e.src, StreamSource) and isinstance(e.dst, StreamDestination)
+                         for e in entries.values()) else 1
+    workers = _MAX_CONCURRENCY
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    if limit != resource.RLIM_INFINITY:
+        try:
+            used = len(os.listdir("/dev/fd"))
+        except OSError:
+            used = 3
+        workers = min(workers, (limit - used - 16) // 2)
+    return max(1, min(len(entries), workers // endpoints))
+
+
 class Callbacks:
     def __init__(self, entries: dict[int, MappingEntry], concurrency: int | None, *, loop=None) -> None:
-        self._pipeline = concurrency is None
-        if self._pipeline:
-            concurrency = 4
-        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 256:
+        if concurrency is not None and (
+            isinstance(concurrency, bool) or not isinstance(concurrency, int)
+            or not 1 <= concurrency <= _MAX_CONCURRENCY
+        ):
             raise SyqInvocationError("stream_concurrency must be an integer from 1 to 256")
         self.entries = entries
-        self.concurrency = concurrency
+        self._maximum = _capacity(entries) if concurrency is None else concurrency
+        # Older binaries ignore max_callbacks and start four entries. Even
+        # those must respect a smaller pool (especially for paired streams).
+        self.argument = concurrency if concurrency is not None or self._maximum >= 4 else self._maximum
+        self._automatic = concurrency is None
+        self._workers = min(_MAX_CONCURRENCY, 2 * self._maximum) if self._automatic else 2 * self._maximum
         self.loop = loop
         if loop is None:
             for entry in entries.values():
@@ -90,7 +115,10 @@ class Callbacks:
                 for fd in fds:
                     os.close(fd)
             # Explicit limits cover whole entries, including publication.
-            send(self.channel, {"version": VERSION, "pipeline": self._pipeline})
+            reply = {"version": VERSION, "pipeline": self._automatic}
+            if self._automatic:
+                reply["max_callbacks"] = self._maximum
+            send(self.channel, reply)
             while True:
                 record, fds = receive(self.channel)
                 try:
@@ -126,7 +154,7 @@ class Callbacks:
                     # able to run together, even with one active entry.
                     with self._lock:
                         self._active += 1
-                        if len(self._threads) < min(self._active, 2 * self.concurrency):
+                        if len(self._threads) < min(self._active, self._workers):
                             thread = threading.Thread(target=self._worker, name="syq-stream", daemon=True)
                             thread.start()
                             self._threads.append(thread)

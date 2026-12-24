@@ -1,6 +1,8 @@
 //! Callback admission and completion, independent of byte-stream EOF.
 use super::channel::{Channel, Message};
+use super::{Slot, Slots};
 use crate::descriptor_copy::fd::Descriptor;
+use crate::progress::Progress;
 use anyhow::Result;
 use std::{
     fs::File,
@@ -16,7 +18,8 @@ use std::{
 
 pub(crate) struct Payload {
     channel: Arc<Channel>,
-    slots: Option<Arc<tokio::sync::Semaphore>>,
+    slots: Option<Arc<Slots>>,
+    progress: Arc<Progress>,
     id: u64,
     started: AtomicBool,
     completed: AtomicBool,
@@ -25,11 +28,13 @@ impl Payload {
     pub(super) fn new(
         channel: Arc<Channel>,
         id: u64,
-        slots: Option<Arc<tokio::sync::Semaphore>>,
+        slots: Option<Arc<Slots>>,
+        progress: Arc<Progress>,
     ) -> Self {
         Self {
             channel,
             slots,
+            progress,
             id,
             started: AtomicBool::new(false),
             completed: AtomicBool::new(false),
@@ -38,10 +43,10 @@ impl Payload {
     pub(crate) fn pipelined(&self) -> bool {
         self.slots.is_some()
     }
-    pub(crate) async fn admit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    pub(crate) async fn admit(&self) -> Option<Slot> {
         match &self.slots {
-            Some(slots) => Ok(Some(slots.clone().acquire_owned().await?)),
-            None => Ok(None),
+            Some(slots) => Some(slots.admit(&self.progress).await),
+            None => None,
         }
     }
     pub(crate) fn open(

@@ -100,7 +100,7 @@ impl Session {
         // ordinary callback session can use.
         let capacity = super::tuning::small_object_capacity(SHORT as u64).unwrap_or_else(|_| {
             args.streams
-                .concurrency
+                .concurrency()
                 .min(self.objects.available_permits())
         });
         let objects = args
@@ -441,7 +441,7 @@ async fn execute(
                 .await;
             }
             let slot = match callback {
-                Some(callback) => callback.admit().await?,
+                Some(callback) => callback.admit().await,
                 None => None,
             };
             let descriptor = match descriptor {
@@ -699,7 +699,7 @@ fn upload_metadata(plan: &Plan<'_>) -> Option<std::collections::HashMap<String, 
 struct Input {
     descriptor: Descriptor,
     commit: Option<Descriptor>,
-    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    slot: Option<crate::stream_mapping::Slot>,
 }
 
 async fn upload(
@@ -1329,7 +1329,7 @@ async fn download(
         ready.push_back(Bytes::copy_from_slice(&part));
     }
     let _slot = match callback {
-        Some(callback) => callback.admit().await?,
+        Some(callback) => callback.admit().await,
         None => None,
     };
     let (output, commit) = match callback {

@@ -25,6 +25,7 @@ struct Hello {
     version: u64,
     #[serde(default)]
     pipeline: Option<bool>,
+    max_callbacks: Option<usize>,
 }
 
 pub(super) struct Channel {
@@ -34,6 +35,9 @@ pub(super) struct Channel {
     pub pipeline: bool,
     /// With an explicit false, batch within the original entry bound.
     pub batch: bool,
+    /// Opt in separately from pipelining. Older callback pools cannot
+    /// necessarily run additional producer/consumer pairs concurrently.
+    pub maximum: Option<usize>,
 }
 impl Channel {
     pub fn connect(fd: RawFd) -> Result<Self> {
@@ -56,6 +60,7 @@ impl Channel {
             socket: Mutex::new(socket),
             pipeline: false,
             batch: false,
+            maximum: None,
         };
         channel.send(Message::Hello { version: VERSION }, &[])?;
         let mut socket = channel.socket.lock().unwrap();
@@ -81,6 +86,13 @@ impl Channel {
         drop(socket);
         channel.pipeline = hello.pipeline.unwrap_or(false);
         channel.batch = hello.pipeline.is_some();
+        if let Some(maximum) = hello.max_callbacks {
+            ensure!(
+                channel.pipeline && (1..=256).contains(&maximum),
+                "max_callbacks needs pipeline and a maximum from 1 to 256"
+            );
+            channel.maximum = Some(maximum);
+        }
         Ok(channel)
     }
     pub fn send(&self, message: Message<'_>, descriptors: &[RawFd]) -> Result<()> {

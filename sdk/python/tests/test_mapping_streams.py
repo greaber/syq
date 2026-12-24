@@ -79,6 +79,35 @@ class MappingStreamCopies(unittest.TestCase):
                            for i in range(6)]
                 self.client.cp(mapping=entries, into=self.root, **options)
         self.assertEqual([reply["pipeline"] for reply in replies], [True, False, False])
+        self.assertEqual(replies[0]["max_callbacks"], 6)
+        self.assertTrue(all("max_callbacks" not in reply for reply in replies[1:]))
+
+    def test_automatic_pool_accounts_for_paired_streams_and_open_descriptors(self):
+        import resource
+        from unittest.mock import patch
+        from syq._callback_runtime import _capacity
+        source = syq.StreamSource(lambda fd: fd.write(b"payload"))
+        destination = syq.StreamDestination(lambda fd: fd.read())
+        producers = {i: syq.MappingEntry(source, str(i)) for i in range(1024)}
+        pairs = {i: syq.MappingEntry(source, destination) for i in range(1024)}
+        with patch("resource.getrlimit", return_value=(resource.RLIM_INFINITY, resource.RLIM_INFINITY)):
+            self.assertEqual(_capacity(producers), 256)
+            self.assertEqual(_capacity(pairs), 128)
+        with patch("resource.getrlimit", return_value=(64, 64)), patch("os.listdir", return_value=list(range(24))):
+            self.assertEqual(_capacity(producers), 12)
+            self.assertEqual(_capacity(pairs), 6)
+
+    def test_automatic_pairs_fit_a_pool_smaller_than_the_old_default(self):
+        from unittest.mock import patch
+        payload = os.urandom(500000)
+        got = []
+        with patch("syq._callback_runtime._capacity", return_value=1):
+            self.client.cp(mapping=[
+                syq.MappingEntry(syq.StreamSource(lambda out: out.write(payload)),
+                                 syq.StreamDestination(lambda reader: got.append(reader.read())))
+                for _ in range(8)
+            ])
+        self.assertEqual(got, [payload] * 8)
 
     def test_batch_and_range_callbacks_share_a_bounded_pool_and_run_once(self):
         import hashlib
@@ -101,7 +130,7 @@ class MappingStreamCopies(unittest.TestCase):
             downloads.append(syq.MappingEntry(
                 name, syq.StreamDestination(lambda reader, i=i: received.update({i: reader.read()})),
                 expected_hash=expected))
-        uploaded = self.client.cp(mapping=uploads, into=self.root)
+        uploaded = self.client.cp(mapping=uploads, into=self.root, stream_concurrency=4)
         self.assertEqual(sorted(calls), list(range(len(contents))))
         self.assertLessEqual(len(workers), 8)
         self.assertEqual(uploaded.bytes_transferred, sum(sizes))

@@ -87,7 +87,7 @@ what they do.
 | `into`, `into_new`, `into_existing` | Destination directory |
 | `as_`, `as_new`, `as_existing` | Exact destination path |
 | `mapping` | `Mapping`, `MapStream`, manifest path, or iterable of `MappingEntry`, instead of selectors; conflicts with `as_*`, `prune`, and `prune_before`. Async clients also accept `AsyncMapping` and async iterables |
-| `stream_concurrency` | Limit active entries to `1` through `256`. By default (`None`), run callbacks for up to four entries at once and overlap network work |
+| `stream_concurrency` | By default (`None`), tune callback concurrency and overlap network work. Set `1` through `256` to limit whole active entries |
 | `follow_dst` | Follow destination symlinks |
 | `prune`, `dry_run` | Mirror or preview the copy |
 | `compare` | `"metadata"` (size and modification time, the default), `"size"`, `"hash"` (BLAKE3), `"blake3"`, `"sha256"`, `"md5"`, or `"xxh3-128"` |
@@ -394,12 +394,20 @@ Use callbacks to produce or consume an entry's bytes in your own code.
 `dst` of a `MappingEntry` whose `kind` is `None` or `"file"`. Callbacks work
 only in a `cp(mapping=...)` call, not in a saved manifest.
 
-Entries with paths copy first. By default syq then runs callbacks for up
-to four entries at once. It can read ahead and send small files
-together. After a producer returns, the next one can start while syq finishes
-publishing the previous upload. If you set `stream_concurrency`, the limit
-counts each entry until it finishes. Use `stream_concurrency=1` if each entry
-must finish before the next starts. A failed entry does not undo the others.
+Entries with paths copy first. By default syq starts callbacks for up to
+four entries at a time. When more callbacks are waiting, syq tries different
+counts and keeps increases that improve throughput. Callbacks that wait for
+I/O can overlap. Callbacks that share a CPU or lock may run best with fewer
+workers. The SDK allows up to 256 callback workers per copy, fewer when
+resources are limited. An entry with both a producer and a consumer needs
+two workers. A paced copy or one following links keeps the initial limit.
+
+Syq can read ahead and send small files together. After a producer returns,
+the next one can start while syq finishes publishing the previous upload.
+If your code needs to limit memory, connections or other resources it owns,
+set `stream_concurrency`. This counts each entry until it finishes,
+including publication. Use `stream_concurrency=1` if each entry must finish
+before the next starts. A failed entry does not undo the others.
 
 A producer gets a writable binary file object. Its entry is published only if
 it returns normally, and cancelled if it raises, even after closing the file

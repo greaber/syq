@@ -247,7 +247,7 @@ def pack(directory, output):
 
 syq.cp(mapping=[syq.MappingEntry(syq.StreamSource(partial(pack, name)), f"{name}.tar")
                 for name in ("images", "labels")],
-       to="s3://backups", into="dataset", stream_concurrency=2)
+       to="s3://backups", into="dataset")
 ```
 
 `StreamDestination(consumer)` receives downloaded bytes the same way; see

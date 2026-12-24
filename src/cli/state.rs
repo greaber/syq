@@ -124,8 +124,14 @@ pub(crate) struct StreamCopy {
     pub(crate) plan: Option<crate::descriptor_copy::Plan>,
     pub(crate) http_source: Option<crate::http_source::Plan>,
     pub(crate) mapping_fd: Option<i32>,
-    pub(crate) concurrency: usize,
+    pub(crate) concurrency: Option<usize>,
     pub(crate) preserve_times: bool,
+}
+impl StreamCopy {
+    /// Also used by clients that predate automatic callback admission.
+    pub(crate) fn concurrency(&self) -> usize {
+        self.concurrency.unwrap_or(4)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

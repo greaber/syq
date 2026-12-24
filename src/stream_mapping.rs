@@ -1,7 +1,10 @@
 //! Whole-manifest programmatic streams over shared native stream sessions.
+mod admission;
 mod channel;
 mod manifest;
 mod payload;
+pub(crate) use admission::Slot;
+use admission::Slots;
 pub(crate) use payload::Payload;
 
 use crate::{
@@ -101,9 +104,15 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             && args.transfer.bwlimit_bytes == 0
             && !args.follows_native_destination_paths()
             && !args.follows_native_source_paths()
-            && args.streams.concurrency > 1
+            && args.streams.concurrency() > 1
             && manifest.callbacks.len() > 1)
-            .then(|| Arc::new(tokio::sync::Semaphore::new(args.streams.concurrency)));
+            .then(|| {
+                let maximum = channel
+                    .maximum
+                    .filter(|_| args.streams.concurrency.is_none())
+                    .map(|n| admission::capacity(n, manifest.callbacks.len()));
+                Slots::new(args.streams.concurrency(), maximum)
+            });
         let result = (|| {
             // Containers are checked before either phase. Per-entry placement then
             // addresses its final path, without repeating a container's -new test.
@@ -203,7 +212,7 @@ struct Callbacks<'a> {
     sessions: &'a Sessions,
     resources: &'a Arc<copy::session::Resources>,
     writer: &'a Arc<ResultsWriter>,
-    slots: Option<Arc<tokio::sync::Semaphore>>,
+    slots: Option<Arc<Slots>>,
 }
 
 /// Run the callback entries concurrently over the shared sessions, adding
@@ -252,12 +261,19 @@ fn run_callback_phase(
         // The v1 client can opt in to independent admission of live
         // callbacks and pending network work. Old clients retain their
         // original end-to-end entry bound.
-        let window = if !shared.channel.pipeline {
-            args.streams.concurrency
-        } else if shared.slots.is_some() && !shared.sessions.files.is_empty() {
-            copy::batch::WINDOW
-        } else {
-            args.streams.concurrency.max(shared.sessions.object_window)
+        let window = match &shared.slots {
+            Some(slots) if shared.channel.pipeline => {
+                let queued = if shared.sessions.files.is_empty() {
+                    shared.sessions.object_window
+                } else {
+                    copy::batch::WINDOW
+                };
+                slots.maximum.max(queued.min(slots.window))
+            }
+            _ => args
+                .streams
+                .concurrency()
+                .min(shared.channel.maximum.unwrap_or(usize::MAX)),
         };
         let entries = stream::iter(entries)
             .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))
@@ -331,6 +347,7 @@ async fn run_callback(
         shared.channel.clone(),
         entry.id,
         shared.slots.clone(),
+        controls.progress.clone(),
     ));
     let local_cancel = Arc::new(AtomicBool::new(false));
     let result = if *cancelled.borrow() {
@@ -542,7 +559,7 @@ impl Sessions {
                 let mut session = crate::s3::stream::Session::connect(
                     options,
                     &controls,
-                    args.streams.concurrency,
+                    args.streams.concurrency(),
                     streams,
                     args.storage.authorization.clone(),
                 )
@@ -696,7 +713,7 @@ impl Sessions {
             if args.dry_run {
                 return Ok(());
             }
-            let _slot = payload.admit().await?;
+            let _slot = payload.admit().await;
             let (input, producer) = payload.open(true, cancelled.clone())?;
             let (output, consumer) = payload.open(false, cancelled)?;
             Box::pin(copy::parallel::direct(
