@@ -25,6 +25,8 @@ pub(super) enum Received {
     Opened(usize),
     /// It asks whether this server can be reached. This is the answer.
     Probe(Vec<u8>),
+    /// It asks to let in what its sender sends from this port.
+    LetIn(u16),
 }
 
 /// The most threads that share one end's connections.
@@ -280,7 +282,7 @@ impl Engine {
         };
         let accepting = self.side == Side::Server && self.thread == 0;
         if id == packet::NO_CONNECTION && accepting {
-            return self.answer_probe(datagram);
+            return self.answer(datagram);
         }
         let known = self.slots.get(&id).copied();
         if known.is_none() && (!accepting || self.used.contains(&id)) {
@@ -315,15 +317,18 @@ impl Engine {
         }
     }
 
-    fn answer_probe(&mut self, datagram: &mut [u8]) -> Received {
+    /// What a server does with a packet that belongs to no connection.
+    fn answer(&mut self, datagram: &mut [u8]) -> Received {
         let length = datagram.len();
-        let packet = self.common.keys.open(datagram).and_then(packet::parse);
-        let (Side::Server, Some(Packet::Probe { sent })) = (self.side, packet) else {
-            return Received::Ignored;
-        };
-        self.probes += 1;
         let keys = &self.common.keys;
-        Received::Probe(packet::probe(keys, self.probes, sent, true, length))
+        match keys.open(datagram).and_then(packet::parse) {
+            Some(Packet::Probe { sent }) => {
+                self.probes += 1;
+                Received::Probe(packet::probe(keys, self.probes, sent, true, length))
+            }
+            Some(Packet::LetIn { port }) => Received::LetIn(port),
+            _ => Received::Ignored,
+        }
     }
 
     /// Fill `out` with the next packets to send, all for the connection whose
@@ -568,6 +573,17 @@ mod tests {
         /// Pass packets for `time`. Those of a connection take `delay` of its
         /// id. What the server sends is lost while `lost` says so.
         fn run(&mut self, time: Time, delay: fn(u32) -> Time, lost: impl Fn(Time) -> bool) {
+            self.pass(time, delay, |end, now| end == 0 || !lost(now));
+        }
+
+        /// The same with packets that only get through if this one that an end
+        /// sends `passes`.
+        fn pass(
+            &mut self,
+            time: Time,
+            delay: fn(u32) -> Time,
+            mut passes: impl FnMut(usize, Time) -> bool,
+        ) {
             let until = self.now + time;
             let mut out = Vec::new();
             while self.now < until {
@@ -575,7 +591,7 @@ mod tests {
                     while self.engines[end].transmit(self.now, &mut out).is_some() {
                         for datagram in out.chunks(self.engines[end].sent_segment()) {
                             let id = packet::header(datagram).unwrap().0;
-                            if end == 0 || !lost(self.now) {
+                            if passes(end, self.now) {
                                 let at = std::cmp::Reverse(self.now + delay(id));
                                 self.under_way.push((at, 1 - end, datagram.to_vec()));
                             }
@@ -623,6 +639,44 @@ mod tests {
         ends.write(1, 0, 6);
         ends.run(40 * SECOND, delay, |_| true);
         assert!(!ends.engines[1].take_failed().is_empty());
+    }
+
+    #[test]
+    fn a_connection_outlasts_what_the_firewall_remembers() {
+        // It lets in what the client sends for as long as something passed in
+        // the last half minute. What the server sends always gets out.
+        let mut ends = Ends::new(20 * MILLISECOND);
+        let delay = |_| 10 * MILLISECOND;
+        ends.engines[0].open(0, 7);
+        ends.write(0, 0, 8);
+        let mut passed = 0;
+        let mut firewall = |end: usize, now: Time, down: std::ops::Range<Time>| {
+            let passes = !down.contains(&now) && (end == 1 || now < passed + 30 * SECOND);
+            if passes {
+                passed = now;
+            }
+            passes
+        };
+        // Being idle is no reason to forget it.
+        ends.pass(300 * SECOND, delay, |end, now| firewall(end, now, 0..0));
+        let arrived = |ends: &mut Ends| ends.engines[1].connection(0).taken();
+        ends.write(0, 0, 100);
+        ends.pass(SECOND, delay, |end, now| firewall(end, now, 0..0));
+        assert_eq!(arrived(&mut ends), 108);
+        // The network is down for two minutes, while the client has more.
+        ends.write(0, 0, 100);
+        let down = ends.now..ends.now + 120 * SECOND;
+        let until = down.clone();
+        ends.pass(120 * SECOND, delay, |end, now| {
+            firewall(end, now, until.clone())
+        });
+        assert_eq!(arrived(&mut ends), 108);
+        ends.pass(2 * SECOND, delay, |end, now| {
+            firewall(end, now, down.clone())
+        });
+        assert_eq!(arrived(&mut ends), 208);
+        assert!(ends.engines[0].take_failed().is_empty());
+        assert!(ends.engines[1].take_failed().is_empty());
     }
 
     #[test]

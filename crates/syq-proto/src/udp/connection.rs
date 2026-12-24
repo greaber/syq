@@ -40,6 +40,10 @@ const REMEMBERED_RANGES: usize = 512;
 /// The client says it is there after this long without sending, which also
 /// keeps NAT and firewall state alive.
 const KEEPALIVE: Time = 5 * SECOND;
+/// A server that has not heard from the client for this long asks whether it is
+/// there. After an interruption of the network, its firewall may have forgotten
+/// the client, and lets it in again only once the server has sent something.
+const UNHEARD: Time = 10 * SECOND;
 /// A peer not heard from for this long is gone. TCP waits about as long, so
 /// that a copy outlasts an interruption of the network.
 const SILENCE: Time = 900 * SECOND;
@@ -478,7 +482,7 @@ impl Connection {
                 self.acknowledge(now, &ack, ranges, &mut path.lock().unwrap())?;
             }
             Packet::Reset => return Err(Broken("the other end closed the connection")),
-            Packet::Probe { .. } | Packet::ProbeReply { .. } => {
+            Packet::Probe { .. } | Packet::ProbeReply { .. } | Packet::LetIn { .. } => {
                 return Err(Broken("a probe on a connection"))
             }
         }
@@ -751,7 +755,7 @@ impl Connection {
                 self.hold_back(path);
             }
         }
-        if self.side == Side::Client && now >= self.asked_at + KEEPALIVE {
+        if now >= self.keepalive() {
             self.probes = self.probes.max(1);
             self.asked_at = now;
         }
@@ -776,12 +780,17 @@ impl Connection {
         Ok(())
     }
 
+    /// When to send something if there is no other reason to.
+    fn keepalive(&self) -> Time {
+        let again = self.asked_at + KEEPALIVE;
+        match self.side {
+            Side::Client => again,
+            Side::Server => again.max(self.heard_at + UNHEARD),
+        }
+    }
+
     /// The next time anything here needs attention, apart from sending data.
     pub(super) fn deadline(&self, path: &Controller) -> Time {
-        let keepalive = match self.side {
-            Side::Client => self.asked_at + KEEPALIVE,
-            Side::Server => Time::MAX,
-        };
         [
             self.ack_due,
             self.loss_deadline(path),
@@ -791,7 +800,7 @@ impl Connection {
         ]
         .into_iter()
         .flatten()
-        .chain([keepalive, self.heard_at + SILENCE])
+        .chain([self.keepalive(), self.heard_at + SILENCE])
         .min()
         .expect("a deadline")
     }

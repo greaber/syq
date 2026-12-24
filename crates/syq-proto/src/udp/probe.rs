@@ -1,5 +1,6 @@
 //! Finding out which of a server's addresses answer over UDP.
 
+use super::doorbell::REPEATS;
 use super::engine::{LARGEST_SEGMENT, SMALL_SEGMENT};
 use super::packet::{self, Keys, Packet, Side};
 use super::socket::{self, now, Arrival, Peer, Receiver, Sender};
@@ -21,14 +22,9 @@ const SIZES: [usize; 5] = [
     1232,
     SMALL_SEGMENT,
 ];
-/// When to ask again, in case packets are lost.
-const REPEATS: [Time; 5] = [
-    0,
-    10 * MILLISECOND,
-    40 * MILLISECOND,
-    120 * MILLISECOND,
-    300 * MILLISECOND,
-];
+/// When a server answers a port that it was asked to have let in, its answer to
+/// one that it was not may still be on its way for this long.
+const GRACE: Time = 3 * MILLISECOND;
 
 /// An address that answers over UDP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,27 +33,48 @@ pub struct Route {
     pub round_trip: Duration,
     /// The largest datagram that got through both ways.
     pub segment: usize,
+    /// It only answers ports that the server had its firewall let in.
+    pub guarded: bool,
 }
 
 /// Probes that run in the background until this is dropped.
 pub struct Probes {
     found: Arc<(Mutex<Vec<Route>>, Condvar)>,
     dropped: Arc<AtomicBool>,
+    let_in: Vec<UdpSocket>,
 }
 
 impl Probes {
     /// Ask at every address for at most `wait`. Use a secret for one call
     /// only: a second one would repeat its packet numbers.
-    pub fn start(addresses: Vec<SocketAddr>, secret: &[u8], wait: Duration) -> io::Result<Self> {
+    ///
+    /// `let_in` are sockets from [`super::bind`] whose port the server was
+    /// asked to have let in ([`super::let_in`]), if there are any.
+    pub fn start(
+        addresses: Vec<SocketAddr>,
+        secret: &[u8],
+        wait: Duration,
+        let_in: Vec<UdpSocket>,
+    ) -> io::Result<Self> {
+        let sockets = let_in.iter().map(UdpSocket::try_clone);
+        let sockets = Sockets {
+            let_in: sockets.collect::<io::Result<_>>()?,
+            others: [true, false]
+                .into_iter()
+                .filter_map(|v4| addresses.iter().find(|address| address.is_ipv4() == v4))
+                .filter_map(|like| socket::unconnected(*like).ok())
+                .collect(),
+        };
         let probes = Self {
             found: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
             dropped: Arc::new(AtomicBool::new(false)),
+            let_in,
         };
         let keys = Keys::new(secret, Side::Client);
         let (found, dropped) = (probes.found.clone(), probes.dropped.clone());
         std::thread::Builder::new()
             .name("syq-udp-probe".into())
-            .spawn(move || run(&addresses, &keys, wait, &found, &dropped))?;
+            .spawn(move || run(&addresses, &sockets, &keys, wait, &found, &dropped))?;
         Ok(probes)
     }
 
@@ -75,6 +92,12 @@ impl Probes {
             found = changed.wait_timeout(found, left).unwrap().0;
         }
     }
+
+    /// The socket that a [`super::Client`] for a guarded `route` needs.
+    pub fn doorbell(&self, route: &Route) -> Option<UdpSocket> {
+        let socket = of_family(&self.let_in, &route.address);
+        socket.filter(|_| route.guarded)?.try_clone().ok()
+    }
 }
 
 impl Drop for Probes {
@@ -83,10 +106,28 @@ impl Drop for Probes {
     }
 }
 
+struct Sockets {
+    let_in: Vec<UdpSocket>,
+    /// Their ports are new to the server.
+    others: Vec<UdpSocket>,
+}
+
+fn of_family<'a>(sockets: &'a [UdpSocket], address: &SocketAddr) -> Option<&'a UdpSocket> {
+    sockets.iter().find(|socket| {
+        socket
+            .local_addr()
+            .is_ok_and(|local| local.is_ipv4() == address.is_ipv4())
+    })
+}
+
 struct Candidate {
     address: SocketAddr,
-    round_trip: Option<Time>,
+    /// When it first answered, and in what time at best.
+    answered_at: Option<Time>,
+    round_trip: Time,
     segment: usize,
+    /// It answers a port that it does not know.
+    open: bool,
 }
 
 impl Candidate {
@@ -94,33 +135,34 @@ impl Candidate {
     fn largest(&self) -> usize {
         SIZES[usize::from(self.address.is_ipv6())]
     }
+
+    /// From when on it is known whether it is open.
+    fn known_from(&self) -> Option<Time> {
+        let answered = self.answered_at.filter(|_| self.segment > 0)?;
+        Some(if self.open {
+            answered
+        } else {
+            answered + GRACE
+        })
+    }
 }
 
 fn run(
     addresses: &[SocketAddr],
+    sockets: &Sockets,
     keys: &Keys,
     wait: Duration,
     result: &(Mutex<Vec<Route>>, Condvar),
     dropped: &AtomicBool,
 ) {
-    let sockets: Vec<UdpSocket> = [true, false]
-        .into_iter()
-        .filter_map(|v4| addresses.iter().find(|address| address.is_ipv4() == v4))
-        .filter_map(|like| socket::unconnected(*like).ok())
-        .collect();
-    let socket_for = |address: &SocketAddr| {
-        sockets.iter().find(|socket| {
-            socket
-                .local_addr()
-                .is_ok_and(|local| local.is_ipv4() == address.is_ipv4())
-        })
-    };
     let mut candidates: Vec<Candidate> = addresses
         .iter()
         .map(|address| Candidate {
             address: *address,
-            round_trip: None,
+            answered_at: None,
+            round_trip: Time::MAX,
             segment: 0,
+            open: false,
         })
         .collect();
     let began = now();
@@ -130,36 +172,48 @@ fn run(
     let mut receiver = Receiver::new();
     loop {
         let time = now();
+        publish(&candidates, time, result);
         if time >= deadline
             || dropped.load(Ordering::Relaxed)
-            || candidates
-                .iter()
-                .all(|candidate| candidate.segment == candidate.largest())
+            || candidates.iter().all(|candidate| {
+                candidate.segment == candidate.largest()
+                    && candidate.known_from().is_some_and(|at| at <= time)
+            })
         {
             return;
         }
         if REPEATS.get(asked).is_some_and(|at| time >= began + at) {
             asked += 1;
             for candidate in &candidates {
-                let Some(socket) = socket_for(&candidate.address) else {
-                    continue;
-                };
-                let sizes = candidate.segment + 1..=candidate.largest();
-                for size in SIZES.into_iter().filter(|size| sizes.contains(size)) {
+                let mut ask = |socket: &UdpSocket, size: usize| {
                     number += 1;
                     let probe = packet::probe(keys, number, time, false, size);
                     let to = Peer {
                         address: candidate.address,
                         local: None,
                     };
-                    let _ = Sender::new().send(socket, Some(&to), &probe, size);
+                    let _ = Sender::new().send(socket, Some(&to), &probe, probe.len());
+                };
+                let let_in = of_family(&sockets.let_in, &candidate.address);
+                let other = of_family(&sockets.others, &candidate.address);
+                let sizes = candidate.segment + 1..=candidate.largest();
+                for size in SIZES.into_iter().filter(|size| sizes.contains(size)) {
+                    let_in.or(other).into_iter().for_each(|one| ask(one, size));
+                }
+                if !candidate.open && let_in.is_some() {
+                    other.into_iter().for_each(|one| ask(one, 0));
                 }
             }
         }
         let next = REPEATS.get(asked).map_or(deadline, |at| began + at);
-        let mut watched: Vec<_> = sockets
-            .iter()
-            .map(|socket| libc::pollfd {
+        let known = candidates.iter().filter_map(Candidate::known_from);
+        let next = known.filter(|at| *at > time).fold(next, Time::min);
+        let all = || {
+            let let_in = sockets.let_in.iter().map(|socket| (socket, false));
+            let_in.chain(sockets.others.iter().map(|socket| (socket, true)))
+        };
+        let mut watched: Vec<_> = all()
+            .map(|(socket, _)| libc::pollfd {
                 fd: socket.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
@@ -168,7 +222,7 @@ fn run(
         // Not for long, in case nobody wants to know any more.
         let limit = next.min(deadline).saturating_sub(time);
         socket::wait(&mut watched, limit.min(50 * MILLISECOND));
-        for socket in &sockets {
+        for (socket, is_other) in all() {
             let _ = receiver.receive(socket, |datagram, Arrival { at, from }| {
                 let size = datagram.len();
                 let known = candidates.iter_mut().find(|candidate| {
@@ -182,13 +236,14 @@ fn run(
                 else {
                     return;
                 };
-                let round_trip = at.saturating_sub(sent).max(1);
-                let best = candidate.round_trip.get_or_insert(round_trip);
-                *best = (*best).min(round_trip);
-                candidate.segment = candidate.segment.max(size);
+                candidate.answered_at.get_or_insert(at);
+                candidate.round_trip = candidate.round_trip.min(at.saturating_sub(sent).max(1));
+                candidate.open |= is_other;
+                if size >= SMALL_SEGMENT {
+                    candidate.segment = candidate.segment.max(size);
+                }
             });
         }
-        publish(&candidates, result);
     }
 }
 
@@ -197,13 +252,13 @@ fn same(a: SocketAddr, b: SocketAddr) -> bool {
     a.ip() == b.ip() && a.port() == b.port()
 }
 
-fn publish(candidates: &[Candidate], (found, changed): &(Mutex<Vec<Route>>, Condvar)) {
-    let routes = candidates.iter().filter_map(|candidate| {
-        Some(Route {
-            address: candidate.address,
-            round_trip: Duration::from_nanos(candidate.round_trip?),
-            segment: candidate.segment,
-        })
+fn publish(candidates: &[Candidate], time: Time, (found, changed): &(Mutex<Vec<Route>>, Condvar)) {
+    let known = |candidate: &&Candidate| candidate.known_from().is_some_and(|at| at <= time);
+    let routes = candidates.iter().filter(known).map(|candidate| Route {
+        address: candidate.address,
+        round_trip: Duration::from_nanos(candidate.round_trip),
+        segment: candidate.segment,
+        guarded: !candidate.open,
     });
     *found.lock().unwrap() = routes.collect();
     changed.notify_all();
