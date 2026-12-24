@@ -1855,7 +1855,7 @@ fn what_exists_between_buckets_needs_only_the_listings() {
 /// refused, a copy that goes by what exists soon does without.
 #[test]
 fn what_exists_among_many_others_is_asked_about() {
-    for (count, divides) in [(20, "0"), (20, "1"), (100, "0"), (100, "1")] {
+    for (count, divides) in [(20, "0"), (20, "1"), (100, "0"), (100, "1"), (1000, "0")] {
         for refused in [false, true] {
             let mut store = uploaded(count);
             store.divides = divides;
@@ -1872,8 +1872,10 @@ fn what_exists_among_many_others_is_asked_about() {
                 store.forget();
                 let counts = store.between(&["--srcs-in", "backup/tree", policy]);
                 let case = format!("{count} {divides} {refused} {policy} {counts:?}");
-                // All of them would take 30.
-                assert!(asked(&counts, "LIST") <= 15, "{case}");
+                // A look at the destination, and what lists the source. In a
+                // documented order, three pages at the destination.
+                let most = if divides == "1" { 6 } else { 4 };
+                assert!(asked(&counts, "LIST") <= most, "{case}");
                 assert!(asked(&counts, "HEAD") <= 1 + 2 * count, "{case}");
                 let copied = if policy == "--only-existing" {
                     0

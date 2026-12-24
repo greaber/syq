@@ -430,12 +430,21 @@ notice if the destination has the same contents as another kind of object,
 written after the source, such as a file in place of a symlink, or if you may no
 longer read an object that has not changed.
 
-With `--if-exists=keep`, the listing shows which objects are there, also between
-services. Syq asks only about those it doesn't show, unless you add `--where`,
-`--copy-if`, `--auth-from` or a mapping. So it doesn't notice if you may not read
-the source of an object that it keeps, and `files_unchanged` in the
-[results](automation.md) also counts the symlinks among these. If you may not
-list the destination, syq asks about each object.
+With `--if-exists=keep` or `--only-existing`, listings show what is there, also
+between services. Syq then skips an object without asking about it, or its
+source, if it is there with `keep`, or if it is missing with `--only-existing`.
+It still asks about an object before it writes it, unless a copy between services
+finds the destination empty. So one that someone else has created or deleted
+meanwhile is treated by what it is then. Because of the shortcut:
+
+- You get no error if you may not read the source of a skipped object. So with
+  `--prune`, which deletes nothing after an error, syq then goes on to delete.
+- In the [results](automation.md), `files_unchanged` also counts the symlinks
+  among the skipped objects.
+
+Syq asks about every object if you may not list the destination, or if you add
+`--where`, `--copy-if`, `--auth-from`, `--s3-version-id` or a mapping. So does
+`syq mv`.
 
 ### Large prefixes
 

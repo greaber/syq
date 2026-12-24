@@ -42,7 +42,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, OnceLock,
+        Arc,
     },
     time::Duration,
 };
@@ -532,11 +532,10 @@ impl Engine {
         }))
     }
     /// List the destination, for a copy that lists its source meanwhile and
-    /// tells `planned` how much that is. If neither was listed before, the source
-    /// has to turn out large enough first. For a copy that goes by what exists, it
-    /// also has to hold what is there, or else be so large that a few pages are
-    /// worth learning that most is missing.
-    async fn list_copies(&self, planned: &OnceLock<usize>) -> Result<()> {
+    /// tells `planned` when it has. If neither was listed before, the source
+    /// has to turn out large enough first, or for a copy that goes by what
+    /// exists, to have most of the first objects that are there.
+    async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
         let prefix = self.copies_prefix()?;
         // Several sources are not where their copies are, and the destination
         // need not hear of a directory with nothing but a marker, if this copy
@@ -593,13 +592,10 @@ impl Engine {
                 None => sources.shown() >= discovery::BACKGROUND_KEYS,
             };
             while !expected() && !enough() {
-                match planned.get() {
-                    Some(planned) if from.is_some() && self.args.existing && *planned >= PAGE => {
-                        break
-                    }
-                    Some(_) => return Ok(()),
-                    None => tokio::time::sleep(LOOK).await,
+                if planned.load(Relaxed) {
+                    return Ok(());
                 }
+                tokio::time::sleep(LOOK).await;
             }
         }
         let requests = self
@@ -625,10 +621,8 @@ impl Engine {
     /// Run `plan`, and list the destination beside it, for as long as that is
     /// not far larger than the source. Once there is a plan, at least half of
     /// what the listing shows have to be copies of what is planned. Otherwise
-    /// the listing that follows the plan decides what is worth it. Only
-    /// `--only-existing` goes on for as many keys as it plans, since a complete
-    /// listing spares the requests about what is missing. Returns whether the
-    /// destination is far larger, too.
+    /// the listing that follows the plan decides what is worth it. Returns
+    /// whether the destination is far larger, too.
     pub(super) async fn plan_beside_copies(
         &self,
         plan: impl Future<Output = Result<super::DownloadPlan>>,
@@ -637,16 +631,16 @@ impl Engine {
         let Some((sources, seen)) = both.zip(self.seen.get()) else {
             return Ok((plan.await?, false));
         };
-        let size = OnceLock::new();
+        let is_planned = AtomicBool::new(false);
         let mut plan = pin!(plan);
-        let mut copies = Box::pin(self.list_copies(&size));
+        let mut copies = Box::pin(self.list_copies(&is_planned));
         let mut planned = None;
         let (mut enough, mut larger) = (0, false);
         let listed = loop {
             tokio::select! {
                 found = &mut plan, if planned.is_none() => {
                     let found = found?;
-                    let _ = size.set(found.jobs.len());
+                    is_planned.store(true, Relaxed);
                     enough = found.jobs.len().div_ceil(16);
                     planned = Some(found);
                     // Objects named one by one are asked about.
@@ -670,8 +664,7 @@ impl Engine {
                 let step = planned.jobs.len().div_ceil(LOOKS).max(1);
                 let some = planned.jobs.iter().step_by(step);
                 let copied = some.filter(|job| job.shown(self)).count() * step;
-                let misses = self.args.existing && shown <= planned.jobs.len();
-                if copied * 2 < shown.min(UNKNOWN) && !misses {
+                if copied * 2 < shown.min(UNKNOWN) {
                     break Ok(());
                 }
                 enough = shown * 2;
