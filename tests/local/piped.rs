@@ -1013,7 +1013,9 @@ fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {
         }
         let mut child = command.start().unwrap();
         let mut pipe = child.stdin.take().unwrap();
-        let data = 9 << 20;
+        // Little enough for one worker. The server can complain about others that
+        // it still starts then.
+        let data = 1 << 20;
         pipe.write_all(&vec![7; data]).unwrap();
         wait_for_bytes(&t.path("into"), data as u64);
         assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
