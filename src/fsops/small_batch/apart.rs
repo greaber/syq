@@ -33,12 +33,15 @@ const OTHERS: usize = 3;
 /// can do, which then takes longer for everything.
 const MOST: usize = 16;
 
+/// A directory: the root's identity and the path from there.
+type Directory = (u64, u64, Vec<u8>);
+
 /// The runs under way on network filesystems, by the directory they change.
-static RUNS: Mutex<BTreeMap<(u64, u64, Vec<u8>), usize>> = Mutex::new(BTreeMap::new());
+static RUNS: Mutex<BTreeMap<Directory, usize>> = Mutex::new(BTreeMap::new());
 
 /// A run of changes to one directory, which others count while it goes on.
 pub(super) struct Run {
-    directory: Option<(u64, u64, Vec<u8>)>,
+    directory: Option<Directory>,
     /// How many others there were when it began.
     others: usize,
 }
@@ -376,8 +379,16 @@ mod tests {
     }
 
     fn write(ops: &mut FsOps, puts: Vec<SmallPut>) -> Vec<crate::proto::ApplyResult> {
+        write_and_tell(ops, puts).0
+    }
+
+    /// The same, with whether the sender learns that files were staged apart.
+    fn write_and_tell(
+        ops: &mut FsOps,
+        puts: Vec<SmallPut>,
+    ) -> (Vec<crate::proto::ApplyResult>, bool) {
         match ops.handle(&Request::PutSmallBatch(puts)) {
-            Response::AppliedInTurns(results, _) => results,
+            Response::AppliedInTurns(results, turns) => (results, turns.apart),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -396,13 +407,14 @@ mod tests {
         for (count, files, apart) in [(3, 20, 1), (6, 8, 1), (2, 20, 0), (3, 7, 0)] {
             let tree = crate::test_support::tempdir().unwrap();
             let (mut ops, root) = receiver(tree.path());
-            let others = others(&root, count);
-            let results = write(&mut ops, puts(files));
+            // Those that have ended do not count.
+            drop(others(&root, 5));
+            let _others = others(&root, count);
+            let (results, told) = write_and_tell(&mut ops, puts(files));
             assert!(results.iter().all(Result::is_ok), "{results:?}");
             assert_eq!(published(tree.path()), (names(files), apart));
+            assert_eq!(told, apart == 1);
             assert!(!ops.stages_beside);
-            drop(others);
-            assert!(RUNS.lock().unwrap().is_empty());
         }
     }
 
@@ -522,6 +534,31 @@ mod tests {
         let mut others = names(10);
         others.retain(|name| !["12", "16"].contains(&name.as_str()));
         assert_eq!(published(tree.path()), (others, 1));
+    }
+
+    #[test]
+    fn a_directory_that_is_not_empty_yet_goes_a_little_later() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let (_ops, root) = receiver(tree.path());
+        let target = RootedTarget {
+            root,
+            relative: RelativePath::new(b"many/10").unwrap(),
+            label: tree.path().join("many/10"),
+            create_missing_parents: false,
+        };
+        let own = OwnDirectory::create(&target, sidecars::begin_apart(1).unwrap()).unwrap();
+        let path = tree.path().join("many").join(&own.suffix);
+        // As if a file that was removed there were still open.
+        let hidden = path.join(".fuse_hidden");
+        fs::write(&hidden, b"").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                fs::remove_file(&hidden).unwrap();
+            });
+            drop(own);
+        });
+        assert!(!path.exists());
     }
 
     #[test]

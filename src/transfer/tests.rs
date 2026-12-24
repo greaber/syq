@@ -3366,6 +3366,47 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
 }
 
 #[test]
+fn requests_are_larger_once_a_reply_tells_of_files_that_were_staged_apart() {
+    for apart in [false, true] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, true);
+        sched.release_preflighted_work();
+        for i in 0..80 {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(32),
+            ..Default::default()
+        }));
+        let dst = Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new(move |request| {
+                let Request::PutSmallBatch(puts) = request else {
+                    panic!("unexpected request {request:?}")
+                };
+                let turns = crate::proto::DirectoryTurns {
+                    waited: std::time::Duration::ZERO,
+                    held: std::time::Duration::from_secs(3600),
+                    apart,
+                };
+                Response::AppliedInTurns(vec![Ok(Applied::Done); puts.len()], turns)
+            })),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        worker.fast_batch_files = 8;
+        worker.process_item(sched.next()).unwrap();
+        let Some(Item::File(next)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        let larger = if apart { 16 } else { 8 };
+        assert_eq!(sched.directory_batch(next, 8), Some(larger));
+    }
+}
+
+#[test]
 fn requests_to_a_slow_destination_hold_what_it_does_at_once() {
     use std::time::Duration;
     for (reads_fast, busy, expected) in [

@@ -212,9 +212,7 @@ pub fn is_partial_name(name: &OsStr) -> bool {
 /// Pruning keeps them, and `clean-partials` removes them with the stages that a
 /// killed copy left there.
 pub(crate) fn is_stage_directory_name(name: &OsStr) -> bool {
-    name.as_bytes().starts_with(PARTIAL_MARKER.as_bytes())
-        && name.len() == PARTIAL_MARKER.len() + 16
-        && is_partial_name(name)
+    name.len() == PARTIAL_MARKER.len() + 16 && is_partial_name(name)
 }
 
 /// Absolute, normalized form of a path, resolved the way the kernel resolves

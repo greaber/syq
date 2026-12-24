@@ -1047,9 +1047,9 @@ impl Spread {
             (3.0 * needed).ceil() as usize
         };
         let batch = Self::BATCH.as_secs_f64() * self.files / held;
-        // It pays to create a directory for more files. Workers then hold
-        // the one that the files are for only for a part of their time, but
-        // more files would still keep others waiting longer.
+        // Requests that stage files apart create a directory each, which pays
+        // for more files. Although they leave the directory to others for
+        // much of their time, those would wait longer for even more.
         let least = if self.apart { 16 } else { 8 };
         self.batch = (needed < 1.5 || self.apart).then_some((batch as usize).clamp(least, 64));
     }

@@ -302,14 +302,22 @@ fn hold_with_stage_directories(t: &Tmp) -> (Child, PathBuf) {
     command
         .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
         .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation)
+        .env("SYQ_TEST_SIDECAR_SWEEP_READY_FILE", t.path("sweeping"))
+        .env("SYQ_TEST_SIDECAR_SWEEP_CONTINUE_FILE", t.path("sweep"))
         // However busy the machine is, runs can end before the process does.
         .env("SYQ_TEST_TERMINATION_CAP_MS", "30000");
     let mut child = start_job(&mut command);
     wait_for_confinement_marker(&mut child, &ready, "staged small files");
+    let mut most = 0;
     wait_until("files staged in a directory of their own", || {
         let directories = stage_directories(&t.path("dst/many"));
-        directories.iter().any(|own| !own_sidecars(own).is_empty())
+        let held = directories.iter().map(|own| own_sidecars(own).len());
+        most = held.max().unwrap_or(0);
+        most > 0
     });
+    // Each is written and closed before a further one is opened, as a server
+    // may allow only a few open files.
+    assert!(most <= 8, "{most} files at a time");
     (child, continuation)
 }
 
@@ -344,14 +352,37 @@ fn directories_of_temporary_files_go_with_an_interrupted_copy() {
         let t = Tmp::new();
         let (child, continuation) = hold_with_stage_directories(&t);
         let many = t.path("dst/many");
+        let files = || {
+            let entries = fs::read_dir(&many).unwrap().flatten();
+            let files = entries.filter(|entry| entry.file_type().unwrap().is_file());
+            let mut names: Vec<_> = files
+                .map(|file| file.file_name().into_string().unwrap())
+                .filter(|name| name != FOREIGN)
+                .collect();
+            names.sort();
+            names
+        };
         signal_group(&child, signal);
+        let mut before = None;
         if signal != libc::SIGKILL {
+            wait_until("the receiver to begin to clean up", || {
+                t.path("sweeping").exists()
+            });
+            release_confinement_barrier(&t.path("sweep"));
+            wait_until("temporary files beside their names to go", || {
+                !files().iter().any(|name| name.contains(".syq-tmp."))
+            });
+            before = Some(files());
             release_confinement_barrier(&continuation);
         }
         let (status, stderr, _) = finish(child, Duration::from_secs(20));
         assert_eq!(status.signal(), Some(signal), "{stderr}");
         let left = stage_directories(&many);
         assert_eq!(!left.is_empty(), signal == libc::SIGKILL, "{left:?}");
+        if let Some(before) = before {
+            // Whatever was under way was given up.
+            assert_eq!(files(), before);
+        }
         assert_published_intact(&t);
         // A rerun leaves them alone.
         assert_output_ok(&copy_into_one_directory(&t).run().unwrap());

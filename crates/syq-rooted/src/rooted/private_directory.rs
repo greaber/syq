@@ -34,17 +34,20 @@ impl Root {
             "new entries of the directory inherit an access list"
         );
         parent.create_directory(0o700)?;
-        PrivateDirectory::open(&parent).inspect_err(|_| {
-            let _ = unlink_at(
-                parent.directory().as_raw_fd(),
-                &parent.leaf,
-                libc::AT_REMOVEDIR,
-            );
-        })
+        PrivateDirectory::adopt(&parent)
     }
 }
 
 impl PrivateDirectory {
+    /// Take the directory that was just created as `parent`'s leaf, or remove
+    /// it if it cannot be used.
+    fn adopt(parent: &ResolvedParent<'_>) -> Result<Self> {
+        Self::open(parent).inspect_err(|_| {
+            let directory = parent.directory().as_raw_fd();
+            let _ = unlink_at(directory, &parent.leaf, libc::AT_REMOVEDIR);
+        })
+    }
+
     fn open(parent: &ResolvedParent<'_>) -> Result<Self> {
         let directory = open_directory_at(parent.directory(), parent.leaf.as_bytes())?;
         let metadata = directory.metadata()?;
@@ -179,9 +182,14 @@ mod tests {
             let path = tree.path().join("own");
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            let opened = PrivateDirectory::open(&root.resolve_parent(&relative("own")).unwrap());
-            assert_eq!(opened.is_ok(), usable, "{mode:o}");
-            fs::remove_dir(&path).unwrap();
+            let parent = root.resolve_parent(&relative("own")).unwrap();
+            let adopted = PrivateDirectory::adopt(&parent);
+            assert_eq!(
+                (adopted.is_ok(), path.exists()),
+                (usable, usable),
+                "{mode:o}"
+            );
+            let _ = fs::remove_dir(&path);
         }
         // Nor one that was there before.
         fs::create_dir(tree.path().join("own")).unwrap();
