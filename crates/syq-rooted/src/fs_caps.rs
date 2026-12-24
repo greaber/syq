@@ -1140,32 +1140,35 @@ fn mount_has_option(file: &File, key: FileSystemKey, option: &[u8]) -> bool {
         })
 }
 
-/// Whether changes to all directories beneath this one wait for each other
+/// Whether changes to all directories beneath each of these wait for each other
 /// (`TypeFacts::one_tree`), with no other filesystem mounted there.
-pub fn in_one_tree(directory: &File) -> bool {
-    #[cfg(target_os = "linux")]
-    {
+#[cfg(target_os = "linux")]
+pub fn in_one_tree<'a>(mut directories: impl Iterator<Item = &'a File>) -> bool {
+    let mounts = std::cell::OnceCell::new();
+    directories.all(|directory| {
         file_system_of(directory).is_ok_and(|it| it.facts().one_tree)
-            && !has_mounts_beneath(directory)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = directory;
-        false
-    }
+            && !has_mounts_beneath(directory, mounts.get_or_init(mounts_here))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn in_one_tree<'a>(_: impl Iterator<Item = &'a File>) -> bool {
+    false
+}
+
+/// What `/proc/self/mountinfo` says, or nothing if it cannot be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn mounts_here() -> Vec<u8> {
+    std::fs::read("/proc/self/mountinfo").unwrap_or_default()
 }
 
 /// Whether another filesystem is mounted somewhere beneath `directory`, as
-/// far as can be seen.
+/// far as `mounts` (`mounts_here`) show.
 #[cfg(target_os = "linux")]
-pub(crate) fn has_mounts_beneath(directory: &File) -> bool {
+pub(crate) fn has_mounts_beneath(directory: &File, mounts: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let path = std::fs::read_link(crate::sys::proc_fd_path(directory));
-    path.and_then(|path| {
-        let mounts = std::fs::read("/proc/self/mountinfo")?;
-        Ok(any_mounted_beneath(&mounts, path.as_os_str().as_bytes()))
-    })
-    .unwrap_or(false)
+    std::fs::read_link(crate::sys::proc_fd_path(directory))
+        .is_ok_and(|path| any_mounted_beneath(mounts, path.as_os_str().as_bytes()))
 }
 
 #[cfg(target_os = "linux")]

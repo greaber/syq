@@ -1236,9 +1236,7 @@ pub(crate) fn remove_listed(
     }
 
     let concurrency = crate::deletion::Concurrency::filesystem(workers).in_one_tree(|| {
-        // The first selection stands for all of them.
-        let first = resolved.first().and_then(ResolvedSelection::directory);
-        first.is_some_and(syq_rooted::fs_caps::in_one_tree)
+        syq_rooted::fs_caps::in_one_tree(resolved.iter().filter_map(ResolvedSelection::directory))
     });
     let shared = Arc::new(Shared {
         listed,

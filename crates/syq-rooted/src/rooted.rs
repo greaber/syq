@@ -649,7 +649,8 @@ impl Root {
     pub fn one_tree(&self) -> bool {
         #[cfg(target_os = "linux")]
         return *self.one_tree.get_or_init(|| {
-            self.type_facts().one_tree && !crate::fs_caps::has_mounts_beneath(&self.directory)
+            use crate::fs_caps::{has_mounts_beneath, mounts_here};
+            self.type_facts().one_tree && !has_mounts_beneath(&self.directory, &mounts_here())
         });
         #[cfg(not(target_os = "linux"))]
         false
