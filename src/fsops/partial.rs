@@ -4324,6 +4324,18 @@ impl FsOps {
         // HashAndHold's next request must consume the retained descriptor.
         // Any other request means the controller abandoned that comparison
         // (for example because the source hash failed), so release it here.
+        // So does the file held to reuse its chunks, once a request comes that
+        // is no part of that.
+        if self.moved_basis.is_some()
+            && !matches!(
+                req,
+                Request::ListChunks { .. }
+                    | Request::SeedMoved { .. }
+                    | Request::WritePieces { .. }
+            )
+        {
+            self.moved_basis = None;
+        }
         // A small-file batch is carried out with the receiver choosing its
         // modes, which it records in the batch's puts.
         let put_results = match req {
@@ -4920,12 +4932,12 @@ impl FsOps {
                 path,
                 source,
                 hold,
-                off,
-                len,
+                from,
+                to,
                 sizes,
             } => self
-                .list_chunks(path, source.as_ref(), *hold, (*off, *len), *sizes)
-                .map(Response::Chunks),
+                .list_chunks(path, source.as_ref(), *hold, (*from, *to), *sizes)
+                .map(|(start, chunks)| Response::Chunks { start, chunks }),
             Request::ReadPieces {
                 path,
                 source,
@@ -4951,22 +4963,23 @@ impl FsOps {
             Request::SeedMoved {
                 path,
                 copy_id,
-                len,
                 attempt,
-                create,
-                last,
+                window,
+                clear,
                 pieces,
+                keep_from,
+                last,
             } => {
                 let seeded = self.seed_moved(
                     PartialTarget { path, id: copy_id },
-                    *len,
                     *attempt,
-                    *create,
-                    pieces,
+                    moved::Seed {
+                        window: *window,
+                        clear: *clear,
+                        pieces,
+                    },
                 );
-                if *last || seeded.is_err() {
-                    self.moved_basis = None;
-                }
+                self.forget_moved(*keep_from, *last || seeded.is_err());
                 seeded.map(Response::MovedSeeded)
             }
             Request::HashBlocks {

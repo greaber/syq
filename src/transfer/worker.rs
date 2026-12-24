@@ -2307,8 +2307,8 @@ impl Worker {
         let size = job.entry.size;
         let opts = self.opts.clone();
         let mut upload_piece = None;
-        // Bytes sent while planning.
-        let mut sent = 0;
+        // The first range to send is searched for elsewhere in the old file.
+        let mut searched = false;
 
         let planned: Result<Plan> = (|| {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
@@ -2336,10 +2336,8 @@ impl Worker {
             }
 
             if job.comparison == RangeComparison::Moved {
-                let existing = job.dst_entry.as_deref().context("nothing was compared")?;
-                let rest = self.reuse_moved(idx, &job, existing.size())?;
-                sent = rest.sent;
-                return Ok(Plan::Send(rest.ranges));
+                searched = true;
+                return Ok(Plan::Send(vec![(0, size)]));
             }
 
             // A file a grouped comparison already found different, or could not
@@ -2560,11 +2558,13 @@ impl Worker {
                     return Ok(Plan::Send(full()));
                 }
             }
-            if let Some(existing) = final_entry {
-                if self.finds_moved(&job, existing)? {
-                    let rest = self.reuse_moved(idx, &job, existing.size())?;
-                    sent = rest.sent;
-                    return Ok(Plan::Send(rest.ranges));
+            if let Some(existing) = final_entry.filter(|_| !prepared.has_candidates) {
+                if let Some(from) = self.finds_moved(&job, existing)? {
+                    searched = true;
+                    self.stage_comparison(idx, &job, true)?;
+                    let mut ranges = vec![(from, size)];
+                    ranges.extend((from > 0).then_some((0, from)));
+                    return Ok(Plan::Send(ranges));
                 }
             }
             // Probe equality without creating a sidecar. A difference restarts
@@ -2698,13 +2698,15 @@ impl Worker {
         if !job.wrote_in_place {
             self.progress
                 .bytes_unchanged
-                .fetch_add(size - to_send - sent, Relaxed);
+                .fetch_add(size - to_send, Relaxed);
         }
-        self.progress
-            .bytes_total
-            .fetch_sub(size - to_send - sent, Relaxed);
+        self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
         let empty_guard = ranges.is_empty().then(|| self.sched.begin_publication(idx));
-        match self.sched.start_ranges(idx, ranges, upload_piece) {
+        let split = searched.then_some(crate::sched::RangeSplit::SEARCHED);
+        match self
+            .sched
+            .start_ranges_with(idx, ranges, upload_piece, split)
+        {
             Some(h) => {
                 let start = h.lock().unwrap().pos;
                 let mut credited = 0;
@@ -3163,7 +3165,12 @@ impl Worker {
         })
     }
 
-    fn stage_comparison(&mut self, idx: usize, job: &WorkerJob, allow_final: bool) -> Result<()> {
+    pub(super) fn stage_comparison(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+        allow_final: bool,
+    ) -> Result<()> {
         self.receiver_holds(idx);
         let compare_final = match change_ok(
             self.dst.call(Request::StageBasis {
@@ -3390,7 +3397,7 @@ impl Worker {
             && !self.sched.is_upload_companion(idx)
     }
 
-    pub(super) fn prepare_file(
+    fn prepare_file(
         &mut self,
         idx: usize,
         job: &WorkerJob,
@@ -3713,8 +3720,14 @@ impl Worker {
             let range = h.lock().unwrap();
             range.end - range.pos
         };
-        let idx = h.lock().unwrap().idx;
+        let (idx, split) = {
+            let range = h.lock().unwrap();
+            (range.idx, range.split)
+        };
         let job = self.job(idx);
+        if split == Some(crate::sched::RangeSplit::SEARCHED) {
+            return self.transfer_searching_range(&job, h);
+        }
         if job.comparison != RangeComparison::Off {
             return self.transfer_comparing_range(&job, h, credited);
         }
@@ -4496,7 +4509,12 @@ impl Worker {
 
     pub(super) fn retry_credited_range(&self, handle: &RangeHandle, start: u64, credited: u64) {
         // Remove uncertain credit before making work visible to another worker.
-        let idx = handle.lock().unwrap().idx;
+        let (idx, start) = {
+            let range = handle.lock().unwrap();
+            // A search has seen to what it had begun.
+            let searched = range.split == Some(crate::sched::RangeSplit::SEARCHED);
+            (range.idx, if searched { range.pos } else { start })
+        };
         self.undo_progress(idx, credited);
         self.sched.retry_range(handle, start);
     }

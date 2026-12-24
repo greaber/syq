@@ -13170,61 +13170,151 @@ fn moved_chunks_are_copied_only_while_they_still_hold_what_was_listed() {
         least: 1024,
         average: 4096,
     };
-    for clone in [false, true] {
-        let temporary = crate::test_support::tempdir().unwrap();
-        let path = temporary.path().join("file");
-        let id = [13; 16];
-        let old: Vec<u8> = (0..300_000u32)
-            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
-            .collect();
-        fs::write(&path, &old).unwrap();
-        let mut ops = destination_ops(temporary.path());
-        let seed = |ops: &mut FsOps, len, create, pieces: &[Piece]| {
-            let target = PartialTarget {
-                path: b"file",
-                id: &id,
-            };
-            ops.seed_moved(target, len, 0, create, pieces)
+    let temporary = crate::test_support::tempdir().unwrap();
+    let path = temporary.path().join("file");
+    let id = [13; 16];
+    let old: Vec<u8> = (0..300_000u32)
+        .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+        .collect();
+    fs::write(&path, &old).unwrap();
+    let mut ops = destination_ops(temporary.path());
+    let seed = |ops: &mut FsOps, window, pieces: &[Piece]| {
+        let target = PartialTarget {
+            path: b"file",
+            id: &id,
         };
-        assert!(seed(&mut ops, 10, Some(clone), &[]).is_err());
-        let chunks = ops
-            .list_chunks(b"file", None, true, (0, old.len() as u64), sizes)
-            .unwrap();
-        let start = |n: usize| chunks[..n].iter().map(|c| c.len as usize).sum::<usize>();
-        // The first ten stay, the next five go away, and the rest moves up.
-        let gone = start(15) - start(10);
-        let len = old.len() - gone;
-        let piece = |to: usize, first, count: usize| Piece {
-            to: to as u64,
-            first,
-            count: count as u32,
-        };
-        let pieces = [
-            piece(0, 0, 10),
-            piece(start(10), 15, 5),
-            piece(start(20) - gone, 20, chunks.len() - 20),
-        ];
-        // One of them changes after it was listed.
-        let mut changed = old.clone();
-        changed[start(16)] ^= 1;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .write_all_at(&changed[start(16)..=start(16)], start(16) as u64)
-            .unwrap();
-        let failed = seed(&mut ops, len as u64, Some(clone), &pieces).unwrap();
-        assert_eq!(failed, [1]);
-        let staged = fs::read(partial_path(&path, &id).unwrap()).unwrap();
-        assert_eq!(staged.len(), len);
-        assert!(staged[..start(10)] == old[..start(10)]);
-        assert!(staged[start(20) - gone..] == old[start(20)..]);
-        // No piece may reach past the file, or name chunks that do not exist.
-        for bad in [piece(len, 0, 1), piece(0, chunks.len() as u32, 1)] {
-            assert!(seed(&mut ops, len as u64, None, &[bad]).is_err());
+        ops.seed_moved(
+            target,
+            0,
+            moved::Seed {
+                window,
+                clear: false,
+                pieces,
+            },
+        )
+    };
+    let list = |ops: &mut FsOps, from, to| ops.list_chunks(b"file", None, true, (from, to), sizes);
+    // Nothing is held yet, and no list to go on with.
+    assert!(seed(&mut ops, (0, 10), &[]).is_err());
+    assert!(list(&mut ops, None, 1000).is_err());
+    let (first, mut chunks) = list(&mut ops, Some(0), 500_000).unwrap();
+    let (next, more) = list(&mut ops, None, 2_000_000).unwrap();
+    let len =
+        |chunks: &[crate::chunks::Chunk]| -> u64 { chunks.iter().map(|c| u64::from(c.len)).sum() };
+    assert_eq!((first, next), (0, len(&chunks)));
+    chunks.extend(more);
+    assert_eq!(len(&chunks), old.len() as u64);
+    let start = |n: usize| len(&chunks[..n]);
+    // The first ten stay, the next five go away, and the rest moves up.
+    let gone = start(15) - start(10);
+    let size = old.len() as u64 - gone;
+    let target = PartialTarget {
+        path: b"file",
+        id: &id,
+    };
+    ops.seed_basis(target, size, 65536, Some(&[]), 0).unwrap();
+    let piece = |to, from, count: usize| Piece {
+        to,
+        from,
+        count: count as u32,
+    };
+    let pieces = [
+        piece(0, 0, 10),
+        piece(start(10), start(15), 5),
+        piece(start(20) - gone, start(20), chunks.len() - 20),
+    ];
+    // One of them changes after it was listed.
+    let mut changed = old.clone();
+    changed[start(16) as usize] ^= 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&[changed[start(16) as usize]], start(16))
+        .unwrap();
+    // Two windows, whose edge lies within a chunk.
+    let edge = start(3) + 7;
+    let staged = || fs::read(partial_path(&path, &id).unwrap()).unwrap();
+    assert!(seed(&mut ops, (0, edge), &pieces).unwrap().is_empty());
+    assert!(staged()[..edge as usize] == old[..edge as usize]);
+    assert!(staged()[edge as usize..].iter().all(|&byte| byte == 0));
+    let failed = seed(&mut ops, (edge, size), &pieces).unwrap();
+    assert!(!failed.is_empty() && failed.iter().all(|part| part.0 >= start(10)));
+    let bad = (start(16) - gone, start(17) - gone);
+    assert!(failed.iter().any(|part| part.0 <= bad.0 && bad.1 <= part.1));
+    let staged = staged();
+    for at in 0..size {
+        if !failed.iter().any(|part| (part.0..part.1).contains(&at)) {
+            let from = if at < start(10) { at } else { at + gone };
+            assert_eq!(staged[at as usize], old[from as usize]);
         }
-        assert!(fs::read(&path).unwrap() == changed);
     }
+    // No window reaches past the file, and no unknown chunk is used.
+    assert!(seed(&mut ops, (0, size + 1), &[]).is_err());
+    assert!(seed(&mut ops, (0, size), &[piece(0, 1, 1)]).is_err());
+    assert!(seed(&mut ops, (0, size), &[piece(0, old.len() as u64, 1)]).is_err());
+    // What was forgotten is unknown, and what is let go of is closed.
+    ops.forget_moved(start(4), false);
+    assert!(seed(&mut ops, (0, size), &[piece(0, 0, 1)]).is_err());
+    assert!(seed(&mut ops, (0, size), &[piece(0, start(4), 1)]).is_ok());
+    ops.forget_moved(0, true);
+    assert!(seed(&mut ops, (0, size), &[]).is_err());
+    assert!(fs::read(&path).unwrap() == changed);
+}
+
+/// A stage that began as a clone holds old contents. A source that chooses
+/// where its own end must not get some of them hashed beside these.
+#[test]
+fn a_window_is_cleared_of_old_contents_before_a_source_fills_it() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let path = temporary.path().join("file");
+    let id = [14; 16];
+    let old = vec![5; 1 << 20];
+    fs::write(&path, &old).unwrap();
+    let mut ops = destination_ops(temporary.path());
+    let target = || PartialTarget {
+        path: b"file",
+        id: &id,
+    };
+    ops.seed_basis(target(), old.len() as u64, 65536, None, 0)
+        .unwrap();
+    let staged = || fs::read(partial_path(&path, &id).unwrap()).unwrap();
+    assert!(staged() == old);
+    let sizes = crate::chunks::Sizes {
+        least: 65536,
+        average: 131_072,
+    };
+    ops.list_chunks(b"file", None, true, (Some(0), 1 << 20), sizes)
+        .unwrap();
+    let window = (131_072, 262_144);
+    let seed = moved::Seed {
+        window,
+        clear: true,
+        pieces: &[],
+    };
+    ops.seed_moved(target(), 0, seed).unwrap();
+    for (at, byte) in staged().into_iter().enumerate() {
+        let inside = (window.0..window.1).contains(&(at as u64));
+        assert_eq!(byte, if inside { 0 } else { 5 }, "at {at}");
+    }
+}
+
+/// The disk space of a file that was replaced is free once a request comes that
+/// has nothing to do with reusing its contents.
+#[test]
+fn another_request_lets_go_of_the_file_held_for_its_chunks() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    fs::write(temporary.path().join("file"), vec![1; 100_000]).unwrap();
+    let mut ops = destination_ops(temporary.path());
+    let sizes = crate::chunks::Sizes {
+        least: 1024,
+        average: 4096,
+    };
+    ops.list_chunks(b"file", None, true, (Some(0), 100_000), sizes)
+        .unwrap();
+    assert!(ops.moved_basis.is_some());
+    ops.handle(&Request::TransportStats);
+    assert!(ops.moved_basis.is_none());
 }
 
 #[test]
@@ -13238,6 +13328,6 @@ fn a_restricted_receiver_lists_no_chunks() {
         average: 4096,
     };
     assert!(ops
-        .list_chunks(b"file", None, true, (0, 100_000), sizes)
+        .list_chunks(b"file", None, true, (Some(0), 100_000), sizes)
         .is_err());
 }

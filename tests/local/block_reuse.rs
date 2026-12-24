@@ -1016,59 +1016,95 @@ fn by_default_an_appended_remote_file_reuses_its_old_blocks() {
     }
 }
 
-/// Copy `source` over `old` with a remote end, and return the summary.
-fn replace_remotely(source: &[u8], old: &[u8], pull: bool) -> serde_json::Value {
-    let t = Tmp::new();
-    let rsh = fake_rsh(&t);
-    t.expose_remote_syq();
-    write(&t.path("src/file"), source);
-    write(&t.path("dst/file"), old);
-    set_mtime(&t.path("dst/file"), 1);
-    let results = t.path("results.jsonl");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-    command.args(["cp", "--no-progress"]);
-    if pull {
-        command.args(["--from", "fake", "--srcs-in", &t.s("src")]);
-    } else {
-        command.args(["--srcs-in", &t.s("src"), "--to", "fake"]);
+/// A copy of one file over an old one, with a remote end some way off: nothing
+/// is searched for on a very short link.
+struct Replacement {
+    t: Tmp,
+    rsh: std::path::PathBuf,
+    pull: bool,
+}
+
+impl Replacement {
+    fn new(source: &[u8], old: &[u8], pull: bool) -> Self {
+        let t = Tmp::new();
+        let rsh = fake_rsh(&t);
+        t.expose_remote_syq();
+        write(&t.path("src/file"), source);
+        write(&t.path("dst/file"), old);
+        set_mtime(&t.path("dst/file"), 1);
+        Self { t, rsh, pull }
     }
-    command
-        .args(["--no-tcp", "--no-bootstrap", "--rsh"])
-        .arg(&rsh)
-        .args(["--into", &t.s("dst"), "--results"])
-        .arg(&results)
-        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-        .env("XDG_CACHE_HOME", t.path("cache"))
-        // Nothing is searched for on a very short link.
-        .env("SYQ_TEST_SSH_SETUP_MS", "5");
-    let out = command.run().unwrap();
-    assert_output_ok(&out);
-    assert!(read(&t.path("dst/file")) == source, "pull={pull}");
-    let names: Vec<_> = fs::read_dir(t.path("dst")).unwrap().collect();
-    assert_eq!(names.len(), 1, "nothing is left beside the file");
-    let records = fs::read_to_string(&results).unwrap();
-    serde_json::from_str(records.lines().last().unwrap()).unwrap()
+
+    fn run(&self, results: &str, variables: &[(&str, &str)]) -> std::process::Output {
+        let t = &self.t;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.args(["cp", "--no-progress"]);
+        if self.pull {
+            command.args(["--from", "fake", "--srcs-in", &t.s("src")]);
+        } else {
+            command.args(["--srcs-in", &t.s("src"), "--to", "fake"]);
+        }
+        command
+            .args(["--no-tcp", "--no-bootstrap", "--rsh"])
+            .arg(&self.rsh)
+            .args(["--into", &t.s("dst"), "--results"])
+            .arg(t.path(results))
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SSH_SETUP_MS", "5")
+            .env("SYQ_DEBUG", "1");
+        for (name, value) in variables {
+            command.env(name, value);
+        }
+        command.run().unwrap()
+    }
+
+    /// The bytes that a copy sent and kept, once it has succeeded.
+    fn succeeded(&self, out: &std::process::Output, results: &str) -> (u64, u64) {
+        assert_output_ok(out);
+        let source = read(&self.t.path("src/file"));
+        assert!(read(&self.t.path("dst/file")) == source, "{self:?}");
+        let names = fs::read_dir(self.t.path("dst")).unwrap().count();
+        assert_eq!(names, 1, "nothing is left beside the file");
+        let records = fs::read_to_string(self.t.path(results)).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(records.lines().last().unwrap()).unwrap();
+        let bytes = |name: &str| summary[name].as_u64().unwrap();
+        let (sent, kept) = (bytes("bytes_transferred"), bytes("bytes_unchanged"));
+        assert_eq!(sent + kept, source.len() as u64, "{self:?}: {summary}");
+        (sent, kept)
+    }
+}
+
+impl std::fmt::Debug for Replacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pull={}", self.pull)
+    }
+}
+
+/// Copy `source` over `old`, and return how many bytes that sent.
+fn replace_remotely(source: &[u8], old: &[u8], pull: bool) -> u64 {
+    let copy = Replacement::new(source, old, pull);
+    copy.succeeded(&copy.run("results", &[]), "results").0
 }
 
 #[test]
 fn contents_that_moved_in_a_remote_file_are_not_sent_again() {
-    // Files compared in groups, and one that is too large for that.
-    for mib in [6, 70] {
+    // Files compared in groups, and one that is too large for that, which is
+    // settled in several windows.
+    for mib in [6, 70, 200] {
         let old = prng(mib << 20, 887);
         let cut = old.len() / 3;
         let inserted = [&old[..1000], b"inserted", &old[1000..]].concat();
         let removed = [&old[..cut], &old[cut + 100_000..]].concat();
         for source in [inserted, removed] {
             for pull in [false, true] {
-                let summary = replace_remotely(&source, &old, pull);
-                let sent = summary["bytes_transferred"].as_u64().unwrap();
-                let kept = summary["bytes_unchanged"].as_u64().unwrap();
-                assert_eq!(sent + kept, source.len() as u64, "{summary}");
+                let sent = replace_remotely(&source, &old, pull);
                 // Chunks are larger where a remote source could learn from
                 // them what the old file holds.
-                let most = if pull { 2 << 20 } else { 100_000 };
-                assert!(sent > 0 && sent < most, "{mib} pull={pull}: {summary}");
+                let most = if pull { 1_500_000 } else { 300_000 };
+                assert!(sent > 0 && sent < most, "{mib} pull={pull}: {sent}");
             }
         }
     }
@@ -1082,9 +1118,8 @@ fn a_remote_file_with_many_small_changes_is_sent_in_pieces() {
         source.extend_from_slice(part);
         source.extend_from_slice(b"one more record");
     }
-    let summary = replace_remotely(&source, &old, false);
-    let sent = summary["bytes_transferred"].as_u64().unwrap();
-    assert!((210 * 15..210 * 16_384).contains(&sent), "{summary}");
+    let sent = replace_remotely(&source, &old, false);
+    assert!((210 * 15..210 * 16_384).contains(&sent), "{sent}");
 }
 
 #[test]
@@ -1094,9 +1129,125 @@ fn a_large_file_that_grew_and_changed_at_its_old_end_reuses_its_blocks_in_place(
     let end = old.len();
     source[end - 70_000..end].fill(7);
     for pull in [false, true] {
-        let summary = replace_remotely(&source, &old, pull);
-        let sent = summary["bytes_transferred"].as_u64().unwrap();
-        assert!((170_000..2 << 20).contains(&sent), "{summary}");
+        let sent = replace_remotely(&source, &old, pull);
+        assert!((170_000..2 << 20).contains(&sent), "{sent}");
+    }
+}
+
+/// Where a search brings nothing, blocks at the same offsets are still reused.
+#[test]
+fn a_search_in_vain_costs_no_reuse_in_place() {
+    for (mib, ends) in [(40, 4 << 20), (140, 9 << 20)] {
+        let old = prng(mib << 20, 894);
+        let mut source = [&old[..], &prng(100_000, 895)].concat();
+        let end = source.len() - ends;
+        source[..ends].copy_from_slice(&prng(ends, 896));
+        source[end..].copy_from_slice(&prng(ends, 897));
+        for pull in [false, true] {
+            let sent = replace_remotely(&source, &old, pull);
+            let changed = 2 * ends as u64;
+            assert!(
+                (changed..changed + (2 << 20)).contains(&sent),
+                "{mib} pull={pull}: {sent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_large_file_finds_contents_behind_a_large_removal() {
+    // A log of which the first part was cut off, and one that is all the end
+    // of a much larger one.
+    let old = prng(400 << 20, 898);
+    for (from, more) in [(350 << 20, 5000), (398 << 20, 70_000)] {
+        let source = [&old[from + 12_345..], &prng(more, 899)].concat();
+        for pull in [false, true] {
+            let sent = replace_remotely(&source, &old, pull);
+            assert!(sent < 1_500_000, "{from} pull={pull}: {sent}");
+        }
+    }
+}
+
+/// A source that ends early for a moment, while its chunks are listed, must not
+/// shift what comes after that.
+#[cfg(debug_assertions)]
+#[test]
+fn a_source_that_is_short_for_a_moment_is_copied_right() {
+    let old = prng(200 << 20, 900);
+    let source = [b"inserted", &old[..]].concat();
+    let copy = Replacement::new(&source, &old, false);
+    for (results, end) in [("one", 96 << 20), ("two", 10 << 20)] {
+        write(&copy.t.path("dst/file"), &old);
+        set_mtime(&copy.t.path("dst/file"), 1);
+        let end: u64 = end;
+        let end = end.to_string();
+        let out = copy.run(results, &[("SYQ_TEST_SHORT_SOURCE_LIST", &end)]);
+        copy.succeeded(&out, results);
+    }
+}
+
+/// What an interrupted copy left is worth more than the old file.
+#[test]
+fn an_earlier_partial_of_a_large_file_is_used_before_the_old_one() {
+    let source = prng(70 << 20, 901);
+    let old = prng(71 << 20, 902);
+    for pull in [false, true] {
+        let copy = Replacement::new(&source, &old, pull);
+        let partial = copy.t.path("dst/.file.syq-tmp.aaaaaaaaaaaaaaaa");
+        write(&partial, &source[..40 << 20]);
+        fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+        let out = copy.run("results", &[]);
+        let (sent, _) = copy.succeeded(&out, "results");
+        assert!(sent <= 34 << 20, "pull={pull}: {sent}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_connection_lost_during_the_search_costs_little() {
+    let old = prng(300 << 20, 903);
+    let mut source = [b"inserted", &old[..]].concat();
+    // Something for each kind of request.
+    source.splice(200 << 20..200 << 20, prng(3 << 20, 904));
+    for (pull, request) in [
+        (false, "list-chunks"),
+        (false, "seed-moved"),
+        (false, "write-pieces"),
+        (true, "list-chunks"),
+        (true, "read-pieces"),
+    ] {
+        for after in ["1", "2"] {
+            let copy = Replacement::new(&source, &old, pull);
+            let marker = copy.t.path("dropped");
+            let out = copy.run(
+                "results",
+                &[
+                    ("SYQ_TEST_DROP_AFTER_REQUEST", request),
+                    ("SYQ_TEST_DROP_AFTER_N_REQUESTS", after),
+                    ("SYQ_TEST_DROP_MARKER", marker.to_str().unwrap()),
+                ],
+            );
+            assert!(marker.exists(), "{request} {pull}");
+            let (sent, _) = copy.succeeded(&out, "results");
+            // The windows that were under way are sent.
+            assert!(sent < 280 << 20, "{request} {pull}: {sent}");
+        }
+    }
+    // A file that is settled in one window, and is not staged beforehand.
+    let old = prng(9 << 20, 905);
+    let source = [b"inserted", &old[..]].concat();
+    for request in ["list-chunks", "seed-moved", "write-pieces"] {
+        let copy = Replacement::new(&source, &old, false);
+        let marker = copy.t.path("dropped");
+        let out = copy.run(
+            "results",
+            &[
+                ("SYQ_TEST_DROP_AFTER_REQUEST", request),
+                ("SYQ_TEST_DROP_MARKER", marker.to_str().unwrap()),
+            ],
+        );
+        assert!(marker.exists(), "{request}");
+        copy.succeeded(&out, "results");
     }
 }
 
@@ -1107,38 +1258,16 @@ fn a_large_file_that_grew_and_changed_at_its_old_end_reuses_its_blocks_in_place(
 fn a_read_that_fails_while_pieces_are_sent_fails_the_file_and_keeps_the_old_one() {
     let old = prng(6 << 20, 891);
     let source = [b"inserted", &old[..]].concat();
-    let t = Tmp::new();
-    let rsh = fake_rsh(&t);
-    t.expose_remote_syq();
-    write(&t.path("src/file"), &source);
-    write(&t.path("dst/file"), &old);
-    set_mtime(&t.path("dst/file"), 1);
-    let run = |fail: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command
-            .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
-            .args(["--to", "fake", "--no-tcp", "--no-bootstrap", "--rsh"])
-            .arg(&rsh)
-            .args(["--into", &t.s("dst")])
-            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
-            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
-            .env("XDG_CACHE_HOME", t.path("cache"))
-            .env("SYQ_TEST_SSH_SETUP_MS", "5");
-        if fail {
-            command.env("SYQ_TEST_FAIL_READ_RANGE_NAME", "file");
-        }
-        command.run().unwrap()
-    };
-    let out = run(true);
+    let copy = Replacement::new(&source, &old, false);
+    let out = copy.run("failed", &[("SYQ_TEST_FAIL_READ_RANGE_NAME", "file")]);
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert!(
         stderr_of(&out).contains("test read-range failure"),
         "{out:?}"
     );
-    assert!(read(&t.path("dst/file")) == old);
-    // What it staged is used by the next run.
-    assert_output_ok(&run(false));
-    assert!(read(&t.path("dst/file")) == source);
+    assert!(read(&copy.t.path("dst/file")) == old);
+    let out = copy.run("results", &[]);
+    copy.succeeded(&out, "results");
 }
 
 #[test]
@@ -1146,9 +1275,7 @@ fn a_rewritten_remote_file_is_sent_whole() {
     for mib in [5, 70] {
         let (source, old) = (prng((mib << 20) + 77, 889), prng((mib + 1) << 20, 890));
         for pull in [false, true] {
-            let summary = replace_remotely(&source, &old, pull);
-            assert_eq!(summary["bytes_transferred"], source.len() as u64);
-            assert_eq!(summary["bytes_unchanged"], 0);
+            assert_eq!(replace_remotely(&source, &old, pull), source.len() as u64);
         }
     }
 }

@@ -2,33 +2,56 @@
 //! start: block comparisons only match at the same offsets, and find nothing
 //! once everything after a change has shifted.
 //!
-//! Both machines cut their version into content-defined chunks (`chunks`),
-//! this one compares the two lists, the destination copies what it has to
-//! where it belongs now, and only the rest crosses the network.
+//! This is another way to settle a range of a staged file, beside `comparing`.
+//! It takes the range one window at a time. Both machines cut their version
+//! into content-defined chunks (`chunks`), this one compares the two lists, and
+//! the destination puts what it has into the window. Short ranges that it lacks
+//! are sent here, together. Longer ones join the other ranges of the file, for
+//! any worker, which compares them at their own offsets as usual.
+//!
+//! While windows are settled, the next ones are listed. Of the old file, that
+//! is what lies around the same place, as far as contents have shifted so far,
+//! and one window more. What moved further than that is not found.
+//!
+//! A window begins and ends where a comparison block may. So whatever is left
+//! of the range can go to the usual way at any time: when the search brings
+//! little and the other workers wait for something to send, when one of the
+//! files is not what it was, or when the connection is lost.
 
 use super::*;
-use crate::chunks::{self, Chunk, Piece, Reuse, Sizes};
+use crate::chunks::{self, Chunk, Reuse, Sizes, Table};
+use crate::sched::RangeSplit;
 use std::collections::VecDeque;
 
-/// Requests sent to a connection before its first reply.
-const REQUESTS_AHEAD: usize = 8;
-/// Blocks of a large file to look at first.
-const PROBES: u64 = 8;
-/// Bytes in their old place that are worth a clone of the file.
-const CLONED: u64 = 4 << 20;
+const UNIT: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
 const LEAST_CHUNK: u32 = 1 << 10;
-const SEEDS_AHEAD: usize = 4;
-/// Up to this much is sent on this connection, as a changed file is that was
-/// compared in a group. Of more, only the ranges up to `PIECE` are.
-const SENT_HERE: u64 = 64 << 20;
-const PIECE: u64 = 256 << 10;
-const PIECES_AHEAD: usize = 16;
+/// Windows listed ahead of the one being settled.
+const WINDOWS_AHEAD: u64 = 3;
+const LEAST_WINDOW: u64 = 4 << 20;
+/// Most that sizes may differ for all between to be listed: windows.
+const NEAR_WINDOWS: i64 = 4;
+/// Most chunks of the old file to keep: 16 GiB of a large one.
+const MOST_CHUNKS: usize = 256 << 10;
+/// Shorter ranges are sent here.
+const LONG_RANGE: u64 = 512 << 10;
+/// Most bytes of pieces read, and written, that await replies.
+const PIECES_AHEAD: u64 = 16 << 20;
+/// Windows to judge the search by, and the part that has to be found in them.
+const JUDGED: usize = 4;
+const WORTHWHILE: u64 = 4;
+/// Blocks of a large file to look at: over all of it, and near its old end.
+const PROBES: u64 = 16;
+const END_PROBES: u64 = 4;
+/// Smaller old files have too little to offer.
+const LEAST_SHARE: u64 = 16;
 
 /// Within a machine room the network can be faster than both ends read, cut
 /// and hash their files.
 const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
 /// Unless its link is known to be no faster than this.
 const SLOW_LINK_MBPS: u32 = 2500;
+/// At any distance, one that is this fast is.
+const FAST_LINK_MBPS: u32 = 20_000;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Link {
@@ -53,26 +76,245 @@ impl Link {
     }
 
     fn slower_than_searching(self) -> bool {
-        self.round_trip.is_some_and(|time| time >= NEAR)
-            || self.speed_mbps.is_some_and(|speed| speed <= SLOW_LINK_MBPS)
+        match self.speed_mbps {
+            Some(speed) if speed <= SLOW_LINK_MBPS => true,
+            Some(speed) if speed >= FAST_LINK_MBPS => false,
+            _ => self.round_trip.is_some_and(|time| time >= NEAR),
+        }
     }
 }
 
-/// What `Worker::reuse_moved` leaves to do.
-pub(super) struct Rest {
-    /// The ranges still to send.
-    pub ranges: Vec<(u64, u64)>,
-    /// Bytes it has sent.
-    pub sent: u64,
+/// How far one version of the file has been listed.
+#[derive(Default)]
+struct Listing {
+    /// Asked for.
+    asked: u64,
+    /// Received, without a gap from where the list began.
+    known: u64,
+    /// The next request says where to begin.
+    begins: Option<u64>,
 }
 
-/// Requests to put pieces in place that await replies, by their first piece.
-#[derive(Default)]
-struct Seeding {
-    waiting: VecDeque<usize>,
-    /// Pieces that no longer held what was listed.
-    changed: Vec<usize>,
-    failed: Option<anyhow::Error>,
+/// A window whose requests await replies.
+struct Unit {
+    start: u64,
+    end: u64,
+    /// Parts of it that went to the other ranges of the file.
+    given: Vec<(u64, u64)>,
+    waiting: usize,
+    reused: u64,
+    sent: u64,
+    /// Some of it was not sent: do the window again in the usual way.
+    again: bool,
+}
+
+impl Unit {
+    /// What the search has to answer for.
+    fn own(&self) -> Vec<(u64, u64)> {
+        let mut own = Vec::new();
+        let mut at = self.start;
+        for &(start, end) in &self.given {
+            if at < start {
+                own.push((at, start));
+            }
+            at = end;
+        }
+        if at < self.end {
+            own.push((at, self.end));
+        }
+        own
+    }
+}
+
+enum FromSource {
+    List,
+    Pieces {
+        unit: u64,
+        ranges: Vec<(u64, u32)>,
+        bytes: u64,
+    },
+}
+
+enum FromDestination {
+    Staged,
+    List { to: u64 },
+    Seeded { unit: u64, found: Vec<(u64, u64)> },
+    Written { unit: u64, bytes: u64 },
+}
+
+struct Search {
+    size: u64,
+    old_size: u64,
+    sizes: Sizes,
+    /// Windows end at multiples of this.
+    window: u64,
+    /// The usual way does without the search's own sending of long ranges.
+    alone: bool,
+    clear: bool,
+    new: Listing,
+    old: Listing,
+    /// Chunks of the new file from the window to settle on.
+    chunks: VecDeque<(u64, Chunk)>,
+    table: Table,
+    /// How much further on in the old file contents were found last.
+    shift: i64,
+    jumped: bool,
+    /// Found bytes and all bytes of the last windows.
+    judged: VecDeque<(u64, u64)>,
+    units: VecDeque<Unit>,
+    /// The number of the first of these.
+    first_unit: u64,
+    source: VecDeque<FromSource>,
+    destination: VecDeque<FromDestination>,
+    reading: u64,
+    writing: u64,
+    /// Nothing more is asked for, and what still comes from the source is
+    /// dropped.
+    stopped: bool,
+    holds: bool,
+}
+
+impl Search {
+    fn new(from: u64, size: u64, old_size: u64, least: u32) -> Self {
+        let window = (size - from)
+            .checked_next_power_of_two()
+            .map_or(chunks::WINDOW, |n| n.clamp(LEAST_WINDOW, chunks::WINDOW));
+        let listing = || Listing {
+            asked: from,
+            known: from,
+            begins: Some(from),
+        };
+        Self {
+            size,
+            old_size,
+            sizes: Sizes::for_file(size.max(old_size.min(size.saturating_mul(4))), least),
+            window,
+            alone: false,
+            clear: false,
+            new: listing(),
+            old: listing(),
+            chunks: VecDeque::new(),
+            table: Table::default(),
+            shift: 0,
+            jumped: false,
+            judged: VecDeque::new(),
+            units: VecDeque::new(),
+            first_unit: 0,
+            source: VecDeque::new(),
+            destination: VecDeque::new(),
+            reading: 0,
+            writing: 0,
+            stopped: false,
+            holds: false,
+        }
+    }
+
+    /// Where the window ends that holds `at`.
+    fn window_end(&self, at: u64) -> u64 {
+        (at / self.window + 1)
+            .saturating_mul(self.window)
+            .min(self.size)
+    }
+
+    /// How much longer the old file is.
+    fn longer(&self) -> i64 {
+        self.old_size as i64 - self.size as i64
+    }
+
+    fn near(&self) -> i64 {
+        self.window as i64 * NEAR_WINDOWS
+    }
+
+    /// How far the old file has to be listed for a window that ends at `end`.
+    fn old_needed(&self, end: u64) -> u64 {
+        // What follows the last change is as much further on as the file was
+        // longer. Look there if that is not far.
+        let ahead = if self.longer() <= self.near() {
+            self.longer().max(0)
+        } else {
+            0
+        };
+        let end = end + self.window;
+        end.saturating_add_signed(self.shift.max(ahead))
+            .min(self.old_size)
+    }
+
+    /// Whether to go on at the place that contents behind a large removal had.
+    fn jump(&self, start: u64, found: u64, len: u64) -> Option<u64> {
+        let to = start.saturating_add_signed(self.longer() - self.window as i64) / UNIT * UNIT;
+        (!self.jumped && self.longer() > self.near() && found * 2 < len && to > self.old.asked)
+            .then_some(to)
+    }
+
+    /// What the last windows brought is too little to go on for.
+    fn brings_little(&self) -> bool {
+        let (found, all) = self
+            .judged
+            .iter()
+            .fold((0, 0), |sum, window| (sum.0 + window.0, sum.1 + window.1));
+        self.judged.len() >= JUDGED && found * WORTHWHILE < all
+    }
+
+    fn unit(&mut self, number: u64) -> &mut Unit {
+        let at = (number - self.first_unit) as usize;
+        &mut self.units[at]
+    }
+
+    /// The first chunk of the old file that a later window may use.
+    fn keep_from(&self, start: u64) -> u64 {
+        let back = self.shift.min(self.longer()).min(0) - self.window as i64;
+        let near = start.saturating_add_signed(back);
+        let most = if self.table.len() > MOST_CHUNKS {
+            self.table.last(MOST_CHUNKS).unwrap_or(0)
+        } else {
+            0
+        };
+        near.max(most)
+    }
+}
+
+/// Divide what a window lacks into short ranges to send here and long ones,
+/// which begin and end where a comparison block may.
+fn divide(missing: &[(u64, u64)], size: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let (mut short, mut long) = (Vec::new(), Vec::new());
+    for &(start, end) in missing {
+        let inner = start.next_multiple_of(UNIT);
+        let stop = if end == size { end } else { end / UNIT * UNIT };
+        if stop < inner || stop - inner < LONG_RANGE {
+            short.push((start, end));
+            continue;
+        }
+        long.push((inner, stop));
+        short.extend((start < inner).then_some((start, inner)));
+        short.extend((stop < end).then_some((stop, end)));
+    }
+    (short, long)
+}
+
+/// Requests for short ranges, each of a bounded size.
+fn batches(ranges: &[(u64, u64)]) -> Vec<(Vec<(u64, u32)>, u64)> {
+    let mut batches: Vec<(Vec<(u64, u32)>, u64)> = Vec::new();
+    let parts = ranges.iter().flat_map(|&(start, end)| {
+        (start..end)
+            .step_by(chunks::PIECES_BYTES as usize)
+            .map(move |at| (at, chunks::PIECES_BYTES.min(end - at)))
+    });
+    for (at, len) in parts {
+        match batches.last_mut() {
+            Some((batch, bytes))
+                if *bytes + len <= chunks::PIECES_BYTES && batch.len() < chunks::PIECES =>
+            {
+                batch.push((at, len as u32));
+                *bytes += len;
+            }
+            _ => batches.push((vec![(at, len as u32)], len)),
+        }
+    }
+    batches
+}
+
+fn malformed(what: &'static str) -> anyhow::Error {
+    anyhow::Error::new(RangeReplyMismatch).context(what)
 }
 
 impl Worker {
@@ -97,423 +339,689 @@ impl Worker {
             && matches!(job.target_condition, TargetCondition::Any)
             // With the same size, it was more likely changed in place.
             && existing.size() != job.entry.size
+            && existing.size() >= job.entry.size / LEAST_SHARE
             && existing.size().min(job.entry.size) >= chunks::LEAST_MOVED
     }
 
-    /// Whether a few blocks near the old end of a file too large to compare in
-    /// a group show that its contents seem to have moved.
-    pub(super) fn finds_moved(&mut self, job: &WorkerJob, existing: &Destination) -> Result<bool> {
+    /// Whether a few blocks of a file too large to compare in a group show that
+    /// its contents seem to have moved, and from where on. Before that, blocks
+    /// still match at their offsets.
+    pub(super) fn finds_moved(
+        &mut self,
+        job: &WorkerJob,
+        existing: &Destination,
+    ) -> Result<Option<u64>> {
         if !self.may_find_moved(job, existing) || job.entry.size <= self.compare_group_limits().0 {
-            return Ok(false);
+            return Ok(None);
         }
-        let block = crate::proto::MIN_HASH_BLOCK_BYTES;
-        let held = existing.size().min(job.entry.size) / block;
-        let step = (held / chunks::END / PROBES).max(1);
-        let requests = |path: PathBytes, source: Option<RegisteredPath>| -> Vec<Request> {
-            (0..PROBES)
-                .map_while(|i| (held - 1).checked_sub(i * step))
-                .map(|index| Request::HashBlocks {
-                    off: index * block,
-                    path: path.clone(),
-                    source: source.clone(),
-                    which: Which::Final,
-                    copy_id: self.copy_id(),
-                    block,
-                    len: block,
-                    attempt: job.attempt,
-                })
-                .collect()
+        let held = existing.size().min(job.entry.size) / UNIT;
+        let step = (held / chunks::END / END_PROBES).max(1);
+        let mut blocks: Vec<u64> = (0..PROBES).map(|i| held * i / PROBES).collect();
+        let last_part = held - held / chunks::END;
+        blocks.retain(|&block| block < last_part);
+        blocks.extend((0..END_PROBES).rev().map(|i| held - 1 - i * step));
+        blocks.dedup();
+        let requests = |path: PathBytes, source: Option<RegisteredPath>| -> VecDeque<Request> {
+            let request = |&index: &u64| Request::HashBlocks {
+                off: index * UNIT,
+                path: path.clone(),
+                source: source.clone(),
+                which: Which::Final,
+                copy_id: self.copy_id(),
+                block: UNIT,
+                len: UNIT,
+                attempt: job.attempt,
+            };
+            blocks.iter().map(request).collect()
         };
-        let ours = requests(job.src(), self.source_reference(job));
+        let mut ours = requests(job.src(), self.source_reference(job));
         let theirs = requests(job.dst(), None);
-        let (new, old) = match self.ask_both(ours, theirs) {
-            Ok(replies) => replies,
-            // What cannot be read now fails, or is replaced, as without this.
-            Err(error) if self.transport_dead() => return Err(error),
-            Err(_) => return Ok(false),
+        let count = theirs.len();
+        for request in theirs {
+            self.dst.send(request)?;
+        }
+        let mut new = Vec::new();
+        let ahead = if self.src.supports_request_pipelining() {
+            count
+        } else {
+            1
         };
-        for (new, old) in new.into_iter().zip(old) {
-            if Self::hashes(new)? == Self::hashes(old)? {
-                return Ok(false);
+        while !ours.is_empty() {
+            let some: Vec<_> = ours.drain(..ahead.min(ours.len())).collect();
+            let sent = some.len();
+            for request in some {
+                self.src.send(request)?;
+            }
+            for _ in 0..sent {
+                new.push(self.src.recv()?);
             }
         }
-        Ok(true)
+        let old = (0..count)
+            .map(|_| self.dst.recv())
+            .collect::<Result<Vec<_>>>()?;
+        let mut matching = Vec::new();
+        for (new, old) in new.into_iter().zip(old) {
+            let hash = |reply| match reply {
+                Response::Hashes(hashes) => Ok(Some(hashes)),
+                Response::Err(_) | Response::EndpointError(_) => Ok(None),
+                _ => Err(malformed("invalid reply to a request for a hash")),
+            };
+            let (Some(new), Some(old)) = (hash(new)?, hash(old)?) else {
+                // What cannot be read now fails, or is replaced, as without
+                // the search.
+                return Ok(None);
+            };
+            matching.push(new.len() == 1 && new == old);
+        }
+        let end = matching.iter().rev().take_while(|&&same| !same).count();
+        Ok((end as u64 >= END_PROBES).then(|| {
+            let last = matching.iter().rposition(|&same| same);
+            last.map_or(0, |i| (blocks[i] + 1) * UNIT)
+        }))
     }
 
-    /// Have the destination put what it has in place, and send it the many
-    /// short ranges that it lacks.
-    pub(super) fn reuse_moved(
+    pub(super) fn transfer_searching_range(
         &mut self,
-        idx: usize,
         job: &WorkerJob,
-        old_size: u64,
-    ) -> Result<Rest> {
-        let size = job.entry.size;
+        handle: &RangeHandle,
+    ) -> Result<()> {
+        let (idx, from) = {
+            let range = handle.lock().unwrap();
+            (range.idx, range.pos)
+        };
+        let Some(existing) = job.dst_entry.as_deref() else {
+            bail!("nothing to search for moved contents");
+        };
         // A source on another machine sees which of its chunks are asked for.
         // It learns nothing about smaller parts of a file here than a block
         // comparison would tell it.
         let least = if self.opts.src_remote {
-            crate::proto::MIN_HASH_BLOCK_BYTES as u32
+            UNIT as u32
         } else {
             LEAST_CHUNK
         };
-        let sizes = Sizes::for_file(size.max(old_size), least);
-        let (old, new) = match self.list_both(job, old_size, sizes) {
-            Ok(Some(lists)) => lists,
-            Err(error) if self.transport_dead() => return Err(error),
-            // Nothing is written yet. Send the file as if it were new.
-            Ok(None) | Err(_) => {
-                self.prepare_file(idx, job, true)?;
-                return Ok(Rest {
-                    ranges: vec![(0, size)],
-                    sent: 0,
-                });
-            }
-        };
-        let mut reuse = chunks::find(&old, &new, sizes.least);
-        let listed: u64 = new.iter().map(|chunk| u64::from(chunk.len)).sum();
-        // A source that changed is noticed before publication.
-        if listed < size {
-            chunks::add_range(&mut reuse.missing, listed, size);
-        }
-        ensure!(listed <= size, "source listed more than its size");
-        let reused: u64 = reuse.lens.iter().sum();
-        if crate::output::debug() {
-            crate::output::emit_diagnostic(format_args!(
-                "reusing {reused} of {size} bytes in {} pieces, sending {} ranges",
-                reuse.pieces.len(),
-                reuse.missing.len()
-            ));
-        }
-        // Where the filesystem clones, what stayed in its place need not be
-        // written again.
-        let mut starts = Vec::with_capacity(old.len());
-        let mut at = 0;
-        for chunk in &old {
-            starts.push(at);
-            at += u64::from(chunk.len);
-        }
-        let stayed: u64 = reuse
-            .pieces
-            .iter()
-            .zip(&reuse.lens)
-            .filter(|(piece, _)| starts[piece.first as usize] == piece.to)
-            .map(|(_, len)| len)
-            .sum();
-        self.receiver_holds(idx);
-        let mut seeding = self.start_seeding(job, &reuse, stayed >= CLONED)?;
-        // Other workers can help with much. Otherwise send all here, with the
-        // short ranges together so that they compress together.
-        let lacking: u64 = reuse.missing.iter().map(|(start, end)| end - start).sum();
-        let (here, mut ranges): (Vec<_>, Vec<_>) = reuse
-            .missing
-            .iter()
-            .copied()
-            .partition(|(start, end)| lacking <= SENT_HERE || end - start <= PIECE);
-        let mut sent = 0;
-        // Requests on one connection are carried out in order, so there is no
-        // need to wait for the destination to put its pieces in place.
+        let mut search = Search::new(from, job.entry.size, existing.size(), least);
+        search.alone = job.entry.size <= self.compare_group_limits().0;
         let result = self
-            .send_pieces(job, &here, &mut seeding, &mut sent)
-            .and_then(|unsent| self.finish_seeding(&reuse, &mut seeding).map(|()| unsent));
-        match result {
-            Ok(unsent) => ranges.extend(unsent),
-            Err(error) => {
-                self.progress.bytes_done.fetch_sub(sent, Relaxed);
-                return Err(error);
+            .search_range(job, handle, idx, &mut search)
+            .and_then(|()| self.end_search(job, idx, &mut search));
+        if let Err(error) = &result {
+            if error.is::<RangeReplyMismatch>() {
+                return result;
+            }
+            if !self.transport_dead() {
+                // A failure of the file. Read what is still to come.
+                search.stopped = true;
+                let drained = self.drain_search(job, idx, &mut search);
+                if drained
+                    .as_ref()
+                    .is_err_and(|e| e.is::<RangeReplyMismatch>())
+                {
+                    return drained;
+                }
             }
         }
-        // What changed meanwhile did not get in.
-        ranges.extend(seeding.changed.into_iter().map(|i| {
-            let to = reuse.pieces[i].to;
-            (to, to + reuse.lens[i])
-        }));
-        ranges.sort_unstable();
-        Ok(Rest { ranges, sent })
+        if self.transport_dead() {
+            self.hand_back(handle, idx, from, &mut search);
+        }
+        result
     }
 
-    /// Returns the ranges it did not send, because the copy ended or the
-    /// source could not be read. The ordinary way of sending ranges finds
-    /// out which, and whether the source has changed.
+    fn search_range(
+        &mut self,
+        job: &WorkerJob,
+        handle: &RangeHandle,
+        idx: usize,
+        search: &mut Search,
+    ) -> Result<()> {
+        if job.comparison == RangeComparison::Off {
+            if self.opts.src_remote {
+                self.stage_comparison(idx, job, true)?;
+            } else {
+                // Nothing here depends on what the stage starts from.
+                self.receiver_holds(idx);
+                self.dst.send(Request::StageBasis {
+                    path: job.dst(),
+                    copy_id: self.copy_id(),
+                    len: job.entry.size,
+                    block: self.opts.block,
+                    allow_final: true,
+                    attempt: job.attempt,
+                })?;
+                search.destination.push_back(FromDestination::Staged);
+            }
+        }
+        // A clone holds old contents, and a source could have some of them
+        // hashed among its own if it chose where these end.
+        search.clear = self.opts.src_remote && self.job(idx).comparison == RangeComparison::Staged;
+        loop {
+            if matches!(
+                self.sched.range_work(idx, None),
+                crate::sched::RangeWork::Cancelled
+            ) {
+                search.stopped = true;
+                return Ok(());
+            }
+            if self.hands_back_ranges() {
+                // Another worker goes on with the search, and wants to know
+                // how the file is staged.
+                self.drain_search(job, idx, search)?;
+                self.sched.release_rest(handle);
+            }
+            let (start, stop) = {
+                let range = handle.lock().unwrap();
+                (range.pos, range.end)
+            };
+            if start >= stop {
+                return Ok(());
+            }
+            while let Some(reply) = self.dst.try_recv_with_arrival() {
+                self.take_destination(job, idx, search, reply?.0)?;
+            }
+            let left = self.sched.queued_bytes_of(idx, chunks::WINDOW);
+            if !search.stopped && left > 2 * chunks::WINDOW {
+                self.help_sending(job, idx, search)?;
+                continue;
+            }
+            if search.stopped || (search.brings_little() && left < chunks::WINDOW / 2) {
+                // The usual way does the rest, with all the workers it wants.
+                self.drain_search(job, idx, search)?;
+                handle.lock().unwrap().split = None;
+                self.sched.release_rest(handle);
+                handle.lock().unwrap().split = Some(RangeSplit::SEARCHED);
+                return Ok(());
+            }
+            let end = search.window_end(start);
+            self.ask_for_lists(job, search, end)?;
+            if search.new.known < end {
+                self.take_source(job, idx, search)?;
+            } else if search.old.known < search.old_needed(end) {
+                self.take_next_destination(job, idx, search)?;
+            } else {
+                self.settle_window(job, handle, idx, search, (start, end))?;
+            }
+        }
+    }
+
+    /// Ask for the lists that the window ending at `end` needs, and for those of
+    /// the next ones.
+    fn ask_for_lists(&mut self, job: &WorkerJob, search: &mut Search, end: u64) -> Result<()> {
+        let ahead = end.saturating_add(WINDOWS_AHEAD * search.window);
+        // The destination first, so that it works while a source in this
+        // process does.
+        let needed = search.old_needed(ahead.min(search.size));
+        while search.old.asked < needed {
+            let to = (search.old.asked / search.window + 1) * search.window;
+            self.dst.send(Request::ListChunks {
+                path: job.dst(),
+                source: None,
+                hold: true,
+                from: search.old.begins.take(),
+                to,
+                sizes: search.sizes,
+            })?;
+            search.holds = true;
+            search.old.asked = to;
+            search.destination.push_back(FromDestination::List { to });
+        }
+        // It answers at once, and nothing would be read ahead.
+        let ahead = if self.src.supports_request_pipelining() {
+            ahead
+        } else {
+            end
+        };
+        while search.new.asked < ahead.min(search.size) {
+            let to = (search.new.asked / search.window + 1) * search.window;
+            self.src.send(Request::ListChunks {
+                path: job.src(),
+                source: self.source_reference(job),
+                hold: false,
+                from: search.new.begins.take(),
+                to,
+                sizes: search.sizes,
+            })?;
+            search.new.asked = to;
+            search.source.push_back(FromSource::List);
+        }
+        Ok(())
+    }
+
+    /// Claim the next window of the range and settle it, or find that more of
+    /// the old file has to be listed first.
+    fn settle_window(
+        &mut self,
+        job: &WorkerJob,
+        handle: &RangeHandle,
+        idx: usize,
+        search: &mut Search,
+        window: (u64, u64),
+    ) -> Result<()> {
+        let len = window.1 - window.0;
+        let Reuse {
+            pieces,
+            found,
+            missing,
+            shift,
+        } = chunks::find(
+            &search.table,
+            search
+                .chunks
+                .iter()
+                .take_while(|(at, _)| *at < window.1)
+                .cloned(),
+            window,
+            search.sizes.least,
+        );
+        let reused = chunks::bytes(&found);
+        if let Some(to) = search.jump(window.0, reused, len) {
+            search.jumped = true;
+            search.shift = search.longer();
+            search.old = Listing {
+                asked: to,
+                known: to,
+                begins: Some(to),
+            };
+            return Ok(());
+        }
+        search.shift = shift.unwrap_or(search.shift);
+        search.judged.push_back((reused, len));
+        if search.judged.len() > JUDGED {
+            search.judged.pop_front();
+        }
+        while search
+            .chunks
+            .front()
+            .is_some_and(|(at, chunk)| at + u64::from(chunk.len) <= window.1)
+        {
+            search.chunks.pop_front();
+        }
+        let (short, long) = if search.alone {
+            (missing, Vec::new())
+        } else {
+            divide(&missing, search.size)
+        };
+        if crate::output::debug() {
+            crate::output::emit_diagnostic(format_args!(
+                "found {reused} of {len} bytes at {} in {} pieces, {} short and {} long ranges to send",
+                window.0,
+                pieces.len(),
+                short.len(),
+                long.len()
+            ));
+        }
+        self.benchmark.range_requests += long.len() as u64;
+        // From here on, the unit answers for the window if the connection is
+        // lost.
+        handle.lock().unwrap().pos = window.1;
+        let number = search.first_unit + search.units.len() as u64;
+        search.units.push_back(Unit {
+            start: window.0,
+            end: window.1,
+            given: Vec::new(),
+            // One for this function.
+            waiting: 2,
+            reused: 0,
+            sent: 0,
+            again: false,
+        });
+        let keep_from = search.keep_from(window.1);
+        self.dst.send(Request::SeedMoved {
+            path: job.dst(),
+            copy_id: self.copy_id(),
+            attempt: job.attempt,
+            window,
+            clear: search.clear,
+            pieces,
+            keep_from,
+            last: false,
+        })?;
+        search.table.forget(keep_from);
+        search.destination.push_back(FromDestination::Seeded {
+            unit: number,
+            found,
+        });
+        // The usual way writes these on other connections, after the clear.
+        if search.clear && !long.is_empty() {
+            while !search.destination.is_empty() {
+                self.take_next_destination(job, idx, search)?;
+            }
+        }
+        self.sched.add_ranges(idx, &long);
+        search.unit(number).given = long;
+        self.send_pieces(job, idx, search, number, &short)?;
+        self.unit_done(search, number);
+        Ok(())
+    }
+
+    /// Requests on one connection are carried out in order, so there is no need
+    /// to wait for the destination to put its pieces in place first.
     fn send_pieces(
         &mut self,
         job: &WorkerJob,
+        idx: usize,
+        search: &mut Search,
+        unit: u64,
         ranges: &[(u64, u64)],
-        seeding: &mut Seeding,
-        sent: &mut u64,
-    ) -> Result<Vec<(u64, u64)>> {
-        let mut batches: Vec<(Vec<(u64, u32)>, u64)> = Vec::new();
-        let whole = ranges.iter().flat_map(|&(start, end)| {
-            (start..end)
-                .step_by(chunks::PIECES_BYTES as usize)
-                .map(move |at| (at, end.min(at + chunks::PIECES_BYTES)))
-        });
-        for (start, end) in whole {
-            let len = end - start;
-            match batches.last_mut() {
-                Some((batch, bytes))
-                    if *bytes + len <= chunks::PIECES_BYTES && batch.len() < chunks::PIECES =>
-                {
-                    batch.push((start, len as u32));
-                    *bytes += len;
-                }
-                _ => batches.push((vec![(start, len as u32)], len)),
+    ) -> Result<()> {
+        let mut batches = batches(ranges).into_iter();
+        for (ranges, bytes) in batches.by_ref() {
+            while search.reading > 0 && search.reading + bytes > PIECES_AHEAD {
+                self.take_source(job, idx, search)?;
             }
-        }
-        let reads_ahead = if self.src.supports_request_pipelining() {
-            PIECES_AHEAD
-        } else {
-            1
-        };
-        let mut batches = batches.into_iter();
-        let mut reads: VecDeque<(Vec<(u64, u32)>, u64)> = VecDeque::new();
-        let mut writes: VecDeque<u64> = VecDeque::new();
-        let mut unsent = Vec::new();
-        let mut stopped = false;
-        let mut failed = None;
-        // Consume every reply before returning.
-        loop {
-            stopped |= failed.is_some() || self.sched.is_aborted();
-            while !stopped && reads.len() < reads_ahead {
-                let Some((batch, bytes)) = batches.next() else {
-                    break;
-                };
-                self.limit(bytes);
-                self.src.send(Request::ReadPieces {
-                    path: job.src(),
-                    source: self.source_reference(job),
-                    attempt: job.attempt,
-                    ranges: batch.clone(),
-                })?;
-                reads.push_back((batch, bytes));
-            }
-            if !reads.is_empty() && (stopped || writes.len() < PIECES_AHEAD) {
-                let (batch, bytes) = reads.pop_front().expect("checked above");
-                match ok(self.src.recv()?, "read pieces") {
-                    Ok(Response::Pieces { hash, data }) if !stopped => {
-                        ensure!(data.len() as u64 == bytes, "source sent other pieces");
-                        self.dst.send(Request::WritePieces {
-                            path: job.dst(),
-                            copy_id: self.copy_id(),
-                            attempt: job.attempt,
-                            ranges: batch,
-                            hash,
-                            data,
-                        })?;
-                        writes.push_back(bytes);
-                    }
-                    Ok(Response::Pieces { .. }) | Err(_) => {
-                        stopped = true;
-                        unsent.extend(batch);
-                    }
-                    Ok(other) => bail!("unexpected response {other:?}"),
-                }
-                continue;
-            }
-            if writes.is_empty() {
+            if search.stopped {
+                search.unit(unit).again = true;
                 break;
             }
-            if let Err(error) = self.take_seeded(seeding) {
-                failed = failed.or(Some(error));
-            }
-            let bytes = writes.pop_front().expect("checked above");
-            match change_ok(self.dst.recv()?, "write pieces") {
-                Ok(_) => {
-                    self.progress.add_bytes(bytes);
-                    *sent += bytes;
-                }
-                Err(error) => failed = failed.or(Some(error)),
+            self.limit(bytes);
+            self.src.send(Request::ReadPieces {
+                path: job.src(),
+                source: self.source_reference(job),
+                attempt: job.attempt,
+                ranges: ranges.clone(),
+            })?;
+            search.reading += bytes;
+            search.unit(unit).waiting += 1;
+            search.source.push_back(FromSource::Pieces {
+                unit,
+                ranges,
+                bytes,
+            });
+            if !self.src.supports_request_pipelining() {
+                self.take_source(job, idx, search)?;
             }
         }
-        unsent.extend(batches.flat_map(|(batch, _)| batch));
-        let unsent = unsent.into_iter();
-        failed.map_or_else(
-            || Ok(unsent.map(|(at, len)| (at, at + u64::from(len))).collect()),
-            Err,
-        )
+        Ok(())
     }
 
-    /// The chunks of the old and the new file. None if both are large and have
-    /// nothing in common at first: the file was most likely written anew.
-    fn list_both(
+    fn take_source(&mut self, job: &WorkerJob, idx: usize, search: &mut Search) -> Result<()> {
+        let expected = search.source.pop_front();
+        let reply = self.src.recv()?;
+        let failed = matches!(reply, Response::Err(_) | Response::EndpointError(_));
+        match (expected, reply) {
+            // The usual way finds out why, and reports it.
+            (Some(FromSource::List), _) if failed => search.stopped = true,
+            (Some(FromSource::List), Response::Chunks { start, chunks }) => {
+                let end = start + chunks.iter().map(|c| u64::from(c.len)).sum::<u64>();
+                // The end of the last chunk is where the list went on. One that
+                // stops short saw another version of the file.
+                let to = search.window_end(search.new.known);
+                if start != search.new.known || end < to || end > search.size {
+                    search.stopped = true;
+                    return Ok(());
+                }
+                let mut at = start;
+                for chunk in chunks {
+                    let len = u64::from(chunk.len);
+                    search.chunks.push_back((at, chunk));
+                    at += len;
+                }
+                search.new.known = end;
+            }
+            (
+                Some(FromSource::Pieces {
+                    unit,
+                    ranges,
+                    bytes,
+                }),
+                reply,
+            ) => {
+                search.reading -= bytes;
+                let (hash, data) = match reply {
+                    Response::Pieces { hash, data } if data.len() as u64 == bytes => (hash, data),
+                    _ if failed => {
+                        search.stopped = true;
+                        search.unit(unit).again = true;
+                        self.unit_done(search, unit);
+                        return Ok(());
+                    }
+                    _ => return Err(malformed("invalid reply to a request for pieces")),
+                };
+                if search.stopped {
+                    search.unit(unit).again = true;
+                    self.unit_done(search, unit);
+                    return Ok(());
+                }
+                while search.writing > 0 && search.writing + bytes > PIECES_AHEAD {
+                    self.take_next_destination(job, idx, search)?;
+                }
+                self.dst.send(Request::WritePieces {
+                    path: job.dst(),
+                    copy_id: self.copy_id(),
+                    attempt: job.attempt,
+                    ranges,
+                    hash,
+                    data,
+                })?;
+                search.writing += bytes;
+                search
+                    .destination
+                    .push_back(FromDestination::Written { unit, bytes });
+            }
+            _ => return Err(malformed("invalid list of source chunks")),
+        }
+        Ok(())
+    }
+
+    fn take_next_destination(
         &mut self,
         job: &WorkerJob,
-        old_size: u64,
-        sizes: Sizes,
-    ) -> Result<Option<(Vec<Chunk>, Vec<Chunk>)>> {
-        let requests = |path: PathBytes, source: Option<RegisteredPath>, hold, size: u64| {
-            (0..size)
-                .step_by(chunks::WINDOW as usize)
-                .map(move |off| Request::ListChunks {
-                    path: path.clone(),
-                    source: source.clone(),
-                    hold,
-                    off,
-                    len: chunks::WINDOW.min(size - off),
-                    sizes,
-                })
-        };
-        let list = |replies: Vec<Response>, list: &mut Vec<Chunk>| {
-            for reply in replies {
-                let Response::Chunks(chunks) = reply else {
-                    bail!("unexpected response {reply:?}");
-                };
-                list.extend(chunks);
-            }
-            Ok(())
-        };
-        let mut ours = requests(job.src(), self.source_reference(job), false, job.entry.size);
-        let mut theirs = requests(job.dst(), None, true, old_size);
-        let (mut old, mut new) = (Vec::new(), Vec::new());
-        if old_size.min(job.entry.size) > chunks::WINDOW {
-            let replies = self.ask_both(ours.next(), theirs.next())?;
-            list(replies.0, &mut new)?;
-            list(replies.1, &mut old)?;
-            if chunks::find(&old, &new, sizes.least).pieces.is_empty() {
-                return Ok(None);
-            }
-        }
-        let replies = self.ask_both(ours, theirs)?;
-        list(replies.0, &mut new)?;
-        list(replies.1, &mut old)?;
-        Ok(Some((old, new)))
+        idx: usize,
+        search: &mut Search,
+    ) -> Result<()> {
+        let reply = self.dst.recv()?;
+        self.take_destination(job, idx, search, reply)
     }
 
-    /// Have both ends work at the same time. The destination is asked first,
-    /// as a source in this process answers before anything else goes on.
-    /// Every reply is consumed before a failure is reported.
-    fn ask_both(
+    fn take_destination(
         &mut self,
-        source: impl IntoIterator<Item = Request>,
-        destination: impl IntoIterator<Item = Request>,
-    ) -> Result<(Vec<Response>, Vec<Response>)> {
-        let ahead = |conn: &dyn Conn| {
-            if conn.supports_request_pipelining() {
-                REQUESTS_AHEAD
-            } else {
-                1
-            }
-        };
-        let (source_ahead, destination_ahead) = (ahead(&*self.src), ahead(&*self.dst));
-        let (mut ours, mut theirs) = (source.into_iter(), destination.into_iter());
-        let (mut reading, mut awaited) = (0, 0);
-        let (mut new, mut old) = (Vec::new(), Vec::new());
-        let mut failed = None;
-        loop {
-            while failed.is_none() && awaited < destination_ahead {
-                let Some(request) = theirs.next() else {
-                    break;
+        job: &WorkerJob,
+        idx: usize,
+        search: &mut Search,
+        reply: Response,
+    ) -> Result<()> {
+        let expected = search
+            .destination
+            .pop_front()
+            .ok_or_else(|| malformed("unexpected reply while searching"))?;
+        match expected {
+            FromDestination::Staged => match change_ok(reply, "stage comparison basis")? {
+                Response::BasisStaged { compare_final } => {
+                    self.sched.jobs.lock().unwrap()[idx].comparison =
+                        RangeComparison::from_basis(compare_final);
+                    self.sched.request_direct_fallback(idx);
+                }
+                _ => return Err(malformed("invalid staging reply")),
+            },
+            FromDestination::List { to } => match reply {
+                Response::Err(_) | Response::EndpointError(_) => search.stopped = true,
+                Response::Chunks { start, chunks } => {
+                    let end = start + chunks.iter().map(|c| u64::from(c.len)).sum::<u64>();
+                    // A list asked for before a jump is no part of the chain.
+                    if start == search.old.known {
+                        search.old.known = end;
+                    } else if !search.jumped {
+                        search.stopped = true;
+                    }
+                    if end < to {
+                        // It ends here, whatever was found before.
+                        search.old_size = search.old_size.min(end);
+                    }
+                    search.table.add(start, &chunks);
+                }
+                _ => return Err(malformed("invalid list of destination chunks")),
+            },
+            FromDestination::Seeded { unit, found } => {
+                let changed = match change_ok(reply, "reuse moved contents")? {
+                    Response::MovedSeeded(changed) => changed,
+                    _ => return Err(malformed("invalid reply to a request to reuse contents")),
                 };
-                self.dst.send(request)?;
-                awaited += 1;
+                // Each part lies within one that was to be reused, and none
+                // comes twice.
+                let mut after = 0;
+                for &(start, end) in &changed {
+                    let known = found.iter().any(|part| part.0 <= start && end <= part.1);
+                    if start >= end || start < after || !known {
+                        return Err(malformed("destination named unknown contents"));
+                    }
+                    after = end;
+                }
+                let reused = chunks::bytes(&found) - chunks::bytes(&changed);
+                let (mut credited, mut matched) = (0, 0);
+                Self::acknowledge_comparison(
+                    &self.progress,
+                    job,
+                    reused,
+                    true,
+                    &mut credited,
+                    &mut matched,
+                );
+                search.unit(unit).reused += reused;
+                if !changed.is_empty() {
+                    if search.stopped {
+                        search.unit(unit).again = true;
+                    } else {
+                        self.send_pieces(job, idx, search, unit, &changed)?;
+                    }
+                }
+                self.unit_done(search, unit);
             }
-            while failed.is_none() && reading < source_ahead {
-                let Some(request) = ours.next() else {
-                    break;
-                };
-                self.src.send(request)?;
-                reading += 1;
+            FromDestination::Written { unit, bytes } => {
+                search.writing -= bytes;
+                if !matches!(change_ok(reply, "write pieces")?, Response::Ok) {
+                    return Err(malformed("invalid reply to written pieces"));
+                }
+                let (mut credited, mut matched) = (0, 0);
+                Self::acknowledge_comparison(
+                    &self.progress,
+                    job,
+                    bytes,
+                    false,
+                    &mut credited,
+                    &mut matched,
+                );
+                search.unit(unit).sent += bytes;
+                self.unit_done(search, unit);
             }
-            let (reply, replies, what) = if reading > 0 {
-                reading -= 1;
-                (self.src.recv()?, &mut new, "look for moved contents")
-            } else if awaited > 0 {
-                awaited -= 1;
-                (self.dst.recv()?, &mut old, "look for contents to reuse")
-            } else {
+        }
+        Ok(())
+    }
+
+    /// One of a window's requests has been answered.
+    fn unit_done(&self, search: &mut Search, unit: u64) {
+        search.unit(unit).waiting -= 1;
+        while search
+            .units
+            .front()
+            .is_some_and(|unit| unit.waiting == 0 && !unit.again)
+        {
+            search.units.pop_front();
+            search.first_unit += 1;
+        }
+    }
+
+    /// Other workers cannot keep up with what the search leaves them, so the
+    /// network is slower than the search. Send some of it here meanwhile.
+    fn help_sending(&mut self, job: &WorkerJob, idx: usize, search: &mut Search) -> Result<()> {
+        self.drain_search(job, idx, search)?;
+        while !search.stopped && self.sched.queued_bytes_of(idx, chunks::WINDOW) > chunks::WINDOW {
+            let Some(handle) = self.sched.take_range_of(idx, chunks::WINDOW) else {
                 break;
             };
-            match ok(reply, what) {
-                Ok(reply) => replies.push(reply),
-                Err(error) => failed = failed.or(Some(error)),
+            let start = handle.lock().unwrap().pos;
+            let mut credited = 0;
+            let result = self.transfer_range(&handle, &mut credited);
+            if result.is_err() && self.transport_dead() {
+                self.retry_credited_range(&handle, start, credited);
+            } else {
+                // The searched range is still in flight, so this cannot be the
+                // last one.
+                self.sched.range_done(&handle);
             }
+            result?;
         }
-        failed.map_or(Ok((new, old)), Err)
+        Ok(())
     }
 
-    /// Ask the destination to put its pieces in place.
-    fn start_seeding(&mut self, job: &WorkerJob, reuse: &Reuse, clone: bool) -> Result<Seeding> {
-        let mut requests: VecDeque<(usize, Vec<Piece>)> = VecDeque::from([(0, Vec::new())]);
-        let mut bytes = 0;
-        for (i, (piece, len)) in reuse.pieces.iter().zip(&reuse.lens).enumerate() {
-            if bytes > 0 && bytes + len > chunks::WINDOW {
-                requests.push_back((i, Vec::new()));
-                bytes = 0;
+    /// Read every reply that is still to come.
+    fn drain_search(&mut self, job: &WorkerJob, idx: usize, search: &mut Search) -> Result<()> {
+        let mut failed = None;
+        while !search.source.is_empty() || !search.destination.is_empty() {
+            let taken = if search.source.is_empty() {
+                self.take_next_destination(job, idx, search)
+            } else {
+                self.take_source(job, idx, search)
+            };
+            if let Err(error) = taken {
+                if error.is::<RangeReplyMismatch>() || self.transport_dead() {
+                    return Err(error);
+                }
+                search.stopped = true;
+                failed = failed.or(Some(error));
             }
-            bytes += len;
-            requests.back_mut().expect("never empty").1.push(*piece);
         }
-        let mut seeding = Seeding::default();
-        let mut create = Some(clone);
-        while let Some((start, pieces)) = requests.pop_front() {
-            // An error is reported once all replies are here.
-            if seeding.waiting.len() >= SEEDS_AHEAD {
-                self.take_one_seeded(&mut seeding)?;
-            }
-            self.dst.send(Request::SeedMoved {
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Settle everything, let go of the old file, and leave windows that could
+    /// not be finished to the usual way.
+    fn end_search(&mut self, job: &WorkerJob, idx: usize, search: &mut Search) -> Result<()> {
+        self.drain_search(job, idx, search)?;
+        if search.holds {
+            // Whoever publishes the file may need its room.
+            let released = self.dst.call(Request::SeedMoved {
                 path: job.dst(),
                 copy_id: self.copy_id(),
-                len: job.entry.size,
                 attempt: job.attempt,
-                create: create.take(),
-                last: requests.is_empty(),
-                pieces,
+                window: (0, 0),
+                clear: false,
+                pieces: Vec::new(),
+                keep_from: 0,
+                last: true,
             })?;
-            seeding.waiting.push_back(start);
+            match change_ok(released, "end the search")? {
+                Response::MovedSeeded(changed) if changed.is_empty() => search.holds = false,
+                _ => return Err(malformed("invalid reply to the end of a search")),
+            }
         }
-        Ok(seeding)
-    }
-
-    fn take_one_seeded(&mut self, seeding: &mut Seeding) -> Result<()> {
-        let Some(start) = seeding.waiting.pop_front() else {
-            return Ok(());
-        };
-        match change_ok(self.dst.recv()?, "reuse moved contents") {
-            Ok(Response::MovedSeeded(pieces)) => seeding
-                .changed
-                .extend(pieces.into_iter().map(|i| start + i as usize)),
-            Ok(other) => bail!("unexpected response {other:?}"),
-            Err(error) => seeding.failed = seeding.failed.take().or(Some(error)),
-        }
+        self.redo_units(idx, search);
         Ok(())
     }
 
-    fn take_seeded(&mut self, seeding: &mut Seeding) -> Result<()> {
-        while !seeding.waiting.is_empty() {
-            self.take_one_seeded(seeding)?;
+    /// Give windows with something left to do to the usual way.
+    fn redo_units(&mut self, idx: usize, search: &mut Search) {
+        for unit in search.units.drain(..) {
+            self.undo_progress(idx, unit.sent);
+            self.undo_reuse(idx, unit.reused);
+            self.sched.add_ranges(idx, &unit.own());
         }
-        seeding.failed.take().map_or(Ok(()), Err)
     }
 
-    fn finish_seeding(&mut self, reuse: &Reuse, seeding: &mut Seeding) -> Result<()> {
-        self.take_seeded(seeding)?;
-        ensure!(
-            seeding.changed.iter().all(|&i| i < reuse.pieces.len()),
-            "destination named an unknown piece"
-        );
-        Ok(())
+    fn undo_reuse(&self, idx: usize, reused: u64) {
+        self.sched
+            .jobs
+            .lock()
+            .unwrap()
+            .done(idx)
+            .fetch_sub(reused, Relaxed);
+        self.progress.bytes_unchanged.fetch_sub(reused, Relaxed);
+        self.progress.bytes_total.fetch_add(reused, Relaxed);
+    }
+
+    /// The connection is lost, and with it what its last requests did.
+    fn hand_back(&mut self, handle: &RangeHandle, idx: usize, from: u64, search: &mut Search) {
+        if search
+            .destination
+            .iter()
+            .any(|reply| matches!(reply, FromDestination::Staged))
+        {
+            // Nobody knows whether there is a stage. Nothing was confirmed.
+            handle.lock().unwrap().pos = from;
+            search.units.clear();
+        } else {
+            self.redo_units(idx, search);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_fast_network_nearby_is_not_worth_searching_for() {
-        let link = |micros: Option<u64>, speed_mbps| Link {
-            round_trip: micros.map(std::time::Duration::from_micros),
-            speed_mbps,
-        };
-        for (micros, speed, searches) in [
-            (Some(200), None, false),
-            (Some(200), Some(10_000), false),
-            (Some(200), Some(1000), true),
-            (None, None, false),
-            (Some(5000), None, true),
-            (Some(5000), Some(10_000), true),
-        ] {
-            assert_eq!(link(micros, speed).slower_than_searching(), searches);
-        }
-    }
-}
+mod tests;

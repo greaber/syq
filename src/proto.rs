@@ -1622,31 +1622,34 @@ pub(crate) enum WireRequest<Data> {
         /// As in `Prepare`.
         update: Option<Box<InPlaceUpdate>>,
     },
-    /// List the content-defined chunks (`chunks`) of `len` bytes at `off` of a
-    /// source file, or with `hold` of the final destination file, which the
-    /// receiver keeps open for `SeedMoved` from the first window on.
+    /// List the content-defined chunks (`chunks`) of a source file, or with
+    /// `hold` of the final destination file, which the receiver keeps open
+    /// for `SeedMoved`. Start at `from`, or else where the connection's last
+    /// list of the file ended, and stop at the first chunk that ends at `to`
+    /// or after it.
     ListChunks {
         path: PathBytes,
         source: Option<RegisteredPath>,
         hold: bool,
-        off: u64,
-        len: u64,
+        from: Option<u64>,
+        to: u64,
         sizes: crate::chunks::Sizes,
     },
-    /// Copy chunks that `ListChunks` listed from the file it holds into the
-    /// private output of `len` bytes.
-    /// Replies with the numbers of the pieces that no longer hold what was
-    /// listed. The `last` request lets go of the held file.
+    /// Put chunks that `ListChunks` listed from the file it holds into a
+    /// window of the private output, which is cleared first if a source must
+    /// not learn what a clone left there. Replies with the parts whose chunks
+    /// no longer hold what was listed. Afterwards, no chunk before
+    /// `keep_from` is asked for, and with `last` none at all: the receiver
+    /// lets go of the file.
     SeedMoved {
         path: PathBytes,
         copy_id: CopyId,
-        len: u64,
         attempt: u32,
-        /// Create the output, as a clone of the held file if that can save
-        /// writing much of it.
-        create: Option<bool>,
-        last: bool,
+        window: (u64, u64),
+        clear: bool,
         pieces: Vec<crate::chunks::Piece>,
+        keep_from: u64,
+        last: bool,
     },
     /// Read many short ranges of a source file, which travel together so that
     /// they compress together.
@@ -2563,14 +2566,17 @@ pub(crate) enum WireResponse<Data> {
     WriteStreamDone,
     Prepared(Preparation),
     SeededBasis(SeededBasis),
-    Chunks(Vec<crate::chunks::Chunk>),
+    Chunks {
+        start: u64,
+        chunks: Vec<crate::chunks::Chunk>,
+    },
     Pieces {
         hash: ContentDigest,
         #[serde(with = "serde_bytes")]
         data: Data,
     },
-    /// Numbers of `SeedMoved` pieces whose chunks had changed.
-    MovedSeeded(Vec<u32>),
+    /// Parts of the window of `SeedMoved` whose chunks had changed.
+    MovedSeeded(Vec<(u64, u64)>),
     /// A pinned stream source length, or None for a destination.
     DescriptorOpened {
         size: Option<u64>,
@@ -3439,7 +3445,7 @@ impl SizeHint for Response {
             } => directories.len() * 96 + others.as_ref().map_or(0, |items| items.len() * 96) + 32,
             Response::Hashes(v) | Response::HeldHashes { hashes: v, .. } => v.len() * 32 + 24,
             Response::SeededBasis(seed) => seed.hashes.len() * 32 + 24,
-            Response::Chunks(chunks) => chunks.len() * 36 + 24,
+            Response::Chunks { chunks, .. } => chunks.len() * 36 + 32,
             Response::Pieces { data, .. } => data.len() + 48,
             Response::DestinationResults(v) => v.len() + 16,
             Response::DestinationPrepared(prepared) => {

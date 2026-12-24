@@ -836,6 +836,8 @@ pub struct FsOps {
     held_basis: Option<HeldBasis>,
     /// The file whose chunks a copy lists to reuse moved ones.
     moved_basis: Option<moved::Basis>,
+    /// The source file whose chunks were listed last, and up to where.
+    listed_source: Option<(PathBytes, u64)>,
     snapshot_links: std::collections::VecDeque<snapshots::PendingLink>,
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
@@ -1337,6 +1339,7 @@ impl FsOps {
             fd_order: Vec::new(),
             held_basis: None,
             moved_basis: None,
+            listed_source: None,
             snapshot_links: Default::default(),
             stage_scope: 0,
             whole_unit_writes: false,

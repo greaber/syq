@@ -124,7 +124,7 @@ fn source_block_must_match_the_requested_range() {
 }
 
 #[derive(Default)]
-struct PipelineState {
+pub(super) struct PipelineState {
     requests: Vec<Request>,
     sent_at: Vec<std::time::Instant>,
     replies: std::collections::VecDeque<Response>,
@@ -611,7 +611,7 @@ fn pipeline_ranges(spans: &[(u64, u64)]) -> (Arc<Sched>, RangeHandle, WorkerJob)
     (sched, handle, job)
 }
 
-fn pipeline_worker(
+pub(super) fn pipeline_worker(
     sched: &Arc<Sched>,
     src: &Arc<Mutex<PipelineState>>,
     dst: &Arc<Mutex<PipelineState>>,

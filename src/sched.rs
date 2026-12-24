@@ -285,7 +285,7 @@ pub enum RangeComparison {
     Staged,
     Final,
     /// A grouped comparison found that the contents seem to have moved
-    /// (`transfer::moved`), and no partial to resume.
+    /// (`transfer::moved`), and no partial to resume. Nothing is staged yet.
     Moved,
 }
 
@@ -754,6 +754,16 @@ pub struct RangeState {
 pub struct RangeSplit {
     pub block: u64,
     pub minimum: u64,
+}
+
+impl RangeSplit {
+    /// One worker looks for the contents of this range elsewhere in the old
+    /// file (`transfer::moved`). Until it gives the rest up, nobody else takes
+    /// a part of it.
+    pub const SEARCHED: Self = Self {
+        block: 1,
+        minimum: u64::MAX,
+    };
 }
 
 pub type RangeHandle = Arc<Mutex<RangeState>>;
@@ -3039,6 +3049,34 @@ impl Sched {
         self.wake_takers(g, 1);
     }
 
+    /// Add ranges of a file that has one in flight.
+    pub fn add_ranges(&self, idx: usize, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        *g.outstanding.get_mut(&idx).expect("a range in flight") += ranges.len() as u32;
+        g.ranges.extend(idx, ranges);
+        self.wake_takers(g, ranges.len());
+    }
+
+    /// Take a queued range of the file of at most `most` bytes, whether or not
+    /// others wait for one.
+    pub fn take_range_of(&self, idx: usize, most: u64) -> Option<RangeHandle> {
+        let mut g = self.inner.lock().unwrap();
+        let (idx, off, end, split) = g.ranges.take_short(idx, most)?;
+        Some(g.claim_range(idx, off, end, split))
+    }
+
+    /// What the file's queued ranges of at most `most` bytes hold.
+    pub fn queued_bytes_of(&self, idx: usize, most: u64) -> u64 {
+        let g = self.inner.lock().unwrap();
+        g.ranges.by_file.get(&idx).map_or(0, |ranges| {
+            let lens = ranges.iter().map(|(len, _)| *len);
+            lens.take_while(|len| *len <= most).sum()
+        })
+    }
+
     /// Return an assignment claimed while a worker was being retired, before
     /// it issued any requests. Keep the work visible throughout the handoff.
     pub fn return_unstarted(&self, item: Item) {
@@ -3394,8 +3432,19 @@ impl Sched {
     pub fn start_ranges(
         &self,
         idx: usize,
+        ranges: Vec<(u64, u64)>,
+        upload_piece: Option<u64>,
+    ) -> Option<RangeHandle> {
+        self.start_ranges_with(idx, ranges, upload_piece, None)
+    }
+
+    /// The first range gets the policy `split`, if any, and stays whole.
+    pub fn start_ranges_with(
+        &self,
+        idx: usize,
         mut ranges: Vec<(u64, u64)>,
         upload_piece: Option<u64>,
+        split: Option<RangeSplit>,
     ) -> Option<RangeHandle> {
         let is_large = self.is_large_job(idx);
         let mut g = self.inner.lock().unwrap();
@@ -3412,7 +3461,11 @@ impl Sched {
         };
         // Expose the initial parallelism before any worker's progress
         // makes balanced stealing impossible.
-        if workers > 1 && (g.files.is_empty() || self.shares_upload(idx)) && ranges.len() == 1 {
+        if workers > 1
+            && split.is_none()
+            && (g.files.is_empty() || self.shares_upload(idx))
+            && ranges.len() == 1
+        {
             let (start, end) = ranges[0];
             // While SSH channels or independent logins open, let the first
             // workers refill their pipelines. Count the senders, not the
@@ -3455,7 +3508,7 @@ impl Sched {
         let mut it = ranges.into_iter();
         let first = it
             .next()
-            .map(|(off, end)| g.claim_range(idx, off, end, None));
+            .map(|(off, end)| g.claim_range(idx, off, end, split));
         let queued = it.as_slice().len();
         g.ranges.extend(idx, it.as_slice());
         // The first range is a thief's item while it can be split.
