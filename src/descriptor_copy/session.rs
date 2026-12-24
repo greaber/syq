@@ -314,7 +314,7 @@ impl Session {
         &self,
         id: usize,
         cancelled: &AtomicBool,
-        draining: &AtomicBool,
+        mut draining: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
         // Queue once, before creating an OS thread. Entries waiting for shared
         // capacity must neither consume threads nor jump ahead of one another.
@@ -330,15 +330,18 @@ impl Session {
         tokio::pin!(acquire);
         loop {
             anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
-            if draining.load(Relaxed) {
+            if *draining.borrow() {
                 return Ok(None);
             }
             tokio::select! {
                 permit = &mut acquire => {
                     let permit = permit?;
                     anyhow::ensure!(!cancelled.load(Relaxed), "stream cancelled");
-                    return Ok((!draining.load(Relaxed)).then_some(permit));
+                    return Ok((!*draining.borrow()).then_some(permit));
                 },
+                // A sibling may own all spare permits. Publication must
+                // not wait for it or for the cancellation timer.
+                _ = draining.changed() => return Ok(None),
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {},
             }
         }
@@ -474,6 +477,26 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_stream_immediately_retires_queued_workers() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let session = upload_to(dir.path());
+        let permits = &session.resources.workers;
+        permits.forget_permits(permits.available_permits());
+        let (finish, draining) = tokio::sync::watch::channel(false);
+        let cancelled = AtomicBool::new(false);
+        let mut queued = std::pin::pin!(session.worker_permit(1, &cancelled, draining));
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("a worker started while the pool was full"),
+            _ = std::future::ready(()) => (),
+        }
+        let now = tokio::time::Instant::now();
+        finish.send_replace(true);
+        assert!(queued.await.unwrap().is_none());
+        assert_eq!(now.elapsed(), Duration::ZERO);
+    }
 
     #[tokio::test]
     async fn future_callbacks_leave_idle_workers_available_to_active_ranges() {

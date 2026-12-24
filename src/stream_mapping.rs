@@ -95,6 +95,28 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
         }
         let args = &shared;
         let mut sessions = Sessions::default();
+        // max_callbacks identifies a client that can adapt. Even a small
+        // Python pool passes its size as --stream-concurrency as well, so
+        // older binaries can't open more callbacks than it can serve.
+        // Cap the initial count too, including for paced or followed paths.
+        let maximum = channel.maximum.map(|offered| {
+            let available = admission::capacity(offered, manifest.callbacks.len());
+            // Any file callback could need a range worker while holding
+            // an application lock, even after a long run of tiny files.
+            if manifest
+                .callbacks
+                .iter()
+                .any(|entry| callback_location(args, entry).is_some_and(|loc| !stored(loc)))
+            {
+                available.min(copy::session::Resources::worker_limit(args))
+            } else {
+                available
+            }
+        });
+        let fixed = args
+            .streams
+            .concurrency()
+            .min(maximum.unwrap_or(usize::MAX));
         // A paced stream budgets each range before requesting data. A
         // followed path stays pinned from admission through publication.
         // Both must use the original end-to-end entry bound.
@@ -106,32 +128,14 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
             && args.streams.concurrency() > 1
             && manifest.callbacks.len() > 1)
             .then(|| {
-                let maximum = channel
-                    .maximum
-                    .filter(|_| args.streams.concurrency.is_none())
-                    .map(|offered| {
-                        let available = admission::capacity(offered, manifest.callbacks.len());
-                        // Any file callback could need a range worker
-                        // while holding an application lock, even if all
-                        // the earlier entries fit into small batches.
-                        if manifest.callbacks.iter().any(|entry| {
-                            callback_location(args, entry).is_some_and(|loc| !stored(loc))
-                        }) {
-                            available.min(copy::session::Resources::worker_limit(args))
-                        } else {
-                            available
-                        }
-                    });
-                // A fixed CLI limit cannot enlarge the client's pool.
-                let fixed = args
-                    .streams
-                    .concurrency()
-                    .min(channel.maximum.unwrap_or(usize::MAX));
-                Slots::new(fixed, maximum)
+                Slots::new(
+                    fixed,
+                    maximum.filter(|_| args.streams.concurrency.is_none()),
+                )
             });
         let live = slots
             .as_ref()
-            .map_or_else(|| args.streams.concurrency(), |slots| slots.maximum)
+            .map_or(fixed, |slots| slots.maximum)
             .min(manifest.callbacks.len());
         let resources = copy::session::Resources::for_entries(args, live);
         let result = (|| {
@@ -161,6 +165,7 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 resources: &resources,
                 writer: &writer,
                 slots,
+                live,
             };
             run_callback_phase(args, &runtime, manifest.callbacks, callbacks, totals)
         })();
@@ -234,6 +239,7 @@ struct Callbacks<'a> {
     resources: &'a Arc<copy::session::Resources>,
     writer: &'a Arc<ResultsWriter>,
     slots: Option<Arc<Slots>>,
+    live: usize,
 }
 
 /// Run the callback entries concurrently over the shared sessions, adding
@@ -291,10 +297,7 @@ fn run_callback_phase(
                 };
                 slots.entries(queued)
             }
-            _ => args
-                .streams
-                .concurrency()
-                .min(shared.channel.maximum.unwrap_or(usize::MAX)),
+            _ => shared.live.max(1),
         };
         let entries = stream::iter(entries)
             .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))

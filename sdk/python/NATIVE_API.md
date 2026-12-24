@@ -403,8 +403,10 @@ workers. The SDK allows up to 256 callback workers per copy, fewer when
 resources are limited. An entry with both a producer and a consumer needs
 two workers. A paced copy or one following links keeps the initial limit.
 If the mapping includes file callbacks, a ceiling on file transfer workers
-also limits how far syq can scale up. Every active file callback has a worker
-available even if a producer starts sending a large file.
+can also lower the automatic starting count and caps any increase. This
+leaves room for an active callback to start transferring large files.
+An explicit `stream_concurrency` sets the entry limit independently. Avoid
+waiting on another callback while holding a lock or other resource.
 Let each callback finish independently. The number of available slots
 depends on the machine, and an entry can be skipped entirely.
 

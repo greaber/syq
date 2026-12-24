@@ -149,11 +149,15 @@ class MappingStreamCopies(unittest.TestCase):
                     active -= 1
 
         entries = [syq.MappingEntry("tiny", syq.StreamDestination(consume)) for _ in range(40)]
-        for limit, settings in [(4, {"resource_limits": "workers=4"}),
-                                (1, {"performance_tuning": "workers=1"})]:
-            with self.subTest(limit=limit):
-                result = self.client.cp(mapping=entries, cwd=self.root, **settings)
-                self.assertEqual(result.files_transferred, len(entries))
+        for limit, count, settings in [
+            (4, 40, {"resource_limits": "workers=4"}),
+            (1, 40, {"performance_tuning": "workers=1"}),
+            (1, 2, {"resource_limits": "workers=1"}),
+            (1, 3, {"resource_limits": "workers=1,bandwidth=100M"}),
+        ]:
+            with self.subTest(limit=limit, count=count):
+                result = self.client.cp(mapping=entries[:count], cwd=self.root, **settings)
+                self.assertEqual(result.files_transferred, count)
 
     def test_a_shared_output_lock_does_not_starve_a_consumer_of_workers(self):
         import threading

@@ -171,7 +171,12 @@ pub(crate) async fn execute(
         plan.placement.admission = None;
     }
     let slot = payload.admit().await;
-    let worker = session.resources().reserve_worker().await;
+    let worker = if matches!(outcome, Outcome::Read { .. }) {
+        // The entire file is here. Give the worker to a range stream.
+        None
+    } else {
+        session.resources().reserve_worker().await
+    };
     ensure!(
         !cancelled.load(std::sync::atomic::Ordering::Relaxed),
         "stream cancelled"

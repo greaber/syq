@@ -274,7 +274,7 @@ struct Workers {
     results: mpsc::Sender<Job>,
     gate: Arc<tune::Gate>,
     cancelled: Arc<AtomicBool>,
-    draining: Arc<AtomicBool>,
+    draining: tokio::sync::watch::Receiver<bool>,
     /// There will be no more jobs.
     all_taken: Arc<AtomicBool>,
     ready: Arc<tokio::sync::Notify>,
@@ -585,7 +585,7 @@ impl Workers {
         // workers to that pool rather than parking with shared worker permits
         // that another entry could use. The connection remains reusable.
         if !self.gate.park(id, || {
-            self.draining.load(Relaxed)
+            *self.draining.borrow()
                 || self.cancelled.load(Relaxed)
                 || !self.gate.connection_needed(id)
         }) {
@@ -956,7 +956,7 @@ pub(crate) async fn execute(
         gate.set_history(history.clone());
         history.event("workers_start",serde_json::json!({"workers":prepared.workers,"active":prepared.first,"automatic":args.transfer.connections_default}));
     }
-    let draining = Arc::new(AtomicBool::new(false));
+    let (finish_workers, draining) = tokio::sync::watch::channel(false);
     let alone = prepared.first < prepared.workers;
     let ready = Arc::new(tokio::sync::Notify::new());
     let workers = Workers {
@@ -968,7 +968,7 @@ pub(crate) async fn execute(
         results: results_tx,
         gate: gate.clone(),
         cancelled: cancelled.clone(),
-        draining: draining.clone(),
+        draining,
         all_taken: Arc::default(),
         ready: ready.clone(),
         upload: input.is_some(),
@@ -992,7 +992,7 @@ pub(crate) async fn execute(
             let result = async {
                 let Some(permit) = worker
                     .session
-                    .worker_permit(id, &worker.cancelled, &worker.draining)
+                    .worker_permit(id, &worker.cancelled, worker.draining.clone())
                     .await?
                 else {
                     return Ok(true);
@@ -1330,7 +1330,7 @@ pub(crate) async fn execute(
                 () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
             }
         }
-        draining.store(true, Relaxed);
+        finish_workers.send_replace(true);
         // Those that wait for the tuner now leave at once, and no others begin.
         gate.set_connect_target(gate.active());
         while let Some(result) = tasks.join_next().await { result??; }
@@ -1355,7 +1355,7 @@ pub(crate) async fn execute(
         crate::process::signals::mark_operation_complete();
         Ok(())
     }.await;
-    draining.store(true, Relaxed);
+    finish_workers.send_replace(true);
     if result.is_err() {
         cancelled.store(true, Relaxed);
         // The shared session budget remains available to other entries.
