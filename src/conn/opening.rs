@@ -23,8 +23,10 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unopened {
     Udp,
-    /// `tested` if it was opened to find out whether the server can be reached.
+    /// To the address with this `turn`, and `tested` if it was opened to find out
+    /// whether that can be reached.
     Tcp {
+        turn: usize,
         tested: bool,
     },
 }
@@ -41,6 +43,8 @@ pub(super) struct Wanted {
     /// Whoever wants it deals with one that turns out not to work
     /// (`Conn::unopened`), and need not wait for the answer to its Hello.
     pub(super) unanswered: bool,
+    /// Whose turn it is of the addresses for TCP, if it is not the next one's.
+    pub(super) turn: Option<usize>,
 }
 
 /// Send the Hello of a worker's connection, whose answer is read before the next
@@ -83,6 +87,14 @@ impl RemoteConn {
         self.deferred.hello = None;
         Ok(true)
     }
+}
+
+/// Whether a worker may ask for files on a data connection of this kind before the
+/// server has accepted it. Whatever is sent until then can reach somebody else,
+/// who can read it if it is not encrypted. And what a bandwidth limit paces does
+/// not count before that.
+pub(super) fn may_be_unanswered(info: &TcpInfo) -> bool {
+    info.key.is_some() && info.pacing.is_none()
 }
 
 impl RemoteSpec {
@@ -137,11 +149,13 @@ impl RemoteSpec {
 impl Endpoint {
     /// [`Self::connect_with_sources`] for a worker that goes on if the connection
     /// turns out not to work (`Conn::unopened`).
+    /// `turn` is as [`Self::failed_to_open`] said, if that was asked before.
     pub(crate) fn connect_source_worker(
         &self,
         compress: bool,
         roots: Vec<RegisteredSourceRoot>,
         first_worker: bool,
+        turn: Option<usize>,
         setups: &Arc<WorkerSetups>,
     ) -> Result<Box<dyn Conn>> {
         let role = ConnectionRole::SourceWorker {
@@ -152,18 +166,20 @@ impl Endpoint {
             compress,
             role,
             unanswered: true,
+            turn,
         };
         self.connect_wanted(wanted, first_worker, Some(setups))
     }
 
     /// Prepare for the next connection after one that did not work, with this
-    /// `error`. Returns the error if another one would not either.
+    /// `error`. Returns the error if another one would not either, or else which
+    /// address it should go to if it goes over TCP and that matters.
     pub(crate) fn failed_to_open(
         &self,
         unopened: Unopened,
         error: anyhow::Error,
         setups: &Arc<WorkerSetups>,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
         let info = match self {
             Endpoint::Remote(spec) => spec.tcp.lock().unwrap().clone().map(|info| (spec, info)),
             Endpoint::Local { .. } => None,
@@ -172,17 +188,17 @@ impl Endpoint {
             return Err(error);
         };
         match unopened {
-            Unopened::Tcp { tested: false } => spec.tcp_failed(&info, error, Some(setups)),
-            _ if udp::fails_either_way(&info, &error) => Err(error),
-            // The next one is new, and goes to the same address.
-            Unopened::Tcp { tested: true } => {
-                info.next.fetch_sub(1, Ordering::Relaxed);
-                Ok(())
+            Unopened::Tcp { tested: false, .. } => {
+                spec.tcp_failed(&info, error, Some(setups))?;
+                Ok(None)
             }
+            _ if udp::fails_either_way(&info, &error) => Err(error),
+            // The next one is new. Another address may not work.
+            Unopened::Tcp { turn, .. } => Ok(Some(turn)),
             Unopened::Udp => {
                 let udp = info.udp.iter();
                 udp.for_each(|udp| udp.connection_failed(&error));
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -208,6 +224,7 @@ mod tests {
             compress,
             role,
             unanswered: true,
+            turn: None,
         };
         spec.connect_data(info, wanted).unwrap().unwrap()
     }
@@ -262,6 +279,16 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn nothing_is_asked_for_in_plain_text_before_that() {
+        let (port, _, server) = server(vec![Serves::NotAtAll]);
+        let mut info = found(port);
+        assert!(!may_be_unanswered(&info));
+        info.key = Some(vec![0; crate::tcp_records::KEY_LEN]);
+        assert!(may_be_unanswered(&info));
+        server.join().unwrap();
+    }
+
     /// However the worker finds out, and as often as it asks.
     #[test]
     fn a_connection_that_does_not_open_says_why() {
@@ -285,7 +312,10 @@ mod tests {
                 let refused = serves == Serves::Refuses;
                 assert_eq!(is_worker_initialization_error(&error), refused);
                 assert_eq!(format!("{error:#}").contains("no room"), refused);
-                let tested = Unopened::Tcp { tested: true };
+                let tested = Unopened::Tcp {
+                    turn: 0,
+                    tested: true,
+                };
                 assert_eq!(conn.unopened().unwrap().0, tested);
                 assert!(conn.recv().is_err());
             }
@@ -306,22 +336,17 @@ mod tests {
             let mut conn = begun(&info);
             let error = conn.recv().unwrap_err();
             let (unopened, _) = conn.unopened().unwrap();
-            assert_eq!(unopened, Unopened::Tcp { tested });
+            assert_eq!(unopened, Unopened::Tcp { turn: 0, tested });
             assert!(!gave_up_tcp());
-            let turns = info.next.load(Ordering::Relaxed);
-            endpoint.failed_to_open(unopened, error, &setups).unwrap();
+            let turn = endpoint.failed_to_open(unopened, error, &setups).unwrap();
             assert_eq!(gave_up_tcp(), !tested);
-            let turn = info.next.load(Ordering::Relaxed);
-            assert_eq!(turns - turn, usize::from(tested));
+            assert_eq!(turn, tested.then_some(0));
         }
         server.join().unwrap();
         // What the server refuses it would refuse on any connection.
         let refused = || WorkerInitializationError("no room".into()).into();
-        for unopened in [
-            Unopened::Udp,
-            Unopened::Tcp { tested: true },
-            Unopened::Tcp { tested: false },
-        ] {
+        let over_tcp = [true, false].map(|tested| Unopened::Tcp { turn: 0, tested });
+        for unopened in [Unopened::Udp].into_iter().chain(over_tcp) {
             let error = endpoint.failed_to_open(unopened, refused(), &setups);
             assert!(is_worker_initialization_error(&error.unwrap_err()));
         }

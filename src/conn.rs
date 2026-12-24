@@ -48,7 +48,7 @@ use bootstrap::*;
 pub(crate) use data_socket::{DataSocket, WatchedSocket};
 pub(crate) use local::*;
 pub(crate) use opening::Unopened;
-use opening::{begin, Wanted, UNANSWERED_FOR};
+use opening::{begin, may_be_unanswered, Wanted, UNANSWERED_FOR};
 pub(crate) use ssh_multiplexer::*;
 pub(crate) use tcp_socket::*;
 pub(crate) use udp::{Replaceable, UdpRoute};
@@ -4988,7 +4988,6 @@ impl RemoteSpec {
         }
         let over_udp = self.try_udp(info, false, &wanted)?;
         if over_udp.is_some() || info.lacks_tcp() {
-            info.tested.clear();
             return Ok(over_udp);
         }
         let connect = |turn, tested| {
@@ -5003,13 +5002,13 @@ impl RemoteSpec {
                 }
             })
         };
-        let opened = connect(info.turn(), true)?;
+        let turn = wanted.turn.unwrap_or_else(|| info.turn());
+        let opened = connect(turn, true)?;
         if let Some(udp) = &info.udp {
             if opened.tested {
                 udp.wait_for_answer();
             }
             if let Some(conn) = self.try_udp(info, true, &wanted)? {
-                info.tested.clear();
                 return Ok(Some(conn));
             }
             udp.explain(&opened.stream, &wanted.role);
@@ -5033,11 +5032,11 @@ impl RemoteSpec {
         compress: bool,
         role: ConnectionRole,
     ) -> Result<Option<RemoteConn>> {
-        let unanswered = false;
         let wanted = Wanted {
             compress,
             role,
-            unanswered,
+            unanswered: false,
+            turn: None,
         };
         self.connect_data(info, wanted)
     }
@@ -5051,7 +5050,11 @@ impl RemoteSpec {
         udp: Option<std::sync::Arc<UdpRoute>>,
         wanted: Wanted,
     ) -> Result<RemoteConn> {
-        let tested::Opened { stream, tested, .. } = opened;
+        let tested::Opened {
+            stream,
+            tested,
+            turn,
+        } = opened;
         let addr_s = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -5060,14 +5063,13 @@ impl RemoteSpec {
             crate::output::diagnostic!("syq: {}: data connection via tcp {addr_s}", self.label());
         }
         set_up_data_connection(&stream)?;
-        let unanswered = wanted.unanswered && info.pacing.is_none();
         let limit = if tested || udp.is_some() {
             // Something on the way can have forgotten one that was idle, or may let
             // it open and no more. The copy can go on without it.
             Some(udp::HELLO_WAIT)
         } else {
             // A worker that begins to use it takes work that others could do.
-            unanswered.then_some(UNANSWERED_FOR)
+            wanted.unanswered.then_some(UNANSWERED_FOR)
         };
         let opening = limit.map(|time| udp::end_unless_dropped(&stream, time));
         let opening = opening.transpose()?;
@@ -5085,7 +5087,7 @@ impl RemoteSpec {
             data_socket: Some(stream.try_clone()?.into()),
             udp,
             token: info.token.clone(),
-            unanswered: unanswered.then_some(Unopened::Tcp { tested }),
+            unanswered: (wanted.unanswered).then_some(Unopened::Tcp { turn, tested }),
             opened: Box::new(|| opening.map_or(Ok(()), udp::Opening::has_opened)),
             ..Transport::new(
                 stream.try_clone()?,
@@ -6460,11 +6462,11 @@ impl Endpoint {
         first_worker: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<Box<dyn Conn>> {
-        let unanswered = false;
         let wanted = Wanted {
             compress,
             role,
-            unanswered,
+            unanswered: false,
+            turn: None,
         };
         self.connect_wanted(wanted, first_worker, setups)
     }
@@ -6475,11 +6477,7 @@ impl Endpoint {
         first_worker: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<Box<dyn Conn>> {
-        let Wanted {
-            compress,
-            role,
-            unanswered,
-        } = wanted;
+        let Wanted { compress, role, .. } = wanted.clone();
         match self {
             Endpoint::Local { descriptor_session } => {
                 // run_transfer substitutes an isolated receiver for every
@@ -6525,9 +6523,8 @@ impl Endpoint {
                         return Ok(Box::new(conn));
                     }
                     let wanted = Wanted {
-                        compress,
-                        role: role.clone(),
-                        unanswered,
+                        unanswered: wanted.unanswered && may_be_unanswered(&info),
+                        ..wanted
                     };
                     match spec.connect_data(&info, wanted) {
                         Ok(Some(c)) => return Ok(Box::new(c)),

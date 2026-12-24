@@ -93,6 +93,28 @@ fn a_download_goes_another_way_if_its_connections_do_not_open() {
     }
 }
 
+/// What the worker sends first can find the connection ended, too.
+#[test]
+fn settings_that_do_not_arrive_do_not_end_the_copy() {
+    let far = ("SYQ_TEST_ROUND_TRIP_MS", "30");
+    for more in ["--sparse", "--copy-metadata=xattrs", "--no-tcp-encryption"] {
+        for udp in [false, true] {
+            for ends in ["ends 1", "ends 1000"] {
+                let t = Tmp::new();
+                write(&t.path("src/file"), &prng(3 << 20, 7));
+                write(&t.path("src/small"), b"small");
+                let more = [more, "--resource-limits", "workers=1"];
+                let env = [far, ("SYQ_TEST_DATA_HELLO", ends)];
+                let output = pull_with(&t, udp, &more, &env);
+                assert_output_ok(&output);
+                assert_copied(&t);
+                let log = stderr_of(&output);
+                assert!(!log.contains("reopening"), "{more:?} {udp} {ends}: {log}");
+            }
+        }
+    }
+}
+
 #[test]
 fn workers_whose_connections_do_not_open_leave_nothing_out() {
     for udp in [false, true] {

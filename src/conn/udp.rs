@@ -948,6 +948,7 @@ impl RemoteSpec {
         let udp = udp.cloned();
         let wanted = Wanted {
             unanswered: false,
+            turn: None,
             ..wanted.clone()
         };
         let opened = info.connect_socket_at(info.turn(), false);
@@ -1048,13 +1049,16 @@ impl RemoteSpec {
         }
         stream.set_read_deadline(Some(Instant::now() + HELLO_WAIT));
         let (reader, writer) = stream.clone().split();
+        let tested = info.tested.clone();
         let transport = Transport {
             data_socket: Some(DataSocket::Udp(stream.clone())),
             udp: Some(udp.clone()),
             token: info.token.clone(),
-            unanswered: (wanted.unanswered && info.pacing.is_none()).then_some(Unopened::Udp),
+            unanswered: wanted.unanswered.then_some(Unopened::Udp),
             opened: Box::new(move || {
                 stream.set_read_deadline(None);
+                // Nothing goes over TCP now.
+                tested.clear();
                 Ok(())
             }),
             ..Transport::new(
