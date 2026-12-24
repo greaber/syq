@@ -1189,6 +1189,8 @@ fn spawn_observed_reader(
     spawn_opening_reader(input, replies, bytes, observation, || Ok(()), None)
 }
 
+const LATE: &str = "the server took too long to answer";
+
 /// The same for a connection that asks `opened` once its Hello is accepted. If it
 /// is not, this ends the `socket`, as the server may read nothing more that is
 /// being sent to it.
@@ -1222,10 +1224,10 @@ fn spawn_opening_reader(
             let mut hello = r
                 .read_budgeted_with_start::<Response>()
                 .map(ReceivedResponse::from_frame);
-            // The time limit of a socket that is not open yet (`RemoteSpec::open_tcp`).
-            if matches!(&hello, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock) {
-                let late = "the server took too long to answer";
-                hello = Err(std::io::Error::other(late));
+            // A direct connection has a time limit until it is open.
+            let late = std::io::ErrorKind::TimedOut;
+            if socket.is_some() && matches!(&hello, Err(error) if error.kind() == late) {
+                hello = Err(std::io::Error::new(late, LATE));
             }
             // Make the same acceptance check as receive_hello before allowing the
             // background reader to allocate any ordinary data frame. This also
@@ -5104,8 +5106,12 @@ impl RemoteSpec {
             wanted.unanswered.then_some(UNANSWERED_FOR)
         };
         // The thread that reads the answer keeps to it, and then ends the connection.
-        stream.set_read_timeout(limit)?;
-        let answered = stream.try_clone()?;
+        let pending = std::sync::Arc::new(AtomicBool::new(limit.is_some()));
+        let deadline = std::time::Instant::now() + limit.unwrap_or_default();
+        let input = stream.try_clone()?;
+        let input = crate::server::HandshakeReader::new(input, pending.clone(), deadline, LATE);
+        let socket = DataSocket::from(stream.try_clone()?);
+        let data_socket = Some(socket.clone());
         let conn_id = next_tcp_connection_id(&TCP_CONN_ID)?;
         (&stream).write_all(&conn_id.to_be_bytes())?;
         let ciphers = match &info.key {
@@ -5117,13 +5123,18 @@ impl RemoteSpec {
         };
         let transport = Transport {
             records: Some(ciphers),
-            data_socket: Some(stream.try_clone()?.into()),
+            data_socket,
             udp,
             token: info.token.clone(),
             unanswered: (wanted.unanswered).then_some(Unopened::Tcp { turn, tested }),
-            opened: Box::new(move || Ok(answered.set_read_timeout(None)?)),
+            opened: Box::new(move || {
+                if pending.swap(false, Ordering::Release) {
+                    socket.end_handshake()?;
+                }
+                Ok(())
+            }),
             ..Transport::new(
-                stream.try_clone()?,
+                input.on_socket(),
                 stream,
                 format!("{} (tcp {addr_s})", self.label()),
                 info.pacing.clone(),

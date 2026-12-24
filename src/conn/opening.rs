@@ -333,26 +333,33 @@ mod tests {
     #[test]
     fn requests_that_wait_for_room_end_when_there_is_no_answer_in_time() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut conn = begun(&found(listener.local_addr().unwrap().port()));
-        let _stopped = listener.accept().unwrap();
         let started = std::time::Instant::now();
+        let mut conn = begun(&found(listener.local_addr().unwrap().port()));
+        let (stopped, _) = listener.accept().unwrap();
+        // What it still sends does not give it more time.
+        let slow = std::thread::spawn(move || {
+            std::thread::sleep(udp::HELLO_WAIT * 3 / 4);
+            let output = RecordWriter::new(&stopped, None);
+            let _ = FrameWriter::new(output, false).write_preamble();
+            stopped
+        });
         let request = || Request::StatMany {
             paths: vec![vec![b'x'; 1000]; 1000],
             sources: None,
             follow: false,
         };
+        let in_time = || started.elapsed() < udp::HELLO_WAIT * 7 / 4;
         let error = loop {
             if let Err(error) = conn.send(request()) {
                 break error;
             }
-            assert!(started.elapsed() < 4 * udp::HELLO_WAIT);
+            assert!(in_time());
         };
-        assert!(started.elapsed() < 4 * udp::HELLO_WAIT);
-        assert!(
-            format!("{error:#}").contains("too long to answer"),
-            "{error:#}"
-        );
+        assert!(in_time(), "{:?}", started.elapsed());
+        let reason = format!("{error:#}");
+        assert!(reason.contains("too long to answer"), "{reason}");
         assert!(conn.unopened().is_some());
+        slow.join().unwrap();
     }
 
     /// However the worker finds out, and as often as it asks.

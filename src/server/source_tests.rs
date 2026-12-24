@@ -269,6 +269,24 @@ fn read(source: Option<RegisteredPath>, length: u32) -> Request {
     }
 }
 
+/// Approved sources of several copies share a process, where nothing tells such
+/// numbers of one from those of another.
+#[test]
+fn an_approved_source_gives_up_no_workers() {
+    let dir = crate::test_support::tempdir().unwrap();
+    let mut source = SourceServer::new(source_policy(dir.path()));
+    let control = &mut source.control;
+    control
+        .writer
+        .write_msg(&Request::GaveUp(vec![u64::MAX]))
+        .unwrap();
+    let ended = control.thread.take().unwrap().join().unwrap();
+    let error = ended.unwrap_err();
+    assert!(error.to_string().contains("no workers to give up"));
+    // Nor does it keep the number of a worker, if that has one.
+    given_up::Worker::new(&FsOps::new(), u64::MAX).unwrap();
+}
+
 /// So it is for a restricted receiver: each scan is held to the grant.
 #[test]
 fn a_restricted_receiver_checks_each_of_several_scans() {

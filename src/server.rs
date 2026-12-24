@@ -645,8 +645,9 @@ fn serve_accepted(
 /// deadline, for the descriptor to become readable. Unbuffered input only,
 /// since the wait cannot see bytes another buffer already read. A socket's
 /// read is also bounded by what remains (`on_socket`), since a socket
-/// reported readable can still block.
-struct HandshakeReader<R> {
+/// reported readable can still block. A client bounds the answer to its Hello
+/// in the same way.
+pub(crate) struct HandshakeReader<R> {
     inner: R,
     pending: Arc<std::sync::atomic::AtomicBool>,
     deadline: Instant,
@@ -658,7 +659,7 @@ struct HandshakeReader<R> {
 }
 
 impl<R> HandshakeReader<R> {
-    fn new(
+    pub(crate) fn new(
         inner: R,
         pending: Arc<std::sync::atomic::AtomicBool>,
         deadline: Instant,
@@ -675,7 +676,7 @@ impl<R> HandshakeReader<R> {
     }
 
     /// `inner` is a socket: bound each read itself by what remains too.
-    fn on_socket(self) -> Self {
+    pub(crate) fn on_socket(self) -> Self {
         Self {
             socket: true,
             ..self
@@ -1311,6 +1312,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         authority.configure_session(&mut ops);
     }
     worker = number
+        .filter(|_| matches!(&role, ConnectionRole::DestinationWorker { .. }))
         .map(|number| given_up::Worker::new(&ops, number))
         .transpose()?;
     let stop = ops.stop();
@@ -1558,6 +1560,11 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         };
         // It only holds back this copy's own workers, so it needs no authority.
         if let Request::GaveUp(numbers) = &req {
+            // Several of these copies share a process, and it could not tell them apart.
+            anyhow::ensure!(
+                source_authority.is_none(),
+                "an approved source has no workers to give up"
+            );
             given_up::give_up(ops.stage_scope(), numbers)?;
             continue;
         }
