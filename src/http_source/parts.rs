@@ -30,7 +30,7 @@
 //! response has to confirm that and come from the same address, so two
 //! versions never mix. After an address has expired, only responses that have
 //! begun go on.
-use super::{content_length, http_date, request};
+use super::{content_length, http_date, request, resume::Written};
 use anyhow::{bail, Context, Error, Result};
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use std::{
@@ -108,18 +108,24 @@ const HOLD: Duration = Duration::from_secs(30);
 /// least.
 const STALLED: Duration = Duration::from_millis(200);
 
+/// The header that tells versions of the file apart, and what it says.
+pub(super) type Version = (HeaderName, HeaderValue);
+
 /// What every range has to belong to.
 pub(super) struct Source {
     agent: ureq::Agent,
     /// Where the first response came from.
     place: Url,
-    version: (HeaderName, HeaderValue),
+    version: Version,
     size: u64,
     /// How long the first connection took to be answered.
     setup: Duration,
 }
 
 impl Source {
+    pub fn place(&self) -> &Url {
+        &self.place
+    }
     /// `None` when the server does not offer ranges of a version that they can
     /// be held to.
     pub fn new(
@@ -149,6 +155,9 @@ impl Source {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+    pub fn version(&self) -> &Version {
+        &self.version
     }
 
     /// Ask for `range`, and return its body and where that ends.
@@ -254,7 +263,7 @@ impl std::fmt::Display for Refusal {
 
 /// The header that tells versions of the file apart, if there is one that
 /// every change shows in.
-fn version(headers: &HeaderMap) -> Option<(HeaderName, HeaderValue)> {
+fn version(headers: &HeaderMap) -> Option<Version> {
     if let Some(tag) = headers.get(header::ETAG) {
         // Beside a weak one, a time would not tell all versions apart either.
         let strong = tag.as_bytes().starts_with(b"\"");
@@ -285,7 +294,7 @@ fn content_range(value: &str) -> Option<(u64, u64, u64)> {
     Some((first.parse().ok()?, end, size.parse().ok()?))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -897,18 +906,21 @@ struct Download {
     source: Source,
     stage: Stage,
     plan: Mutex<Plan>,
+    written: Arc<Mutex<Written>>,
     /// The download ended, or a connection did.
     changed: Condvar,
     /// There may be something to take.
     work: Condvar,
 }
 
-/// Write the file to `file`, beginning with `body`, which starts at its front.
-/// Returns why not all of it could be had, or `None` once it is written.
+/// Write what is not `written` of the file to `file`. If nothing is, that can
+/// begin with `body`, which holds all of it. Returns why not all of it could be
+/// had, or `None` once it is written.
 pub(super) fn download(
     source: Source,
-    body: ureq::Body,
+    body: Option<ureq::Body>,
     file: &File,
+    written: &Arc<Mutex<Written>>,
     check_cancelled: impl Fn() -> Result<()>,
 ) -> Result<Option<Error>> {
     let size = source.size;
@@ -916,21 +928,29 @@ pub(super) fn download(
         return Ok(None);
     }
     let now = Instant::now();
-    let mut tuner = Tuner::new(size, source.setup, now);
+    let before = lock(written).bytes();
+    let mut tuner = Tuner::new(size - before, source.setup, now);
     let mut plan = Plan::new(size, tuner.limit(), source.setup, now);
-    plan.running = 1;
-    plan.go_on(&(0..1), now);
+    if body.is_some() {
+        plan.running = 1;
+        plan.go_on(&(0..1), now);
+    } else {
+        (plan.free, plan.done) = (lock(written).missing(size), before);
+    }
     let shared = Arc::new(Download {
         source,
         stage: Stage(RwLock::new(Some(file.as_raw_fd()))),
         plan: Mutex::new(plan),
+        written: written.clone(),
         changed: Condvar::new(),
         work: Condvar::new(),
     });
     // Connections that wait for the network end with the process. They write
     // nothing once this returns.
     let _end = End(shared.clone());
-    spawn(&shared, Some(body))?;
+    if body.is_some() {
+        spawn(&shared, body)?;
+    }
     let mut plan = lock(&shared.plan);
     let mut shown = plan.limit;
     loop {
@@ -955,7 +975,7 @@ pub(super) fn download(
             tuner.lower(plan.limit, plan.reached, now);
             let leave = plan.running > plan.limit;
             if !leave && plan.fresh == 0 || !tuner.wait(leave, now) {
-                plan.limit = tuner.observe(plan.done, plan.most, now);
+                plan.limit = tuner.observe(plan.done - before, plan.most, now);
                 pause = pause.min(tuner.pause(now));
             }
         }
@@ -1200,6 +1220,7 @@ impl Download {
             plan.fatal = Some(Error::new(error).context("write download stage"));
             bail!("the file could not be written");
         }
+        lock(&self.written).add(at..at + bytes.len() as u64);
         plan.done += bytes.len() as u64;
         plan.failures = 0;
         plan.resume = None;
