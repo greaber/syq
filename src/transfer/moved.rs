@@ -148,7 +148,8 @@ struct Search {
     sizes: Sizes,
     /// Windows end at multiples of this.
     window: u64,
-    /// The usual way does without the search's own sending of long ranges.
+    /// The file is small enough for one connection, so that all it lacks is
+    /// sent here.
     alone: bool,
     clear: bool,
     new: Listing,

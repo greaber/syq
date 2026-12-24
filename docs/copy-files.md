@@ -244,9 +244,12 @@ Use `--transfer-strategy` to choose whether syq reuses data from the
 file it replaces. By default, copies between machines reuse matching
 blocks, so a change sends little more than what is new. That also goes for
 blocks that an insertion or a removal has moved, as in a database dump or an
-archive: syq looks for those in files of 1 MiB or more whose size has changed,
+archive. Syq looks for those in files of 1 MiB or more whose size has changed,
 unless the network is likely to be faster than the search. A download sends
-more around each change than an upload does.
+more around each change than an upload does. Blocks that moved are not found
+with `--in-place=update`, `--sparse`, `--link-dest`, expected hashes or tuning
+options, nor in signed copies between servers and copies through
+[receiving](receive.md).
 
 | Strategy | Behavior |
 |---|---|

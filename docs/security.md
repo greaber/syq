@@ -51,7 +51,9 @@ Three things can undo that:
 To avoid sending what you already have, the machine the files come from can
 receive hashes of the existing files. A hash is not the contents, but it lets the
 server check guesses: whether you have a file it knows, or which password is in a
-small settings file, by trying many.
+small settings file, by trying many. When syq looks for contents that moved
+within a file, the server gets no hashes, but sees which parts of its own file
+you have, each of 64 KiB or more.
 
 When the server runs the copy itself, as in a signed copy between servers or one
 it sends to your laptop, it chooses what to ask for. It can then also list
