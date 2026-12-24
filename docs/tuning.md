@@ -29,7 +29,7 @@ syq cp large-file --to server --as /scratch/benchmark-copy -v \
 | `copy-path` | `auto` | `auto`, `ranges`, `streaming`, `auto-streaming`; see below |
 | `batch-files` | Up to 2048 | 1 through 4096 files per worker batch |
 | `batch-bytes` | Up to 16 MiB | 512 bytes through 64 MiB per worker batch |
-| `split-min-size` | 32 MiB | 1 byte through 1 GiB. Sets the minimum size for splitting work on a file, with a floor of two comparison blocks |
+| `split-min-size` | 32 MiB | 1 byte through 1 GiB. Sets the minimum size for splitting work on a file, with a floor of two comparison blocks. See [Batch size and splitting](#batch-size-and-splitting) for exceptions with automatic tuning |
 
 <a id="streaming-and-request-windows"></a>
 
@@ -318,3 +318,5 @@ file. Raising it leaves larger pieces for each worker. With automatic tuning,
 syq can also divide work before transferring the data. When updating
 an existing directory over SSH, two workers can each download half of a
 48 MiB file even though neither could take 32 MiB from the other.
+On a large SSH download, automatic tuning also lets an idle worker take
+less than 32 MiB from a connection that has fallen behind.
