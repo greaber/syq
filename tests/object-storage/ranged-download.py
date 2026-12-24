@@ -22,8 +22,11 @@ OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
 
 # So many requests come before the first response goes on, however slow the
 # machine is. Of those not named here, one more than the first.
-REQUESTS = {'plain': 3, 'dated': 3, 'interrupted': 3, 'expiring': 4, 'renewed': 4, 'misled': 4, 'unrenewed': 4,
+REQUESTS = {'plain': 3, 'dated': 3, 'interrupted': 3, 'expiring': 4,
             'weak': 1, 'unversioned': 1, 'fresh': 1, 'unannounced': 1}
+
+# There it goes on once a range was answered here, which takes an expired link.
+RENEWALS = {'renewed': '/renewed', 'misled': '/misled/other', 'unrenewed': '/unrenewed'}
 
 # The query names the resource, or signs the link.
 QUERIES = {'queried': '?id=a', 'resigned': '?sv=1&se=1&sig=a'}
@@ -38,6 +41,12 @@ class Source(BaseHTTPRequestHandler):
 
     def name(self):
         return self.path.split('/')[1].partition('?')[0]
+
+    def waited(self, name):
+        """Whether the first response can go on."""
+        if name in RENEWALS:
+            return RENEWALS[name] in self.server.answered
+        return len(self.server.seen[name]) >= REQUESTS.get(name, 2)
 
     def do_HEAD(self):
         assert self.name() == 'regrown', self.path
@@ -62,6 +71,9 @@ class Source(BaseHTTPRequestHandler):
         finally:
             with server.lock:
                 server.active[name] -= 1
+                if asked:
+                    server.answered.add(self.path.partition('?')[0])
+                    server.lock.notify_all()
 
     def answer(self, name, asked, number, active):
         headers = {'Accept-Ranges': 'bytes', 'ETag': '"one"', 'Last-Modified': OLD}
@@ -73,7 +85,7 @@ class Source(BaseHTTPRequestHandler):
                 uses = sum(path == self.path for path, _, _ in self.server.seen[name])
             if uses > 2:
                 return self.send(403)
-        if name in ('renewed', 'misled', 'unrenewed'):
+        if name in RENEWALS:
             # A signed link holds for ten more ranges. What has begun goes on.
             with self.server.lock:
                 count = sum(range is not None for _, _, range in self.server.seen[name])
@@ -170,6 +182,9 @@ class Source(BaseHTTPRequestHandler):
             return self.send(200, {**headers, 'ETag': '"other"'}, CONTENT)
         if name == 'unlabelled':
             del headers['ETag']
+        if name in RENEWALS and '&se=0&' in self.path:
+            # All of the file takes more of these than the first link serves.
+            last = min(last, first + MIB - 1)
         headers['Content-Range'] = f'bytes {first}-{last}/{SIZE}'
         length = MIB // 4 if name == 'broken' else None
         if name == 'stalled' and number == 2:
@@ -189,7 +204,7 @@ class Source(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         name = self.name()
-        slow = {'delayed': 8, 'renewed': 8, 'misled': 4, 'unrenewed': 4}
+        slow = {'delayed': 8, 'renewed': 8}
         pace = PACE / slow.get(name, 1)
         if length is not None or name == 'hangup':
             # Without saying so.
@@ -200,7 +215,7 @@ class Source(BaseHTTPRequestHandler):
             self.wfile.write(data[:MIB])
             data = data[MIB:]
             with self.server.lock:
-                self.server.lock.wait_for(lambda: len(self.server.seen[name]) >= REQUESTS.get(name, 2), 30)
+                self.server.lock.wait_for(lambda: self.waited(name), 30)
         began = time.monotonic()
         for start in range(0, len(data), MIB // 4):
             self.wfile.write(data[start:start + MIB // 4])
@@ -212,7 +227,7 @@ class Source(BaseHTTPRequestHandler):
 def command(binary, directory, server, name, target):
     env = {**os.environ, 'SYQ_NO_UPDATE_CHECK': '1', 'XDG_CACHE_HOME': str(directory / 'cache'),
            'NO_PROXY': '*', 'no_proxy': '*'}
-    if name in ('renewed', 'misled', 'unrenewed'):
+    if name in RENEWALS:
         env['SYQ_TEST_HTTP_LINK_LASTS_MS'] = '0'
     process = subprocess.Popen([binary, 'cp', f'http://127.0.0.1:{server.server_port}/{name}', '--as', target],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -244,7 +259,7 @@ def check(binary, directory, server):
              'overlong', 'mixed', 'busy', 'hangup', 'broken', 'turned', 'dropped', 'delayed', 'expiring', 'stalled',
              'weak', 'unversioned', 'fresh', 'unannounced']
     # Only a debug build asks for a new link again within ten seconds.
-    renewals = ['renewed', 'misled', 'unrenewed'] if 'debug' in Path(binary).parts else []
+    renewals = list(RENEWALS) if 'debug' in Path(binary).parts else []
     names += renewals
     with ThreadPoolExecutor(len(names) + 3) as pool:
         regrown = pool.submit(download, binary, directory, server, 'regrown', 'length differs')
@@ -329,7 +344,7 @@ if __name__ == '__main__':
     # A connection that is turned away tries again only after seconds.
     ThreadingHTTPServer.request_queue_size = 512
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Source) as server:
-        server.seen, server.active, server.began, server.refused = {}, {}, {}, 0
+        server.seen, server.active, server.began, server.answered, server.refused = {}, {}, {}, set(), 0
         server.lock, server.release = Condition(), Event()
         server.daemon_threads = True
         thread = Thread(target=server.serve_forever)

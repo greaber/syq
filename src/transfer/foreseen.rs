@@ -163,7 +163,8 @@ fn sent_bytes(names: &PlannedNames, compress: bool, others: usize) -> usize {
         together.push(path.len() as u8);
         together.extend_from_slice(path);
     }
-    // As a connection does it that has sent little so far.
+    // As a connection does it that has sent little so far. One to a distant
+    // server sends them in less.
     match crate::compression::Compressor::new().encode(&together) {
         Ok(Some((_, sent))) => sent,
         _ => bytes,

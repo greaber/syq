@@ -2543,16 +2543,15 @@ fn batches_sent_together_end_where_they_would_have_ended_one_by_one() {
     assert!(matches!(looked_up, Response::Stats(_)), "{looked_up:?}");
     assert_eq!(control.remove(&[&[&c]]), [Ran(vec![true])]);
     // Nor does it matter that the last batch fails, and that news about workers
-    // comes before the next.
-    let sent = [
-        removals(&[&[outside]]),
-        Request::GaveUp(vec![u64::MAX]),
-        removals(&[&[&d]]),
-    ];
-    for request in sent {
-        control.writer.write_msg(&request).unwrap();
+    // or about the way there comes before the next.
+    for news in [Request::GaveUp(vec![u64::MAX]), Request::IsFar] {
+        let asked = control.ask(Request::PruneLookup { paths: Vec::new() });
+        assert!(matches!(asked, Response::Stats(_)), "{asked:?}");
+        for request in [removals(&[&[outside]]), news, removals(&[&[&d]])] {
+            control.writer.write_msg(&request).unwrap();
+        }
+        assert_eq!([control.answer(), control.answer()], [Failed, NotStarted]);
     }
-    assert_eq!([control.answer(), control.answer()], [Failed, NotStarted]);
     assert!(directory.exists() && d.exists());
     control.end();
 }
@@ -2698,4 +2697,67 @@ fn a_service_that_gets_a_signal_starts_no_further_batch() {
     wait_until(&|| control.server.is_finished() || !b.exists());
     assert_eq!([a, b].map(|path| path.exists()), [false, true]);
     control.server.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec() {
+    let root = crate::test_support::tempdir().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, b"text that compresses\n".repeat(1000)).unwrap();
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let serving = std::thread::spawn(move || {
+        let session = ServeSession {
+            over_ssh: true,
+            ..ServeSession::new(Default::default())
+        };
+        serve(server.try_clone().unwrap(), server, session)
+    });
+    let mut writer = FrameWriter::new(client.try_clone().unwrap(), true);
+    writer
+        .write_msg(&Request::Hello {
+            compress: true,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Control,
+        })
+        .unwrap();
+    let hello = FrameReader::new(client.try_clone().unwrap()).read_msg::<Response>();
+    assert!(matches!(hello.unwrap(), Response::HelloOk { .. }));
+    let path = || file.as_os_str().as_bytes().to_vec();
+    let range = || Request::ReadRange {
+        path: path(),
+        source: None,
+        attempt: 0,
+        off: 0,
+        len: 20_000,
+    };
+    let small = || {
+        Request::ReadSmallBatch(vec![crate::proto::SmallRead {
+            path: path(),
+            source: None,
+            attempt: 0,
+            len: 20_000,
+        }])
+    };
+    let mut codec = |request| {
+        writer.write_msg(&request).unwrap();
+        // A frame starts with its length, which counts the codec after it.
+        let mut start = [0; 5];
+        (&client).read_exact(&mut start).unwrap();
+        let length = u32::from_le_bytes(start[..4].try_into().unwrap()) as usize;
+        let mut body = vec![0; length - 1];
+        (&client).read_exact(&mut body).unwrap();
+        start[4]
+    };
+    use crate::compression::{LZ4, ZSTD};
+    assert_eq!([codec(range()), codec(small())], [LZ4, LZ4]);
+    let mut notice = FrameWriter::with_preamble_written(client.try_clone().unwrap(), true);
+    notice.write_msg(&Request::IsFar).unwrap();
+    // Parts of large files are left to what writing them shows.
+    assert_eq!([codec(range()), codec(small())], [LZ4, ZSTD]);
+    client.shutdown(std::net::Shutdown::Both).unwrap();
+    let _ = serving.join().unwrap();
 }

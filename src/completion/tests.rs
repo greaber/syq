@@ -562,6 +562,7 @@ fn completion_transport() -> (RemoteConn, std::os::unix::net::UnixStream) {
         false,
         "completion test".into(),
         &Default::default(),
+        &Default::default(),
     )
     .unwrap();
     assert!(matches!(

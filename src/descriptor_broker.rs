@@ -506,6 +506,8 @@ pub(crate) struct DescriptorSessionSlot {
     pub(crate) partials: Arc<crate::fsops::PartialDirectories>,
     /// So do its opened sources.
     pub(crate) sources: Arc<crate::fsops::SharedSources>,
+    /// And what is known of the link to its client.
+    pub(crate) link: crate::compression::Link,
     closed: Arc<AtomicBool>,
     /// Serves connections other processes hand to this one; without it the
     /// broker refuses them.
@@ -521,6 +523,7 @@ impl Default for DescriptorSessionSlot {
             bandwidth: Arc::new(Mutex::new(None)),
             partials: Arc::default(),
             sources: Arc::default(),
+            link: Default::default(),
             closed: Arc::new(AtomicBool::new(false)),
             connections: HandlerCell::default(),
             max_roots: DEFAULT_MAX_ROOTS,
