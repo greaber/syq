@@ -1,20 +1,22 @@
 //! More requests at once before the first ones are done.
 //!
 //! Whether more of them pay shows from how much a whole round of them moved. A copy of a
-//! few seconds may be nearly over by then. But connections that share a full path differ
-//! from each other, since some lose more than others. As long as all of them move about as
-//! much, and go on so, each is limited by itself: by the service, or by how much may be
-//! under way on it. Then twice as many move twice as much.
+//! few seconds may be nearly over by then. But connections that share a full path mostly
+//! differ from each other, since some lose more than others. If all of them move about as
+//! much, and go on so, each is probably limited by itself: by the service, or by how much
+//! may be under way on it. Then what a round of them will move shows after a few round trips.
 use super::*;
 
-/// At least so many connections tell, and half of those in flight.
+/// At least so many connections tell, and this share of all that there may be. So they are not
+/// only those that did before the limit doubled. If each request in flight moved as much, that
+/// would be this share of what all move together. Others may be done before they can tell.
 const TELLING: usize = 8;
+const SHARE: f64 = 5.0 / 8.0;
+const EXPLAINS: f64 = 0.75;
 /// The speeds of four fifths of them lie within this share of the one in the middle. That
 /// share more or less is what one gained from one half of the time to the other.
 const EVEN: f64 = 0.25;
 const STEADY: f64 = 0.15;
-/// There may be yet more if each still moves this share of what it did before.
-const HOLDS: f64 = 0.8;
 /// The copy must go on for so many times what a new connection takes to come up to speed.
 /// It may have so many packets under way at first.
 const LASTS: f64 = 1.5;
@@ -37,25 +39,15 @@ impl Progress {
     }
 }
 impl Relief {
-    /// How much each connection moves in a second, if that is about as much and goes on so.
-    fn alike(&self, now: Instant, span: f64) -> Option<f64> {
-        let (mut speeds, mut gains) = (Vec::new(), Vec::new());
-        // Those that were sent since the limit was last doubled, and how many of them tell.
-        let (mut new, mut tell) = (0, 0);
-        for flying in self.flights.values() {
-            let late = self.grew.is_some_and(|(grew, _)| flying.sent > grew);
-            new += usize::from(late);
-            let progress = flying.progress.lock().unwrap();
-            let Some((speed, gained)) = progress.steady(now, span) else {
-                continue;
-            };
-            tell += usize::from(late);
-            speeds.push(speed);
-            gains.push(gained);
-        }
-        if speeds.len() < TELLING.max(self.flights.len() / 2) || tell < new.div_ceil(2) {
+    /// How much each connection moves in a second, if that is about as much for all of them,
+    /// and goes on so.
+    fn alike(&self, now: Instant, span: f64, limit: usize) -> Option<f64> {
+        let steady = |flying: &Arc<Flying>| flying.progress.lock().unwrap().steady(now, span);
+        let all: Vec<_> = self.flights.values().filter_map(steady).collect();
+        if all.len() < TELLING || (all.len() as f64) < SHARE * limit as f64 {
             return None;
         }
+        let (mut speeds, mut gains): (Vec<_>, Vec<_>) = all.into_iter().unzip();
         speeds.sort_unstable_by(f64::total_cmp);
         gains.sort_unstable_by(f64::total_cmp);
         let at = |all: &[f64], tenths: usize| all[all.len() * tenths / 10];
@@ -64,32 +56,46 @@ impl Relief {
         let steady = (at(&gains, 5) - 1.0).abs() <= STEADY;
         (even && steady).then_some(speed)
     }
-    /// The speed of each connection and what a request moves in a second with its wait, if twice
-    /// as many of them would move twice as much for long enough. `left` bytes are not there yet.
-    fn grows(&self, now: Instant, round: f64, left: u64) -> Option<(f64, f64)> {
-        if self.ending {
-            return None;
-        }
-        let speed = self.alike(now, SPAN.max(ROUNDS * round))?;
-        let holds = self.grew.is_none_or(|(_, before)| speed >= HOLDS * before);
+    /// What the window would measure if the requests in flight go on as they do, if that shows
+    /// already, and the copy goes on for long enough. A round trip takes `round` seconds,
+    /// `left` bytes are not there yet, and so many slots are in use and all.
+    fn foresees(
+        &self,
+        now: Instant,
+        round: f64,
+        left: u64,
+        (active, limit): (usize, usize),
+    ) -> Option<Sample> {
+        let speed = self.alike(now, SPAN.max(ROUNDS * round), limit)?;
         let (mut came, mut size) = (0, 0);
         for flying in self.flights.values() {
             came += flying.progress.lock().unwrap().bytes;
             size += flying.size;
         }
         let flights = self.flights.len() as f64;
+        if flights * speed < EXPLAINS * self.speed {
+            return None;
+        }
         let lasts = left.saturating_sub(came) as f64 / (flights * speed);
         let rises = (speed * round / (FIRST * PACKET)).max(1.0).log2();
+        if lasts <= LASTS * round * (CONNECT + rises) {
+            return None;
+        }
         let size = size as f64 / flights;
         let wait = median(&self.waits).unwrap_or(2.0 * round);
-        (holds && lasts > LASTS * round * (CONNECT + rises))
-            .then(|| (speed, size / (wait + size / speed)))
+        let time = (wait + size / speed) / (size + REQUEST_CREDIT as f64);
+        let in_flight = active as f64;
+        Some(Sample {
+            in_flight,
+            time,
+            rate: in_flight / time,
+        })
     }
 }
 
 impl Budget {
-    /// Allow twice as many requests if each connection is limited by itself. A round trip takes
-    /// `round` seconds, and the copy still has `left` bytes to move.
+    /// Allow twice as many requests if each connection is limited by itself, as soon as that
+    /// shows.
     pub(super) fn grow_early(
         &self,
         state: &mut MutexGuard<'_, State>,
@@ -97,18 +103,15 @@ impl Budget {
         round: f64,
         left: u64,
     ) {
-        let Some((speed, each)) = state.relief.grows(now, round, left) else {
+        if state.relief.ending || !state.doubles() {
             return;
-        };
-        let before = state.limit;
-        let after = state.doubled(each);
-        if after > before {
-            state.relief.grew = Some((now, speed));
-            state.changed(after, now);
+        }
+        let (before, slots) = (state.limit, (state.active, state.limit));
+        let sample = state.relief.foresees(now, round, left, slots);
+        if sample.is_some_and(|sample| state.raise(sample, now)) {
             self.publish(state, before, now);
             crate::s3::diagnostics::record(serde_json::json!({
-                "phase": "request_limit_doubled", "before": before, "after": after,
-                "bytes_per_second": speed,
+                "phase": "request_limit_raised", "before": before, "after": state.limit,
             }));
         }
     }

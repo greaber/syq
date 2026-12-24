@@ -28,6 +28,8 @@
 //! - A long upload that would hold the copy up goes again (`overdue`), with
 //!   one fewer in flight from then on. At the end of a download, free slots take
 //!   over from the requests that would (`relief`).
+//! - It doubles before the window ends if all connections of a download move about as
+//!   much and go on so (`relief::growth`).
 //! - The limit no longer grows once the last long requests will soon have a slot
 //!   anyway. They end sooner on connections that are up to speed than on new
 //!   ones.
@@ -594,12 +596,10 @@ impl Point {
 }
 
 /// The decisions, apart from the accounting that measures each window.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Policy {
     /// Growth is gradual, either by plan or after backoff.
     settled: bool,
-    /// Not only by plan: a change has been undone, or the service throttled.
-    tried: bool,
     /// If later pages lift the ceiling, double only up to the old one.
     double_to: Option<usize>,
     /// The service asked for fewer requests during this batch.
@@ -639,7 +639,7 @@ impl Policy {
                     // Little's law: the requests that carry the new rate at
                     // the old rate per request.
                     let needed = (before.in_flight * here.rate / before.rate).round() as usize;
-                    (self.settled, self.tried) = (true, true);
+                    self.settled = true;
                     self.down = true;
                     return self.change(here, needed.clamp(before.limit, limit - 1));
                 }
@@ -685,7 +685,6 @@ impl Policy {
     pub fn refused(&mut self) {
         *self = Self {
             settled: true,
-            tried: true,
             throttled: true,
             ..Self::default()
         };
@@ -877,30 +876,28 @@ impl State {
         }
         self.limit = after;
     }
-    /// The limit after doubling it, unless something speaks against that. Each request moves so
-    /// much in a second.
-    fn doubled(&mut self, each: f64) -> usize {
-        let limit = self.limit;
-        let full = self.active >= limit - limit / 8 && self.pressure.is_none();
-        let Some(control) = self.control.as_mut().filter(|_| full) else {
-            return limit;
+    /// Whether the limit would double at the end of the window.
+    fn doubles(&self) -> bool {
+        let control = self.control.as_ref();
+        let doubles = |control: &Control| {
+            control.opening.is_none() && !control.policy.settled && self.limit < control.max
         };
-        let policy = &mut control.policy;
-        let most = control.max.min(policy.double_to.unwrap_or(usize::MAX));
-        let after = (2 * limit).min(most);
-        if after <= limit || policy.tried || control.opening.is_some() {
-            return limit;
+        self.pressure.is_none() && control.is_some_and(doubles)
+    }
+    /// Raise the limit before the window ends, if the requests in flight already show what it
+    /// will measure, and that pays. Returns whether it did. Any other decision takes a window.
+    fn raise(&mut self, sample: Sample, now: Instant) -> bool {
+        let Some(control) = &mut self.control else {
+            return false;
+        };
+        let mut policy = control.policy;
+        let after = policy.observe(self.limit, control.max, sample);
+        let raises = after > self.limit;
+        if raises {
+            control.policy = policy;
+            self.changed(after, now);
         }
-        let in_flight = self.active as f64;
-        let rate = in_flight * each;
-        policy.change(
-            Point {
-                limit,
-                in_flight,
-                rate,
-            },
-            after,
-        )
+        raises
     }
     /// Account for the time of a request sent at `started` that is given up.
     /// Its bytes count once they are there.

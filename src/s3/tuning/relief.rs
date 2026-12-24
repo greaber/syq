@@ -19,7 +19,7 @@
 //! then, and more and more of them would be by such requests. So each is replaced in its own
 //! after a while. That is not done sooner, since a new connection also gets little of a path
 //! that is full.
-use super::{overdue, Budget, Permit, State};
+use super::{overdue, Budget, Permit, Sample, State, REQUEST_CREDIT};
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
@@ -101,7 +101,7 @@ pub(super) struct Relief {
     /// The bytes and speeds of the last requests, and the seconds until they were answered.
     speeds: VecDeque<(f64, f64)>,
     waits: VecDeque<(f64, f64)>,
-    /// When a request has last ended that was at least half as fast as usual.
+    /// When one has last ended that was at least half as fast as usual.
     fast: Option<Instant>,
     /// The bytes that may still be brought ahead of what is before them.
     ahead: Arc<Semaphore>,
@@ -111,9 +111,6 @@ pub(super) struct Relief {
     measured: Option<(Instant, u64)>,
     speed: f64,
     most: f64,
-    /// When the limit was last doubled for how much each connection moved, and how much that
-    /// was ([`growth`]).
-    grew: Option<(Instant, f64)>,
 }
 impl Default for Relief {
     fn default() -> Self {
@@ -137,7 +134,6 @@ impl Default for Relief {
             measured: None,
             speed: 0.0,
             most: 0.0,
-            grew: None,
         }
     }
 }
@@ -478,7 +474,6 @@ impl Relief {
         self.waits.clear();
         self.fast = None;
         (self.measured, self.speed, self.most) = (None, 0.0, 0.0);
-        self.grew = None;
     }
     /// The downloads in flight that each take a while: when they were sent, and their size.
     pub fn long(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
@@ -619,7 +614,8 @@ impl Relief {
         self.came += progress.bytes;
         // Another one can use its connection, unless something is still under way on it.
         self.idle += usize::from(progress.bytes == flying.size);
-        let took = progress.took(Instant::now());
+        let now = Instant::now();
+        let took = progress.took(now);
         if let Some(took) = took.filter(|_| progress.bytes >= progress.until) {
             let began = progress.began.unwrap_or(flying.sent);
             let wait = began.saturating_duration_since(flying.sent);
@@ -630,7 +626,8 @@ impl Relief {
                 let speed = bytes / (took + round);
                 keep(&mut self.speeds, bytes, speed);
                 if median(&self.speeds).is_some_and(|usual| speed >= USEFUL * usual) {
-                    self.fast = Some(Instant::now());
+                    // Others may have brought the rest of its range since.
+                    self.fast = self.fast.max(progress.over.or(Some(now)));
                 }
             }
         }
