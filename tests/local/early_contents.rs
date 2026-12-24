@@ -91,6 +91,7 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
         ([&file, "--into", "files", "-q"], one),
         ([&file, "--into", "files", "-q"], (Some(0), 0, 0)),
         (["--srcs-in", &src, "--into-new", "fresh"], (None, 0, 24)),
+        ([&file, "--as-new", "once", "-q"], one),
     ] {
         let args: Vec<_> = from.iter().chain(&args).copied().collect();
         assert_output_ok(&pull(&t, &args, &[]));
@@ -131,8 +132,13 @@ fn small_files_of_a_new_destination_come_with_their_listing() {
     let args = ["rsync", "-t", "--syq-no-tcp", &rsync, "skipped"];
     assert_output_ok(&pull(&t, &args, &[]));
     assert_eq!(counts(&t), (None, 0, 0));
-    for into in [["--into", "link"], ["--into-existing", "missing"]] {
-        let args = [&from[..], &["--srcs-in", &src], &into].concat();
+    write(&t.path("src/f3"), b"changed");
+    for into in [
+        ["--srcs-in", &src, "--into", "link"],
+        ["--srcs-in", &src, "--into-existing", "missing"],
+        [&file, "-q", "--as-new", "once"],
+    ] {
+        let args = [&from[..], &into].concat();
         assert!(!pull(&t, &args, &[]).status.success());
         assert_eq!(counts(&t), (None, 0, 0), "{into:?}");
     }
@@ -283,22 +289,33 @@ fn a_copy_of_the_memory_itself_is_left_alone() {
     write(&t.path("src/syq/last-listings"), b"theirs");
     write(&t.path("cache/syq/other"), b"other");
     fs::set_permissions(t.path("cache/syq"), fs::Permissions::from_mode(0o700)).unwrap();
-    let from = ["cp", "--from", "host", "--no-tcp"];
+    std::os::unix::fs::symlink("cache/syq", t.path("link")).unwrap();
     let file = t.s("src/syq/last-listings");
-    let (tree, cache) = (t.s("src"), t.s("cache"));
+    let tree = t.s("src");
+    let [syq, memory, link, cache] =
+        ["cache/syq", "cache/syq/last-listings", "link", "cache"].map(|path| t.s(path));
+    let dots = t.s("src/../cache/syq/last-listings");
+    let home = t.s("");
     for args in [
-        [&*file, "--into", &*t.s("cache/syq")],
-        [&*file, "--as", &*t.s("cache/syq/last-listings")],
-        ["--srcs-in", &*tree, "--into"],
+        [&*file, "--into", &*syq, "-q"],
+        [&*file, "--as", &*memory, "-q"],
+        [&*file, "--as", &*dots, "-q"],
+        [&*file, "--as", "~/cache/syq/last-listings", "-q"],
+        [&*file, "--into", &*link, "--follow-dst"],
+        [&*tree, "--into", &*cache, "--srcs-in"],
+        [&*tree, "--into", "~/cache", "--srcs-in"],
     ] {
         let _ = fs::remove_file(t.path("cache/syq/last-listings"));
-        let mut args = [&from[..], &args].concat();
-        if args.last() == Some(&"--into") {
-            args.push(&cache);
+        let mut all = vec!["cp", "--from", "host", "--no-tcp"];
+        match args {
+            [source, place, destination, "--srcs-in"] => {
+                all.extend(["--srcs-in", source, place, destination]);
+            }
+            args => all.extend(args),
         }
-        assert_output_ok(&pull(&t, &args, &[]));
+        assert_output_ok(&pull(&t, &all, &[("HOME", &*home)]));
         let copied = read(&t.path("cache/syq/last-listings"));
-        assert_eq!(copied, b"theirs", "{args:?}");
+        assert_eq!(copied, b"theirs", "{all:?}");
     }
 }
 

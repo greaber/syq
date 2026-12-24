@@ -4124,6 +4124,16 @@ fn run_transfer(
         start_tuning_history(&progress, history_details);
     }
     drop(setup);
+    // The contents of files may come along with the listing (`early_contents`).
+    let contents_ahead = src_ep.is_remote()
+        && !dst_ep.is_remote()
+        && srcs.len() == 1
+        && !opts.dry_run
+        && !opts.existing
+        // `rsync` skips a directory without `--recursive`.
+        && (opts.recursive || !srcs[0].copies_contents())
+        && !opts.hardlinks
+        && args.transfer.tuning_options.is_none();
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
@@ -4179,9 +4189,12 @@ fn run_transfer(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
         );
         // The cache can be on a network filesystem.
-        if let (Endpoint::Remote(server), [source]) = (&src_ep, srcs) {
-            if !dst_ep.is_remote() && !opts.existing && replaces_by_size_and_time(&args, &opts) {
-                let source = (opts.source_base.as_deref(), source);
+        if let (true, Endpoint::Remote(server)) = (contents_ahead, &src_ep) {
+            // A new destination is copied to once.
+            if args.native.target_existence != Existence::New
+                && replaces_by_size_and_time(&args, &opts)
+            {
+                let source = (opts.source_base.as_deref(), &srcs[0]);
                 let exact = args.native.placement == Placement::As;
                 last_listing = last_listing::LastListing::look_up(server, source, dst, exact);
             }
@@ -4924,14 +4937,7 @@ fn run_transfer(
                 // Larger files are not copied in a batch.
                 let bytes = control_copy_bytes(true, tcp_ports.is_some(), false)
                     .min(fast_file_size_limit(&opts, None));
-                let contents = if !dst_ep.is_remote()
-                    && !opts.dry_run
-                    && !opts.existing
-                    // `rsync` skips a directory without `--recursive`.
-                    && (opts.recursive || !srcs[0].copies_contents())
-                    && !opts.hardlinks
-                    && args.transfer.tuning_options.is_none()
-                {
+                let contents = if contents_ahead {
                     let last = last_listing.as_ref();
                     early_contents::wanted(&args, &opts, (&srcs[0], dst), last, bytes)
                 } else {

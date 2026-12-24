@@ -61,11 +61,12 @@ fn finds_nothing(args: &Args, source: &Location, dst: &Location) -> Option<bool>
         (root, Some(source.basename()))
     };
     let policy = destination_operator_symlink_policy(args, true);
-    let has_to_exist = args.native.target_existence == Existence::Existing;
+    let existence = args.native.target_existence;
+    let has_to_exist = existence == Existence::Existing;
     match FsOps::look_in_operator_directory(&directory, name.as_deref(), policy) {
         Ok(FoundThere::NoDirectory) => (!has_to_exist).then_some(true),
         Ok(FoundThere::Nothing) => (!(exact && has_to_exist)).then_some(true),
-        Ok(FoundThere::Something) => Some(false),
+        Ok(FoundThere::Something) => (existence != Existence::New).then_some(false),
         Err(_) => None,
     }
 }

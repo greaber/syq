@@ -63,6 +63,8 @@ impl LatestChange {
 
 #[derive(Debug)]
 pub(super) struct LastListing {
+    /// Where the copy goes.
+    destination: PathBuf,
     /// Where the memory is.
     directory: PathBuf,
     key: Key,
@@ -71,7 +73,7 @@ pub(super) struct LastListing {
 
 impl LastListing {
     /// The last listing for a copy from `source`, below `base`, on that server
-    /// to the local `destination`. None if this file would be a part of that.
+    /// to the local `destination`.
     pub(super) fn look_up(
         server: &crate::conn::RemoteSpec,
         (base, source): (Option<&[u8]>, &super::Location),
@@ -82,20 +84,23 @@ impl LastListing {
         if !exact && !source.copies_contents() {
             destination = super::join(&destination, &source.basename());
         }
-        let destination = std::path::absolute(OsStr::from_bytes(&destination)).ok()?;
+        let destination = std::path::absolute(crate::fsops::resolve(&destination)).ok()?;
         let copy = (
             (&server.rsh, &server.user, &server.host, server.port),
             (base, &source.path, source.copies_contents()),
             &destination,
         );
-        let found = Self::look_up_in(crate::user_dirs::cache_dir()?, &format!("{copy:?}"));
-        let file = found.directory.join(NAME);
-        let apart = !file.starts_with(&destination) && !destination.starts_with(&found.directory);
-        apart.then_some(found)
+        let copy = format!("{copy:?}");
+        Some(Self::look_up_in(
+            crate::user_dirs::cache_dir()?,
+            copy,
+            destination,
+        ))
     }
 
-    fn look_up_in(cache: PathBuf, copy: &str) -> Self {
+    fn look_up_in(cache: PathBuf, copy: String, destination: PathBuf) -> Self {
         let mut found = Self {
+            destination,
             directory: cache.join("syq"),
             key: blake3::hash(copy.as_bytes()).as_bytes()[..KEY]
                 .try_into()
@@ -133,6 +138,16 @@ impl LastListing {
             .expect("it is in the cache directory");
         let _ = std::fs::create_dir_all(cache);
         let opened = open_private_dir(&self.directory, "cache directory", true, DirRule::Tighten);
+        // The copy can have been of this file, or of a directory that holds it.
+        let (Ok(directory), Ok(destination)) = (
+            self.directory.canonicalize(),
+            self.destination.canonicalize(),
+        ) else {
+            return;
+        };
+        if directory.join(NAME).starts_with(destination) {
+            return;
+        }
         if let Ok(Some(directory)) = opened {
             // Another copy may do this at the same time. The one of both that is
             // forgotten is noted the next time.
@@ -198,7 +213,12 @@ mod tests {
     #[test]
     fn the_last_copies_are_remembered() {
         let cache = crate::test_support::tempdir().unwrap();
-        let look_up = |copy: &str| LastListing::look_up_in(cache.path().join("new"), copy);
+        std::fs::create_dir(cache.path().join("elsewhere")).unwrap();
+        let look_up = |copy: &str| {
+            let cache_directory = cache.path().join("new");
+            let destination = cache.path().join("elsewhere");
+            LastListing::look_up_in(cache_directory, copy.into(), destination)
+        };
         assert_eq!(look_up("one").latest_change(), None);
         look_up("one").note((-5, 6));
         look_up("two").note((7, 8));
