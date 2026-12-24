@@ -80,7 +80,7 @@ fn a_search_in_vain_ends_soon() {
         let (windows, _, listed) = searched(search(0, size, old), size, |_| Vec::new());
         let new: u64 = windows.iter().map(|w| w.1 - w.0).sum();
         assert!(new <= 2 * FIRST_WINDOW + UNIT, "{size} {old}: {new}");
-        assert!(listed <= 160 * MIB, "{size} {old}: {listed}");
+        assert!(listed <= 64 * MIB, "{size} {old}: {listed}");
     }
 }
 

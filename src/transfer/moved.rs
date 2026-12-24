@@ -31,12 +31,14 @@ use std::time::Duration;
 
 const UNIT: u64 = chunks::BLOCK;
 const LEAST_CHUNK: u32 = 1 << 10;
-/// What is searched at a time: at first, and once something was found.
-const FIRST_WINDOW: u64 = 16 << 20;
+/// What is searched at a time: at first, and once something was found. A copy
+/// can begin with many files at once, before it knows whether that pays.
+const FIRST_WINDOW: u64 = 8 << 20;
 const WINDOW: u64 = 64 << 20;
 /// Windows whose lists are asked for at a time, once the search goes well.
 const WINDOWS_AHEAD: usize = 3;
 /// How much farther than the last contents the next ones may have moved.
+const FIRST_MARGIN: u64 = 8 << 20;
 const MARGIN: u64 = 32 << 20;
 /// The part of a window that has to be found to go on, and to use it.
 const WORTHWHILE: u64 = 4;
@@ -183,8 +185,13 @@ impl Search {
     fn segments(&self, (start, end): Span) -> std::ops::Range<u64> {
         let low = start.saturating_add_signed(self.shift).min(self.near);
         let high = end.saturating_add_signed(self.shift).max(self.near);
-        let high = high.saturating_add(MARGIN).min(self.old_size);
-        low.saturating_sub(MARGIN) / SEGMENT..high.div_ceil(SEGMENT)
+        let margin = if self.credit == 1 {
+            FIRST_MARGIN
+        } else {
+            MARGIN
+        };
+        let high = high.saturating_add(margin).min(self.old_size);
+        low.saturating_sub(margin) / SEGMENT..high.div_ceil(SEGMENT)
     }
 
     /// Whether to use what was found in a window.

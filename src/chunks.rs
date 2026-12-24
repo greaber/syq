@@ -17,7 +17,7 @@ use std::os::unix::fs::FileExt;
 /// smallest that a comparison sees.
 pub(crate) const BLOCK: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
 /// What one thread cuts at a time.
-pub(crate) const SEGMENT: u64 = 16 << 20;
+pub(crate) const SEGMENT: u64 = 8 << 20;
 /// Most bytes one request lists.
 pub(crate) const MOST_LISTED: u64 = 1 << 30;
 const THREADS: usize = 4;
@@ -175,8 +175,8 @@ pub(crate) fn list(
 
 /// The chunks that begin in one segment, and with `over` the one before.
 ///
-/// Cutting starts a little earlier, wherever that is. A few chunks later, the
-/// cuts are nearly always those that any other start would have led to.
+/// Cutting starts a little earlier, wherever that is. About four chunks later,
+/// the cuts are nearly always those that any other start would have led to.
 fn segment(
     file: &File,
     sizes: Sizes,
@@ -186,7 +186,7 @@ fn segment(
 ) -> io::Result<Part> {
     let most = sizes.most();
     let mut buffer = vec![0; (most * 2).max(1 << 20)];
-    let mut at = start.saturating_sub(most as u64 * 2);
+    let mut at = start.saturating_sub(most as u64);
     let (mut first, mut held) = (0, 0);
     let mut part = Part {
         start,
