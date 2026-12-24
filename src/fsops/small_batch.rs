@@ -12,6 +12,25 @@ use std::time::Instant;
 
 #[cfg(target_os = "linux")]
 mod apart;
+/// Elsewhere runs stage all files beside their names.
+#[cfg(not(target_os = "linux"))]
+mod apart {
+    use super::*;
+
+    pub(super) struct Run;
+
+    impl Run {
+        pub(super) fn begin(_: &Root, _: &RelativePath) -> Self {
+            Self
+        }
+
+        pub(super) fn step(&self) -> Option<()> {
+            None
+        }
+
+        pub(super) fn note(&self, _: usize) {}
+    }
+}
 mod stream;
 pub(super) use stream::PatchStream;
 
@@ -2148,7 +2167,6 @@ impl FsOps {
             return;
         };
         let (root, directory) = (first.root.clone(), first.relative.clone());
-        #[cfg(target_os = "linux")]
         let under_way = apart::Run::begin(&root, &directory);
         #[cfg(target_os = "linux")]
         let run = if built || !sources.is_empty() {
@@ -2195,6 +2213,7 @@ impl FsOps {
                     Err(std::io::Error::from_raw_os_error(libc::EMFILE).into())
                 } else {
                     let mode = staged_file_mode(&puts[index].meta, puts[index].flags);
+                    let _step = under_way.step();
                     self.create_stage(
                         &puts[index],
                         source(index),
@@ -2268,6 +2287,7 @@ impl FsOps {
             let bytes = AtomicU64::new(0);
             let this = &*self;
             let written = map_writes(pool, stages.iter().collect(), |(index, stage)| {
+                let _step = under_way.step();
                 this.write_small_stage(&puts[*index], source(*index), stage, Some(&bytes))
             });
             writing.bytes(bytes.into_inner());
@@ -2319,6 +2339,7 @@ impl FsOps {
                 None
             };
             for (index, stage) in stages {
+                let _step = under_way.step();
                 match stage.publish(
                     puts[index].condition,
                     self.publication_permissions(),
@@ -2330,6 +2351,7 @@ impl FsOps {
             }
         }
         clock.lap(|turns| &mut turns.held);
+        under_way.note(published.len());
         // Closing a file is a round trip on NFS too, so on a network
         // filesystem the files are finished and closed on threads as well.
         let finish = |(index, stage, staged): (usize, SmallStage, PublishedStage)| {

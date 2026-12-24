@@ -11,14 +11,20 @@
 //! Only what can be linked at once is done here. Every other file is put as
 //! if this did not exist, which also finds out what is wrong with it.
 //!
+//! This takes a few more requests for each file than the usual way. So it is
+//! slower if the server already does as much as it can and files do not wait
+//! for their directory. A copy finds that out as it goes (`Trial`).
+//!
 //! The directory lies in the one that the files are for, so that they
 //! inherit what they would there. It is for this account alone, and is held
 //! open, so that no other can take its place. It goes with the end of the
 //! run, also when the receiver is to stop (`sidecars::Apart`). What a killed
 //! receiver leaves is for `clean-partials`.
 use super::*;
+use crate::rooted::directory_gate::{self, Turn};
 use crate::rooted::{PrivateDirectory, RootIdentity};
 use std::collections::BTreeMap;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 /// Fewer files than this are not worth creating and removing a directory.
 const LEAST: usize = 8;
@@ -27,22 +33,191 @@ const LEAST: usize = 8;
 /// others change the directory.
 const OTHERS: usize = 3;
 
-/// This many runs may do so at a time in this process. It is enough for
-/// several directories. More would ask more at once of a server than some
-/// can do, which then takes longer for everything.
-const MOST: usize = 16;
+/// How many runs may do so at a time in this process at first, at least if any
+/// may, and at most. Each can have `PARALLEL_WRITES` files open, and some
+/// servers allow only about a thousand.
+const AT_FIRST: usize = 8;
+const FEWEST: usize = 4;
+const MOST: usize = 64;
+
+/// So many files show whether there is room for more. Twice as many show that
+/// there is none, since files come in bursts, and slowly at first.
+const SAMPLE: usize = 64;
+
+/// Files are to come into a directory faster than one for so many changes.
+/// The usual way takes two, and some filesystems ask their servers something
+/// else in between. If it takes longer, the server has too much to do.
+const WORTH: f64 = 3.0;
+
+/// How long a change takes if the server has nothing else to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Unknown,
+    /// The next run that stages apart is to find out.
+    Wanted,
+    /// A run is finding out.
+    Sought,
+    Takes {
+        seconds: f64,
+    },
+}
+
+/// Finds out how many runs may stage apart, by how fast files come in.
+///
+/// The usual way, a directory has its next file after two changes, one after
+/// another. If files come in about as fast as a server makes those when it has
+/// nothing else to do for this copy, or faster, then it has room for more. How
+/// long changes take while everybody copies does not tell that: on a server
+/// that has too much to do, all of them take long.
+///
+/// The number doubles as long as there is room, and halves if there is none, as
+/// that of the packets on a network does.
+#[derive(Debug)]
+struct Trial {
+    change: Change,
+    /// How many runs may stage apart at a time.
+    most: usize,
+    /// When it was found to be too many. What began before does not show how
+    /// it goes with less.
+    since: Option<Instant>,
+    /// So many files came in since, and for how many seconds in all their
+    /// directories were filled.
+    files: usize,
+    seconds: f64,
+    /// All files so far, and how many there have to be before more runs may
+    /// stage apart again.
+    total: usize,
+    next: usize,
+}
+
+impl Trial {
+    const fn new() -> Self {
+        Self {
+            change: Change::Unknown,
+            most: AT_FIRST,
+            since: None,
+            files: 0,
+            seconds: 0.0,
+            total: 0,
+            next: 0,
+        }
+    }
+
+    /// `files` came into a directory, `seconds` after others did, or none if
+    /// that says nothing. Return whether counting begins again.
+    fn note(&mut self, files: usize, seconds: Option<f64>, now: Instant) -> bool {
+        self.total += files;
+        if self.most == 0 && self.total >= self.next {
+            // The server can be faster or slower by now.
+            self.change = Change::Unknown;
+            return self.set(FEWEST, now);
+        }
+        let Some(seconds) = seconds else {
+            return false;
+        };
+        self.files += files;
+        self.seconds += seconds;
+        if self.files < SAMPLE {
+            return false;
+        }
+        let Change::Takes { seconds: change } = self.change else {
+            // It takes a load to tell, and a moment without any.
+            if self.change == Change::Unknown {
+                self.change = Change::Wanted;
+            }
+            return false;
+        };
+        if self.seconds >= WORTH * change * self.files as f64 {
+            if self.files < 2 * SAMPLE {
+                return false;
+            }
+            // Too much for the server. Try more again when the copy is twice as
+            // far, so that this takes less and less of it.
+            self.next = 2 * self.total;
+            let half = self.most / 2;
+            return self.set(if half < FEWEST { 0 } else { half }, now);
+        }
+        if self.total >= self.next {
+            self.most = (2 * self.most).min(MOST);
+        }
+        (self.files, self.seconds) = (0, 0.0);
+        false
+    }
+
+    fn set(&mut self, most: usize, now: Instant) -> bool {
+        (self.most, self.since) = (most, Some(now));
+        (self.files, self.seconds) = (0, 0.0);
+        true
+    }
+
+    /// Whether the caller is the one to find out how long a change takes.
+    fn seeks(&mut self) -> bool {
+        let wanted = self.change == Change::Wanted;
+        if wanted {
+            self.change = Change::Sought;
+        }
+        wanted
+    }
+
+    /// So many changes took so many seconds, with nobody else about.
+    fn note_alone(&mut self, changes: usize, seconds: f64) {
+        self.change = if changes == 0 {
+            Change::Unknown
+        } else {
+            let seconds = seconds / changes as f64;
+            Change::Takes { seconds }
+        };
+        (self.files, self.seconds) = (0, 0.0);
+    }
+}
 
 /// A directory: the root's identity and the path from there.
 type Directory = (u64, u64, Vec<u8>);
 
-/// The runs under way on network filesystems, by the directory they change.
-static RUNS: Mutex<BTreeMap<Directory, usize>> = Mutex::new(BTreeMap::new());
+/// A directory that runs change now.
+#[derive(Default)]
+struct Filled {
+    runs: usize,
+    /// When files last came in, if that counts (`Trial::note`).
+    last: Option<Instant>,
+}
+
+struct State {
+    /// On network filesystems.
+    directories: BTreeMap<Directory, Filled>,
+    trial: Trial,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            directories: BTreeMap::new(),
+            trial: Trial::new(),
+        }
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State::new());
+
+/// Shared by all steps of runs that ask something of the server of a network
+/// filesystem, and held alone by the run that finds out how long a change
+/// takes.
+static STEPS: RwLock<()> = RwLock::new(());
+
+/// To be held for a step. Nothing waits for a directory's turn meanwhile,
+/// since whoever has it needs a step to go on.
+pub(super) type Step = (RwLockReadGuard<'static, ()>, Turn);
+
+fn step() -> Step {
+    let steps = STEPS.read().unwrap_or_else(PoisonError::into_inner);
+    (steps, directory_gate::without_turns())
+}
 
 /// A run of changes to one directory, which others count while it goes on.
 pub(super) struct Run {
+    /// None if it is not on a network filesystem.
     directory: Option<Directory>,
-    /// How many others there were when it began.
-    others: usize,
+    began: Instant,
 }
 
 impl Run {
@@ -52,25 +227,70 @@ impl Run {
             let RootIdentity { dev, ino } = root.identity();
             (dev, ino, parent.to_vec())
         });
-        let others = directory.clone().map_or(0, |directory| {
-            let mut runs = RUNS.lock().unwrap();
-            let count = runs.entry(directory).or_default();
-            *count += 1;
-            *count - 1
-        });
-        Self { directory, others }
+        if let Some(directory) = &directory {
+            let mut state = STATE.lock().unwrap();
+            let filled = state.directories.entry(directory.clone()).or_default();
+            filled.runs += 1;
+        }
+        Self {
+            directory,
+            began: Instant::now(),
+        }
+    }
+
+    /// Begin a step of the run, for which it has its turn if it needs one.
+    pub(super) fn step(&self) -> Option<Step> {
+        self.directory.is_some().then(step)
+    }
+
+    /// How many runs may stage apart at a time, if this one may.
+    fn most(&self) -> usize {
+        let Some(directory) = &self.directory else {
+            return 0;
+        };
+        let state = STATE.lock().unwrap();
+        match state.directories.get(directory) {
+            Some(filled) if filled.runs > OTHERS => state.trial.most,
+            _ => 0,
+        }
+    }
+
+    /// `files` have got their names in the directory.
+    pub(super) fn note(&self, files: usize) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        let mut state = STATE.lock().unwrap();
+        let State { directories, trial } = &mut *state;
+        let Some(filled) = directories.get_mut(directory) else {
+            return;
+        };
+        let now = Instant::now();
+        // With fewer runs, files do not wait for their turns.
+        let counts = filled.runs > OTHERS && trial.since.is_none_or(|since| since < self.began);
+        let last = filled.last.filter(|_| counts);
+        filled.last = counts.then_some(now);
+        let seconds = last.map(|last| (now - last).as_secs_f64());
+        if trial.note(files, seconds, now) {
+            directories
+                .values_mut()
+                .for_each(|filled| filled.last = None);
+        }
     }
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Some(directory) = self.directory.take() {
-            let mut runs = RUNS.lock().unwrap();
-            if let std::collections::btree_map::Entry::Occupied(mut count) = runs.entry(directory) {
-                *count.get_mut() -= 1;
-                if *count.get() == 0 {
-                    count.remove();
-                }
+        let Some(directory) = self.directory.take() else {
+            return;
+        };
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let std::collections::btree_map::Entry::Occupied(mut filled) =
+            state.directories.entry(directory)
+        {
+            filled.get_mut().runs -= 1;
+            if filled.get().runs == 0 {
+                filled.remove();
             }
         }
     }
@@ -90,6 +310,9 @@ struct OwnDirectory {
     label: PathBuf,
     /// What the names in it end with.
     suffix: String,
+    /// Held to create a file in it. The kernel lets only one at a time do so
+    /// anyway, but who waits there would keep others from being alone.
+    creating: Mutex<()>,
     _apart: sidecars::Apart<'static>,
 }
 
@@ -116,6 +339,7 @@ impl OwnDirectory {
             path,
             label: target.label.with_file_name(&suffix),
             suffix,
+            creating: Mutex::new(()),
             _apart: apart,
         }))
     }
@@ -123,6 +347,16 @@ impl OwnDirectory {
     /// What the `index`th file of a request is called in it.
     fn name(&self, index: usize) -> String {
         format!(".{index}{}", self.suffix)
+    }
+
+    /// Create the file for `put`, the `index`th of a request.
+    fn create_file(&self, index: usize, put: &SmallPut) -> Result<(File, fs::Metadata)> {
+        if sidecars::stopping() {
+            bail!("the receiver is stopping");
+        }
+        let mode = staged_file_mode(&put.meta, put.flags);
+        self.directory
+            .create_file(self.name(index).as_bytes(), mode)
     }
 
     fn remove_file(&self, index: usize) {
@@ -148,8 +382,9 @@ impl FsOps {
                 && put.expected_hash.is_none()
                 && matches!(condition, TargetCondition::Any | TargetCondition::Absent)
         };
+        let most = under_way.most();
         let worth_it = run.len() >= LEAST
-            && under_way.others >= OTHERS
+            && most > 0
             && !self.stages_beside
             && !self.restricted_destination()
             && run.iter().all(|&(index, _)| is_new(&puts[index]))
@@ -157,7 +392,7 @@ impl FsOps {
         let Some((_, first)) = run.first().filter(|_| worth_it) else {
             return run;
         };
-        let Some(apart) = sidecars::begin_apart(MOST) else {
+        let Some(apart) = sidecars::begin_apart(most) else {
             return run;
         };
         let (root, path) = (first.root.clone(), first.relative.clone());
@@ -183,8 +418,12 @@ impl FsOps {
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
         let bytes = AtomicU64::new(0);
-        let staged = map_writes(Some(pool), run, |(index, target)| {
-            let (target, staged) = this.stage_apart(own, index, &puts[index], target, &bytes);
+        let created = this.create_alone(own, puts, &run);
+        let created = created.into_iter().chain(std::iter::repeat_with(|| None));
+        let run = run.into_iter().zip(created).collect();
+        let staged = map_writes(Some(pool), run, |((index, target), created)| {
+            let put = &puts[index];
+            let (target, staged) = this.stage_apart(own, index, put, target, created, &bytes);
             (index, target, staged)
         });
         writing.bytes(bytes.into_inner());
@@ -200,6 +439,7 @@ impl FsOps {
             let siblings = (goes_on().then(|| root.sibling_directory(&path).ok())).flatten();
             for (index, target, staged) in staged {
                 let siblings = siblings.as_ref().filter(|_| goes_on());
+                let _step = step();
                 let is_linked = staged.as_ref().zip(siblings).is_some_and(|(staged, to)| {
                     let (_, leaf) = target.relative.leaf().expect("the name of a file");
                     own.directory.link(&staged.0, to, leaf).is_ok()
@@ -219,6 +459,7 @@ impl FsOps {
                 // directory.
                 if let Some((handle, _)) = staged {
                     scope.spawn(move |_| {
+                        let _step = (!sidecars::stopping()).then(step);
                         // An NFS client keeps a removed file that is in use,
                         // under another name.
                         drop(handle);
@@ -227,6 +468,7 @@ impl FsOps {
                 }
             }
             clock.lap(|turns| &mut turns.held);
+            under_way.note(linked);
         });
         if let Some((_, turns)) = &mut clock.0 {
             turns.apart = linked > 0;
@@ -247,29 +489,59 @@ impl FsOps {
         }
     }
 
+    /// If this run is to find out how long a change takes on a server that has
+    /// nothing else to do, create its first files in `own` while all others
+    /// pause. They are needed anyway. Return them.
+    fn create_alone(
+        &self,
+        own: &OwnDirectory,
+        puts: &[SmallPut],
+        run: &[(usize, RootedTarget)],
+    ) -> Vec<Option<(File, fs::Metadata)>> {
+        if !STATE.lock().unwrap().trial.seeks() {
+            return Vec::new();
+        }
+        let _alone = STEPS.write().unwrap_or_else(PoisonError::into_inner);
+        let began = Instant::now();
+        let first = run.iter().take(LEAST);
+        let created: Vec<_> = first
+            .map(|&(index, _)| own.create_file(index, &puts[index]).ok())
+            .collect();
+        let changes = created.iter().flatten().count();
+        let took = began.elapsed().as_secs_f64();
+        let mut state = STATE.lock().unwrap();
+        state.trial.note_alone(changes, took);
+        state
+            .directories
+            .values_mut()
+            .for_each(|filled| filled.last = None);
+        created
+    }
+
     /// Write a new file with all its metadata in `own` and close it, as a
-    /// server may allow only a few open files. Return a handle that keeps it
-    /// open nowhere (`path_handle`), and its metadata from its creation.
+    /// server may allow only a few open files. It can have been `created`
+    /// already. Return a handle that keeps it open nowhere (`path_handle`),
+    /// and its metadata from its creation.
     fn stage_apart(
         &self,
         own: &OwnDirectory,
         index: usize,
         put: &SmallPut,
         target: RootedTarget,
+        created: Option<(File, fs::Metadata)>,
         bytes: &AtomicU64,
     ) -> (RootedTarget, Option<(File, fs::Metadata)>) {
+        let created = created.or_else(|| {
+            let _one = own.creating.lock().unwrap_or_else(PoisonError::into_inner);
+            let _step = step();
+            own.create_file(index, put).ok()
+        });
         let name = own.name(index);
-        if sidecars::stopping() {
-            return (target, None);
-        }
-        let create = || {
-            let partial = RelativePath::new(&[&own.path, name.as_bytes()].join(&b'/'))?;
-            let mode = staged_file_mode(&put.meta, put.flags);
-            anyhow::Ok((partial, own.directory.create_file(name.as_bytes(), mode)?))
-        };
-        let Ok((partial, (file, created))) = create() else {
+        let partial = RelativePath::new(&[&own.path, name.as_bytes()].join(&b'/'));
+        let (Some((file, created)), Ok(partial)) = (created, partial) else {
             return (target, None);
         };
+        let _step = step();
         let stage = SmallStage {
             target,
             partial,
@@ -331,6 +603,7 @@ mod tests {
     /// `many`.
     fn receiver(tree: &Path) -> (FsOps, Arc<Root>) {
         sidecars::track();
+        *STATE.lock().unwrap() = State::new();
         fs::create_dir(tree.join("many")).unwrap();
         let mut ops = FsOps::new();
         ops.install_destination(File::open(tree).unwrap(), b"logical")
@@ -397,6 +670,7 @@ mod tests {
             let (mut ops, root) = receiver(tree.path());
             // Those that have ended do not count.
             drop(others(&root, 5));
+            assert!(STATE.lock().unwrap().directories.is_empty());
             let _others = others(&root, count);
             let (results, told) = write_and_tell(&mut ops, puts(files));
             assert!(results.iter().all(Result::is_ok), "{results:?}");
@@ -404,6 +678,193 @@ mod tests {
             assert_eq!(told, apart == 1);
             assert!(!ops.stages_beside);
         }
+    }
+
+    /// Files that came in at intervals of so many changes of a second each.
+    fn came_in(trial: &mut Trial, files: usize, changes: f64) -> bool {
+        trial.note(files, Some(files as f64 * changes), Instant::now())
+    }
+
+    fn trial_with_known_change() -> Trial {
+        Trial {
+            change: Change::Takes { seconds: 1.0 },
+            ..Trial::new()
+        }
+    }
+
+    #[test]
+    fn more_runs_may_stage_apart_as_long_as_files_come_in_fast() {
+        let mut trial = trial_with_known_change();
+        came_in(&mut trial, SAMPLE - 1, 0.5);
+        assert_eq!(trial.most, AT_FIRST);
+        came_in(&mut trial, 1, 0.5);
+        assert_eq!(trial.most, 2 * AT_FIRST);
+        for most in [32, MOST, MOST] {
+            assert!(!came_in(&mut trial, SAMPLE, 2.9));
+            assert_eq!(trial.most, most);
+        }
+    }
+
+    #[test]
+    fn fewer_runs_may_stage_apart_if_the_server_has_too_much_to_do() {
+        let mut trial = trial_with_known_change();
+        // It takes a second look, which can also show the opposite.
+        assert!(!came_in(&mut trial, SAMPLE, 4.0));
+        assert!(!came_in(&mut trial, SAMPLE, 1.0));
+        assert_eq!((trial.most, trial.files), (2 * AT_FIRST, 0));
+        for most in [AT_FIRST, FEWEST, 0] {
+            assert!(!came_in(&mut trial, SAMPLE, 3.1));
+            assert!(came_in(&mut trial, SAMPLE, 3.1));
+            assert_eq!((trial.most, trial.next), (most, 2 * trial.total));
+        }
+        // There are some again when the copy is twice as far, and with a new
+        // look at the server. Until then, files are put the usual way.
+        trial.note(trial.next - trial.total - 1, None, Instant::now());
+        assert_eq!(trial.most, 0);
+        trial.note(1, None, Instant::now());
+        assert_eq!((trial.most, trial.change), (FEWEST, Change::Unknown));
+    }
+
+    #[test]
+    fn there_are_not_more_runs_until_the_copy_is_twice_as_far() {
+        let mut trial = trial_with_known_change();
+        came_in(&mut trial, 2 * SAMPLE, 3.1);
+        assert_eq!((trial.most, trial.next), (FEWEST, 4 * SAMPLE));
+        came_in(&mut trial, SAMPLE, 1.0);
+        assert_eq!(trial.most, FEWEST);
+        came_in(&mut trial, SAMPLE, 1.0);
+        assert_eq!(trial.most, 2 * FEWEST);
+    }
+
+    #[test]
+    fn one_run_finds_out_how_long_a_change_takes() {
+        let mut trial = Trial::new();
+        assert!(!trial.seeks());
+        came_in(&mut trial, SAMPLE, 1.0);
+        assert!(trial.seeks() && !trial.seeks());
+        // Nothing is decided until it has.
+        came_in(&mut trial, 2 * SAMPLE, 100.0);
+        assert!(trial.most == AT_FIRST && !trial.seeks());
+        trial.note_alone(8, 4.0);
+        let takes = Change::Takes { seconds: 0.5 };
+        assert_eq!((trial.change, trial.files), (takes, 0));
+        // If it fails, another one is to try.
+        let mut trial = Trial::new();
+        came_in(&mut trial, SAMPLE, 1.0);
+        assert!(trial.seeks());
+        trial.note_alone(0, 1.0);
+        came_in(&mut trial, SAMPLE, 1.0);
+        assert!(trial.seeks());
+    }
+
+    #[test]
+    fn files_count_where_enough_runs_change_a_directory() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let (_ops, root) = receiver(tree.path());
+        let counted = || {
+            let trial = &STATE.lock().unwrap().trial;
+            (trial.files, trial.total)
+        };
+        let runs = others(&root, OTHERS);
+        runs.iter().for_each(|run| run.note(5));
+        assert_eq!(counted(), (0, 15));
+        // The first ones only say when the next ones begin to be waited for.
+        let _another = others(&root, 1);
+        runs.iter().for_each(|run| run.note(5));
+        assert_eq!(counted(), (10, 30));
+        // Once it was too much, only what begins afterwards shows how it goes.
+        STATE.lock().unwrap().trial.set(FEWEST, Instant::now());
+        runs.iter().for_each(|run| run.note(5));
+        assert_eq!(counted(), (0, 45));
+        let runs = others(&root, 2);
+        runs.iter().for_each(|run| run.note(5));
+        assert_eq!(counted(), (5, 55));
+    }
+
+    #[test]
+    fn no_run_stages_apart_while_the_server_has_too_much_to_do() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let (mut ops, root) = receiver(tree.path());
+        let _others = others(&root, OTHERS);
+        STATE.lock().unwrap().trial.next = 20;
+        STATE.lock().unwrap().trial.most = 0;
+        for (first, apart) in [(0, 0), (12, 0), (24, 1)] {
+            write(&mut ops, puts(first + 12).split_off(first));
+            assert_eq!(published(tree.path()), (names(first + 12), apart));
+        }
+    }
+
+    #[test]
+    fn a_run_that_measures_a_change_is_alone_and_uses_the_files() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let (mut ops, root) = receiver(tree.path());
+        let _others = others(&root, OTHERS);
+        STATE.lock().unwrap().trial.change = Change::Wanted;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (begun, begins) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let done = &done;
+            scope.spawn(move || {
+                let _step = step();
+                begun.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                done.store(true, Ordering::SeqCst);
+            });
+            begins.recv().unwrap();
+            let results = write(&mut ops, puts(20));
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert!(done.load(Ordering::SeqCst), "another step was under way");
+        });
+        assert_eq!(published(tree.path()), (names(20), 1));
+        let change = STATE.lock().unwrap().trial.change;
+        assert!(matches!(change, Change::Takes { seconds } if seconds > 0.0));
+    }
+
+    #[test]
+    fn other_runs_pause_while_one_measures_a_change() {
+        // Those that stage beside their names, and those that do so apart.
+        for count in [0, OTHERS] {
+            let tree = crate::test_support::tempdir().unwrap();
+            let (mut ops, root) = receiver(tree.path());
+            let _others = others(&root, count);
+            let alone = STEPS.write().unwrap();
+            std::thread::scope(|scope| {
+                let ops = &mut ops;
+                let run = scope.spawn(move || write(ops, puts(9)));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                for entry in fs::read_dir(tree.path().join("many")).unwrap() {
+                    let own = entry.unwrap().path();
+                    assert_eq!(fs::read_dir(own).unwrap().count(), 0);
+                }
+                drop(alone);
+                let results = run.join().unwrap();
+                assert!(results.iter().all(Result::is_ok), "{results:?}");
+            });
+            assert_eq!(published(tree.path()).0, names(9));
+        }
+    }
+
+    #[test]
+    fn nothing_waits_for_a_turn_during_a_step() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let (_ops, root) = receiver(tree.path());
+        let name = RelativePath::new(b"many/name").unwrap();
+        let turn = || root.mutation_turn(&name).unwrap();
+        let (taken, done) = (std::sync::Barrier::new(3), std::sync::Barrier::new(3));
+        std::thread::scope(|scope| {
+            // As many as have turns at once.
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let _turn = turn();
+                    taken.wait();
+                    done.wait();
+                });
+            }
+            taken.wait();
+            let _step = step();
+            drop(turn());
+            done.wait();
+        });
     }
 
     #[test]
