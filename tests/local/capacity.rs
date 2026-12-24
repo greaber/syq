@@ -184,11 +184,11 @@ fn copy_local_disk_exdev_preserves_range_controls() {
 fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
     for limit in ["1M", "0"] {
         let t = Tmp::new();
-        // The largest file leads the first group. The existing neighbour
+        // The first name leads the first group. The existing neighbour
         // needs per-file preparation, which would truncate it in place.
-        write(&t.path("src/late-error"), &[1; 8192]);
-        write(&t.path("src/existing"), &[2; 4096]);
-        write(&t.path("dst/existing"), &[3; 16384]);
+        write(&t.path("src/a-late-error"), &[1; 8192]);
+        write(&t.path("src/z-existing"), &[2; 4096]);
+        write(&t.path("dst/z-existing"), &[3; 16384]);
         for i in 0..384 {
             write(&t.path(&format!("src/f{i}")), &[4; 128]);
         }
@@ -203,14 +203,14 @@ fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
                 &t.s("dst/"),
             ])
             .env("SYQ_TEST_COPY_AFTER_PLANNING", "1")
-            .env("SYQ_TEST_FAIL_WRITER_CLOSE", "late-error")
+            .env("SYQ_TEST_FAIL_WRITER_CLOSE", "a-late-error")
             .run()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
-        assert!(stderr_of(&out).contains("late-error"), "{out:?}");
-        assert!(read(&t.path("dst/existing")) == [3; 16384], "limit={limit}");
+        assert!(stderr_of(&out).contains("a-late-error"), "{out:?}");
+        assert!(read(&t.path("dst/z-existing")) == [3; 16384], "limit={limit}");
         // Only the four 64-file groups already in the write window may
-        // finish. One slot in the first group belongs to late-error.
+        // finish. One slot in the first group belongs to a-late-error.
         let published = (0..384)
             .filter(|i| t.path(&format!("dst/f{i}")).exists())
             .count();
@@ -226,7 +226,7 @@ fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
 fn local_batch_waits_for_an_earlier_publication_failure_before_inplace_updates() {
     for before_batch in [true, false] {
         let t = Tmp::new();
-        write(&t.path("src/new"), &[2; 8192]);
+        write(&t.path("src/a-new"), &[2; 8192]);
         if before_batch {
             // Too large for a whole-file request at 1 MiB/s. The receiver
             // reports ENOSPC in the Finalize deferred until the batch.
@@ -236,8 +236,8 @@ fn local_batch_waits_for_an_earlier_publication_failure_before_inplace_updates()
             write(&t.path("src/late-error"), &[1; 6144]);
             write(&t.path("dst/late-error"), &[5; 12288]);
         }
-        write(&t.path("src/existing"), &[3; 4096]);
-        write(&t.path("dst/existing"), &[4; 16384]);
+        write(&t.path("src/z-existing"), &[3; 4096]);
+        write(&t.path("dst/z-existing"), &[4; 16384]);
         let out = compat_command()
             .args([
                 "-a",
@@ -253,9 +253,9 @@ fn local_batch_waits_for_an_earlier_publication_failure_before_inplace_updates()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(stderr_of(&out).contains("late-error"), "{out:?}");
-        assert_eq!(t.path("dst/new").exists(), !before_batch);
+        assert_eq!(t.path("dst/a-new").exists(), !before_batch);
         assert!(
-            read(&t.path("dst/existing")) == [4; 16384],
+            read(&t.path("dst/z-existing")) == [4; 16384],
             "before_batch={before_batch}"
         );
     }

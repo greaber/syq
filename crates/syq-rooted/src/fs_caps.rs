@@ -1413,6 +1413,7 @@ mod tests {
             let facts = type_facts(magic);
             let bit = |value: bool| u8::from(value);
             let read = profile_of_type(facts, |_| false);
+            assert_eq!(facts.one_tree, kind == "btrfs", "{kind}");
             // What a coordinator takes a source of this kind for.
             assert_eq!(
                 kind_numbers_files(facts.kind),

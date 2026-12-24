@@ -362,16 +362,24 @@ fn small_files_the_receiver_cannot_take_from_the_source_are_read() {
     fs::remove_file(t.path("src/file100")).unwrap();
     fs::remove_file(t.path("src/file200")).unwrap();
     write(&t.path("src/file200"), &prng(4096, 1000));
+    // Whoever may read everything copies this one too.
+    let unreadable = t.path("src/file250");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0)).unwrap();
+    let readable = fs::File::open(&unreadable).is_ok();
     release_confinement_barrier(&continuation);
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
     let errors = String::from_utf8_lossy(&out.stderr);
     assert!(errors.contains("file100"), "{errors}");
-    assert_eq!(errors.matches("syq: file").count(), 3, "{errors}");
+    assert!(readable || errors.contains("file250"), "{errors}");
+    assert_eq!(errors.matches("syq: file").count(), 4, "{errors}");
     // All others are cloned.
     let clones = fs::read_to_string(t.path("clones")).unwrap();
-    assert_eq!(clones.lines().count(), 297, "{errors}");
+    assert_eq!(clones.lines().count(), 296, "{errors}");
     assert!(!t.path("dst/file100").exists());
+    assert_eq!(t.path("dst/file250").exists(), readable);
+    fs::remove_file(unreadable).unwrap();
+    let _ = fs::remove_file(t.path("dst/file250"));
     assert_same_files(&t.path("src"), &t.path("dst"));
 }
 
