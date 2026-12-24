@@ -3380,8 +3380,7 @@ impl FsOps {
                     map(path)?;
                 }
             }
-            Request::ProbePartial { path, .. }
-            | Request::Prepare { path, .. }
+            Request::Prepare { path, .. }
             | Request::HashAndHold { path, .. }
             | Request::FinishBasis { path, .. }
             | Request::SeedBasis { path, .. }

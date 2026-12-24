@@ -4405,11 +4405,6 @@ fn destination_file_state_uses_the_adopted_root_and_refuses_symlink_parents() {
     let basis_name = partial_path(&selected.join("basis"), &copy_id).unwrap();
     let basis_partial = moved.join(basis_name.file_name().unwrap());
     assert_eq!(fs::read(&basis_partial).unwrap(), b"held");
-    let Response::PartialSize(partial_size) = operations.probe_partial(b"basis", &copy_id).unwrap()
-    else {
-        panic!("unexpected partial probe response");
-    };
-    assert_eq!(partial_size, Some(4));
     assert_eq!(
         operations
             .hash_blocks(
@@ -4521,7 +4516,15 @@ fn destination_file_state_uses_the_adopted_root_and_refuses_symlink_parents() {
         )
         .is_err());
     assert!(!outside.join("escaped").exists());
-    assert!(operations.probe_partial(b"../outside", &copy_id).is_err());
+    assert!(operations
+        .hash_and_hold(
+            b"../outside",
+            &copy_id,
+            MIN_HASH_BLOCK_BYTES,
+            1,
+            TargetCondition::Any
+        )
+        .is_err());
 
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -8962,10 +8965,6 @@ fn unrooted_session_refuses_destination_basis_and_sidecar_requests() {
         attempt: 0,
     };
     for request in [
-        Request::ProbePartial {
-            path: path.clone(),
-            copy_id: id,
-        },
         Request::HashAndHold {
             off: 0,
             path: path.clone(),

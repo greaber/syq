@@ -3416,3 +3416,39 @@ fn a_file_that_is_not_empty_as_its_size_says_fails() {
     assert!(!streamed.status.success(), "{streamed:?}");
     assert!(stderr_of(&streamed).contains(REFUSED), "{streamed:?}");
 }
+
+/// A file is replaced for its metadata alone where others share it. If the new
+/// one cannot take its place, the old one has the right contents, but not what
+/// the copy was asked for.
+#[cfg(debug_assertions)]
+#[test]
+fn a_file_that_cannot_be_published_does_not_pass_for_copied() {
+    let t = Tmp::new();
+    for (path, mode) in [("src/file", 0o600), ("dst/file", 0o644)] {
+        write(&t.path(path), &[7; 100_000]);
+        timestamp(&t.path(path), 1_700_000_000, 0);
+        fs::set_permissions(t.path(path), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fs::hard_link(t.path("dst/file"), t.path("other")).unwrap();
+    let (ready, go_on) = (t.path("ready"), t.path("go-on"));
+    let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--performance-tuning=copy-path=ranges,workers=1"])
+        .args(["--copy-metadata=permissions", "--srcs-in", &t.s("src")])
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &go_on)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut copy, &ready, "the check before publication");
+    let [stage] = &partial_files(&t.path("dst"))[..] else {
+        panic!("the copy has no stage, or several");
+    };
+    fs::remove_file(stage).unwrap();
+    release_confinement_barrier(&go_on);
+    let output = copy.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let kept = fs::metadata(t.path("dst/file")).unwrap();
+    assert_eq!((kept.mode() & 0o777, kept.nlink()), (0o644, 2));
+}

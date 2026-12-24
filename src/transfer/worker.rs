@@ -2606,15 +2606,13 @@ impl Worker {
             // One receiver turn now both observes resumable state and prepares
             // it. When a final-file basis exists, leave an absent sidecar
             // absent until the content comparison shows a difference, or has an
-            // older version in a snapshot to compare. An empty file that
-            // replaces another has nothing to compare.
+            // older version in a snapshot to compare.
             let prepared = self.prepare_file(
                 idx,
                 &job,
                 inplace
                     || !(final_is_file || from_snapshot)
-                    || (!reuse_blocks && (!checksum || job.replace))
-                    || (size == 0 && job.replace && final_is_file),
+                    || (!reuse_blocks && (!checksum || job.replace)),
             )?;
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
@@ -2651,8 +2649,13 @@ impl Worker {
             // compared, so it is read at most once; otherwise it is copied
             // whole into the sidecar Prepare created.
             if job.replace && final_is_file && !inplace {
-                if !reuse_blocks || size == 0 {
+                if !reuse_blocks {
                     return Ok(Plan::Send(full()));
+                }
+                if size == 0 {
+                    // There is nothing to compare, but still a file to publish.
+                    self.prepare_file(idx, &job, true)?;
+                    return Ok(Plan::Send(vec![]));
                 }
                 if !self.bandwidth_limited_remote_source() {
                     self.stage_comparison(idx, &job, true)?;
@@ -4723,63 +4726,21 @@ impl Worker {
         earlier_partials: bool,
         response: Response,
     ) -> Result<()> {
-        match change_ok(response, "finalize destination") {
-            Ok(response) => {
-                // The receiver removed the partials earlier copies left for
-                // this file unless it says it kept some.
-                if earlier_partials
-                    && !matches!(response, Response::PublishedBesideEarlierPartials(_))
-                {
-                    self.progress
-                        .earlier_partials
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&idx);
-                }
-                self.accept_hardlink_reply(idx, &job, response)?
-            }
-            Err(error) => {
-                // A condition the receiver found unmet changed nothing, and
-                // the receiver let its sidecar go.
-                if self.transport_dead()
-                    || job.inplace
-                    || crate::fsops::is_condition_not_met(&error)
-                {
-                    return Err(error);
-                }
-                // If the response to a previous Finalize was lost, its sidecar is
-                // gone because publication already happened. Verify the final
-                // bytes before treating the retry as successful; if a sidecar is
-                // still present, preserve the real metadata/publication error.
-                let partial_missing = match ok(
-                    self.dst.call(Request::ProbePartial {
-                        path: job.dst(),
-                        copy_id: self.copy_id(),
-                    })?,
-                    "probe partial after finalize",
-                )? {
-                    Response::PartialSize(size) => size.is_none(),
-                    other => bail!("unexpected response {other:?}"),
-                };
-                if !partial_missing {
-                    return Err(error);
-                }
-                if (self.opts.hardlinks && job.entry.nlink > 1)
-                    || self.opts.inode_preservation.any()
-                {
-                    let diff = self.diff_final_and_hold(&job)?;
-                    if !diff.ranges.is_empty() || diff.held_len != Some(job.entry.size) {
-                        return Err(error);
-                    }
-                    self.finish_matched_basis(idx, &job)?;
-                } else {
-                    if !self.contents_match(&job)? {
-                        return Err(error);
-                    }
-                    self.validate_expected_destination(&job)?;
-                }
-            }
+        // If the reply to an earlier Finalize was lost, the receiver answers
+        // this one as it did that (`fsops::stages`). So a failure is one, even
+        // if the destination has the right contents: it can have had them
+        // before, and lack the metadata.
+        let response = change_ok(response, "finalize destination")?;
+        // The receiver removed the partials earlier copies left for this file
+        // unless it says it kept some.
+        if earlier_partials && !matches!(response, Response::PublishedBesideEarlierPartials(_)) {
+            self.progress
+                .earlier_partials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&idx);
         }
+        self.accept_hardlink_reply(idx, &job, response)?;
         #[cfg(debug_assertions)]
         crate::fsops::test_race_barrier(
             "SYQ_TEST_FINALIZE_READY_FILE",
@@ -5058,19 +5019,6 @@ impl Worker {
                 | self.opts.ownership_flags(job.rel_bytes())
                 | (self.publication_flags(job) & flags::REPORT_IDENTITY),
         }
-    }
-
-    pub(super) fn validate_expected_destination(&mut self, job: &WorkerJob) -> Result<()> {
-        if let Some(expected) = self.opts.expected_hashes_for(job) {
-            ok(
-                self.dst.call(Request::ValidateDigest {
-                    path: job.dst(),
-                    expected,
-                })?,
-                "validate expected digest",
-            )?;
-        }
-        Ok(())
     }
 
     // The planner handles ordinary quick matches. For files it sends to a

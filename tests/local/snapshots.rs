@@ -511,19 +511,23 @@ fn snapshot_pull_goes_on_past_a_file_that_differs_only_in_its_access_time() {
 }
 
 /// An empty file has no blocks to compare, but one that replaces a file with
-/// other names still needs a stage. Those names keep their contents and metadata.
+/// other names still needs a stage. Those names keep their contents and
+/// metadata, and what an earlier copy left goes.
 #[test]
 fn a_pull_replaces_a_hardlinked_file_with_an_empty_one() {
     for metadata in ["permissions,mtime", "permissions,mtime,xattrs"] {
         for older in ["", "older"] {
             let tree = Tmp::new();
-            for (path, data, mode) in [("src/a", "", 0o600), ("dst/a", older, 0o644)] {
-                write(&tree.path(path), data.as_bytes());
+            let set = |path: &str, data: &[u8], mode, time| {
+                write(&tree.path(path), data);
                 fs::set_permissions(tree.path(path), fs::Permissions::from_mode(mode)).unwrap();
-            }
-            set_mtime(&tree.path("src/a"), TIME);
-            set_mtime(&tree.path("dst/a"), TIME - 100);
+                set_mtime(&tree.path(path), time);
+            };
+            set("src/a", b"", 0o600, TIME);
+            set("dst/a", older.as_bytes(), 0o644, TIME - 100);
             fs::hard_link(tree.path("dst/a"), tree.path("other")).unwrap();
+            let earlier = "dst/.a.syq-tmp.aaaaaaaaaaaaaaaa";
+            set(earlier, &[7; 1 << 20], 0o600, TIME - 100);
             fs::create_dir(tree.path("old")).unwrap();
             let output = ssh_pull_command(&tree, "--link-dest=old")
                 .args(["--copy-metadata", metadata, "--srcs-in"])
@@ -532,18 +536,18 @@ fn a_pull_replaces_a_hardlinked_file_with_an_empty_one() {
                 .run()
                 .unwrap();
             assert_output_ok(&output);
-            for (path, data, mode, time) in [
-                ("dst/a", "", 0o600, TIME),
-                ("other", older, 0o644, TIME - 100),
-            ] {
-                assert_eq!(read(&tree.path(path)), data.as_bytes(), "{path}");
+            let check = |path: &str, data: &[u8], mode, time| {
+                assert_eq!(read(&tree.path(path)), data, "{path}");
                 let found = tree.path(path).metadata().unwrap();
                 assert_eq!(
                     (found.mode() & 0o777, found.mtime()),
                     (mode, time),
                     "{path}"
                 );
-            }
+            };
+            check("dst/a", b"", 0o600, TIME);
+            check("other", older.as_bytes(), 0o644, TIME - 100);
+            assert!(!tree.path(earlier).exists());
         }
     }
 }
