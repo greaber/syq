@@ -4056,7 +4056,7 @@ fn a_batch_leaves_most_files_of_a_large_directory_to_others() {
         let Some(Item::File(first)) = sched.try_next() else {
             panic!("expected a file")
         };
-        sched.directory_batch(first, active)
+        sched.directory_batch(first, active, false)
     };
     assert_eq!(batch(&[("a", 100)], 32, false), Some(8));
     // The last few would need a batch of their own.
@@ -4080,31 +4080,25 @@ fn any_number_of_workers_may_wait_for_a_slow_source() {
 
 #[test]
 fn requests_are_larger_where_the_receiver_stages_apart() {
-    // Of the last one of so many workers in each of two directories, where
-    // the replies are for files of the first one.
-    let batches = |reads_fast: bool, replies: &[bool], workers: usize| {
-        let sched = spread_over(&[("a", 500), ("b", 500)], reads_fast);
-        for &apart in replies {
-            sched.note_staged_apart(0, apart);
-            let held = Duration::from_millis(320);
-            sched.note_directory_turns(8, 3 * held, held);
-        }
+    // Of the last one of so many workers in a directory.
+    let batch = |reads_fast: bool, workers: usize, apart: bool| {
+        let sched = spread_over(&[("a", 500)], reads_fast);
+        let held = Duration::from_millis(320);
+        sched.note_directory_turns(8, 3 * held, held);
         sched.scan_done();
         let files = std::iter::from_fn(|| match sched.try_next() {
             Some(Item::File(first)) => Some(first),
             _ => None,
         });
-        let mut last: Vec<_> = files.take(2 * workers).skip(2 * workers - 2).collect();
-        last.sort();
-        assert!(last[0] < 500 && last[1] >= 500, "{last:?}");
-        [0, 1].map(|directory| sched.directory_batch(last[directory], 8))
+        let first = files.take(workers).last().unwrap();
+        sched.directory_batch(first, 8, apart)
     };
-    assert_eq!(batches(true, &[true], 4), [Some(16), None]);
-    // With fewer workers it does not do so, or has stopped.
-    assert_eq!(batches(true, &[true], 3), [None, None]);
-    assert_eq!(batches(true, &[true, false], 4), [None, None]);
+    assert_eq!(batch(true, 4, true), Some(16));
+    assert_eq!(batch(true, 4, false), None);
+    // With fewer workers it does not do so.
+    assert_eq!(batch(true, 3, true), None);
     // Requests that wait for a slow source hold as many as without it.
-    assert_eq!(batches(false, &[true], 4), [None, None]);
+    assert_eq!(batch(false, 4, true), None);
 }
 
 #[test]
@@ -4118,14 +4112,18 @@ fn batches_grow_where_changes_take_little_time() {
             let held = Duration::from_micros(8 * micros);
             sched.note_directory_turns(8, held, held);
         }
-        assert_eq!(sched.directory_batch(first, 32), Some(files), "{micros}");
+        assert_eq!(
+            sched.directory_batch(first, 32, false),
+            Some(files),
+            "{micros}"
+        );
     }
     // Where files take time outside the directory, too, workers overlap
     // their requests as elsewhere.
     for _ in 0..80 {
         sched.note_directory_turns(8, Duration::from_secs(3), Duration::from_secs(1));
     }
-    assert_eq!(sched.directory_batch(first, 32), None);
+    assert_eq!(sched.directory_batch(first, 32, false), None);
 }
 
 #[test]
@@ -4167,7 +4165,7 @@ fn a_worker_leaves_files_for_those_that_took_only_a_few() {
             };
             sched.begin_fast_batch(20, 1);
             if few {
-                assert_eq!(sched.directory_batch(first, 20), Some(1));
+                assert_eq!(sched.directory_batch(first, 20, false), Some(1));
             }
         }
         let Some(Item::File(next)) = sched.try_next() else {
@@ -4176,7 +4174,7 @@ fn a_worker_leaves_files_for_those_that_took_only_a_few() {
         assert_eq!(sched.begin_fast_batch(20, 2048), target);
         // It counts as busy again once it has more than a few.
         if few {
-            sched.directory_batch(next, 20);
+            sched.directory_batch(next, 20, false);
             drop(sched.in_directory(next));
             assert_eq!(sched.workers_in_directories(), 19);
         }

@@ -723,7 +723,7 @@ fn pipeline_worker(
         cached_clone_staging: false,
         fast_batch_files: 1,
         one_request: false,
-        first: 0,
+        staged_apart: false,
         answered: std::time::Instant::now(),
         batch_budget: WorkBudget::default(),
         sharing: None,
@@ -3421,16 +3421,14 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
 #[test]
 fn requests_are_larger_once_a_reply_tells_of_files_that_were_staged_apart() {
     // A reply can also say nothing of turns.
-    let cases = [
-        (vec![Some(false)], None),
-        (vec![Some(true)], Some(16)),
-        (vec![Some(true), None], None),
-    ];
-    for (replies, files) in cases {
+    for (replies, larger) in [
+        (vec![Some(false)], false),
+        (vec![Some(true)], true),
+        (vec![Some(true), None], false),
+    ] {
         let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
         sched.spread_over_directories(64 << 10, true);
         sched.release_preflighted_work();
-        sched.push_file(pipeline_job(b"another/file", 32));
         for i in 0..80 {
             sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
         }
@@ -3440,13 +3438,15 @@ fn requests_are_larger_once_a_reply_tells_of_files_that_were_staged_apart() {
             ..Default::default()
         }));
         let mut told = replies.clone().into_iter();
+        let (request, requests) = std::sync::mpsc::channel();
         let dst = Arc::new(Mutex::new(PipelineState {
-            answer: Some(Box::new(move |request| {
-                let Request::PutSmallBatch(puts) = request else {
-                    panic!("unexpected request {request:?}")
+            answer: Some(Box::new(move |asked| {
+                let Request::PutSmallBatch(puts) = asked else {
+                    panic!("unexpected request {asked:?}")
                 };
+                request.send(puts.len()).unwrap();
                 let results = vec![Ok(Applied::Done); puts.len()];
-                let Some(apart) = told.next().expect("one request for each batch") else {
+                let Some(apart) = told.next().unwrap_or(None) else {
                     return Response::Applied(results);
                 };
                 let turns = crate::proto::DirectoryTurns {
@@ -3461,18 +3461,16 @@ fn requests_are_larger_once_a_reply_tells_of_files_that_were_staged_apart() {
         let mut worker = pipeline_worker(&sched, &src, &dst, true);
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
         (opts.same_host, opts.block) = (true, 4 << 20);
-        worker.fast_batch_files = 8;
+        (worker.gate, worker.fast_batch_files) = (Gate::new(8), 64);
+        worker.process_item(sched.next()).unwrap();
+        // Three others copy files of the same directory.
+        let _others: Vec<_> = (0..3).map(|_| sched.try_next().unwrap()).collect();
         for _ in &replies {
             worker.process_item(sched.next()).unwrap();
         }
-        // One of these is the other directory's file.
-        let next = std::iter::from_fn(|| match sched.try_next() {
-            Some(Item::File(file)) => Some(file),
-            _ => None,
-        });
-        let next: Vec<_> = next.take(5).collect();
-        assert!(next.contains(&0), "{next:?}");
-        assert_eq!(sched.directory_batch(next[4], 8), files, "{replies:?}");
+        let files: Vec<_> = requests.try_iter().collect();
+        assert_eq!(files.len(), replies.len() + 1);
+        assert_eq!(files[replies.len()] == 16, larger, "{replies:?}: {files:?}");
     }
 }
 
