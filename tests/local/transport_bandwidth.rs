@@ -456,3 +456,120 @@ fn capped_batches_provide_continuous_tuning_activity(mode: u8, pull: bool) {
         "{mode}"
     );
 }
+
+/// A copy of `src/file` whose helpers on the server note their processes in
+/// `helpers`, after `first`, which their shell runs before. Their sockets stay
+/// in the fixture.
+fn copy_with_helpers(t: &Tmp, first: &str, pull: bool, limits: &str) -> Command {
+    let helper = t.path("helper");
+    let syq = env!("CARGO_BIN_EXE_syq");
+    let noted = t.s("helpers");
+    executable(
+        &helper,
+        format!("#!/bin/sh\necho $$ >>'{noted}'\n{first}\nexec '{syq}' \"$@\"\n").as_bytes(),
+    );
+    let temporary = t.runtime();
+    fs::create_dir_all(&temporary).unwrap();
+    let mut command = Command::new(syq);
+    command
+        .args(["cp", "--no-progress", "--no-tcp", "--rsh"])
+        .arg(fake_rsh(t))
+        .arg("--syq-path")
+        .arg(&helper)
+        .args(["--resource-limits", limits])
+        .args(
+            pull.then_some(["--from", "127.0.0.1"])
+                .into_iter()
+                .flatten(),
+        )
+        .args(["--srcs-in", &t.s("src")])
+        .args(
+            (!pull)
+                .then_some(["--to", "127.0.0.1"])
+                .into_iter()
+                .flatten(),
+        )
+        .args(["--into", &t.s("dst")])
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("TMPDIR", temporary)
+        .env_remove("XDG_RUNTIME_DIR");
+    command
+}
+
+/// The source's helper keeps the copy's limit for the workers, and ends with
+/// the connection that the copy started with. A worker that finds it gone says
+/// so. When it ended without a word, the copy took the server for a busy one
+/// and went on trying, for longer than this waits.
+#[test]
+fn a_capped_download_ends_soon_after_its_first_connection_is_lost() {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let t = Tmp::new();
+        let contents = prng(6 << 20, 4171);
+        write(&t.path("src/file"), &contents);
+        let mut child = copy_with_helpers(&t, "", true, "bandwidth=500K,workers=2")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        let begun = || {
+            let partials = fs::read_dir(t.path("dst")).into_iter().flatten();
+            partials
+                .filter_map(|entry| fs::read(entry.unwrap().path()).ok())
+                .any(|partial| partial.iter().any(|&byte| byte != 0))
+        };
+        wait_for("the first data", Duration::from_secs(60), || {
+            assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+            begun()
+        });
+        // The login ends, and everything on it. A helper that is killed leaves its
+        // socket behind.
+        let pids = fs::read_to_string(t.path("helpers")).unwrap();
+        assert!(pids.lines().count() > 1, "{pids}");
+        for pid in pids.lines() {
+            unsafe { libc::kill(pid.parse().unwrap(), signal) };
+        }
+        let out = wait_for_child_output(child, Duration::from_secs(12));
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = stderr_of(&out);
+        let ended = "127.0.0.1: the connection that this copy started with has ended: \
+                 initialize source worker: cannot reach the helper that this copy started with";
+        assert!(stderr.contains(ended), "{stderr}");
+        assert!(!t.path("dst/file").exists());
+
+        assert_output_ok(&copy_with_helpers(&t, "", true, "workers=2").run().unwrap());
+        assert!(read(&t.path("dst/file")) == contents);
+    }
+}
+
+/// One name can stand for several machines. A worker whose login reaches
+/// another one than the copy started with finds no helper there, and the next
+/// login may reach the right one.
+#[test]
+fn a_worker_that_reaches_another_machine_logs_in_again() {
+    for (pull, limits) in [
+        (true, "bandwidth=1G,workers=1"),
+        (true, "workers=1"),
+        (false, "workers=1"),
+    ] {
+        let t = Tmp::new();
+        let contents = prng(6 << 20, 4172);
+        write(&t.path("src/file"), &contents);
+        let elsewhere = t.path("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        // The copy's second login is its worker's first.
+        let second = format!(
+            "test \"$(wc -l <'{}')\" -ne 2 || export TMPDIR='{}'",
+            t.s("helpers"),
+            elsewhere.display()
+        );
+        let out = copy_with_helpers(&t, &second, pull, limits).run().unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == contents, "{pull} {limits}");
+        let helpers = fs::read_to_string(t.path("helpers")).unwrap();
+        assert_eq!(helpers.lines().count(), 3, "{pull} {limits}: {helpers}");
+    }
+}

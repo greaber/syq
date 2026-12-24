@@ -7,6 +7,7 @@ mod directory_permissions;
 mod discovery;
 mod early_start;
 mod fast;
+mod one_bucket;
 mod pruning;
 mod recall;
 mod selection;
@@ -300,6 +301,9 @@ pub(super) struct Engine {
     empty_destination: OnceLock<String>,
     /// And the planned keys the destination listing has reached.
     discovery: OnceLock<Discovery>,
+    /// Where the source's keys are, if a pruned destination could hold them too
+    /// (`one_bucket`).
+    shared_keys: OnceLock<Vec<(String, bool)>>,
     /// What earlier copies learned about the objects this one lists.
     seen: OnceLock<Arc<Seen>>,
     /// What a listing of the source shows, for a copy between buckets.
@@ -746,6 +750,7 @@ impl Engine {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            shared_keys: OnceLock::new(),
             seen: OnceLock::new(),
             sources: OnceLock::new(),
             listing: Default::default(),
@@ -3419,6 +3424,7 @@ impl Engine {
         // the endpoints they actually reach.
         let same_bucket = self.options.route.source_bucket() == Some(self.options.bucket.as_str())
             && self.same_storage_service();
+        let compares_keys = same_bucket || self.may_be_one_bucket();
         let mut copy_sources = Vec::new();
         let mut copy_targets = Vec::new();
         let directory = |selection| {
@@ -3703,7 +3709,7 @@ impl Engine {
                     self.progress
                         .paths_ignored
                         .fetch_add(listed.excluded, Relaxed);
-                    if same_bucket {
+                    if compares_keys {
                         copy_sources.push((prefix.clone(), true));
                         copy_targets.push((
                             if path.is_empty() {
@@ -3750,7 +3756,7 @@ impl Engine {
                     continue;
                 }
                 selection::check_placement(&path, directory)?;
-                if same_bucket && !from_listing {
+                if compares_keys && !from_listing {
                     copy_sources.push((key.clone(), false));
                     copy_targets.push((
                         if directory {
@@ -3834,8 +3840,12 @@ impl Engine {
                 });
             }
         }
+        let overlap = server_copy::check_overlap(&copy_sources, &copy_targets);
         if same_bucket {
-            server_copy::check_overlap(&copy_sources, &copy_targets)?;
+            overlap?;
+        } else if overlap.is_err() {
+            let planned = out.iter().map(|job| job.key.as_str());
+            self.overlaps_if_one_bucket(copy_sources, planned).await?;
         }
         if self.options.route.between_buckets() {
             if track_empty_markers && undecided_where.iter().any(|&undecided| undecided) {
@@ -6338,6 +6348,7 @@ mod tests {
             upload_keys: OnceLock::new(),
             empty_destination: OnceLock::new(),
             discovery: OnceLock::new(),
+            shared_keys: OnceLock::new(),
             seen: OnceLock::new(),
             sources: OnceLock::new(),
             listing: Default::default(),
