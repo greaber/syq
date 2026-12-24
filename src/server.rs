@@ -1140,6 +1140,13 @@ impl PendingScans {
     }
 }
 
+/// What is left of an `Applies` request. It comes before the next request.
+struct PendingApplies {
+    requests: std::collections::VecDeque<Vec<crate::proto::Op>>,
+    /// What the request takes of the connection's memory.
+    _hold: Option<crate::wire_budget::Hold>,
+}
+
 /// Serve one connection. `over_ssh` connections may set up a TCP listener;
 /// TCP connections must present `expect_token` in their Hello.
 fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) -> Result<()> {
@@ -1470,6 +1477,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
     let mut scans: Option<PendingScans> = None;
+    let mut applies: Option<PendingApplies> = None;
+    // One of these failed in a way that ends the copy's changes.
+    let mut applies_failed = false;
     // A file of a batch could not be written (`ApplyAfterFiles`).
     let mut file_failed = false;
     // A restricted session looks at nothing before it is authorized.
@@ -1478,10 +1488,22 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         if std::mem::take(&mut w.refused) {
             scans = None;
         }
-        let (mut req, mut request_hold) = match scans.as_mut().and_then(PendingScans::next) {
-            Some(scan) => (scan, None),
+        let next_ops = applies.as_mut().and_then(|left| left.requests.pop_front());
+        let one_of_applies = next_ops.is_some();
+        let pending = match next_ops {
+            // Nobody will learn what became of these.
+            Some(_) if lost.load(std::sync::atomic::Ordering::Acquire) => break,
+            Some(_) if applies_failed => {
+                w.write_msg(&Response::NotApplied)?;
+                continue;
+            }
+            Some(ops) => Some(Request::Apply { ops }),
+            None => scans.as_mut().and_then(PendingScans::next),
+        };
+        let (mut req, mut request_hold) = match pending {
+            Some(request) => (request, None),
             None => {
-                scans = None;
+                (scans, applies) = (None, None);
                 let waiting = server_actor.span(crate::transfer_observations::Stage::RequestWait);
                 let queued = match reader.recv() {
                     Ok(Ok(req)) => req,
@@ -1491,6 +1513,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 };
                 drop(waiting);
                 let (req, hold) = queued.into_parts();
+                applies_failed &= matches!(req, Request::Applies(_) | Request::GaveUp(_));
                 (req, Some(hold))
             }
         };
@@ -1526,6 +1549,13 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 continue;
             }
             req = Request::Apply { ops: changes };
+        }
+        if let Request::Applies(requests) = req {
+            applies = Some(PendingApplies {
+                requests: requests.into(),
+                _hold: request_hold,
+            });
+            continue;
         }
         // From here on it is an ordinary scan, with every check of one.
         let mut contents = None;
@@ -2256,6 +2286,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     }
                 };
                 file_failed |= other.writes_small_files() && !resp.wrote_every_file();
+                // A restricted receiver's refusal is one of these changes only
+                // (`Planner::applied_results`).
+                applies_failed |= one_of_applies
+                    && match &resp {
+                        Response::EndpointError(_) => true,
+                        Response::Err(_) => authority.is_none(),
+                        _ => false,
+                    };
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
                 }
@@ -2716,6 +2754,7 @@ fn is_kind_for_test(variable: &str, request: &Request) -> bool {
         "patch-data" => matches!(request, Request::PatchData { .. }),
         "patch-end" => matches!(request, Request::PatchEnd { .. }),
         "hash-and-hold" => matches!(request, Request::HashAndHold { .. }),
+        "apply" => matches!(request, Request::Apply { .. }),
         _ => false,
     }
 }

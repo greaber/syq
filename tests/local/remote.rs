@@ -9259,3 +9259,84 @@ fn every_failed_small_file_is_reported_when_long_paths_would_overfill_a_reply() 
             .join("\n")
     );
 }
+
+/// What a copy removes goes to a server in a few requests that don't wait for
+/// each other's answers. What it says and leaves is as where each batch waits.
+#[cfg(debug_assertions)]
+#[test]
+fn removals_on_a_server_are_sent_ahead_of_their_answers() {
+    let prune = |remote: bool| {
+        let t = Tmp::new();
+        write(&t.path("src/tree/kept"), b"kept");
+        write(&t.path("dst/tree/kept"), b"kept");
+        write(&t.path("dst/beside"), b"beside");
+        for i in 0..4500 {
+            write(&t.path(&format!("dst/tree/many/d{:02}/{i}", i / 100)), b"");
+        }
+        write(&t.path("dst/tree/one/in/the/other/file"), b"");
+        // It keeps its file, and so its parent stays as well.
+        let locked = t.path("dst/tree/one/locked");
+        write(&locked.join("file"), b"");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let args = ["--prune", "-v", "--into"];
+        let mut command = if remote {
+            named_file_push_with(&t, &["tree".into()], &args, &t.path("dst"))
+        } else {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+            command
+                .args(["cp", "--no-progress"])
+                .arg(t.path("src/tree"));
+            command.args(args).arg(t.path("dst"));
+            command
+        };
+        let output = command
+            .env("SYQ_TEST_REMOVAL_REQUESTS", t.path("requests"))
+            .run()
+            .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let requests: Vec<[usize; 3]> = fs::read_to_string(t.path("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut numbers = line.split(' ').map(|number| number.parse().unwrap());
+                std::array::from_fn(|_| numbers.next().unwrap())
+            })
+            .collect();
+        let said = |text: &[u8]| -> Vec<String> {
+            String::from_utf8_lossy(text)
+                .replace("fake:", "")
+                .replace(&t.s(""), "TMP/")
+                .lines()
+                .filter(|line| line.contains("delet"))
+                .map(String::from)
+                .collect()
+        };
+        let mut left = Vec::new();
+        for directory in ["dst", "dst/tree", "dst/tree/one"] {
+            let names = fs::read_dir(t.path(directory)).into_iter().flatten();
+            left.extend(names.map(|entry| entry.unwrap().file_name()));
+        }
+        left.sort();
+        let said = [said(&output.stdout), said(&output.stderr)];
+        (requests, (output.status.code(), said, left))
+    };
+    let (requests, remote) = prune(true);
+    // The directories follow their contents, level by level.
+    let batches = requests.iter().map(|[batches, ..]| batches).sum::<usize>();
+    let entries: usize = requests.iter().map(|[_, entries, _]| entries).sum();
+    assert_eq!((batches, entries), (5 + 4, 4502 + 46 + 5), "{requests:?}");
+    let unanswered: Vec<usize> = requests
+        .iter()
+        .map(|[.., unanswered]| *unanswered)
+        .collect();
+    assert_eq!((requests[0], &unanswered[..]), ([4, 4000, 0], &[0, 1][..]));
+    let (requests, local) = prune(false);
+    assert!(
+        requests.len() == 9
+            && requests
+                .iter()
+                .all(|request| [request[0], request[2]] == [1, 0]),
+        "{requests:?}"
+    );
+    assert_eq!(remote, local);
+}

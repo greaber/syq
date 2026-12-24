@@ -201,6 +201,12 @@ pub trait Conn: Send {
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         self.call(req).map(PendingReply::Ready)
     }
+    /// `send_pending` an `Apply` for each of these, as one request if the
+    /// connection can (`Request::Applies`).
+    fn send_applies(&mut self, requests: Vec<Vec<Op>>) -> Result<Vec<PendingReply>> {
+        let applies = requests.into_iter().map(|ops| Request::Apply { ops });
+        applies.map(|request| self.send_pending(request)).collect()
+    }
     fn take_reply(&mut self, pending: PendingReply) -> Result<Response> {
         match pending {
             PendingReply::Ready(response) => Ok(response),
@@ -659,6 +665,16 @@ struct DeferredReplies {
     /// The round trip of the last timed request whose reply was read, until
     /// taken.
     round_trip: Option<std::time::Duration>,
+}
+
+impl DeferredReplies {
+    /// The next reply, which the caller takes later.
+    fn owe(&mut self, expected: Option<(&'static str, usize)>) -> PendingReply {
+        let id = self.next;
+        self.next += 1;
+        self.pending.push_back(Deferred::Reply { id, expected });
+        PendingReply::Queued(id)
+    }
 }
 
 pub(crate) fn tcp_congestion_fallback_note(requested: Option<&str>) -> String {
@@ -1886,12 +1902,13 @@ impl Conn for RemoteConn {
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);
         self.send(req)?;
-        let id = self.deferred.next;
-        self.deferred.next += 1;
-        self.deferred
-            .pending
-            .push_back(Deferred::Reply { id, expected });
-        Ok(PendingReply::Queued(id))
+        Ok(self.deferred.owe(expected))
+    }
+    fn send_applies(&mut self, requests: Vec<Vec<Op>>) -> Result<Vec<PendingReply>> {
+        let counts: Vec<usize> = requests.iter().map(Vec::len).collect();
+        self.send(Request::Applies(requests))?;
+        let owed = counts.into_iter().map(|count| Some(("apply", count)));
+        Ok(owed.map(|expected| self.deferred.owe(expected)).collect())
     }
     fn take_reply(&mut self, pending: PendingReply) -> Result<Response> {
         self.take_reply_with_arrival(pending)

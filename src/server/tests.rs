@@ -2396,3 +2396,181 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
     drop((writer, reader));
     served.join().unwrap().unwrap();
 }
+
+/// The control connection of an ordinary copy into `tree`, or of one with a
+/// signed grant. The flag says that the receiver has read all it was sent.
+struct TestControl {
+    socket: std::os::unix::net::UnixStream,
+    reader: FrameReader<std::os::unix::net::UnixStream>,
+    writer: FrameWriter<std::os::unix::net::UnixStream>,
+    read_all: Arc<std::sync::atomic::AtomicBool>,
+    server: std::thread::JoinHandle<anyhow::Result<()>>,
+}
+
+impl TestControl {
+    fn new(tree: &Path, authority: Option<Arc<crate::restricted::RestrictedAuthority>>) -> Self {
+        let (socket, served) = std::os::unix::net::UnixStream::pair().unwrap();
+        let read_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = ExitObserved {
+            inner: served.try_clone().unwrap(),
+            dropped: read_all.clone(),
+        };
+        let restricted = authority.is_some();
+        let server = std::thread::spawn(move || {
+            serve(
+                observed,
+                served,
+                ServeSession {
+                    over_ssh: true,
+                    checker: authority.map(Checker::Destination),
+                    ..ServeSession::new(DescriptorSessionSlot::default())
+                },
+            )
+        });
+        let mut control = Self {
+            reader: FrameReader::new(socket.try_clone().unwrap()),
+            writer: FrameWriter::new(socket.try_clone().unwrap(), restricted),
+            socket,
+            read_all,
+            server,
+        };
+        let hello = control.ask(Request::Hello {
+            compress: restricted,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Control,
+        });
+        assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
+        if !restricted {
+            let path = tree.as_os_str().as_bytes().to_vec();
+            let selected = control.ask(Request::CheckOperatorDirectory {
+                path: path.clone(),
+                allow_missing: false,
+                symlink_policy: OperatorSymlinkPolicy::Refuse,
+                require_search: false,
+            });
+            let Response::DirectorySelection(Some(root)) = selected else {
+                panic!("{selected:?}");
+            };
+            let anchored = control.ask(Request::AnchorDestination {
+                expected: Some((root.dev, root.ino)),
+                request_prefix: path,
+            });
+            assert!(
+                matches!(anchored, Response::DestinationRegistered(_)),
+                "{anchored:?}"
+            );
+        }
+        control
+    }
+
+    fn ask(&mut self, request: Request) -> Response {
+        self.writer.write_msg(&request).unwrap();
+        self.reader.read_msg().unwrap()
+    }
+
+    /// Remove these files, in one request, and tell which are gone. `None` for
+    /// a batch of them that was not started, or was refused as a whole.
+    fn remove(&mut self, batches: &[&[&Path]]) -> Vec<Option<Vec<bool>>> {
+        self.writer.write_msg(&removals(batches)).unwrap();
+        let mut answers = Vec::new();
+        for _ in batches {
+            answers.push(match self.reader.read_msg().unwrap() {
+                Response::Applied(results) => Some(results.iter().map(Result::is_ok).collect()),
+                Response::NotApplied | Response::Err(_) | Response::EndpointError(_) => None,
+                other => panic!("{other:?}"),
+            });
+        }
+        answers
+    }
+
+    fn end(mut self) {
+        self.writer.write_msg(&Request::Shutdown).unwrap();
+        self.server.join().unwrap().unwrap();
+    }
+}
+
+fn removals(batches: &[&[&Path]]) -> Request {
+    let unlink = |path: &&Path| Op::Unlink {
+        path: path.as_os_str().as_bytes().to_vec(),
+    };
+    let batch = |paths: &&[&Path]| paths.iter().map(unlink).collect();
+    Request::Applies(batches.iter().map(batch).collect())
+}
+
+fn files_named<const N: usize>(directory: &Path, names: [&str; N]) -> [PathBuf; N] {
+    names.map(|name| {
+        std::fs::write(directory.join(name), name).unwrap();
+        directory.join(name)
+    })
+}
+
+#[test]
+fn batches_sent_together_end_where_they_would_have_ended_one_by_one() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let [a, b, c, d] = files_named(tree.path(), ["a", "b", "c", "d"]);
+    let directory = tree.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let mut control = TestControl::new(tree.path(), None);
+    // An entry that fails is one failure. The rest goes on.
+    let answers = control.remove(&[&[&directory, &a], &[&b]]);
+    assert_eq!(answers, [Some(vec![false, true]), Some(vec![true])]);
+    // A request that fails as a whole ends the pruning, also what is on its way.
+    let outside = Path::new("/elsewhere");
+    assert_eq!(control.remove(&[&[outside], &[&c]]), [None, None]);
+    assert_eq!(control.remove(&[&[&c], &[&d]]), [None, None]);
+    assert!(directory.exists() && c.exists() && d.exists());
+    // What comes later is not affected.
+    let paths = vec![c.as_os_str().as_bytes().to_vec()];
+    let looked_up = control.ask(Request::PruneLookup { paths });
+    assert!(matches!(looked_up, Response::Stats(_)), "{looked_up:?}");
+    assert_eq!(control.remove(&[&[&c]]), [Some(vec![true])]);
+    control.end();
+}
+
+#[test]
+fn a_restricted_receiver_admits_batches_sent_together_one_by_one() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let target = tree.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let [a, b, c, d, e] = files_named(&target, ["a", "b", "c", "d", "e"]);
+    let authority = crate::restricted::tests::deleting_test_authority(tree.path(), 2);
+    let mut control = TestControl::new(tree.path(), Some(Arc::new(authority)));
+    // Two may be removed. A batch that goes beyond that is refused whole and
+    // not counted, so that a smaller one after it still fits.
+    let answers = control.remove(&[&[&a], &[&b, &c], &[&d], &[&e]]);
+    assert_eq!(answers, [Some(vec![true]), None, Some(vec![true]), None]);
+    assert_eq!(
+        [a, b, c, d, e].map(|path| path.exists()),
+        [false, true, true, false, true]
+    );
+    control.end();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_receiver_whose_client_left_starts_no_further_batch() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let markers = crate::test_support::tempdir().unwrap();
+    let [ready, go_on] = hold_request("apply", markers.path());
+    let files = files_named(tree.path(), ["a", "b", "c", "d"]);
+    let [a, b, c, d] = &files;
+    let mut control = TestControl::new(tree.path(), None);
+    for request in [removals(&[&[a], &[b]]), removals(&[&[c], &[d]])] {
+        control.writer.write_msg(&request).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let wait_until = |what: &dyn Fn() -> bool| {
+        while !what() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until(&|| ready.exists());
+    control.socket.shutdown(std::net::Shutdown::Write).unwrap();
+    wait_until(&|| control.read_all.load(std::sync::atomic::Ordering::SeqCst));
+    std::fs::write(&go_on, b"").unwrap();
+    control.server.join().unwrap().unwrap();
+    // The one under way ended.
+    assert_eq!(files.map(|path| path.exists()), [false, true, true, true]);
+}
