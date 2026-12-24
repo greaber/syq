@@ -126,14 +126,6 @@ fn lasting() -> Duration {
     Duration::from_secs(10)
 }
 
-/// Where to ask for ranges.
-struct Link {
-    /// It leads to the place that the first response came from.
-    to: Url,
-    /// When the URL was last asked for a new one, and whether it had an answer.
-    asked: Option<(Instant, bool)>,
-}
-
 /// What every range has to belong to.
 pub(super) struct Source {
     agent: ureq::Agent,
@@ -142,7 +134,11 @@ pub(super) struct Source {
     place: Url,
     /// See `named`.
     place_named: String,
-    link: Mutex<Link>,
+    /// Where to ask for ranges, which can be a newer link to that place.
+    link: Mutex<Url>,
+    /// When the URL was last asked for one, and whether it had an answer. Held
+    /// while it is asked.
+    asked: Mutex<Option<(Instant, bool)>>,
     version: Version,
     size: u64,
     /// How long the first connection took to be answered.
@@ -178,10 +174,8 @@ impl Source {
             url,
             place: place.clone(),
             place_named: named(place),
-            link: Mutex::new(Link {
-                to: place.clone(),
-                asked: None,
-            }),
+            link: Mutex::new(place.clone()),
+            asked: Mutex::new(None),
             version,
             size,
             setup,
@@ -198,32 +192,30 @@ impl Source {
     /// Ask for `range`, and return its body and where that ends.
     fn open(&self, range: &Range<u64>) -> Result<(ureq::Body, u64)> {
         let began = Instant::now();
-        let link = lock(&self.link).to.clone();
+        let link = lock(&self.link).clone();
         let refused = match self.ask(&link, range) {
             Err(error) if self.url != self.place && expired(&error) => error,
             result => return result.map(|(body, end, _)| (body, end)),
         };
         // One asks for a new link. The others wait for it: theirs expired, too.
-        let mut current = lock(&self.link);
-        if current.to != link {
-            let link = current.to.clone();
-            drop(current);
-            return self.ask(&link, range).map(|(body, end, _)| (body, end));
+        let mut asked = lock(&self.asked);
+        let newer = lock(&self.link).clone();
+        if newer != link {
+            drop(asked);
+            return self.ask(&newer, range).map(|(body, end, _)| (body, end));
         }
         // Another one may have asked just now, for this one as well.
-        let known = |(asked, answered): (Instant, bool)| {
-            asked >= began || answered && asked.elapsed() < lasting()
-        };
-        if current.asked.is_some_and(known) {
+        let known =
+            |(at, answered): (Instant, bool)| at >= began || answered && at.elapsed() < lasting();
+        if asked.is_some_and(known) {
             return Err(refused);
         }
         let renewed = self.ask(&self.url, range);
-        let refusal = renewed.as_ref().err().map(|error| error.downcast_ref());
-        let answered = !matches!(refusal, Some(None | Some(Refusal::Busy(..))));
-        current.asked = Some((Instant::now(), answered));
+        let answered = !renewed.as_ref().is_err_and(passing);
+        *asked = Some((Instant::now(), answered));
         match renewed {
             Ok((body, end, link)) => {
-                current.to = link;
+                *lock(&self.link) = link;
                 Ok((body, end))
             }
             // It leads elsewhere now, or to another version.
@@ -341,6 +333,15 @@ impl std::fmt::Display for Refusal {
 /// different codes.
 fn expired(error: &Error) -> bool {
     matches!(error.downcast_ref(), Some(Refusal::Status(status)) if status.is_client_error())
+}
+
+/// Whether the same request can have an answer soon.
+fn passing(error: &Error) -> bool {
+    match error.downcast_ref() {
+        None | Some(Refusal::Busy(..)) => true,
+        Some(Refusal::Status(status)) => status.is_server_error(),
+        Some(_) => false,
+    }
 }
 
 /// The header that tells versions of the file apart, if there is one that

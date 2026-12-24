@@ -79,11 +79,15 @@ class Source(BaseHTTPRequestHandler):
                 if name == 'unrenewed' and again:
                     return self.send(403)
                 if name == 'renewed' and again:
-                    # It is busy when it is asked for a new link at first.
+                    # When it is asked for a new link, it first has an error, and is
+                    # then busy for a second.
                     with self.server.lock:
+                        self.server.refused += 1
+                        turn = self.server.refused
                         until = self.server.began.setdefault(name, time.monotonic() + 1)
                         busy = time.monotonic() < until
-                        self.server.refused += busy
+                    if turn == 1:
+                        return self.send(502)
                     if busy:
                         return self.send(503, {'Retry-After': '1'})
                 path = '/misled/other' if name == 'misled' and again else f'/{name}/file'
@@ -276,8 +280,7 @@ def check(binary, directory, server):
         assert asked, (name, links)
         if name == 'renewed':
             # The first response broke, too. One connection asks for a new link for all.
-            assert len(links) >= 2 and len(asked) <= len(ranged) / 10 + 2, (len(links), len(asked), len(ranged))
-            assert server.refused <= 2, server.refused
+            assert len(links) >= 2 and len(asked) <= len(ranged) / 10 + 4, (len(links), len(asked), len(ranged))
         elif name == 'misled':
             # There is another file, though with the same ETag and size.
             assert any(path.startswith('/misled/other') for path in links), links
