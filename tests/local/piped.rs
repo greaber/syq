@@ -988,14 +988,23 @@ fn a_download_can_get_fewer_workers() {
 
 /// Its workers can be waiting for the producer, which does not notice.
 #[test]
-fn an_interrupted_stream_says_only_that() {
+fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGINT, libc::SIGTERM] {
         let t = Tmp::new();
         write(&t.path("go"), b"");
         fs::create_dir(t.path("into")).unwrap();
         let target = t.s("into/target");
         let place = ["--src-fd", "0", "--to", "server", "--as", &target];
-        let mut child = command(&t, &place).start().unwrap();
+        let mut command = command(&t, &place);
+        command.env_remove("SYQ_DEBUG");
+        // Whatever the test runner ignores.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = command.start().unwrap();
         let mut pipe = child.stdin.take().unwrap();
         let data = 9 << 20;
         pipe.write_all(&vec![7; data]).unwrap();
@@ -1006,7 +1015,10 @@ fn an_interrupted_stream_says_only_that() {
         assert!(!output.status.success(), "{output:?}");
         let told = String::from_utf8_lossy(&output.stderr);
         assert_eq!(told, "syq: descriptor copy cancelled\n");
-        assert!(!t.path("into/target").exists());
+        assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
+        wait_until("the removal of the partial file", || {
+            fs::read_dir(t.path("into")).unwrap().next().is_none()
+        });
     }
 }
 

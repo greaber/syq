@@ -148,9 +148,11 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     }
     controls.finish(result.as_ref().err());
     // A caller-owned quiet pipe cannot be interrupted by changing its shared
-    // flags. This CLI entry point exits after endpoint cleanup. Until then,
-    // workers can still be waiting on the runtime's timer, and would panic
-    // without it.
+    // flags, so after a signal, workers can still be waiting here. They would
+    // panic without the runtime's timer, and they keep the session, whose end
+    // would remove its private directories. The process ends soon after this.
     std::mem::forget(runtime);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    crate::private_broker::clean_up(deadline);
     result.map(|()| 0)
 }

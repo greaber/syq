@@ -36,24 +36,10 @@ fn signal_cleanup_paths() -> Arc<Mutex<HashSet<PathBuf>>> {
 }
 
 fn register_signal_cleanup(path: &Path) -> Result<()> {
-    let paths = signal_cleanup_paths();
     let result = SIGNAL_CLEANUP.get_or_init(|| {
-        let cleanup_paths = Arc::clone(&paths);
         // Removing a socket directory is quick; it runs before slower
         // cleanup, such as removing a copy's temporary files.
-        let cleanup = crate::process::termination::add_first(move |deadline| {
-            let paths: Vec<_> = cleanup_paths
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .cloned()
-                .collect();
-            for path in paths {
-                // An SSH login in the background does not get the signal.
-                crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET), deadline);
-                let _ = std::fs::remove_dir_all(path);
-            }
-        })?;
+        let cleanup = crate::process::termination::add_first(clean_up)?;
         // Brokers come and go; the paths they leave registered are removed
         // whenever the process is interrupted.
         std::mem::forget(cleanup);
@@ -63,11 +49,26 @@ fn register_signal_cleanup(path: &Path) -> Result<()> {
         return Err(io::Error::new(error.kind(), error.to_string()))
             .context("register private broker signal cleanup");
     }
-    paths
+    signal_cleanup_paths()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(path.to_path_buf());
     Ok(())
+}
+
+/// Remove the directories that a signal would leave behind.
+pub(crate) fn clean_up(deadline: std::time::Instant) {
+    let paths: Vec<_> = signal_cleanup_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    for path in paths {
+        // An SSH login in the background does not get the signal.
+        crate::conn::end_open_login(&path.join(crate::conn::LOGIN_SOCKET), deadline);
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
 
 fn unregister_signal_cleanup(path: &Path) {
