@@ -14,7 +14,7 @@ use crate::state_file::{
     open_private_dir, read_private_at, write_atomic_at, DirRule, Durability, FileRule, Publish,
 };
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Seconds and nanoseconds.
 pub(super) type Time = (i64, u32);
@@ -32,16 +32,20 @@ pub(super) struct LatestChange {
     until: i64,
     found: Option<Time>,
     entries: usize,
+    most: usize,
 }
 
 impl LatestChange {
-    pub(super) fn new() -> Self {
+    /// Of a listing with fewer entries than `most`, as no contents come with
+    /// more.
+    pub(super) fn new(most: usize) -> Self {
         let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
         Self {
             // The clock of the source may be ahead.
             until: now.as_secs() as i64 + 24 * 60 * 60,
             found: None,
             entries: 0,
+            most,
         }
     }
 
@@ -53,17 +57,15 @@ impl LatestChange {
         }
     }
 
-    /// None as well if there are so many that no contents come with them.
     pub(super) fn found(&self) -> Option<Time> {
-        self.found
-            .filter(|_| self.entries < crate::scan::FIRST_BATCH)
+        self.found.filter(|_| self.entries < self.most)
     }
 }
 
 #[derive(Debug)]
 pub(super) struct LastListing {
-    /// Where the copy goes.
-    destination: PathBuf,
+    /// Where the copy goes, if that is here.
+    destination: Option<PathBuf>,
     /// Where the memory is.
     directory: PathBuf,
     key: Key,
@@ -73,7 +75,7 @@ pub(super) struct LastListing {
 impl LastListing {
     /// The last listing for a copy from `source`, below `base`, on that server
     /// to the local `destination`.
-    pub(super) fn look_up(
+    pub(super) fn of_download(
         server: &crate::conn::RemoteSpec,
         (base, source): (Option<&[u8]>, &super::Location),
         destination: &super::Location,
@@ -90,14 +92,31 @@ impl LastListing {
             &destination,
         );
         let copy = format!("{copy:?}");
-        Some(Self::look_up_in(
-            crate::user_dirs::cache_dir()?,
-            copy,
-            destination,
-        ))
+        let cache = crate::user_dirs::cache_dir()?;
+        Some(Self::look_up_in(cache, copy, Some(destination)))
     }
 
-    fn look_up_in(cache: PathBuf, copy: String, destination: PathBuf) -> Self {
+    /// The last listing for a copy from the local `source`, below `base`, to the
+    /// `destination` on that server.
+    pub(super) fn of_upload(
+        server: &crate::conn::RemoteSpec,
+        (base, source): (Option<&[u8]>, &super::Location),
+        destination: &super::Location,
+    ) -> Option<Self> {
+        let path = crate::fsops::resolve(&source.path);
+        let base = base.map(crate::fsops::resolve).unwrap_or_default();
+        let copy = (
+            std::path::absolute(base.join(path)).ok()?,
+            source.copies_contents(),
+            (&server.rsh, &server.user, &server.host, server.port),
+            &destination.path,
+        );
+        let copy = format!("to {copy:?}");
+        let cache = crate::user_dirs::cache_dir()?;
+        Some(Self::look_up_in(cache, copy, None))
+    }
+
+    fn look_up_in(cache: PathBuf, copy: String, destination: Option<PathBuf>) -> Self {
         let mut found = Self {
             destination,
             directory: cache.join("syq"),
@@ -123,25 +142,11 @@ impl LastListing {
         if self.latest == Some(latest) {
             return;
         }
-        // The copy can have been of this file, or of a directory that holds it.
-        // `rsync` can have taken a name for that of the file itself.
-        let destination = self.destination.canonicalize().or_else(|error| {
-            let file = self.destination.parent().filter(|file| file.is_file());
-            file.map_or(Err(error), |file| file.canonicalize())
-        });
-        // As much of this path as there is.
-        let Some((directory, rest)) = self.directory.ancestors().find_map(|directory| {
-            let rest = self.directory.strip_prefix(directory).ok()?;
-            Some((directory.canonicalize().ok()?, rest))
-        }) else {
-            return;
-        };
-        let is_name = |part| matches!(part, std::path::Component::Normal(_));
-        if !rest.components().all(is_name) {
-            return;
-        }
-        let directory = directory.join(rest);
-        if destination.map_or(true, |copied| directory.join(NAME).starts_with(copied)) {
+        if self
+            .destination
+            .as_ref()
+            .is_some_and(|it| self.is_part_of(it))
+        {
             return;
         }
         let mut records = self.key.to_vec();
@@ -165,6 +170,28 @@ impl LastListing {
             let name = OsStr::new(NAME);
             let _ = write_atomic_at(&directory, name, &records, 0o600, publish, durability);
         }
+    }
+
+    /// Whether the copy can have been of this file, or of a directory that holds
+    /// it.
+    fn is_part_of(&self, destination: &Path) -> bool {
+        // `rsync` can have taken a name for that of the file itself.
+        let destination = destination.canonicalize().or_else(|error| {
+            let file = destination.parent().filter(|file| file.is_file());
+            file.map_or(Err(error), |file| file.canonicalize())
+        });
+        // As much of this path as there is.
+        let Some((directory, rest)) = self.directory.ancestors().find_map(|directory| {
+            let rest = self.directory.strip_prefix(directory).ok()?;
+            Some((directory.canonicalize().ok()?, rest))
+        }) else {
+            return true;
+        };
+        let is_name = |part| matches!(part, std::path::Component::Normal(_));
+        !rest.components().all(is_name)
+            || destination.map_or(true, |copied| {
+                directory.join(rest).join(NAME).starts_with(copied)
+            })
     }
 
     /// The records, those of the last copies first.
@@ -202,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_change_in_the_future_does_not_count() {
-        let mut latest = LatestChange::new();
+        let mut latest = LatestChange::new(1000);
         let mut entry = crate::scan::tests::entry();
         assert_eq!(latest.found(), None);
         for (time, found) in [(5, 5), (7, 7), (6, 7), (i64::MAX, 7)] {
@@ -214,7 +241,7 @@ mod tests {
         entry.ctime = 8;
         latest.see(&entry);
         assert_eq!(latest.found().unwrap().0, 7);
-        for _ in 0..crate::scan::FIRST_BATCH {
+        for _ in 0..1000 {
             latest.see(&entry);
         }
         assert_eq!(latest.found(), None);
@@ -227,7 +254,7 @@ mod tests {
         let look_up = |copy: &str| {
             let cache_directory = cache.path().join("new");
             let destination = cache.path().join("elsewhere");
-            LastListing::look_up_in(cache_directory, copy.into(), destination)
+            LastListing::look_up_in(cache_directory, copy.into(), Some(destination))
         };
         assert_eq!(look_up("one").latest_change(), None);
         look_up("one").note((-5, 6));
@@ -240,7 +267,7 @@ mod tests {
         let nowhere = cache.path().join("missing/../new");
         let nowhere = || {
             let destination = cache.path().join("elsewhere");
-            LastListing::look_up_in(nowhere.clone(), "three".into(), destination)
+            LastListing::look_up_in(nowhere.clone(), "three".into(), Some(destination))
         };
         nowhere().note((1, 2));
         assert!(!cache.path().join("missing").exists());

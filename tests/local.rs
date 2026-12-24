@@ -1908,6 +1908,9 @@ mod rm;
 mod rsync_options;
 #[path = "local/selection.rs"]
 mod selection;
+#[cfg(debug_assertions)]
+#[path = "local/sent_ahead.rs"]
+mod sent_ahead;
 #[path = "local/snapshots.rs"]
 mod snapshots;
 #[path = "local/sparse.rs"]

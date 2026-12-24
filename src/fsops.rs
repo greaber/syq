@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod ahead;
 mod apply;
 mod basis_copy;
 mod partial_index;
@@ -223,6 +224,7 @@ mod leases;
 use syq_rooted::limits;
 pub(crate) mod lookups;
 mod moved;
+pub(crate) mod names;
 mod operator;
 pub(crate) mod owned;
 mod partial;
@@ -1814,6 +1816,7 @@ impl FsOps {
             ticket,
             created: None,
             found: None,
+            ahead: None,
         }))
     }
 
@@ -3297,7 +3300,9 @@ impl FsOps {
                 bail!("a scan is mapped as a single one of a known source")
             }
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
-            Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
+            Request::StatMany { paths, .. }
+            | Request::PruneLookup { paths }
+            | Request::JudgeNames { paths, .. } => {
                 for path in paths {
                     map(path)?;
                 }

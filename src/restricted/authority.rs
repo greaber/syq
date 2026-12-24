@@ -3622,6 +3622,19 @@ impl RestrictedAuthority {
                     self.check_observation_path(path)?;
                 }
             }
+            Request::JudgeNames { paths, .. } => {
+                // This also reads the directories that they are in, but tells nothing about
+                // other names there. A mapping names all that may be looked at.
+                if self.mapping.is_some() {
+                    bail!("mapping grants do not authorize judging names");
+                }
+                for path in paths {
+                    if *path == self.destination {
+                        bail!("only names in the destination are judged");
+                    }
+                    self.check_observation_path(path)?;
+                }
+            }
             Request::PlanBatch {
                 directories,
                 others,

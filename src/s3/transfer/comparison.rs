@@ -103,7 +103,7 @@ impl Reader {
     /// ones, and whether their digests are wanted.
     pub fn workers(&self, sizes: impl Iterator<Item = u64>, digests: bool) -> Result<Concurrency> {
         let read = |size| if digests { size } else { 0 };
-        let mut workers = self.engine.object_workers(sizes.map(read))?;
+        let mut workers = self.engine.comparison_workers(sizes.map(read))?;
         // Many large objects only take a question. `parts` bounds the rest.
         let requests = self.engine.tuning.request_capacity();
         let sockets = tuning::small_object_capacity(1).unwrap_or(0);

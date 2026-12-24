@@ -85,8 +85,9 @@ impl ChangedWrites {
 
 /// How a worker copies a file it took from the queue: looked up in a
 /// snapshot, previewed, kept by its expected hash, or compared, in groups;
-/// whole, in a batch; or by itself.
+/// whole, in a batch; or by itself. Or it is there already (`ahead`).
 enum Way {
+    Ahead,
     Snapshot,
     Preview,
     Digest,
@@ -787,6 +788,7 @@ impl Worker {
                     directory = None;
                 }
                 match way {
+                    Way::Ahead => self.settle_done_ahead(idx)?,
                     Way::Snapshot => self.snapshot_batch(idx)?,
                     Way::Preview => self.preview_batch(idx)?,
                     Way::Digest => self.keep_by_digest(idx)?,
@@ -843,6 +845,7 @@ impl Worker {
                         // its probe, so that they can go together.
                         slow.retain(|&i| {
                             if self.compare_candidate(i)
+                                || self.is_done_ahead(i)
                                 || self.digest_candidate(i)
                                 || self.snapshot_candidate(i)
                             {
@@ -915,7 +918,9 @@ impl Worker {
 
     /// How to copy a file taken from the queue.
     fn way(&self, idx: usize) -> Way {
-        if self.snapshot_candidate(idx) {
+        if self.is_done_ahead(idx) {
+            Way::Ahead
+        } else if self.snapshot_candidate(idx) {
             Way::Snapshot
         } else if self.previews_in_group(idx) {
             Way::Preview
@@ -930,6 +935,28 @@ impl Worker {
         } else {
             Way::Alone
         }
+    }
+
+    fn is_done_ahead(&self, idx: usize) -> bool {
+        let jobs = self.sched.jobs.lock().unwrap();
+        self.opts.done_ahead.has_job(&jobs[idx])
+    }
+
+    /// The receiver has published this file as it prepared the destination.
+    fn settle_done_ahead(&mut self, idx: usize) -> Result<()> {
+        let job = self.job(idx);
+        self.sched.begin_fast_batch(self.gate.active(), 1);
+        let settled = if self.opts.done_ahead.take(&job).is_some() {
+            job.done().store(job.entry.size, Relaxed);
+            self.progress.add_bytes(job.entry.size);
+            self.complete_file(job, None)
+        } else {
+            // Another worker has taken it, so this is another attempt.
+            self.sched.requeue(idx);
+            Ok(())
+        };
+        self.sched.complete_fast_batch(1);
+        settled
     }
 
     /// Copy files claimed together: `fast` as one batch, whose claims are
@@ -1024,6 +1051,7 @@ impl Worker {
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
         self.past_snapshots(&jobs, idx) && !self.opts.dry_run
+            && !self.opts.done_ahead.has_job(j)
             // A source-change retry may have a completed partial to reuse,
             // even when the new source is small enough for a batch.
             && j.attempt == 0
@@ -1189,6 +1217,7 @@ impl Worker {
         let jobs = self.sched.jobs.lock().unwrap();
         let j = &jobs[idx];
         self.past_snapshots(&jobs, idx) && !j.compared
+            && !self.opts.done_ahead.has_job(j)
             && !self.opts.dry_run
             && j.attempt == 0
             && self.batches_expected(j, jobs.destination(idx))

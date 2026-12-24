@@ -4559,6 +4559,50 @@ fn prune_lookup_is_confined_to_authorized_observation_paths() {
     assert!(authority.authorize(&mut outside, false).is_err());
 }
 
+// Two names that differ in case are one entry on most Macs.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_are_only_judged_where_the_authority_allows() {
+    // Numbers would tell the first two apart, whatever else is there.
+    let _profiles = crate::fsops::override_profiles_for_test(|_, profile| crate::fsops::Profile {
+        link_counts_trusted: false,
+        ..profile
+    });
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let authority = test_authority(&root, DeletionPolicy::Forbid, 4);
+    let file = target.join("File");
+    fs::write(&file, b"data").unwrap();
+    let names = |paths: [&Path; 2]| Request::JudgeNames {
+        paths: paths
+            .map(|path| path.as_os_str().as_bytes().to_vec())
+            .into(),
+        groups: vec![2],
+    };
+    let judged = |mut request: Request| {
+        authority.authorize(&mut request, false).unwrap();
+        match authority.test_ops().handle(&request) {
+            proto::Response::NamesJudged(verdicts) => verdicts,
+            response => panic!("names not judged: {response:?}"),
+        }
+    };
+    let missing = judged(names([&file, &target.join("missing")]));
+    assert_eq!(missing, [proto::NameVerdict::Missing(1)]);
+    // The answer does not tell whether there is a third one like them.
+    let other = target.join("file");
+    fs::write(&other, b"other").unwrap();
+    for _ in 0..2 {
+        assert_eq!(judged(names([&file, &other])), [proto::NameVerdict::Alone]);
+        fs::write(target.join("FilE"), b"").unwrap();
+    }
+    for outside in [&root.join("other"), &target] {
+        let mut outside = names([&file, outside]);
+        assert!(authority.authorize(&mut outside, false).is_err());
+    }
+}
+
 #[test]
 fn authority_rejects_scope_and_option_escalation() {
     let temporary = crate::test_support::tempdir().unwrap();

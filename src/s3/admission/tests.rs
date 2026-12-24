@@ -269,6 +269,37 @@ async fn streamed_jobs_run_as_they_arrive_within_the_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stream_can_lower_its_limit_while_admitting_queued_jobs() {
+    let requests = Arc::new(Budget::new(None, None));
+    let workers = Concurrency {
+        objects: 8,
+        ready: usize::MAX,
+        requests: Some(requests.clone()),
+    };
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    for i in 0..8 {
+        sender.try_send(i).unwrap();
+    }
+    drop(sender);
+    let progress = Progress::default();
+    parallel_stream(receiver, vec![], workers, |i| {
+        if i == 1 {
+            requests.fit(2, 2);
+        }
+        let progress = progress.clone();
+        progress.start();
+        async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            progress.finish();
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(progress.peak(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn streamed_jobs_stop_arriving_after_an_error() {
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     // Sends until told to stop, and says how many jobs were taken.

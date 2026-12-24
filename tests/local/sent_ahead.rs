@@ -1,0 +1,557 @@
+//! Uploads whose changed files go along with the request that prepares the
+//! destination.
+//!
+//! `SYQ_TEST_SENT_AHEAD` records at the receiver how many of them it wrote, and
+//! whether it also gave the directories their final metadata (`wrote 3 and
+//! finished`).
+
+use super::*;
+
+/// A copy of `src`, or of what it holds, to `dst` on a server, and what the
+/// receiver did ahead.
+fn push(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> (Output, String) {
+    let _ = fs::remove_file(t.path("log"));
+    let _ = fs::remove_file(t.path("requests"));
+    let rsh = fake_rsh(t);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.current_dir(&t.0).args(args);
+    if args[0] == "rsync" {
+        command.args(["--syq-no-tcp", "--rsync-path"]);
+    } else {
+        command.args(["--no-tcp", "--to", "host", "--syq-path"]);
+    }
+    let output = command
+        .args([env!("CARGO_BIN_EXE_syq"), "--no-progress", "--rsh"])
+        .arg(rsh)
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("SYQ_TEST_SENT_AHEAD", t.path("log"))
+        .env("SYQ_TEST_DESTINATION_LOOKUPS", t.path("requests"))
+        .env("SYQ_TEST_DIRECTORY_METADATA_REQUESTS", t.path("requests"))
+        // However busy the machine is.
+        .env("SYQ_TEST_LISTED_READING_MS", "60000")
+        .env("SYQ_TEST_SCAN_AHEAD_WAIT", "1")
+        .envs(env.iter().copied())
+        .run()
+        .unwrap();
+    let log = fs::read_to_string(t.path("log")).unwrap_or_default();
+    (output, log.trim_end().to_owned())
+}
+
+/// The last upload has looked at the destination only as it prepared that, and
+/// has not asked for directory metadata later.
+fn assert_asked_once(t: &Tmp) {
+    let requests = fs::read_to_string(t.path("requests")).unwrap();
+    let mut lines = requests.lines();
+    assert_eq!(lines.next(), Some("lookup 1"));
+    // The names that it was told.
+    assert!(lines.next().is_none_or(|line| line.starts_with("batch ")));
+    assert_eq!(lines.next(), None, "{requests}");
+}
+
+/// The destination is as the source, with the times of its files, and of its
+/// directories if these are copied.
+fn assert_same(t: &Tmp, src: &str, dst: &str, directories: bool) {
+    let output = std::process::Command::new("diff")
+        .arg("-r")
+        .args([t.path(src), t.path(dst)])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut paths = vec![PathBuf::new()];
+    while let Some(path) = paths.pop() {
+        let of = |side: &str| fs::symlink_metadata(t.path(side).join(&path)).unwrap();
+        if of(src).is_dir() {
+            let entries = fs::read_dir(t.path(src).join(&path)).unwrap();
+            paths.extend(entries.map(|entry| path.join(entry.unwrap().file_name())));
+        }
+        if of(src).is_file() || directories && of(src).is_dir() {
+            let time = |metadata: fs::Metadata| (metadata.mtime(), metadata.mtime_nsec());
+            assert_eq!(time(of(src)), time(of(dst)), "{path:?}");
+        }
+        assert_eq!(leftovers(&t.path(dst)), Vec::<PathBuf>::new());
+    }
+}
+
+fn leftovers(directory: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(directory).unwrap();
+    let paths = entries.map(|entry| entry.unwrap().path());
+    paths
+        .filter(|path| path.to_string_lossy().contains(".syq"))
+        .collect()
+}
+
+fn summary(output: &Output) -> String {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().find(|line| line.contains("transferred"));
+    let line = line.unwrap_or_else(|| panic!("{output:?}"));
+    line.split(',')
+        .next()
+        .unwrap()
+        .split('(')
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn change(t: &Tmp, path: &str, contents: &[u8], second: i64) {
+    write(&t.path(path), contents);
+    set_mtime(&t.path(path), second);
+}
+
+#[test]
+fn a_next_upload_sends_what_has_changed_ahead() {
+    for directories in [false, true] {
+        let t = Tmp::new();
+        // Too much for a copy that was not made before.
+        for i in 0..40 {
+            change(
+                &t,
+                &format!("src/d{}/f{i}", i % 4),
+                &prng(1000, i),
+                1_600_000_000,
+            );
+        }
+        std::os::unix::fs::symlink("d0/f0", t.path("src/link")).unwrap();
+        // `cp` leaves the times of directories that are there alone.
+        let (src, dst) = (t.s("src/"), t.s("dst"));
+        let remote = format!("host:{dst}/");
+        let args = match directories {
+            false => vec!["cp", "--srcs-in", &*src, "--into", &*dst],
+            true => vec!["rsync", "-a", &*src, &*remote],
+        };
+        let finished = if directories { " and finished" } else { "" };
+        let copy = |transferred: usize, expected: &str| {
+            let (output, log) = push(&t, &args, &[]);
+            assert_output_ok(&output);
+            let files = if transferred == 1 { "file" } else { "files" };
+            assert_eq!(
+                summary(&output),
+                format!("syq: transferred {transferred} {files}")
+            );
+            assert_eq!(log, expected, "{args:?}");
+            assert_same(&t, "src", "dst", directories);
+            if expected == format!("wrote {transferred}{finished}") {
+                assert_asked_once(&t);
+            }
+        };
+        copy(40, "");
+        copy(0, &format!("wrote 0{finished}"));
+        // Other contents of the same size, shorter, new, and with an old time.
+        change(&t, "src/d0/f0", &prng(1000, 100), 1_600_000_001);
+        change(&t, "src/d1/f1", b"short", 1_600_000_002);
+        change(&t, "src/d2/new", b"new", 1_600_000_003);
+        change(&t, "moved", &prng(1000, 101), 1_500_000_000);
+        fs::rename(t.path("moved"), t.path("src/d3/f3")).unwrap();
+        copy(4, &format!("wrote 4{finished}"));
+        copy(0, &format!("wrote 0{finished}"));
+        // Contents that are there already are compared as usual.
+        set_mtime(&t.path("src/d0/f4"), 1_600_000_004);
+        let (output, log) = push(&t, &args, &[]);
+        assert_output_ok(&output);
+        assert_eq!(
+            (summary(&output).as_str(), log.as_str()),
+            ("syq: transferred 0 files", "wrote 0")
+        );
+        change(&t, "src/d0/f4", &prng(1000, 102), 1_600_000_005);
+        copy(1, &format!("wrote 1{finished}"));
+        // A file whose blocks are compared goes by itself.
+        let large = prng(300 << 10, 7);
+        change(&t, "src/d0/large", &large, 1_600_000_006);
+        copy(1, "wrote 0");
+        change(
+            &t,
+            "src/d0/large",
+            &[&large[..], b"more"].concat(),
+            1_600_000_007,
+        );
+        change(&t, "src/d0/f0", b"small", 1_600_000_007);
+        copy(2, "wrote 1");
+        // It does not wait for more than fits along with the names.
+        let change_twelve = |seed: u64, second: i64| {
+            for i in 0..12 {
+                let path = format!("src/d{}/f{i}", i % 4);
+                change(&t, &path, &prng(1500, seed + i), second);
+            }
+        };
+        let other = [&large[..], b"other"].concat();
+        change(&t, "src/d0/large", &other, 1_600_000_008);
+        change_twelve(200, 1_600_000_008);
+        copy(13, "wrote 0");
+        change_twelve(300, 1_600_000_009);
+        copy(12, &format!("wrote 12{finished}"));
+        // A new directory has to be made first.
+        change(&t, "src/d4/file", b"new", 1_600_000_010);
+        change(&t, "src/d0/f0", b"again", 1_600_000_010);
+        copy(2, "");
+        copy(0, &format!("wrote 0{finished}"));
+    }
+}
+
+/// A new directory, or an empty one, needs all files.
+#[test]
+fn a_first_upload_of_little_goes_along() {
+    let t = Tmp::new();
+    for i in 0..5 {
+        change(
+            &t,
+            &format!("src/f{i}"),
+            &prng(1000, i),
+            1_600_000_000 + i as i64,
+        );
+    }
+    fs::create_dir(t.path("empty")).unwrap();
+    fs::create_dir(t.path("other")).unwrap();
+    write(&t.path("other/mine"), b"mine");
+    let src = t.s("src");
+    let copy = |target: &str| push(&t, &["cp", "--srcs-in", &src, "--into", &t.s(target)], &[]);
+    for (target, expected) in [
+        ("new", "wrote 5 and finished"),
+        ("new", "wrote 0"),
+        ("empty", "wrote 5"),
+        ("other", "wrote 5"),
+    ] {
+        let (output, log) = copy(target);
+        assert_output_ok(&output);
+        assert_eq!(log, expected, "{target}");
+        assert_asked_once(&t);
+        assert_eq!(
+            summary(&output),
+            format!(
+                "syq: transferred {} files",
+                if expected == "wrote 0" { 0 } else { 5 }
+            )
+        );
+    }
+    assert_same(&t, "src", "new", true);
+    assert_same(&t, "src", "empty", false);
+    fs::create_dir(t.path("another")).unwrap();
+    let destination = format!("host:{}/", t.s("another"));
+    let (output, log) = push(&t, &["rsync", "-a", &t.s("src/"), &destination], &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 5 and finished");
+    assert_asked_once(&t);
+    assert_same(&t, "src", "another", true);
+    assert_eq!(read(&t.path("other/mine")), b"mine");
+    // More than fits along is copied as usual.
+    change(&t, "src/f5", &prng(20_000, 9), 1_600_000_009);
+    let (output, log) = copy("larger");
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 0");
+    assert_same(&t, "src", "larger", true);
+}
+
+/// Other rules about which files are replaced are for the plan, and so is what
+/// takes more than one connection or step.
+#[test]
+fn a_copy_with_other_rules_sends_nothing_ahead() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    let src = t.s("src");
+    let base = ["cp", "--srcs-in", &src, "--into"];
+    for (options, copies) in [
+        (&["--if-exists=keep"][..], false),
+        (&["--if-exists=update-if-older"], true),
+        (&["--if-exists=error-if-different"], false),
+        (&["--compare", "hash"], true),
+        (&["--only-existing"], true),
+        (&["--dry-run"], false),
+        (&["--copy-metadata=hardlinks"], true),
+        (&["--in-place=update"], true),
+        (&["--resource-limits", "bandwidth=10M"], true),
+    ] {
+        let dst = t.s("dst");
+        let _ = fs::remove_dir_all(&dst);
+        change(&t, "dst/file", b"old", 1_500_000_000);
+        let args = [&base[..], &[&dst], options].concat();
+        let (_, log) = push(&t, &args, &[]);
+        assert_eq!(log, "", "{options:?}");
+        let expected: &[u8] = if copies { b"contents" } else { b"old" };
+        assert_eq!(read(&t.path("dst/file")), expected, "{options:?}");
+    }
+}
+
+/// What is in the way of a file is not replaced before anyone has looked.
+#[test]
+fn nothing_goes_ahead_of_a_conflict() {
+    let t = Tmp::new();
+    for name in ["a", "b", "c"] {
+        change(&t, &format!("src/{name}"), name.as_bytes(), 1_600_000_000);
+    }
+    write(&t.path("dst/a"), b"older");
+    write(&t.path("dst/b/file"), b"mine");
+    let src = t.s("src");
+    let (output, log) = push(&t, &["cp", "--srcs-in", &src, "--into", &t.s("dst")], &[]);
+    assert!(!output.status.success());
+    assert_eq!(log, "");
+    assert_eq!(read(&t.path("dst/b/file")), b"mine");
+}
+
+/// Pruning changes the directories after that.
+#[test]
+fn an_upload_that_deletes_sends_changes_ahead_as_well() {
+    let t = Tmp::new();
+    for name in ["kept", "changed", "sub/removed"] {
+        change(&t, &format!("src/{name}"), b"old", 1_600_000_000);
+    }
+    let destination = format!("host:{}/", t.s("dst"));
+    let args = ["rsync", "-a", "--delete", &t.s("src/"), &destination];
+    assert_output_ok(&push(&t, &args, &[]).0);
+    fs::remove_file(t.path("src/sub/removed")).unwrap();
+    change(&t, "src/changed", b"new", 1_600_000_001);
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 1");
+    assert_same(&t, "src", "dst", true);
+}
+
+/// Files that differ in the fraction of a second are the same to `rsync`.
+#[test]
+fn rsync_replaces_no_file_ahead_that_it_takes_for_the_same() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    let args = [
+        "rsync",
+        "-a",
+        &t.s("src/"),
+        &format!("host:{}/", t.s("dst")),
+    ];
+    assert_output_ok(&push(&t, &args, &[]).0);
+    write(&t.path("src/file"), b"CONTENTS");
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_600_000_000_500);
+    let file = fs::File::options()
+        .write(true)
+        .open(t.path("src/file"))
+        .unwrap();
+    file.set_modified(time).unwrap();
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 0 and finished");
+    assert_eq!(read(&t.path("dst/file")), b"contents");
+}
+
+/// Data that is damaged on the way is sent again.
+#[test]
+fn damaged_contents_are_not_written_ahead() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    let marker = t.s("damaged");
+    let args = ["cp", "--srcs-in", &t.s("src"), "--into", &t.s("dst")];
+    let args = [&args[..], &["--integrity-checking=transfer=blake3"]].concat();
+    let (output, log) = push(&t, &args, &[("SYQ_TEST_CORRUPT_PAYLOAD_ONCE", &marker)]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 0");
+    assert!(t.path("damaged").exists());
+    assert_same(&t, "src", "dst", true);
+}
+
+/// Nobody can reach contents in a directory that is about to be closed to them.
+#[test]
+fn a_directory_is_narrowed_before_its_files_arrive() {
+    let t = Tmp::new();
+    for name in ["src/sub/file", "dst/sub/file"] {
+        change(&t, name, b"old", 1_600_000_000);
+    }
+    let destination = format!("host:{}/", t.s("dst"));
+    let args = ["rsync", "-a", &t.s("src/"), &destination];
+    let mode =
+        |path: &str, mode| fs::set_permissions(t.path(path), PermissionsExt::from_mode(mode));
+    let narrow = || {
+        for path in ["src", "src/sub", "dst"] {
+            mode(path, 0o700).unwrap();
+        }
+        mode("dst/sub", 0o755).unwrap();
+    };
+    narrow();
+    change(&t, "src/sub/file", b"private", 1_600_000_001);
+    for extra in [&[][..], &["--delete"]] {
+        let (output, log) = push(&t, &[&args[..], extra].concat(), &[]);
+        assert_output_ok(&output);
+        assert_eq!(log, "", "{extra:?}");
+        assert_same(&t, "src", "dst", true);
+        let found = fs::metadata(t.path("dst/sub")).unwrap().mode();
+        assert_eq!(found & 0o7777, 0o700);
+        narrow();
+        change(&t, "src/sub/file", b"changed again", 1_600_000_002);
+    }
+    // Once it has the right mode, they go along again.
+    change(&t, "src/sub/file", b"and again", 1_600_000_003);
+    mode("dst/sub", 0o700).unwrap();
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 1 and finished");
+    assert_same(&t, "src", "dst", true);
+}
+
+/// What was done ahead is reported like anything else.
+#[test]
+fn a_copy_reports_what_was_done_ahead() {
+    // What an upload to a destination that holds these files prints, and which
+    // results it records.
+    let report = |args: &[&str], there: &[&str], link: bool, ahead: bool| {
+        let t = Tmp::new();
+        // All go to an empty directory if there are no others to make.
+        let names = match there.is_empty() {
+            true => &["a", "b"][..],
+            false => &["a", "b", "sub/c"],
+        };
+        for (i, name) in names.iter().enumerate() {
+            let contents = prng(100, i as u64);
+            change(&t, &format!("src/{name}"), &contents, 1_600_000_000);
+        }
+        if link {
+            std::os::unix::fs::symlink("a", t.path("src/link")).unwrap();
+        }
+        fs::create_dir(t.path("dst")).unwrap();
+        for name in there {
+            change(&t, &format!("dst/{name}"), b"old", 1_500_000_000);
+        }
+        for path in ["src/sub", "src"].map(|path| t.path(path)) {
+            if path.exists() {
+                set_mtime(&path, 1_600_000_000);
+            }
+        }
+        let (src, dst, results) = (t.s("src/"), t.s("dst"), t.s("results"));
+        let remote = format!("host:{dst}/");
+        let paths = match args[0] {
+            "rsync" => vec![&*src, &*remote],
+            _ => vec!["--srcs-in", &*src, "--into", &*dst, "--results", &*results],
+        };
+        let without = [("SYQ_TEST_NO_SENT_AHEAD", "1")];
+        let env = if ahead { &[][..] } else { &without[..] };
+        let (output, log) = push(&t, &[args, &paths].concat(), env);
+        assert_output_ok(&output);
+        assert_eq!(log.is_empty(), !ahead, "{args:?} {there:?}");
+        assert_same(&t, "src", "dst", args[0] == "rsync");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines: Vec<_> = text
+            .lines()
+            // Without the time that it took, and where that was.
+            .map(|line| line.split(", 0:0").next().unwrap().to_owned())
+            .collect();
+        lines.sort();
+        let results = fs::read_to_string(&results).unwrap_or_default();
+        let mut records: Vec<_> = results
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["type"] == "operation_result")
+            .map(|record| format!("{} {}", record["action"], record["dst"]))
+            .collect();
+        records.sort();
+        let has_files = records.iter().any(|it| it.contains("transfer_file"));
+        assert_eq!(has_files, args[0] == "cp", "{results}");
+        (lines, records)
+    };
+    let everything = ["a", "b", "sub/c"];
+    for (args, there, link) in [
+        (&["cp"][..], &[][..], false),
+        (&["cp"], &everything, false),
+        (&["cp"], &everything, true),
+        (&["rsync", "-a", "-i"], &[], false),
+        (&["rsync", "-a", "-i"], &everything, false),
+        (&["rsync", "-a", "-i"], &everything, true),
+        (&["rsync", "-a", "--delete"], &[], false),
+        (&["rsync", "-a", "--delete"], &everything, false),
+    ] {
+        let usual = report(args, there, link, false);
+        assert_eq!(
+            report(args, there, link, true),
+            usual,
+            "{args:?} {there:?} {link}"
+        );
+    }
+}
+
+/// Files that are there already need no more connections.
+#[test]
+fn one_login_does_for_files_that_went_ahead() {
+    let t = Tmp::new();
+    let change_all = |second: i64| {
+        for i in 0..100 {
+            let contents = prng(100 + second as usize % 10, i);
+            change(&t, &format!("src/f{i}"), &contents, second);
+        }
+    };
+    change_all(1_600_000_000);
+    let args = ["cp", "--srcs-in", &t.s("src"), "--into", &t.s("dst")];
+    assert_output_ok(&push(&t, &args, &[]).0);
+    change_all(1_600_000_001);
+    fs::remove_file(t.path("rsh.log")).unwrap();
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 100");
+    assert_same(&t, "src", "dst", false);
+    let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
+    assert_eq!(logins.lines().count(), 1, "{logins}");
+}
+
+/// Something may have to be done about the directory that a copy goes into
+/// before that, even if everything goes to one within.
+#[test]
+fn nothing_goes_ahead_into_a_closed_directory() {
+    let run = |env: &[(&str, &str)]| {
+        let t = Tmp::new();
+        change(&t, "src/a", b"new", 1_600_000_001);
+        change(&t, "src/b", b"b", 1_600_000_001);
+        change(&t, "dst/src/a", b"old", 1_600_000_000);
+        set_mtime(&t.path("src"), 1_600_000_001);
+        let mode = |mode| fs::set_permissions(t.path("dst"), PermissionsExt::from_mode(mode));
+        mode(0o555).unwrap();
+        let (src, dst) = (t.s("src"), format!("host:{}/", t.s("dst")));
+        let args = ["rsync", "-a", "-i", "--syq-widen-dirs=all", &src, &dst];
+        let (output, log) = push(&t, &args, env);
+        mode(0o755).unwrap();
+        assert_output_ok(&output);
+        assert_eq!(log, "");
+        assert_same(&t, "src", "dst/src", true);
+        let text = String::from_utf8(output.stdout).unwrap();
+        let lines = text.lines().map(|line| line.split(", 0:0").next().unwrap());
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(run(&[]), run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
+}
+
+/// A time with fewer digits than that of the source is as good, and a copy that
+/// has nothing to do does not touch it.
+#[test]
+fn an_idle_upload_leaves_a_rounded_directory_time() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    change(&t, "dst/file", b"contents", 1_600_000_000);
+    let set = |path: &str, time: std::time::Duration| {
+        let directory = fs::File::open(t.path(path)).unwrap();
+        directory
+            .set_modified(std::time::UNIX_EPOCH + time)
+            .unwrap();
+    };
+    set("src", std::time::Duration::new(1_600_000_000, 123_456_789));
+    set("dst", std::time::Duration::new(1_600_000_000, 123_000_000));
+    let changed = || {
+        let found = fs::metadata(t.path("dst")).unwrap();
+        (found.ctime(), found.ctime_nsec(), found.mtime_nsec())
+    };
+    let before = changed();
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let args = [
+        "cp",
+        "--copy-metadata=mtime",
+        "--srcs-in",
+        &src,
+        "--into",
+        &dst,
+    ];
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 0");
+    assert_eq!(changed(), before);
+    // With the time of the source it is finished ahead, too.
+    set("src", std::time::Duration::new(1_600_000_001, 123_456_789));
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 0 and finished");
+    assert_same(&t, "src", "dst", true);
+}
