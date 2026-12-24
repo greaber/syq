@@ -1022,6 +1022,8 @@ struct Replacement {
     t: Tmp,
     rsh: std::path::PathBuf,
     pull: bool,
+    /// The last run found a partial of an earlier one.
+    resumed: std::cell::Cell<bool>,
 }
 
 impl Replacement {
@@ -1032,11 +1034,17 @@ impl Replacement {
         write(&t.path("src/file"), source);
         write(&t.path("dst/file"), old);
         set_mtime(&t.path("dst/file"), 1);
-        Self { t, rsh, pull }
+        Self {
+            t,
+            rsh,
+            pull,
+            resumed: Default::default(),
+        }
     }
 
     fn run(&self, results: &str, variables: &[(&str, &str)]) -> std::process::Output {
         let t = &self.t;
+        self.resumed.set(!partial_files(&t.path("dst")).is_empty());
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
         command.args(["cp", "--no-progress"]);
         if self.pull {
@@ -1065,8 +1073,11 @@ impl Replacement {
         assert_output_ok(out);
         let source = read(&self.t.path("src/file"));
         assert!(read(&self.t.path("dst/file")) == source, "{self:?}");
+        // On macOS, nothing shows that no other program writes an earlier
+        // partial, so it stays.
+        let left = usize::from(cfg!(target_os = "macos") && self.resumed.get());
         let names = fs::read_dir(self.t.path("dst")).unwrap().count();
-        assert_eq!(names, 1, "nothing is left beside the file");
+        assert!((1..=1 + left).contains(&names), "{names} files");
         let records = fs::read_to_string(self.t.path(results)).unwrap();
         let summary: serde_json::Value =
             serde_json::from_str(records.lines().last().unwrap()).unwrap();
