@@ -634,7 +634,7 @@ fn a_copy_remembers_that_tcp_was_faster() {
             "{log}"
         );
     };
-    let home = "198.51.100.4 50000 192.0.2.1 22";
+    let home = "127.0.0.1 50000 127.0.0.1 22";
     changed(&copy("first", false, home));
     let log = copy("second", false, home);
     assert!(log.contains("transport: encrypted TCP"), "{log}");
@@ -642,7 +642,7 @@ fn a_copy_remembers_that_tcp_was_faster() {
     assert!(!log.contains("UDP reached"), "{log}");
     // The other way, from another network, and a day later.
     changed(&copy("down", true, home));
-    changed(&copy("elsewhere", false, "203.0.113.9 50000 192.0.2.1 22"));
+    changed(&copy("elsewhere", false, "127.0.0.2 50000 127.0.0.1 22"));
     let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
     for mark in fs::read_dir(t.path("cache/syq/slow-udp")).unwrap() {
         let mark = fs::File::options().write(true).open(mark.unwrap().path());

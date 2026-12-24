@@ -13,10 +13,7 @@ mod test_support;
 #[path = "support/https.rs"]
 mod https;
 use https::Server;
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::{path::Path, process::Command};
 
 impl Server {
     fn command(&self, directory: &Path, certificates: &Path) -> Command {
@@ -41,7 +38,9 @@ impl Server {
         command
     }
 
-    fn download(&self, directory: &Path, certificates: &Path) -> Output {
+    // Only binaries with debug assertions honor the loopback download URL.
+    #[cfg(debug_assertions)]
+    fn download(&self, directory: &Path, certificates: &Path) -> std::process::Output {
         self.command(directory, certificates)
             .env("SYQ_TEST_RELEASE_DOWNLOADS", self.url())
             .env_remove("SYQ_TEST_FIXTURES")
@@ -51,6 +50,7 @@ impl Server {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn release_download_uses_system_ca_file_and_directory() {
     let temp = test_support::tempdir().unwrap();
@@ -78,6 +78,7 @@ fn release_download_uses_system_ca_file_and_directory() {
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn release_download_rejects_untrusted_ca() {
     let temp = test_support::tempdir().unwrap();
@@ -94,6 +95,7 @@ fn release_download_rejects_untrusted_ca() {
     assert!(server.requests.lock().unwrap().is_empty());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn release_download_rejects_wrong_hostname() {
     let temp = test_support::tempdir().unwrap();
@@ -107,6 +109,7 @@ fn release_download_rejects_wrong_hostname() {
     assert!(server.requests.lock().unwrap().is_empty());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn release_download_reports_empty_ca_overrides() {
     let temp = test_support::tempdir().unwrap();
@@ -126,6 +129,7 @@ fn release_download_reports_empty_ca_overrides() {
     assert!(server.requests.lock().unwrap().is_empty());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn missing_ca_bundle_rejects_https_but_does_not_block_local_copy() {
     let temp = test_support::tempdir().unwrap();

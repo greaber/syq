@@ -3,7 +3,9 @@
 //!
 //! The fixtures select the release artifact for the current Linux or macOS
 //! host so the same update contract is exercised on every release platform.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+//! The child binary needs the test signing key and download overrides. Without
+//! debug assertions it ignores those fixtures and would use the release site.
+#![cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
 
 #[allow(dead_code)]
 #[path = "../src/process_spawn.rs"]
@@ -1344,13 +1346,17 @@ fn use_version_preserves_raw_arguments_environment_input_and_exit_status() {
         b"#!/bin/sh\ncase \"$1\" in\n--version) echo 'syq 0.7.0'; exit ;;\n--build-identity) echo 'v0.7.0'; exit ;;\nesac\nprintf '%s\\0' \"$@\"\nprintf '%s\\0' \"$SYQ_CP_OPTIONS\"\ncat\nexit 23\n",
     );
     // Populate the binary store, then invoke it without any download fixtures.
-    let _ = fixture.command_at_args(&fixture.installed, &["--use-version=0.7.0"]);
+    assert_success(
+        &fixture.command_at_args(&fixture.installed, &["--use-version=0.7.0", "--version"]),
+    );
     fs::remove_dir_all(fixture.temp.path("fixtures")).unwrap();
     let raw = std::ffi::OsString::from_vec(b"name-\xff".to_vec());
     let mut child = Command::new(&fixture.installed)
         .args(["--version-is", env!("CARGO_PKG_VERSION")])
         .args(["--use-version=0.7.0", "cp", "--future-option", "two words"])
         .arg(raw)
+        // A cache miss must fail locally even if the cached-release path regresses.
+        .env("SYQ_TEST_FIXTURES", fixture.temp.path("fixtures"))
         .env("SYQ_TEST_RELEASE_BUILD", "1")
         .env("SYQ_CP_OPTIONS", "--future-environment-option")
         .env("HOME", &fixture.home)

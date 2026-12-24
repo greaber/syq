@@ -900,7 +900,7 @@ fn a_root_interrupted_right_after_its_creation_has_its_final_mode() {
         let rsh = fake_rsh(&t);
         t.expose_remote_syq();
         fs::create_dir(t.path("remote-home")).unwrap();
-        let remote_source = format!("host:{}/", t.s("src"));
+        let remote_source = format!("127.0.0.1:{}/", t.s("src"));
         let rsh = rsh.display().to_string();
         let args: Vec<&str> = match case {
             "rsync" => vec!["rsync", "-r", "src/", "dst/"],

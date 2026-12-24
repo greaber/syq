@@ -166,7 +166,7 @@ fn remote_copy(t: &Tmp, route: &str, tuning: &str) -> Command {
         command.arg("--no-tcp");
     }
     if route.starts_with("pull") {
-        command.args(["--from", "source"]);
+        command.args(["--from", "127.0.0.1"]);
     }
     if route == "push-shortcut" {
         // A few named files take the small-copy shortcut, staged by the
@@ -177,12 +177,12 @@ fn remote_copy(t: &Tmp, route: &str, tuning: &str) -> Command {
             .collect();
         names.sort();
         command.args(names);
-        command.args(["--to", "destination", "--into", &t.s("dst/many")]);
+        command.args(["--to", "127.0.0.1", "--into", &t.s("dst/many")]);
         return command;
     }
     command.args(["--srcs-in", &t.s("src")]);
     if route.starts_with("push") {
-        command.args(["--to", "destination"]);
+        command.args(["--to", "127.0.0.1"]);
     }
     command.args(["--into", &t.s("dst")]);
     command

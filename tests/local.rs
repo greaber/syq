@@ -55,6 +55,14 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 // The isolated real-SSH Compose suite still exercises the production default.
 const EPHEMERAL_TCP_PORTS: &str = "0-0";
 
+// The listener and its advertised address are real. Only the result of
+// the TCP probe is injected. Disable UDP so that it cannot win the race.
+#[cfg(debug_assertions)]
+const UNANSWERED_TCP: [(&str, &str); 2] = [
+    ("FAKE_SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22"),
+    ("SYQ_TEST_TCP_UNANSWERED", "1"),
+];
+
 use test_support::temp_dir;
 
 /// Whether the temporary filesystem accepts file names that are not valid
@@ -618,7 +626,8 @@ impl Launch for Command {
 
 /// A remote shell that executes the supplied command locally with an isolated
 /// HOME.  This exercises syq's real remote launcher/server protocol without
-/// touching ssh or a real remote machine.
+/// touching ssh. The client can still dial the host argument directly, so
+/// use a loopback literal whenever data connections are enabled.
 fn fake_rsh(t: &Tmp) -> PathBuf {
     let path = t.path("fake-rsh");
     executable(
@@ -632,6 +641,7 @@ else
     PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
 fi
 export HOME PATH
+export SYQ_TEST_TCP_LOOPBACK_ONLY=1 SYQ_TEST_NO_INTERFACE_ADDRESSES=1
 if [ -n "${FAKE_REMOTE_PLATFORM:-}" ]; then
     SYQ_TEST_PLATFORM="$FAKE_REMOTE_PLATFORM"
     export SYQ_TEST_PLATFORM
@@ -677,6 +687,12 @@ if [ "$1" = -V ]; then
     printf 'OpenSSH_%s, fake\n' "${FAKE_SSH_VERSION:-9.9p1}" >&2
     exit 0
 fi
+# The data connection uses the effective SSH host. Even a made-up name
+# can resolve to another machine on the developer's network.
+if [ "$1" = -G ]; then
+    echo 'hostname 127.0.0.1'
+    exit 0
+fi
 printf '%s\n' "$*" >> "$FAKE_RSH_LOG"
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -694,6 +710,7 @@ shift
 HOME="$FAKE_REMOTE_HOME"
 PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
 export HOME PATH
+export SYQ_TEST_TCP_LOOPBACK_ONLY=1 SYQ_TEST_NO_INTERFACE_ADDRESSES=1
 if [ -n "${FAKE_SSH_CONNECTION:-}" ]; then
     SSH_CONNECTION="$FAKE_SSH_CONNECTION"
     export SSH_CONNECTION
