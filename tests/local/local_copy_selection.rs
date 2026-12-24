@@ -364,7 +364,7 @@ fn small_files_the_receiver_cannot_take_from_the_source_are_read() {
     write(&t.path("src/file200"), &prng(4096, 1000));
     // Whoever may read everything copies this one too.
     let unreadable = t.path("src/file250");
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let readable = fs::File::open(&unreadable).is_ok();
     release_confinement_barrier(&continuation);
     let out = child.wait_with_output().unwrap();
