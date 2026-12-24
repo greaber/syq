@@ -67,6 +67,9 @@ struct Link {
     /// How many bytes the queue passes at once after an idle time, as a token
     /// bucket does.
     allowance: f64,
+    /// Packets arrive together, this long after those before, as over a wireless
+    /// network.
+    batch: Time,
     /// Nothing passes between these times.
     outage: Option<(Time, Time)>,
     /// From then on, larger datagrams than this vanish.
@@ -99,6 +102,7 @@ impl Link {
             duplicate: 0.0,
             policer: None,
             allowance: 0.0,
+            batch: 0,
             outage: None,
             narrow: None,
             busy_until: 0,
@@ -177,7 +181,12 @@ impl Link {
         if self.reorder {
             return Some(arrival);
         }
-        self.last_arrival = self.last_arrival.max(arrival);
+        self.last_arrival = if self.batch > 0 {
+            let together = arrival.next_multiple_of(self.batch);
+            together.max(self.last_arrival + MILLISECOND / 100)
+        } else {
+            self.last_arrival.max(arrival)
+        };
         Some(self.last_arrival)
     }
 }
@@ -242,9 +251,9 @@ struct Bbr {
     /// The shortest round trip, and when it was seen.
     shortest: Time,
     shortest_at: Time,
-    /// It keeps next to nothing in flight until then, to see the round trip
-    /// without a queue, and has seen this one so far.
-    look: Option<(Time, Time)>,
+    /// It keeps next to nothing in flight for a while, to see the round trip
+    /// without a queue: since when so little is, and the shortest since then.
+    look: Option<(Option<Time>, Time)>,
     /// The best rate measured in each of the last rounds, in packets a second.
     rates: std::collections::VecDeque<(u64, f64)>,
     delivered: u64,
@@ -261,9 +270,9 @@ struct Bbr {
     draining: bool,
     phase_began: Time,
     phase: usize,
-    /// In the round after a loss it sends only what this still allows, which is
-    /// one packet for each that arrives.
-    recovers: Option<(u64, u64)>,
+    /// After a loss it sends only what this still allows, which is one packet for
+    /// each that arrives, until one that was sent after this time does.
+    recovers: Option<(Time, u64)>,
 }
 
 impl Bbr {
@@ -301,10 +310,9 @@ impl Bbr {
     fn sends(&mut self, now: Time) -> Option<Noted> {
         let starting = self.full.1 < 3;
         match self.look {
-            None if now >= self.shortest_at + 10 * SECOND => {
-                self.look = Some((now + SECOND / 5 + self.shortest, Time::MAX));
-            }
-            Some((until, seen)) if now >= until && seen != Time::MAX => {
+            None if now >= self.shortest_at + 10 * SECOND => self.look = Some((None, Time::MAX)),
+            Some((None, seen)) if self.inflight <= 4 => self.look = Some((Some(now), seen)),
+            Some((Some(since), seen)) if now >= since + SECOND / 5 && seen < Time::MAX => {
                 (self.shortest, self.shortest_at) = (seen, now);
                 self.look = None;
             }
@@ -323,8 +331,8 @@ impl Bbr {
             None => 2.0 * self.pipe() + 4.0,
         };
         let most = match self.recovers {
-            Some((until, left)) if self.round < until => most.min(left as f64),
-            _ => most,
+            Some((_, left)) => most.min(left as f64),
+            None => most,
         };
         if now < self.next_send || self.inflight as f64 >= most {
             return None;
@@ -352,11 +360,11 @@ impl Bbr {
         })
     }
 
-    fn lost(&mut self) {
+    fn lost(&mut self, now: Time) {
         self.inflight -= 1;
         self.recovers = Some(match self.recovers {
-            Some((until, left)) if self.round < until => (until, (left - 1).max(4)),
-            _ => (self.round + 1, self.inflight.max(4)),
+            Some((since, left)) => (since, (left - 1).max(4)),
+            None => (now, self.inflight.max(4)),
         });
     }
 
@@ -365,9 +373,12 @@ impl Bbr {
         self.delivered += 1;
         self.delivered_at = now;
         self.sent_from = noted.sent;
+        self.recovers = self.recovers.filter(|(since, _)| noted.sent <= *since);
         let round_trip = now - noted.sent;
-        if let Some((_, seen)) = &mut self.look {
-            *seen = round_trip.min(*seen);
+        if let Some((since, seen)) = &mut self.look {
+            if since.is_some_and(|since| noted.sent >= since) {
+                *seen = round_trip.min(*seen);
+            }
         } else if round_trip <= self.shortest {
             (self.shortest, self.shortest_at) = (round_trip, now);
         }
@@ -922,7 +933,7 @@ impl Crowd {
                     Event::Tcp(flow, sent, true) => cubic[flow].acknowledged(now, sent),
                     Event::Tcp(flow, _, false) => cubic[flow].lost(now),
                     Event::Bbr(flow, noted, true) => bbr[flow].acknowledged(now, noted),
-                    Event::Bbr(flow, _, false) => bbr[flow].lost(),
+                    Event::Bbr(flow, _, false) => bbr[flow].lost(now),
                     Event::Datagram(_, mut datagram) => {
                         let engine = &mut engines[copy][end];
                         let slot = match engine.receive(now, now, &mut datagram) {
