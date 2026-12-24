@@ -1659,10 +1659,8 @@ impl Engine {
         pruned: &[Vec<u8>],
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
-        // A copy between buckets may have listed all of it beside the source, or
-        // found it empty.
-        let listed = self.upload_keys.get().is_some() || self.empty_destination.get().is_some();
-        if plan.len() < 2 || (!self.args.delete && listed) {
+        // A copy between buckets may have listed all of it beside the source.
+        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -1679,8 +1677,6 @@ impl Engine {
                 // absent still gets a HEAD under --if-exists=keep.
                 let probes = (self.args.ignore_existing || !walks)
                     && self.trusts_empty()
-                    // A copy between buckets may have found objects there.
-                    && self.sampled.lock().unwrap().is_none()
                     && plan
                         .iter()
                         .filter(|planned| key(planned).starts_with(prefix))

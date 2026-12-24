@@ -727,30 +727,188 @@ fn conditions_on_the_destination_are_not_judged_by_a_listing() {
     }
 }
 
-/// Nothing at the destination can be kept. One request tells that, and the
-/// others that a preview would send tell no more than which kind each object is.
+/// Nothing at the destination can be kept. Requests that tell that spare those
+/// about each object, which would only tell a preview which kind it is.
 #[test]
 fn a_copy_into_an_empty_directory_asks_about_nothing() {
-    // All, or few.
-    for from in ["src://data/tree", "src://data/tree/a"] {
-        let places = ["--from", from, "--to", "@://backup/new"];
-        for policy in POLICIES {
-            for plan in PLANS {
-                let streams = matches!(plan, Plan::Streamed | Plan::StreamedToUndocumented);
-                if streams && from.ends_with("/a") {
-                    continue;
-                }
-                for options in [&[policy][..], &[policy, "--dry-run"]] {
-                    let ended = run(Route::Relay, plan, &places, options, &|_| {});
-                    let case = format!("{from} {plan:?} {options:?}\n{}", ended.text);
-                    assert_eq!(ended.code, Some(0), "{case}");
-                    assert_eq!(ended.listed, ["new/"], "{case}");
-                    let asked = [ended.asked, ended.asked_source].concat();
-                    let asked: Vec<_> = asked.iter().filter(|key| key.contains("/f")).collect();
-                    assert_eq!(asked, Vec::<&String>::new(), "{case}");
-                }
+    let places = ["--from", "src://data/tree", "--to", "@://backup/new"];
+    for policy in POLICIES {
+        for plan in PLANS {
+            for options in [&[policy][..], &[policy, "--dry-run"]] {
+                let ended = run(Route::Relay, plan, &places, options, &|_| {});
+                let case = format!("{plan:?} {options:?}\n{}", ended.text);
+                assert_eq!(ended.code, Some(0), "{case}");
+                let asked = [ended.asked, ended.asked_source].concat();
+                let asked: Vec<_> = asked.iter().filter(|key| key.contains("/f")).collect();
+                assert_eq!(asked, Vec::<&String>::new(), "{case}");
             }
         }
+    }
+}
+
+/// Copy `source` to `destination` between services, keeping what is there.
+fn keep(temp: &Path, source: &Store, destination: &Store, first: &str, options: &[&str]) -> Output {
+    let mut command = syq(temp);
+    configure(&mut command, source, destination);
+    command
+        .env("SYQ_TEST_S3_DIVIDE_LISTINGS", first)
+        .env("SYQ_TEST_S3_LIST_FIRST", first)
+        .args(["cp", "--no-progress", "--from", "src://data/tree"])
+        .args(["--to", "dst://backup/tree", "--if-exists=keep"])
+        .args(options)
+        .capture_output()
+        .unwrap()
+}
+
+/// That a destination was empty before the source was listed does not show that
+/// it still is. Another client creates all objects right after that.
+#[test]
+fn an_empty_destination_is_looked_at_again_when_there_is_a_plan() {
+    for count in [2, 80] {
+        for first in ["0", "1"] {
+            let names: Vec<_> = (0..count).map(|i| format!("tree/f{i:03}")).collect();
+            let seeds: Vec<Seed<'_>> = names
+                .iter()
+                .map(|name| ("data", name.as_str(), &b"ours"[..], &[][..]))
+                .collect();
+            let source = Store::start("source-key", &seeds);
+            let destination = Store::start("destination-key", &[]);
+            {
+                let mut faults = destination.faults.lock().unwrap();
+                faults.ignore_conditions = true;
+                let change = |state: &mut State| {
+                    for i in 0..80 {
+                        let id = ("backup".to_owned(), format!("tree/f{i:03}"));
+                        let theirs = Stored {
+                            body: b"theirs".to_vec(),
+                            headers: BTreeMap::new(),
+                            etag: format!("\"{}\"", md5_hex(b"theirs")),
+                            last_modified: WRITE_TIME,
+                        };
+                        state.objects.insert(id, theirs);
+                    }
+                };
+                faults.after_listing = Some((&["tree/f000"], change));
+            }
+            let temp = crate::test_support::tempdir().unwrap();
+            let output = keep(temp.path(), &source, &destination, first, &[]);
+            let case = format!("{count} {first}\n{}", output_text(&output));
+            assert!(output.status.success(), "{case}");
+            for name in &names {
+                let left = destination.object("backup", name).unwrap();
+                assert_eq!(left.body, b"theirs", "{case}");
+            }
+        }
+    }
+}
+
+/// So does a copy that remembers where the objects were that are gone by now.
+#[test]
+fn a_destination_that_was_emptied_is_found_empty() {
+    let names: Vec<_> = (0..160)
+        .map(|i| format!("tree/{}/f{i:03}", i % 4))
+        .collect();
+    let seeds: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"ours"[..], &[][..]))
+        .collect();
+    let source = Store::start("source-key", &seeds);
+    let destination = Store::start("destination-key", &[]);
+    let temp = crate::test_support::tempdir().unwrap();
+    for run in 0..3 {
+        destination.state.lock().unwrap().objects.clear();
+        source.clear_log();
+        destination.clear_log();
+        let output = keep(temp.path(), &source, &destination, "0", &[]);
+        let case = format!("{run}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        assert_eq!(destination.keys("backup").len(), 160, "{case}");
+        let log = [source.log(), destination.log()].concat();
+        let asked = |request: &&Request| request.method == "HEAD" && request.key.contains("/f");
+        assert_eq!(log.iter().filter(asked).count(), 0, "{case}");
+    }
+}
+
+/// Inside a service, a copy is known by its ETag. So a wrong hash stored with it
+/// goes unnoticed, unless the copy is told to compare hashes.
+#[test]
+fn a_wrong_stored_hash_takes_a_comparison_of_hashes_to_be_noticed() {
+    fn stored(hash: String) -> Vec<(&'static str, String)> {
+        let mut headers: Vec<_> = LINK
+            .iter()
+            .map(|(name, value)| (*name, value.to_string()))
+            .collect();
+        headers[1].1 = "file".into();
+        headers.push(("x-amz-meta-syq-blake3", hash));
+        headers
+    }
+    let right = stored(blake3::hash(b"contents").to_hex().to_string());
+    let wrong = stored(blake3::hash(b"other").to_hex().to_string());
+    let right: Vec<_> = right
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let wrong: Vec<_> = wrong
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    for (reports, compare, copies) in [
+        (true, "metadata", 0),
+        (true, "hash", 1),
+        (true, "sha256", 0),
+        (false, "sha256", 1),
+    ] {
+        let store = Store::start(
+            "source-key",
+            &[
+                ("data", "tree/file", b"contents", &right),
+                ("backup", "copy/file", b"contents", &wrong),
+            ],
+        );
+        store.faults.lock().unwrap().report_checksums = reports;
+        let id = ("backup".to_owned(), "copy/file".to_owned());
+        let mut state = store.state.lock().unwrap();
+        state.objects.get_mut(&id).unwrap().last_modified = WRITE_TIME;
+        drop(state);
+        let temp = crate::test_support::tempdir().unwrap();
+        let mut command = syq(temp.path());
+        configure(&mut command, &store, &store);
+        let output = command
+            .args(["cp", "--no-progress", "--from", "src://data/tree"])
+            .args(["--to", "src://backup/copy", "--only-existing"])
+            .args(["--compare", compare])
+            .capture_output()
+            .unwrap();
+        let case = format!("{reports} {compare}\n{}", output_text(&output));
+        assert!(output.status.success(), "{case}");
+        let log = store.log();
+        let written = log.iter().filter(|request| request.method == "PUT").count();
+        assert_eq!(written, copies, "{case}");
+    }
+}
+
+/// A preview of a few objects asks which kind each is.
+#[test]
+fn a_small_preview_into_an_empty_directory_tells_a_symlink_from_a_file() {
+    let source = Store::start(
+        "source-key",
+        &[
+            ("data", "tree/file", b"file", &[]),
+            ("data", "tree/link", b"file", LINK),
+        ],
+    );
+    let destination = Store::start("destination-key", &[]);
+    for first in ["0", "1"] {
+        let temp = crate::test_support::tempdir().unwrap();
+        let results = temp.path().join("results");
+        let options = ["--dry-run", "--results", results.to_str().unwrap()];
+        let output = keep(temp.path(), &source, &destination, first, &options);
+        assert!(output.status.success(), "{}", output_text(&output));
+        let results = std::fs::read_to_string(&results).unwrap();
+        let links = results
+            .lines()
+            .filter(|line| line.contains("create_symlink"));
+        assert_eq!(links.count(), 1, "{results}");
     }
 }
 

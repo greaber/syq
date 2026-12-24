@@ -537,8 +537,10 @@ impl Engine {
         let one = self.args.native.locations.len() == 2
             && self.options.directory_markers != super::super::DirectoryMarkers::None;
         let listed = |keys: HashMap<String, u64>| {
-            // --if-exists=keep asks about what is not there before it writes.
+            // --if-exists=keep only learns what is there. It asks about the
+            // others, and whether that is nothing at all once there is a plan.
             let prefixes = match self.args.ignore_existing {
+                true if keys.is_empty() => return,
                 true => Vec::new(),
                 false => vec![prefix.clone()],
             };
@@ -560,13 +562,6 @@ impl Engine {
             let page = listing::engine::read(&store, &prefix, false, None);
             let page = slot.run(page).await?;
             drop(slot);
-            // With --prune, this policy asks about each object as it does
-            // without a listing.
-            let keeps = self.args.ignore_existing && !self.args.delete;
-            if keeps && page.complete && page.entries.is_empty() && self.trusts_empty() {
-                let _ = self.empty_destination.set(prefix);
-                return Ok(());
-            }
             if page.complete && page.entries.len() <= discovery::SAMPLE {
                 page.entries.iter().for_each(|entry| {
                     seen.listed(entry);
