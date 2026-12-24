@@ -1902,16 +1902,14 @@ impl Conn for RemoteConn {
         // sends a read stream takes neither.
         let knows = self.peer.is_some() || self.deferred.hello.is_some();
         let news = knows.then(|| self.given_up.news()).flatten();
-        if let Some(news) = news {
-            let sent = self.w.write_request(news);
-            sent.map_err(|e| self.io_err(e.into()))?;
-        }
-        if knows && self.w.has_to_tell_far() {
-            let sent = self.w.write_request(Request::IsFar);
-            sent.map_err(|e| self.io_err(e.into()))?;
-        }
-        let sent = self.w.write_request(req);
-        sent.or_else(|error| {
+        let far = (knows && self.w.has_to_tell_far()).then_some(Request::IsFar);
+        let write = || {
+            for notice in news.into_iter().chain(far) {
+                self.w.write_request(notice)?;
+            }
+            self.w.write_request(req)
+        };
+        write().or_else(|error| {
             // The server may have said why it did not accept this connection.
             self.read_hello(true)?;
             Err(self.io_err(error.into()))
@@ -5022,14 +5020,19 @@ impl RemoteSpec {
             })
         };
         let turn = wanted.turn.unwrap_or_else(|| info.turn());
-        let opened = connect(turn, true)?;
+        let is_ready = info.tested.has(&info.addrs[turn]);
+        let opened = (!is_ready).then(|| connect(turn, false)).transpose()?;
         if let Some(udp) = &info.udp {
-            if opened.tested {
+            if is_ready {
                 udp.wait_for_answer();
             }
+            // The tested one stays there until UDP is accepted.
             if let Some(conn) = self.try_udp(info, true, &wanted)? {
                 return Ok(Some(conn));
             }
+        }
+        let opened = opened.map_or_else(|| connect(turn, true), Ok)?;
+        if let Some(udp) = &info.udp {
             udp.explain(&opened.stream, &wanted.role);
         }
         let (turn, tested) = (opened.turn, opened.tested);

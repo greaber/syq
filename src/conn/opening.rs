@@ -297,9 +297,11 @@ mod tests {
                 let (port, _, server) = server(vec![serves]);
                 let mut conn = begun(&found(port));
                 assert!(conn.unopened().is_none());
-                let _ = configure(&mut conn);
+                let configured = configure(&mut conn);
                 server.join().unwrap();
-                let error = if looks_first {
+                let error = if let Err(error) = configured {
+                    error
+                } else if looks_first {
                     while !conn.is_dead() {
                         assert!(conn.take_timed_round_trip().is_none());
                         std::thread::sleep(Duration::from_millis(1));

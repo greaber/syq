@@ -1773,6 +1773,57 @@ fn tcp_rejects_replayed_hello_with_high_connection_id_bits() {
     }
 }
 
+/// The client may have sent requests behind its Hello. It gets to read the reason
+/// all the same, and then the end, instead of a reset.
+#[test]
+fn a_refused_tcp_connection_ends_in_order() {
+    let key = vec![7; crate::tcp_records::KEY_LEN];
+    let (client, server) = tcp_test_pair();
+    let conn_id = 7u32;
+    let mut writer = &client;
+    writer.write_all(&conn_id.to_be_bytes()).unwrap();
+    let records = RecordWriter::new(
+        client.try_clone().unwrap(),
+        Some(Cipher::new(&key, conn_id, 1)),
+    );
+    let mut requests = FrameWriter::new(records, false);
+    // No data connection can have this role.
+    let hello = Request::Hello {
+        compress: false,
+        debug: false,
+        token: b"refused".to_vec(),
+        role: ConnectionRole::Control,
+    };
+    requests.write_msg(&hello).unwrap();
+    let serving = {
+        let key = key.clone();
+        std::thread::spawn(move || {
+            let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            let session = DescriptorSessionSlot::default();
+            let token = b"refused".to_vec();
+            serve_tcp(server, Some(key), token, &seen, None, session, None, until)
+        })
+    };
+    // More than the server reads at once.
+    for _ in 0..100 {
+        let _ = requests.write_msg(&Request::StatMany {
+            paths: vec![vec![b'x'; 1000]; 10],
+            sources: None,
+            follow: false,
+        });
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let mut replies = Vec::new();
+    (&client).read_to_end(&mut replies).unwrap();
+    client.shutdown(std::net::Shutdown::Both).unwrap();
+    let error = serving.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("control role"), "{error:#}");
+    let records = RecordReader::new(&replies[..], Some(Cipher::new(&key, conn_id, 2)));
+    let reply: Response = FrameReader::new(records).read_msg().unwrap();
+    assert!(matches!(reply, Response::Err(reason) if reason.contains("control role")));
+}
+
 #[test]
 fn tcp_unauthenticated_connection_does_not_take_its_id() {
     let temporary = crate::test_support::tempdir().unwrap();

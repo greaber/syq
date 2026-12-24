@@ -54,6 +54,12 @@ impl Tested {
         Self(Mutex::new(kept.collect()))
     }
 
+    /// Whether there is one to this address, which may be too old by now.
+    pub(super) fn has(&self, address: &str) -> bool {
+        let kept = self.0.lock().unwrap();
+        kept.iter().any(|one| one.address == address)
+    }
+
     /// The one to this address, if it can still be used.
     pub(super) fn take(&self, address: &str) -> Option<TcpStream> {
         let mut kept = self.0.lock().unwrap();
@@ -130,6 +136,7 @@ pub(super) mod tests {
                 }
                 socket.set_read_timeout(Some(WAIT)).unwrap();
                 socket.read_exact(&mut [0; 4]).unwrap();
+                let mut rest = socket.try_clone().unwrap();
                 let incoming = RecordReader::new(socket.try_clone().unwrap(), None);
                 let mut reader = FrameReader::new(incoming);
                 let hello: Request = reader.read_msg().unwrap();
@@ -137,6 +144,9 @@ pub(super) mod tests {
                 let mut writer = FrameWriter::new(RecordWriter::new(socket, None), false);
                 if serves == Serves::Refuses {
                     writer.write_msg(&Response::Err("no room".into())).unwrap();
+                    // As `end_after_refusal` does it.
+                    rest.shutdown(std::net::Shutdown::Write).unwrap();
+                    let _ = rest.read_to_end(&mut Vec::new());
                 }
                 if serves == Serves::Late {
                     let _: Request = reader.read_msg().unwrap();

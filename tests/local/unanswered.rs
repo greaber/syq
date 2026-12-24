@@ -137,13 +137,22 @@ fn workers_whose_connections_do_not_open_leave_nothing_out() {
 #[test]
 fn a_download_fails_with_the_reason_why_its_connection_was_refused() {
     for udp in [false, true] {
-        let t = Tmp::new();
-        tree(&t);
-        let output = pull(&t, udp, "refuses 1000", &["--resource-limits", "workers=1"]);
-        let log = stderr_of(&output);
-        assert!(!output.status.success(), "{log}");
-        assert!(log.contains("no room for it"), "{log}");
-        assert!(!log.contains(OVER_SSH) && !log.contains(NO_UDP), "{log}");
+        // A worker first tells a distant server that it is far away.
+        for round_trip in ["1", "30"] {
+            for _ in 0..3 {
+                let t = Tmp::new();
+                tree(&t);
+                let env = [
+                    ("SYQ_TEST_DATA_HELLO", "refuses 1000"),
+                    ("SYQ_TEST_ROUND_TRIP_MS", round_trip),
+                ];
+                let output = pull_with(&t, udp, &["--resource-limits", "workers=1"], &env);
+                let log = stderr_of(&output);
+                assert!(!output.status.success(), "{log}");
+                assert!(log.contains("no room for it"), "{log}");
+                assert!(!log.contains(OVER_SSH) && !log.contains(NO_UDP), "{log}");
+            }
+        }
     }
 }
 

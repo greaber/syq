@@ -2744,19 +2744,42 @@ fn serve_tcp(
         Box::new(stream.try_clone()?)
     };
     let writer = RecordWriter::new(output, wc);
-    serve(
+    let served = serve(
         reader,
         writer,
         ServeSession {
             expect_token: Some(token),
             connection_id: Some(&connection_id),
             data_socket: Some(stream.try_clone()?.into()),
-            handshake_pending: Some(handshake_pending),
+            handshake_pending: Some(handshake_pending.clone()),
             allow_tcp: true,
             checker,
             ..ServeSession::new(descriptor_session)
         },
-    )
+    );
+    let is_refused = served.is_err() && handshake_pending.load(Acquire);
+    if is_refused && connection_id.is_claimed() {
+        end_after_refusal(&stream);
+    }
+    served
+}
+
+/// How long to read on after a refusal.
+const REFUSED_FOR: Duration = Duration::from_secs(2);
+
+/// End a connection whose Hello was refused. The client may have sent requests
+/// behind that. If nobody read them, the system would reset the connection, and on
+/// macOS the client would not get to read why it was refused.
+fn end_after_refusal(mut stream: &TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let until = Instant::now() + REFUSED_FOR;
+    let mut unread = [0; 4096];
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        let limited = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        if limited.is_err() || !matches!(stream.read(&mut unread), Ok(1..)) {
+            break;
+        }
+    }
 }
 
 /// A TCP data connection's id in its listener's replay set. An id is claimed
@@ -2770,6 +2793,11 @@ struct TcpConnectionId<'a> {
 }
 
 impl TcpConnectionId<'_> {
+    /// Whether the peer has authenticated.
+    fn is_claimed(&self) -> bool {
+        self.seen.lock().unwrap().contains(&self.id)
+    }
+
     fn ensure_unclaimed(&self) -> Result<()> {
         if self.seen.lock().unwrap().contains(&self.id) {
             bail!("duplicate connection id {} (possible replay)", self.id);
