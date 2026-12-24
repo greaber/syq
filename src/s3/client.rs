@@ -1413,8 +1413,10 @@ pub(super) fn from_head(
     })
 }
 
-/// List at most one key under a prefix.
-pub(super) async fn list_one(
+/// List the first few keys under a prefix ([`FIRST_KEYS`]).
+///
+/// [`FIRST_KEYS`]: super::listing::FIRST_KEYS
+pub(super) async fn list_first(
     client: &Client,
     bucket: &str,
     prefix: &str,
@@ -1423,7 +1425,7 @@ pub(super) async fn list_one(
         .list_objects_v2()
         .bucket(bucket)
         .prefix(prefix)
-        .max_keys(1)
+        .max_keys(super::listing::FIRST_KEYS as i32)
         .send()
         .await
         .map_err(listing_failure)
@@ -1444,7 +1446,7 @@ pub(super) fn shows_empty(
 
 /// Existence needs only one object, regardless of the size of the prefix.
 pub(super) async fn prefix_exists(client: &Client, bucket: &str, prefix: &str) -> Result<bool> {
-    let output = list_one(client, bucket, prefix).await?;
+    let output = list_first(client, bucket, prefix).await?;
     anyhow::ensure!(
         !output.contents().is_empty() || shows_empty(&output),
         "incomplete S3 existence listing without an object"
