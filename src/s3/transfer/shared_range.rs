@@ -67,9 +67,8 @@ struct Rest {
 struct SharedRange {
     /// What the first request brings, until it has brought all that it is still to bring.
     own: Option<SdkBody>,
-    /// Where that begins in the object, and how much of it has been read.
+    /// Where that begins in the object.
     start: u64,
-    read: u64,
     flight: Arc<Flight>,
     /// What comes behind it, in order.
     rests: VecDeque<Rest>,
@@ -87,7 +86,6 @@ pub(super) fn shared(
     ByteStream::new(SdkBody::from_body_1_x(SharedRange {
         own: body.map(ByteStream::into_inner),
         start,
-        read: 0,
         flight,
         rests: VecDeque::new(),
         source,
@@ -102,13 +100,16 @@ impl http_body::Body for SharedRange {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = &mut *self;
-        let (until, given) = this.flight.reads(cx);
-        if let Some(piece) = given {
-            let rest = ask(this.source.clone(), this.start, piece);
-            this.rests.push_front(rest);
-        }
-        while let Some(own) = &mut this.own {
-            if this.read >= until && !this.rests.is_empty() {
+        loop {
+            let (left, given) = this.flight.reads(cx);
+            if let Some(piece) = given {
+                let rest = ask(this.source.clone(), this.start, piece);
+                this.rests.push_front(rest);
+            }
+            let Some(own) = &mut this.own else {
+                break;
+            };
+            if left == 0 && !this.rests.is_empty() {
                 // The service may still send more on this connection, so nobody else can use it.
                 this.own = None;
                 break;
@@ -119,12 +120,10 @@ impl http_body::Body for SharedRange {
             let Ok(mut chunk) = frame?.into_data() else {
                 continue;
             };
-            if !this.rests.is_empty() {
-                chunk.truncate((until - this.read).min(chunk.len() as u64) as usize);
+            chunk.truncate(this.flight.arrived(chunk.len()));
+            if !chunk.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(chunk))));
             }
-            this.read += chunk.len() as u64;
-            this.flight.arrived(chunk.len());
-            return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
         while let Some(rest) = this.rests.front_mut() {
             match ready!(rest.chunks.poll_recv(cx)) {

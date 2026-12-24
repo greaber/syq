@@ -154,6 +154,10 @@ struct Share {
 }
 
 impl Progress {
+    /// The bytes that it is still to bring.
+    fn left(&self) -> u64 {
+        self.until - self.bytes
+    }
     /// The seconds that the connection has had since its first bytes. What the disk takes
     /// is not its fault.
     fn took(&self, now: Instant) -> Option<f64> {
@@ -191,7 +195,7 @@ impl Flying {
     /// seconds, and a connection comes up to the `usual` speed.
     fn stands(self: &Arc<Self>, now: Instant, round: f64, wait: f64, usual: f64) -> Option<Stand> {
         let mut progress = self.progress.lock().unwrap();
-        let rest = progress.until.saturating_sub(progress.bytes) as f64;
+        let rest = progress.left() as f64;
         if rest == 0.0 || progress.given.is_some() {
             return None;
         }
@@ -470,24 +474,28 @@ impl Flight {
         self.progress().answered = true;
         self.flying.size >= LEAST
     }
-    /// `bytes` have arrived. Nobody is ready for more until [`Self::reads`] is called.
-    pub fn arrived(&self, bytes: usize) {
+    /// `bytes` have arrived. Returns how many of them the request was to bring, as it may have
+    /// given some away while they came. Nobody is ready for more until [`Self::reads`] is
+    /// called.
+    pub fn arrived(&self, bytes: usize) -> usize {
         let mut progress = self.progress();
+        let bytes = progress.left().min(bytes as u64);
         let now = Instant::now();
-        progress.bytes += bytes as u64;
+        progress.bytes += bytes;
         progress.began.get_or_insert(now);
         progress.since = Some(now);
+        bytes as usize
     }
-    /// The task of `cx` is ready for more. Returns at how many bytes the request is to stop,
-    /// and what it has given away since the last call. The task is woken when it gives away
-    /// more.
+    /// The task of `cx` is ready for more. Returns how many bytes the request is still to
+    /// bring, and what it has given away since the last call. The task is woken when it gives
+    /// away more.
     pub fn reads(&self, cx: &Context<'_>) -> (u64, Option<Piece>) {
         let mut progress = self.progress();
         if let Some(since) = progress.since.take() {
             progress.away += since.elapsed();
         }
         progress.waker = Some(cx.waker().clone());
-        (progress.until, progress.given.take())
+        (progress.left(), progress.given.take())
     }
     /// Completes once the request has given everything away before it was answered.
     pub fn given_up(&self) -> impl Future<Output = ()> + '_ {
@@ -510,6 +518,21 @@ impl Flight {
     /// The bytes that this request brought by itself.
     pub fn brought(&self) -> u64 {
         self.progress().bytes
+    }
+}
+#[cfg(test)]
+impl Flight {
+    /// Give away everything behind the next `keeps` bytes, as another thread may at any time.
+    pub fn gives_away(&self, keeps: u64) {
+        use futures_util::FutureExt;
+        let slot = self.budget.acquire().now_or_never().unwrap();
+        let share = Share {
+            keeps,
+            ahead: false,
+            flying: self.flying.clone(),
+        };
+        let spare = self.flying.give(&share, &Arc::new(Semaphore::new(0)), slot);
+        assert!(spare.is_none());
     }
 }
 impl Drop for Flight {

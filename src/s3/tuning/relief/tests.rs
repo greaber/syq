@@ -90,12 +90,12 @@ impl Request {
             bytes
         };
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-        let (until, given) = self.flight.reads(&mut cx);
+        let (left, given) = self.flight.reads(&mut cx);
         self.given.extend(given);
-        let bytes = bytes.min(until - self.bytes);
+        let bytes = bytes.min(left);
         if bytes > 0 {
             self.bytes += bytes;
-            self.flight.arrived(bytes as usize);
+            assert_eq!(self.flight.arrived(bytes as usize) as u64, bytes);
             let (_, given) = self.flight.reads(&mut cx);
             self.given.extend(given);
         }
@@ -370,6 +370,22 @@ async fn a_request_can_be_replaced_if_its_object_may_have_no_more() {
     }
 }
 
+/// Another thread may give the end away while a part of that comes in.
+#[tokio::test(start_paused = true)]
+async fn what_was_given_away_meanwhile_does_not_count() {
+    let mut copy = Copy::new(16, 8 * MIB);
+    copy.ask(8 * MIB, 0).await;
+    let flight = &copy.requests[0].flight;
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    assert_eq!(flight.reads(&mut cx).0, 8 * MIB);
+    flight.gives_away(1000);
+    assert_eq!(flight.arrived(5000), 1000);
+    assert_eq!(flight.arrived(5000), 0);
+    let (left, piece) = flight.reads(&mut cx);
+    assert_eq!((left, piece.unwrap().range), (0, 1000..8 * MIB));
+    assert_eq!(flight.brought(), 1000);
+}
+
 /// The range may fail before anybody asks for what it gave away.
 #[tokio::test(start_paused = true)]
 async fn the_slot_for_a_piece_that_nobody_asks_for_is_free_again() {
@@ -432,8 +448,8 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                 let starved = ((self.asked.fetch_add(1, Relaxed) * 2_654_435_761) >> 7) % 8 == 0;
                 tokio::time::sleep(ANSWER).await;
                 self.sharing.fetch_add(usize::from(!starved), Relaxed);
-                let (mut bytes, mut until, mut others) = (0, size, Vec::new());
-                while bytes < until {
+                let (mut bytes, mut left, mut others) = (0, size, Vec::new());
+                while left > 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     let slower = self.started.elapsed().as_secs_f64() > self.slower;
                     let path = if slower { 102 } else { 1024 } * MIB;
@@ -441,13 +457,13 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                         true => MIB,
                         false => path / self.sharing.load(Relaxed) as u64,
                     };
-                    let moved = (speed / 200).min(until - bytes);
-                    bytes += moved;
+                    let moved = (speed / 200).min(left);
+                    (bytes, left) = (bytes + moved, left - moved);
                     let Some(flight) = &flight else { continue };
                     flight.arrived(moved as usize);
                     let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-                    let (end, given) = flight.reads(&mut cx);
-                    until = end;
+                    let given;
+                    (left, given) = flight.reads(&mut cx);
                     others.extend(given.map(|piece| tokio::spawn(self.clone().bring(Err(piece)))));
                 }
                 self.sharing.fetch_sub(usize::from(!starved), Relaxed);

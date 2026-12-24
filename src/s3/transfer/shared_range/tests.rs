@@ -134,9 +134,8 @@ impl HttpConnector for Store {
     }
 }
 
-/// Download the object in parts, all at once. Returns what was asked for, and the seconds that
-/// took.
-async fn download(seed: u64, fault: &'static str) -> Result<(Vec<Range<u64>>, f64)> {
+/// A copy of the object, and what it holds and what is asked for.
+fn copy(seed: u64, fault: &'static str) -> (Engine, Object, Bytes, Arc<Mutex<Vec<Range<u64>>>>) {
     let store = Store {
         data: data(),
         random: Random(Arc::new(Mutex::new(seed))),
@@ -183,6 +182,13 @@ async fn download(seed: u64, fault: &'static str) -> Result<(Vec<Range<u64>>, f6
         checksums: Default::default(),
         mtime: 0,
     };
+    (engine, object, data, asked)
+}
+
+/// Download the object in parts, all at once. Returns what was asked for, and the seconds that
+/// took.
+async fn download(seed: u64, fault: &'static str) -> Result<(Vec<Range<u64>>, f64)> {
+    let (engine, object, data, asked) = copy(seed, fault);
     let started = tokio::time::Instant::now();
     let siblings = fast::Siblings::default();
     let check = PartCheck::from(crate::hashing::HashAlgorithm::Blake3);
@@ -253,4 +259,62 @@ async fn whatever_connections_do_all_bytes_arrive_in_order() {
 async fn an_object_that_changes_meanwhile_fails() {
     let error = download(1, "changes").await.unwrap_err();
     assert!(error.to_string().contains("ETag differs"), "{error:#}");
+}
+
+/// Gives away all behind `keeps` more bytes while the first `piece` of them comes.
+struct Giving {
+    data: Bytes,
+    flight: Arc<Flight>,
+    piece: usize,
+    keeps: u64,
+}
+impl http_body::Body for Giving {
+    type Data = Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        if self.data.is_empty() {
+            return Poll::Ready(None);
+        }
+        // As another thread may just now. What comes was not counted yet.
+        self.flight.gives_away(self.keeps);
+        let size = self.piece.min(self.data.len());
+        Poll::Ready(Some(Ok(Frame::data(self.data.split_to(size)))))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_can_be_given_away_while_it_comes() {
+    for (piece, keeps) in [(5000, 1), (5000, 4999), (5000, 5000), (1, 1), (900_000, 7)] {
+        let (engine, object, data, asked) = copy(3, "");
+        let slot = engine.tuning.requests.acquire().await;
+        let flight = Arc::new(slot.flight(PART, PART, false, false).unwrap());
+        let own = SdkBody::from_body_1_x(Giving {
+            data: data.slice(PART as usize..2 * PART as usize),
+            flight: flight.clone(),
+            piece,
+            keeps,
+        });
+        let source = Source {
+            client: engine.client.clone(),
+            bucket: "bucket".into(),
+            object,
+            version: None,
+        };
+        let body = shared(
+            Some(ByteStream::new(own)),
+            PART,
+            flight.clone(),
+            source.into(),
+        );
+        let bytes = body.collect().await.unwrap().into_bytes();
+        assert!(
+            bytes == data.slice(PART as usize..2 * PART as usize),
+            "{piece} {keeps}"
+        );
+        assert_eq!(flight.brought(), keeps.min(piece as u64), "{piece} {keeps}");
+        assert!(!asked.lock().unwrap().is_empty());
+    }
 }
