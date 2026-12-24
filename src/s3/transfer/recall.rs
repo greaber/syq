@@ -60,8 +60,8 @@ const ROOM: usize = 20;
 const DENSE: usize = 8;
 /// The files of a plan to look at for how many are sent at once.
 const FIRST: usize = 4096;
-/// Connections are only opened ahead if the open-file limit leaves room for so many more
-/// files at once than the user asked for.
+/// Connections are only opened ahead if the open-file limit leaves room for so many files at
+/// once, for an upload besides those that the user asked for.
 const ROOM_TO_SPARE: usize = 512;
 /// So many connections are opened while a download lists its source. A small directory needs
 /// no more to start all of its objects at once, and a large one gains little from more.

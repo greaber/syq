@@ -323,11 +323,12 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri));
+        let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0));
         let started = opening.is_some();
         let (tcp, https) = (self.tcp.clone(), self.https.clone());
         let connect = async move {
-            // The service may have refused or closed some of those that were opened ahead.
+            // The service may have refused or closed some of those that were opened ahead. Then
+            // another that it has accepted is better than a new one.
             let any = async {
                 while let Some(one) = opening {
                     if let Some(mut stream) = one.await {
@@ -335,7 +336,7 @@ impl Service<http::Uri> for Connect {
                             return Some(stream);
                         }
                     }
-                    opening = ahead.take(&uri);
+                    opening = ahead.take(&uri, ahead::THERE);
                 }
                 None
             };

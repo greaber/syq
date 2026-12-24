@@ -277,16 +277,26 @@ async fn a_request_takes_the_next_connection_if_one_has_failed() {
         let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
         Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
     });
-    let turn = Turn(Together::new(1, SURE, ANY), 0);
-    for one in [refused(), refused(), accepted] {
+    let turn = |there: bool| {
+        let together = Together::new(1, SURE, ANY);
+        together.seen.lock().unwrap().there[0] = there.then(Instant::now);
+        Turn(together, 0)
+    };
+    let stuck = tokio::spawn(std::future::pending());
+    for (one, there) in [
+        (stuck, false),
+        (refused(), true),
+        (refused(), true),
+        (accepted, true),
+    ] {
         let unused = &mut ahead.state.lock().unwrap().unused;
-        unused.push_back((Instant::now(), Opening(one, turn.clone())));
+        unused.push_back((Instant::now(), Opening(one, turn(there))));
     }
     // One goes over the connection of the first request.
     let others = futures_util::future::join(get(&client, &service.url), get(&client, &service.url));
     let ((one, other), ()) = tokio::join!(others, service.answer(2, 2));
     assert!(one.is_ok() && other.is_ok());
-    assert_eq!(unused(&ahead), 0);
+    assert_eq!(unused(&ahead), 1);
 }
 
 /// Over HTTPS, a service may send session tickets before it gets a request.
@@ -362,7 +372,7 @@ async fn the_first_connection_tells_how_far_away_the_service_is() {
         let open = counted(&ahead);
         ahead.expect(4);
         ahead.asked(&uri);
-        assert!(ahead.take(&uri).is_none());
+        assert!(ahead.take(&uri, 0).is_none());
         ahead.connected(&elsewhere, FAR);
         assert_eq!(count(&open), 0);
         ahead.connected(&uri, first);
@@ -424,7 +434,7 @@ async fn unused_connections_close_after_a_while() {
     // No others take their place.
     ahead.asked(&uri);
     assert_eq!(unused(&ahead), 0);
-    assert!(ahead.take(&uri).is_none());
+    assert!(ahead.take(&uri, 0).is_none());
 }
 
 /// On a slow path, the handshakes of all connections would hold up the answers that the
@@ -475,7 +485,7 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
             });
             ahead.expect(all as usize + 1);
             ahead.asked(&uri);
-            assert!(ahead.take(&uri).is_none());
+            assert!(ahead.take(&uri, 0).is_none());
             ahead.connected(&uri, round);
             tokio::time::sleep(kept / 2).await;
             let went_on = || {
@@ -494,7 +504,7 @@ async fn few_connections_go_on_to_tls_on_a_slow_path() {
             let about = (path / takes.as_secs_f64() - 1.0).abs() < 0.1;
             assert!(about || varies > 0, "{all} {each:?} {path}");
             // Each of the others goes on when a request takes it.
-            let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri).unwrap()).collect();
+            let taken: Vec<_> = (0..FEW + 2).map(|_| ahead.take(&uri, 0).unwrap()).collect();
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(went_on(), Vec::from_iter(0..go_on.max(taken.len() as u32)));
         }
@@ -526,12 +536,12 @@ async fn none_goes_on_to_tls_on_a_slow_path_if_it_may_not_be_needed() {
         });
         ahead.may_expect(all as usize + 1);
         ahead.asked(&uri);
-        assert!(ahead.take(&uri).is_none());
+        assert!(ahead.take(&uri, 0).is_none());
         ahead.connected(&uri, round);
         tokio::time::sleep(kept / 2).await;
         assert_eq!(went_on.load(Relaxed), go_on as usize, "{each:?}");
         // Each of them goes on when a request takes it.
-        let taken: Vec<_> = (0..3).map(|_| ahead.take(&uri).unwrap()).collect();
+        let taken: Vec<_> = (0..3).map(|_| ahead.take(&uri, 0).unwrap()).collect();
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(went_on.load(Relaxed), taken.len().max(go_on as usize));
     }
