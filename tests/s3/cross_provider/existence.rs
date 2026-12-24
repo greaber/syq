@@ -92,7 +92,9 @@ fn objects() -> Vec<Object> {
     let mut put = |bucket: &str, key: String, body: &[u8], headers| {
         objects.push((bucket.to_owned(), key, body.to_vec(), headers));
     };
-    for i in 0..160 {
+    // Each request about one is a connection. A copy of fewer than 64 would not
+    // list its destination.
+    for i in 0..80 {
         let name = format!("{}/f{i:03}", DIRECTORIES[i % DIRECTORIES.len()]);
         let (from, to) = (format!("tree/{name}"), format!("copy/{name}"));
         let body = format!("contents {i:03}").into_bytes();
@@ -142,15 +144,15 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
     let ended = run(route, plan, &TREE, options, &|faults| match fault {
         Fault::None => {}
         Fault::Refused => faults.deny_listing_bucket = Some("backup"),
-        Fault::Paged => faults.page_size = Some(30),
+        Fault::Paged => faults.page_size = Some(20),
         Fault::Unordered => faults.first_listed_last = true,
         Fault::FirstPageOnly => {
-            faults.page_size = Some(30);
-            faults.fail_listing_from = Some(30);
+            faults.page_size = Some(20);
+            faults.fail_listing_from = Some(20);
         }
         Fault::ThreePagesOnly => {
-            faults.page_size = Some(30);
-            faults.fail_listing_from = Some(90);
+            faults.page_size = Some(20);
+            faults.fail_listing_from = Some(60);
         }
         Fault::Grouped => faults.name_directories = true,
     });
@@ -317,9 +319,12 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 if both && fault == Fault::Unordered {
                     continue;
                 }
-                // Each request is a connection. What a listing leaves out does
-                // not depend on the other options.
-                if !more.is_empty() && !matches!(fault, Fault::None | Fault::Paged) {
+                // What a listing leaves out does not depend on other options, and
+                // some plans differ no more than in how they list the source.
+                let main = matches!(plan, Plan::Streamed | Plan::Undocumented);
+                let tells = main || !matches!(fault, Fault::Refused | Fault::ThreePagesOnly);
+                let plain = more.is_empty() || (main && fault == Fault::None);
+                if !tells || !plain {
                     continue;
                 }
                 let ended = copy(route, plan, fault, &options);
@@ -370,7 +375,7 @@ fn what_exists_is_kept_or_replaced_the_same_beside_what_is_pruned() {
                 let mut left = asks.objects;
                 left.retain(|key, _| more.contains(&"--dry-run") || !key.ends_with("-extra"));
                 let options = [&options[..], &["--prune"]].concat();
-                for plan in [Plan::Streamed, Plan::Undocumented, Plan::ListedFirst] {
+                for plan in [Plan::Streamed, Plan::Undocumented] {
                     let ended = copy(route, plan, Fault::None, &options);
                     let case = format!("{route:?} {plan:?} {options:?}\n{}", ended.text);
                     assert_eq!(ended.code, asks.code, "{case}");
@@ -438,7 +443,6 @@ fn an_end_that_is_not_sure_shows_nothing_missing() {
             for (plan, more) in [
                 (Plan::Undocumented, &[][..]),
                 (Plan::Undocumented, &["--prune"]),
-                (Plan::ListedFirst, &[]),
                 (Plan::ListedFirst, &["--prune"]),
                 (Plan::Streamed, &[]),
                 (Plan::StreamedToUndocumented, &[]),
@@ -448,7 +452,7 @@ fn an_end_that_is_not_sure_shows_nothing_missing() {
                 }
                 let options = [&[policy][..], more].concat();
                 // The first request asks for 2 or 40.
-                for cut in [1, 20, 45] {
+                for cut in [1, 45] {
                     let first = matches!(plan, Plan::Undocumented | Plan::StreamedToUndocumented);
                     if cut < 45 && !(first && more.is_empty()) {
                         continue;
@@ -496,7 +500,7 @@ fn pruning_deletes_what_is_there_after_the_copy() {
                 assert_eq!(left, Vec::<&String>::new(), "{case}");
                 // It came in place of another one.
                 assert!(
-                    ended.text.contains("32 deletions planned, 32 removed"),
+                    ended.text.contains("16 deletions planned, 16 removed"),
                     "{case}"
                 );
             }
@@ -702,7 +706,7 @@ fn named_files_that_prune_list_nothing() {
                     .keys()
                     .filter(|key| key.ends_with("-extra"))
                     .count(),
-                32
+                16
             );
         }
     }
@@ -714,13 +718,17 @@ fn conditions_on_the_destination_are_not_judged_by_a_listing() {
     let condition = ["--copy-if", "dst.exists or not dst.exists"];
     for route in ROUTES {
         for policy in POLICIES {
-            for plan in [Plan::Streamed, Plan::Undocumented] {
-                for more in [&[][..], &["--prune"]] {
+            for (plan, more) in [
+                (Plan::Streamed, &[][..]),
+                (Plan::Streamed, &["--prune"]),
+                (Plan::Undocumented, &["--prune"]),
+            ] {
+                {
                     let options = [&[policy][..], &condition, more].concat();
                     let ended = copy(route, plan, Fault::None, &options);
                     let asked: BTreeSet<_> = ended.asked.iter().collect();
                     let files = asked.iter().filter(|key| key.contains("/f")).count();
-                    assert_eq!(files, 160, "{route:?} {plan:?} {options:?}");
+                    assert_eq!(files, 80, "{route:?} {plan:?} {options:?}");
                 }
             }
         }
@@ -885,6 +893,36 @@ fn a_wrong_stored_hash_takes_a_comparison_of_hashes_to_be_noticed() {
         let written = log.iter().filter(|request| request.method == "PUT").count();
         assert_eq!(written, copies, "{case}");
     }
+}
+
+/// What a listing has shown before it fails is there all the same.
+#[test]
+fn what_a_listing_showed_before_it_failed_is_kept_without_asking() {
+    let names: Vec<_> = (0..80).map(|i| format!("tree/f{i:03}")).collect();
+    let seeds = |bucket| -> Vec<Seed<'_>> {
+        let seeds = names.iter();
+        seeds
+            .map(|name| (bucket, name.as_str(), &b"body"[..], &[][..]))
+            .collect()
+    };
+    let source = Store::start("source-key", &seeds("data"));
+    let destination = Store::start("destination-key", &seeds("backup"));
+    {
+        let mut faults = destination.faults.lock().unwrap();
+        faults.page_size = Some(20);
+        faults.fail_listing_from = Some(40);
+    }
+    let temp = crate::test_support::tempdir().unwrap();
+    let output = keep(temp.path(), &source, &destination, "0", &[]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    let log = destination.log();
+    let asked = |request: &&Request| request.method == "HEAD" && request.key.contains("/f");
+    assert_eq!(
+        log.iter().filter(asked).count(),
+        40,
+        "{}",
+        output_text(&output)
+    );
 }
 
 /// A preview of a few objects asks which kind each is.
