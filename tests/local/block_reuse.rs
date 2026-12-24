@@ -1017,12 +1017,7 @@ fn by_default_an_appended_remote_file_reuses_its_old_blocks() {
 }
 
 /// Copy `source` over `old` with a remote end, and return the summary.
-fn replace_remotely(
-    source: &[u8],
-    old: &[u8],
-    pull: bool,
-    arrange: impl Fn(&Tmp, &mut Command),
-) -> serde_json::Value {
+fn replace_remotely(source: &[u8], old: &[u8], pull: bool) -> serde_json::Value {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     t.expose_remote_syq();
@@ -1047,7 +1042,6 @@ fn replace_remotely(
         .env("XDG_CACHE_HOME", t.path("cache"))
         // Nothing is searched for on a very short link.
         .env("SYQ_TEST_SSH_SETUP_MS", "5");
-    arrange(&t, &mut command);
     let out = command.run().unwrap();
     assert_output_ok(&out);
     assert!(read(&t.path("dst/file")) == source, "pull={pull}");
@@ -1067,7 +1061,7 @@ fn contents_that_moved_in_a_remote_file_are_not_sent_again() {
         let removed = [&old[..cut], &old[cut + 100_000..]].concat();
         for source in [inserted, removed] {
             for pull in [false, true] {
-                let summary = replace_remotely(&source, &old, pull, |_, _| {});
+                let summary = replace_remotely(&source, &old, pull);
                 let sent = summary["bytes_transferred"].as_u64().unwrap();
                 let kept = summary["bytes_unchanged"].as_u64().unwrap();
                 assert_eq!(sent + kept, source.len() as u64, "{summary}");
@@ -1088,9 +1082,22 @@ fn a_remote_file_with_many_small_changes_is_sent_in_pieces() {
         source.extend_from_slice(part);
         source.extend_from_slice(b"one more record");
     }
-    let summary = replace_remotely(&source, &old, false, |_, _| {});
+    let summary = replace_remotely(&source, &old, false);
     let sent = summary["bytes_transferred"].as_u64().unwrap();
     assert!((210 * 15..210 * 16_384).contains(&sent), "{summary}");
+}
+
+#[test]
+fn a_large_file_that_grew_and_changed_at_its_old_end_reuses_its_blocks_in_place() {
+    let old = prng(70 << 20, 892);
+    let mut source = [&old[..], &prng(100_000, 893)].concat();
+    let end = old.len();
+    source[end - 70_000..end].fill(7);
+    for pull in [false, true] {
+        let summary = replace_remotely(&source, &old, pull);
+        let sent = summary["bytes_transferred"].as_u64().unwrap();
+        assert!(sent >= 170_000 && sent < 2 << 20, "{summary}");
+    }
 }
 
 /// The source is read again where the pieces failed, and what the copy finds
@@ -1136,11 +1143,13 @@ fn a_read_that_fails_while_pieces_are_sent_fails_the_file_and_keeps_the_old_one(
 
 #[test]
 fn a_rewritten_remote_file_is_sent_whole() {
-    let (source, old) = (prng((5 << 20) + 77, 889), prng(6 << 20, 890));
-    for pull in [false, true] {
-        let summary = replace_remotely(&source, &old, pull, |_, _| {});
-        assert_eq!(summary["bytes_transferred"], source.len() as u64);
-        assert_eq!(summary["bytes_unchanged"], 0);
+    for mib in [5, 70] {
+        let (source, old) = (prng((mib << 20) + 77, 889), prng((mib + 1) << 20, 890));
+        for pull in [false, true] {
+            let summary = replace_remotely(&source, &old, pull);
+            assert_eq!(summary["bytes_transferred"], source.len() as u64);
+            assert_eq!(summary["bytes_unchanged"], 0);
+        }
     }
 }
 

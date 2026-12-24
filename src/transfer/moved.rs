@@ -12,6 +12,8 @@ use std::collections::VecDeque;
 
 /// Requests sent to a connection before its first reply.
 const REQUESTS_AHEAD: usize = 8;
+/// Blocks of a large file to look at first.
+const PROBES: u64 = 8;
 /// Bytes in their old place that are worth a clone of the file.
 const CLONED: u64 = 4 << 20;
 const LEAST_CHUNK: u32 = 1 << 10;
@@ -98,37 +100,44 @@ impl Worker {
             && existing.size().min(job.entry.size) >= chunks::LEAST_MOVED
     }
 
-    /// Whether the old end of a file too large to compare in a group shows
-    /// that its contents seem to have moved.
+    /// Whether a few blocks near the old end of a file too large to compare in
+    /// a group show that its contents seem to have moved.
     pub(super) fn finds_moved(&mut self, job: &WorkerJob, existing: &Destination) -> Result<bool> {
         if !self.may_find_moved(job, existing) || job.entry.size <= self.compare_group_limits().0 {
             return Ok(false);
         }
         let block = crate::proto::MIN_HASH_BLOCK_BYTES;
         let held = existing.size().min(job.entry.size) / block;
-        let request = |path, source| Request::HashBlocks {
-            off: (held - 1) * block,
-            path,
-            source,
-            which: Which::Final,
-            copy_id: self.copy_id(),
-            block,
-            len: block,
-            attempt: job.attempt,
+        let step = (held / chunks::END / PROBES).max(1);
+        let requests = |path: PathBytes, source: Option<RegisteredPath>| -> Vec<Request> {
+            (0..PROBES)
+                .map_while(|i| (held - 1).checked_sub(i * step))
+                .map(|index| Request::HashBlocks {
+                    off: index * block,
+                    path: path.clone(),
+                    source: source.clone(),
+                    which: Which::Final,
+                    copy_id: self.copy_id(),
+                    block,
+                    len: block,
+                    attempt: job.attempt,
+                })
+                .collect()
         };
-        let ours = request(job.src(), self.source_reference(job));
-        let theirs = request(job.dst(), None);
-        let (new, old) = match self.ask_both([ours], [theirs]) {
+        let ours = requests(job.src(), self.source_reference(job));
+        let theirs = requests(job.dst(), None);
+        let (new, old) = match self.ask_both(ours, theirs) {
             Ok(replies) => replies,
             // What cannot be read now fails, or is replaced, as without this.
             Err(error) if self.transport_dead() => return Err(error),
             Err(_) => return Ok(false),
         };
-        let hashes = |replies: Vec<Response>| {
-            let reply = replies.into_iter().next().context("no hash of the end")?;
-            Self::hashes(reply)
-        };
-        Ok(hashes(new)? != hashes(old)?)
+        for (new, old) in new.into_iter().zip(old) {
+            if Self::hashes(new)? == Self::hashes(old)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Have the destination put what it has in place, and send it the many
@@ -150,10 +159,10 @@ impl Worker {
         };
         let sizes = Sizes::for_file(size.max(old_size), least);
         let (old, new) = match self.list_both(job, old_size, sizes) {
-            Ok(lists) => lists,
+            Ok(Some(lists)) => lists,
             Err(error) if self.transport_dead() => return Err(error),
             // Nothing is written yet. Send the file as if it were new.
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 self.prepare_file(idx, job, true)?;
                 return Ok(Rest {
                     ranges: vec![(0, size)],
@@ -324,12 +333,14 @@ impl Worker {
         )
     }
 
+    /// The chunks of the old and the new file. None if both are large and have
+    /// nothing in common at first: the file was most likely written anew.
     fn list_both(
         &mut self,
         job: &WorkerJob,
         old_size: u64,
         sizes: Sizes,
-    ) -> Result<(Vec<Chunk>, Vec<Chunk>)> {
+    ) -> Result<Option<(Vec<Chunk>, Vec<Chunk>)>> {
         let requests = |path: PathBytes, source: Option<RegisteredPath>, hold, size: u64| {
             (0..size)
                 .step_by(chunks::WINDOW as usize)
@@ -342,20 +353,30 @@ impl Worker {
                     sizes,
                 })
         };
-        let ours = requests(job.src(), self.source_reference(job), false, job.entry.size);
-        let theirs = requests(job.dst(), None, true, old_size);
-        let (new, old) = self.ask_both(ours, theirs)?;
-        let list = |replies: Vec<Response>| {
-            let mut list = Vec::new();
+        let list = |replies: Vec<Response>, list: &mut Vec<Chunk>| {
             for reply in replies {
                 let Response::Chunks(chunks) = reply else {
                     bail!("unexpected response {reply:?}");
                 };
                 list.extend(chunks);
             }
-            Ok(list)
+            Ok(())
         };
-        Ok((list(old)?, list(new)?))
+        let mut ours = requests(job.src(), self.source_reference(job), false, job.entry.size);
+        let mut theirs = requests(job.dst(), None, true, old_size);
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        if old_size.min(job.entry.size) > chunks::WINDOW {
+            let replies = self.ask_both(ours.next(), theirs.next())?;
+            list(replies.0, &mut new)?;
+            list(replies.1, &mut old)?;
+            if chunks::find(&old, &new, sizes.least).pieces.is_empty() {
+                return Ok(None);
+            }
+        }
+        let replies = self.ask_both(ours, theirs)?;
+        list(replies.0, &mut new)?;
+        list(replies.1, &mut old)?;
+        Ok(Some((old, new)))
     }
 
     /// Have both ends work at the same time. The destination is asked first,

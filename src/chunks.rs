@@ -197,15 +197,21 @@ fn segment(
     }
 }
 
-/// Fewer differing bytes are sent sooner than they are looked for.
+/// Fewer bytes are sent sooner than they are looked for.
 pub(crate) const LEAST_MOVED: u64 = 1 << 20;
+/// The part at the end of the old file that has to differ.
+pub(crate) const END: u64 = 32;
 
 /// Whether what differs may be elsewhere in the old file, after a comparison
-/// of the blocks of which it holds `held` whole. Once something is inserted
-/// or removed, no block matches up to the end. A file that only grew, or was
-/// changed in place, still has its old end.
-pub(crate) fn seem_moved(matching: &[bool], held: usize) -> bool {
-    held > 0 && matching.get(held - 1) == Some(&false)
+/// of the blocks of `block` bytes of which it holds `held` whole. Once
+/// something is inserted or removed, no block matches up to the end. A file
+/// that grew, or was changed in place, has matching blocks near its old end.
+pub(crate) fn seem_moved(matching: &[bool], held: usize, block: u64) -> bool {
+    let Some(held) = matching.get(..held) else {
+        return false;
+    };
+    let differing = held.iter().rev().take_while(|&&same| !same).count() as u64 * block;
+    differing >= LEAST_MOVED.max(held.len() as u64 * block / END)
 }
 
 /// `count` chunks of the old file, from number `first` on, which the new

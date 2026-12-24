@@ -1939,7 +1939,7 @@ impl Worker {
                     if streamed
                         && job.dst_entry.as_deref().is_some_and(|existing| {
                             self.may_find_moved(job, existing)
-                                && crate::chunks::seem_moved(&matching, expected.len())
+                                && crate::chunks::seem_moved(&matching, expected.len(), block)
                         })
                     {
                         outcomes[i] = Some(Compared::Moved);

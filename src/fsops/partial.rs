@@ -2810,9 +2810,8 @@ impl FsOps {
             self.end_source_range();
         }
         compared?;
-        let moved = read.find_moved
-            && differing >= crate::chunks::LEAST_MOVED
-            && crate::chunks::seem_moved(&matching, read.expected.len());
+        let moved =
+            read.find_moved && crate::chunks::seem_moved(&matching, read.expected.len(), block);
         let streamed = !read.compare_only && (differing > inline || moved);
         let data = if read.compare_only || differing == 0 || streamed {
             Vec::new()

@@ -162,13 +162,23 @@ fn sizes_follow_the_file_and_stay_valid() {
 
 #[test]
 fn only_a_changed_old_end_seems_moved() {
-    let (t, f) = (true, false);
-    // It grew, it was changed in the middle, or nothing of it was compared.
-    assert!(!seem_moved(&[t, t, t, f, f], 3));
-    assert!(!seem_moved(&[t, f, t, f], 3));
-    assert!(!seem_moved(&[f, f], 0));
-    assert!(!seem_moved(&[], 2));
+    // `ends` blocks at the old end differ, and before them one in ten.
+    let compared = |held: usize, ends: usize, added: usize| {
+        let matching: Vec<bool> = (0..held + added)
+            .map(|i| i < held - ends && i % 10 != 9)
+            .collect();
+        seem_moved(&matching, held, 64 << 10)
+    };
+    // It grew, or was changed in place, also at its end.
+    assert!(!compared(1000, 0, 500));
+    assert!(!compared(1000, 1, 500));
+    assert!(!compared(1000, 20, 0));
+    // So little is sent sooner than it is found.
+    assert!(!compared(100, 14, 100));
     // Something was inserted, or removed.
-    assert!(seem_moved(&[t, f, f, f, f], 4));
-    assert!(seem_moved(&[t, f, f], 3));
+    assert!(compared(1000, 400, 1));
+    assert!(compared(1000, 40, 0));
+    assert!(compared(20, 20, 0));
+    assert!(!seem_moved(&[], 0, 64 << 10));
+    assert!(!seem_moved(&[false], 2, 1 << 30));
 }
