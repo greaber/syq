@@ -33,7 +33,7 @@ impl Run {
                     && request.query.contains_key("list-type")
                     && !request.query.contains_key("continuation-token")
                     && !request.query.contains_key("delimiter")
-                    && request.query.get("max-keys").is_none_or(|max| max != "1")
+                    && request.query.get("max-keys").is_none_or(|max| max != "2")
             })
             .map(|request| request.query.get("start-after").map(String::as_str))
             .collect()
@@ -551,7 +551,7 @@ fn a_database_that_cannot_be_written_does_not_hold_later_copies_to_its_key() {
         assert_eq!(run.resumed_after(), None, "{}", run.text());
         assert_eq!(run.starts(), [None]);
         assert_eq!(
-            run.text().matches("cannot use S3 recovery cache").count(),
+            run.text().matches("cannot use the recovery cache").count(),
             1,
             "{}",
             run.text()

@@ -234,6 +234,10 @@ pub trait Conn: Send {
     /// Close without waiting for the peer to exit. Every reply has been
     /// consumed, so waiting would only delay the caller by a round trip.
     fn detach(&mut self) {}
+    /// Whether the worker exchanges file data over SSH.
+    fn uses_ssh(&self) -> bool {
+        false
+    }
     /// Whether this is a session on the copy's shared SSH login rather than
     /// a login of its own.
     fn shares_ssh_login(&self) -> bool {
@@ -289,15 +293,14 @@ pub trait Conn: Send {
     /// registers, unless it is a directory and the caller `refuses_directory`.
     /// Once it is registered the caller says which source it is
     /// (`registered_scan_is_of`) and scans it next, or abandons the
-    /// connection. The scan puts the contents of the files, if they take no
-    /// more bytes than this, where it is told. A connection that cannot does
-    /// nothing.
+    /// connection. The scan puts the contents that it asks for along with that
+    /// where it is told. A connection that cannot does nothing.
     fn scan_registered(
         &mut self,
         _root: &[u8],
         _follow_root: bool,
         _refuses_directory: bool,
-        _contents: Option<(u32, ListedContents)>,
+        _contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
         Ok(())
     }
@@ -1975,6 +1978,9 @@ impl Conn for RemoteConn {
     fn detach(&mut self) {
         self.detached = true;
     }
+    fn uses_ssh(&self) -> bool {
+        self.data_socket.is_none() && self.named_socket.is_none()
+    }
     fn shares_ssh_login(&self) -> bool {
         self.multiplexed_ssh
     }
@@ -2059,20 +2065,22 @@ impl Conn for RemoteConn {
         root: &[u8],
         follow_root: bool,
         refuses_directory: bool,
-        contents: Option<(u32, ListedContents)>,
+        contents: Option<(crate::proto::ContentsAhead, ListedContents)>,
     ) -> Result<()> {
+        let (wanted, contents) = contents.unzip();
+        let bytes = wanted.as_ref().map(|wanted| wanted.bytes);
         self.send(Request::ScanRegistered {
             root: root.to_vec(),
             follow_root,
             refuses_directory,
-            contents: contents.as_ref().map_or(0, |(bytes, _)| *bytes),
+            contents: wanted,
         })?;
         self.deferred.scans.push_back(QueuedScan {
             root: root.to_vec(),
             source: None,
             follow_root,
             registering: true,
-            contents,
+            contents: bytes.zip(contents),
         });
         self.deferred.scans_ignore = Default::default();
         #[cfg(debug_assertions)]
@@ -2481,6 +2489,10 @@ impl Drop for RemoteConn {
 /// SSH worker claims than this, even when tuning warms a larger candidate set.
 pub(crate) const MAX_CONCURRENT_CONNECTS: usize = 32;
 const MIN_CONCURRENT_CONNECTS: usize = 4;
+/// How often a worker tries to connect, and how long it waits after the first
+/// attempt. The wait doubles each time.
+pub(crate) const CONNECT_ATTEMPTS: usize = 6;
+pub(crate) const CONNECT_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 static CONNECT_LIMIT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(MAX_CONCURRENT_CONNECTS);
 static CONNECTS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
@@ -2742,7 +2754,7 @@ impl Drop for SetupWatch {
 
 /// A data connect failed in a way that looks like the server shedding load:
 /// halve how many we attempt at once. Returns the new limit.
-fn tighten_connect_limit() -> usize {
+pub(crate) fn tighten_connect_limit() -> usize {
     let _g = CONNECTS.lock().unwrap();
     let cur = CONNECT_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
     let new = (cur / 2).max(MIN_CONCURRENT_CONNECTS);
@@ -3127,13 +3139,11 @@ impl RemoteSpec {
         if let Some(peer) = &conn.peer {
             let mut diagnostics = self.diagnostics.lock().unwrap();
             let mut peer = peer.clone();
-            // Worker Hello has no admission ticket. Keep the control's ticket
-            // for subsequent workers and retries within this same live copy.
-            if peer.ssh_worker_ticket.is_none() {
-                peer.ssh_worker_ticket = diagnostics
-                    .peer
-                    .as_ref()
-                    .and_then(|p| p.ssh_worker_ticket.clone());
+            // Worker Hello has no admission ticket and no open-file limit. Keep
+            // the control's for what comes later within this same live copy.
+            if let Some(before) = diagnostics.peer.take() {
+                peer.ssh_worker_ticket = peer.ssh_worker_ticket.or(before.ssh_worker_ticket);
+                peer.descriptors = peer.descriptors.or(before.descriptors);
             }
             diagnostics.peer = Some(peer);
         }
@@ -3748,12 +3758,25 @@ impl RemoteSpec {
         classify_ssh_failure: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
-        let mut delay = std::time::Duration::from_millis(200);
         let mut last = None;
         // Initial control failures should surface after one SSH invocation.
         // Backoff serves concurrent worker admission (sshd MaxStartups), not
         // repeated authentication or deterministic local configuration errors.
-        let attempts = if limited { 6 } else { 1 };
+        // On an approved login there is no other one to turn to, and the server
+        // may allow it one session: that of the command before can still be
+        // ending, as no command waits for that.
+        let approved = (self.ssh_multiplexer.as_ref()).filter(|mux| mux.existing_only);
+        let (attempts, mut delay) = match (limited, approved) {
+            (true, _) => (CONNECT_ATTEMPTS, CONNECT_RETRY),
+            (false, Some(_)) => (7, std::time::Duration::from_millis(50)),
+            (false, None) => (1, std::time::Duration::ZERO),
+        };
+        let refused = |error: &anyhow::Error| {
+            let live = |mux: &std::sync::Arc<SshMultiplexer>| {
+                crate::persistence::socket_is_ready(&mux.path).unwrap_or(false)
+            };
+            is_ssh_connect_error(error) && approved.is_some_and(live)
+        };
         for attempt in 0..attempts {
             let _slot = limited.then(|| connect_slot(setups)).transpose()?;
             let ssh_connection = self.ssh_connection(limited, first_worker);
@@ -3796,6 +3819,7 @@ impl RemoteSpec {
                 Err(e) if attempt + 1 == attempts || is_non_retryable_connect_error(&e) => {
                     return Err(e);
                 }
+                Err(e) if !limited && !refused(&e) => return Err(e),
                 Err(e) => {
                     let limit = if limited {
                         Some(tighten_connect_limit())
@@ -3818,6 +3842,14 @@ impl RemoteSpec {
                         None => std::thread::sleep(delay),
                     }
                     delay *= 2;
+                    if approved.is_some() && compress && matches!(role, ConnectionRole::Control) {
+                        // The pool may have got that session since it was asked
+                        // before.
+                        *self.primed_control.lock().unwrap() = PrimedControl::Unchecked;
+                        if let Some(conn) = self.take_pooled_control(compress) {
+                            return Ok(conn);
+                        }
+                    }
                 }
             }
         }
@@ -5672,13 +5704,16 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
 pub(crate) struct SeparateLogins(RemoteSpec);
 
 impl SeparateLogins {
+    /// It may have to wait until others are through, and then not be `needed`.
     pub(crate) fn connect(
         &self,
         compress: bool,
         ticket: crate::descriptor_broker::DescriptorTicket,
         settings: crate::descriptor_copy::Settings,
+        needed: impl Fn() -> bool,
     ) -> Result<Box<dyn Conn>> {
         let _slot = connect_slot(None)?;
+        anyhow::ensure!(needed(), "the login is no longer needed");
         let role = ConnectionRole::StreamWorker { ticket, settings };
         let login = SshConnection::Separate;
         let mut conn = self.0.connect_once(compress, login, role, false, None)?;

@@ -355,7 +355,7 @@ pub(crate) fn failure_class(error: &WireError) -> &'static str {
 /// check runs after `SYQ_TEST_CORRUPT_PAYLOAD_ONCE` names a missing file fails
 /// its check, and that file is created so later payloads pass.
 #[cfg(debug_assertions)]
-fn test_corrupt_payload_once() -> bool {
+pub(crate) fn test_corrupt_payload_once() -> bool {
     std::env::var_os("SYQ_TEST_CORRUPT_PAYLOAD_ONCE").is_some_and(|marker| {
         fs::OpenOptions::new()
             .write(true)

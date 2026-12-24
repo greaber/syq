@@ -2,6 +2,21 @@ use super::*;
 use crate::conn::Conn;
 use crate::proto::*;
 
+#[test]
+fn download_pace_accounts_for_growth_even_after_workers_leave() {
+    let mut pace = DownloadPace::new(1_000, 8, Duration::ZERO);
+    // At 32 workers an average reader looks four times slower if we
+    // still attribute all file progress to the original eight.
+    assert!(!pace.lagging(1_080, 10, 8));
+    assert!(!pace.lagging(1_640, 20, 32));
+    assert!(!pace.lagging(2_920, 30, 8)); // Exactly half pace.
+    assert!(pace.lagging(3_561, 40, 8));
+    assert!(!pace.lagging(900, 50, 8)); // Retry withdrew progress.
+
+    let mut fresh = DownloadPace::new(0, 8, Duration::from_secs(60));
+    assert!(!fresh.lagging(1_000, 1, 8));
+}
+
 struct FinishingConn {
     events: Arc<Mutex<Vec<&'static str>>>,
     fail_fence: bool,

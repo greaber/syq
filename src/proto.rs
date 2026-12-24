@@ -680,6 +680,17 @@ pub(crate) struct SmallBlock {
     pub hash: ContentDigest,
 }
 
+/// Which contents a receiver wants along with a listing (`early_contents`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContentsAhead {
+    /// None if they take more than this together with their attributes.
+    pub bytes: u32,
+    /// Only those of files with a later status change.
+    pub since: Option<(i64, u32)>,
+    /// Only those of files that are no larger.
+    pub largest: u64,
+}
+
 impl SmallBlock {
     /// What it takes with the attributes of the file.
     pub(crate) fn bytes_with_attributes(&self) -> u64 {
@@ -1977,10 +1988,9 @@ pub(crate) enum WireRequest<Data> {
         /// The sender refuses a directory, so nothing in one is to be read.
         /// Its scan is empty.
         refuses_directory: bool,
-        /// Also send the contents of the files (`ScanContents`) if together
-        /// and with their attributes they take no more bytes than this. A
-        /// source that would take long to read them sends some or none.
-        contents: u32,
+        /// Also send the contents of files (`ScanContents`). A source that
+        /// would take long to read them sends some or none.
+        contents: Option<ContentsAhead>,
     },
     /// Look files up in the snapshot directories, on the local receiver only,
     /// which can use none but those opened at launch. The files that match

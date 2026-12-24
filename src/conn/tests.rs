@@ -3165,6 +3165,53 @@ fn first_ssh_worker_retries_independently_after_mux_rejection() {
     assert_eq!(peer.ssh_connection(false, true), SshConnection::Control);
 }
 
+/// The server may allow one session for each login, and the last command's can
+/// still be ending. An approved login is the only one there is.
+#[test]
+fn a_session_refused_on_an_approved_login_is_retried_while_that_is_there() {
+    let temporary = crate::test_support::short_tempdir().unwrap();
+    let script = temporary.path().join("ssh");
+    let log = temporary.path().join("attempts");
+    crate::test_support::write_executable(
+        &script,
+        format!(
+            "#!/bin/sh\necho attempt >> {log}\n[ \"$(wc -l < {log})\" -le 2 ] && exit 255\nexit 127\n",
+            log = shell_words::quote(log.to_str().unwrap()),
+        ),
+        0o700,
+    );
+    let socket = temporary.path().join("login");
+    let mut spec = RemoteSpec::local_receiver(true);
+    spec.local_process = false;
+    spec.rsh = vec![script.to_string_lossy().into_owned()];
+    let attempts = |spec: &RemoteSpec, compress| {
+        let _ = std::fs::remove_file(&log);
+        let role = ConnectionRole::Control;
+        let result = spec.connect_retried(compress, false, role, false, false, None);
+        assert!(result.is_err());
+        std::fs::read_to_string(&log).unwrap().lines().count()
+    };
+    // A login of the command's own is not tried again.
+    assert_eq!(attempts(&spec, false), 1);
+    spec.ssh_multiplexer = Some(std::sync::Arc::new(SshMultiplexer::approved(&socket, None)));
+    assert_eq!(attempts(&spec, false), 1);
+    let _login = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // The third reaches a host without syq.
+    assert_eq!(attempts(&spec, false), 3);
+    // The session pool can have got the only session after it had none, so it is
+    // asked before each further attempt.
+    let pool = crate::session_pool::socket_path(&socket);
+    let pool = std::os::unix::net::UnixListener::bind(pool).unwrap();
+    let asked = std::thread::spawn(move || {
+        for _ in 0..3 {
+            drop(pool.accept().unwrap());
+        }
+    });
+    spec.prime_pooled_control(true);
+    assert_eq!(attempts(&spec, true), 3);
+    asked.join().unwrap();
+}
+
 #[test]
 fn a_receiver_with_full_session_slots_is_retried_on_the_fast_path() {
     let temporary = crate::test_support::tempdir().unwrap();
@@ -4040,7 +4087,14 @@ fn a_listing_brings_only_the_contents_that_were_asked_for() {
         let described = format!("{asked:?} {replies:?}");
         let mut conn = connection_replaying(&[replies, vec![Response::ScanDone]].concat());
         let store = ListedContents::default();
-        let asked = asked.map(|bytes| (bytes, store.clone()));
+        let asked = asked.map(|bytes| {
+            let wanted = crate::proto::ContentsAhead {
+                bytes,
+                since: None,
+                largest: u64::MAX,
+            };
+            (wanted, store.clone())
+        });
         conn.scan_registered(b"root", true, false, asked).unwrap();
         conn.registered_scan_is_of(&source);
         let result = conn.scan(

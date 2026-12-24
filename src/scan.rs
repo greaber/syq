@@ -1191,7 +1191,7 @@ pub(crate) fn scan_descriptor_selected(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::ffi::OsStringExt;
@@ -1216,7 +1216,7 @@ mod tests {
         assert_eq!(sorted[2].file_type, Some(crate::sys::MODE_REGULAR));
     }
 
-    fn entry() -> Entry {
+    pub(crate) fn entry() -> Entry {
         Entry {
             path: Vec::new(),
             kind: crate::proto::Kind::File,
