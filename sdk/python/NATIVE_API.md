@@ -419,7 +419,9 @@ after `cp` succeeds.
 
 `Client` reuses worker threads across entries. `AsyncClient` also accepts
 `async def` callbacks, which await `read`, `write`, and `close` on your event
-loop. Cancellation interrupts blocked reads and writes, but code that computes
+loop. Each endpoint's worker handles its own stream I/O, leaving the event
+loop's executor available to your code. Cancellation interrupts blocked reads
+and writes, but code that computes
 without I/O must check for cancellation itself.
 
 `StreamSource(size=...)` promises the exact byte count, and a mismatch fails

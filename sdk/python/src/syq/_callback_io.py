@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 import io
+import queue
 import threading
 
 from .errors import SyqError
@@ -100,29 +102,59 @@ class Reader(io.RawIOBase):
 
 
 class AsyncPayload:
-    """Async callback view; synchronous archive callbacks use the raw view."""
+    """Run pipe operations on the worker already assigned to this endpoint.
+
+    The event loop's shared executor may have just one worker. A producer
+    and consumer must always be able to make progress independently.
+    """
 
     def __init__(self, stream: Reader | Writer) -> None:
         self.stream = stream
+        self._pending = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._finished = False
+
+    async def _call(self, operation, *args):
+        future = Future()
+        with self._lock:
+            if self._finished:
+                raise ValueError("I/O after the stream callback returned")
+            self._pending.put((future, operation, args))
+        return await asyncio.wrap_future(future)
+
+    def finish(self) -> None:
+        with self._lock:
+            self._finished = True
+            self._pending.put(None)
+
+    def serve(self) -> None:
+        while (item := self._pending.get()) is not None:
+            future, operation, args = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(operation(*args))
+            except BaseException as error:
+                future.set_exception(error)
 
     @property
     def closed(self) -> bool:
         return self.stream.closed
 
     async def read(self, size: int | None = -1) -> bytes:
-        return await asyncio.to_thread(self.stream.read, size)
+        return await self._call(self.stream.read, size)
 
     async def readinto(self, buffer) -> int:
-        return await asyncio.to_thread(self.stream.readinto, buffer)
+        return await self._call(self.stream.readinto, buffer)
 
     async def write(self, data) -> int:
-        return await asyncio.to_thread(self.stream.write, data)
+        return await self._call(self.stream.write, data)
 
     async def flush(self) -> None:
-        await asyncio.to_thread(self.stream.flush)
+        await self._call(self.stream.flush)
 
     async def close(self) -> None:
-        await asyncio.to_thread(self.stream.close)
+        await self._call(self.stream.close)
 
     async def __aenter__(self):
         return self

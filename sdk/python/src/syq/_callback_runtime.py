@@ -189,13 +189,27 @@ class Callbacks:
                 with self._lock:
                     self._active -= 1
 
-    def wait_async(self, coroutine):
+    def wait_async(self, coroutine, payload: AsyncPayload | None = None):
         task = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
         with self._lock:
             self._async_tasks.add(task)
         try:
             if self._cancelled.is_set():
                 task.cancel()
+            if payload is not None:
+                def done(task):
+                    payload.finish()
+                    # The callback may have failed while its worker was
+                    # blocked on a pipe. Interrupt that I/O immediately.
+                    try:
+                        task.result()
+                    except _TransferError:
+                        pass
+                    except BaseException as error:
+                        if not self._cancelled.is_set():
+                            self._fail(error)
+                task.add_done_callback(done)
+                payload.serve()
             return task.result()
         finally:
             with self._lock:
@@ -209,9 +223,10 @@ class Callbacks:
             stream = Writer(payload, state) if writer else Reader(payload, state)
             function = endpoint.produce if writer else endpoint.consume
             if _async(function):
+                view = AsyncPayload(stream)
                 async def invoke():
-                    return await function(AsyncPayload(stream))
-                self.wait_async(invoke())
+                    return await function(view)
+                self.wait_async(invoke(), view)
             else:
                 result = function(stream)
                 if inspect.isawaitable(result):

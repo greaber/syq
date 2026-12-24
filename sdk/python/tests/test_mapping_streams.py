@@ -79,7 +79,7 @@ class MappingStreamCopies(unittest.TestCase):
                            for i in range(6)]
                 self.client.cp(mapping=entries, into=self.root, **options)
         self.assertEqual([reply["pipeline"] for reply in replies], [True, False, False])
-        self.assertEqual(replies[0]["max_callbacks"], 6)
+        self.assertIn(replies[0]["max_callbacks"], range(1, 7))
         self.assertTrue(all("max_callbacks" not in reply for reply in replies[1:]))
 
     def test_automatic_pool_accounts_for_paired_streams_and_open_descriptors(self):
@@ -477,6 +477,33 @@ class MappingStreamCopies(unittest.TestCase):
             finally:
                 server.shutdown()
                 worker.join(timeout=5)
+
+    def test_async_pairs_leave_the_application_executor_free(self):
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+
+        async def test():
+            asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+            client = syq.AsyncClient(executable=self.binary, env=self.env, timeout=10)
+            received = []
+            started = asyncio.Event()
+            data = os.urandom(65536)
+
+            async def producer(out):
+                await started.wait()
+                await out.write(await asyncio.to_thread(bytes, data))
+
+            async def consumer(source):
+                started.set()
+                received.append(await source.read())
+
+            await client.cp(mapping=[
+                syq.MappingEntry(syq.StreamSource(producer), syq.StreamDestination(consumer))
+                for _ in range(8)
+            ])
+            self.assertEqual(received, [data] * 8)
+
+        asyncio.run(test())
 
     def test_async_callbacks_and_cancellation(self):
         import asyncio

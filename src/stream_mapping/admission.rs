@@ -120,7 +120,7 @@ struct Sample {
 impl Control {
     fn new(start: usize, maximum: usize) -> Self {
         Self {
-            policy: Policy::new(start, 1, maximum).require_gain(),
+            policy: Policy::new(start, 1, maximum).prefer_fewer(),
             generation: 0,
             retiring: 0,
             sample: Sample::default(),
@@ -228,23 +228,43 @@ mod tests {
                 control.observe(Duration::from_secs(1), true, 0);
             }
         }
-        // No callback gets interrupted to retire four of these permits.
+        // The policy can probe below its starting point. The semaphore
+        // follows the chosen count without interrupting running callbacks.
         drop(active.pop());
-        assert_eq!(
-            slots
-                .control
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .policy
-                .active(),
-            4
-        );
-        active.truncate(4);
+        let target = slots
+            .control
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .policy
+            .active();
+        assert!((1..=4).contains(&target));
+        active.truncate(target);
         assert!(futures_util::poll!(&mut queued).is_pending());
         drop(active);
         drop(queued.await);
-        assert_eq!(slots.permits.available_permits(), 4);
+        assert_eq!(slots.permits.available_permits(), target);
+    }
+
+    #[test]
+    fn one_copy_can_change_from_waiting_to_cpu_work_and_back() {
+        let mut control = Control::new(4, 64);
+        for parallel in [64_u64, 1, 64] {
+            for _ in 0..8192 {
+                let active = control.policy.active() as u64;
+                let each = Duration::from_micros(5000 * active.max(parallel) / parallel);
+                control.observe(each, true, 4096);
+            }
+            if parallel == 1 {
+                assert!(
+                    control.policy.settled() <= 4,
+                    "{}",
+                    control.policy.settled()
+                );
+            } else {
+                assert_eq!(control.policy.settled(), 64);
+            }
+        }
     }
 }
