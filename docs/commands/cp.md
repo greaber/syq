@@ -224,8 +224,10 @@ ignored paths, partial files, or
 If you press Ctrl-C while syq prunes on a server, or the connection breaks, up
 to 16,000 more of the planned deletions can still happen. Syq sends them ahead
 so that a distant server doesn't have to wait for each batch. It's usually
-fewer, because the server stops once it notices that the connection is closed.
-The output and the results don't list these deletions. Run the copy again to
+fewer, because the server starts no further batch once it notices that the
+connection is closed. In a copy between two servers it can be more, since the
+server that runs the copy goes on until it notices that you're gone. The output
+and the results may not list all of these deletions. Run the copy again to
 finish pruning.
 
 ## Filename and type conflicts
