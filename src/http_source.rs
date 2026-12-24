@@ -492,6 +492,10 @@ fn cancel_on_signals(
         let mut registrations = signals::Registrations::default();
         for signal in &handled {
             registrations.push(signal_hook::flag::register(*signal, cancelled.clone())?);
+            // This only sets a flag, too.
+            let stop =
+                unsafe { signal_hook::low_level::register(*signal, crate::output::stop_waiting) }?;
+            registrations.push(stop);
         }
         Ok(registrations)
     })
