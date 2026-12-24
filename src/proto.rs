@@ -3650,10 +3650,11 @@ impl<W: Write> FrameWriter<W> {
         } else {
             None
         };
-        let (flag, len) = encoded.unwrap_or((0, payload.len()));
+        let plain = payload.len();
+        let (flag, len) = encoded.unwrap_or((0, plain));
         // Time only the write and flush, excluding serialization/compression.
         // Tiny messages do not provide useful bandwidth evidence.
-        let start = (self.compress && payload.len() >= 64 << 10).then(std::time::Instant::now);
+        let start = (self.compress && plain >= 64 << 10).then(std::time::Instant::now);
         self.write_frame_header(len, flag)?;
         if flag == 0 {
             self.w.write_all(&payload)?;
@@ -3662,17 +3663,17 @@ impl<W: Write> FrameWriter<W> {
             self.w.write_all(self.compression.output(len))?;
         }
         self.w.flush()?;
-        let before = self.compression.name();
+        let before = self.compression.name(plain);
         if let Some(start) = start {
             self.compression.observe_write(len + 5, start.elapsed());
         }
         if self.compress {
             self.compression.sent(len + 5);
         }
-        if self.compression.name() != before && crate::output::debug() {
+        if self.compression.name(plain) != before && crate::output::debug() {
             crate::output::emit_diagnostic(format_args!(
                 "transport compression changed to {}",
-                self.compression.name()
+                self.compression.name(plain)
             ));
         }
         Ok(())

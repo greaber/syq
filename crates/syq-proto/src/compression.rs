@@ -1,12 +1,13 @@
 //! Per-channel transport compression. Selection uses time spent writing wire
 //! bytes, not the content's compression ratio or time spent compressing it.
 //!
-//! On a slow link that alone would find out too late, or never. Most of a small
-//! copy is written before the first byte arrives, and later writes seldom wait
-//! either: a connection has only a few requests on their way, which fit in its
-//! send buffer. What is known early is how long a round trip takes, and links to
-//! distant machines are mostly slower than compression. So a channel to one
-//! starts with a strong codec, and keeps it while little gets through.
+//! That finds out soon enough that a link is slow where large files are sent,
+//! whose frames do not fit in a send buffer. Those of small files do: most of a
+//! small copy is written before the first byte arrives, and later writes seldom
+//! wait either, as a connection has only a few requests on their way. What is
+//! known early is how long a round trip takes, and links to distant machines
+//! are mostly slower than compression. So a channel to one starts with a strong
+//! codec for small frames, and keeps it while little gets through.
 
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -21,6 +22,9 @@ const SAMPLE_TIME: Duration = Duration::from_millis(100);
 /// The shortest round trip that counts as far. Machines in one building or
 /// data center answer sooner, even over SSH.
 const FAR: Duration = Duration::from_millis(2);
+/// The least that a frame of a large file has. The time that writing it takes
+/// shows how fast the channel is.
+const LARGE_FRAME: usize = 1 << 20;
 /// The most that a slow channel gets through in a sample. Sooner than that, it
 /// is not slow.
 const SLOW_SAMPLE_BYTES: usize = 1 << 20;
@@ -177,8 +181,8 @@ impl Compressor {
         &self.distance
     }
 
-    fn mode(&self) -> Mode {
-        if self.distance.is_far() && self.slowness.slow {
+    fn mode(&self, len: usize) -> Mode {
+        if len < LARGE_FRAME && self.distance.is_far() && self.slowness.slow {
             Mode::Zstd3
         } else {
             self.policy.mode
@@ -186,7 +190,7 @@ impl Compressor {
     }
 
     pub fn output_bound(&self, len: usize) -> io::Result<usize> {
-        Self::bound(self.mode(), len)
+        Self::bound(self.mode(len), len)
     }
 
     fn bound(mode: Mode, len: usize) -> io::Result<usize> {
@@ -200,7 +204,7 @@ impl Compressor {
     /// A compressed representation must save at least 1%, including its prefix.
     pub fn encode(&mut self, input: &[u8]) -> io::Result<Option<(u8, usize)>> {
         let start = Instant::now();
-        let encoded = self.encode_as(self.mode(), input);
+        let encoded = self.encode_as(self.mode(input.len()), input);
         self.work = start.elapsed();
         encoded
     }
@@ -271,8 +275,9 @@ impl Compressor {
         self.policy.observe(bytes, elapsed);
     }
 
-    pub fn name(&self) -> &'static str {
-        match self.mode() {
+    /// What frames of this length are compressed with.
+    pub fn name(&self, len: usize) -> &'static str {
+        match self.mode(len) {
             Mode::Lz4 => "lz4",
             Mode::Zstd1 => "zstd level 1",
             Mode::Zstd3 => "zstd level 3",
@@ -430,6 +435,11 @@ mod tests {
         assert_eq!(codecs(), [ZSTD; 2]);
         distance.measured(Duration::from_micros(300));
         assert_eq!(codecs(), [ZSTD; 2]);
+        // Large files are left to what their writes show.
+        let mut channel = Compressor::to(distance);
+        for (len, codec) in [(LARGE_FRAME, LZ4), (LARGE_FRAME - 1, ZSTD)] {
+            assert_eq!(channel.encode(&vec![7; len]).unwrap().unwrap().0, codec);
+        }
 
         let near = Distance::default();
         near.measured(FAR - Duration::from_nanos(1));
