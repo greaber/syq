@@ -2,148 +2,85 @@
 //! These writes can still block; they deliberately do not buffer or drop slow
 //! output. Output that fails to write, as to a closed pipe, is dropped.
 
+use crate::descriptor_copy::fd::stream_ready;
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt::Arguments;
 use std::io::{self, IsTerminal, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 pub(crate) fn terminal_control(ch: char) -> bool {
     ch.is_control()
         || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Output that waits for room, also where a write would fail for lack of it.
-/// An `ssh` makes its output streams such, and with them what syq writes to,
-/// where they are the same pipe, as under `2>&1 |`.
-///
-/// With `ended`, it waits only until that says so and then fails, so that a
-/// cancelled operation ends although nobody reads what it has to say.
+/// Output that waits for room where a write fails for lack of it, instead of
+/// waiting itself. An `ssh` makes its output streams such, and with them what
+/// syq writes to, where they are the same pipe, as under `2>&1 |`.
 pub(crate) struct Waiting<W, E = fn() -> bool> {
     output: W,
-    ended: Option<E>,
+    descriptor: RawFd,
+    /// Whether to wait no more, so that a cancelled operation ends although
+    /// nobody reads. A write that finds no room then fails.
+    ended: E,
 }
 
-/// How long a wait for room lasts before it looks again.
-const LOOK_AGAIN_MS: i32 = 100;
+/// For a process that handles the signals that would end it.
+static STOP_WAITING: AtomicBool = AtomicBool::new(false);
 
-/// What a pipe that has room takes at once.
-const AT_ONCE: usize = if cfg!(target_os = "linux") { 4096 } else { 512 };
-
-/// For a process that handles the signals that would end it: whether to stop
-/// waiting for room on stdout and stderr.
-static ENDED: OnceLock<fn() -> bool> = OnceLock::new();
-
-pub(crate) fn wait_for_room_until(ended: fn() -> bool) {
-    let _ = ENDED.set(ended);
-}
-
-pub(crate) fn stdout() -> Waiting<io::Stdout> {
-    Waiting {
-        output: io::stdout(),
-        ended: ENDED.get().copied(),
-    }
-}
-
-pub(crate) fn stderr() -> Waiting<io::Stderr> {
-    Waiting {
-        output: io::stderr(),
-        ended: ENDED.get().copied(),
-    }
+/// Wait for room no more. A signal handler can call this.
+pub(crate) fn stop_waiting() {
+    STOP_WAITING.store(true, Relaxed);
 }
 
 impl<W> Waiting<W> {
-    pub(crate) fn new(output: W) -> Self {
+    /// `output` writes to `descriptor`.
+    pub(crate) fn new(output: W, descriptor: RawFd) -> Self {
+        Self::until(output, descriptor, || STOP_WAITING.load(Relaxed))
+    }
+}
+
+impl<W, E: Fn() -> bool> Waiting<W, E> {
+    pub(crate) fn until(output: W, descriptor: RawFd, ended: E) -> Self {
         Self {
             output,
-            ended: None,
-        }
-    }
-}
-
-impl Waiting<io::Stdout> {
-    pub(crate) fn lock(&self) -> Waiting<io::StdoutLock<'static>> {
-        Waiting {
-            output: self.output.lock(),
-            ended: self.ended,
-        }
-    }
-}
-
-impl Waiting<io::Stderr> {
-    pub(crate) fn lock(&self) -> Waiting<io::StderrLock<'static>> {
-        Waiting {
-            output: self.output.lock(),
-            ended: self.ended,
-        }
-    }
-}
-
-impl<W: IsTerminal> Waiting<W> {
-    pub(crate) fn is_terminal(&self) -> bool {
-        self.output.is_terminal()
-    }
-}
-
-impl<W: Write + AsFd, E: Fn() -> bool> Waiting<W, E> {
-    pub(crate) fn until(output: W, ended: E) -> Self {
-        Self {
-            output,
-            ended: Some(ended),
+            descriptor,
+            ended,
         }
     }
 
-    /// Write as much as there is room for within `wait_ms`, which can be
-    /// nothing.
-    pub(crate) fn write_ready(&mut self, buffer: &[u8], wait_ms: i32) -> io::Result<usize> {
-        if !has_room(self.output.as_fd(), wait_ms)? {
-            return Ok(0);
-        }
-        match self.output.write(&buffer[..buffer.len().min(AT_ONCE)]) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
-            result => result,
-        }
-    }
-
-    fn wait_for_room(&self) -> io::Result<()> {
-        while !has_room(self.output.as_fd(), LOOK_AGAIN_MS)? {
-            if self.ended.as_ref().is_some_and(|ended| ended()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "nobody reads the output",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<W: Write + AsFd, E: Fn() -> bool> Write for Waiting<W, E> {
-    fn write(&mut self, mut buffer: &[u8]) -> io::Result<usize> {
-        if self.ended.is_some() {
-            // On an ordinary pipe, the write itself would wait, and nothing
-            // could end that.
-            self.wait_for_room()?;
-            buffer = &buffer[..buffer.len().min(AT_ONCE)];
-        }
+    fn once_there_is_room<T>(
+        &mut self,
+        mut attempt: impl FnMut(&mut W) -> io::Result<T>,
+    ) -> io::Result<T> {
         loop {
-            match self.output.write(buffer) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait_for_room()?,
-                result => return result,
+            let result = attempt(&mut self.output);
+            let full = matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock);
+            if !full || (self.ended)() {
+                return result;
+            }
+            // Then try again in any case: a pipe can have room for a short
+            // write that this does not report.
+            if stream_ready(self.descriptor, libc::POLLOUT, 100) < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
         }
+    }
+}
+
+impl<W: Write, E: Fn() -> bool> Write for Waiting<W, E> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.once_there_is_room(|output| output.write(buffer))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        loop {
-            match self.output.flush() {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait_for_room()?,
-                result => return result,
-            }
-        }
+        self.once_there_is_room(|output| output.flush())
     }
 
     // `write_all` stays the one that calls `write` for each part: that of
@@ -155,25 +92,40 @@ impl<W: Write + AsFd, E: Fn() -> bool> Write for Waiting<W, E> {
     }
 }
 
-/// Whether `output` takes more within `wait_ms`, or has an error to tell. A
-/// signal ends the wait.
-fn has_room(output: BorrowedFd<'_>, wait_ms: i32) -> io::Result<bool> {
-    let ready =
-        crate::descriptor_copy::fd::stream_ready(output.as_raw_fd(), libc::POLLOUT, wait_ms);
-    if ready < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
+/// Stdout or stderr. As in the standard library, all of a `write_all` is under
+/// one lock, so what another thread says meanwhile comes after it.
+pub(crate) struct Stream<L>(fn() -> Waiting<L>);
+
+pub(crate) fn stdout() -> Stream<io::StdoutLock<'static>> {
+    Stream(|| Waiting::new(io::stdout().lock(), libc::STDOUT_FILENO))
+}
+
+pub(crate) fn stderr() -> Stream<io::StderrLock<'static>> {
+    Stream(|| Waiting::new(io::stderr().lock(), libc::STDERR_FILENO))
+}
+
+impl<L> Stream<L> {
+    pub(crate) fn lock(&self) -> Waiting<L> {
+        (self.0)()
     }
-    #[cfg(debug_assertions)]
-    if ready <= 0 {
-        // Tests go on once the process has found no room.
-        if let Some(path) = std::env::var_os("SYQ_TEST_NO_ROOM_FILE") {
-            let _ = std::fs::write(path, []);
-        }
+}
+
+impl<L: Write> Write for Stream<L> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.lock().write(buffer)
     }
-    Ok(ready > 0)
+
+    fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
+        self.lock().write_all(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.lock().flush()
+    }
+
+    fn write_fmt(&mut self, args: Arguments<'_>) -> io::Result<()> {
+        self.lock().write_fmt(args)
+    }
 }
 
 /// One name in a human-readable line. Quote literal backslashes and quotes
@@ -302,7 +254,7 @@ pub(crate) fn emit_human_stdout(args: Arguments<'_>) {
 /// its caller handle failure. The stdout lock is released before returning.
 pub(crate) fn write_stdout(args: Arguments<'_>) -> io::Result<()> {
     // A full pipe must not freeze stderr progress or diagnostics.
-    if !stdout().is_terminal() {
+    if !io::stdout().is_terminal() {
         let mut out = stdout().lock();
         return writeln!(out, "{args}").and_then(|()| out.flush());
     }

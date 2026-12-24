@@ -611,7 +611,7 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
             // Safety: the descriptor is inherited, open, and explicitly handed
             // to syq. The operation owns it until the writer is dropped.
             let file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) };
-            Box::new(crate::output::Waiting::new(file))
+            Box::new(crate::output::Waiting::new(file, fd))
         }
         Some(ResultsTarget::File(results)) => {
             let path = std::path::PathBuf::from(OsStr::from_bytes(results).to_os_string());

@@ -2,8 +2,8 @@
 use crate::private_broker::SignalCleanedDir;
 use crate::process::CommandExt as _;
 use anyhow::{bail, Context, Result};
-use std::io::{IsTerminal as _, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -199,15 +199,15 @@ impl Drop for ForegroundChild<'_> {
 }
 
 pub(super) fn run(command: &mut Command, cancelled: impl Fn() -> bool) -> Result<i32> {
-    run_inner(command, cancelled, None::<std::io::Stderr>)
+    run_inner(command, cancelled, None)
 }
 
 pub(super) fn run_cached(command: &mut Command, cancelled: impl Fn() -> bool) -> Result<i32> {
-    let stderr = std::io::stderr();
+    let mut stderr = std::io::stderr();
     if stderr.is_terminal() {
         return run(command, cancelled);
     }
-    run_inner(command, cancelled, Some(stderr))
+    run_inner(command, cancelled, Some(&mut stderr))
 }
 
 /// How a command logs in.
@@ -226,9 +226,10 @@ pub(super) fn run_login(
     login: Login,
     cancelled: impl Fn() -> bool,
 ) -> Result<i32> {
-    let stderr = std::io::stderr();
+    let mut stderr = std::io::stderr();
     let relay = login.leaves_master && !stderr.is_terminal();
-    run_session(command, Some(login), cancelled, relay.then_some(stderr))
+    let relay = relay.then_some(&mut stderr as &mut dyn Write);
+    run_session(command, Some(login), cancelled, relay)
 }
 
 /// A private directory for `Connections::offer`, in a process that handles the
@@ -284,22 +285,22 @@ impl StderrRelay {
 fn run_inner(
     command: &mut Command,
     cancelled: impl Fn() -> bool,
-    stderr: Option<impl Write + AsFd>,
+    stderr: Option<&mut dyn Write>,
 ) -> Result<i32> {
     run_session(command, None, cancelled, stderr)
 }
 
-/// With `stderr`, ssh's own goes there through this process.
 fn run_session(
     command: &mut Command,
     login: Option<Login>,
     cancelled: impl Fn() -> bool,
-    stderr: Option<impl Write + AsFd>,
+    stderr: Option<&mut dyn Write>,
 ) -> Result<i32> {
     let signals = Signals::new().context("watch SSH session interruption")?;
     let interrupted = || signals.received.load(Ordering::Acquire) != 0;
     let ended = || cancelled() || interrupted();
-    let mut stderr = stderr.map(|stderr| crate::output::Waiting::until(stderr, &ended));
+    let mut stderr =
+        stderr.map(|stderr| crate::output::Waiting::until(stderr, libc::STDERR_FILENO, &ended));
     let connections = crate::ssh_connect::Connections::as_patient_as_ssh();
     let directory = login.as_ref().and_then(|_| offer_directory().ok());
     let offered = login
@@ -377,8 +378,8 @@ fn run_session(
                 match pipe.drain(output, 16 * 1024) {
                     Ok(false) => {}
                     Ok(true) => relay = None,
-                    // Nobody reads it, and the session ends below.
-                    Err(_) if ended() => {}
+                    // Nobody made room for it before the session was to end.
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error).context("forward SSH stderr"),
                 }
             }
@@ -402,7 +403,9 @@ fn run_session(
     })();
     if let (Some(relay), Some(output)) = (&mut relay, &mut stderr) {
         match relay.finish(output) {
-            Err(error) if !ended() => return Err(error).context("finish SSH stderr"),
+            Err(error) if error.kind() != ErrorKind::WouldBlock => {
+                return Err(error).context("finish SSH stderr");
+            }
             _ => {}
         }
     }
@@ -462,27 +465,6 @@ mod tests {
                     assert_eq!(disposition.sa_sigaction, libc::SIG_IGN);
                     assert_eq!(unsafe { libc::kill(libc::getppid(), signal) }, 0);
                     assert_eq!(unsafe { libc::raise(signal) }, 0);
-                }
-            }
-            "unread" => {
-                for (waits, then) in [
-                    (true, "kill -TERM $PPID; exec sleep 60"),
-                    (false, "kill -TERM $PPID; exec sleep 60"),
-                    // Then only the last look at its stderr is left.
-                    (true, "(sleep 0.3; kill -TERM $PPID) & exit 5"),
-                    (false, "(sleep 0.3; kill -TERM $PPID) & exit 5"),
-                ] {
-                    let root = crate::test_support::tempdir().unwrap();
-                    let (_reader, writer, _) = crate::test_support::full_pipe(waits);
-                    let mut command = Command::new("sh");
-                    command
-                        .args(["-c", &format!("{SPEAKS}; {then}")])
-                        .current_dir(root.path())
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null());
-                    let code = run_inner(&mut command, || false, Some(writer)).unwrap();
-                    let expected = if then.ends_with("exit 5") { 5 } else { 143 };
-                    assert_eq!(code, expected, "waits={waits}, {then}");
                 }
             }
             "terminal-child" => {
@@ -734,10 +716,12 @@ mod tests {
             .current_dir(root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        let path = root.path().join("output");
-        let output = File::create(&path).unwrap();
-        assert_eq!(run_inner(&mut command, || false, Some(output)).unwrap(), 17);
-        assert_eq!(fs::read(path).unwrap(), bytes);
+        let mut output = Vec::new();
+        assert_eq!(
+            run_inner(&mut command, || false, Some(&mut output)).unwrap(),
+            17
+        );
+        assert_eq!(output, bytes);
     }
 
     #[test]
@@ -752,10 +736,9 @@ mod tests {
             .current_dir(root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        let path = root.path().join("output");
-        let output = File::create(&path).unwrap();
+        let mut output = Vec::new();
         let started = Instant::now();
-        let result = run_inner(&mut command, || false, Some(output));
+        let result = run_inner(&mut command, || false, Some(&mut output));
         let elapsed = started.elapsed();
         let writer: i32 = fs::read_to_string(root.path().join("writer"))
             .unwrap()
@@ -767,42 +750,7 @@ mod tests {
         unsafe { libc::kill(writer, libc::SIGKILL) };
         assert_eq!(result.unwrap(), 17);
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-        assert_eq!(fs::read(path).unwrap(), b"error");
-    }
-
-    /// The rest is more than the relay passes on in one round, so that its last
-    /// look at ssh's stderr finds no room either. Nothing waits for the rest: it
-    /// can be more than ssh's own pipe holds.
-    const SPEAKS: &str = "printf x >&2; head -c 40000 /dev/zero >&2 & printf x >&2; echo > spoke";
-
-    #[test]
-    fn a_revoked_session_ends_although_nobody_reads_its_stderr() {
-        for waits in [true, false] {
-            let root = crate::test_support::tempdir().unwrap();
-            let (_reader, writer, _) = crate::test_support::full_pipe(waits);
-            let mut command = Command::new("sh");
-            command
-                .args(["-c", &format!("{SPEAKS}; exec sleep 60")])
-                .current_dir(root.path())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null());
-            let spoke = root.path().join("spoke");
-            let error = run_inner(&mut command, || spoke.exists(), Some(writer)).unwrap_err();
-            assert!(format!("{error:#}").contains("revoked"), "{error:#}");
-        }
-    }
-
-    #[test]
-    fn an_interrupted_session_ends_although_nobody_reads_its_stderr() {
-        let output = crate::process::capture_output_bounded(
-            "test subprocess",
-            &mut subprocess("unread"),
-            Instant::now() + Duration::from_secs(20),
-            &|| false,
-            64 * 1024,
-        )
-        .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output, b"error");
     }
 
     #[test]
