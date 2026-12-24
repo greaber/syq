@@ -225,6 +225,10 @@ impl Ahead {
     pub fn round(&self) -> Option<Duration> {
         self.state.lock().unwrap().round
     }
+    /// There may already be a warm connection to this particular service.
+    pub(super) fn connected_before(&self, to: &http::Uri) -> bool {
+        pool_key(to).is_some_and(|key| self.state.lock().unwrap().pools.contains_key(&key))
+    }
     #[cfg(test)]
     pub fn expected(&self) -> usize {
         self.state.lock().unwrap().wanted

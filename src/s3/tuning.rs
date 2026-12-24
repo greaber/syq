@@ -97,6 +97,9 @@ mod peers;
 mod pressure;
 mod relief;
 
+/// The bytes that a new connection usually sends in its first round trip.
+pub(super) const FIRST_TRIP: u64 = 14_600;
+
 /// Requests in flight when a batch starts, unless planning chooses another
 /// start or the user fixed the count.
 pub(super) const INITIAL_REQUESTS: usize = 32;

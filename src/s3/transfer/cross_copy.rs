@@ -551,6 +551,7 @@ impl Engine {
                     .config_override(client::without_sdk_retries())
                     .send()
             });
+            let send = client::object_get(relay.size, send);
             let error = match reading.slot.run(send).await {
                 Ok(output) => {
                     let (chosen, received) = (&self.options.source_version, output.version_id());

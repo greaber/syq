@@ -93,11 +93,17 @@ syq looks up at once. Listing a directory takes at most 32 requests at a time.
 Where syq lists the sources before it copies, a lower count lowers that too.
 Other metadata requests count only for individual objects in copies between
 buckets. When `syq mv` moves objects out of S3, its removal step also keeps to
-the count, both to list the sources and to delete them. Each request in flight
-has an HTTP/1.1 connection of its own, also with services that offer HTTP/2.
-Idle connections don't count. An upload to a distant service opens some while
-it looks at what is there already, up to 256 for small files, so that it can
-then send many at once.
+the count, both to list the sources and to delete them.
+
+Each request counts once, even when several share a connection. With HTTPS
+services that offer HTTP/2, syq can spread many small uploads and downloads
+(up to about 14 KB each) over several connections. As more requests run at
+once, syq can use both more connections and more streams on each one. Large
+transfers keep separate HTTP/1.1 connections.
+
+Idle connections don't count. An upload to a distant service can open
+connections while it looks at what is there already, up to 256 for small
+files, so that it can then send many at once.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that
@@ -141,7 +147,7 @@ wait up to one round trip for one that is already opening.
 More connections may be open than are in use. Such a copy can take
 several hundred megabytes of memory. Use
 `--resource-limits s3-objects=32` to keep fewer files in progress, or
-`--resource-limits s3-requests=100` to limit the connections in use.
+`--resource-limits s3-requests=100` to limit the requests in flight.
 
 One object usually has at most 64 parts in progress. When only one to three
 large objects are being copied, they share up to 256 requests instead, as long
