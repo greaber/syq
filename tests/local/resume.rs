@@ -2663,6 +2663,56 @@ fn clean_partials_selects_only_current_regular_files() {
     run_native_ok(&["clean-partials", &t.s("tree")]);
 }
 
+/// A killed copy to a network filesystem can leave a directory with temporary
+/// files. Pruning keeps it, as it does partial files, and `clean-partials`
+/// removes it unless it holds anything else.
+#[test]
+fn only_clean_partials_removes_directories_of_temporary_files() {
+    let t = Tmp::new();
+    write(&t.path("src/a"), b"a");
+    let (stages, foreign, plain) = (
+        format!("dst/.syq-tmp.{}", "a".repeat(16)),
+        format!("dst/extra/.syq-tmp.{}", "b".repeat(16)),
+        "dst/.syq-tmp.notes",
+    );
+    let partial = format!(".file.syq-tmp.{}", "c".repeat(16));
+    for directory in [&stages, &foreign] {
+        write(&t.path(&format!("{directory}/{partial}")), b"unfinished");
+    }
+    fs::create_dir(t.path(&format!("{foreign}/nested"))).unwrap();
+    write(&t.path(&format!("{plain}/{partial}")), b"unfinished");
+    write(&t.path("dst/extraneous"), b"gone from the source");
+    let out = syq(&["-a", "-v", "--delete", &t.s("src/"), &t.s("dst")]);
+    assert_output_ok(&out);
+    assert!(!t.path("dst/extraneous").exists());
+    let diagnostic = stderr_of(&out);
+    assert!(diagnostic.contains("syq clean-partials"), "{diagnostic}");
+    for directory in [&stages, &foreign] {
+        assert!(t.path(&format!("{directory}/{partial}")).exists());
+    }
+    let clean = |options: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command.arg("clean-partials").args(options);
+        let out = command.arg(t.path("dst")).run().unwrap();
+        assert_output_ok(&out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The three files and one directory.
+    let before = listing(&t.path("dst"));
+    let preview = clean(&["--dry-run"]);
+    assert!(preview.contains("would remove 4 entries"), "{preview}");
+    assert_eq!(listing(&t.path("dst")), before);
+    clean(&[]);
+    assert!(t.path(plain).is_dir());
+    assert!(!t.path(&stages).exists());
+    assert_eq!(listing(&t.path(&foreign)), ["nested"]);
+    assert_eq!(read(&t.path("dst/a")), b"a");
+    // What is left empty goes with the next one.
+    fs::remove_dir(t.path(&format!("{foreign}/nested"))).unwrap();
+    clean(&[]);
+    assert!(!t.path(&foreign).exists() && t.path("dst/extra").is_dir());
+}
+
 /// S3 downloads leave `.syq-s3-HASH.partial` beside the file they resume.
 /// Only regular files with that exact name are removed.
 #[test]

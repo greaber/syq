@@ -62,9 +62,13 @@ use crate::test_support::macos_clone as macos_clone_support;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub mod directory_gate;
 mod operator;
+#[cfg(target_os = "linux")]
+mod private_directory;
 mod publication;
 
 pub use operator::*;
+#[cfg(target_os = "linux")]
+pub use private_directory::PrivateDirectory;
 pub use publication::rename_flag_unsupported;
 
 static NEXT_SWAP_NAME: AtomicU64 = AtomicU64::new(0);
@@ -759,6 +763,7 @@ impl Root {
         #[cfg(debug_assertions)]
         if [
             "SYQ_TEST_FAIL_WRITER_CLOSE",
+            "SYQ_TEST_FAIL_FIRST_CLOSE",
             "SYQ_TEST_CONSERVATIVE_FILESYSTEM",
         ]
         .iter()
@@ -901,6 +906,13 @@ impl Root {
     #[cfg(all(any(test, feature = "test-hooks"), target_os = "linux"))]
     pub fn take_checked_renames_for_test() -> usize {
         publication::CHECKED_RENAMES.replace(0)
+    }
+
+    /// Stand in for a filesystem whose links fail with `error`, on this
+    /// thread.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn fail_links_for_test(error: Option<i32>) {
+        publication::LINK_ERROR.set(error);
     }
 
     /// Stand in for a filesystem with `profile`.
@@ -1055,6 +1067,19 @@ impl Root {
             #[cfg(any(target_os = "linux", test))]
             _turn: self.turn_among(_parents, self.on_network_file_system()),
         })
+    }
+
+    /// Whether new files beneath this root may be staged in a directory of
+    /// their own and linked from there, to spare their directory a change that
+    /// waits a round trip: on network filesystems that have hard links, but
+    /// for those with `TypeFacts::stages_beside`.
+    #[cfg(target_os = "linux")]
+    pub fn stages_apart(&self) -> bool {
+        self.on_network_file_system()
+            && !self.type_facts().stages_beside
+            && self
+                .profile_on(self.identity.dev, &self.directory)
+                .hard_links
     }
 
     /// Limit batches only on the root's own APFS volume. Check a nested

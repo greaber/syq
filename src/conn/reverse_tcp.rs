@@ -51,7 +51,10 @@ impl RemoteSpec {
                 // which answered.
                 result.map(|candidates| ProbedRoutes {
                     candidates,
+                    tested: Default::default(),
                     unanswered_after: None,
+                    tried_udp: None,
+                    slow_udp: false,
                     udp: None,
                 })
             })

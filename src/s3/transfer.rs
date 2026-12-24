@@ -11,6 +11,7 @@ mod pruning;
 mod recall;
 mod selection;
 mod server_copy;
+mod shared_range;
 mod streaming;
 mod subtrees;
 mod upload_hashes;
@@ -521,7 +522,7 @@ enum DownloadCheck {
 }
 
 enum SingleBody {
-    Request(Option<ByteStream>, Option<super::tuning::Permit>),
+    Request(Option<shared_range::Answer>, Option<super::tuning::Permit>),
     Compared(ComparedBody, super::tuning::Permit),
 }
 
@@ -4217,7 +4218,8 @@ impl Engine {
                 return Ok(Outcome::Skipped("copy condition not met"));
             }
         }
-        let mut initial = initial.map(|output| output.body);
+        let answer = |answer| shared_range::Answer::new(answer, &self.client);
+        let mut initial = initial.map(answer);
         let mut metadata = object.metadata_or_plain();
         let source_time = (metadata.mtime, metadata.nsec);
         let explicit = job.metadata().unwrap_or_default();
@@ -4301,6 +4303,7 @@ impl Engine {
             if object.size > 1024 * 1024 {
                 bail!("S3 symlink target is too large");
             }
+            let initial = initial.map(|answer| answer.body);
             let bytes = self.get_small(&object, initial, initial_slot).await?;
             if let Some(hash) = metadata
                 .hash
@@ -4577,6 +4580,7 @@ impl Engine {
         // earlier run's progress for the next.
         let (mut record, file) =
             self.new_download_state(root, &job.path, &object, part_size, &state, donor.is_none())?;
+        let file = Arc::new(file);
         let mut seeded = std::collections::BTreeSet::new();
         // The earlier partial's bytes go only into a partial no one else
         // can read them in, as they could not there (`fsops::SeedAccess`);
@@ -4610,7 +4614,7 @@ impl Engine {
             record.part_key = old.part_key.or(record.part_key);
             let (parts, checks) = (old.parts.clone(), (old.part_check(), record.part_check()));
             let downloaded = recorded_bytes(&parts, size, part_size);
-            let output = file.try_clone()?;
+            let output = file.clone();
             let copied = tokio::task::spawn_blocking(move || {
                 seed_download_parts(&donor, &output, (size, part_size), &parts, checks, &|| {
                     Ok(())
@@ -4701,7 +4705,6 @@ impl Engine {
             )),
             _ => error,
         };
-        let file = Arc::new(file);
         let allocation = file.clone();
         let allocated =
             tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))

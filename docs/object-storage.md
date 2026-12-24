@@ -130,13 +130,22 @@ that the service can't store or read doesn't stop the others by itself, however
 many parts it has.
 
 A few requests can be much slower than the others, for example on a crowded
-network. If the copy would end up waiting for one, syq sends it again. A
-download goes on from about where it was. An upload starts its part over, or
-its file if that takes only one request. At the end of a copy, the slow attempt
-carries on as well, and whichever is first to send everything counts. So a copy
-can send up to an eighth more data. The service counts each as another request,
-which some charge for, but it isn't one of the retries. This doesn't happen
-with `--s3-retries 0`, a bandwidth limit or a fixed
+network. At the end of a download, connections that have nothing left to do
+fetch part of what the slowest requests still lack. Before that, syq only
+replaces a request that takes several times as long as usual and would hold the
+copy up. This usually adds a few dozen requests to a large copy, and up to a few
+hundred if many run at once. A few percent of the data can come twice. Over a
+very uneven connection, the number of requests can nearly double. If you limit a
+copy to a few objects at a time, syq can add requests at the end of each of
+them.
+
+If an upload would end up waiting for a slow request, syq sends it again. That
+starts its part over, or its file if that takes only one request. At the end of
+the upload, the slow attempt carries on as well, and whichever is first to send
+everything counts. So an upload can send up to an eighth more data.
+
+Some services charge for these requests, but none of them is one of the retries.
+There are none with `--s3-retries 0`, a bandwidth limit or a fixed
 [request count](tuning.md#s3-copies).
 
 When a service refuses requests because there are too many (HTTP 429 or 503),

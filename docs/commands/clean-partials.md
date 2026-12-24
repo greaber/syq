@@ -30,6 +30,12 @@ any file of yours with such a name. It does not follow symlinks, and it leaves
 alone the `.syq-stream-*` files that descriptor copies of older versions
 left.
 
+A copy that is killed while it adds files to a directory on NFS or a FUSE
+mount can also leave hidden directories named `.syq-tmp.RANDOM` there, and so
+can an interrupted one if the mount is slow. The command removes them with
+the temporary files in them, unless they hold anything else. That includes an
+empty directory of yours with such a name.
+
 Neither this command nor pruning removes `.syq-swap-...` recovery entries.
 Each holds either a file that a copy moved aside while replacing it (after an
 interruption, or when another program wrote the same name at the same time) or

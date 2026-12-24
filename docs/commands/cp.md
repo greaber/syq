@@ -115,7 +115,7 @@ syq cp [OPTIONS] SOURCE... [--into DIR | --as PATH]
 | `--no-bootstrap` | Run the syq found in the remote $PATH instead of syq's automatically installed copy |
 | `--no-tcp-encryption` | Send TCP data without encryption or authentication; use only on trusted networks |
 | `--no-tcp` | Send file data through SSH rather than separate TCP or UDP data connections |
-| `--no-udp` | Send file data over TCP even on long routes where UDP gets through |
+| `--no-udp` | Send file data over TCP or SSH even on long routes where UDP gets through |
 | `--tcp-ports <LO-HI>` | Port range that remote machines listen on for TCP and UDP data connections<br><br>[default: 47600-47699] |
 | `--tcp-congestion <ALGO>` | Use this congestion-control algorithm for TCP data sockets (Linux only) |
 | `--detach` | Return as soon as the copy starts on the server that runs it |
@@ -220,6 +220,15 @@ shared storage, or an overlay or similar stacked mount, nor one where a single
 file, or a source directory the copy ignores, is mounted. Pruning never removes
 ignored paths, partial files, or
 [recovery entries](clean-partials.md#which-files-are-removed).
+
+If you press Ctrl-C while syq prunes on a server, or the connection breaks, up
+to 16,000 more of the planned deletions can still happen. Syq sends them ahead
+so that a distant server doesn't have to wait for each batch. It's usually
+fewer, because the server starts no further batch once it notices that the
+connection is closed. In a copy between two servers it can be more, since the
+server that runs the copy goes on until it notices that you're gone. The output
+and the results may not list all of these deletions. Run the copy again to
+finish pruning.
 
 ## Filename and type conflicts
 

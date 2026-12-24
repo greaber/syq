@@ -147,6 +147,7 @@ mod integration_tests {
                 failed: false,
                 failure: None,
                 next: Default::default(),
+                tested: Default::default(),
                 udp: None,
             }))),
             diagnostics: Default::default(),

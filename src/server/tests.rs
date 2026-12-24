@@ -370,6 +370,218 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
     assert!(!target.exists(), "revoked writes must not publish the file");
 }
 
+/// The coordinator's end of one connection to a restricted receiver.
+struct RestrictedPeer {
+    reader: FrameReader<TcpStream>,
+    writer: FrameWriter<TcpStream>,
+    /// The receiver's signed results, which come ahead of its replies.
+    results: Vec<Vec<u8>>,
+}
+
+impl RestrictedPeer {
+    /// Connect as the copy's control, as over SSH, or as one of its workers.
+    fn connect(authority: &Arc<crate::restricted::RestrictedAuthority>, control: bool) -> Self {
+        let (socket, served) = tcp_test_pair();
+        let authority = authority.clone();
+        std::thread::spawn(move || {
+            serve(
+                served.try_clone().unwrap(),
+                served.try_clone().unwrap(),
+                ServeSession {
+                    data_socket: (!control).then(|| served.into()),
+                    over_ssh: control,
+                    checker: Some(Checker::Destination(authority)),
+                    ..ServeSession::new(DescriptorSessionSlot::default())
+                },
+            )
+        });
+        let mut peer = Self {
+            reader: FrameReader::new(socket.try_clone().unwrap()),
+            writer: FrameWriter::new(socket, true),
+            results: Vec::new(),
+        };
+        let mut hello = tcp_test_hello(b"");
+        if let (true, Request::Hello { role, .. }) = (control, &mut hello) {
+            *role = ConnectionRole::Control;
+        }
+        assert!(matches!(peer.ask(hello), Response::HelloOk { .. }));
+        peer
+    }
+
+    fn ask(&mut self, request: Request) -> Response {
+        self.writer.write_msg(&request).unwrap();
+        loop {
+            match self.reader.read_msg().unwrap() {
+                Response::DestinationResults(frame) => self.results.push(frame),
+                reply => return reply,
+            }
+        }
+    }
+}
+
+fn small_put(path: &Path, data: &[u8]) -> Request {
+    Request::PutSmallBatch(vec![SmallPut {
+        path: path.as_os_str().as_bytes().to_vec(),
+        copy_id: [1; 16],
+        data: data.to_vec(),
+        hash: fsops::content_digest(data),
+        meta: Meta {
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1_600_000_000,
+            mtime_nsec: 0,
+            inode_metadata: None,
+        },
+        flags: flags::RECEIVER_MODE | flags::TIMES,
+        inplace: false,
+        condition: TargetCondition::Any,
+        replaces: false,
+        scanned: crate::proto::ScannedDestination::Unknown,
+        clone_of: None,
+        expected_hash: None,
+    }])
+}
+
+/// A small copy between two servers sends its files over the connection that
+/// planned it. A restricted receiver holds them there to all that it holds a
+/// data connection to, and reports the same of them.
+#[test]
+fn a_restricted_control_connection_is_held_to_what_a_worker_is() {
+    let run = |control: bool| {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("beside"), b"kept").unwrap();
+        // Ten bytes in two files.
+        let (authority, mut reader) =
+            crate::restricted::tests::recorded_test_authority(&root, 10, 2);
+        let authority = Arc::new(authority);
+        let mut peer = RestrictedPeer::connect(&authority, control);
+        let mut answers = Vec::new();
+        let mut put =
+            |peer: &mut RestrictedPeer, name: &str, data: &[u8], refusal: Option<&str>| {
+                let answer = peer.ask(small_put(&root.join(name), data));
+                match (&answer, refusal) {
+                    (Response::Applied(files), None) => {
+                        assert!(matches!(files[..], [Ok(_)]), "{name}: {files:?}")
+                    }
+                    (Response::Err(error), Some(refusal)) => {
+                        assert!(error.contains(refusal), "{name}: {error}")
+                    }
+                    _ => panic!("control={control} {name}: {answer:?}"),
+                }
+                let shown = format!("{answer:?}");
+                answers.push(shown.replace(root.to_str().unwrap(), "ROOT"));
+            };
+        // Outside the destination, or under a name like it.
+        put(&mut peer, "beside", b"x", Some("outside"));
+        put(&mut peer, "target2", b"x", Some("outside"));
+        put(
+            &mut peer,
+            "target/../beside",
+            b"x",
+            Some("noncanonical path"),
+        );
+        // Too large, then too large for what is left, then one file too many.
+        put(&mut peer, "target/large", b"eleven byte", Some("limit"));
+        put(&mut peer, "target/first", b"12345678", None);
+        put(&mut peer, "target/second", b"123", Some("total-byte limit"));
+        put(&mut peer, "target/second", b"12", None);
+        put(&mut peer, "target/third", b"", Some("entry limit"));
+        // Nothing after the copy has ended, or after it is cut off.
+        let sent = std::mem::take(&mut peer.results);
+        let results = crate::restricted::tests::finish_results_after(&authority, &mut reader, sent);
+        put(
+            &mut peer,
+            "target/first",
+            b"",
+            Some("its results have ended"),
+        );
+        authority.close_control();
+        put(&mut peer, "target/first", b"", Some("closed or expired"));
+
+        let read = |name: &str| std::fs::read(root.join(name)).unwrap();
+        assert_eq!(read("beside"), b"kept");
+        assert_eq!(read("target/first"), b"12345678");
+        assert_eq!(read("target/second"), b"12");
+        let mut found: Vec<_> = [&root, &root.join("target")]
+            .into_iter()
+            .flat_map(|directory| std::fs::read_dir(directory).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["beside", "first", "second", "target"]);
+        let totals = &results.totals;
+        assert_eq!(
+            (totals.files_transferred, totals.bytes_transferred),
+            (2, 10)
+        );
+        assert_eq!((totals.failed, totals.refused), (0, 6));
+        (answers, results.changes(), format!("{totals:?}"))
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// The final metadata of a new destination directory goes behind its last
+/// files, for the directory that the copy created: not for another that has
+/// taken its name, and not once a file was refused.
+#[test]
+fn metadata_behind_files_is_for_the_directory_that_the_copy_created() {
+    use std::os::unix::fs::MetadataExt;
+    for (replaced, refused) in [(false, false), (true, false), (false, true)] {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let created = std::fs::metadata(&target).unwrap();
+        let (authority, mut reader) =
+            crate::restricted::tests::recorded_test_authority(&root, 10, 2);
+        let authority = Arc::new(authority);
+        let mut peer = RestrictedPeer::connect(&authority, true);
+        if replaced {
+            std::fs::rename(&target, root.join("moved")).unwrap();
+            std::fs::create_dir(&target).unwrap();
+        }
+        let data: &[u8] = if refused { b"eleven byte" } else { b"new" };
+        let answer = peer.ask(small_put(&target.join("file"), data));
+        assert_eq!(matches!(answer, Response::Err(_)), refused, "{answer:?}");
+        let answer = peer.ask(Request::ApplyAfterFiles {
+            ops: vec![Op::SetMeta {
+                path: target.as_os_str().as_bytes().to_vec(),
+                meta: Meta {
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 1_500_000_000,
+                    mtime_nsec: 0,
+                    inode_metadata: None,
+                },
+                flags: flags::TIMES,
+                condition: TargetCondition::Matches {
+                    dev: created.dev(),
+                    ino: created.ino(),
+                },
+                directory: true,
+            }],
+        });
+        match &answer {
+            Response::NotApplied => assert!(refused),
+            Response::Applied(changes) => {
+                assert!(!refused);
+                assert_eq!(matches!(changes[..], [Err(_)]), replaced, "{changes:?}");
+            }
+            _ => panic!("{answer:?}"),
+        }
+        let set = std::fs::metadata(&target).unwrap().mtime() == 1_500_000_000;
+        assert_eq!(set, !replaced && !refused);
+        let results =
+            crate::restricted::tests::finish_results_after(&authority, &mut reader, peer.results);
+        assert_eq!(results.totals.failed, u64::from(replaced));
+        assert_eq!(results.totals.refused, u64::from(refused));
+    }
+}
+
 /// What a server writes waits while `shut` is locked.
 #[derive(Default)]
 struct Gate {
@@ -2396,6 +2608,308 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
     writer.write_msg(&Request::Shutdown).unwrap();
     drop((writer, reader));
     served.join().unwrap().unwrap();
+}
+
+/// What a receiver answers to one batch of removals.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    /// Which entries it removed.
+    Ran(Vec<bool>),
+    Refused(String),
+    Failed,
+    NotStarted,
+}
+use Answer::{Failed, NotStarted, Ran, Refused};
+
+/// The control connection of an ordinary copy into `tree`, or of one with a
+/// signed grant. The flag says that the receiver has read all it was sent.
+struct TestControl {
+    socket: std::os::unix::net::UnixStream,
+    reader: FrameReader<std::os::unix::net::UnixStream>,
+    writer: FrameWriter<std::os::unix::net::UnixStream>,
+    read_all: Arc<std::sync::atomic::AtomicBool>,
+    server: std::thread::JoinHandle<anyhow::Result<()>>,
+}
+
+impl TestControl {
+    fn new(tree: &Path, authority: Option<Arc<crate::restricted::RestrictedAuthority>>) -> Self {
+        let restricted = authority.is_some();
+        let mut control = Self::connect(authority);
+        if !restricted {
+            let path = tree.as_os_str().as_bytes().to_vec();
+            let selected = control.ask(Request::CheckOperatorDirectory {
+                path: path.clone(),
+                allow_missing: false,
+                symlink_policy: OperatorSymlinkPolicy::Refuse,
+                require_search: false,
+            });
+            let Response::DirectorySelection(Some(root)) = selected else {
+                panic!("{selected:?}");
+            };
+            let anchored = control.ask(Request::AnchorDestination {
+                expected: Some((root.dev, root.ino)),
+                request_prefix: path,
+            });
+            assert!(
+                matches!(anchored, Response::DestinationRegistered(_)),
+                "{anchored:?}"
+            );
+        }
+        control
+    }
+
+    fn connect(authority: Option<Arc<crate::restricted::RestrictedAuthority>>) -> Self {
+        let (socket, served) = std::os::unix::net::UnixStream::pair().unwrap();
+        let read_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = ExitObserved {
+            inner: served.try_clone().unwrap(),
+            dropped: read_all.clone(),
+        };
+        let restricted = authority.is_some();
+        let server = std::thread::spawn(move || {
+            serve(
+                observed,
+                served,
+                ServeSession {
+                    over_ssh: true,
+                    checker: authority.map(Checker::Destination),
+                    ..ServeSession::new(DescriptorSessionSlot::default())
+                },
+            )
+        });
+        let mut control = Self {
+            reader: FrameReader::new(socket.try_clone().unwrap()),
+            writer: FrameWriter::new(socket.try_clone().unwrap(), restricted),
+            socket,
+            read_all,
+            server,
+        };
+        let hello = control.ask(Request::Hello {
+            compress: restricted,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Control,
+        });
+        assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
+        control
+    }
+
+    fn ask(&mut self, request: Request) -> Response {
+        self.writer.write_msg(&request).unwrap();
+        self.reader.read_msg().unwrap()
+    }
+
+    /// Remove these files, in one request. Returns the answer to each batch.
+    fn remove(&mut self, batches: &[&[&Path]]) -> Vec<Answer> {
+        self.writer.write_msg(&removals(batches)).unwrap();
+        batches.iter().map(|_| self.answer()).collect()
+    }
+
+    fn answer(&mut self) -> Answer {
+        match self.reader.read_msg().unwrap() {
+            Response::Applied(results) => Ran(results.iter().map(Result::is_ok).collect()),
+            Response::NotApplied => NotStarted,
+            Response::Err(error) => Refused(error),
+            Response::EndpointError(_) => Failed,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn end(mut self) {
+        self.writer.write_msg(&Request::Shutdown).unwrap();
+        self.server.join().unwrap().unwrap();
+    }
+}
+
+fn removals(batches: &[&[&Path]]) -> Request {
+    let unlink = |path: &&Path| Op::Unlink {
+        path: path.as_os_str().as_bytes().to_vec(),
+    };
+    let batch = |paths: &&[&Path]| paths.iter().map(unlink).collect();
+    Request::Applies(batches.iter().map(batch).collect())
+}
+
+fn files_named<const N: usize>(directory: &Path, names: [&str; N]) -> [PathBuf; N] {
+    names.map(|name| {
+        std::fs::write(directory.join(name), name).unwrap();
+        directory.join(name)
+    })
+}
+
+#[test]
+fn batches_sent_together_end_where_they_would_have_ended_one_by_one() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let [a, b, c, d] = files_named(tree.path(), ["a", "b", "c", "d"]);
+    let directory = tree.path().join("directory");
+    std::fs::create_dir(&directory).unwrap();
+    let mut control = TestControl::new(tree.path(), None);
+    // An entry that fails is one failure. The rest goes on.
+    let answers = control.remove(&[&[&directory, &a], &[&b]]);
+    assert_eq!(answers, [Ran(vec![false, true]), Ran(vec![true])]);
+    // A request that fails as a whole ends the pruning, also what is on its way.
+    let outside = Path::new("/elsewhere");
+    assert_eq!(control.remove(&[&[outside], &[&c]]), [Failed, NotStarted]);
+    assert_eq!(control.remove(&[&[&c], &[&d]]), [NotStarted, NotStarted]);
+    // What comes later is not affected.
+    let paths = vec![c.as_os_str().as_bytes().to_vec()];
+    let looked_up = control.ask(Request::PruneLookup { paths });
+    assert!(matches!(looked_up, Response::Stats(_)), "{looked_up:?}");
+    assert_eq!(control.remove(&[&[&c]]), [Ran(vec![true])]);
+    // Nor does it matter that the last batch fails, and that news about workers
+    // or about the way there comes before the next.
+    for news in [Request::GaveUp(vec![u64::MAX]), Request::IsFar] {
+        let asked = control.ask(Request::PruneLookup { paths: Vec::new() });
+        assert!(matches!(asked, Response::Stats(_)), "{asked:?}");
+        for request in [removals(&[&[outside]]), news, removals(&[&[&d]])] {
+            control.writer.write_msg(&request).unwrap();
+        }
+        assert_eq!([control.answer(), control.answer()], [Failed, NotStarted]);
+    }
+    assert!(directory.exists() && d.exists());
+    control.end();
+}
+
+/// The client waits for one answer to each batch, also while the receiver takes
+/// no such request.
+#[test]
+fn batches_sent_together_are_each_refused() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let [a, b] = files_named(tree.path(), ["a", "b"]);
+    let mut control = TestControl::new(tree.path(), None);
+    let new = tree.path().join("new");
+    let begin = Request::PatchBegin {
+        patch: Box::new(SmallPatch {
+            path: new.as_os_str().as_bytes().to_vec(),
+            copy_id: [7; 16],
+            len: MIN_HASH_BLOCK_BYTES,
+            block: MIN_HASH_BLOCK_BYTES,
+            reuse: vec![None],
+            data: Vec::new(),
+            hash: [0; 32],
+            basis: None,
+            meta: Meta::default(),
+            flags: 0,
+            unchanged_flags: 0,
+            condition: TargetCondition::Any,
+            update_in_place: false,
+            keep_only: false,
+            expected_hash: None,
+            replace: false,
+        }),
+        data_len: MIN_HASH_BLOCK_BYTES,
+        compared_in: crate::proto::NEW_FILE_STREAM,
+    };
+    let begun = control.ask(begin);
+    assert!(matches!(begun, Response::Ok), "{begun:?}");
+    let refused = || Refused(crate::fsops::OPEN_PATCH_STREAM.into());
+    assert_eq!(control.remove(&[&[&a], &[&b]]), [refused(), refused()]);
+    assert!(a.exists() && b.exists());
+    control.ask(Request::PatchEnd { commit: false });
+    assert_eq!(control.remove(&[&[&a]]), [Ran(vec![true])]);
+    control.end();
+}
+
+#[test]
+fn a_restricted_receiver_admits_batches_sent_together_one_by_one() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let target = tree.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let [a, b, c, d, e] = files_named(&target, ["a", "b", "c", "d", "e"]);
+    let authority = crate::restricted::tests::deleting_test_authority(tree.path(), 2);
+    let mut control = TestControl::new(tree.path(), Some(Arc::new(authority)));
+    // Two may be removed. A batch that goes beyond that is refused whole and
+    // not counted, so that a smaller one after it still fits.
+    let answers = control.remove(&[&[&a], &[&b, &c], &[&d], &[&e]]);
+    let refused = || Refused("signed grant deletion limit exceeded".into());
+    assert_eq!(
+        answers,
+        [Ran(vec![true]), refused(), Ran(vec![true]), refused()]
+    );
+    assert_eq!(
+        [a, b, c, d, e].map(|path| path.exists()),
+        [false, true, true, false, true]
+    );
+    control.end();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_receiver_whose_client_left_starts_no_further_batch() {
+    let tree = crate::test_support::tempdir().unwrap();
+    let markers = crate::test_support::tempdir().unwrap();
+    let [ready, go_on] = hold_request("apply", markers.path());
+    let files = files_named(tree.path(), ["a", "b", "c", "d"]);
+    let [a, b, c, d] = &files;
+    let mut control = TestControl::new(tree.path(), None);
+    for request in [removals(&[&[a], &[b]]), removals(&[&[c], &[d]])] {
+        control.writer.write_msg(&request).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let wait_until = |what: &dyn Fn() -> bool| {
+        while !what() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until(&|| ready.exists());
+    control.socket.shutdown(std::net::Shutdown::Write).unwrap();
+    wait_until(&|| control.read_all.load(std::sync::atomic::Ordering::SeqCst));
+    std::fs::write(&go_on, b"").unwrap();
+    control.server.join().unwrap().unwrap();
+    // The one under way ended.
+    assert_eq!(files.map(|path| path.exists()), [false, true, true, true]);
+}
+
+/// A copy to a receiving name is served by a process that handles signals
+/// itself and closes its connections when it can.
+#[cfg(debug_assertions)]
+#[test]
+fn a_service_that_gets_a_signal_starts_no_further_batch() {
+    use crate::process::CommandExt as _;
+    // The signal is for the whole process.
+    const CHILD: &str = "SYQ_TEST_SERVICE_SIGNAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("server::tests::a_service_that_gets_a_signal_starts_no_further_batch")
+                .env(CHILD, signal.to_string())
+                .status_guarded()
+                .unwrap();
+            assert!(status.success(), "signal {signal}: {status}");
+        }
+        return;
+    }
+    let signal = std::env::var(CHILD).unwrap().parse().unwrap();
+    let tree = crate::test_support::tempdir().unwrap();
+    let scope = crate::test_support::short_tempdir().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut service = crate::service::Server::bind(&scope.path().join("s")).unwrap();
+    service.stop_on_signals(&stop).unwrap();
+    let [ready, go_on] = hold_request("apply", scope.path());
+    let target = tree.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let files = files_named(&target, ["a", "b"]);
+    let [a, b] = &files;
+    let authority = crate::restricted::tests::deleting_test_authority(tree.path(), 10);
+    let mut control = TestControl::new(tree.path(), Some(Arc::new(authority)));
+    control.writer.write_msg(&removals(&[&[a], &[b]])).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let wait_until = |what: &dyn Fn() -> bool| {
+        while !what() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until(&|| ready.exists());
+    assert_eq!(unsafe { libc::raise(signal) }, 0);
+    assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+    std::fs::write(&go_on, b"").unwrap();
+    // The one under way is answered. The connection is still open here.
+    assert_eq!(control.answer(), Ran(vec![true]));
+    wait_until(&|| control.server.is_finished() || !b.exists());
+    assert_eq!([a, b].map(|path| path.exists()), [false, true]);
+    control.server.join().unwrap().unwrap();
 }
 
 #[test]

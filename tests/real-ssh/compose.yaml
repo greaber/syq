@@ -33,6 +33,7 @@ services:
       - NET_ADMIN
     environment:
       SYQ_REAL_SSH_BLOCKED_TCP_PORT: "47800"
+      SYQ_REAL_SSH_GUARDED_PORTS: "47810:47819"
       SYQ_REAL_SSH_ROOT_LOGIN: "1"
     volumes:
       - type: bind
@@ -54,6 +55,7 @@ services:
       SYQ_REAL_SSH_SUITE: ${SYQ_REAL_SSH_SUITE:-core}
       SYQ_REAL_SSH_ROOT_SECURITY: ${SYQ_REAL_SSH_ROOT_SECURITY:-1}
       SYQ_REAL_SSH_BLOCKED_TCP_PORT: "47800"
+      SYQ_REAL_SSH_GUARDED_PORTS: "47810:47819"
     volumes:
       - type: bind
         source: ${SYQ_REAL_SSH_STATE:?set SYQ_REAL_SSH_STATE}/id_ed25519

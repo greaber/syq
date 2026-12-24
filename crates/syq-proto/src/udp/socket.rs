@@ -10,6 +10,11 @@ use std::os::fd::AsRawFd;
 /// grants less where its limits are lower. macOS refuses what is above them.
 const SOCKET_BUFFERS: [usize; 5] = [8 << 20, 4 << 20, 2 << 20, 1 << 20, 256 << 10];
 
+/// How far the packet of [`let_in`] gets, in routers. The firewall that protects
+/// a machine is nearer to it than that, and the other end of a long path is
+/// further away.
+const HOPS: u32 = 5;
+
 /// The current time on the clock all of this module's times are from.
 pub(super) fn now() -> Time {
     clock(libc::CLOCK_MONOTONIC)
@@ -116,6 +121,32 @@ pub(super) fn beside(
 ) -> io::Result<UdpSocket> {
     // Elsewhere one socket may have a large enough buffer for everyone.
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Have the firewalls on this side let in what `peer` sends to `socket`. They
+/// let in what answers something that was sent from inside, so send a byte
+/// there. It gets past them, but not much further: at the other end, a router
+/// that has seen nothing of `peer` yet could take it for a stranger's, and give
+/// `peer` another port.
+pub(super) fn let_in(socket: &UdpSocket, peer: &Peer) -> io::Result<()> {
+    let options = socket2::SockRef::from(socket);
+    let v6 = peer.address.is_ipv6();
+    let limit = |hops| {
+        if v6 {
+            options.set_unicast_hops_v6(hops)
+        } else {
+            options.set_ttl_v4(hops)
+        }
+    };
+    let usual = if v6 {
+        options.unicast_hops_v6()?
+    } else {
+        options.ttl_v4()?
+    };
+    limit(HOPS)?;
+    let sent = send_message(socket, Some(peer), &[0], None);
+    limit(usual)?;
+    sent
 }
 
 fn set_option(
@@ -334,6 +365,8 @@ fn send_message(
         // call.
         let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &message, 0) };
         if sent >= 0 {
+            #[cfg(any(test, debug_assertions))]
+            super::firewall::sent(socket, to);
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -411,6 +444,12 @@ impl Receiver {
         socket: &UdpSocket,
         mut packet: impl FnMut(&mut [u8], Arrival),
     ) -> io::Result<bool> {
+        #[cfg(any(test, debug_assertions))]
+        let mut packet = |data: &mut [u8], arrival: Arrival| {
+            if super::firewall::lets_in(socket, arrival.from) {
+                packet(data, arrival);
+            }
+        };
         for _ in 0..4 {
             let (count, more) = self.receive_batch(socket, &mut packet)?;
             if count == 0 || !more {
@@ -451,7 +490,7 @@ impl Receiver {
                 socket.as_raw_fd(),
                 messages.as_mut_ptr(),
                 BATCH as _,
-                libc::MSG_DONTWAIT,
+                libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
             )
         };
