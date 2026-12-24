@@ -1905,6 +1905,28 @@ fn inplace_copy_of_a_shrinking_unaligned_file_still_clones() {
     }
 }
 
+/// OpenZFS can clone old data of what was cut out of a source just before.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_source_on_zfs_is_settled_before_it_is_cloned() {
+    let t = Tmp::new();
+    for update in [false, true] {
+        let new = prng(3 << 20, 79);
+        write(&t.path("src/file"), &new);
+        write(&t.path("dst/file"), &prng(5 << 20, 80));
+        let settled = t.path(if update { "updated" } else { "replaced" });
+        let out = in_place_copy(&t, update)
+            .env("SYQ_TEST_DESTINATION_ZFS", "1")
+            .env("SYQ_TEST_SETTLED_SOURCES", &settled)
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&t.path("dst/file")) == new, "update {update}");
+        let settled = fs::read_to_string(&settled).unwrap();
+        assert!(settled.starts_with("settled\n"), "update {update}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn inplace_small_updates_write_before_cutting_and_keep_old_data_on_failure() {

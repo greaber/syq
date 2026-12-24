@@ -2281,6 +2281,9 @@ impl FsOps {
         let mut destination_offset: libc::off64_t = 0;
         let mut remaining = if cloned { 0 } else { size };
         let mut previous_input = crate::read_ahead::Activity::sample();
+        if remaining > 0 && !userspace_fallback {
+            crate::local_copy::settle(&s);
+        }
         while remaining > 0 && !userspace_fallback {
             // SAFETY: each offset is its own local that outlives the call, so
             // the kernel reads and advances the two through distinct pointers.

@@ -5,6 +5,24 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use syq_rooted::fs_caps::{file_system_of, BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
 
+/// Let ZFS write out what was cut out of `source` shortly before, by a
+/// truncation or as a hole. Before 2.3.10 and 2.4.5, OpenZFS clones those blocks
+/// as they were, so that the copy has old data where `source` has zeros, and it
+/// can free them twice (openzfs/zfs#18853). `copy_file_range` clones there too.
+/// To say where the next hole is, ZFS first writes out changes of the file. That
+/// takes no time if there are none, and a clone waits for other changes anyway.
+/// An overlay and FUSE pass the question on. The server of a network filesystem
+/// is not asked.
+pub(crate) fn settle(source: &File) {
+    if crate::fsops::shares_blocks_safely(source) || crate::fsops::on_network(source) {
+        return;
+    }
+    #[cfg(debug_assertions)]
+    let _ = crate::fsops::record_test_event("SYQ_TEST_SETTLED_SOURCES", format_args!("settled"));
+    // An answer is of no use here, and what cannot answer has no holes.
+    let _ = crate::sparse::seek_extent(source, 0, libc::SEEK_HOLE);
+}
+
 /// Try the exact planned range before scheduling any physical source reads.
 /// Both descriptors have already passed the local copy's identity checks.
 pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
@@ -15,6 +33,7 @@ pub(crate) fn try_clone(source: &File, destination: &File, size: u64) -> bool {
     if std::env::var_os("SYQ_TEST_LOCAL_READ_AHEAD").is_some() {
         return false;
     }
+    settle(source);
     let range = libc::file_clone_range {
         src_fd: source.as_raw_fd().into(),
         src_offset: 0,

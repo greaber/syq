@@ -162,6 +162,11 @@ pub(crate) fn shares_blocks_safely(file: &File) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn on_network(file: &File) -> bool {
+    opened_file_system(file).is_ok_and(|(_, traits)| traits.network)
+}
+
+#[cfg(target_os = "linux")]
 fn is_zfs(file: &File) -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("SYQ_TEST_DESTINATION_ZFS").is_some() {
