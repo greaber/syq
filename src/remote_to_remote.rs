@@ -2242,6 +2242,7 @@ fn run_remote(
         spec
     } else {
         crate::conn::RemoteSpec {
+            file_path: None,
             snapshots: Default::default(),
             local_process: false,
             user: coordinator.user.clone(),

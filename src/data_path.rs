@@ -1,10 +1,13 @@
 //! Payload placement is ordered from source to destination. Login direction,
 //! authorization and the machine doing the planning don't change that order.
 mod circuit;
+mod files;
+pub(crate) mod mux;
 mod pipe;
 use crate::cli::{parse_native_endpoint, Args, NativeEndpoint};
 use anyhow::{bail, ensure, Context, Result};
 pub(crate) use circuit::serve;
+pub(crate) use files::Client as FileClient;
 pub(crate) use pipe::Pipe;
 use serde::{Deserialize, Serialize};
 
@@ -203,6 +206,85 @@ impl PathFlags {
 }
 
 impl DataPath {
+    // Number the endpoints 0 and links.len(), with the intermediate
+    // machines in between. A client traverses a source arm in reverse.
+    fn arm(&self, here: usize, source: bool) -> Vec<(Hop, Link)> {
+        if source {
+            (1..here)
+                .rev()
+                .map(|i| (self.via[i - 1].clone(), self.links[i]))
+                .collect()
+        } else {
+            (here..self.via.len())
+                .map(|i| (self.via[i].clone(), self.links[i]))
+                .collect()
+        }
+    }
+
+    fn here(&self) -> Option<usize> {
+        self.via
+            .iter()
+            .position(|hop| *hop == Hop::Here)
+            .map(|i| i + 1)
+    }
+
+    fn files(&self, args: &mut Args) -> Result<()> {
+        crate::auth_from::apply_copy(args)?;
+        ensure!(
+            !matches!(args.auth_from, crate::cli::AuthFrom::Provider(_))
+                && args.receiver.restricted_grant.is_none()
+                && args.receiver.source_directive.is_none(),
+            "a restricted receiver must approve the data path before it can carry files"
+        );
+        let endpoint = |loc: &crate::cli::Location| {
+            loc.host.as_ref().map(|host| NativeEndpoint {
+                host: host.clone(),
+                user: loc.user.clone(),
+                port: loc.port,
+            })
+        };
+        let (source, destination) = if let Some(plan) = &args.streams.plan {
+            let server = plan.location.as_ref().and_then(endpoint);
+            if plan.source.is_some() {
+                (None, server)
+            } else {
+                (server, None)
+            }
+        } else {
+            (
+                args.native.locations.first().and_then(endpoint),
+                args.native.locations.last().and_then(endpoint),
+            )
+        };
+        let here = match (&source, &destination) {
+            (Some(source), Some(destination)) => {
+                ensure!(
+                    source != destination,
+                    "a data path requires distinct filesystem endpoints"
+                );
+                self.here().context("missing remote filesystem data path")?
+            }
+            (Some(_), None) => self.links.len(),
+            (None, Some(_)) => 0,
+            (None, None) => bail!("a filesystem data path needs an SSH endpoint"),
+        };
+        let mut clients = Vec::new();
+        for (host, source) in [(source, true), (destination, false)] {
+            let Some(host) = host else { continue };
+            let mut arm = self.arm(here, source);
+            let edge = if source { 0 } else { self.via.len() };
+            arm.push((Hop::Server(host.clone()), self.links[edge]));
+            let pipe = circuit::connect(args, &arm, circuit::Service::Files)?;
+            clients.push((host, FileClient::start(pipe)?));
+        }
+        args.route.file_paths = clients;
+        // Never open a second connection directly from one end to the
+        // other, even for a short copy piggybacked on the control.
+        args.no_tcp = true;
+        args.no_udp = true;
+        Ok(())
+    }
+
     fn check_storage_link(&self, index: usize) -> Result<()> {
         ensure!(self.links[index].transport == Transport::Auto,
             "object storage links use the provider's HTTP(S) endpoint, set transport on a link between syq machines");
@@ -211,11 +293,11 @@ impl DataPath {
 }
 
 pub(crate) fn prepare(args: &mut Args) -> Result<()> {
-    let Some(path) = &args.route.path else {
+    let Some(path) = args.route.path.clone() else {
         return Ok(());
     };
     let Some(storage) = args.storage.options.as_ref() else {
-        bail!("no filesystem data path established")
+        return path.files(args);
     };
     ensure!(
         !args

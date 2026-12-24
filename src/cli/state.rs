@@ -166,6 +166,7 @@ pub(crate) struct RunOutput {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CopyRoute {
     pub(crate) path: Option<crate::data_path::DataPath>,
+    pub(crate) file_paths: Vec<(super::NativeEndpoint, crate::data_path::FileClient)>,
     /// Native coordinator placement.
     pub(crate) coordinate_at: CoordinateAt,
     /// Native local-relay selection derived from `--coordinate-at local`.

@@ -73,6 +73,7 @@ enum Role {
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Service {
+    Files,
     Storage { bwlimit: u64 },
 }
 
@@ -283,6 +284,7 @@ pub(crate) fn serve() -> Result<()> {
             pipe.check()?;
             pipe.hello()?;
             match service {
+                Service::Files => super::files::serve(pipe),
                 Service::Storage { bwlimit } => crate::s3::serve_path(pipe.paced(bwlimit)),
             }
         }

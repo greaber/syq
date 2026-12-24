@@ -1304,6 +1304,28 @@ struct Sharing {
 }
 
 pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
+    if let Some(host) = loc
+        .host
+        .as_ref()
+        .filter(|_| !args.route.file_paths.is_empty())
+    {
+        let (_, client) = args
+            .route
+            .file_paths
+            .iter()
+            .find(|(peer, _)| &peer.host == host && peer.port == loc.port && peer.user == loc.user)
+            .context("no data path for this filesystem endpoint")?;
+        return Ok(Endpoint::Remote(RemoteSpec {
+            file_path: Some(client.clone()),
+            quiet: args.quiet,
+            read_ahead: args
+                .transfer
+                .tuning_options
+                .unwrap_or_default()
+                .pipeline_depth(),
+            ..RemoteSpec::new(loc.user.clone(), host.clone(), loc.port, vec!["ssh".into()])
+        }));
+    }
     if let Some(spec) = crate::destination::account_copy::operation(loc, args)? {
         return Ok(Endpoint::Remote(spec));
     }

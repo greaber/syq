@@ -3,7 +3,7 @@
 //! HTTP/2 between the two syq processes supplies independent streams,
 //! cancellation, framing, and connection and per-stream flow control.
 use super::transport;
-use crate::data_path::Pipe;
+use crate::data_path::{mux, Pipe};
 use anyhow::{Context, Result};
 use aws_smithy_runtime_api::client::{
     http::{
@@ -18,19 +18,10 @@ use h2::{client::SendRequest, RecvStream, SendStream};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::{
-    future::poll_fn,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{ready, Context as TaskContext, Poll},
 };
-
-// The helper's active HTTP connections are capped separately. Queued
-// requests can fill a long pipe even for objects a few KiB across.
-const CONNECTION_WINDOW: u32 = 64 << 20;
-const STREAM_WINDOW: u32 = 8 << 20;
-const STREAMS: u32 = 8192;
-const FRAME: u32 = 128 << 10;
-const HEADERS: u32 = 256 << 10;
 
 pub(crate) struct Gateway {
     pipe: Mutex<Option<Pipe>>,
@@ -58,21 +49,7 @@ impl Gateway {
                     .unwrap()
                     .take()
                     .context("storage data path already closed")?;
-                let (io, lifetime) = pipe.into_async()?;
-                let (send, connection) = h2::client::Builder::new()
-                    .initial_window_size(STREAM_WINDOW)
-                    .initial_connection_window_size(CONNECTION_WINDOW)
-                    .initial_max_send_streams(STREAMS as usize)
-                    .max_frame_size(FRAME)
-                    .max_header_list_size(HEADERS)
-                    .max_send_buffer_size(FRAME as usize)
-                    .enable_push(false)
-                    .handshake(io)
-                    .await?;
-                tokio::spawn(async move {
-                    let _lifetime = lifetime;
-                    let _ = connection.await;
-                });
+                let send = mux::client(pipe).await?;
                 Ok::<_, anyhow::Error>(http_client_fn(move |_, _| {
                     SharedHttpConnector::new(Connector(send.clone()))
                 }))
@@ -161,7 +138,7 @@ impl Body for Incoming {
 async fn send_body(mut body: SdkBody, mut sender: SendStream<Bytes>) -> Result<()> {
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(anyhow::Error::from_boxed)?;
-        let mut data = match frame.into_data() {
+        let data = match frame.into_data() {
             Ok(data) => data,
             Err(frame) => {
                 if let Ok(headers) = frame.into_trailers() {
@@ -171,17 +148,9 @@ async fn send_body(mut body: SdkBody, mut sender: SendStream<Bytes>) -> Result<(
                 continue;
             }
         };
-        while !data.is_empty() {
-            sender.reserve_capacity(data.len().min(FRAME as usize));
-            if sender.capacity() == 0 {
-                poll_fn(|cx| sender.poll_capacity(cx))
-                    .await
-                    .context("storage stream closed")??;
-                continue;
-            }
-            let chunk = data.split_to(data.len().min(sender.capacity()));
-            let end = data.is_empty() && body.is_end_stream();
-            sender.send_data(chunk, end)?;
+        if !data.is_empty() {
+            let end = body.is_end_stream();
+            mux::send(&mut sender, data, end).await?;
             if end {
                 return Ok(());
             }
@@ -193,16 +162,7 @@ async fn send_body(mut body: SdkBody, mut sender: SendStream<Bytes>) -> Result<(
 
 pub(crate) fn serve(pipe: Pipe) -> Result<()> {
     crate::s3::runtime()?.block_on(async {
-        let (io, _lifetime) = pipe.into_async()?;
-        let mut connection = h2::server::Builder::new()
-            .initial_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONNECTION_WINDOW)
-            .max_concurrent_streams(STREAMS)
-            .max_frame_size(FRAME)
-            .max_header_list_size(HEADERS)
-            .max_send_buffer_size(FRAME as usize)
-            .handshake(io)
-            .await?;
+        let (mut connection, _lifetime) = mux::server(pipe).await?;
         let capacity = crate::s3::tuning::small_object_capacity(1).unwrap_or(4);
         let room = Arc::new(tokio::sync::Semaphore::new(capacity));
         let transport = transport::transport(Default::default(), None, false);

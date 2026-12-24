@@ -3122,6 +3122,7 @@ enum SshConnection {
 
 #[derive(Clone, Debug)]
 pub struct RemoteSpec {
+    pub(crate) file_path: Option<crate::data_path::FileClient>,
     pub(crate) snapshots: crate::fsops::snapshots::Options,
     /// Run the receiver helper as a local child. This gives local copies the
     /// same process-local cwd anchoring as an SSH receiver while its workers
@@ -3202,6 +3203,7 @@ impl RemoteSpec {
         rsh: Vec<String>,
     ) -> Self {
         Self {
+            file_path: None,
             snapshots: Default::default(),
             local_process: false,
             user,
@@ -3534,6 +3536,9 @@ impl RemoteSpec {
     /// process reads the reply. Anything short of a usable session is a
     /// reason to connect directly, never an error.
     fn take_pooled_control(&self, compress: bool) -> Option<RemoteConn> {
+        if self.file_path.is_some() {
+            return None;
+        }
         if let PrimedControl::Checked(conn) = &mut *self.primed_control.lock().unwrap() {
             return conn.take().map(|conn| *conn);
         }
@@ -3830,6 +3835,9 @@ impl RemoteSpec {
         classify_ssh_failure: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
+        if let Some(client) = &self.file_path {
+            return self.stream_connection(client.session()?, compress, role);
+        }
         if matches!(role, ConnectionRole::Control) {
             // Automatic authorization may already have opened this exact
             // connection, including for --no-compress. Pool-created sessions
@@ -4022,6 +4030,9 @@ impl RemoteSpec {
     ) -> Result<RemoteConn> {
         if setups.is_some_and(|setups| setups.cancelled()) {
             return Err(SetupCancelled.into());
+        }
+        if let Some(client) = &self.file_path {
+            return self.stream_connection(client.session()?, compress, role);
         }
         let return_stream = if crate::destination::is_named(&self.restricted_grant) {
             let control = matches!(role, ConnectionRole::Control);
