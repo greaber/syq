@@ -1494,7 +1494,7 @@ fn stream_placement_and_source_roots() {
     // One helper case covers ordering across connection setup. The complete
     // placement matrix need not be repeated over the same filesystem code.
     fails(
-        &["pipe", "--to", "fixture", "--as-new", &t.s("target")],
+        &["pipe", "--to", "127.0.0.1", "--as-new", &t.s("target")],
         "existence condition failed",
     );
     succeeds(&["--src-fd", "0", "--as-existing", "target"]);
@@ -1806,7 +1806,7 @@ fn stream_file_metadata_and_newer_selection() {
     };
     for remote in [false, true] {
         let endpoint = if remote {
-            vec!["--to", "fixture"]
+            vec!["--to", "127.0.0.1"]
         } else {
             vec![]
         };
@@ -1869,7 +1869,7 @@ fn stream_file_metadata_and_newer_selection() {
     for source in [
         vec!["--src-fd", "0"],
         vec!["source"],
-        vec!["--from", "fixture", "source"],
+        vec!["--from", "127.0.0.1", "source"],
     ] {
         write(&t.path("output"), b"__old-tail-keep");
         fs::set_permissions(t.path("output"), fs::Permissions::from_mode(0o600)).unwrap();
@@ -2012,8 +2012,8 @@ fn stream_previews_and_results_do_not_consume_payload() {
     for (index, args) in [
         vec!["--src-fd", "0", "--as", "missing/file"],
         vec!["pipe", "--into", "missing/container"],
-        vec!["pipe", "--to", "fixture", "--as-new", "missing/remote"],
-        vec!["--from", "fixture", "payload", "--as-fd", "1"],
+        vec!["pipe", "--to", "127.0.0.1", "--as-new", "missing/remote"],
+        vec!["--from", "127.0.0.1", "payload", "--as-fd", "1"],
     ]
     .into_iter()
     .enumerate()
@@ -2046,7 +2046,7 @@ fn stream_previews_and_results_do_not_consume_payload() {
         vec![
             "pipe",
             "--to",
-            "fixture",
+            "127.0.0.1",
             "--as",
             "payload",
             "--if-exists=keep",
@@ -2055,7 +2055,7 @@ fn stream_previews_and_results_do_not_consume_payload() {
         vec!["--src-fd", "0", "--as-fd", "1", "--if-exists=keep"],
         vec![
             "--from",
-            "fixture",
+            "127.0.0.1",
             "payload",
             "--as-fd",
             "1",
@@ -2126,7 +2126,7 @@ fn stream_previews_and_results_do_not_consume_payload() {
         .unwrap()
         .seek(std::io::SeekFrom::Start(2))
         .unwrap();
-    let uploaded = cp(&["--src-fd", "0", "--to", "fixture", "--as", "suffix"]);
+    let uploaded = cp(&["--src-fd", "0", "--to", "127.0.0.1", "--as", "suffix"]);
     assert!(uploaded.status.success(), "{}", stderr_of(&uploaded));
     assert_eq!(read(&t.path("suffix")), b"tes");
     assert_eq!(input.try_clone().unwrap().stream_position().unwrap(), 5);
