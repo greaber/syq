@@ -1306,10 +1306,8 @@ pub(crate) async fn execute(
         if session.endpoint.is_remote() {
             tokio::task::spawn_blocking(finish).await??;
         } else {
-            controls.publishes_here.store(true, SeqCst);
             finish()?;
         }
-        controls.is_published.store(workers.upload, SeqCst);
         if !workers.upload {
             if let Some(payload) = &callback { payload.transferred(None)?; }
             fd::await_commit(commit).await?;
@@ -1317,6 +1315,7 @@ pub(crate) async fn execute(
         if let Some(output) = metadata_output {
             controls.metadata.apply(&output, prepared.source_meta)?;
         }
+        controls.is_complete.store(true, SeqCst);
         Ok(())
     }.await;
     draining.store(true, Relaxed);

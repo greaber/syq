@@ -144,6 +144,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         (signals, signals::hang_up()?)
     };
     signals::mark_operation_ends_its_login();
+    let is_remote = (plan.location.as_ref()).is_some_and(|location| location.host.is_some());
     // Parts of it can block, for instance while a connection closes. A signal
     // has to get through nevertheless. The copy has a thread that is not one of
     // the runtime's: there, a short copy would start more of its workers.
@@ -162,29 +163,26 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     });
     cancelled.store(true, Relaxed);
     let limit = std::time::Duration::from_millis(200);
+    let ended = ended.or_else(|| {
+        stop.abort();
+        runtime.block_on(async {
+            // Its end removes a partial file here, however long the disk takes.
+            // Only a closed terminal does not wait for that.
+            if !is_remote && !signals::operation_was_hung_up() {
+                tokio::select! {
+                    ended = &mut copy => return Some(ended),
+                    _ = hang_up.recv() => {}
+                }
+            }
+            tokio::time::timeout(limit, copy).await.ok()
+        })
+    });
     let result = match ended {
         // What failed may have noticed the signal first.
         Some(Ok(Ok(result))) if result.is_ok() || !signals::operation_is_cancelled() => result,
         Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        ended => {
-            // Its end removes a partial file here. While this process publishes
-            // the copy, which it can do no more after the signal, that has to
-            // wait for the disk.
-            stop.abort();
-            let publishes = controls.publishes_here.load(SeqCst);
-            let limit = if publishes {
-                std::time::Duration::MAX
-            } else {
-                limit
-            };
-            if ended.is_none() {
-                let _ = runtime.block_on(async { tokio::time::timeout(limit, copy).await });
-            }
-            match controls.is_published.load(SeqCst) {
-                true => Ok(()),
-                false => Err(anyhow::anyhow!("descriptor copy cancelled")),
-            }
-        }
+        _ if controls.is_complete.load(SeqCst) => Ok(()),
+        _ => Err(anyhow::anyhow!("descriptor copy cancelled")),
     };
     // A caller-owned quiet pipe cannot be interrupted by changing its shared
     // flags, so after a signal, workers can still be waiting here. They would
@@ -192,12 +190,12 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     // would remove its private directories. The process ends soon after this.
     std::mem::forget(runtime);
     crate::private_broker::clean_up(std::time::Instant::now() + limit);
+    // What follows can wait for someone to read it. Another signal ends that.
+    drop((signals, hang_up));
     if signals::operation_was_hung_up() {
         // As without a listener.
         let _ = signal_hook::low_level::emulate_default_handler(libc::SIGHUP);
     }
-    // What follows can wait for someone to read it. Another signal ends that.
-    drop((signals, hang_up));
     controls.progress.stop();
     if let Some(ticker) = ticker {
         let _ = ticker.join();

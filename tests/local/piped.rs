@@ -1038,34 +1038,51 @@ fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_stream_that_is_interrupted_before_it_is_published_here_never_is() {
-    let t = Tmp::new();
-    let target = t.path("into/target");
-    write(&target, b"old");
-    let (ready, go) = (t.path("ready"), t.path("continue"));
-    let mut command = command(&t, &["--src-fd", "0", "--as", &t.s("into/target")]);
-    command
-        .env("SYQ_TEST_STREAM_PUBLISH_READY_FILE", &ready)
-        .env("SYQ_TEST_STREAM_PUBLISH_CONTINUE_FILE", &go);
-    // Whatever the test runner ignores.
-    unsafe {
-        command.pre_exec(|| {
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            Ok(())
-        });
+    use std::os::unix::process::ExitStatusExt as _;
+    for closes in [false, true] {
+        let t = Tmp::new();
+        let target = t.path("into/target");
+        write(&target, b"old");
+        let (ready, go) = (t.path("ready"), t.path("continue"));
+        let mut command = command(&t, &["--src-fd", "0", "--as", &t.s("into/target")]);
+        command
+            .env("SYQ_TEST_STREAM_PUBLISH_READY_FILE", &ready)
+            .env("SYQ_TEST_STREAM_PUBLISH_CONTINUE_FILE", &go);
+        // Whatever the test runner ignores.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = command.start().unwrap();
+        child.stdin.take().unwrap().write_all(b"new").unwrap();
+        wait_until("its publication", || ready.exists());
+        let send = |signal| assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        send(libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(500));
+        if closes {
+            // Then its terminal closes, which ends it as it would without this.
+            send(libc::SIGHUP);
+            let mut status = None;
+            wait_until("the end", || {
+                status = child.try_wait().unwrap();
+                status.is_some()
+            });
+            assert_eq!(status.unwrap().signal(), Some(libc::SIGHUP));
+            assert_eq!(read(&target), b"old");
+            continue;
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        write(&go, b"");
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(told, "syq: descriptor copy cancelled\n");
+        assert_eq!(read(&target), b"old");
+        assert_eq!(fs::read_dir(t.path("into")).unwrap().count(), 1);
     }
-    let mut child = command.start().unwrap();
-    child.stdin.take().unwrap().write_all(b"new").unwrap();
-    wait_until("its publication", || ready.exists());
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(child.try_wait().unwrap().is_none());
-    write(&go, b"");
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let told = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(told, "syq: descriptor copy cancelled\n");
-    assert_eq!(read(&target), b"old");
-    assert_eq!(fs::read_dir(t.path("into")).unwrap().count(), 1);
 }
 
 /// If nobody reads its results, a second signal ends syq.

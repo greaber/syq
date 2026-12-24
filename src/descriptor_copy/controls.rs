@@ -53,9 +53,8 @@ pub(crate) struct Controls {
     pub s3_request_limit: Option<usize>,
     pub s3_objects: usize,
     pub progress: Arc<Progress>,
-    /// This process is publishing an upload, or it has been published.
-    pub publishes_here: AtomicBool,
-    pub is_published: AtomicBool,
+    /// The data, and what belongs to it, are where they should be.
+    pub is_complete: AtomicBool,
     pub parent_progress: Option<Arc<Progress>>,
     limit: Option<Arc<crate::bwlimit::BandwidthLimit>>,
     stats: bool,
@@ -136,8 +135,7 @@ impl Controls {
                     .unwrap_or(usize::MAX),
             ),
             progress,
-            publishes_here: AtomicBool::new(false),
-            is_published: AtomicBool::new(false),
+            is_complete: AtomicBool::new(false),
             parent_progress: None,
             limit,
             stats: args.stats,

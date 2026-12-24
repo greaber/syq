@@ -5,13 +5,14 @@
 //! applies the normal termination action when no live operation handles it.
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 static OPERATION_CANCELS: AtomicBool = AtomicBool::new(false);
-/// The first signal that such an operation has received, or 0.
-static OPERATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// Which signals such an operation has received.
+static OPERATION_CANCELLED: AtomicBool = AtomicBool::new(false);
+static OPERATION_HUNG_UP: AtomicBool = AtomicBool::new(false);
 static OPERATION_ENDS_ITS_LOGIN: AtomicBool = AtomicBool::new(false);
 
 /// This process runs an operation that cancels gracefully on SIGINT and
@@ -39,12 +40,12 @@ pub(crate) fn operation_may_leave_its_login() -> bool {
 
 /// Whether such an operation has received one of them.
 pub(crate) fn operation_is_cancelled() -> bool {
-    OPERATION_SIGNAL.load(Ordering::SeqCst) != 0
+    OPERATION_CANCELLED.load(Ordering::SeqCst)
 }
 
-/// Whether the first one was that its terminal closed.
+/// Whether one of them was that its terminal closed.
 pub(crate) fn operation_was_hung_up() -> bool {
-    OPERATION_SIGNAL.load(Ordering::SeqCst) == libc::SIGHUP
+    OPERATION_HUNG_UP.load(Ordering::SeqCst)
 }
 
 /// Whether one of them is about to end this process as if it had no listener.
@@ -193,16 +194,18 @@ impl OperationSignal {
         if inherited_is_ignored(kind.as_raw_value())? {
             Ok(Self(None))
         } else {
-            let listener = signal(kind)?;
-            // The listener can be polled much later, or not any more.
-            let signal = kind.as_raw_value();
+            // The listener can be polled much later, or not any more. This comes
+            // first, so that it is known when the listener wakes.
+            let number = kind.as_raw_value();
             let note = move || {
-                let order = Ordering::SeqCst;
-                let _ = OPERATION_SIGNAL.compare_exchange(0, signal, order, order);
+                if number == libc::SIGHUP {
+                    OPERATION_HUNG_UP.store(true, Ordering::SeqCst);
+                }
+                OPERATION_CANCELLED.store(true, Ordering::SeqCst);
             };
-            // Only an atomic is used in the handler.
-            unsafe { signal_hook::low_level::register(signal, note) }?;
-            Ok(Self(Some(listener)))
+            // Only atomics are used in the handler.
+            unsafe { signal_hook::low_level::register(number, note) }?;
+            Ok(Self(Some(signal(kind)?)))
         }
     }
 
