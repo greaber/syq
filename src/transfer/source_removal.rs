@@ -516,6 +516,14 @@ fn remove(turns: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Resul
             None => Refusal::Io(io::Error::other(format!("{error:#}"))),
         }
     })?;
+    // The size and the time can match an empty copy. This can take a while, so it
+    // comes before the last check.
+    if file.size == 0 && root.may_understate_sizes_on(file.dev) {
+        let opened = root.open_regular_read(&relative);
+        opened
+            .and_then(|opened| crate::fsops::refuse_understated_size(&opened))
+            .map_err(|error| io::Error::other(format!("{error:#}")))?;
+    }
     // Check and remove the entry through the same directory descriptor, so
     // only a rename within that directory can come between them.
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -535,13 +543,6 @@ fn remove(turns: &mut DirectoryBatch, root: &Arc<Root>, file: &Settled) -> Resul
         && (stat.st_mtime, stat.st_mtime_nsec as u32) == file.mtime;
     if !unchanged {
         return Err(Refusal::Changed);
-    }
-    // The size and the time can match an empty copy.
-    if file.size == 0 && root.may_understate_sizes_on(file.dev) {
-        let opened = root.open_regular_read(&relative);
-        opened
-            .and_then(|opened| crate::fsops::refuse_understated_size(&opened))
-            .map_err(|error| io::Error::other(format!("{error:#}")))?;
     }
     crate::sys::retry_zero(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) })?;
     Ok(())

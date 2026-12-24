@@ -9,35 +9,24 @@
 use super::pruning::Candidate;
 use super::*;
 use crate::s3::listing;
+use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 
 /// Two buckets can hold an object of the same contents stored in the same
 /// second, but hardly several.
 const ASKED: usize = 3;
 
-/// What a bucket lists for `key`. None if it is not there, or if this account may
-/// not list it.
-async fn listed(
-    client: &Client,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<(u64, Option<String>, Option<(i64, u32)>)>> {
-    let store = listing::S3 {
-        client: client.clone(),
-        bucket: bucket.into(),
-        divides: false,
-    };
-    let page = match store.first_keys(key).await {
+/// What a request `found`. None if this account may not ask that.
+fn unless_denied<T>(found: Result<T>) -> Result<Option<T>> {
+    match found {
         Err(error)
             if error
                 .downcast_ref::<client::RequestFailure>()
                 .is_some_and(client::RequestFailure::denied) =>
         {
-            return Ok(None);
+            Ok(None)
         }
-        page => page?,
-    };
-    let entry = page.entries.into_iter().find(|entry| entry.key == key);
-    Ok(entry.map(|entry| (entry.size, entry.etag, entry.last_modified)))
+        found => found.map(Some),
+    }
 }
 
 /// Where source keys can be: a prefix, or one key.
@@ -84,14 +73,9 @@ impl Engine {
     }
 
     async fn refuse_one_bucket(&self, keys: impl Iterator<Item = &str>) -> Result<()> {
-        let source = self.options.route.source_bucket();
-        let source = source.unwrap_or(&self.options.bucket);
-        let from = self.source_client();
-        let (to, bucket) = (&self.client, &self.options.bucket);
         let mut same = None;
         for key in keys.take(ASKED) {
-            let both = tokio::try_join!(listed(from, source, key), listed(to, bucket, key))?;
-            if both.0.is_none() || both.0 != both.1 {
+            if !self.both_have(key).await? {
                 return Ok(());
             }
             same = Some(key);
@@ -99,21 +83,56 @@ impl Engine {
         let Some(key) = same else {
             return Ok(());
         };
-        // Replication keeps all of that, and the version. But it says which of the
-        // two objects is the replica.
-        let heads = tokio::try_join!(
-            client::head_output(from, source, key, None),
-            client::head_output(to, bucket, key, None),
-        );
-        if let Ok((Some(from), Some(to))) = heads {
-            if from.version_id() != to.version_id()
-                || from.replication_status() != to.replication_status()
-            {
-                return Ok(());
-            }
-        }
         bail!(
             "the source and the destination seem to be one bucket under two names, since both have the same object {key:?}, and syq would delete the source; nothing was deleted"
         )
+    }
+
+    /// Whether both sides show one object at `key`.
+    async fn both_have(&self, key: &str) -> Result<bool> {
+        let bucket = &self.options.bucket;
+        let there = async {
+            let slot = self.tuning.requests.acquire().await;
+            slot.run(client::head_output(&self.client, bucket, key, None))
+                .await
+        };
+        let heads = tokio::join!(self.source_head(key, false), there);
+        if let (Some(here), Some(there)) = (unless_denied(heads.0)?, unless_denied(heads.1)?) {
+            // Replication keeps all but its status, which says which one is the
+            // replica.
+            let shown = |head: &HeadObjectOutput| {
+                (
+                    head.content_length(),
+                    head.e_tag().map(str::to_owned),
+                    head.last_modified().map(|time| time.secs()),
+                    head.version_id().map(str::to_owned),
+                    head.replication_status().cloned(),
+                )
+            };
+            let here = here.map(|(_, head)| shown(&head));
+            return Ok(here.is_some() && here == there.as_ref().map(shown));
+        }
+        // An account that may not read can still list what it writes. One that
+        // may not do that either has no way to tell, but then it is hardly the
+        // one that reads the source.
+        let source = self.options.route.source_bucket().unwrap_or(bucket);
+        let list =
+            async |client: &Client, bucket: &str, requests: &Arc<crate::s3::tuning::Budget>| {
+                let store = listing::S3 {
+                    client: client.clone(),
+                    bucket: bucket.into(),
+                    divides: false,
+                };
+                let slot = requests.acquire().await;
+                let page = unless_denied(slot.run(store.first_keys(key)).await)?;
+                let mut entries = page.into_iter().flat_map(|page| page.entries);
+                let entry = entries.find(|entry| entry.key == key);
+                anyhow::Ok(entry.map(|entry| (entry.size, entry.etag, entry.last_modified)))
+            };
+        let (here, there) = tokio::try_join!(
+            list(self.source_client(), source, self.source_requests()),
+            list(&self.client, bucket, &self.tuning.requests),
+        )?;
+        Ok(here.is_some() && here == there)
     }
 }

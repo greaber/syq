@@ -291,7 +291,7 @@ impl FileSession {
             let original = file.metadata()?;
             if original.len() == 0
                 && crate::fsops::file_system_of(&file)
-                    .is_ok_and(|file_system| file_system.may_understate_sizes())
+                    .map_or(true, |file_system| file_system.may_understate_sizes())
             {
                 crate::fsops::refuse_understated_size(&file)?;
             }

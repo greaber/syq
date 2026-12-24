@@ -46,6 +46,10 @@ fn keep_other_spellings(
     found: &[Candidate],
     seen: &BTreeSet<Vec<u8>>,
 ) -> Result<()> {
+    let unseen = |path: &&[u8]| !seen.contains(*path);
+    if !plan.claimed_paths().any(|path| unseen(&path)) {
+        return Ok(());
+    }
     let mut alike = crate::transfer::spelling::Alike::new();
     let mut extras: HashMap<u64, Vec<&[u8]>> = HashMap::new();
     for extra in found.iter().filter(|c| !plan.keeps(&c.path)) {
@@ -56,15 +60,20 @@ fn keep_other_spellings(
         return Ok(());
     }
     let mut same = Vec::new();
-    for claim in plan.claimed_paths().filter(|path| !seen.contains(*path)) {
+    for claim in plan.claimed_paths().filter(unseen) {
         if let Some(extras) = extras.get(&alike.path(claim)) {
             if metadata_optional(root, &RelativePath::new(claim)?)?.is_some() {
-                same.extend(extras);
+                let shields = plan.shields(claim);
+                same.extend(extras.iter().map(|path| (*path, shields)));
             }
         }
     }
-    for path in same {
-        plan.claim(path);
+    for (path, shields) in same {
+        // What is beneath a protected name is protected, too.
+        match shields {
+            true => plan.protect(path),
+            false => plan.claim(path),
+        }
     }
     Ok(())
 }
@@ -721,6 +730,8 @@ mod spelling_tests {
         for claim in ["README.md", "Docs/Guide.txt", "Away", "kept"] {
             plan.claim_file(claim.as_bytes());
         }
+        std::fs::create_dir(directory.path().join("Skipped")).unwrap();
+        plan.protect(b"Skipped");
         let walked = [
             "readme.md",
             "docs",
@@ -728,6 +739,8 @@ mod spelling_tests {
             "docs/old",
             "away",
             "kept",
+            "skipped",
+            "skipped/file",
         ];
         let candidate = |path: &&str| Candidate {
             depth: 0,
@@ -741,7 +754,14 @@ mod spelling_tests {
         let seen = walked.iter().map(|path| path.as_bytes().to_vec());
         keep_other_spellings(&mut plan, &root, &found, &seen.collect()).unwrap();
         let kept = walked.iter().filter(|path| plan.keeps(path.as_bytes()));
-        let expected = ["readme.md", "docs", "docs/guide.txt", "kept"];
+        let expected = [
+            "readme.md",
+            "docs",
+            "docs/guide.txt",
+            "kept",
+            "skipped",
+            "skipped/file",
+        ];
         assert_eq!(kept.copied().collect::<Vec<_>>(), expected);
     }
 }
