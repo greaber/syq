@@ -1778,9 +1778,10 @@ impl FsOps {
             // Before anything is hashed, too.
             keep_reusable(&output, unit_start(reusable), true)?;
         }
-        // What is a hole in an old file with holes stays one.
+        // What is a hole in an old file with holes stays one. On macOS that would take
+        // requests that not every filesystem knows.
         let holes = match &input {
-            Some(donor) if !self.fills_holes => {
+            Some(donor) if !self.fills_holes && cfg!(target_os = "linux") => {
                 let donor = donor.metadata()?;
                 donor.blocks().saturating_mul(512) < donor.len()
             }

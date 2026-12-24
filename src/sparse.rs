@@ -36,7 +36,8 @@ pub(crate) enum ExtentScan {
 pub(crate) fn extent_unsupported(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS)
+        // HFS+ answers `F_PUNCHHOLE` with the last.
+        Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::ENOTTY)
     )
 }
 
@@ -476,7 +477,7 @@ impl RangeWriter<'_> {
                     }
                     return Ok(0);
                 }
-                self.mode = HoleWrite::dense(file);
+                self.mode = HoleWrite::WriteZeros;
                 return self.gap(offset, len);
             }
             HoleWrite::Punch => {}
@@ -720,9 +721,8 @@ pub(crate) fn make_hole(file: &File, offset: u64, end: u64) -> io::Result<bool> 
         let punched = try_punch(file, start, stop - start);
         #[cfg(all(target_os = "linux", any(test, debug_assertions)))]
         let punched = match crate::fsops::test_fallocate_errno() {
-            // Tests with no room to reserve still make holes.
-            None | Some(libc::ENOSPC) => punched,
             Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+            None => punched,
         };
         match punched {
             Err(error) if extent_unsupported(&error) => return Ok(false),
@@ -1246,7 +1246,13 @@ mod tests {
     }
     #[test]
     fn extent_unsupported_recognizes_platform_errnos() {
-        for errno in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+        for errno in [
+            libc::EINVAL,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::ENOTTY,
+        ] {
             assert!(
                 extent_unsupported(&io::Error::from_raw_os_error(errno)),
                 "errno {errno}"

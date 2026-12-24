@@ -1160,13 +1160,14 @@ fn a_write_error_at_a_hole_ends_an_update_in_place() {
     let total = 40 << 20;
     let expected = write_sparse_extents(&t.path("src"), total, &[(9 << 20, &prng(9000, 22))]);
     let (from, to) = (t.s("src"), t.s("dst"));
-    for (arguments, asks) in [
-        (
-            &["cp", "--in-place=update", &from, "--as", &to][..],
-            tells_holes(&t.0),
-        ),
+    let cp = ["cp", "--in-place=update", &from, "--as", &to];
+    for (arguments, ranges, asks) in [
+        (&cp[..], false, tells_holes(&t.0)),
+        // As from another machine.
+        (&cp, true, holes_are_relied_on(&t.0)),
         (
             &["rsync", "--inplace", &from, &to],
+            false,
             tells_holes(&t.0) && reserves_room(&t.0),
         ),
     ] {
@@ -1177,6 +1178,7 @@ fn a_write_error_at_a_hole_ends_an_update_in_place() {
                 .arg("--no-progress")
                 // A clone has the holes anyway.
                 .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+                .envs(ranges.then_some(("SYQ_TEST_COPY_LOCAL_EXDEV", "1")))
                 .env("SYQ_TEST_FALLOCATE_ERRNO", errno.to_string())
                 .run()
                 .unwrap();
@@ -1185,7 +1187,10 @@ fn a_write_error_at_a_hole_ends_an_update_in_place() {
                 assert!(stderr_of(&out).contains("Input/output error"), "{out:?}");
             } else {
                 assert_output_ok(&out);
-                assert!(read(&t.path("dst")) == expected, "{arguments:?} {errno}");
+                assert!(
+                    read(&t.path("dst")) == expected,
+                    "{arguments:?} {ranges} {errno}"
+                );
             }
         }
     }

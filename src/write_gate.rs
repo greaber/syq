@@ -880,10 +880,10 @@ mod tests {
         });
         for old_len in [0, 1, offset, 150_000, offset + len, 400_000] {
             for parts in [&extents[..], &extents[..1], &extents[..0]] {
-                for zeros in [false, true] {
-                    // What a filesystem without holes does.
+                for errno in [None, Some(libc::EOPNOTSUPP), Some(libc::ENOSPC)] {
+                    // A filesystem without holes, or without room to make one.
                     #[cfg(target_os = "linux")]
-                    crate::fsops::FALLOCATE_ERRNO.set(zeros.then_some(libc::EOPNOTSUPP));
+                    crate::fsops::FALLOCATE_ERRNO.set(errno);
                     let mut expected = vec![6; old_len];
                     std::fs::write(&path, &expected).unwrap();
                     let writer = CachedFile::new(File::options().write(true).open(&path).unwrap());
@@ -898,7 +898,7 @@ mod tests {
                         expected[start..start + part.data.len()].copy_from_slice(&part.data);
                     }
                     let actual = std::fs::read(&path).unwrap();
-                    assert!(actual == expected, "{old_len} {} {zeros}", parts.len());
+                    assert!(actual == expected, "{old_len} {} {errno:?}", parts.len());
                 }
             }
         }
