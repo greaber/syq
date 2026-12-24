@@ -1903,6 +1903,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 port_lo,
                 port_hi,
                 send_rate,
+                client_port,
             } => {
                 let refused = if !allow_tcp || !is_control || checker.is_some() {
                     Some("UDP data connections are not available on this connection")
@@ -1917,6 +1918,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         &secret,
                         token,
                         (port_lo, port_hi),
+                        client_port,
                         loopback_only,
                         debug,
                         send_rate,
@@ -1924,7 +1926,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     ),
                 };
                 match listening {
-                    Ok(port) => w.write_msg(&Response::UdpListening { port })?,
+                    Ok(port) => {
+                        let client = interfaces::ssh_addresses().map(|(client, _)| client);
+                        w.write_msg(&Response::UdpListening { port, client })?
+                    }
                     Err(e) => w.write_msg(&Response::Err(format!("{e:#}")))?,
                 }
             }

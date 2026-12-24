@@ -2,7 +2,7 @@
 use crate::private_broker::SignalCleanedDir;
 use crate::process::CommandExt as _;
 use anyhow::{bail, Context, Result};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -294,11 +294,13 @@ fn run_session(
     command: &mut Command,
     login: Option<Login>,
     cancelled: impl Fn() -> bool,
-    mut stderr: Option<&mut dyn Write>,
+    stderr: Option<&mut dyn Write>,
 ) -> Result<i32> {
     let signals = Signals::new().context("watch SSH session interruption")?;
     let interrupted = || signals.received.load(Ordering::Acquire) != 0;
     let ended = || cancelled() || interrupted();
+    let mut stderr =
+        stderr.map(|stderr| crate::output::Waiting::until(stderr, libc::STDERR_FILENO, &ended));
     let connections = crate::ssh_connect::Connections::as_patient_as_ssh();
     let directory = login.as_ref().and_then(|_| offer_directory().ok());
     let offered = login
@@ -373,11 +375,12 @@ fn run_session(
         }
         loop {
             if let (Some(pipe), Some(output)) = (&mut relay, &mut stderr) {
-                if pipe
-                    .drain(*output, 16 * 1024)
-                    .context("forward SSH stderr")?
-                {
-                    relay = None;
+                match pipe.drain(output, 16 * 1024) {
+                    Ok(false) => {}
+                    Ok(true) => relay = None,
+                    // Nobody made room for it before the session was to end.
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error).context("forward SSH stderr"),
                 }
             }
             if let Some(status) = child.poll().context("wait for SSH session")? {
@@ -399,7 +402,12 @@ fn run_session(
         }
     })();
     if let (Some(relay), Some(output)) = (&mut relay, &mut stderr) {
-        relay.finish(*output).context("finish SSH stderr")?;
+        match relay.finish(output) {
+            Err(error) if error.kind() != ErrorKind::WouldBlock => {
+                return Err(error).context("finish SSH stderr");
+            }
+            _ => {}
+        }
     }
     result
 }

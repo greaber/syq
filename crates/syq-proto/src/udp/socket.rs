@@ -10,6 +10,11 @@ use std::os::fd::AsRawFd;
 /// grants less where its limits are lower. macOS refuses what is above them.
 const SOCKET_BUFFERS: [usize; 5] = [8 << 20, 4 << 20, 2 << 20, 1 << 20, 256 << 10];
 
+/// How far the packet of [`let_in`] gets, in routers. The firewall that protects
+/// a machine is nearer to it than that, and the other end of a long path is
+/// further away.
+const HOPS: u32 = 5;
+
 /// The current time on the clock all of this module's times are from.
 pub(super) fn now() -> Time {
     clock(libc::CLOCK_MONOTONIC)
@@ -24,6 +29,20 @@ fn clock(id: libc::clockid_t) -> Time {
     let result = unsafe { libc::clock_gettime(id, &mut time) };
     assert_eq!(result, 0, "read a system clock");
     time.tv_sec as Time * super::SECOND + time.tv_nsec as Time
+}
+
+/// The time, and how far the wall clock is ahead of the one it is from.
+///
+/// This thread can lose its processor between the two. The wall clock comes
+/// first, so that a time converted with this can then only be too late, as if a
+/// packet had been held up on its way. If packets seemed to arrive too early, the
+/// sender would take the path to be shorter than it is, and send next to nothing
+/// until it looks again, up to ten seconds later.
+#[cfg(target_os = "linux")]
+fn read_clocks(wall: impl FnOnce() -> Time, now: impl FnOnce() -> Time) -> (Time, Time) {
+    let wall = wall();
+    let now = now();
+    (now, wall.wrapping_sub(now))
 }
 
 fn new_socket(address: SocketAddr) -> io::Result<Socket> {
@@ -102,6 +121,32 @@ pub(super) fn beside(
 ) -> io::Result<UdpSocket> {
     // Elsewhere one socket may have a large enough buffer for everyone.
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Have the firewalls on this side let in what `peer` sends to `socket`. They
+/// let in what answers something that was sent from inside, so send a byte
+/// there. It gets past them, but not much further: at the other end, a router
+/// that has seen nothing of `peer` yet could take it for a stranger's, and give
+/// `peer` another port.
+pub(super) fn let_in(socket: &UdpSocket, peer: &Peer) -> io::Result<()> {
+    let options = socket2::SockRef::from(socket);
+    let v6 = peer.address.is_ipv6();
+    let limit = |hops| {
+        if v6 {
+            options.set_unicast_hops_v6(hops)
+        } else {
+            options.set_ttl_v4(hops)
+        }
+    };
+    let usual = if v6 {
+        options.unicast_hops_v6()?
+    } else {
+        options.ttl_v4()?
+    };
+    limit(HOPS)?;
+    let sent = send_message(socket, Some(peer), &[0], None);
+    limit(usual)?;
+    sent
 }
 
 fn set_option(
@@ -320,6 +365,8 @@ fn send_message(
         // call.
         let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &message, 0) };
         if sent >= 0 {
+            #[cfg(any(test, debug_assertions))]
+            super::firewall::sent(socket, to);
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -397,6 +444,12 @@ impl Receiver {
         socket: &UdpSocket,
         mut packet: impl FnMut(&mut [u8], Arrival),
     ) -> io::Result<bool> {
+        #[cfg(any(test, debug_assertions))]
+        let mut packet = |data: &mut [u8], arrival: Arrival| {
+            if super::firewall::lets_in(socket, arrival.from) {
+                packet(data, arrival);
+            }
+        };
         for _ in 0..4 {
             let (count, more) = self.receive_batch(socket, &mut packet)?;
             if count == 0 || !more {
@@ -437,7 +490,7 @@ impl Receiver {
                 socket.as_raw_fd(),
                 messages.as_mut_ptr(),
                 BATCH as _,
-                libc::MSG_DONTWAIT,
+                libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
             )
         };
@@ -450,9 +503,8 @@ impl Receiver {
             };
         }
         let count = count as usize;
-        let now = now();
         // The kernel stamps packets with the wall clock.
-        let ahead = clock(libc::CLOCK_REALTIME).wrapping_sub(now);
+        let (now, ahead) = read_clocks(|| clock(libc::CLOCK_REALTIME), now);
         for (index, data) in self.data.chunks_exact_mut(DATAGRAM).take(count).enumerate() {
             let length = messages[index].msg_len as usize;
             let details = read_control(&messages[index].msg_hdr);
@@ -660,6 +712,29 @@ pub(super) fn wait(sockets: &mut [libc::pollfd], limit: Time) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_packet_never_seems_to_arrive_before_it_did() {
+        const MILLISECOND: Time = super::super::MILLISECOND;
+        // The wall clock can be ahead of the other one or behind it.
+        for ahead in [1_798_000_000 * super::super::SECOND, 0, Time::MAX - 5] {
+            for lost in [0, 1, 12 * MILLISECOND] {
+                let time = std::cell::Cell::new(100 * MILLISECOND);
+                // Whichever is read first, the thread loses its processor then.
+                let read = |ahead: Time| {
+                    let clock = time.get().wrapping_add(ahead);
+                    time.set(time.get() + lost);
+                    clock
+                };
+                let arrived = 99 * MILLISECOND;
+                let stamp = arrived.wrapping_add(ahead);
+                let (now, ahead) = read_clocks(|| read(ahead), || read(0));
+                let seems = stamp.wrapping_sub(ahead);
+                assert!((arrived..=now).contains(&seems), "{lost}: {seems} by {now}");
+            }
+        }
+    }
 
     fn receive_all(receiver: &mut Receiver, socket: &UdpSocket, bytes: usize) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();

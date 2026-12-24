@@ -3158,14 +3158,14 @@ fn start_results(
     })
 }
 
-struct ReadResults {
+pub(crate) struct ReadResults {
     records: Vec<serde_json::Value>,
-    totals: crate::destination_results::Totals,
+    pub(crate) totals: crate::destination_results::Totals,
 }
 
 impl ReadResults {
     /// Each listed change as (action, destination path, disposition).
-    fn changes(&self) -> Vec<(String, Vec<u8>, String)> {
+    pub(crate) fn changes(&self) -> Vec<(String, Vec<u8>, String)> {
         self.records
             .iter()
             .filter(|record| record["type"] == "operation_result")
@@ -3196,14 +3196,38 @@ impl ReadResults {
     }
 }
 
+/// A signed-grant authority over `root/target` that preserves times and admits
+/// `entries` changes with `maximum_bytes` in all, and the reader of its results,
+/// which it has started, for other modules' tests.
+pub(crate) fn recorded_test_authority(
+    root: &Path,
+    maximum_bytes: u64,
+    entries: u64,
+) -> (RestrictedAuthority, crate::destination_results::Reader) {
+    let (secret, recipient) = results_recipient();
+    let mut authority = time_preserving_test_authority_for(root, maximum_bytes, entries, false);
+    authority.rules.results_recipient = recipient;
+    let reader = start_results(&authority, secret);
+    (authority, reader)
+}
+
 /// End an authority's results and verify everything it sent.
 fn finish_results(
     authority: &RestrictedAuthority,
     reader: &mut crate::destination_results::Reader,
 ) -> ReadResults {
+    finish_results_after(authority, reader, Vec::new())
+}
+
+/// The same, where a connection has already sent the frames `sent`.
+pub(crate) fn finish_results_after(
+    authority: &RestrictedAuthority,
+    reader: &mut crate::destination_results::Reader,
+    sent: Vec<Vec<u8>>,
+) -> ReadResults {
     authority.finish_results().unwrap();
     let mut records = Vec::new();
-    for frame in authority.take_results_frames() {
+    for frame in sent.into_iter().chain(authority.take_results_frames()) {
         reader
             .accept(&frame, |record| {
                 records.push(record);

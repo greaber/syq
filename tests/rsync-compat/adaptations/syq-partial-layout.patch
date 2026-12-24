@@ -1,8 +1,8 @@
 diff --git a/testsuite/partial_test.py b/testsuite/partial_test.py
-index 1c8e953..d0c937c 100644
+index 1c8e953..504e3c3 100644
 --- a/testsuite/partial_test.py
 +++ b/testsuite/partial_test.py
-@@ -1,14 +1,10 @@
+@@ -1,14 +1,11 @@
  #!/usr/bin/env python3
 -"""Coverage of --partial / --partial-dir at depth and across directory
 -boundaries.
@@ -16,13 +16,14 @@ index 1c8e953..d0c937c 100644
 -the resolver restructure rewrites -- so exercise it on a file several levels
 -deep, with the absolute partial-dir kept OUTSIDE the destination tree.
 +SYQ keeps an interrupted transfer in a private
-+`.name.syq-tmp.<random>` sidecar, reused read-only on later runs. The
++`.name.syq-tmp.<random>` sidecar. A later run that completes the file removes
++the sidecar, or reports it if another program could still be writing it. The
 +upstream rsync test's unsupported relative and absolute --partial-dir cases
 +are outside this adapted oracle.
  """
 
  import os
-@@ -35,12 +31,14 @@ def seed_big():
+@@ -35,12 +32,14 @@ def seed_big():
      make_data_file(src / deep, FULL)
 
 
@@ -41,7 +42,7 @@ index 1c8e953..d0c937c 100644
      """Start a deliberately slow transfer, SIGTERM it once the receiver's
      in-progress temp (.f3.XXXXXX) has some data, and wait for `partial_path`
      (where this mode keeps the partial) to materialise.
-@@ -50,90 +48,44 @@ def interrupt_transfer(extra_args, partial_path):
+@@ -50,90 +49,49 @@ def interrupt_transfer(extra_args, partial_path):
      where the polling loop can lag by seconds. We then poll for the partial,
      since rsync moves it into place from its exit_cleanup handler."""
      proc = subprocess.Popen(
@@ -91,11 +92,9 @@ index 1c8e953..d0c937c 100644
 +sidecar = interrupt_transfer(['--partial'])
 +if not sidecar.is_file() or not is_incomplete_partial(sidecar):
 +    test_fail("--partial did not leave an incomplete SYQ sidecar")
-+run_rsync('-a', '--partial', f'{src}/', f'{TODIR}/')
++rerun = run_rsync('-a', '--partial', f'{src}/', f'{TODIR}/', capture_output=True)
  assert_same(TODIR / deep, src / deep, label='--partial resume')
-+if not sidecar.exists():
-+    test_fail("SYQ consumed another invocation's partial during resume")
-
+-
 -# --- 2. relative --partial-dir at depth: deterministic clean pre-seed -------
 -rmtree(src)
 -rmtree(TODIR)
@@ -146,4 +145,12 @@ index 1c8e953..d0c937c 100644
 -              "successful delta resume")
 -
 -print("partial: --partial + relative/absolute --partial-dir verified at depth")
++# SYQ can tell that nobody writes the sidecar only on some platforms and
++# filesystems. It must report exactly what it leaves.
++left = sidecar.exists()
++reported = '1 file had a partial file from an earlier copy' in rerun.stderr
++if left != reported:
++    test_fail(f"the rerun {'left' if left else 'removed'} the sidecar, but "
++              f"{'reported' if reported else 'did not report'} one: {rerun.stderr}")
++
 +print("partial: SYQ sidecar interruption + resume verified at depth")

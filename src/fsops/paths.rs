@@ -207,6 +207,14 @@ pub fn is_partial_name(name: &OsStr) -> bool {
             })
 }
 
+/// Names of the directories in which copies stage new files apart from their
+/// names (`small_batch::apart`): partial names with nothing of a file's name.
+/// Pruning keeps them, and `clean-partials` removes them with the stages that a
+/// killed copy left there.
+pub(crate) fn is_stage_directory_name(name: &OsStr) -> bool {
+    name.len() == PARTIAL_MARKER.len() + 16 && is_partial_name(name)
+}
+
 /// Absolute, normalized form of a path, resolved the way the kernel resolves
 /// it: component by component, symlinks followed as they are met, so `..`
 /// after a symlink pops the link's *target*. Once a component does not exist

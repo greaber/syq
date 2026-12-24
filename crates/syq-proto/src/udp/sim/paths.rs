@@ -12,6 +12,7 @@ use super::*;
 /// sends its next request once the reply to the one before has arrived.
 #[derive(Clone)]
 struct Exchanges {
+    round_trip: Time,
     megabits: f64,
     connections: usize,
     /// How many of the connections make only one.
@@ -39,6 +40,7 @@ struct Exchanged {
 /// How many round trips the slowest connection's exchanges took.
 fn exchanges(count: usize, request: usize, reply: usize, loss: f64, seed: u64) -> f64 {
     let exchanges = Exchanges {
+        round_trip: 150 * MILLISECOND,
         megabits: 500.0,
         connections: 16,
         idle: 0,
@@ -49,16 +51,21 @@ fn exchanges(count: usize, request: usize, reply: usize, loss: f64, seed: u64) -
         seed,
         muted: None,
     };
-    let done = exchanges.run();
-    assert!(done.failures.is_empty());
-    done.time as f64 / Exchanges::ROUND_TRIP as f64
+    exchanges.round_trips()
 }
 
 impl Exchanges {
-    const ROUND_TRIP: Time = 150 * MILLISECOND;
+    /// How many round trips they took, none of them failing.
+    fn round_trips(self) -> f64 {
+        let round_trip = self.round_trip as f64;
+        let done = self.run();
+        assert!(done.failures.is_empty());
+        done.time as f64 / round_trip
+    }
 
     fn run(self) -> Exchanged {
         let Self {
+            round_trip,
             megabits,
             connections,
             idle,
@@ -69,7 +76,6 @@ impl Exchanges {
             seed,
             muted,
         } = self;
-        let round_trip = Self::ROUND_TRIP;
         let mut links = [(); 2].map(|()| Link::new(megabits, round_trip / 2, 30 * MILLISECOND));
         for link in &mut links {
             link.loss = loss;
@@ -141,8 +147,8 @@ impl Exchanges {
             };
             let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
             let slot = match engines[end].receive(now, now, &mut datagram) {
-                Received::Ignored | Received::Probe(_) => continue,
-                Received::Known(slot) | Received::Opened(slot) => slot,
+                Received::Ignored | Received::Probe(_) | Received::LetIn(_) => continue,
+                Received::Known(slot, _) | Received::Opened(slot) => slot,
             };
             slots[end][id] = Some(slot);
             let connection = engines[end].connection(slot);
@@ -182,6 +188,7 @@ fn a_connection_muted_one_way_fails_and_leaves_the_path_to_others() {
     let cases = ways.into_iter().flat_map(|case| [(0, case), (1, case)]);
     for (idle, (by, (megabits, reply, count))) in cases {
         let exchanges = Exchanges {
+            round_trip: 150 * MILLISECOND,
             megabits,
             connections: 2,
             idle,
@@ -493,6 +500,29 @@ fn small_exchanges_hardly_notice_loss() {
     // possible. Waiting for word of every loss would take forty.
     assert!(median(0.0) < 21.5);
     assert!(median(0.05) < 26.0);
+}
+
+/// A server does not know how long the path is until the client first answers.
+#[test]
+fn a_reply_goes_on_as_soon_as_its_start_has_arrived() {
+    for round_trip in [10, 40, 150] {
+        let exchanges = Exchanges {
+            round_trip: round_trip * MILLISECOND,
+            megabits: 1000.0,
+            connections: 8,
+            idle: 0,
+            count: 1,
+            request: 200,
+            // Together more than the first round trip carries.
+            reply: 64 << 10,
+            loss: 0.0,
+            seed: 1,
+            muted: None,
+        };
+        // Two and the time it takes to send the data are the least possible.
+        let round_trips = exchanges.round_trips();
+        assert!(round_trips < 2.6, "{round_trips:.1} of {round_trip} ms");
+    }
 }
 
 #[test]

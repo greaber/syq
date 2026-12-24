@@ -2677,6 +2677,7 @@ fn workers_started_while_planning_small_files_share_the_copys_ssh_login() {
 /// A worker on the shared login that meets a file too large to share it logs
 /// in on its own, and so do later connections. It keeps copying on the shared
 /// login until its own login is ready, then moves the rest of its work there.
+/// It copies alone here: others could leave it none.
 #[cfg(debug_assertions)]
 #[test]
 fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
@@ -2688,16 +2689,39 @@ fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
         write(&t.path(&format!("src/{name}")), name.as_bytes());
     }
     // Exceeds the 4 MiB small-file batch limit; transport-paced remote SSH
-    // transfers it in 1 MiB adaptive ranges, taking ~3 s at 2 MiB/s so the
-    // worker's own login finishes well before the copy ends.
+    // transfers it in 1 MiB adaptive ranges at 2 MiB/s, so the worker still
+    // has some to copy when it notices that its own login is ready.
     let large = prng(6 << 20, 9124);
     write(&t.path("src/large"), &large);
     list.push("large".into());
+    // Until its own login has answered, the receiver holds the large file's
+    // first write, so that some of the file is left.
+    let ssh = t.path("bin/slow-ssh");
+    executable(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+export SYQ_TEST_HOLD_REQUEST=write
+export SYQ_TEST_HOLD_REQUEST_READY_FILE='{held}'
+export SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE='{answered}'
+case " $* " in
+    *" ControlPath=none "*)
+        '{ssh}' "$@" | {{ dd bs=1 count=1 2>/dev/null; : > '{answered}'; exec cat; }}
+        ;;
+    *) exec '{ssh}' "$@" ;;
+esac
+"#,
+            held = t.path("held").display(),
+            answered = t.path("answered").display(),
+            ssh = fake_ssh(&t).display()
+        )
+        .as_bytes(),
+    );
     let (log, events) = copy_with_the_first_worker_held(
         &t,
-        &fake_ssh(&t),
+        &ssh,
         &list,
-        4,
+        2,
         true,
         &["--resource-limits", "bandwidth=2M"],
     );
@@ -2723,6 +2747,7 @@ fn a_worker_on_the_shared_ssh_login_logs_in_separately_for_a_large_file() {
         connected.len() < all,
         "no worker connected again:\n{events}"
     );
+    assert!(!events.contains("leaving "), "a login failed:\n{events}");
 }
 
 /// A worker on the shared login whose own login fails ends its shared

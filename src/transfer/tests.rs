@@ -185,6 +185,7 @@ struct PipelineState {
     fail_observe: bool,
     /// The addresses of the actors telemetry was set up with, in order.
     observed_by: Vec<usize>,
+    replaceable: Option<&'static crate::conn::Replaceable>,
 }
 
 struct PipelineConn(Arc<Mutex<PipelineState>>);
@@ -291,6 +292,10 @@ impl PipelineConn {
 }
 
 impl Conn for PipelineConn {
+    fn replaceable(&self) -> Option<&crate::conn::Replaceable> {
+        self.0.lock().unwrap().replaceable
+    }
+
     fn uses_ssh(&self) -> bool {
         self.0.lock().unwrap().ssh
     }
@@ -409,7 +414,8 @@ impl Conn for PipelineConn {
     fn finish_streaming_writes(&mut self, sent: u64, fence: Result<()>) -> Result<()> {
         fence?;
         for _ in 0..sent {
-            assert!(matches!(self.recv()?, Response::Ok));
+            let reply = crate::conn::ok(self.recv()?, "write")?;
+            assert!(matches!(reply, Response::Ok));
         }
         Ok(())
     }
@@ -724,6 +730,7 @@ fn pipeline_worker(
         cached_clone_staging: false,
         fast_batch_files: 1,
         one_request: false,
+        staged_apart: false,
         answered: std::time::Instant::now(),
         batch_budget: WorkBudget::default(),
         sharing: None,
@@ -737,6 +744,19 @@ fn pipeline_worker(
         leaving_shared_login: false,
         allowance_share: None,
     }
+}
+
+/// The planner waits with more files until no worker holds on to the ones before.
+#[test]
+fn a_worker_that_looks_for_work_again_holds_no_files() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.limit_jobs(1);
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    worker.job_access = sched.access_jobs();
+    assert!(worker.job_access.is_some());
+    worker.pause();
+    assert!(worker.job_access.is_none());
 }
 
 #[test]
@@ -3390,7 +3410,11 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
                 let results = vec![Ok(Applied::Done); puts.len()];
                 match held {
                     Some(held) => {
-                        let turns = crate::proto::DirectoryTurns { waited, held };
+                        let turns = crate::proto::DirectoryTurns {
+                            waited,
+                            held,
+                            apart: false,
+                        };
                         Response::AppliedInTurns(results, turns)
                     }
                     None => Response::Applied(results),
@@ -3411,6 +3435,62 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
             if all { 72 } else { 1 },
             "{waits:?} {works:?} {held:?}"
         );
+    }
+}
+
+#[test]
+fn requests_are_larger_once_a_reply_tells_of_files_that_were_staged_apart() {
+    // A reply can also say nothing of turns.
+    for (replies, larger) in [
+        (vec![Some(false)], false),
+        (vec![Some(true)], true),
+        (vec![Some(true), None], false),
+    ] {
+        let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+        sched.spread_over_directories(64 << 10, true);
+        sched.release_preflighted_work();
+        for i in 0..80 {
+            sched.push_file(pipeline_job(format!("directory/{i}").as_bytes(), 32));
+        }
+        let src = Arc::new(Mutex::new(PipelineState {
+            synchronous: true,
+            auto_small_size: Some(32),
+            ..Default::default()
+        }));
+        let mut told = replies.clone().into_iter();
+        let (request, requests) = std::sync::mpsc::channel();
+        let dst = Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new(move |asked| {
+                let Request::PutSmallBatch(puts) = asked else {
+                    panic!("unexpected request {asked:?}")
+                };
+                request.send(puts.len()).unwrap();
+                let results = vec![Ok(Applied::Done); puts.len()];
+                let Some(apart) = told.next().unwrap_or(None) else {
+                    return Response::Applied(results);
+                };
+                let turns = crate::proto::DirectoryTurns {
+                    waited: std::time::Duration::ZERO,
+                    held: std::time::Duration::from_nanos(1),
+                    apart,
+                };
+                Response::AppliedInTurns(results, turns)
+            })),
+            ..Default::default()
+        }));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.same_host, opts.block) = (true, 4 << 20);
+        (worker.gate, worker.fast_batch_files) = (Gate::new(8), 64);
+        worker.process_item(sched.next()).unwrap();
+        // Three others copy files of the same directory.
+        let _others: Vec<_> = (0..3).map(|_| sched.try_next().unwrap()).collect();
+        for _ in &replies {
+            worker.process_item(sched.next()).unwrap();
+        }
+        let files: Vec<_> = requests.try_iter().collect();
+        assert_eq!(files.len(), replies.len() + 1);
+        assert_eq!(files[replies.len()] == 16, larger, "{replies:?}: {files:?}");
     }
 }
 
@@ -4666,6 +4746,112 @@ fn scattered_ranges_pipeline_and_recover_with_bounded_ownership() {
                 sched.range_done(&h);
             }
         }
+    }
+}
+
+/// Another connection goes on after what the receiver has written. If a write
+/// failed, that is before the failed one, whatever was written after it.
+#[test]
+fn what_an_ended_connection_did_not_write_is_sent_again() {
+    let connection = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
+    connection.can_end(true);
+    connection.end();
+    let apart = (0..4).map(|n| (n * 1024, n * 1024 + 512)).collect();
+    for spans in [vec![(0, 2048)], vec![(0, 1024), (2048, 3072)], apart] {
+        let blocks: Vec<u64> = spans
+            .iter()
+            .flat_map(|&(from, to)| (from..to).step_by(512))
+            .collect();
+        // How many replies come before it is ended, and which report a failure.
+        let cases =
+            (0..4).flat_map(|replies| (0..1u32 << replies).map(move |fail| (replies, fail)));
+        for (replies, fail) in cases {
+            let failed = |block: usize| fail >> block & 1 == 1;
+            let (sched, h, job) = pipeline_ranges(&spans);
+            let (src, dst) = <(Arc<Mutex<PipelineState>>, Arc<Mutex<PipelineState>>)>::default();
+            for (block, &off) in blocks.iter().enumerate() {
+                let data = vec![block as u8; 512];
+                src.lock().unwrap().replies.push_back(Response::Block {
+                    off,
+                    hash: content_digest(&data),
+                    data: data.into(),
+                });
+                let reply = if failed(block) {
+                    Response::Err("injected write error".into())
+                } else {
+                    Response::Ok
+                };
+                dst.lock().unwrap().replies.push_back(reply);
+            }
+            dst.lock().unwrap().fail_receive = Some(replies + 1);
+            dst.lock().unwrap().replaceable = Some(connection);
+            let mut worker = pipeline_worker(&sched, &src, &dst, false);
+            let mut credited = 0;
+            assert!(worker.transfer_range(&h, &mut credited).is_err());
+            assert!(worker.transport_dead() && worker.was_ended());
+            worker.retry_credited_range(&h, 0, credited);
+            let mut again = Vec::new();
+            loop {
+                let Item::Range(range) = sched.next() else {
+                    panic!("lost retry range");
+                };
+                let (from, to) = {
+                    let range = range.lock().unwrap();
+                    (range.pos, range.end)
+                };
+                again.extend((from..to).step_by(512));
+                if sched.range_done(&range) {
+                    break;
+                }
+            }
+            let case = format!("{spans:?}, {replies} replies, failed {fail:b}, again {again:?}");
+            for (block, off) in blocks.iter().enumerate() {
+                let written = block < replies && !failed(block);
+                assert!(written || again.contains(off), "{off} is missing: {case}");
+            }
+            let kept = job.done().load(Relaxed);
+            assert_eq!(kept + 512 * again.len() as u64, 2048, "{case}");
+            assert!(fail > 0 || again.len() == 4 - replies, "{case}");
+        }
+    }
+}
+
+/// A download goes on after what this machine has written, unless one of the writes
+/// failed.
+#[test]
+fn a_download_keeps_what_an_ended_connection_has_brought() {
+    let connection = &*Box::leak(Box::new(crate::conn::Replaceable::new_for_test()));
+    connection.can_end(true);
+    connection.end();
+    for fails in [None, Some(512)] {
+        let (sched, h, job) = pipeline_ranges(&[(0, 8192)]);
+        let state = |fail_receive, replaceable| {
+            Arc::new(Mutex::new(PipelineState {
+                auto_ranges: true,
+                auto_fail_write: fails,
+                fail_receive,
+                replaceable,
+                ..Default::default()
+            }))
+        };
+        // The reply to the request, and four blocks.
+        let (src, dst) = (state(Some(6), Some(connection)), state(None, None));
+        let mut worker = pipeline_worker(&sched, &src, &dst, true);
+        let opts = Arc::get_mut(&mut worker.opts).unwrap();
+        (opts.src_remote, opts.dst_remote) = (true, false);
+        let mut credited = 0;
+        assert!(worker.transfer_range(&h, &mut credited).is_err());
+        assert!(worker.transport_dead() && worker.was_ended());
+        assert_eq!(dst.lock().unwrap().requests.len(), 4);
+        let kept = if fails.is_none() { 2048 } else { 0 };
+        assert_eq!(credited, kept, "{fails:?}");
+        worker.retry_credited_range(&h, 0, credited);
+        assert_eq!(job.done().load(Relaxed), kept);
+        let Item::Range(rest) = sched.next() else {
+            panic!("lost retry range");
+        };
+        let rest = rest.lock().unwrap();
+        assert_eq!((rest.pos, rest.end), (kept, 8192));
     }
 }
 
@@ -8034,7 +8220,9 @@ fn an_aborted_capped_local_stream_does_not_submit_the_claimed_block() {
     opts.same_host = true;
     opts.dst_remote = false;
     worker.bwlimit = Some(Arc::new(BandwidthLimit::new(1024)));
-    worker.transfer_streaming_range(&range, &mut 0).unwrap();
+    worker
+        .transfer_streaming_range(&range, &mut 0, &mut false)
+        .unwrap();
     assert!(sched.is_aborted());
     assert!(dst.lock().unwrap().requests.is_empty());
     assert!(src.lock().unwrap().replies.is_empty());
@@ -8900,6 +9088,37 @@ fn arrived_range_writes_update_progress_before_the_next_source_reply() {
 }
 
 /// Answers each request as it is sent, in order.
+/// The receiver is asked to create a restricted copy's directory and to look
+/// at it at once. A refusal, or a connection that is lost before either reply,
+/// is told as that.
+#[test]
+fn a_new_root_tells_a_refusal_from_a_lost_connection() {
+    let made = || Response::Applied(vec![Ok(crate::proto::Applied::Done)]);
+    let refused = || Response::Err("not in the grant".into());
+    let lost = "connection";
+    for (replies, expected) in [
+        (vec![], lost),
+        (vec![made()], lost),
+        (vec![refused()], "mkdir: not in the grant"),
+        (
+            vec![refused(), Response::Stats(vec![None])],
+            "mkdir: not in the grant",
+        ),
+        (vec![made(), refused()], "stat: not in the grant"),
+        (
+            vec![made(), Response::Stats(vec![None])],
+            "created target shown is not a directory",
+        ),
+    ] {
+        let mut connection = crate::conn::tests::connection_replaying(&replies);
+        let root = (&b"/new"[..], "shown");
+        let error = mkdir_root(&mut connection, root, TargetCondition::Any, 0o777).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(expected), "{replies:?}: {error}");
+        assert!(!error.contains("already taken"), "{replies:?}: {error}");
+    }
+}
+
 struct AnsweringConn<F> {
     answer: F,
     replies: std::collections::VecDeque<Response>,
@@ -13425,6 +13644,8 @@ fn a_copy_to_a_receiving_machine_says_where_its_files_are() {
 fn the_tcp_fallback_notice_says_why_and_how_to_skip_trying() {
     let silent = crate::conn::NoTcpRoute {
         unanswered_after: Some(std::time::Duration::from_millis(250)),
+        tried_udp: false,
+        slow_udp: false,
     };
     assert_eq!(
         no_tcp_route_notice("server", &silent, "--no-tcp", false),
@@ -13432,14 +13653,32 @@ fn the_tcp_fallback_notice_says_why_and_how_to_skip_trying() {
     );
     let refused = crate::conn::NoTcpRoute {
         unanswered_after: None,
+        tried_udp: false,
+        slow_udp: false,
     };
     assert_eq!(
         no_tcp_route_notice("server", &refused, "--syq-no-tcp", false),
-        "server: TCP connections did not get through; sending file data over SSH instead, which can be slower. If TCP never works with this host, --syq-no-tcp skips trying it"
+        "server: TCP connections did not get through; sending file data over SSH instead, which can be slower. If TCP never works with this host, --syq-no-tcp skips trying"
     );
     assert_eq!(
         no_tcp_route_notice("server", &silent, "--no-tcp", true),
         "server: no answer over TCP within 0.25s; a copy would send file data over SSH instead, which can be slower. If TCP never works with this host, --no-tcp skips the wait"
+    );
+    let neither = |unanswered_after| {
+        let route = crate::conn::NoTcpRoute {
+            unanswered_after,
+            tried_udp: true,
+            slow_udp: false,
+        };
+        no_tcp_route_notice("server", &route, "--no-tcp", false)
+    };
+    assert_eq!(
+        neither(silent.unanswered_after),
+        "server: no answer over TCP or UDP within 0.25s; sending file data over SSH instead, which can be slower. If neither ever works with this host, --no-tcp skips the wait"
+    );
+    assert_eq!(
+        neither(None),
+        "server: TCP and UDP did not get through; sending file data over SSH instead, which can be slower. If neither ever works with this host, --no-tcp skips trying"
     );
     // A copy says it once for each host.
     let label = format!("fallback-notice-test-{}", std::process::id());

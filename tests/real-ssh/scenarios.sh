@@ -6,6 +6,7 @@ config=$home/.ssh/config
 known_hosts=$home/.ssh/known_hosts
 private_key=$home/.ssh/id_ed25519
 blocked_tcp_port=${SYQ_REAL_SSH_BLOCKED_TCP_PORT:?missing blocked TCP port}
+guarded_ports=${SYQ_REAL_SSH_GUARDED_PORTS:?missing guarded ports}
 
 cleanup() {
     rc=$?
@@ -1881,6 +1882,169 @@ sys.exit(json.load(sys.stdin)["timings"]["transfer_ms"] < 700)
     exit 1
 fi
 
+printf 'case: a small directory goes to a restricted destination over its control connection\n'
+continue_after_receiving
+# The receiver holds the connection that plans the copy to the whole grant, so
+# neither a data connection nor a data route is needed: to a new directory, to
+# one with a changed file, and where no data port answers. A grant for one
+# change does not take two files there.
+control_source=/tmp/syq-real-ssh/control-copy-source
+control_target=/tmp/syq-real-ssh/control-copy-destination
+control_debug=/tmp/syq-real-ssh-control-copy.debug
+# shellcheck disable=SC2029
+ssh source "rm -rf $control_source && mkdir -p $control_source && cd $control_source && for i in \$(seq 20); do head -c 3000 /dev/urandom >f\$i; done && touch -d '2020-02-02 02:02:02' ."
+# shellcheck disable=SC2029
+ssh destination "rm -rf $control_target $control_target-blocked $control_target-refused"
+for control_case in new changed blocked; do
+    control_files=20
+    control_into=$control_target
+    control_results="/tmp/syq-real-ssh-control-copy-$control_case.ndjson"
+    set --
+    if [ "$control_case" = changed ]; then
+        control_files=1
+        # shellcheck disable=SC2029
+        ssh source "printf changed >$control_source/f7"
+    elif [ "$control_case" = blocked ]; then
+        control_into=$control_target-blocked
+        set -- --tcp-ports "$blocked_tcp_port-$blocked_tcp_port"
+    fi
+    syq cp --no-progress -vv --results "$control_results" "$@" \
+        --from source --srcs-in "$control_source" --to destination --into "$control_into" \
+        >"$control_debug" 2>&1 || { cat "$control_debug" >&2; exit 1; }
+    if ! grep -q 'one worker sends the files on the control connection' "$control_debug" ||
+        ! tail -n 1 "$control_results" | python3 -c '
+import json, sys
+sys.exit(json.load(sys.stdin)["files_transferred"] != int(sys.argv[1]))
+' "$control_files"; then
+        printf '%s: not copied over the control connection:\n' "$control_case" >&2
+        cat "$control_debug" "$control_results" >&2
+        exit 1
+    fi
+    assert_same_tree source "$control_source" destination "$control_into" "control-$control_case"
+done
+# shellcheck disable=SC2029
+test "$(ssh destination "stat -c %Y $control_target-blocked")" = \
+    "$(ssh source "stat -c %Y $control_source")"
+# Nor does it wait for a data route that it does not need. The source holds its
+# probe for one, for up to a minute, until a file appears. A larger copy waits.
+control_hold() {
+    # shellcheck disable=SC2029
+    ssh source 'rm -f /tmp/syq-control-probe /tmp/syq-control-answer'
+    SYQ_TEST_ROUTE_PROBE_READY_FILE=/tmp/syq-control-probe \
+        SYQ_TEST_ROUTE_PROBE_CONTINUE_FILE=/tmp/syq-control-answer \
+        timeout 30 syq cp --no-progress --stats --from source --srcs-in "$1" \
+        --to destination --into "$2" >"$control_debug" 2>&1
+}
+# shellcheck disable=SC2029
+ssh destination "rm -rf $control_target-held $control_target-waits"
+# shellcheck disable=SC2029
+ssh source "rm -rf $control_source-large && mkdir $control_source-large && head -c 1000000 /dev/urandom >$control_source-large/f"
+if ! control_hold "$control_source" "$control_target-held" ||
+    ! grep -q 'connections: none (small files sent on the control connection)' "$control_debug"; then
+    echo 'a small copy waited for a data route:' >&2
+    cat "$control_debug" >&2
+    exit 1
+fi
+assert_same_tree source "$control_source" destination "$control_target-held" control-held
+control_hold "$control_source-large" "$control_target-waits" &
+control_pid=$!
+ssh source 'for i in $(seq 200); do test -e /tmp/syq-control-probe && exit; sleep 0.1; done; exit 1'
+sleep 2
+kill -0 "$control_pid"
+ssh source 'touch /tmp/syq-control-answer'
+wait "$control_pid"
+assert_same_tree source "$control_source-large" destination "$control_target-waits" control-waits
+# The receiver checks expected hashes file by file, so several workers send
+# these files.
+# shellcheck disable=SC2029
+ssh source "cd $control_source && sha256sum f*" | python3 -c '
+import json, sys
+for line in sys.stdin:
+    value, name = line.split()
+    path = {"encoding": "utf-8", "value": name}
+    print(json.dumps({"src": path, "dst": path, "kind": "file",
+                      "expected_hash": {"algorithm": "sha256", "value": value}}))
+' >/tmp/syq-control-mapping
+syq cp --no-progress -vv --from source -C "$control_source" --mapping /tmp/syq-control-mapping \
+    --to destination --into "$control_target-hashed" >"$control_debug" 2>&1 ||
+    { cat "$control_debug" >&2; exit 1; }
+if grep -q 'one worker sends the files on the control connection' "$control_debug"; then
+    echo 'files with expected hashes were copied one after the other:' >&2
+    cat "$control_debug" >&2
+    exit 1
+fi
+assert_same_tree source "$control_source" destination "$control_target-hashed" control-hashed
+control_status=0
+syq cp --no-progress --receiver-max-entries 5 --from source --srcs-in "$control_source" \
+    --to destination --into "$control_target-refused" >"$control_debug" 2>&1 || control_status=$?
+# shellcheck disable=SC2029
+if [ "$control_status" -eq 0 ] || ! grep -q 'signed grant entry limit exceeded' "$control_debug" ||
+    [ "$(ssh destination "ls -A $control_target-refused | wc -l")" -gt 5 ]; then
+    echo 'a copy of 20 files was not held to a grant of 5 changes:' >&2
+    cat "$control_debug" >&2
+    exit 1
+fi
+
+printf 'case: a restricted copy whose results cannot start changes nothing\n'
+continue_after_receiving
+# The receiver goes on after it could not start the signed results, here for a
+# key it cannot use. So nothing that changes something may follow at once: not
+# the offer of a named file, which repairs the mode of one that matches, nor
+# the widening of the directory that a new one goes into, which its change time
+# tells of.
+unrecorded=/tmp/syq-real-ssh/unrecorded
+unrecorded_debug=/tmp/syq-real-ssh-unrecorded.debug
+# shellcheck disable=SC2029
+ssh source "rm -rf $unrecorded && mkdir $unrecorded && printf same >$unrecorded/f && chmod 0640 $unrecorded/f && touch -d '2020-02-02 02:02:02' $unrecorded/f"
+# shellcheck disable=SC2029
+ssh destination "rm -rf $unrecorded && mkdir $unrecorded && printf same >$unrecorded/f && chmod 0600 $unrecorded/f && touch -d '2020-02-02 02:02:02' $unrecorded/f && chmod 0500 $unrecorded"
+unrecorded_state() {
+    # shellcheck disable=SC2029
+    ssh destination "stat -c '%n %a %z' $unrecorded $unrecorded/*"
+}
+# unrecorded_copy DIRECTORY ARGUMENT...
+unrecorded_copy() {
+    unrecorded_into=$1
+    shift
+    unrecorded_status=0
+    syq cp --no-progress --copy-metadata=permissions --from source "$@" --to destination \
+        --into "$unrecorded_into" >"$unrecorded_debug" 2>&1 || unrecorded_status=$?
+}
+unrecorded_before=$(unrecorded_state)
+ssh destination 'for key in ~/.local/share/syq/enrollments/*/results-key; do
+    cp -p "$key" "$key.usable" && ssh-keygen -q -p -P "" -N secret -f "$key" || exit; done'
+for unrecorded_case in named widened; do
+    if [ "$unrecorded_case" = named ]; then
+        unrecorded_copy "$unrecorded" "$unrecorded/f"
+    else
+        unrecorded_copy "$unrecorded/new" --widen-dirs=all --srcs-in "$unrecorded"
+    fi
+    if [ "$unrecorded_status" -eq 0 ] ||
+        ! grep -q "start the destination's results" "$unrecorded_debug" ||
+        [ "$(unrecorded_state)" != "$unrecorded_before" ]; then
+        printf '%s: a copy without results went on:\n' "$unrecorded_case" >&2
+        printf '%s\n' "$unrecorded_before" >&2
+        unrecorded_state >&2
+        cat "$unrecorded_debug" >&2
+        exit 1
+    fi
+done
+ssh destination 'for key in ~/.local/share/syq/enrollments/*/results-key; do
+    mv "$key.usable" "$key" || exit; done'
+# With results, the same copies repair the mode and widen the directory.
+unrecorded_copy "$unrecorded" "$unrecorded/f"
+if [ "$unrecorded_status" -eq 0 ]; then
+    unrecorded_copy "$unrecorded/new" --widen-dirs=all --srcs-in "$unrecorded"
+fi
+# shellcheck disable=SC2029
+if [ "$unrecorded_status" -ne 0 ] ||
+    [ "$(ssh destination "stat -c %a $unrecorded/f $unrecorded/new/f")" != "640
+640" ]; then
+    echo 'the copies with results did not change the destination:' >&2
+    cat "$unrecorded_debug" >&2
+    exit 1
+fi
+
 printf 'case: a copy between two servers started here takes 1,024 named sources\n'
 continue_after_receiving
 # Short paths fit the source's command line; 1,024 of about 175 bytes need
@@ -2842,6 +3006,27 @@ assert_same_tree \
     source /tmp/syq-real-ssh/firewall-source \
     destination /tmp/syq-real-ssh/firewall-destination \
     firewall
+
+printf 'case: data goes over UDP where a firewall lets in only SSH\n'
+guarded=/tmp/syq-real-ssh-guarded
+head -c 16777216 /dev/urandom >"$guarded"
+for direction in there back; do
+    if [ "$direction" = there ]; then
+        set -- "$guarded" --to destination --as /tmp/syq-real-ssh/guarded
+    else
+        set -- --from destination /tmp/syq-real-ssh/guarded --as "$guarded.back"
+    fi
+    # The hosts are too near for UDP unless it is asked for.
+    if ! SYQ_TEST_UDP=1 syq cp -vv --stats --no-progress --tcp-ports \
+            "$(printf '%s' "$guarded_ports" | tr : -)" "$@" >"$guarded.log" 2>&1 ||
+        ! grep -q 'past a firewall that lets in only answers' "$guarded.log" ||
+        ! grep -q 'udp packets sent again:' "$guarded.log" ||
+        grep -q 'over SSH' "$guarded.log"; then
+        cat "$guarded.log" >&2
+        exit 1
+    fi
+done
+cmp "$guarded" "$guarded.back"
 
 printf 'case: source coordinator with constrained agent and SSH data channels\n'
 continue_after_receiving

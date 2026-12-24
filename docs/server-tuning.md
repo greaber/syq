@@ -16,28 +16,35 @@ sudo ufw allow from <trusted-client-address> to any port 47600:47699 proto tcp
 sudo ufw allow from <trusted-client-address> to any port 47600:47699 proto udp
 ```
 
-Allow the range in any cloud firewall too. When TCP is blocked, copies that
-would use it fall back to SSH and say so. If a firewall drops the connection
-without an answer, the first copy waits a moment for one, and those in the next
-24 hours usually wait less. Very small copies usually need no TCP.
-`syq cp -vv` shows which one a copy used. On Linux, syq also uses IP over
-InfiniBand (IPoIB) addresses.
+Allow the range in any cloud firewall too. UDP often gets through
+[without that](#when-only-ssh-is-open). When neither does, copies that would use
+them fall back to SSH and say so. If a firewall drops the connection without an
+answer, the first copy waits a moment for one, and those in the next 24 hours
+usually wait less. Very small copies usually need neither. `syq cp -vv` shows
+which one a copy used. On Linux, syq also uses IP over InfiniBand (IPoIB)
+addresses.
 
 Syq sends data over UDP when a round trip to the server takes 8 ms or more. Over
 such distances TCP can slow down a lot when the network loses packets, even a few in
 ten thousand, and some networks take TCP connections apart and handle them
-their own way. UDP needs the TCP range open too: a copy switches to TCP if UDP
-stops getting through, except that a stream from `--src-fd` or to `--as-fd`
-fails, as it does when its TCP connection breaks. Where UDP is blocked, copies
-use TCP, and say so if the sender's TCP is one that loss slows down.
+their own way. If UDP stops getting through, a copy goes on over TCP, or over SSH
+where TCP is blocked, except that a stream from `--src-fd` or to `--as-fd` fails,
+as it does when its TCP connection breaks. Where only UDP is blocked, copies use
+TCP, and say so if the sender's TCP is one that loss slows down.
 
 Some networks limit UDP to a low speed. When something seems to hold a copy back,
-one or two of its connections try TCP. If that is faster, the whole copy changes
-to TCP and says so. If TCP soon falls behind, as it can where packets are lost,
-the copy changes back. Over long distances all this can take ten seconds or more,
-and a minute or more if the files have a few megabytes each. Every copy starts
-anew, so if you see that message often for a server, use `--no-udp`, which keeps
-data on TCP from the start. Streams from `--src-fd` or to `--as-fd` don't change.
+one or two of its connections try TCP. Where TCP is blocked, one tries SSH, over
+the login that the copy already has, so it asks you for nothing. Only if SSH then
+looks faster do the others log in as well, as they would without UDP. If the other
+way is faster, the whole copy changes over and says so. If the new way soon falls
+behind, as it can where packets are lost, the copy changes back. Over long
+distances it can take ten to twenty seconds until a copy has changed over.
+
+If it doesn't change back, copies in the same direction between your network and
+that server keep file data off UDP from the start for the next 24 hours. `--no-udp`
+always does that. Streams from `--src-fd` or to `--as-fd` never change over. Where
+TCP is blocked, neither do copies whose login takes no second session, for example
+through a remote shell other than `ssh`.
 
 TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU
@@ -45,6 +52,30 @@ time. If a distant copy is slower than it should be, compare it with `--no-udp`.
 
 [Restricted copies](remote-to-remote.md) between servers, and copies to or from
 your laptop through a [receiving connection](receive.md), never use UDP.
+
+### When only SSH is open
+
+If a server's firewall lets in nothing but SSH, or SSH and syq's TCP ports, syq can
+often still send data over UDP. Such a firewall lets in answers to what the server
+sends, so syq has the server send first. Your machine tells syq on the server which
+UDP ports it will use, starting with one over SSH. The server sends a few tiny
+packets to each of them, at the address your SSH connection comes from. They get no
+further than five routers, but past the server's firewall, which then takes the
+copy's data for the answer. It lets in nothing from other addresses or ports, and
+usually forgets this a few minutes after the copy. Syq on the server ignores packets
+that aren't encrypted with the copy's own keys.
+
+Where that doesn't work, data goes over TCP if it gets through, and else over SSH.
+Syq finds out before it sends any data, while it tries TCP, so this adds at most
+about one round trip to the wait. It doesn't work if your network sends UDP from
+other ports than your machine does, as some mobile and company networks do, if a
+firewall on either side blocks outgoing UDP, or if SSH goes through a jump host.
+
+To turn this off, use `--no-udp`, or set `SYQ_CP_OPTIONS=--no-udp` to turn it off
+for [every `syq cp`](environment.md#add-options-through-the-environment). An
+administrator can prevent it by blocking the server's outgoing UDP. Blocking it
+from ports 47600–47699 is enough unless someone chooses others with
+`--tcp-ports`.
 
 ### Tailscale
 

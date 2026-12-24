@@ -249,7 +249,7 @@ async fn copy_sized(size: usize, fault: &'static str, retries: u32, peers: bool,
             &path,
             (&metadata, None, Default::default()),
             (None, None),
-            SingleBody::Request(initial, None),
+            SingleBody::Request(initial.map(Into::into), None),
         )
         .await;
     let elapsed = started.elapsed();
@@ -418,7 +418,7 @@ async fn paired_range_retry(key: Option<Key>) {
             DownloadSink::Memory(&mut chunks),
             0,
             object.size,
-            Some(initial),
+            Some(initial.into()),
             None,
             Some((check, part as u64)),
             Some(&mut tree),
@@ -488,7 +488,7 @@ async fn only_added_bodies_can_enable_the_second_increase() {
                 DownloadSink::Memory(&mut Vec::new()),
                 0,
                 object.size,
-                Some(ByteStream::new(SdkBody::from_body_1_x(body))),
+                Some(ByteStream::new(SdkBody::from_body_1_x(body)).into()),
                 None,
                 None,
                 None,
@@ -587,7 +587,7 @@ async fn memory_sink_transport_retry_clears_flushed_batches() {
             &path,
             (&metadata, None, Default::default()),
             (None, None),
-            SingleBody::Request(Some(initial), None),
+            SingleBody::Request(Some(initial.into()), None),
         )
         .await
         .unwrap();
@@ -650,7 +650,7 @@ fn inline_download_cancelled_while_placement_queued_does_not_publish() {
                     &path,
                     (&metadata, None, Default::default()),
                     (None, None),
-                    SingleBody::Request(Some(ByteStream::from(bytes)), None),
+                    SingleBody::Request(Some(ByteStream::from(bytes).into()), None),
                 )
                 .await
         });
@@ -751,7 +751,7 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
             &output,
             offset,
             bytes.len() as u64,
-            Some(body),
+            Some(body.into()),
             None,
             Some(HashAlgorithm::Blake3),
             None,
@@ -781,7 +781,7 @@ async fn direct_download_allows_steady_slow_progress_and_times_out_stalls() {
             &output,
             offset,
             bytes.len() as u64,
-            Some(body),
+            Some(body.into()),
             None,
             Some(HashAlgorithm::Blake3),
             None,
@@ -829,7 +829,16 @@ async fn a_failed_write_of_a_block_ends_the_range() {
             .with_cache_room(size);
         let body = ByteStream::from(vec![1; size as usize]);
         let error = engine
-            .download_fast_range(&object, &output, 0, size, Some(body), None, None, None)
+            .download_fast_range(
+                &object,
+                &output,
+                0,
+                size,
+                Some(body.into()),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         let failed = error.downcast_ref::<std::io::Error>().unwrap();
@@ -949,7 +958,7 @@ async fn a_range_moves_to_the_page_cache_between_blocks_and_after_a_retry() {
                 &output,
                 0,
                 size,
-                Some(ByteStream::new(SdkBody::from_body_1_x(first))),
+                Some(ByteStream::new(SdkBody::from_body_1_x(first)).into()),
                 None,
                 Some(HashAlgorithm::Blake3),
                 None,
@@ -1364,11 +1373,11 @@ impl HttpConnector for SlowRange {
     }
 }
 
-/// One range gets hardly any of the path. It goes on where it was, on another
-/// connection, so the copy does not wait half a minute for it. That is none of
-/// its retries.
+/// One range gets hardly any of the path. Others take over what is behind it, so the
+/// copy does not wait half a minute for it. Once the answer to one of them has broken
+/// off, it goes on from there.
 #[tokio::test(start_paused = true)]
-async fn an_overdue_range_goes_on_where_it_was() {
+async fn others_take_over_from_a_range_that_crawls() {
     const PART: usize = 4 << 20;
     // From 256 MiB on, ranges are written directly where the filesystem can.
     for size in [12 * PART, 64 * PART] {
@@ -1444,10 +1453,11 @@ async fn an_overdue_range_goes_on_where_it_was() {
             .iter()
             .filter(|start| (5 * PART..6 * PART).contains(*start))
             .collect();
-        // It goes on, and starts over once the answer has broken off.
-        assert_eq!((requests.len(), slow.len()), (14, 3), "{requests:?}");
-        assert_eq!((*slow[0], *slow[2]), (5 * PART, 5 * PART));
-        assert!(*slow[1] > 5 * PART || direct, "{requests:?}");
+        // Nothing may have come when the first one took over, and direct writes wait for a
+        // whole megabyte.
+        let again = slow[1..].iter().filter(|start| ***start == 5 * PART);
+        assert!(again.count() <= 1 + usize::from(direct), "{requests:?}");
+        assert!((14..24).contains(&requests.len()), "{requests:?}");
         assert_eq!(engine.progress.bytes_left(), 0);
     }
 }

@@ -603,12 +603,37 @@ pub(super) struct Answer {
     pub(super) output: std::process::ChildStdout,
     /// Until something came.
     pub(super) by: Option<std::time::Instant>,
+    /// The same for a session that the copy does not need. Until it is open, reading
+    /// times out once the copy has returned.
+    pub(super) opening: Option<Opening>,
+}
+
+/// A session that is being opened for a copy.
+#[derive(Clone)]
+pub(super) struct Opening {
+    pub(super) copy: std::sync::Arc<super::WorkerSetups>,
+    pub(super) is_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Read for Answer {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use crate::agent_socket::wait;
         if let Some(by) = self.by {
-            crate::agent_socket::wait(&self.output, libc::POLLIN, by)?;
+            wait(&self.output, libc::POLLIN, by)?;
+        }
+        while let Some(Opening { copy, is_open }) = &self.opening {
+            if is_open.load(Ordering::Acquire) {
+                self.opening = None;
+                break;
+            }
+            let soon = std::time::Instant::now() + Duration::from_millis(50);
+            match wait(&self.output, libc::POLLIN, soon) {
+                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !copy.is_closed() => {}
+                waited => {
+                    waited?;
+                    break;
+                }
+            }
         }
         let read = self.output.read(out)?;
         self.by = None;
