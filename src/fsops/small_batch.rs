@@ -5290,7 +5290,7 @@ mod tests {
         assert!(compared.compared_files.holds(key.as_ref()));
         // Whichever connection it is staged on.
         let staged = other.handle(&Request::StageBasis {
-            path: b"file".to_vec(),
+            path: b"logical/file".to_vec(),
             copy_id: [3; 16],
             len,
             block: MIN_HASH_BLOCK_BYTES,
