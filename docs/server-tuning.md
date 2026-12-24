@@ -38,11 +38,13 @@ the login that the copy already has, so it asks you for nothing. Only if SSH the
 looks faster do the others log in as well, as they would without UDP. If the other
 way is faster, the whole copy changes over and says so. If the new way soon falls
 behind, as it can where packets are lost, the copy changes back. Over long
-distances it can take ten to twenty seconds until a copy has changed over. For the
-next 24 hours, copies in the same direction between your network and that server
-then leave UDP out from the start. `--no-udp` always does. Streams from `--src-fd`
-or to `--as-fd` don't change, and neither do copies whose login takes no second
-session, for example through a remote shell other than `ssh`.
+distances it can take ten to twenty seconds until a copy has changed over.
+
+If it doesn't change back, copies in the same direction between your network and
+that server leave UDP out from the start for the next 24 hours. `--no-udp` always
+does. Streams from `--src-fd` or to `--as-fd` never change over. Where TCP is
+blocked, neither do copies whose login takes no second session, for example through
+a remote shell other than `ssh`.
 
 TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU
