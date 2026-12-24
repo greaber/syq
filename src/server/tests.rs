@@ -1848,6 +1848,41 @@ fn a_refused_tcp_connection_ends_in_order() {
     assert!(matches!(reply, Response::Err(reason) if reason.contains("control role")));
 }
 
+/// The server reads on after a refusal only for a client that authenticated on that
+/// connection. Another connection with the same id does not count.
+#[test]
+fn an_unauthenticated_tcp_connection_ends_at_once() {
+    let conn_id = 7u32;
+    let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+    let (mut intruder, server) = tcp_test_pair();
+    intruder.write_all(&conn_id.to_be_bytes()).unwrap();
+    std::thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            serve_tcp(
+                server,
+                Some(vec![7; crate::tcp_records::KEY_LEN]),
+                b"token".to_vec(),
+                &seen,
+                None,
+                DescriptorSessionSlot::default(),
+                None,
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
+        });
+        // The server sends its preamble once it has accepted the id.
+        intruder.read_exact(&mut [0u8; 4]).unwrap();
+        seen.lock().unwrap().insert(conn_id);
+        let wrong_key = Cipher::new(&[8; crate::tcp_records::KEY_LEN], conn_id, 1);
+        let started = std::time::Instant::now();
+        FrameWriter::new(RecordWriter::new(&intruder, Some(wrong_key)), false)
+            .write_msg(&tcp_test_hello(b"token"))
+            .unwrap();
+        // The intruder keeps its connection open.
+        assert!(serving.join().unwrap().is_err());
+        assert!(started.elapsed() < REFUSED_FOR);
+    });
+}
+
 #[test]
 fn tcp_unauthenticated_connection_does_not_take_its_id() {
     let temporary = crate::test_support::tempdir().unwrap();

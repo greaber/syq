@@ -2722,7 +2722,11 @@ fn serve_tcp(
     // key and token cannot take ids that the client's workers will use.
     // Until then, connections sharing an id each send only the server's
     // preamble, whose plaintext is the same for every connection.
-    let connection_id = TcpConnectionId { seen, id: conn_id };
+    let connection_id = TcpConnectionId {
+        seen,
+        id: conn_id,
+        claimed: Default::default(),
+    };
     connection_id.ensure_unclaimed()?;
     let (rc, wc) = match &key {
         Some(k) => (
@@ -2767,7 +2771,7 @@ fn serve_tcp(
         },
     );
     let is_refused = served.is_err() && handshake_pending.load(Acquire);
-    if is_refused && connection_id.is_claimed() {
+    if is_refused && connection_id.claimed.get() {
         end_after_refusal(&stream);
     }
     served
@@ -2799,14 +2803,11 @@ fn end_after_refusal(mut stream: &TcpStream) {
 struct TcpConnectionId<'a> {
     seen: &'a std::sync::Mutex<std::collections::HashSet<u32>>,
     id: u32,
+    /// Whether it is this connection that has authenticated with it.
+    claimed: std::cell::Cell<bool>,
 }
 
 impl TcpConnectionId<'_> {
-    /// Whether the peer has authenticated.
-    fn is_claimed(&self) -> bool {
-        self.seen.lock().unwrap().contains(&self.id)
-    }
-
     fn ensure_unclaimed(&self) -> Result<()> {
         if self.seen.lock().unwrap().contains(&self.id) {
             bail!("duplicate connection id {} (possible replay)", self.id);
@@ -2818,6 +2819,7 @@ impl TcpConnectionId<'_> {
         if !self.seen.lock().unwrap().insert(self.id) {
             bail!("duplicate connection id {} (possible replay)", self.id);
         }
+        self.claimed.set(true);
         Ok(())
     }
 }

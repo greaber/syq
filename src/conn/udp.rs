@@ -266,7 +266,7 @@ impl UdpRoute {
         let Instead::Tcp(addresses) = &self.instead else {
             return;
         };
-        // Other workers go on meanwhile.
+        // Do not hold the lock while waiting.
         let probes = match &*self.choice.lock().unwrap() {
             Choice::Open(probes) => probes.clone(),
             _ => return,
@@ -1285,7 +1285,8 @@ mod tests {
         assert!(!info.udp.unwrap().works());
     }
 
-    /// Its worker waits with a TCP connection at hand. The others do not.
+    /// A worker with a TCP connection at hand waits. That does not hold up others that ask
+    /// whether UDP works.
     #[test]
     fn one_worker_waits_for_an_answer_over_udp() {
         let mut server = Server::silent(true);
