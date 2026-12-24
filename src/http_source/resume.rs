@@ -18,7 +18,7 @@ use crate::{
         state::State,
     },
 };
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -66,7 +66,10 @@ fn named(url: &Url) -> String {
     };
     let s3 = has(&["x-amz-signature"]);
     let google = has(&["x-goog-signature"]);
-    let cloudfront = has(&["signature", "key-pair-id"]);
+    // CloudFront, and older links of S3 and Google.
+    let dated = ["key-pair-id", "awsaccesskeyid", "googleaccessid"]
+        .iter()
+        .any(|signer| has(&["signature", signer]));
     let azure = has(&["sig", "sv", "se"]);
     // GitHub adds a token of its own to a link of Azure.
     let github = azure
@@ -74,7 +77,7 @@ fn named(url: &Url) -> String {
             .domain()
             .is_some_and(|domain| domain.ends_with(".githubusercontent.com"));
     let passes = |name: &str| match name {
-        "signature" | "expires" | "policy" => cloudfront,
+        "signature" | "expires" | "policy" => dated,
         "sig" | "se" | "st" | "ske" | "skt" => azure,
         "jwt" => github,
         _ => s3 && name.starts_with("x-amz-") || google && name.starts_with("x-goog-"),
@@ -83,6 +86,10 @@ fn named(url: &Url) -> String {
     file.set_query(None);
     let mut hash = blake3::Hasher::new();
     hash.update(file.as_str().as_bytes());
+    // Not in what is before it, so the two cannot be taken for each other.
+    if url.query().is_some() {
+        hash.update(b"?");
+    }
     for (_, field) in fields.iter().filter(|(name, _)| !passes(name)) {
         hash.update(b"&").update(field.as_bytes());
     }
@@ -301,11 +308,13 @@ impl Recovery {
         let sized = stage.set_len(old.size).map_err(Into::into);
         match sized
             .and_then(|()| seed_download_parts(&file, stage, sizes, &old.blocks, checks, check))
-        {
-            Ok(blocks) if blocks.is_empty() => {
-                self.forget(&old);
-                return Ok(written);
-            }
+            .and_then(|blocks| {
+                ensure!(
+                    !blocks.is_empty(),
+                    "nothing in the partial file is as it was"
+                );
+                Ok(blocks)
+            }) {
             Ok(blocks) => {
                 (self.record.block, self.record.key) = (old.block, old.key);
                 self.record.blocks = blocks.into_iter().collect();

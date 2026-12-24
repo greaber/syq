@@ -249,6 +249,15 @@ def truncated(download):
     assert 'Resuming' in output and 'cannot reuse' not in output, output
 
 
+def emptied(download):
+    """Nothing in it can be used, which the next run says."""
+    download.stop()
+    [partial] = download.partials()
+    os.truncate(partial, 0)
+    _, output = download.finish()
+    assert 'cannot reuse' in output and 'Resuming' not in output, output
+
+
 def locked(download):
     """The partial file cannot be read, and does not stay for ever."""
     download.stop()
@@ -449,7 +458,7 @@ def together(download):
 
 
 def check(binary, directory, server):
-    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, zeros, truncated,
+    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, zeros, truncated, emptied,
              locked, homeless, removed, replaced, whole,
              dated, refused, flushed, resuming, full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
     if 'release' in binary.parts:

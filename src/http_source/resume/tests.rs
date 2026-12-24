@@ -14,6 +14,10 @@ fn a_new_signature_names_the_same_file() {
     };
     // Of S3 and its like, Google, CloudFront, and Azure.
     assert!(same(
+        "a?AWSAccessKeyId=0&Expires=1&Signature=2",
+        "a?AWSAccessKeyId=0&Expires=3&Signature=4"
+    ));
+    assert!(same(
         "a?X-Amz-Date=1&X-Amz-Signature=2&versionId=3",
         "a?X-Amz-Date=4&X-Amz-Signature=5&versionId=3"
     ));
@@ -40,6 +44,7 @@ fn a_new_signature_names_the_same_file() {
         "a?X-Amz-Signature=1&versionId=2"
     ));
     assert!(!same("a", "a?file=1"));
+    assert!(!same("a?b=1&c=2", "a&b=1?c=2") && !same("a", "a?") && !same("a?b?c", "a?b&c"));
     // These can mean anything elsewhere.
     for other in [
         "se",
