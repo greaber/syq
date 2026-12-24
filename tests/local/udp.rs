@@ -61,6 +61,8 @@ fn run_beside_tcp(t: &Tmp, pull: bool, dst: &str, add: impl Fn(&mut Command)) ->
         if !log.lines().any(late) {
             return out;
         }
+        // It has to be right all the same.
+        assert_same_tree(&t.path("src"), &t.path(dst));
         assert!(std::time::Instant::now() < deadline, "no TCP: {log}");
         fs::remove_dir_all(t.path(dst)).unwrap();
     }
@@ -472,9 +474,10 @@ fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
 #[test]
 fn a_copy_does_not_wait_for_a_session_that_gets_stuck() {
     // Passes on this many messages. It cannot count what it reads at once, since a busy
-    // machine may have several of them ready then. Like ssh, it ends with the server.
+    // machine may have several of them ready then. If the server ends before that, so does
+    // this, like ssh. Once it is stuck, it does not learn of that any more.
     let relay = r#"
-import subprocess, sys, time
+import os, subprocess, sys, time
 server = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE)
 def forward(size):
     data = server.stdout.read(size)
@@ -487,29 +490,23 @@ def forward(size):
 forward(forward(10)[-1])
 for _ in range(int(sys.argv[1])):
     forward(int.from_bytes(forward(4), 'little'))
+open(os.environ['FAKE_RSH_LOG'] + '.stuck', 'w').close()
 time.sleep(60)
 "#;
-    // The session passes on as many messages of the server, or the server gets stuck
-    // with the first block to write. Returns whether syq has ended the session.
-    let copy = |pull: bool, passes: Option<usize>, files: usize| {
+    // Returns whether the session got stuck and syq has ended it.
+    let copy = |pull: bool, passes: usize, files: usize| {
         let t = Tmp::new();
         write(&t.path("relay.py"), relay.as_bytes());
-        let ssh = fake_ssh(&t).display().to_string();
-        let session = match passes {
-            Some(passes) => {
-                let relay = [t.s("relay.py"), passes.to_string(), ssh];
-                format!("exec python3 {}", shell_words::join(relay))
-            }
-            None => format!(
-                r#"export SYQ_TEST_HOLD_REQUEST=write \
-            SYQ_TEST_HOLD_REQUEST_READY_FILE="$FAKE_RSH_LOG.held" \
-            SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE="$FAKE_RSH_LOG.go-on"
-        exec {}"#,
-                shell_words::quote(&ssh)
-            ),
-        };
+        let relay = [
+            t.s("relay.py"),
+            passes.to_string(),
+            fake_ssh(&t).display().to_string(),
+        ];
         // If syq leaves the session behind, that does not keep syq's output open.
-        let session = format!("{session} \"$@\" 2>/dev/null");
+        let session = format!(
+            "exec python3 {} \"$@\" 2>/dev/null",
+            shell_words::join(relay)
+        );
         let data = prng(25 << 20, 15);
         let files = data.chunks(data.len() / files).collect::<Vec<_>>();
         for (n, data) in files.iter().enumerate() {
@@ -523,28 +520,26 @@ time.sleep(60)
             .args(paths(&t, pull))
             .run()
             .unwrap();
-        let log = format!("{pull} {passes:?}: {}", stderr_of(&out));
+        let log = format!("{pull} {passes}: {}", stderr_of(&out));
         assert_output_ok(&out);
         for (n, data) in files.iter().enumerate() {
             assert!(read(&t.path(&format!("dst/{n}"))) == *data, "{log}");
         }
         // No worker logs in on its own.
-        let [first, _, others] = logins(&t);
+        let [first, shared, others] = logins(&t);
         assert_eq!((first, others), (1, 0), "{log}");
         for trouble in ["dropped", "telemetry"] {
             assert!(!log.contains(trouble), "{log}");
         }
         assert!(started.elapsed().as_secs() < 45, "{log}");
-        log.contains("ending a connection over SSH")
+        let ended = log.contains("ending a connection over SSH");
+        assert!(shared > 0 || !ended, "{log}");
+        ended && t.path("rsh.log.stuck").exists()
     };
-    // Before its worker has anything to do, and when it copies.
+    // Before its worker has anything to do, and when it copies. After 6 to 17 messages, an
+    // upload is at its data. How many come before that depends on how long it takes.
     std::thread::scope(|scope| {
-        for (pull, passes, files) in [
-            (false, Some(2), 5),
-            (false, None, 5),
-            (true, Some(4), 1),
-            (true, Some(20), 1),
-        ] {
+        for (pull, passes, files) in [(false, 2, 5), (false, 11, 5), (true, 4, 1), (true, 20, 1)] {
             scope.spawn(move || repeat_until_it_happens(|| copy(pull, passes, files)));
         }
     });
