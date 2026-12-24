@@ -11,11 +11,11 @@
 //! only a few bytes, but no more than `FEW` go on to TLS. If they arrive so soon after
 //! each other that all handshakes fit into the time that these save, the others go on
 //! as well. Otherwise each waits until a request takes it.
-use super::{super::super::diagnostics, Connecting, Stream};
+use super::{super::super::diagnostics, pool, Connecting, Stream};
 use aws_smithy_runtime_api::box_error::BoxError;
-use http::uri::{Parts, PathAndQuery};
+use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     pin::Pin,
@@ -67,6 +67,10 @@ struct State {
     to: Option<http::Uri>,
     moved: bool,
     round: Option<Duration>,
+    /// Hyper pools connections by scheme and authority. The source and
+    /// destination buckets can have different hostnames on the same service.
+    pools: HashMap<(Scheme, Authority), pool::Wait>,
+    wait_for_pool: bool,
     /// How many connections have been opened to there, and those among them that no
     /// request has taken yet, with the time when they were opened.
     opened: usize,
@@ -204,6 +208,9 @@ impl Future for Opening {
 }
 
 impl Ahead {
+    pub fn wait_for_pool(&self, enabled: bool) {
+        self.state.lock().unwrap().wait_for_pool = enabled;
+    }
     pub(super) fn opens_with(
         &self,
         open: impl Fn(http::Uri, Turn) -> Connecting<Stream> + Send + Sync + 'static,
@@ -263,14 +270,24 @@ impl Ahead {
         })
     }
     /// A request goes to `to`.
-    pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) {
+    pub(super) fn asked(self: &Arc<Self>, to: &http::Uri) -> Option<pool::Wait> {
         let mut state = self.state.lock().unwrap();
         state.lead(to);
         self.open(&mut state);
+        if !state.wait_for_pool {
+            return None;
+        }
+        state.pools.get(&pool_key(to)?).cloned()
     }
     /// A connection to `to` took a `round` trip to open, before TLS.
     pub(super) fn connected(self: &Arc<Self>, to: &http::Uri, round: Duration) {
         let mut state = self.state.lock().unwrap();
+        if let Some(key) = pool_key(to) {
+            state
+                .pools
+                .entry(key)
+                .or_insert_with(|| pool::Wait::new(round));
+        }
         if state.leads(to) && state.round.is_none() {
             state.round = Some(round);
             self.open(&mut state);
@@ -330,6 +347,9 @@ impl Ahead {
         });
     }
 }
+fn pool_key(to: &http::Uri) -> Option<(Scheme, Authority)> {
+    Some((to.scheme()?.clone(), to.authority()?.clone()))
+}
 impl State {
     fn leads(&self, to: &http::Uri) -> bool {
         let there = self.to.as_ref();
@@ -349,6 +369,8 @@ impl State {
         place.path_and_query = Some(PathAndQuery::from_static("/"));
         *self = Self {
             wanted: self.wanted,
+            pools: std::mem::take(&mut self.pools),
+            wait_for_pool: self.wait_for_pool,
             to: http::Uri::from_parts(place).ok(),
             moved: self.to.is_some(),
             ..Self::default()

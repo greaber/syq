@@ -332,6 +332,15 @@ impl Conn for LocalConn {
         }
     }
 
+    fn read_listed(
+        &mut self,
+        source: &RegisteredPath,
+        listed: &[Entry],
+        wanted: &crate::proto::ContentsAhead,
+    ) -> Result<Vec<(PathBytes, crate::proto::SmallBlock)>> {
+        self.ops.read_listed(source, listed, wanted)
+    }
+
     fn scan(
         &mut self,
         root: &[u8],

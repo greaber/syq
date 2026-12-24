@@ -234,7 +234,8 @@ impl KeptLogin {
         }
     }
 
-    /// The login at `socket` does not work for this command.
+    /// The login at `socket` does not work for this command, and no other one can
+    /// find it.
     pub(super) fn forget(&self, socket: &Path) {
         let mut state = self.state();
         if let Some((name, _)) = self.pool(&state) {
@@ -244,6 +245,7 @@ impl KeptLogin {
             own_only: true,
             ..Default::default()
         };
+        end(socket, std::time::Instant::now() + END);
         let _ = std::fs::remove_file(socket);
     }
 
@@ -251,8 +253,12 @@ impl KeptLogin {
     /// a signal ends the command. That may have ended its ssh first, and this
     /// be the result.
     pub(super) fn leave(&self, socket: &Path) {
+        use crate::process::{signals, termination};
         let mut state = self.state();
-        if crate::process::termination::is_terminating() || state.silent.load(Ordering::Relaxed) {
+        if termination::is_terminating()
+            || signals::operation_has_failed()
+            || state.silent.load(Ordering::Relaxed)
+        {
             return end(socket, std::time::Instant::now() + END);
         }
         let sessions = state.endpoint.take().zip(self.pool(&state));

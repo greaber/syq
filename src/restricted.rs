@@ -52,7 +52,9 @@ use enroll::*;
 pub(crate) use install::*;
 pub(crate) use issue::*;
 use keys::*;
-pub(crate) use privilege::{refuse_privileged_approved_receiver, refuse_privileged_receiver};
+pub(crate) use privilege::{
+    may_be_privileged, refuse_privileged_approved_receiver, refuse_privileged_receiver,
+};
 pub(crate) use receiver::*;
 pub(crate) use ssh::{bind as bind_ssh_workers, BoundSshWorkers};
 use statefs::*;

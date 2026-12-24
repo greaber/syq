@@ -1,8 +1,8 @@
 //! What copies achieve over simulated paths.
 //!
-//! The ignored tests print tables:
-//! `cargo test -p syq-proto --lib udp::sim::paths::report -- --ignored
-//! --nocapture`.
+//! Print the whole table with `cargo nextest run --locked -p syq-proto --lib
+//! --run-ignored only --success-output immediate udp::sim::paths::report`.
+//! Use `udp::sim::paths::crowd_report` for the shared paths.
 
 use super::super::connection::Broken;
 use super::super::packet;
@@ -538,33 +538,64 @@ fn best(megabits: f64, loss: f64) -> f64 {
     megabits * 125_000.0 * (1435.0 / 1500.0) * (1.0 - loss)
 }
 
-#[test]
-#[ignore = "prints a table"]
-fn report() {
+// A whole table can take longer than nextest's two minutes on a small
+// runner. Give it consecutive groups of rows to schedule independently.
+// Use the actual table length so new cases are included automatically.
+macro_rules! report_parts {
+    ($($part:ident => $index:literal),+ $(,)?) => {
+        const PARTS: usize = [$($index),+].len();
+        mod report {
+            $(
+                #[test]
+                #[ignore = "prints a table"]
+                fn $part() {
+                    super::print_report($index);
+                }
+            )+
+        }
+        mod crowd_report {
+            $(
+                #[test]
+                #[ignore = "prints a table"]
+                fn $part() {
+                    super::print_crowd_report($index);
+                }
+            )+
+        }
+    };
+}
+
+report_parts! {
+    part_01 => 0, part_02 => 1, part_03 => 2, part_04 => 3,
+    part_05 => 4, part_06 => 5, part_07 => 6, part_08 => 7,
+    part_09 => 8, part_10 => 9, part_11 => 10, part_12 => 11,
+}
+
+fn table_part<T>(rows: &[T], part: usize) -> &[T] {
+    &rows[part * rows.len() / PARTS..(part + 1) * rows.len() / PARTS]
+}
+
+fn print_report(part: usize) {
     let mut labels = Vec::new();
-    let mut cases = Vec::new();
     for (megabits, round_trip) in [(100.0, 40), (100.0, 150), (500.0, 40), (500.0, 150)] {
         for queue in [10, 50, 200] {
             for loss in [0.0, 0.001, 0.01, 0.05, 0.2] {
                 for bytes in [(megabits * 0.25) as u64, (megabits * 1.5) as u64] {
                     labels.push((megabits, round_trip, queue, loss, bytes));
-                    cases.push(
-                        Copy::new(
-                            bytes << 20,
-                            megabits,
-                            round_trip * MILLISECOND,
-                            queue * MILLISECOND,
-                        )
-                        .loss(loss),
-                    );
                 }
             }
         }
     }
     println!("Mbit/s  rtt queue   loss     MiB |     s   share overflow resent queued");
-    for ((megabits, round_trip, queue, loss, bytes), outcome) in
-        labels.into_iter().zip(run_all(cases))
-    {
+    for &(megabits, round_trip, queue, loss, bytes) in table_part(&labels, part) {
+        let outcome = Copy::new(
+            bytes << 20,
+            megabits,
+            round_trip * MILLISECOND,
+            queue * MILLISECOND,
+        )
+        .loss(loss)
+        .run();
         println!(
             "{megabits:6} {round_trip:4} {queue:5} {loss:6} {bytes:7} | {:5.2} {:6.1}% {:7.2}% {:5.2}% {:5.1}ms",
             outcome.seconds,
@@ -999,7 +1030,14 @@ fn copies_share_a_path_100m_q15_3_copies_in_batches() {
 /// can change what a copy gets, so what counts is what comes of all of them.
 fn on_similar_paths(megabits: f64, crowd: impl Fn(f64) -> Crowd) -> Vec<Shares> {
     let paths = (0..8).map(|n| megabits * (0.98 + 0.005 * n as f64));
-    share_all(paths.map(crowd).collect())
+    let crowds: Vec<Crowd> = paths.map(crowd).collect();
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = crowds
+            .into_iter()
+            .map(|crowd| scope.spawn(|| crowd.run()))
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    })
 }
 
 fn slowest(shares: &Shares) -> f64 {
@@ -1161,36 +1199,13 @@ fn crowds() -> Vec<(String, f64, Crowd)> {
     cases
 }
 
-/// Run every case on a thread of its own, a machine's worth at a time.
-fn share_all(cases: Vec<Crowd>) -> Vec<Shares> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let shares: Vec<_> = cases.iter().map(|_| std::sync::Mutex::new(None)).collect();
-    let threads = std::thread::available_parallelism().map_or(4, |count| count.get() / 3 + 1);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(case) = cases.get(index) else { break };
-                *shares[index].lock().unwrap() = Some(case.clone().run());
-            });
-        }
-    });
-    let shares = shares.into_iter();
-    shares
-        .map(|shares| shares.into_inner().unwrap().expect("a finished run"))
-        .collect()
-}
-
-#[test]
-#[ignore = "prints a table"]
-fn crowd_report() {
+fn print_crowd_report(part: usize) {
     println!(
         "{:58} offered dropped queued Cubic   BBR | copies",
         "Mbit/s in the second half of 24 s"
     );
-    let cases = crowds();
-    let shares = share_all(cases.iter().map(|(.., crowd)| crowd.clone()).collect());
-    for ((name, ..), shares) in cases.iter().zip(shares) {
+    for (name, _, crowd) in table_part(&crowds(), part) {
+        let shares = crowd.clone().run();
         let copies: Vec<String> = shares
             .copies
             .iter()
