@@ -2793,7 +2793,7 @@ fn tcp_copy_auto_tuning_starts_with_sixteen_connections() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
     // Too large for one worker on the control connection.
-    let contents = prng(64 << 10, 1616);
+    let contents = prng(160 << 10, 1616);
     write(&t.path("src"), &contents);
     let remote = format!("127.0.0.1:{}", t.s("dst"));
 
@@ -3089,16 +3089,23 @@ fn a_small_copy_that_loses_its_control_connection_fails_and_can_run_again() {
 #[test]
 fn a_small_plan_needs_no_tcp_workers() {
     // One worker receives what several would send.
-    for (pull, size, on_control) in [
-        (false, 8 << 10, true),
-        (false, 9 << 10, false),
-        (true, 64 << 10, true),
-        (true, 65 << 10, false),
+    for (pull, size, replaced, on_control) in [
+        (false, 32 << 10, false, true),
+        (false, 33 << 10, false, false),
+        (false, 8 << 10, true, true),
+        (false, 9 << 10, true, false),
+        (true, 64 << 10, false, true),
+        (true, 65 << 10, false, false),
     ] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         for i in 0..4 {
             write(&t.path(&format!("src/d{i}/file")), &prng(size, i));
+            if replaced {
+                let there = t.path(&format!("dst/d{i}/file"));
+                write(&there, &prng(size, i + 4));
+                set_mtime(&there, 1_600_000_000);
+            }
         }
         let (src, dst) = if pull {
             ("127.0.0.1:", "")
@@ -3148,7 +3155,7 @@ fn a_small_plan_needs_no_tcp_workers() {
 fn a_small_copy_does_not_wait_for_a_data_route() {
     for pull in [false, true] {
         // The larger ones would use TCP if it can be reached.
-        let most = if pull { 128 << 10 } else { 16 << 10 };
+        let most = if pull { 128 << 10 } else { 64 << 10 };
         for (size, waits) in [(0, false), (most, false), (most + 1024, true)] {
             let t = Tmp::new();
             let ssh = fake_ssh(&t);
@@ -3232,7 +3239,7 @@ fn a_small_copy_does_not_wait_for_a_data_route() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
-    for (size, reported) in [(100, 0), (40 << 10, 1)] {
+    for (size, reported) in [(100, 0), (160 << 10, 1)] {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         write(&t.path("src/file"), &prng(size, 5));
@@ -3273,7 +3280,7 @@ fn a_larger_copy_reports_a_data_route_that_does_not_answer() {
 fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
     let t = Tmp::new();
     let rsh = fake_rsh(&t);
-    write(&t.path("src/file"), &prng(100 << 10, 5));
+    write(&t.path("src/file"), &prng(160 << 10, 5));
     let copy = |name: &str| {
         let out = compat_command()
             .arg("-e")
@@ -4027,6 +4034,68 @@ exec cat > "$LOGINS.in"
             assert_eq!(time, 1_000_000_002, "{request}: {file}");
         }
     }
+}
+
+/// A connection can die without notice, and whoever only waits for an answer
+/// would never find out.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn both_ends_of_a_data_connection_ask_for_signs_of_life() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    let (held, go_on, printed) = (t.path("held"), t.path("go-on"), t.path("printed"));
+    let mut child = confinement_remote_command(&t, true)
+        .args(["-a", "--no-progress"])
+        .args([t.s("src/"), format!("127.0.0.1:{}/", t.s("dst"))])
+        .env("SYQ_DEBUG", "1")
+        .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+        .env("SYQ_TEST_HOLD_REQUEST", "put-small-batch")
+        .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+        .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+        .stderr(File::create(&printed).unwrap())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "the request");
+    let printed = fs::read_to_string(&printed).unwrap();
+    let (_, address) = printed.split_once("data connection via tcp ").unwrap();
+    let port = address.lines().next().unwrap();
+    let port: u64 = port.strip_prefix("127.0.0.1:").unwrap().parse().unwrap();
+
+    // The ports of each connection, and which timer runs for so many hundredths
+    // of a second.
+    let localhost = format!("{:08X}:", u32::from_ne_bytes([127, 0, 0, 1]));
+    let connections = || {
+        let connection = |line: &str| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let hex = |text: &str| u64::from_str_radix(text, 16).ok();
+            let port = |address: &str| hex(address.strip_prefix(&localhost)?);
+            let (kind, left) = fields.get(5)?.split_once(':')?;
+            let established = fields[3] == "01";
+            established.then_some((port(fields[1])?, port(fields[2])?, hex(kind)?, hex(left)?))
+        };
+        let table = fs::read_to_string("/proc/net/tcp").unwrap();
+        table.lines().filter_map(connection).collect::<Vec<_>>()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let all = connections();
+        let client = all.iter().find(|(_, to, ..)| *to == port).unwrap();
+        let server = all.iter().find(|end| (end.0, end.1) == (port, client.0));
+        let asks = |(_, _, kind, left): &(u64, u64, u64, u64)| *kind == 2 && *left <= 30 * 100;
+        if asks(client) && server.is_some_and(asks) {
+            break;
+        }
+        // Something may still be on its way.
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{client:?} {server:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    release_confinement_barrier(&go_on);
+    let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&t.path("dst/file")), b"contents");
 }
 
 #[cfg(debug_assertions)]

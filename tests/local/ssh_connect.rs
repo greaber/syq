@@ -18,6 +18,8 @@ if arguments[0] == '-G':
     if os.environ.get('FAKE_NO_FETCH') == 'interrupts the question':
         os.kill(os.getppid(), signal.SIGINT)
         signal.pause()
+    if 'match exec' in '''{config}''' and not os.access(os.environ['SHELL'], os.X_OK):
+        sys.exit(255)
     if commands:
         print('proxycommand', commands[0])
         print('proxyusefdpass yes')
@@ -35,12 +37,16 @@ nohostauthenticationforlocalhost no
 permitlocalcommand no
 stricthostkeychecking accept-new
 tcpkeepalive true
+serveraliveinterval 0
+serveralivecountmax 3
 connectionattempts 1
 connecttimeout none''')
     sys.exit()
 if arguments[0] == '-V' or '-O' in arguments:
     sys.exit()
 log = open(os.environ['FAKE_RSH_LOG'], 'a')
+# How anybody would find out that the server is gone.
+asks = open(os.environ['FAKE_RSH_LOG'] + '.asks', 'a')
 receives = ['to receive'] if '-R' in arguments else []
 if commands:
     assert arguments[:3] == ['-o', 'ProxyUseFdpass=yes', '-o'], arguments
@@ -62,9 +68,18 @@ if commands:
     assert helper.wait() == 0
     connection = socket.socket(fileno=descriptors[0])
     nodelay = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+    # On macOS, the option has another name, which older Pythons do not know.
+    option = getattr(socket, 'TCP_KEEPIDLE', getattr(socket, 'TCP_KEEPALIVE', 0x10))
+    after = connection.getsockopt(socket.IPPROTO_TCP, option)
+    if connection.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE):
+        print('the system asks after', after, file=asks, flush=True)
     print('syq connected to', connection.getpeername()[1], 'nodelay', nodelay, *receives, file=log, flush=True)
 else:
     print('ssh connects', file=log, flush=True)
+    options = [argument for argument in arguments if argument.startswith('ServerAlive')]
+    print('ssh asks', *options, file=asks, flush=True)
+if 'ControlPath=none' in arguments and 'FAKE_OWN_LOGIN' in os.environ:
+    open(os.environ['FAKE_OWN_LOGIN'], 'w')
 if '-R' in arguments:
     os.write(1, b'\0\0\0\7"Ready"')
     signal.pause()
@@ -88,7 +103,10 @@ fn copy(t: &Tmp, ssh: &Path, set: &[(&str, &str)]) -> Vec<String> {
 }
 
 fn logged(t: &Tmp) -> Vec<String> {
-    let log = t.path("rsh.log");
+    lines_of(&t.path("rsh.log"))
+}
+
+fn lines_of(log: &Path) -> Vec<String> {
     if !log.exists() {
         return Vec::new();
     }
@@ -202,6 +220,95 @@ fn a_login_whose_ssh_does_not_ask_starts_again_without_a_connection() {
     assert!(server.accept().is_err());
 }
 
+/// A connection can die without notice. By itself, ssh would find out only after
+/// hours, or never if that happens beyond a host on the way. A session asks as
+/// well, since ssh makes a connection of its own if the server refuses it.
+#[test]
+fn every_login_of_a_copy_asks_for_signs_of_life() {
+    let system = "the system asks after 30";
+    let ssh_asks = "ssh asks ServerAliveInterval=30 ServerAliveCountMax=30";
+    let nobody = "ssh asks";
+    let unknown = "stricthostkeychecking ask\nuserknownhostsfile no-such-file";
+    let jump = |setting: &str| format!("proxyjump bastion\n{setting}");
+    let own = " -oServerAliveInterval=0";
+    let on_the_way = " '-oProxyCommand=ssh -oServerAliveInterval=15 bastion'";
+    // What ssh is told, an option of the user's, whether ssh gets no connection
+    // from syq, and who asks for the first login and for the others.
+    for (config, option, fails, first, others) in [
+        (String::new(), "", false, system, ssh_asks),
+        (String::new(), "", true, ssh_asks, ssh_asks),
+        (unknown.into(), "", false, ssh_asks, ssh_asks),
+        (jump(""), "", false, ssh_asks, ssh_asks),
+        (jump(""), on_the_way, false, ssh_asks, ssh_asks),
+        // ssh does not say much about this at first.
+        (jump("match exec"), "", false, ssh_asks, ssh_asks),
+        // The user's choice stays.
+        (jump("serveraliveinterval 60"), "", false, nobody, nobody),
+        (jump("serveralivecountmax 5"), "", false, nobody, nobody),
+        (jump("tcpkeepalive no"), "", false, nobody, nobody),
+        (jump(""), own, false, nobody, nobody),
+    ] {
+        let t = Tmp::new();
+        let (_server, port) = listen();
+        let ssh = fake_ssh(&t, port, &config);
+        for file in ["one", "two"] {
+            write(&t.path("from").join(file), &prng(5 << 20, 1));
+        }
+        let mut copy = syq(&t);
+        copy.args(["cp", "--performance-tuning", "workers=2", "--no-tcp"])
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--rsh"])
+            .arg(format!("{}{option}", ssh.display()))
+            .args(["--srcs-in", "from", "--to", "server", "--into"])
+            .arg(t.path("copy"))
+            // The first worker has a session. The other one has a login of its
+            // own, for which the first one waits here.
+            .env("SYQ_TEST_HOLD_REQUEST", "write")
+            .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", t.path("held"))
+            .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", t.path("own-login"))
+            .env("FAKE_OWN_LOGIN", t.path("own-login"));
+        if fails {
+            copy.env("FAKE_NO_FETCH", "1");
+        }
+        assert_output_ok(&copy.capture_output().unwrap());
+        assert!(t.path("held").exists());
+        let asks = lines_of(&t.path("rsh.log.asks"));
+        assert!(asks.len() > 2, "{config:?}{option}: {asks:?}");
+        // Another login can get a connection from syq as well.
+        let expected = |asks: &String| asks == first || asks == others;
+        assert!(
+            asks[0] == first && asks.iter().all(expected),
+            "{config:?}{option}: {asks:?}"
+        );
+    }
+}
+
+/// The first login lasts as long as the copy, which the source coordinates.
+#[test]
+fn every_login_of_a_copy_between_servers_asks_for_signs_of_life() {
+    for authentication in ["own-credentials", "full-agent"] {
+        for (config, fails) in [("", true), ("proxyjump bastion", false)] {
+            let t = Tmp::new();
+            let (_server, port) = listen();
+            fake_ssh(&t, port, config);
+            write(&t.path("source"), b"payload");
+            let mut copy = syq(&t);
+            copy.args(["cp", "--peer-auth", authentication, "--no-tcp"])
+                .args(["--syq-path", env!("CARGO_BIN_EXE_syq"), "--from", "one"])
+                .arg(t.path("source"))
+                .args(["--to", "two", "--as"])
+                .arg(t.path("copy"));
+            if fails {
+                copy.env("FAKE_NO_FETCH", "1");
+            }
+            assert_output_ok(&copy.capture_output().unwrap());
+            let asks = lines_of(&t.path("rsh.log.asks"));
+            let options = "ssh asks ServerAliveInterval=30 ServerAliveCountMax=30";
+            let all = asks.len() > 1 && asks.iter().all(|asks| asks == options);
+            assert!(all, "{authentication} {config:?}: {asks:?}");
+        }
+    }
+}
+
 /// Whatever interrupted ssh is about to end syq as well.
 #[test]
 fn an_interrupted_login_does_not_start_again() {
@@ -274,6 +381,11 @@ fn an_ssh_session_uses_such_a_connection() {
     let (output, log) = session(&[("FAKE_NO_FETCH", "1")]);
     says_what_the_command_does(&output);
     assert_eq!(log, ["ssh gets no connection", "ssh connects"]);
+    // It goes on for as long as with ssh, for example without a network.
+    let untouched = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    let usual = socket2::SockRef::from(&untouched).tcp_keepalive_time();
+    let usual = format!("the system asks after {}", usual.unwrap().as_secs());
+    assert_eq!(lines_of(&t.path("rsh.log.asks")), [&*usual, "ssh asks"]);
     for signal in ["interrupted", "interrupts syq"] {
         let (output, log) = session(&[("FAKE_NO_FETCH", signal)]);
         assert_eq!(output.status.code(), Some(130), "{signal}");

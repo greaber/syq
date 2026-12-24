@@ -21,7 +21,10 @@
 //!   unless the service has asked for fewer requests in this batch.
 //! - When the service refuses requests (HTTP 429 or 503), `pressure` finds how
 //!   many it accepts, and these measurements resume once that is as many as
-//!   they had chosen.
+//!   they had chosen. If it refuses some requests for the files that they are for,
+//!   that says nothing about the limit (`apart`). Refused requests go first. If
+//!   the service accepts none of them, a new one goes from time to time, as it
+//!   may accept that one.
 //! - A long request that would hold the copy up goes again (`overdue`), with
 //!   one fewer in flight from then on.
 //! - The limit no longer grows once the last long requests will soon have a slot
@@ -146,7 +149,12 @@ pub(super) const FAR_REQUESTS: usize = 96;
 pub(super) const FAR_AVERAGE: u64 = 4 << 20;
 /// With fewer retries, the limit does not go back soon after an outage. It may
 /// have been a quota that was used up, and then many requests are refused again.
+/// Nor is a service taken to refuse some requests for the files that they are for.
 const ENOUGH_RETRIES: u32 = 4;
+/// If no request was accepted for this long, and none sent for the first time, one
+/// is sent whatever the limit. The second time holds while the service may be out.
+const TURN: Duration = Duration::from_secs(3);
+const TURN_IF_OUT: Duration = Duration::from_secs(30);
 /// The requests in flight when lookups or downloads of small objects start,
 /// and whether they grow from there gradually.
 pub(super) fn small_object_requests(far: bool) -> (usize, bool) {
@@ -727,6 +735,15 @@ impl Window {
             self.begin(now);
         }
     }
+    /// Account for the slot of a request sent at `started`, which is free now.
+    /// Returns when the window started, unless the request belongs before it, as
+    /// one does that finished as it started.
+    fn release(&mut self, started: Instant, now: Instant) -> Option<Instant> {
+        let start = self.start.filter(|start| *start != now)?;
+        let took = now.saturating_duration_since(started.max(start));
+        self.covered += took.as_secs_f64();
+        Some(start)
+    }
     /// The window's sample, once it has run long enough to describe the limit.
     fn sample(&self, now: Instant) -> Option<(Sample, Duration)> {
         let elapsed = now.saturating_duration_since(self.start?);
@@ -800,6 +817,10 @@ struct State {
     /// Sets the limit from the service's first refusal until it accepts as
     /// many requests as before.
     pressure: Option<Pressure>,
+    /// Whether requests are sent again at least `ENOUGH_RETRIES` times.
+    persistent: bool,
+    /// When a request was last accepted, or sent for the first time.
+    progress: Instant,
     /// When the task that runs `Budget::keep_time` looks again, if one does.
     alarm: Option<Instant>,
     /// Refused requests that will be sent again.
@@ -846,11 +867,8 @@ impl State {
             return;
         };
         let window = &mut control.window;
-        // As for one that finished, it belongs before a window that starts now.
-        if let Some(start) = window.start.filter(|start| *start != now) {
-            let took = |from| now.saturating_duration_since(from).as_secs_f64();
-            window.covered += took(started.max(start));
-            window.responses += took(started);
+        if window.release(started, now).is_some() {
+            window.responses += now.saturating_duration_since(started).as_secs_f64();
         }
     }
     /// Account for the slot of a request sent at `started`, which `permit`
@@ -867,13 +885,9 @@ impl State {
             return;
         }
         let window = &mut control.window;
-        // A request that finished as the window started belongs before it.
-        let Some(start) = window.start.filter(|start| *start != now) else {
+        let Some(start) = window.release(started, now) else {
             return;
         };
-        window.covered += now
-            .saturating_duration_since(started.max(start))
-            .as_secs_f64();
         if permit.unused {
             return;
         }
@@ -935,18 +949,40 @@ impl State {
         self.control.as_ref().map_or(self.limit, |c| c.max)
     }
     /// Tell `pressure`, and the limit of its own that the request may have, of
-    /// an answer to one sent at `place`, which has left the service.
+    /// an answer to one sent at `place`, which has left the service. A refusal
+    /// starts `pressure`.
     fn answered(&mut self, refused: bool, place: &Place, now: Instant) {
         let took = now.saturating_duration_since(place.since);
         let jitter = super::retry::jitter;
         if place.refusals == 0 {
-            self.apart.first_try(refused);
+            self.apart.first_try(place.kind, refused, place.before);
+        } else if self.persistent || !refused {
+            self.apart.another_try(place.kind, refused, place.before);
         }
         if !refused {
             self.apart.accepts(now);
+            self.progress = now;
         }
         if let Some(flight) = place.apart {
             self.apart.answered(refused, flight, took, jitter, now);
+        }
+        if refused {
+            // If it was for the file, fewer requests would not help.
+            if self.apart.selective(place.kind) {
+                if let Some(control) = &mut self.control {
+                    control.window.release(place.since, now);
+                }
+                return;
+            }
+            if let Some(control) = &mut self.control {
+                control.policy.refused();
+                control.window.start = None;
+                control.opening = None;
+            }
+            let (limit, in_flight) = (self.limit, self.active + 1);
+            let soon = self.persistent;
+            self.pressure
+                .get_or_insert_with(|| Pressure::new(limit, in_flight, soon, now));
         }
         let Some(pressure) = &mut self.pressure else {
             return;
@@ -998,7 +1034,19 @@ impl State {
     /// Whether a new request may be sent now. Every other event has handed
     /// free slots to the refused requests, which go first.
     fn admits(&self, now: Instant) -> bool {
-        self.active + self.refused < self.most() && self.next(now) == Next::Anyone
+        let turn = self.next(now) == Next::Anyone || self.starved(now);
+        turn && self.active + self.refused < self.most()
+    }
+    /// Whether requests that were refused time and again have had every turn for a
+    /// while, and none was accepted. The service may refuse these for good and
+    /// accept others.
+    fn starved(&self, now: Instant) -> bool {
+        if self.pressure.is_none() || self.refused == 0 {
+            return false;
+        }
+        let out = self.apart.out();
+        let rest = if out { TURN_IF_OUT } else { TURN };
+        self.apart.alone(self.active, now) && now >= self.progress + rest
     }
     /// Give free slots to refused requests that wait for one.
     fn hand_out(&mut self, now: Instant) {
@@ -1047,6 +1095,11 @@ impl State {
             pressure.sent(self.active, now);
         }
         self.active += 1;
+        let first = place.refusals == 0;
+        if first {
+            place.progress = std::mem::replace(&mut self.progress, now);
+        }
+        place.before = self.apart.send(first);
         place.apart = self.apart.sent(place.refusals, now);
         place.status = Status::Sent;
         place.accepted = false;
@@ -1093,9 +1146,14 @@ struct Place {
     /// of its own.
     accepted: bool,
     /// How often it was refused, and if that is why it is judged apart, what is
-    /// known there about the last time it was sent.
+    /// known there about the last time it was sent. And what it does, and what was
+    /// known before it was last sent.
     refusals: u32,
     apart: Option<apart::Flight>,
+    kind: apart::Kind,
+    before: apart::Before,
+    /// `State::progress` before it was sent for the first time.
+    progress: Instant,
     /// Retries left after the next one, how often it went again before its
     /// backoff ended, whether such a try has no answer yet, how much time they
     /// saved, and until when the service asked it to wait.
@@ -1123,6 +1181,13 @@ enum Status {
 tokio::task_local! {
     /// The request for which the current task makes an SDK call.
     static CURRENT: Arc<Turn>;
+}
+
+/// The request being made is sent with this HTTP method.
+pub(super) fn sends(method: &str) {
+    let _ = CURRENT.try_with(|turn| {
+        turn.place.lock().unwrap().kind = apart::Kind::of(method);
+    });
 }
 
 /// Report the end of an attempt at the request being made: the status it was
@@ -1191,6 +1256,11 @@ impl Permit {
     /// Release a slot without counting a request we no longer need to send.
     pub fn unused(mut self) {
         self.unused = true;
+    }
+    /// What the request does.
+    #[cfg(test)]
+    pub fn kind(&self) -> String {
+        format!("{:?}", self.turn.place.lock().unwrap().kind)
     }
     /// The request succeeded after moving `bytes`.
     pub fn completed(&mut self, bytes: u64) {
@@ -1303,6 +1373,9 @@ impl Turn {
                 if place.apart.is_some() {
                     state.apart.quiet_from(started, now);
                 }
+                if place.refusals == 0 {
+                    state.progress = now;
+                }
                 drop(place);
                 if let Some(pressure) = &mut state.pressure {
                     pressure.quiet_from(now);
@@ -1334,6 +1407,8 @@ impl Budget {
                 old: 0,
                 control,
                 pressure: None,
+                persistent: super::DEFAULT_RETRIES >= ENOUGH_RETRIES,
+                progress: now,
                 alarm: None,
                 refused: 0,
                 room: limit,
@@ -1352,8 +1427,10 @@ impl Budget {
         }
     }
     /// Expect each request to be sent again up to `retries` times.
-    pub fn retries(self, retries: u32) -> Self {
-        Self { retries, ..self }
+    pub fn retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self.state.get_mut().unwrap().persistent = retries >= ENOUGH_RETRIES;
+        self
     }
     /// Admit requests only within `ceiling` as well, which other budgets
     /// may share.
@@ -1518,6 +1595,9 @@ impl Budget {
                         accepted: false,
                         refusals: 0,
                         apart: None,
+                        kind: Default::default(),
+                        before: Default::default(),
+                        progress: now,
                         retries: self.retries,
                         skipped: 0,
                         early: false,
@@ -1552,19 +1632,11 @@ impl Budget {
         turn.resume();
         let mut state = self.state.lock().unwrap();
         // A count the user fixed stays, and its requests keep their slots.
-        let Some(control) = &mut state.control else {
+        if state.control.is_none() {
             return;
-        };
-        control.policy.refused();
-        control.window.start = None;
-        control.opening = None;
+        }
         let (now, before) = (Instant::now(), state.limit);
         let mut place = turn.place.lock().unwrap();
-        let in_flight = state.active;
-        let soon = self.retries >= ENOUGH_RETRIES;
-        state
-            .pressure
-            .get_or_insert_with(|| Pressure::new(before, in_flight, soon, now));
         place.retries = place.retries.saturating_sub(1);
         place.until = now + wait;
         place.status = Status::Refused {
@@ -1572,6 +1644,7 @@ impl Budget {
         };
         place.shared = None;
         state.refused += 1;
+        state.advance(now);
         state.leave(&place, now);
         state.tried(&mut place, Some(true), now);
         state.answered(true, &place, now);
@@ -1642,6 +1715,10 @@ impl Budget {
                 state.answered(false, &place, now);
             }
             state.finished(now, place.since, permit);
+            if permit.unused && state.progress == place.since {
+                // It has not used its turn.
+                state.progress = place.progress;
+            }
         } else {
             // It was refused for the last time.
             state.refused -= 1;

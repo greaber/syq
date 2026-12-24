@@ -1470,6 +1470,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     // `NativeRemoveListed`.
     let mut removal_listing = crate::native_rm::Listed::default();
     let mut scans: Option<PendingScans> = None;
+    // A file of a batch could not be written (`ApplyAfterFiles`).
+    let mut file_failed = false;
     // A restricted session looks at nothing before it is authorized.
     let ordinary = checker.is_none() && source_permit.is_none();
     loop {
@@ -1516,6 +1518,14 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 "request is allowed only on the control connection".into(),
             ))?;
             continue;
+        }
+        // From here on it is an ordinary request, with every check of one.
+        if let Request::ApplyAfterFiles { ops: changes } = req {
+            if file_failed {
+                w.write_msg(&Response::NotApplied)?;
+                continue;
+            }
+            req = Request::Apply { ops: changes };
         }
         // From here on it is an ordinary scan, with every check of one.
         let mut contents = 0;
@@ -1617,6 +1627,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             Some(gate) => match gate.authorize(&mut req, over_ssh) {
                 Ok(settlement) => Some(settlement),
                 Err(error) => {
+                    file_failed |= req.writes_small_files();
                     let error = format!("{error:#}");
                     // A refused piece fails its patch, whose end reports it;
                     // a refused end abandons the patch.
@@ -2244,6 +2255,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                         None => execute(&mut ops),
                     }
                 };
+                file_failed |= other.writes_small_files() && !resp.wrote_every_file();
                 if let (Some(gate), Some(settlement)) = (&mut stream_gate, settlement) {
                     gate.settle(settlement, &resp, ops.patch_stream_open());
                 }
@@ -2575,7 +2587,7 @@ fn serve_tcp(
     // shutdown. Darwin propagates that status flag to accepted sockets, while
     // Linux does not. Framed connections use blocking I/O on every platform.
     stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
+    crate::conn::set_up_data_connection(&stream)?;
     // Scanners and stray connections must not hold a thread forever.
     let handshake_timeout = handshake_deadline
         .checked_duration_since(std::time::Instant::now())
