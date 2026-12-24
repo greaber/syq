@@ -137,6 +137,7 @@ impl Receiver {
             failed: false,
             failure: None,
             next: Default::default(),
+            tested: Default::default(),
             udp: None,
         };
         let mut sessions = self.sessions.lock().unwrap();

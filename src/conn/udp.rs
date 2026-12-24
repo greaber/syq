@@ -1,10 +1,9 @@
 //! Data connections over UDP, for long paths. `syq_proto::udp` says why.
 //!
 //! The UDP listener is asked for along with the TCP one, and probed along with
-//! the TCP routes, so neither costs a round trip. Setting up a TCP connection
-//! then takes another one, which UDP does without. So an answer over UDP has
-//! until the first of those connections is up to arrive, and a copy whose
-//! probes are not answered loses no time.
+//! the TCP routes, so neither costs a round trip. An answer over UDP comes with
+//! that over TCP, or soon after if a packet is lost. The first worker waits that
+//! long, but no longer than another TCP connection would take to open.
 //!
 //! Many servers are behind a firewall that lets in little more than SSH. It
 //! lets in answers, though. So the request for the listener names the port that
@@ -24,7 +23,7 @@ use syq_proto::udp;
 /// from loss quickly, and takes less CPU time.
 const LONG_ROUND_TRIP: Duration = Duration::from_millis(8);
 /// How long a new connection may take to be answered.
-const HELLO_WAIT: Duration = Duration::from_secs(5);
+pub(super) const HELLO_WAIT: Duration = Duration::from_secs(5);
 
 /// The UDP listener requested over the control connection.
 pub(super) struct RequestedUdp {
@@ -96,11 +95,16 @@ impl UdpListener {
     /// How long an answer to probes over UDP takes, and to find out what firewall
     /// is on the way.
     fn answer_time(&self) -> Duration {
+        self.answer_time_after(self.round_trip)
+    }
+
+    /// The same if a round trip on its way takes this long.
+    fn answer_time_after(&self, round_trip: Duration) -> Duration {
         if self.answers_in_test() {
             return HELLO_WAIT;
         }
         // One of the packets that this takes may be lost, and is sent again soon.
-        self.round_trip + self.grace() + Duration::from_millis(15)
+        round_trip + self.grace() + Duration::from_millis(15)
     }
 
     /// Whether this is a test that needs the answer, however busy the machine is.
@@ -165,6 +169,9 @@ impl Awaited {
 pub(crate) struct UdpRoute {
     listener: UdpListener,
     instead: Instead,
+    /// When the probes began, or later, and how long a TCP connection took from
+    /// then on.
+    probed: (Instant, Duration),
     choice: Mutex<Choice>,
     /// Whether the other way is faster, or UDP fails.
     comparison: Comparison,
@@ -234,16 +241,43 @@ enum Trouble {
 
 impl UdpRoute {
     /// A route to the first of `addresses` that answers the probes, if those are
-    /// the `choice`. They all accept TCP connections.
-    pub(super) fn new(listener: UdpListener, choice: Choice, addresses: Vec<SocketAddr>) -> Self {
+    /// the `choice`. They all accept TCP connections. `probed` is when the probes
+    /// began, and how long the first of those took.
+    pub(super) fn new(
+        listener: UdpListener,
+        choice: Choice,
+        addresses: Vec<SocketAddr>,
+        probed: (Instant, Duration),
+    ) -> Self {
         let wait = if listener.answers_in_test() {
             HELLO_WAIT
         } else {
             listener.grace()
         };
-        let route = Self::with(listener, Instead::Tcp(addresses), choice);
+        let mut route = Self::with(listener, Instead::Tcp(addresses), choice);
+        route.probed = probed;
         route.choose(Instant::now() + wait, false);
         route
+    }
+
+    /// A TCP connection is ready already. Wait for as long as an answer can take,
+    /// but for no longer than another connection would have.
+    pub(super) fn wait_for_answer(&self) {
+        let Instead::Tcp(addresses) = &self.instead else {
+            return;
+        };
+        // Other workers go on meanwhile.
+        let probes = match &*self.choice.lock().unwrap() {
+            Choice::Open(probes) => probes.clone(),
+            _ => return,
+        };
+        let (since, round_trip) = self.probed;
+        let mut deadline = since + self.listener.answer_time_after(round_trip);
+        if !self.listener.answers_in_test() {
+            deadline = deadline.min(Instant::now() + round_trip);
+        }
+        let listening = self.listener.at(addresses.iter().copied());
+        probes.first(&listening, deadline);
     }
 
     /// The first of `addresses` that answers `probes`, which began at `since`, if
@@ -270,6 +304,7 @@ impl UdpRoute {
         Self {
             listener,
             instead,
+            probed: (Instant::now(), Duration::ZERO),
             choice: Mutex::new(choice),
             comparison,
             login: OnceLock::new(),
@@ -693,23 +728,46 @@ fn note_end(label: &str, kind: std::fmt::Arguments) {
     }
 }
 
+/// Ends a connection that is opening, unless this is dropped before its time.
+pub(super) struct Opening {
+    /// Whether it has been ended, or is not going to be.
+    settled: Arc<AtomicBool>,
+    _kept: std::sync::mpsc::Sender<()>,
+}
+
+impl Opening {
+    /// It has opened. This fails if that is too late.
+    pub(super) fn has_opened(self) -> Result<()> {
+        let is_over = self.settled.swap(true, Ordering::Relaxed);
+        anyhow::ensure!(!is_over, "the server took too long to answer");
+        Ok(())
+    }
+}
+
 /// End `stream` after this `time` unless the result is dropped before.
-fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<std::sync::mpsc::Sender<()>> {
+pub(super) fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<Opening> {
     use std::sync::mpsc::{channel, RecvTimeoutError};
     let (kept, dropped) = channel();
     let stream = stream.try_clone()?;
+    let settled = Arc::new(AtomicBool::new(false));
+    let is_settled = settled.clone();
     let watch = std::thread::Builder::new().name("syq-tcp-trial".into());
     watch.spawn(move || {
-        if dropped.recv_timeout(time) == Err(RecvTimeoutError::Timeout) {
+        if dropped.recv_timeout(time) == Err(RecvTimeoutError::Timeout)
+            && !is_settled.swap(true, Ordering::Relaxed)
+        {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     })?;
-    Ok(kept)
+    Ok(Opening {
+        settled,
+        _kept: kept,
+    })
 }
 
 /// Whether `error`, of a new connection of one kind, would meet one of the
 /// other kind too, or the copy was stopped.
-fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
+pub(super) fn fails_either_way(info: &TcpInfo, error: &anyhow::Error) -> bool {
     is_worker_initialization_error(error)
         || crate::resources::exhausted(error)
         || info.pacing.as_ref().is_some_and(TransportPacing::is_over)
@@ -892,8 +950,10 @@ impl RemoteSpec {
         let (udp, role) = (udp.cloned(), role.clone());
         let opened = info.connect_socket().and_then(|stream| {
             // Something on the way may let it open and no more.
-            let _opening = end_unless_dropped(&stream, HELLO_WAIT)?;
-            self.open_tcp(info, stream, udp, compress, role)
+            let opening = end_unless_dropped(&stream, HELLO_WAIT)?;
+            let conn = self.open_tcp(info, stream, udp, compress, role)?;
+            opening.has_opened()?;
+            Ok(conn)
         });
         match opened {
             Ok(conn) => Ok(Some(conn)),
@@ -1139,6 +1199,58 @@ mod tests {
         assert!(probed.udp.is_none() && probed.tried_udp.is_none());
     }
 
+    /// A TCP connection that nobody needs does not wait at the server.
+    #[test]
+    fn the_connection_that_showed_the_way_is_kept_unless_udp_works() {
+        let server = Server::start(true);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let probed = server.probed(&["127.0.0.1"], server.listener(20, 0));
+            if probed.tested.take("127.0.0.1").is_none() {
+                assert!(probed.udp.unwrap().works());
+                break;
+            }
+            // On a busy machine the answer can come too late for that.
+            assert!(Instant::now() < deadline);
+        }
+        // It is too near for UDP.
+        let probed = server.probed(&["127.0.0.1"], server.listener(20, 8000));
+        assert!(!probed.udp.is_some_and(|udp| udp.works()));
+        assert!(probed.tested.take("127.0.0.1").is_some());
+    }
+
+    /// Its worker waits with a TCP connection at hand. The others do not.
+    #[test]
+    fn one_worker_waits_for_an_answer_over_udp() {
+        let mut server = Server::silent(true);
+        let long = Duration::from_secs(20);
+        let listener = server.listener(long.as_millis() as u64, 0);
+        let route = server.probed_for(long, &["127.0.0.1"], listener).udp;
+        let mut route = route.unwrap();
+        assert!(!route.works());
+        // TCP takes a shorter way than SSH does, so UDP would, too.
+        let started = Instant::now();
+        route.wait_for_answer();
+        assert!(!route.works());
+        assert!(started.elapsed() < long / 2);
+        route.probed.1 = long;
+        let route = Arc::new(route);
+        let waits = route.clone();
+        let waiting = std::thread::spawn(move || waits.wait_for_answer());
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(100) {
+            assert!(!route.works());
+            assert!(!waiting.is_finished());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.answer();
+        waiting.join().unwrap();
+        assert!(route.works());
+        assert!(started.elapsed() < long / 2);
+        // It is settled, so there is nothing to wait for.
+        route.wait_for_answer();
+    }
+
     #[test]
     fn a_blocked_port_is_remembered_until_udp_answers() {
         let cache = crate::test_support::tempdir().unwrap();
@@ -1261,8 +1373,14 @@ mod tests {
         let in_time = started.elapsed() < time;
         assert!(!in_time || !ended(stream));
         let stream = connect(Duration::from_secs(20));
-        let _kept = end_unless_dropped(&stream, time).unwrap();
+        let kept = end_unless_dropped(&stream, time).unwrap();
         assert!(ended(stream));
+        // An answer that came meanwhile is too late.
+        assert!(kept.has_opened().is_err());
+        let stream = connect(4 * time);
+        let kept = end_unless_dropped(&stream, Duration::from_secs(20)).unwrap();
+        kept.has_opened().unwrap();
+        assert!(!ended(stream));
     }
 
     #[test]

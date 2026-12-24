@@ -352,6 +352,9 @@ pub struct Root {
     /// layer's device (kernels before 5.7, without `xino`).
     #[cfg(target_os = "linux")]
     type_facts: OnceLock<&'static crate::fs_caps::TypeFacts>,
+    /// Whether every directory beneath this one is in the same tree (`one_tree`).
+    #[cfg(target_os = "linux")]
+    one_tree: OnceLock<bool>,
     /// Whether the root's own held filesystem is APFS, once queried. Because
     /// `directory` pins that mount for the lifetime of `Root`, its device
     /// number cannot be reassigned to another volume beneath this handle.
@@ -484,6 +487,8 @@ impl Root {
             partial_name_limits: OnceLock::new(),
             #[cfg(target_os = "linux")]
             type_facts: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            one_tree: OnceLock::new(),
             #[cfg(target_os = "macos")]
             root_is_apfs: OnceLock::new(),
             network: OnceLock::new(),
@@ -632,9 +637,35 @@ impl Root {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn mutation_permit(&self, path: &RelativePath) -> Result<directory_gate::Permit> {
+    fn mutation_permit(&self, path: &RelativePath) -> Result<directory_gate::Turn> {
         let (parents, _) = path.leaf()?;
-        Ok(directory_gate::acquire(self.identity, parents))
+        Ok(self.turn_among(parents, false))
+    }
+
+    /// Whether changes to all directories beneath this root wait for each
+    /// other (`TypeFacts::one_tree`). Subvolumes have trees of their own but
+    /// are counted in. With another filesystem mounted beneath, which can be
+    /// slow, they are not made to wait for it.
+    #[cfg(target_os = "linux")]
+    fn one_tree(&self) -> bool {
+        *self.one_tree.get_or_init(|| {
+            self.type_facts().one_tree && !crate::fs_caps::has_mounts_beneath(&self.directory)
+        })
+    }
+
+    /// Take a turn among those who change the same directory, or any directory
+    /// beneath roots on this device if they are all in one tree.
+    #[cfg(any(target_os = "linux", test))]
+    fn turn_among(&self, parents: &[u8], network: bool) -> directory_gate::Turn {
+        #[cfg(target_os = "linux")]
+        if self.one_tree() {
+            let tree = RootIdentity {
+                ino: 0,
+                ..self.identity
+            };
+            return directory_gate::turn(tree, b"", false);
+        }
+        directory_gate::turn(self.identity, parents, network)
     }
 
     /// Whether replacing files beneath this root is bounded per filesystem.
@@ -741,6 +772,7 @@ impl Root {
         #[cfg(debug_assertions)]
         if [
             "SYQ_TEST_FAIL_WRITER_CLOSE",
+            "SYQ_TEST_FAIL_FIRST_CLOSE",
             "SYQ_TEST_CONSERVATIVE_FILESYSTEM",
         ]
         .iter()
@@ -1042,7 +1074,7 @@ impl Root {
         let (_parents, _) = path.leaf()?;
         Ok(MutationTurn {
             #[cfg(any(target_os = "linux", test))]
-            _turn: directory_gate::turn(self.identity, _parents, self.on_network_file_system()),
+            _turn: self.turn_among(_parents, self.on_network_file_system()),
         })
     }
 

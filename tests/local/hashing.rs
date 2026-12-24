@@ -1236,8 +1236,10 @@ fn a_file_whose_data_is_corrupted_in_transit_fails_retryably() {
     // sender. The file fails with a message saying to rerun the command,
     // and its record says it is retryable; the rerun copies it.
     let ranges = &["--performance-tuning=copy-path=ranges,request-size=1M"][..];
+    // On btrfs a small file is cloned otherwise, and nothing is sent.
+    let sent = &["--resource-limits=bandwidth=1G"][..];
     for (case, size, extra, remote) in [
-        ("small files", 1 << 10, &[][..], false),
+        ("small files", 1 << 10, sent, false),
         ("ranges", 3 << 20, ranges, false),
         ("remote ranges", 3 << 20, ranges, true),
     ] {
