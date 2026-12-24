@@ -2361,7 +2361,11 @@ impl Worker {
             // uses the regular userspace path (also useful for mounted NFS paths).
             // Reuse needs comparison only when there is a final file to compare.
             // Fresh files can still use the whole-file shortcut with reuse enabled.
-            let compare_existing = final_file.is_some() && reuse_blocks;
+            let from_snapshot = {
+                let jobs = self.sched.jobs.lock().unwrap();
+                self.starts_from_snapshot(&jobs, idx, &jobs[idx])
+            };
+            let compare_existing = (final_file.is_some() || from_snapshot) && reuse_blocks;
             if !(compare_existing || job.attempt > 0 && reuse_blocks)
                 && self
                     .opts
@@ -2445,7 +2449,7 @@ impl Worker {
                         }
                         let prepared = self.prepare_file(idx, &job, false)?;
                         if prepared.partial_size.is_some() {
-                            return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
+                            return Ok(Plan::Send(self.resume_ranges(idx, &job, false)?));
                         }
                         if !self.whole_file_hashes(size) {
                             return Ok(Plan::Send(self.stage_large_file(idx, &job, true)?));
@@ -2464,11 +2468,14 @@ impl Worker {
 
             // One receiver turn now both observes resumable state and prepares
             // it. When a final-file basis exists, leave an absent sidecar
-            // absent until the content comparison shows a difference.
+            // absent until the content comparison shows a difference, or has an
+            // older version in a snapshot to compare.
             let prepared = self.prepare_file(
                 idx,
                 &job,
-                inplace || !final_is_file || (!reuse_blocks && (!checksum || job.replace)),
+                inplace
+                    || !(final_is_file || from_snapshot)
+                    || (!reuse_blocks && (!checksum || job.replace)),
             )?;
             let inplace_ranges = inplace_diff.map(|diff| diff.ranges);
 
@@ -2486,6 +2493,7 @@ impl Worker {
             // Resume an owned output or a previous invocation's partial,
             // independently of the policy for reusing the final destination.
             if prepared.partial_size.is_some()
+                || from_snapshot
                 || (prepared.has_candidates && !reuse_blocks && (!checksum || !final_is_file))
             {
                 if size == 0 {
@@ -2496,7 +2504,7 @@ impl Worker {
                     }
                     return Ok(Plan::Send(vec![]));
                 }
-                return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
+                return Ok(Plan::Send(self.resume_ranges(idx, &job, from_snapshot)?));
             }
             // A file the receiver will not keep is replaced as a changed file
             // is, whatever its contents: with block reuse, a stage is seeded
@@ -2554,7 +2562,7 @@ impl Worker {
                     }
                     let prepared = self.prepare_file(idx, &job, true)?;
                     if prepared.partial_size.is_some() || prepared.has_candidates {
-                        return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
+                        return Ok(Plan::Send(self.resume_ranges(idx, &job, false)?));
                     }
                 }
                 return Ok(Plan::Send(full()));
@@ -2576,7 +2584,7 @@ impl Worker {
                 )?));
             }
             if prepared.has_candidates {
-                return Ok(Plan::Send(self.resume_ranges(idx, &job)?));
+                return Ok(Plan::Send(self.resume_ranges(idx, &job, false)?));
             }
             // Only a new, whole upload can use these short refill ranges.
             // Partials, comparisons and source-change retries keep their
@@ -3071,9 +3079,16 @@ impl Worker {
         })
     }
 
-    fn resume_ranges(&mut self, idx: usize, job: &WorkerJob) -> Result<Vec<(u64, u64)>> {
+    /// With `from_snapshot`, the older version in a snapshot is compared where
+    /// there is no partial to resume from.
+    fn resume_ranges(
+        &mut self,
+        idx: usize,
+        job: &WorkerJob,
+        from_snapshot: bool,
+    ) -> Result<Vec<(u64, u64)>> {
         if !self.whole_file_hashes(job.entry.size) {
-            return self.stage_large_file(idx, job, false);
+            return self.stage_large_file(idx, job, from_snapshot);
         }
         if self.bandwidth_limited_remote_source() {
             // Conditional source reads may return data immediately. Compare
@@ -3085,13 +3100,13 @@ impl Worker {
             return self
                 .diff_with(
                     job,
-                    self.seed_request(job, Some(Vec::new())),
+                    self.seed_request(job, (!from_snapshot).then(Vec::new)),
                     "seed partial",
                     &mut None,
                 )
                 .map(|diff| diff.ranges);
         }
-        self.stage_comparison(idx, job, false)?;
+        self.stage_comparison(idx, job, from_snapshot)?;
         Ok(if job.entry.size == 0 {
             vec![]
         } else {
@@ -5035,7 +5050,10 @@ impl Worker {
 
 /// What a failed request about snapshot files is reported as.
 const SNAPSHOT_REQUEST: &str = "snapshot basis";
-const UNUSED: SnapshotReply = SnapshotReply::Unused { partials: false };
+const UNUSED: SnapshotReply = SnapshotReply::Unused {
+    partials: false,
+    older: false,
+};
 
 /// Where snapshot directories hold `job`'s file: its path in the copy's
 /// destination, or, for a file copied to an exact name, that name.

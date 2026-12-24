@@ -14392,7 +14392,10 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
                 if file.path[0] < b'c' {
                     SnapshotReply::Ready { partials: false }
                 } else {
-                    SnapshotReply::Unused { partials: false }
+                    SnapshotReply::Unused {
+                        partials: false,
+                        older: false,
+                    }
                 }
             }),
             Request::PublishSnapshots(links) => linked(&links),
@@ -14523,7 +14526,10 @@ fn snapshot_pull_compares_contents_before_the_last_source_check() {
             match (file.path[0], &file.plan.hash) {
                 (b'a' | b'b', None) => SnapshotReply::NeedsHash,
                 (b'a', Some(_)) => SnapshotReply::Ready { partials: false },
-                _ => SnapshotReply::Unused { partials: false },
+                _ => SnapshotReply::Unused {
+                    partials: false,
+                    older: false,
+                },
             }
         })),
         _ => None,
@@ -14657,7 +14663,10 @@ fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
     answer_instead(&dst, |request| match request {
         Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
             match (file.path[0], file.reserved) {
-                (b'c'.., _) => SnapshotReply::Unused { partials: false },
+                (b'c'.., _) => SnapshotReply::Unused {
+                    partials: false,
+                    older: false,
+                },
                 (name, None) => SnapshotReply::Shared((1, name.into())),
                 (name, reserved) => {
                     assert_eq!(reserved, Some((1, name.into())));
@@ -14723,7 +14732,10 @@ fn snapshot_pull_lets_others_copy_while_names_of_one_file_are_linked_in_turn() {
                 match (file.path[0] < b'e', file.reserved) {
                     (true, None) => SnapshotReply::Shared((1, 2)),
                     (true, _) => SnapshotReply::Ready { partials: false },
-                    (false, _) => SnapshotReply::Unused { partials: false },
+                    (false, _) => SnapshotReply::Unused {
+                        partials: false,
+                        older: false,
+                    },
                 }
             }))
         }
@@ -14782,7 +14794,10 @@ fn snapshot_pull_leaves_a_miss_with_earlier_partials_to_a_look_of_its_own() {
             if file.path[0] < b'c' {
                 SnapshotReply::Ready { partials }
             } else {
-                SnapshotReply::Unused { partials }
+                SnapshotReply::Unused {
+                    partials,
+                    older: false,
+                }
             }
         })),
         _ => None,

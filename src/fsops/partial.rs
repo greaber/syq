@@ -1508,9 +1508,10 @@ impl FsOps {
             && basis_size.unwrap_or(0) == 0
             && input.is_none()
         {
-            input = held
-                .map(|held| held.file)
-                .or_else(|| target.root.open_regular_read(&target.relative).ok());
+            let open_noatime = self.inode_preservation.open_noatime;
+            input = held.map(|held| held.file).or_else(|| {
+                snapshots::final_or_older_file(&target, open_noatime).map(|(file, _)| file)
+            });
             selected_final = input.as_ref().and(final_ranges);
             final_donor = input.is_some();
         }
@@ -1839,7 +1840,8 @@ impl FsOps {
                 }
             }
             if donor.is_none() && allow_final {
-                donor = target.root.open_regular_read(&target.relative).ok();
+                let open_noatime = self.inode_preservation.open_noatime;
+                donor = snapshots::final_or_older_file(target, open_noatime).map(|(file, _)| file);
             }
             let Some(file) = donor else {
                 return Ok(None);
@@ -3215,7 +3217,8 @@ impl FsOps {
             // Only the bytes need to survive this request. Keeping a donor
             // descriptor in the window would pin replaced files after an error
             // or cancellation, while the connection continues serving other work.
-            let Ok(file) = target.root.open_regular_read(&target.relative) else {
+            let open_noatime = self.inode_preservation.open_noatime;
+            let Some((file, older)) = snapshots::final_or_older_file(&target, open_noatime) else {
                 return Ok(vec![
                     self.hash_policy.algorithm.hash(&[]);
                     u64::from(len).div_ceil(block) as usize
@@ -3235,7 +3238,9 @@ impl FsOps {
                     copy_id: *partial.id,
                     attempt,
                     blocks: Vec::new(),
-                    sparse: metadata.blocks().saturating_mul(512) < metadata.len(),
+                    // A snapshot's holes can be on a filesystem that has them
+                    // when this one does not.
+                    sparse: !older && metadata.blocks().saturating_mul(512) < metadata.len(),
                 });
             let retained: u64 = window
                 .blocks
@@ -3271,6 +3276,12 @@ impl FsOps {
                                 Ok(0) => break,
                                 Ok(n) => got += n,
                                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                // The copy does not need a snapshot: the
+                                // source has these bytes.
+                                Err(_) if older => {
+                                    got = 0;
+                                    break;
+                                }
                                 Err(e) => return Err(e.into()),
                             }
                         }
@@ -3319,6 +3330,7 @@ impl FsOps {
         while pos < end {
             let n = (end - pos).min(block) as usize;
             let bytes = &mut buffer[..n];
+            let mut lost = false;
             {
                 let reading = self
                     .operation
@@ -3327,8 +3339,13 @@ impl FsOps {
                     let known = file.metadata()?;
                     self.read_end(&file, &known, end, || Ok(file.read_exact_at(bytes, pos)?))?
                         .context("invalid hash window")?;
-                } else {
-                    file.read_exact_at(bytes, pos)?;
+                } else if let Err(error) = file.read_exact_at(bytes, pos) {
+                    // As a clone, the stage can hold damaged blocks of an
+                    // older file: the source sends them again.
+                    lost = error.raw_os_error() == Some(libc::EIO);
+                    if !lost {
+                        return Err(error.into());
+                    }
                 }
                 reading.bytes(n as u64);
             }
@@ -3336,6 +3353,7 @@ impl FsOps {
                 let _hash = self
                     .operation
                     .span(crate::transfer_observations::Stage::Hashing);
+                let bytes = if lost { &[] } else { &*bytes };
                 hashes.push(self.hash_policy.algorithm.hash(bytes));
             }
             pos += n as u64;
