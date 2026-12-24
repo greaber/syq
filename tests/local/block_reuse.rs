@@ -1096,7 +1096,7 @@ fn a_large_file_that_grew_and_changed_at_its_old_end_reuses_its_blocks_in_place(
     for pull in [false, true] {
         let summary = replace_remotely(&source, &old, pull);
         let sent = summary["bytes_transferred"].as_u64().unwrap();
-        assert!(sent >= 170_000 && sent < 2 << 20, "{summary}");
+        assert!((170_000..2 << 20).contains(&sent), "{summary}");
     }
 }
 
