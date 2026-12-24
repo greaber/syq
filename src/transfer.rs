@@ -1407,7 +1407,9 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                     };
                     let handing_on = || {
                         // Debug output would go on after the command.
-                        let multiplexer = (keep && !crate::output::debug())
+                        let ends = crate::output::debug()
+                            || crate::process::signals::operation_may_leave_its_login();
+                        let multiplexer = (keep && !ends)
                             .then(|| SshMultiplexer::handing_on().ok())
                             .flatten()?;
                         // Such a login does not run in this directory.

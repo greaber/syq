@@ -1,6 +1,7 @@
 //! A login that goes on to the next command (`src/conn/kept_login.rs`).
 use super::*;
 use std::net::TcpListener;
+use std::os::unix::process::ExitStatusExt as _;
 use std::time::{Duration, Instant};
 
 /// Stands in for OpenSSH: prints a configuration for `-G`, stays in the
@@ -73,7 +74,11 @@ if joined or options.get('ProxyCommand') == 'false':
         sys.exit(255)
     # A client of another ssh ends like this on a signal.
     signal.signal(signal.SIGINT, lambda *_: os._exit(255))
-    sys.exit(subprocess.call(['/bin/sh', '-c', arguments[-1]]))
+    status = subprocess.call(['/bin/sh', '-c', arguments[-1]])
+    if os.path.exists(root + '/lingers'):
+        open(root + '/lingering', 'w')
+        time.sleep(1)
+    sys.exit(status)
 elif master == 'yes':
     fetch_connection()
     persist = options['ControlPersist']
@@ -335,13 +340,43 @@ fn an_interrupted_copy_from_a_pipe_ends_its_login() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
-        unsafe { libc::kill(-(syq.id() as i32), signal) };
+        // When a terminal is closed, its shell and the system can both send one.
+        for _ in 0..2 {
+            unsafe { libc::kill(-(syq.id() as i32), signal) };
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let output = syq.wait_with_output().unwrap();
         drop(pipe);
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        if signal == libc::SIGHUP {
+            assert_eq!(output.status.signal(), Some(signal), "{output:?}");
+            assert_eq!(told, "");
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(told, "syq: descriptor copy cancelled\n");
+        }
         assert_eq!(server.logged(), ["joins", "joins", "is told to end"]);
         assert_eq!(server.copy(|_| ()), [KEPT]);
     }
+}
+
+/// The copy is complete, but syq still waits for its sessions to end.
+#[test]
+fn a_signal_while_a_copy_from_a_pipe_closes_its_connections_ends_its_login() {
+    let server = Server::new();
+    assert_eq!(server.copy(|_| ()), [KEPT]);
+    write(&server.t.path("lingers"), b"");
+    let target = server.t.s("copy");
+    let mut syq = server.piped(&["--src-fd", "0", "--to", "server", "--as", &target]);
+    syq.stdin.take().unwrap().write_all(b"payload").unwrap();
+    wait_for("the end", Duration::from_secs(20), || {
+        server.t.path("lingering").exists()
+    });
+    unsafe { libc::kill(syq.id() as i32, libc::SIGTERM) };
+    syq.wait_with_output().unwrap();
+    fs::remove_file(server.t.path("lingers")).unwrap();
+    assert_eq!(server.logged(), ["joins", "joins", "is told to end"]);
+    assert_eq!(server.copy(|_| ()), [KEPT]);
 }
 
 /// How many sessions the ssh here has opened, and how many commands used one

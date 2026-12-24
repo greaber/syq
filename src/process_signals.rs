@@ -11,6 +11,7 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 
 static OPERATION_CANCELS: AtomicBool = AtomicBool::new(false);
 static OPERATION_CANCELLED: AtomicBool = AtomicBool::new(false);
+static OPERATION_ENDS_ITS_LOGIN: AtomicBool = AtomicBool::new(false);
 
 /// This process runs an operation that cancels gracefully on SIGINT and
 /// SIGTERM (`interrupt_and_terminate`), such as a descriptor copy: nothing
@@ -22,6 +23,17 @@ pub(crate) fn mark_operation_cancels_on_signals() {
 /// Whether `mark_operation_cancels_on_signals` was called.
 pub(crate) fn operation_cancels_on_signals() -> bool {
     OPERATION_CANCELS.load(Ordering::Relaxed)
+}
+
+/// Such an operation handles these signals from now on until it has ended its
+/// SSH login. Until then, one that ends the process could leave it open.
+pub(crate) fn mark_operation_ends_its_login() {
+    OPERATION_ENDS_ITS_LOGIN.store(true, Ordering::Relaxed);
+}
+
+/// Whether a signal can end this process while its SSH login stays open.
+pub(crate) fn operation_may_leave_its_login() -> bool {
+    operation_cancels_on_signals() && !OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed)
 }
 
 /// Whether such an operation has received one of them.
@@ -170,17 +182,18 @@ impl OperationSignal {
         if inherited_is_ignored(kind.as_raw_value())? {
             Ok(Self(None))
         } else {
-            Ok(Self(Some(signal(kind)?)))
+            let listener = signal(kind)?;
+            // The listener can be polled much later, or not any more.
+            let note = || OPERATION_CANCELLED.store(true, Ordering::Relaxed);
+            // Only an atomic runs in the handler.
+            unsafe { signal_hook::low_level::register(kind.as_raw_value(), note) }?;
+            Ok(Self(Some(listener)))
         }
     }
 
     pub(crate) async fn recv(&mut self) -> Option<()> {
         match &mut self.0 {
-            Some(signal) => {
-                let received = signal.recv().await;
-                OPERATION_CANCELLED.store(true, Ordering::Relaxed);
-                received
-            }
+            Some(signal) => signal.recv().await,
             None => std::future::pending().await,
         }
     }
