@@ -12419,7 +12419,7 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
     group.0.gid = fs::metadata(tree.path()).unwrap().gid();
     assert_eq!(run(Some(0o755), group.clone(), true, long, "older"), all);
     group.0.gid = 3_000_000_000;
-    let other = if is_superuser() || cfg!(not(target_os = "linux")) {
+    let other = if crate::restricted::may_be_privileged() || cfg!(not(target_os = "linux")) {
         none
     } else {
         all
