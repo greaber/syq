@@ -7,7 +7,8 @@ use anyhow::ensure;
 use std::collections::BTreeSet;
 
 /// Judge each group of `paths` beneath `root`, of which `groups` has the sizes. From
-/// `minimum` paths on, several threads look at them.
+/// `minimum` paths on, several threads look at them. If what else is in their directories
+/// is a `secret`, no verdict depends on it.
 ///
 /// Two names are only told apart by evidence. If there is none, they are one.
 pub(crate) fn judge_names(
@@ -15,6 +16,7 @@ pub(crate) fn judge_names(
     mut paths: &[PathBytes],
     groups: &[u32],
     minimum: usize,
+    secret: bool,
 ) -> Result<Vec<NameVerdict>> {
     let found = look_up(root, paths, minimum).into_iter();
     let mut found = found.collect::<Result<Vec<_>>>()?.into_iter();
@@ -45,7 +47,7 @@ pub(crate) fn judge_names(
     // If a directory does not take yet another spelling of a name for it, it takes none.
     // If this cannot be found out, it tells nothing.
     let others = unsure.iter().map(|(_, group, _)| other_spelling(group));
-    let others: Vec<_> = others.collect();
+    let others: Vec<_> = others.map(|other| other.filter(|_| !secret)).collect();
     let known: Vec<_> = others.iter().flatten().cloned().collect();
     let mut known = look_up(root, &known, minimum).into_iter();
     let mut sets = Vec::new();
@@ -62,6 +64,8 @@ pub(crate) fn judge_names(
     follow(root, &mut all)?;
     for routes in all {
         verdicts[routes.verdict] = match routes.judge() {
+            // It is not certain if there is another that looks like them.
+            Some(NameVerdict::One(one, other)) if secret => NameVerdict::Unsure(one, other),
             Some(verdict) => verdict,
             None if routes.numbered => continue,
             None => NameVerdict::Alone,
@@ -337,7 +341,9 @@ impl FsOps {
         let root = root.context("names are judged beneath a destination")?;
         let each = paths.iter().map(Vec::as_slice);
         let minimum = self.destination_parallel_minimum(paths.len(), each);
-        judge_names(&root, paths, groups, minimum)
+        // Its sender may only look at what it was allowed to send.
+        let secret = self.restricted_destination();
+        judge_names(&root, paths, groups, minimum, secret)
     }
 }
 
@@ -388,7 +394,7 @@ mod tests {
                 (&["File", "FILE", "file"], NameVerdict::Missing(1)),
                 (&["b/A", "b/a", "b/A"], NameVerdict::One(0, 2)),
             ] {
-                let judged = judge_names(&root, &bytes(group), &[group.len() as u32], 2);
+                let judged = judge_names(&root, &bytes(group), &[group.len() as u32], 2, false);
                 let judged = judged.unwrap().into_iter().map(|verdict| match verdict {
                     // Only the numbers and another spelling tell about others.
                     NameVerdict::Alone if !trusted => NameVerdict::Apart,
@@ -399,7 +405,7 @@ mod tests {
         }
         // Several groups, and sizes that do not fit.
         let paths = bytes(&["File", "file", "A/x", "A/z"]);
-        let judged = |groups: &[u32]| judge_names(&root, &paths, groups, 2);
+        let judged = |groups: &[u32]| judge_names(&root, &paths, groups, 2, false);
         let verdicts = [NameVerdict::Apart, NameVerdict::Missing(1)];
         assert_eq!(judged(&[2, 2]).unwrap(), verdicts);
         for groups in [&[2, 1][..], &[2, 3], &[4, 0], &[0, 4], &[]] {
@@ -494,7 +500,8 @@ mod tests {
         let set = |mode| fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
         for mode in [0o700, 0] {
             set(mode);
-            let judged = judge_names(&root, &bytes(&["Photos/sub", "photos/sub"]), &[2], 2);
+            let paths = bytes(&["Photos/sub", "photos/sub"]);
+            let judged = judge_names(&root, &paths, &[2], 2, false);
             set(0o700);
             assert_eq!(judged.unwrap(), [NameVerdict::Alone], "{mode:o}");
         }

@@ -4561,6 +4561,11 @@ fn prune_lookup_is_confined_to_authorized_observation_paths() {
 
 #[test]
 fn names_are_only_judged_where_the_authority_allows() {
+    // Numbers would tell the first two apart, whatever else is there.
+    let _profiles = crate::fsops::override_profiles_for_test(|_, profile| crate::fsops::Profile {
+        link_counts_trusted: false,
+        ..profile
+    });
     let temporary = crate::test_support::tempdir().unwrap();
     let root = temporary.path().join("root");
     let target = root.join("target");
@@ -4574,13 +4579,22 @@ fn names_are_only_judged_where_the_authority_allows() {
             .into(),
         groups: vec![2],
     };
-    let mut request = names([&file, &target.join("missing")]);
-    authority.authorize(&mut request, false).unwrap();
-    let response = authority.test_ops().handle(&request);
-    let proto::Response::NamesJudged(verdicts) = response else {
-        panic!("names not judged: {response:?}")
+    let judged = |mut request: Request| {
+        authority.authorize(&mut request, false).unwrap();
+        match authority.test_ops().handle(&request) {
+            proto::Response::NamesJudged(verdicts) => verdicts,
+            response => panic!("names not judged: {response:?}"),
+        }
     };
-    assert_eq!(verdicts, [proto::NameVerdict::Missing(1)]);
+    let missing = judged(names([&file, &target.join("missing")]));
+    assert_eq!(missing, [proto::NameVerdict::Missing(1)]);
+    // The answer does not tell whether there is a third one like them.
+    let other = target.join("file");
+    fs::write(&other, b"other").unwrap();
+    for _ in 0..2 {
+        assert_eq!(judged(names([&file, &other])), [proto::NameVerdict::Alone]);
+        fs::write(target.join("FilE"), b"").unwrap();
+    }
     for outside in [&root.join("other"), &target] {
         let mut outside = names([&file, outside]);
         assert!(authority.authorize(&mut outside, false).is_err());

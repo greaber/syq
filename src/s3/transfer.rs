@@ -1245,7 +1245,8 @@ impl Engine {
                 let root = &destination.root;
                 lookalikes::settle(alike, b"", &self.progress, |paths, sizes| {
                     let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
-                    judge_names(root, &paths, sizes, minimum).context("look for the moved files")
+                    judge_names(root, &paths, sizes, minimum, false)
+                        .context("look for the moved files")
                 })?;
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(
