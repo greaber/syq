@@ -2092,9 +2092,16 @@ impl FsOps {
         results
     }
 
-    /// With transfer integrity, check the contents a put carries.
+    /// With transfer integrity, check the contents a put carries. One that
+    /// carries none is refused where an earlier file could not be cloned.
     pub(super) fn check_put(&self, put: &SmallPut) -> Result<()> {
-        if put.clone_of.is_some() {
+        if let Some(clone) = &put.clone_of {
+            let root = self.destination_root.as_ref();
+            let devices = root.map(|root| (clone.scanned.dev, root.identity().dev));
+            let refused = unclonable_devices().lock().unwrap();
+            if devices.is_some_and(|devices| refused.contains(&devices)) {
+                return Err(NotCloned::AnyFile.into());
+            }
             return Ok(());
         }
         self.check_payload(&put.data, put.hash)
@@ -2289,6 +2296,26 @@ impl FsOps {
             |(index, _)| match written.next().expect("one result per stage") {
                 Ok(()) => true,
                 Err(error) => {
+                    results[*index] = Err(wire_error(&error));
+                    false
+                }
+            },
+        );
+        let rechecked = self.recheck_clones(stages.iter().map(|(index, _)| &puts[*index]));
+        let mut rechecked = match rechecked {
+            Ok(rechecked) => rechecked.into_iter(),
+            Err(error) => {
+                for (index, _) in stages {
+                    results[index] = Err(wire_error(&error));
+                }
+                return;
+            }
+        };
+        stages.retain(
+            |(index, stage)| match rechecked.next().expect("one result per stage") {
+                Ok(()) => true,
+                Err(error) => {
+                    stream::discard_stage(stage);
                     results[*index] = Err(wire_error(&error));
                     false
                 }
@@ -2582,49 +2609,97 @@ impl FsOps {
 
     /// Clone the source file into a new stage, or copy it where the
     /// filesystem cannot clone it. Whatever is wrong with the source, the
-    /// copy finds out when it reads the file as usual.
+    /// copy finds out when it reads the file as usual. Its path is checked
+    /// again before publication (`recheck_clones`).
     fn clone_small_contents(
         &self,
         stage: &SmallStage,
         clone: &CloneOf,
         unobserved: Option<&AtomicU64>,
     ) -> Result<()> {
-        let check = |file: &File| -> Result<()> {
-            let now = fingerprint(&file.metadata()?);
-            anyhow::ensure!(now == clone.scanned, "the source changed");
-            Ok(())
-        };
         let source = self
             .registered_source_target(&clone.source)
             .and_then(|target| {
                 open_registered_source(&target, self.inode_preservation.open_noatime)
             })
-            .and_then(|file| check(&file).map(|()| file))
-            .context(NotCloned)?;
+            .and_then(|file| {
+                let now = fingerprint(&file.metadata()?);
+                anyhow::ensure!(now == clone.scanned, "the source changed");
+                Ok(file)
+            })
+            .context(NotCloned::ThisFile)?;
         let size = clone.scanned.len;
         let copying = unobserved.is_none().then(|| {
             self.operation
                 .span(crate::transfer_observations::Stage::FilesystemCopy)
         });
         #[cfg(target_os = "linux")]
-        let cloned = crate::local_copy::try_clone(&source, &stage.file, size);
+        let cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
         #[cfg(not(target_os = "linux"))]
-        let cloned = false;
-        if cloned {
+        let cloned: io::Result<()> = Err(io::ErrorKind::Unsupported.into());
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_SMALL_CLONES",
+            format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
+        )?;
+        let Err(refusal) = cloned else {
             if let Some(copying) = copying {
                 copying.bytes(size);
             } else if let Some(total) = unobserved {
                 total.fetch_add(size, Ordering::Relaxed);
             }
-        } else {
-            drop(copying);
-            let mut data = vec![0; size as usize];
-            source.read_exact_at(&mut data, 0).context(NotCloned)?;
-            self.write_small_contents(stage, &data, unobserved)?;
+            return Ok(());
+        };
+        drop(copying);
+        if refusal.raw_os_error() == Some(libc::EXDEV) {
+            // They are on different filesystems. Later files are refused before
+            // they are staged (`check_put`), so that the sender reads them and
+            // sees how long that takes.
+            let devices = (clone.scanned.dev, stage.created.dev());
+            unclonable_devices().lock().unwrap().insert(devices);
         }
+        let mut data = vec![0; size as usize];
+        source
+            .read_exact_at(&mut data, 0)
+            .context(NotCloned::ThisFile)?;
+        self.write_small_contents(stage, &data, unobserved)
+    }
+
+    /// Look the sources of cloned files up again by their paths, as those of
+    /// files that were read are once all of a group have been (`recheck_small_sources`).
+    /// An open file does not show that its directory is another one now.
+    fn recheck_clones<'a>(
+        &self,
+        puts: impl Iterator<Item = &'a SmallPut> + Clone,
+    ) -> Result<Vec<Result<()>>> {
         #[cfg(debug_assertions)]
-        record_test_event("SYQ_TEST_SMALL_CLONES", format_args!("{size}"))?;
-        check(&source).context(NotCloned)
+        if puts.clone().any(|put| put.clone_of.is_some()) {
+            test_race_barrier(
+                "SYQ_TEST_SOURCE_RECHECK_READY_FILE",
+                "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE",
+                "small-file source recheck before publication",
+            )?;
+        }
+        let mut parent = None;
+        let recheck = |put: &SmallPut| {
+            let Some(clone) = &put.clone_of else {
+                return Ok(());
+            };
+            let now = self
+                .registered_source_handle(&clone.source)
+                .and_then(|handle| stat_registered(handle, &mut parent, &clone.source))
+                .context(NotCloned::ThisFile)?;
+            let unchanged = now.is_some_and(|now| {
+                now.kind == Kind::File
+                    && (now.mtime, now.mtime_nsec) == clone.mtime
+                    && crate::sched::SourceFile::from(now).fingerprint() == clone.scanned
+            });
+            if !unchanged {
+                return Err(anyhow::anyhow!("the source changed").context(NotCloned::ThisFile));
+            }
+            Ok(())
+        };
+        Ok(puts.map(recheck).collect())
     }
 
     pub(super) fn write_small_contents(
@@ -2670,6 +2745,9 @@ impl FsOps {
         put: &SmallPut,
         stage: &SmallStage,
     ) -> Result<PublishedStage> {
+        for rechecked in self.recheck_clones(std::iter::once(put))? {
+            rechecked.inspect_err(|_| stream::discard_stage(stage))?;
+        }
         stage.publish(put.condition, self.publication_permissions(), None)
     }
 

@@ -5921,6 +5921,7 @@ fn mapping_receiver_confines_entries_and_protects_existing_parents() {
             ctime: 0,
             ctime_nsec: 0,
         },
+        mtime: (0, 0),
     }));
     let refusal = run(clone).unwrap_err();
     assert!(refusal.to_string().contains("reads no source files"));

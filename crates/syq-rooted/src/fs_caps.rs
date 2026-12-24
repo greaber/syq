@@ -1130,6 +1130,36 @@ fn mount_has_option(file: &File, key: FileSystemKey, option: &[u8]) -> bool {
         })
 }
 
+/// Whether another filesystem is mounted somewhere beneath `directory`, as
+/// far as can be seen.
+#[cfg(target_os = "linux")]
+pub fn has_mounts_beneath(directory: &File) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::fs::read_link(crate::sys::proc_fd_path(directory));
+    path.and_then(|path| {
+        let mounts = std::fs::read("/proc/self/mountinfo")?;
+        Ok(any_mounted_beneath(&mounts, path.as_os_str().as_bytes()))
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn any_mounted_beneath(mounts: &[u8], directory: &[u8]) -> bool {
+    // The file writes these bytes of a path in octal.
+    let mut above = Vec::with_capacity(directory.len() + 1);
+    for &byte in directory.strip_suffix(b"/").unwrap_or(directory) {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' => above.extend(format!("\\{byte:03o}").bytes()),
+            _ => above.push(byte),
+        }
+    }
+    above.push(b'/');
+    mounts.split(|byte| *byte == b'\n').any(|line| {
+        let mounted_at = line.split(|byte| *byte == b' ').nth(4);
+        mounted_at.is_some_and(|path| path.len() > above.len() && path.starts_with(&above))
+    })
+}
+
 /// The superblock options of one mount in `/proc/self/mountinfo`.
 #[cfg(target_os = "linux")]
 fn super_options(mounts: &[u8], mount: u64) -> Option<&[u8]> {
@@ -1560,6 +1590,26 @@ mod tests {
         assert!(kind_has_two_second_mtimes("msdos"));
         for kind in ["exfat", "ext", "apfs", "hfs", "other", "nfs"] {
             assert!(!kind_has_two_second_mtimes(kind), "{kind}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounts_beneath_a_directory_are_found_by_their_paths() {
+        let mounts = b"22 1 0:20 / / rw - btrfs /dev/sda2 rw\n\
+            30 22 0:21 / /srv/back\\040up/nfs rw shared:1 - nfs4 host:/ rw\n\
+            31 22 0:22 / /srv/other rw - ext4 /dev/sdb1 rw\n";
+        for (directory, beneath) in [
+            ("/", true),
+            ("/srv", true),
+            ("/srv/back up", true),
+            ("/srv/back", false),
+            ("/srv/back up/nfs", false),
+            ("/srv/other", false),
+            ("/home", false),
+        ] {
+            let found = any_mounted_beneath(mounts, directory.as_bytes());
+            assert_eq!(found, beneath, "{directory}");
         }
     }
 

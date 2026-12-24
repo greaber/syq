@@ -88,6 +88,7 @@ pub(crate) fn test_job(name: &[u8], size: u64) -> FileJob {
             attempt: 0,
             inplace: false,
             wrote_in_place: false,
+            not_cloned: false,
             in_place_refusal: None,
         },
         dst_entry: None,
@@ -314,6 +315,7 @@ fn jobs_preserve_indexes_snapshots_retries_and_release_capacity() {
                 attempt: 0,
                 inplace: false,
                 wrote_in_place: false,
+                not_cloned: false,
                 in_place_refusal: None,
                 scanned: Default::default(),
             },
@@ -3949,6 +3951,46 @@ fn recycling_keeps_link_counts_and_resets_per_file_state() {
         drop(access);
         assert_eq!(sched.retire_jobs(Some(1)), Some(round != 0));
     }
+}
+
+#[test]
+fn a_later_window_of_a_long_copy_keeps_small_files_in_order() {
+    let sched = Arc::new(Sched::new(4096, 8192));
+    sched.keep_small_files_in_order(1000);
+    sched.limit_jobs(4);
+    sched.release_preflighted_work();
+    for _ in 0..3 {
+        for size in [10, 900, 0, 500] {
+            sched.push_file(test_job(b"directory/name", size));
+        }
+        let access = sched.access_jobs().unwrap();
+        for expected in 0..4 {
+            assert!(matches!(sched.next(), Item::File(idx) if idx == expected));
+            sched.ranges_ready(expected, Vec::new());
+        }
+        drop(access);
+        assert!(sched.retire_jobs(None).is_some());
+    }
+}
+
+#[test]
+fn a_batch_is_read_directory_by_directory_and_there_by_inode() {
+    let sched = Sched::new(4096, 8192);
+    // Files that were created in turn across three directories.
+    let inodes = [("b", 5), ("a", 4), ("c", 9), ("a", 7), ("b", 2), ("a", 8)];
+    for (directory, ino) in inodes {
+        let mut job = test_job(format!("{directory}/{ino}").as_bytes(), 10);
+        job.data.entry.ino = ino;
+        sched.push_file(job);
+    }
+    let mut batch: Vec<usize> = (0..inodes.len()).collect();
+    sched.order_reads(&mut batch);
+    assert_eq!(batch, [0, 1, 2, 3, 4, 5], "only once this is asked for");
+    sched.read_by_inode();
+    sched.order_reads(&mut batch);
+    let order: Vec<_> = batch.iter().map(|&idx| inodes[idx]).collect();
+    let expected = [("b", 2), ("b", 5), ("a", 4), ("a", 7), ("a", 8), ("c", 9)];
+    assert_eq!(order, expected);
 }
 
 /// A scheduler that spreads workers over the directories of a slow

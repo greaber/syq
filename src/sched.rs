@@ -327,7 +327,7 @@ pub struct FileJobData {
     /// How many times a grouped patch of this file found its destination no
     /// longer met the patch's target condition, and the file was compared
     /// again.
-    pub recompared: u32,
+    pub recompared: u16,
     /// The file's source and destination paths (`FileJobData::src` and
     /// the other accessors).
     pub paths: JobPaths,
@@ -347,6 +347,9 @@ pub struct FileJobData {
     /// An earlier attempt wrote this file at its final name, but the
     /// source changed before the receiver could finish its metadata.
     pub wrote_in_place: bool,
+    /// The receiver could not clone this small file (`NotCloned::ThisFile`),
+    /// so the copy reads and sends it.
+    pub not_cloned: bool,
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,
@@ -1687,8 +1690,6 @@ impl Sched {
         self.spreads.store(true, Relaxed);
     }
 
-    /// Whether requests wait for a slow destination alone, which writes and
-    /// closes several files at once.
     /// Read each batch of small files in the order of their inode numbers,
     /// which is mostly that of their data on disk: disks read ahead, and hard
     /// drives need not go back and forth. A network mount gains nothing.
@@ -1696,8 +1697,36 @@ impl Sched {
         self.by_inode.store(true, Relaxed);
     }
 
-    pub fn reads_by_inode(&self) -> bool {
-        self.by_inode.load(Relaxed)
+    /// Put a batch in the order to read it in (`read_by_inode`). The files for
+    /// one directory stay together, as the receiver creates and publishes
+    /// those that follow each other at once.
+    pub fn order_reads(&self, batch: &mut [usize]) {
+        if !self.by_inode.load(Relaxed) {
+            return;
+        }
+        let directories: Vec<usize> = {
+            let g = self.inner.lock().unwrap();
+            batch.iter().map(|&idx| g.files.group_of[idx]).collect()
+        };
+        let mut files: Vec<_> = {
+            let jobs = self.jobs.lock().unwrap();
+            let files = batch.iter().zip(directories);
+            files
+                .map(|(&idx, directory)| {
+                    let source = &jobs[idx].entry;
+                    (directory, (source.dev, source.ino), idx)
+                })
+                .collect()
+        };
+        let mut first = HashMap::new();
+        for &(directory, inode, _) in &files {
+            let first = first.entry(directory).or_insert(inode);
+            *first = inode.min(*first);
+        }
+        files.sort_by_key(|&(directory, inode, _)| (first[&directory], directory, inode));
+        for (idx, file) in batch.iter_mut().zip(files) {
+            *idx = file.2;
+        }
     }
 
     /// Take the files of a directory that are no larger than `limit` in the
@@ -1710,6 +1739,8 @@ impl Sched {
         inner.files.in_order = Some(limit);
     }
 
+    /// Whether requests wait for a slow destination alone, which writes and
+    /// closes several files at once.
     pub fn fills_requests(&self) -> bool {
         self.reads_fast.load(Relaxed)
     }
@@ -1862,7 +1893,10 @@ impl Sched {
         debug_assert!(g.fast_groups.is_empty() && g.outstanding.is_empty());
         // Copies to a network filesystem keep their jobs (`limit_jobs`).
         debug_assert!(g.files.spread.is_none());
-        g.files = FileQueue::default();
+        g.files = FileQueue {
+            in_order: g.files.in_order,
+            ..FileQueue::default()
+        };
         g.failed.clear();
         g.unannounced_files = 0;
         drop(g);

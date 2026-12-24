@@ -194,6 +194,8 @@ fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
             .min_by_key(|path| fs::metadata(path).unwrap().ino())
             .unwrap();
         fs::rename(first, t.path("src/a-late-error")).unwrap();
+        // It is the largest as well, whatever goes first.
+        write(&t.path("src/a-late-error"), &[1; 8192]);
         write(&t.path("src/z-existing"), &[2; 4096]);
         write(&t.path("dst/z-existing"), &[3; 16384]);
         let out = compat_command()

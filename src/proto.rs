@@ -493,11 +493,12 @@ pub(crate) struct SmallPut {
 
 /// A source file on the receiver's own machine, whose contents the receiver
 /// clones instead of being sent them. It fails with `WireIoKind::NotCloned`
-/// unless the file is still as the scan found it.
+/// unless the file is still as the scan found it, also once it is cloned.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct CloneOf {
     pub source: RegisteredPath,
     pub scanned: FileFingerprint,
+    pub mtime: (i64, u32),
 }
 
 impl SmallPut {
@@ -2916,9 +2917,18 @@ pub(crate) enum WireIoKind {
     /// Data the receiver was sent failed its integrity check
     /// (`fsops::CorruptedInTransit`): copying it again may succeed.
     CorruptedInTransit,
-    /// The receiver did not take a file's contents from its source
-    /// (`SmallPut::clone_of`): the copy reads and sends them.
-    NotCloned,
+    /// The receiver did not take a file's contents from its source, and
+    /// published nothing: the copy reads and sends them.
+    NotCloned(NotCloned),
+}
+
+/// Why the receiver did not clone a source (`SmallPut::clone_of`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NotCloned {
+    /// This file cannot be read, or is no longer as the scan found it.
+    ThisFile,
+    /// None can be cloned from its filesystem to the destination's.
+    AnyFile,
 }
 
 /// Why the receiver will not change an existing file in place, and the copy

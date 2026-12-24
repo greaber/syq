@@ -3376,7 +3376,7 @@ pub(crate) fn wire_os_kind(error: &WireError) -> Option<&'static str> {
         WireIoKind::NoSpace => "no_space",
         WireIoKind::QuotaExceeded => "quota_exceeded",
         WireIoKind::ReadOnly => "read_only",
-        WireIoKind::Other | WireIoKind::ReplaceRequired(_) | WireIoKind::NotCloned => "other",
+        WireIoKind::Other | WireIoKind::ReplaceRequired(_) | WireIoKind::NotCloned(_) => "other",
     })
 }
 
@@ -6837,8 +6837,9 @@ fn run_transfer(
     if source_on_disk {
         sched.read_by_inode();
         if opts.same_host {
-            // Copying each of them takes about as long.
-            sched.keep_small_files_in_order(LOCAL_FAST_FILE_BYTES);
+            // Copying each of them takes about as long, and each fits a batch.
+            let limit = streaming_batch_limit.min(LOCAL_FAST_FILE_BYTES);
+            sched.keep_small_files_in_order(limit);
         }
     }
     let retired_mixed = std::cell::Cell::new(false);

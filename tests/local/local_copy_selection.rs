@@ -283,8 +283,33 @@ fn assert_same_files(source: &Path, destination: &Path) {
     }
 }
 
-/// As between two places on one btrfs filesystem. Elsewhere the receiver copies
-/// what it cannot clone.
+/// A copy that clones small files, or has the receiver copy them where the
+/// filesystem cannot, as between two places on one btrfs filesystem.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn cloning_copy(t: &Tmp, destination: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command
+        .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
+        .args(["--into", destination])
+        .args(args)
+        .env("SYQ_TEST_CLONE_SMALL_FILES", "1")
+        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+        .env("SYQ_TEST_SOURCE_READ_EVENTS", t.path("reads"));
+    command
+}
+
+/// How many files the receiver took from the source since last asked, and how
+/// many were read to be sent.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn taken_and_read(t: &Tmp) -> [usize; 2] {
+    ["clones", "reads"].map(|events| {
+        let events = t.path(events);
+        let count = fs::read_to_string(&events).map_or(0, |events| events.lines().count());
+        let _ = fs::remove_file(events);
+        count
+    })
+}
+
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn the_receiver_takes_small_files_from_the_source() {
@@ -297,47 +322,43 @@ fn the_receiver_takes_small_files_from_the_source() {
         );
     }
     let copy = |dst: &str, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
-            .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
-            .args(["--into", &t.s(dst)])
-            .args(args)
-            .env("SYQ_TEST_CLONE_SMALL_FILES", "1")
-            .env("SYQ_TEST_SMALL_CLONES", t.path(&format!("{dst}.clones")))
-            .env(
-                "SYQ_TEST_SOURCE_READ_EVENTS",
-                t.path(&format!("{dst}.reads")),
-            )
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
+        assert_output_ok(&cloning_copy(&t, &t.s(dst), args).run().unwrap());
         for directory in fs::read_dir(t.path("src")).unwrap() {
             let name = directory.unwrap().file_name();
             assert_same_files(&t.path("src").join(&name), &t.path(dst).join(&name));
         }
-        ["clones", "reads"].map(|kind| {
-            fs::read_to_string(t.path(&format!("{dst}.{kind}")))
-                .map_or(0, |events| events.lines().count())
-        })
+        taken_and_read(&t)
     };
     // Empty files have nothing to clone.
     assert_eq!(copy("new", &[]), [250, 0]);
-    // Files that are compared by their contents and differ are cloned too.
+    // So are files that replace others, also of the same size.
     for i in 0..300 {
-        write(&t.path(&format!("new/d{}/file{i}", i / 40)), b"old");
+        let old = t.path(&format!("new/d{}/file{i}", i / 40));
+        let size = if i % 2 == 0 {
+            fs::metadata(&old).unwrap().len()
+        } else {
+            3
+        };
+        write(&old, &prng(size as usize, 1000 + i as u64));
     }
-    fs::remove_file(t.path("new.clones")).unwrap();
     assert_eq!(
         copy("new", &["--transfer-strategy", "whole-file"]),
         [250, 0]
     );
-    // What needs the contents to pass through this process reads them.
-    assert_eq!(copy("inplace", &["--in-place=new"]), [0, 250]);
-    let limited = copy("limited", &["--resource-limits=bandwidth=1G"]);
-    assert_eq!(limited, [0, 250]);
+    // What needs the contents to pass through this process reads them, and a
+    // clone would keep the zeros that are to become holes.
+    for (dst, args) in [
+        ("inplace", "--in-place=new"),
+        ("limited", "--resource-limits=bandwidth=1G"),
+        ("sparse", "--sparse"),
+    ] {
+        assert_eq!(copy(dst, &[args]), [0, 250], "{dst}");
+    }
 }
 
-/// A source that changes before the receiver has cloned it is copied as it is
-/// then, and one that cannot be opened fails alone.
+/// Sources that change before the receiver has cloned them are copied as they
+/// are then, and whatever is wrong with one is reported as if nothing had been
+/// cloned.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn small_files_the_receiver_cannot_take_from_the_source_are_read() {
@@ -345,12 +366,13 @@ fn small_files_the_receiver_cannot_take_from_the_source_are_read() {
     for i in 0..300 {
         write(&t.path(&format!("src/file{i:03}")), &prng(4096, i as u64));
     }
+    // Whoever may read everything copies this one too.
+    let unreadable = t.path("src/file250");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::File::open(&unreadable).is_ok();
     let (ready, continuation) = (t.path("ready"), t.path("continue"));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
-        .args(["cp", "--no-progress", "--performance-tuning=workers=1"])
-        .args(["--srcs-in", &t.s("src"), "--into", &t.s("dst")])
-        .env("SYQ_TEST_CLONE_SMALL_FILES", "1")
-        .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
+    let tuning = "--performance-tuning=workers=1";
+    let mut child = cloning_copy(&t, &t.s("dst"), &[tuning])
         .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
         .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation)
         .stdout(Stdio::piped())
@@ -358,29 +380,136 @@ fn small_files_the_receiver_cannot_take_from_the_source_are_read() {
         .spawn()
         .unwrap();
     wait_for_confinement_marker(&mut child, &ready, "small stages before their contents");
-    write(&t.path("src/file007"), b"changed meanwhile");
+    write(&t.path("src/file007"), &prng(5000, 1007));
     fs::remove_file(t.path("src/file100")).unwrap();
     fs::remove_file(t.path("src/file200")).unwrap();
     write(&t.path("src/file200"), &prng(4096, 1000));
-    // Whoever may read everything copies this one too.
-    let unreadable = t.path("src/file250");
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-    let readable = fs::File::open(&unreadable).is_ok();
     release_confinement_barrier(&continuation);
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
     let errors = String::from_utf8_lossy(&out.stderr);
-    assert!(errors.contains("file100"), "{errors}");
-    assert!(readable || errors.contains("file250"), "{errors}");
-    assert_eq!(errors.matches("syq: file").count(), 4, "{errors}");
+    assert!(errors.contains("syq: file100: read: "), "{errors}");
+    assert!(
+        readable || errors.contains("syq: file250: read: "),
+        "{errors}"
+    );
     // All others are cloned.
-    let clones = fs::read_to_string(t.path("clones")).unwrap();
-    assert_eq!(clones.lines().count(), 296, "{errors}");
+    let taken = 297 - usize::from(!readable);
+    assert_eq!(taken_and_read(&t)[0], taken, "{errors}");
     assert!(!t.path("dst/file100").exists());
     assert_eq!(t.path("dst/file250").exists(), readable);
-    fs::remove_file(unreadable).unwrap();
+    fs::remove_file(&unreadable).unwrap();
     let _ = fs::remove_file(t.path("dst/file250"));
     assert_same_files(&t.path("src"), &t.path("dst"));
+
+    // One that cannot be read leaves the same behind and is reported alike,
+    // cloned or not.
+    write(&unreadable, &prng(4096, 250));
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let reports = [true, false].map(|clone| {
+        let destination = t.s(&format!("again-{clone}"));
+        let results = t.s(&format!("results-{clone}"));
+        let args = ["--transfer-strategy=aligned-block", "--results", &results];
+        let mut command = cloning_copy(&t, &destination, &args);
+        if !clone {
+            command.env_remove("SYQ_TEST_CLONE_SMALL_FILES");
+        }
+        let out = command.run().unwrap();
+        assert_eq!(out.status.success(), readable);
+        let mut names: Vec<_> = fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        let record = fs::read_to_string(&results).unwrap();
+        let record = record.lines().find(|line| line.contains("file250"));
+        let mut record: serde_json::Value = serde_json::from_str(record.unwrap()).unwrap();
+        record.as_object_mut().unwrap().retain(|name, _| {
+            ["disposition", "attempts", "message", "class", "retryable"].contains(&&name[..])
+        });
+        (names, record)
+    });
+    assert_eq!(reports[0], reports[1]);
+}
+
+/// The open source does not show that its directory was replaced, but its path
+/// does.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_directory_replaced_while_its_files_are_cloned_is_copied_as_it_is_then() {
+    let t = Tmp::new();
+    let files = |directory: &str, seed: u64| {
+        for i in 0..200 {
+            let path = t.path(&format!("{directory}/file{i:03}"));
+            write(&path, &prng(4096, seed + i));
+        }
+    };
+    files("src/d", 0);
+    let (ready, continuation) = (t.path("ready"), t.path("continue"));
+    let tuning = "--performance-tuning=workers=1";
+    let mut child = cloning_copy(&t, &t.s("dst"), &[tuning])
+        .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+        .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &continuation)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &ready, "clones before their sources' recheck");
+    fs::rename(t.path("src/d"), t.path("elsewhere")).unwrap();
+    files("src/d", 1000);
+    release_confinement_barrier(&continuation);
+    assert_output_ok(&child.wait_with_output().unwrap());
+    assert_same_files(&t.path("src/d"), &t.path("dst/d"));
+}
+
+/// Nothing is cloned to another filesystem, so the first such file ends that
+/// for all, and the sender sees how long reads take.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn small_files_are_read_after_one_was_on_another_filesystem() {
+    let t = Tmp::new();
+    let other = Path::new("/dev/shm");
+    let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev()).ok();
+    if device(other).is_none() || device(other) == device(&t.0) {
+        eprintln!("skipping: /dev/shm is not another filesystem");
+        return;
+    }
+    let destination = tempfile::tempdir_in(other).unwrap();
+    for i in 0..1000 {
+        write(&t.path(&format!("src/file{i:03}")), &prng(4096, i as u64));
+    }
+    let into = destination.path().to_str().unwrap();
+    let out = cloning_copy(&t, into, &["--performance-tuning=workers=1"])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_files(&t.path("src"), destination.path());
+    let [taken, read] = taken_and_read(&t);
+    assert_eq!(taken + read, 1000);
+    // Those that were staged together with the first.
+    assert!((1..=64).contains(&taken), "{taken}");
+}
+
+/// Files of a directory that are taken in their order all fit into a batch.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn larger_files_among_small_ones_do_not_end_batches_with_small_requests() {
+    let t = Tmp::new();
+    for i in 0..200 {
+        let size = if i % 2 == 0 { 1 << 10 } else { 32 << 10 };
+        write(&t.path(&format!("src/file{i:03}")), &prng(size, i as u64));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
+        .args(["--into", &t.s("dst")])
+        .arg("--performance-tuning=workers=1,request-size=8K")
+        .env("SYQ_DEBUG", "1")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_files(&t.path("src"), &t.path("dst"));
+    let batches = tuning_observed(&out)["small_batches"].as_u64().unwrap();
+    assert!((1..=4).contains(&batches), "{batches}");
 }
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
