@@ -5913,7 +5913,11 @@ fn run_transfer(
         && (source_roots.get().into_iter().flatten())
             .all(|root| on_btrfs(root.filesystem.as_ref()));
     #[cfg(debug_assertions)]
-    let clones_small = clones_small || std::env::var_os("SYQ_TEST_CLONE_SMALL_FILES").is_some();
+    let clones_small = match std::env::var("SYQ_TEST_CLONE_SMALL_FILES").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => clones_small,
+    };
     if clones_small {
         opts.clones_small_files.store(true, Relaxed);
     }
