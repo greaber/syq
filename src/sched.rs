@@ -965,6 +965,43 @@ impl FileOrder {
     }
 }
 
+/// A file in the queue of its directory: the largest first, unless it is to
+/// be taken in planning order (`Sched::keep_small_files_in_order`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Queued {
+    /// With `IN_ORDER`, which no size reaches.
+    size: u64,
+    idx: usize,
+}
+
+impl Queued {
+    const IN_ORDER: u64 = 1 << 63;
+
+    fn size(&self) -> u64 {
+        self.size & !Self::IN_ORDER
+    }
+
+    fn item(&self) -> (u64, Reverse<FileOrder>) {
+        (self.size(), Reverse(FileOrder::new(self.idx)))
+    }
+}
+
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let priority = |it: &Self| match it.size & Self::IN_ORDER {
+            0 => (it.size, Reverse(it.idx.reverse_bits())),
+            _ => (0, Reverse(it.idx)),
+        };
+        priority(self).cmp(&priority(other))
+    }
+}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The place of a directory in the queue: workers take files from the one
 /// with the greatest rank, and among equals from the one with the largest
 /// file.
@@ -1073,8 +1110,10 @@ impl Spread {
 struct FileQueue {
     places: BTreeSet<(Place, usize)>,
     directories: HashMap<PathBytes, usize>,
-    groups: Vec<BinaryHeap<(u64, Reverse<FileOrder>)>>,
+    groups: Vec<BinaryHeap<Queued>>,
     group_of: Vec<usize>,
+    /// Files up to this size are taken in planning order within a directory.
+    in_order: Option<u64>,
     spread: Option<Spread>,
     count: usize,
     bytes: u64,
@@ -1099,7 +1138,7 @@ impl FileQueue {
 
     fn place(&self, group: usize) -> Option<Place> {
         let files = &self.groups[group];
-        let head = *files.peek()?;
+        let head = files.peek()?.item();
         // Without a `Spread` all are equal.
         let rank = self.spread.as_ref().map_or(0, |spread| {
             if head.0 > spread.batched {
@@ -1130,13 +1169,20 @@ impl FileQueue {
 
     fn push(&mut self, item: (u64, Reverse<FileOrder>)) {
         let group = self.group_of[item.1 .0.index()];
-        self.change(group, |queue| queue.groups[group].push(item));
+        let in_order = self.in_order.is_some_and(|limit| item.0 <= limit);
+        let queued = Queued {
+            size: item.0 | if in_order { Queued::IN_ORDER } else { 0 },
+            idx: item.1 .0.index(),
+        };
+        self.change(group, |queue| queue.groups[group].push(queued));
         self.bytes += item.0;
         self.count += 1;
     }
 
     fn pop_group(&mut self, group: usize) -> Option<(u64, Reverse<FileOrder>)> {
-        let item = self.change(group, |queue| queue.groups[group].pop())?;
+        let item = self
+            .change(group, |queue| queue.groups[group].pop())?
+            .item();
         self.bytes -= item.0;
         self.count -= 1;
         Some(item)
@@ -1625,6 +1671,16 @@ impl Sched {
 
     /// Whether requests wait for a slow destination alone, which writes and
     /// closes several files at once.
+    /// Take the files of a directory that are no larger than `limit` in the
+    /// order in which they are planned, and not by their size. Files created
+    /// one after another are often neighbors on disk as well, where reading
+    /// ahead then finds them.
+    pub fn keep_small_files_in_order(&self, limit: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        debug_assert!(inner.files.is_empty());
+        inner.files.in_order = Some(limit);
+    }
+
     pub fn fills_requests(&self) -> bool {
         self.reads_fast.load(Relaxed)
     }
@@ -3327,7 +3383,7 @@ impl Sched {
             let Some(&head) = files.groups[selected].peek() else {
                 break;
             };
-            if head.0 > max_size || head.0 > max_bytes - bytes {
+            if head.size() > max_size || head.size() > max_bytes - bytes {
                 break;
             }
             // This lock excludes other queue users for the entire batch.
@@ -3335,14 +3391,14 @@ impl Sched {
             files.change(selected, |files| {
                 let heap = &mut files.groups[selected];
                 while out.len() < max_n {
-                    let Some(&(size, _)) = heap.peek() else {
+                    let Some(next) = heap.peek() else {
                         break;
                     };
+                    let (size, idx) = (next.size(), next.idx);
                     if size > max_size || size > max_bytes - bytes {
                         break;
                     }
-                    let (_, Reverse(order)) = heap.pop().unwrap();
-                    let idx = order.index();
+                    heap.pop();
                     bytes += size;
                     out.push(idx);
                     if size > small_limit {

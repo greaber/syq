@@ -4345,6 +4345,10 @@ fn run_transfer(
     };
     let opts = Arc::new(opts);
     let sched = Arc::new(Sched::new(block, opts.tuning.split_min_size(block)));
+    if opts.same_host {
+        // Copying each of them takes about as long.
+        sched.keep_small_files_in_order(LOCAL_FAST_FILE_BYTES);
+    }
     sched.watch_worker_setups();
     let _close_setups = crate::conn::CloseSetups(sched.worker_setups().clone());
 
