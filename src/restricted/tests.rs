@@ -3052,6 +3052,13 @@ pub(crate) fn time_preserving_test_authority_of(
     authority
 }
 
+/// An authority that admits so many deletions, for other modules' tests.
+pub(crate) fn deleting_test_authority(root: &Path, deletions: u64) -> RestrictedAuthority {
+    let mut authority = test_authority(root, DeletionPolicy::DeleteDestinationOnly, 1 << 20);
+    authority.rules.copy.limits.max_deletions = deletions;
+    authority
+}
+
 /// The same, for up to `entries` paths, preserving the sources' permissions
 /// when `permissions` is set.
 pub(crate) fn time_preserving_test_authority_for(

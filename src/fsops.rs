@@ -3290,7 +3290,9 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
-            Request::ApplyAfterFiles { .. } => bail!("it is an `Apply` by the time it is run"),
+            Request::ApplyAfterFiles { .. } | Request::Applies(_) => {
+                bail!("it is an `Apply` by the time it is run")
+            }
             Request::Scans { .. } | Request::ScanRegistered { .. } => {
                 bail!("a scan is mapped as a single one of a known source")
             }

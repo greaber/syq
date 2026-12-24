@@ -28,9 +28,12 @@
 //! - A long upload that would hold the copy up goes again (`overdue`), with
 //!   one fewer in flight from then on. At the end of a download, free slots take
 //!   over from the requests that would (`relief`).
+//! - It doubles before the window ends if most connections of a download move about as
+//!   much and go on so (`relief::growth`).
 //! - The limit no longer grows once the last long requests will soon have a slot
 //!   anyway. They end sooner on connections that are up to speed than on new
-//!   ones.
+//!   ones. Early doubling knows how fast these are, and needs enough that nobody
+//!   has asked for yet to keep new ones busy.
 //! - Uploads and checks of tiny files at a distant service have as many requests in
 //!   flight as can be sent while a usual one waits for its answer (`opening`), instead
 //!   of all this.
@@ -594,7 +597,7 @@ impl Point {
 }
 
 /// The decisions, apart from the accounting that measures each window.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Policy {
     /// Growth is gradual, either by plan or after backoff.
     settled: bool,
@@ -873,6 +876,32 @@ impl State {
             control.window.start = None;
         }
         self.limit = after;
+    }
+    /// Whether the limit would double at the end of the window, if that shows that it pays.
+    fn doubles(&self) -> bool {
+        let control = self.control.as_ref();
+        let doubles = |Control { policy, max, .. }: &Control| {
+            !policy.settled && self.limit < policy.double_to.map_or(*max, |most| most.min(*max))
+        };
+        let control = control.filter(|control| control.opening.is_none());
+        self.pressure.is_none() && control.is_some_and(doubles)
+    }
+    /// Raise the limit before the window ends, if the requests in flight already show what it
+    /// will measure, and that pays. Returns whether it did. Any other decision takes a window.
+    fn raise(&mut self, sample: Sample, response: Duration, now: Instant) -> bool {
+        let Some(control) = &mut self.control else {
+            return false;
+        };
+        let mut policy = control.policy;
+        let after = policy.observe(self.limit, control.max, sample);
+        let raises = after > self.limit;
+        if raises {
+            control.policy = policy;
+            // The next one waits as long for these requests as after any other change.
+            control.window.response = response;
+            self.changed(after, now);
+        }
+        raises
     }
     /// Account for the time of a request sent at `started` that is given up.
     /// Its bytes count once they are there.

@@ -4160,7 +4160,9 @@ impl RestrictedAuthority {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies are not valid on a restricted receiver")
             }
-            Request::ApplyAfterFiles { .. } => bail!("it is an `Apply` by the time it is run"),
+            Request::ApplyAfterFiles { .. } | Request::Applies(_) => {
+                bail!("it is an `Apply` by the time it is run")
+            }
             Request::Hello { .. } => bail!("unexpected second receiver handshake"),
             Request::DestinationResults { .. } | Request::FinishDestinationResults => {
                 if !over_ssh {

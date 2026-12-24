@@ -206,6 +206,12 @@ pub trait Conn: Send {
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         self.call(req).map(PendingReply::Ready)
     }
+    /// `send_pending` an `Apply` for each of these, as one request if the
+    /// connection can (`Request::Applies`).
+    fn send_applies(&mut self, requests: Vec<Vec<Op>>) -> Result<Vec<PendingReply>> {
+        let applies = requests.into_iter().map(|ops| Request::Apply { ops });
+        applies.map(|request| self.send_pending(request)).collect()
+    }
     fn take_reply(&mut self, pending: PendingReply) -> Result<Response> {
         match pending {
             PendingReply::Ready(response) => Ok(response),
@@ -254,6 +260,10 @@ pub trait Conn: Send {
     }
     /// Close without reading what is still on its way.
     fn end_early(&mut self) {}
+    /// Close at once, without waiting for an answer, and refuse all further
+    /// requests. The peer may neither read nor answer any more, or it broke the
+    /// protocol, so that its replies can't be told apart.
+    fn abandon(&mut self) {}
     /// Whether sending several requests before receiving their responses can
     /// overlap useful work. LocalConn executes requests synchronously, so
     /// queueing several block responses there only retains their buffers.
@@ -664,6 +674,16 @@ struct DeferredReplies {
     /// The round trip of the last timed request whose reply was read, until
     /// taken.
     round_trip: Option<std::time::Duration>,
+}
+
+impl DeferredReplies {
+    /// The next reply, which the caller takes later.
+    fn owe(&mut self, expected: Option<(&'static str, usize)>) -> PendingReply {
+        let id = self.next;
+        self.next += 1;
+        self.pending.push_back(Deferred::Reply { id, expected });
+        PendingReply::Queued(id)
+    }
 }
 
 pub(crate) fn tcp_congestion_fallback_note(requested: Option<&str>) -> String {
@@ -1367,25 +1387,6 @@ impl RemoteConn {
         })
     }
 
-    /// Give the connection up after a failure, without waiting for an answer. Its
-    /// peer may neither read nor answer any more.
-    fn abandon(&mut self) {
-        self.die();
-        // The watchers may signal the child too.
-        self.approved_login.take();
-        self.worker_setup.take();
-        self.rx.take();
-        if let Some(socket) = &self.data_socket {
-            socket.shutdown();
-        }
-        if let Some(socket) = &self.named_socket {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-        }
-    }
-
     /// Pass on the replies to a `ReadTree`.
     fn receive_tree(
         &mut self,
@@ -1815,6 +1816,11 @@ impl Conn for RemoteConn {
     }
     fn send_recycling(&mut self, req: Request) -> Result<Option<Vec<u8>>> {
         let _wait = self.rpc_observation.as_ref().map(|o| o.span(true));
+        anyhow::ensure!(
+            self.rx.is_some(),
+            "{}: the connection is closed",
+            self.label
+        );
         if let Some(udp) = &self.udp {
             if !req.can_be_repeated() {
                 udp.can_end(false);
@@ -1917,12 +1923,13 @@ impl Conn for RemoteConn {
     fn send_pending(&mut self, req: Request) -> Result<PendingReply> {
         let expected = reply_shape(&req);
         self.send(req)?;
-        let id = self.deferred.next;
-        self.deferred.next += 1;
-        self.deferred
-            .pending
-            .push_back(Deferred::Reply { id, expected });
-        Ok(PendingReply::Queued(id))
+        Ok(self.deferred.owe(expected))
+    }
+    fn send_applies(&mut self, requests: Vec<Vec<Op>>) -> Result<Vec<PendingReply>> {
+        let counts: Vec<usize> = requests.iter().map(Vec::len).collect();
+        self.send(Request::Applies(requests))?;
+        let owed = counts.into_iter().map(|count| Some(("apply", count)));
+        Ok(owed.map(|expected| self.deferred.owe(expected)).collect())
     }
     fn take_reply(&mut self, pending: PendingReply) -> Result<Response> {
         self.take_reply_with_arrival(pending)
@@ -2027,6 +2034,24 @@ impl Conn for RemoteConn {
     }
     fn replaceable(&self) -> Option<&Replaceable> {
         self.udp.as_ref()
+    }
+    fn abandon(&mut self) {
+        self.die();
+        // The watchers may signal the child too.
+        self.approved_login.take();
+        self.worker_setup.take();
+        self.rx.take();
+        // The peer ends once it can read no more.
+        self.w = FrameWriter::new(Box::new(std::io::sink()), false);
+        if let Some(socket) = &self.data_socket {
+            socket.shutdown();
+        }
+        if let Some(socket) = &self.named_socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
     }
     fn end_early(&mut self) {
         self.dead = true;

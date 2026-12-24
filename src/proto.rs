@@ -1508,6 +1508,13 @@ pub(crate) enum WireRequest<Data> {
     ApplyAfterFiles {
         ops: Vec<Op>,
     },
+    /// `Apply` each of these in turn. Each is authorized, run and answered like
+    /// one sent once the one before it was answered. So if one fails in a way
+    /// that ends the copy's changes, the rest, and those of the next requests of
+    /// this kind, are answered with `NotApplied`. If the connection is lost, or
+    /// a signal ends the receiver or the service that it belongs to, it starts
+    /// no more of them.
+    Applies(Vec<Vec<Op>>),
     /// Inspect an existing destination batch in one turn. Leaf stats are
     /// returned only when every directory is still a directory, so callers
     /// can preserve parent-before-child replacement.
@@ -3218,6 +3225,9 @@ impl SizeHint for Request {
             }
             Request::Apply { ops } | Request::ApplyAfterFiles { ops } => {
                 ops.iter().map(Op::size_hint).sum::<usize>() + 16
+            }
+            Request::Applies(requests) => {
+                requests.iter().flatten().map(Op::size_hint).sum::<usize>() + 16
             }
             Request::NativeFind(options) => {
                 options.paths.iter().map(|p| p.len() + 16).sum::<usize>()
