@@ -452,8 +452,9 @@ impl Recovery {
     }
     /// Give back the room that was reserved in the stage for the rest. Where
     /// that cannot be done, it stays until the partial file is removed. ZFS and
-    /// NFS reserve none, and ZFS before 2.4.5 can damage itself if something
-    /// clones the file right after a part was cut out (openzfs/zfs#18853).
+    /// NFS reserve none, and ZFS before 2.3.10 and 2.4.5 can damage itself if
+    /// something clones the file right after a part was cut out
+    /// (openzfs/zfs#18853).
     pub fn trim(&self, stage: &File) {
         if !self.keeps_stage() || !crate::fsops::reserves_room(stage) {
             return;

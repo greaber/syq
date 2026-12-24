@@ -5993,10 +5993,11 @@ pub(crate) fn seed_download_parts(
         "SYQ_TEST_DOWNLOAD_SEED_CONTINUE_FILE",
         "download seeding",
     )?;
-    // Not where that may be ZFS, on which `copy_file_range` clones too. Several threads write into
-    // `output` soon, and OpenZFS can corrupt its lists of changed blocks when they
-    // write into one that was just cloned (openzfs/zfs#19739). Before 2.4.5 it can
-    // also free blocks twice that were cut out of the donor shortly before (#18853).
+    // Not where that may be ZFS, on which `copy_file_range` clones too. Several
+    // threads write into `output` soon, and OpenZFS can corrupt its lists of
+    // changed blocks when they write into one that was just cloned
+    // (openzfs/zfs#19739). Before 2.3.10 and 2.4.5 it can also free blocks twice
+    // that were cut out of the donor shortly before (#18853).
     let shares = crate::fsops::shares_blocks_safely(output);
     let cloned =
         shares && crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));

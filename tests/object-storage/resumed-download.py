@@ -168,7 +168,7 @@ def interrupted(download):
 
 
 def on_zfs(download):
-    """There nothing is cut out of the partial file, or cloned: OpenZFS can lose data then."""
+    """There nothing is cut out of the partial file: OpenZFS can lose data if it is cloned then."""
     before = kept(download.stop(SYQ_TEST_DESTINATION_ZFS='1'))
     [partial] = download.partials()
     # Where room is reserved, all of it is still there.
