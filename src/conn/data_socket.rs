@@ -129,12 +129,13 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
+        // Later, macOS would refuse this, too.
+        let time = std::time::Duration::from_secs(20);
+        peer.set_read_timeout(Some(time)).unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!((&stream).read(&mut [0]).unwrap(), 0);
         let socket = DataSocket::from(stream);
         socket.shutdown();
-        let time = std::time::Duration::from_secs(20);
-        peer.set_read_timeout(Some(time)).unwrap();
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
         drop(socket);
     }
