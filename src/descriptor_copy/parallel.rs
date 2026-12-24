@@ -1399,17 +1399,19 @@ pub(crate) async fn direct(
     let source_meta = input.metadata();
     let mut check = controls.expected.start();
     loop {
-        let _credit = if let Some(budget) = &budget {
-            Some(
-                budget
-                    .clone()
-                    .acquire_many_owned(controls.settings.request_size.div_ceil(GRANULE) as u32)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let (next, data) = input.read_available(controls.settings.request_size).await?;
+        let mut size = controls.settings.request_size;
+        // A direct pair has only one outstanding buffer. If sibling
+        // streams filled the window, use this entry's reserved slice.
+        let credit = budget.as_ref().and_then(|shared| {
+            shared
+                .clone()
+                .try_acquire_many_owned(size.div_ceil(GRANULE) as u32)
+                .ok()
+        });
+        if budget.is_some() && credit.is_none() {
+            size = size.min(super::session::Resources::RESERVED);
+        }
+        let (next, data) = input.read_available(size).await?;
         input = next;
         if data.is_empty() {
             break;

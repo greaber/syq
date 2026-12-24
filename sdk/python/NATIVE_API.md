@@ -402,6 +402,8 @@ I/O can overlap. Callbacks that share a CPU or lock may run best with fewer
 workers. The SDK allows up to 256 callback workers per copy, fewer when
 resources are limited. An entry with both a producer and a consumer needs
 two workers. A paced copy or one following links keeps the initial limit.
+Let each callback finish independently. The number of available slots
+depends on the machine, and an entry can be skipped entirely.
 
 Syq can read ahead and send small files together. After a producer returns,
 the next one can start while syq finishes publishing the previous upload.
