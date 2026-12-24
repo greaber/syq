@@ -476,7 +476,7 @@ impl Receiver {
                 socket.as_raw_fd(),
                 messages.as_mut_ptr(),
                 BATCH as _,
-                libc::MSG_DONTWAIT,
+                libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
             )
         };
