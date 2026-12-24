@@ -25,7 +25,13 @@
 //!
 //! Sharing a full queue with TCP needs more, because TCP takes whatever
 //! others leave. While others keep the queue from emptying, it sends what as
-//! many TCP connections as syq would otherwise open would.
+//! many TCP connections as syq would otherwise open would, if they used Cubic.
+//!
+//! BBR does not give way to that, and would soon have nearly all of the path.
+//! So who has only a small part of a crowded path does as one BBR connection
+//! would: it goes on asking for more for as long as more gets through, whatever
+//! is lost, since that is mostly not its doing. Unlike BBR, it does send less
+//! once a lot is lost. So many copies at once do not all send ever more.
 
 use super::packet::Ack;
 use super::{Time, MILLISECOND, SECOND};
@@ -81,6 +87,22 @@ const CHECK_GAIN: f64 = 0.75;
 /// The round of a cycle of competing that checks the loss as `Phase::Check`
 /// does.
 const CHECK_ROUND: u64 = 7;
+/// Who has less than this part of a crowded path holds on to it as BBR does.
+/// Six copies at once are not that many.
+const LITTLE: f64 = 0.15;
+/// A path is crowded if packets queue for more than this part of the time.
+const CROWDED: f64 = 0.5;
+/// How much faster to send at least when looking for more there, as in BBR.
+const CROWDED_GAIN: f64 = 1.25;
+/// How much of what it sends may be lost there until it sends less.
+const CROWDED_LOSS: f64 = 0.1;
+/// Among this many rounds in which packets queued for nearly all of the time...
+const QUEUED_ROUNDS: usize = 8;
+const NEARLY_ALL: f64 = 0.9;
+/// ...others show if no more than this part of the most arrived in some, and are
+/// then taken to be there for this many rounds.
+const LESS: f64 = 0.75;
+const OTHERS_ROUNDS: u64 = 64;
 /// Refresh the shortest round trip when nothing near it was seen this long.
 const ROUND_TRIP_AGE: Time = 10 * SECOND;
 const LOOK_TIME: Time = 200 * MILLISECOND;
@@ -190,6 +212,9 @@ pub(super) struct Controller {
     checked: Tally,
     /// Since when packets have been queueing.
     queued_since: Option<Time>,
+    queueing: Queueing,
+    /// Until this round others are taken to be there.
+    others_until: u64,
     rivals: Rivals,
 
     // Rounds: one ends when a packet sent since it began is acknowledged.
@@ -313,6 +338,11 @@ impl Controller {
             check_wanted: false,
             checked: Tally::default(),
             queued_since: None,
+            queueing: Queueing {
+                until: now,
+                ..Queueing::default()
+            },
+            others_until: 0,
             rivals: Rivals::default(),
             round: 0,
             round_began: now,
@@ -402,6 +432,21 @@ impl Controller {
         (arriving / (1.0 - self.loss_floor)).max(MIN_RATE)
     }
 
+    fn arrived_lately(&self) -> f64 {
+        self.round_rates[0].max(self.round_rates[1])
+    }
+
+    /// Whether others leave only little of a crowded path. A full queue has no
+    /// room for the bursts that show how much it carries, so that may not be
+    /// known.
+    fn holds_on(&self) -> bool {
+        let has_little = match self.bursts.rate() {
+            Some(link) => self.arrived_lately() < LITTLE * link,
+            None => self.round < self.others_until,
+        };
+        has_little && self.queueing.usual > CROWDED && self.phase != Phase::Start
+    }
+
     /// The rate at which the first window arrives if nothing holds it up.
     fn first_rate(&self) -> f64 {
         FIRST_WINDOW as f64 * SECOND as f64 / self.min_round_trip as f64
@@ -450,7 +495,11 @@ impl Controller {
         if self.untried() {
             return FIRST_WINDOW;
         }
-        let pipe = self.pipe() as f64;
+        let mut pipe = self.pipe() as f64;
+        if self.holds_on() {
+            // Others' packets queue, however few there are from here.
+            pipe *= self.round_trip as f64 / self.min_round_trip as f64;
+        }
         let most = match self.phase {
             Phase::Start => 1.25 * self.rate() * self.min_round_trip as f64 / SECOND as f64,
             Phase::Look { .. } => return (pipe / 2.0) as u64 + 4 * PACKET,
@@ -531,17 +580,28 @@ impl Controller {
         (self.min_round_trip / 16).clamp(MILLISECOND, 5 * MILLISECOND)
     }
 
+    /// A queue that may only be a few packets, which take a while to pass where
+    /// a path is slow.
+    fn few_packets(&self) -> Time {
+        let link = self.bursts.rate().unwrap_or(self.measured_rate());
+        let packets = 3.0 * PACKET as f64 * SECOND as f64 / link.max(MIN_RATE);
+        (packets as Time)
+            .min(self.min_round_trip / 8)
+            .max(self.small_queue())
+    }
+
     /// What it is doing, for traces of simulated runs.
     #[cfg(test)]
     pub(super) fn describe(&self) -> String {
         format!(
-            "{:7.2} MB/s measured {:7.2} link {:7.2} cap {:7} inflight {:7} queue {:5.1}ms rtt {:5.1}/{:5.1}ms floor {:4.1}% round {} {:?}",
+            "{:7.2} MB/s measured {:7.2} link {:7.2} cap {:7} inflight {:7} queue {:5.1}ms {:3.0}% rtt {:5.1}/{:5.1}ms floor {:4.1}% round {} {:?}",
             self.rate() / 1e6,
             self.measured_rate() / 1e6,
             self.bursts.rate().unwrap_or(0.0) / 1e6,
             self.cap(),
             self.inflight,
             self.trip.queue() as f64 / 1e6,
+            self.queueing.usual * 100.0,
             self.round_trip as f64 / 1e6,
             self.min_round_trip as f64 / 1e6,
             self.loss_floor * 100.0,
@@ -766,6 +826,8 @@ impl Controller {
         if self.starved_until > 0 && self.delivered > self.starved_until {
             self.starved_until = 0;
         }
+        self.queueing
+            .goes_on(now, self.trip.queue() > self.few_packets());
         if newest.at >= self.round_began {
             self.end_round(now);
         }
@@ -868,6 +930,12 @@ impl Controller {
         let before = std::mem::replace(&mut self.round_delivered, self.delivered);
         let rate = (self.delivered - before) as f64 * SECOND as f64 / (now - began).max(1) as f64;
         self.round_rates = [rate, self.round_rates[0]];
+        // Writers that had less to send say nothing about others, and neither do
+        // the first rounds, which begin before anything can queue.
+        let rate = (self.round > 3 && !self.round_starved).then_some(rate);
+        if self.queueing.end_round(now - began, rate) {
+            self.others_until = self.round + OTHERS_ROUNDS;
+        }
         self.rates.expire(self.round);
         if self.rates.max() <= self.ceiling {
             self.ceiling = f64::INFINITY;
@@ -950,7 +1018,13 @@ impl Controller {
             } else if tally.kind == TallyKind::Other {
                 continue;
             } else {
-                if loss.exceeds(self.loss_floor + LOSS_MARGIN) {
+                if self.holds_on() {
+                    // It may still be too much together with what others send.
+                    let most = self.loss_floor + CROWDED_LOSS;
+                    if loss.exceeds(most) {
+                        self.ceiling = self.measured_rate() * (1.0 - (loss.ratio - most));
+                    }
+                } else if loss.exceeds(self.loss_floor + LOSS_MARGIN) {
                     // More is lost than the path always loses. Send what
                     // arrived lately, and see whether the loss stays.
                     self.slow_down();
@@ -994,7 +1068,7 @@ impl Controller {
                 }
             }
             Phase::Drain { began } => {
-                if self.inflight <= self.pipe() {
+                if self.inflight <= self.pipe() || self.holds_on() {
                     self.cruise(now);
                 } else if now >= began + DRAIN_ROUNDS * self.round_trip {
                     self.look(now);
@@ -1003,7 +1077,7 @@ impl Controller {
             Phase::Cruise { until } => {
                 if now >= self.near_shortest_at + ROUND_TRIP_AGE {
                     self.look(now);
-                } else if self.share(now).is_some_and(|share| share < 0.85) {
+                } else if self.share(now).is_some_and(|share| share < 0.85) && !self.holds_on() {
                     let link = self.bursts.rate().unwrap_or(0.0);
                     let room = link * self.round_trip as f64 / SECOND as f64;
                     self.rivals = Rivals::new(now, self.inflight.max(self.pipe()), room as u64);
@@ -1027,7 +1101,10 @@ impl Controller {
             }
             Phase::Compete { began, .. } => {
                 self.rivals.update(now, self.round_trip, self.loss_floor);
-                if now >= began.max(self.near_shortest_at) + ROUND_TRIP_AGE {
+                if self.holds_on() {
+                    // They do not give way as TCP does.
+                    self.go_up(now);
+                } else if now >= began.max(self.near_shortest_at) + ROUND_TRIP_AGE {
                     self.look(now);
                 } else if self.share(now).is_none_or(|share| share > 0.95) {
                     self.slow_down();
@@ -1035,10 +1112,11 @@ impl Controller {
                 }
             }
             Phase::Up { began } => {
-                if now >= began + self.min_round_trip
-                    || self.up_overfull()
-                    || self.trip.queue() > self.small_queue() + self.min_round_trip / 4
-                {
+                let is_full = || {
+                    let most = self.small_queue() + self.min_round_trip / 4;
+                    self.up_overfull() || self.trip.queue() > most
+                };
+                if now >= began + self.min_round_trip || (!self.holds_on() && is_full()) {
                     self.enter(now, Phase::Settle { began, ended: now });
                 }
             }
@@ -1084,6 +1162,11 @@ impl Controller {
     }
 
     fn cruise(&mut self, now: Time) {
+        if self.holds_on() {
+            // Take back what the queue got of it.
+            self.check(now);
+            return;
+        }
         if self.loss_floor > CHECKED_LOSS {
             if self.check_in == 0 {
                 self.check(now);
@@ -1101,7 +1184,7 @@ impl Controller {
 
     /// Send no faster than data arrived lately.
     fn slow_down(&mut self) {
-        let arrived = self.round_rates[0].max(self.round_rates[1]);
+        let arrived = self.arrived_lately();
         if arrived > 0.0 {
             self.ceiling = self.measured_rate().min(arrived);
         }
@@ -1114,6 +1197,9 @@ impl Controller {
     }
 
     fn go_up(&mut self, now: Time) {
+        if self.holds_on() {
+            self.up_gain = self.up_gain.max(CROWDED_GAIN);
+        }
         self.up_from = self.measured_rate();
         self.up_tried = self.up_gain_now();
         self.up_best = 0.0;
@@ -1130,24 +1216,66 @@ impl Controller {
     /// Everything sent faster has been settled. See what came of it.
     fn judge_up(&mut self, now: Time) {
         let overfull = self.up_overfull();
-        if !overfull {
+        if !overfull || self.holds_on() {
             self.ceiling = self.ceiling.max(self.up_best);
         }
         let link = self.bursts.rate().unwrap_or(0.0);
+        // Packets seldom queue before a limiter.
         self.held = overfull
             && self.trip.queue() <= self.small_queue()
+            && self.queueing.usual < CROWDED
             && link > HELD_BACK * self.measured_rate();
         let more = 1.0 + (self.up_tried - 1.0) * 0.4;
-        if self.up_best > self.up_from * more
-            && !overfull
-            && self.trip.queue() <= self.small_queue()
-        {
+        let has_room = !overfull && self.trip.queue() <= self.small_queue();
+        // In a crowd it gets more at the expense of others, if at all.
+        if self.up_best > self.up_from * more && (has_room || self.holds_on()) {
             self.up_gain = (1.0 + (self.up_gain - 1.0) * 2.0).min(*UP_GAINS.end());
             self.go_up(now);
         } else {
             self.up_gain = (1.0 + (self.up_gain - 1.0) * 0.6).max(*UP_GAINS.start());
             self.cruise(now);
         }
+    }
+}
+
+/// How much of the time packets queue.
+#[derive(Default)]
+struct Queueing {
+    /// For how long they did in this round, as far as is known `until` then.
+    time: Time,
+    until: Time,
+    /// In which part of the last rounds they did, most of all in the latest.
+    usual: f64,
+    /// How fast ours arrived in the last rounds in which they always did.
+    rates: VecDeque<f64>,
+}
+
+impl Queueing {
+    /// They did since the last time, or not.
+    fn goes_on(&mut self, now: Time, is_queueing: bool) {
+        if is_queueing {
+            self.time += now - self.until;
+        }
+        self.until = now;
+    }
+
+    /// Ours arrived at this `rate` in this round. Whether that shows that others
+    /// are there: while packets queue, ours arrive as fast as any can, however
+    /// many are sent, unless there are others between them.
+    fn end_round(&mut self, length: Time, rate: Option<f64>) -> bool {
+        let part = std::mem::take(&mut self.time) as f64 / length.max(1) as f64;
+        self.usual = (3.0 * self.usual + part.min(1.0)) / 4.0;
+        let Some(rate) = rate.filter(|_| part > NEARLY_ALL) else {
+            return false;
+        };
+        self.rates.push_back(rate);
+        if self.rates.len() > QUEUED_ROUNDS {
+            self.rates.pop_front();
+        }
+        let most = self.rates.iter().copied().fold(0.0, f64::max);
+        // A single one can be off because a burst was dropped.
+        let less = self.rates.iter().filter(|rate| **rate < LESS * most);
+        less.count() > 1
     }
 }
 
@@ -1386,6 +1514,35 @@ impl ShortestTrip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn others_show_when_less_of_ours_arrives_although_packets_queue() {
+        let round = 100 * MILLISECOND;
+        // For how much of each round packets queue, and what arrives.
+        let show = |rounds: &[(Time, f64)]| {
+            let mut queueing = Queueing::default();
+            let mut shown = false;
+            for (number, (time, rate)) in rounds.iter().enumerate() {
+                let began = number as Time * round;
+                queueing.goes_on(began, false);
+                queueing.goes_on(began + time, true);
+                shown |= queueing.end_round(round, Some(*rate));
+            }
+            shown
+        };
+        // Alone, a copy gets all that passes, whatever it sends.
+        assert!(!show(&[
+            (round, 10.0),
+            (round, 9.0),
+            (round, 9.5),
+            (round, 10.0)
+        ]));
+        // One such round can have another reason.
+        assert!(!show(&[(round, 10.0), (round, 5.0), (round, 10.0)]));
+        assert!(show(&[(round, 10.0), (round, 5.0), (round, 6.0)]));
+        // Without a queue less arrives because less was sent.
+        assert!(!show(&[(round, 10.0), (round / 2, 5.0), (0, 6.0)]));
+    }
 
     #[test]
     fn one_silent_connection_is_no_outage() {

@@ -239,11 +239,18 @@ impl Cubic {
 /// A TCP connection with BBR as it first came out, reduced to its model of the
 /// path.
 struct Bbr {
+    /// The shortest round trip, and when it was seen.
     shortest: Time,
-    /// Rates measured in the last rounds, in packets a second.
+    shortest_at: Time,
+    /// It keeps next to nothing in flight until then, to see the round trip
+    /// without a queue, and has seen this one so far.
+    look: Option<(Time, Time)>,
+    /// The best rate measured in each of the last rounds, in packets a second.
     rates: std::collections::VecDeque<(u64, f64)>,
     delivered: u64,
     delivered_at: Time,
+    /// When the packet that was acknowledged last had been sent.
+    sent_from: Time,
     inflight: u64,
     next_send: Time,
     round: u64,
@@ -254,15 +261,21 @@ struct Bbr {
     draining: bool,
     phase_began: Time,
     phase: usize,
+    /// In the round after a loss it sends only what this still allows, which is
+    /// one packet for each that arrives.
+    recovers: Option<(u64, u64)>,
 }
 
 impl Bbr {
     fn new(round_trip: Time) -> Self {
         Self {
             shortest: round_trip,
+            shortest_at: 0,
+            look: None,
             rates: Default::default(),
             delivered: 0,
             delivered_at: 0,
+            sent_from: 0,
             inflight: 0,
             next_send: 0,
             round: 0,
@@ -271,6 +284,7 @@ impl Bbr {
             draining: false,
             phase_began: 0,
             phase: 2,
+            recovers: None,
         }
     }
 
@@ -284,8 +298,18 @@ impl Bbr {
     }
 
     /// Whether it sends a packet now, and what it then notes with it.
-    fn sends(&mut self, now: Time) -> Option<(u64, Time)> {
+    fn sends(&mut self, now: Time) -> Option<Noted> {
         let starting = self.full.1 < 3;
+        match self.look {
+            None if now >= self.shortest_at + 10 * SECOND => {
+                self.look = Some((now + SECOND / 5 + self.shortest, Time::MAX));
+            }
+            Some((until, seen)) if now >= until && seen != Time::MAX => {
+                (self.shortest, self.shortest_at) = (seen, now);
+                self.look = None;
+            }
+            _ => {}
+        }
         if self.draining && self.inflight as f64 <= self.pipe() {
             self.draining = false;
         }
@@ -293,7 +317,15 @@ impl Bbr {
             self.phase = (self.phase + 1) % 8;
             self.phase_began = now;
         }
-        let most = if starting { 2.885 } else { 2.0 } * self.pipe() + 4.0;
+        let most = match self.look {
+            Some(_) => 4.0,
+            None if starting => 2.885 * self.pipe() + 4.0,
+            None => 2.0 * self.pipe() + 4.0,
+        };
+        let most = match self.recovers {
+            Some((until, left)) if self.round < until => most.min(left as f64),
+            _ => most,
+        };
         if now < self.next_send || self.inflight as f64 >= most {
             return None;
         }
@@ -304,20 +336,42 @@ impl Bbr {
             1 => 0.75,
             _ => 1.0,
         };
-        let pause = (SECOND as f64 / (gain * self.rate())) as Time;
+        // Linux sends a little slower than it measures.
+        let pause = (SECOND as f64 / (0.99 * gain * self.rate())) as Time;
         self.next_send = self.next_send.max(now.saturating_sub(MILLISECOND)) + pause;
         if self.inflight == 0 {
             self.delivered_at = now;
+            self.sent_from = now;
         }
         self.inflight += 1;
-        Some((self.delivered, self.delivered_at))
+        Some(Noted {
+            sent: now,
+            delivered: self.delivered,
+            delivered_at: self.delivered_at,
+            sent_from: self.sent_from,
+        })
     }
 
-    fn acknowledged(&mut self, now: Time, noted: (u64, Time)) {
+    fn lost(&mut self) {
+        self.inflight -= 1;
+        self.recovers = Some(match self.recovers {
+            Some((until, left)) if self.round < until => (until, (left - 1).max(4)),
+            _ => (self.round + 1, self.inflight.max(4)),
+        });
+    }
+
+    fn acknowledged(&mut self, now: Time, noted: Noted) {
         self.inflight -= 1;
         self.delivered += 1;
         self.delivered_at = now;
-        if noted.0 >= self.round_ends {
+        self.sent_from = noted.sent;
+        let round_trip = now - noted.sent;
+        if let Some((_, seen)) = &mut self.look {
+            *seen = round_trip.min(*seen);
+        } else if round_trip <= self.shortest {
+            (self.shortest, self.shortest_at) = (round_trip, now);
+        }
+        if noted.delivered >= self.round_ends {
             self.round += 1;
             self.round_ends = self.delivered;
             if self.rate() >= self.full.0 * 1.25 {
@@ -327,9 +381,14 @@ impl Bbr {
                 self.draining = self.full.1 == 3;
             }
         }
-        let time = (now - noted.1).max(1) as f64;
-        let rate = (self.delivered - noted.0) as f64 * SECOND as f64 / time;
-        self.rates.push_back((self.round, rate));
+        // Neither what the acknowledgements arrive in nor what the packets were
+        // sent in says it alone.
+        let time = (now - noted.delivered_at).max(noted.sent - noted.sent_from);
+        let rate = (self.delivered - noted.delivered) as f64 * SECOND as f64 / time.max(1) as f64;
+        match self.rates.back_mut() {
+            Some((round, best)) if *round == self.round => *best = best.max(rate),
+            _ => self.rates.push_back((self.round, rate)),
+        }
         while self
             .rates
             .front()
@@ -340,9 +399,19 @@ impl Bbr {
     }
 }
 
+/// What a BBR connection remembers of a packet: when it was sent, and what had
+/// been delivered by then.
+#[derive(Clone, Copy)]
+struct Noted {
+    sent: Time,
+    delivered: u64,
+    delivered_at: Time,
+    sent_from: Time,
+}
+
 enum Event {
     /// A packet of a BBR connection is acknowledged or found lost.
-    Bbr(usize, (u64, Time), bool),
+    Bbr(usize, Noted, bool),
     /// A datagram reaches the server (1) or the client (0).
     Datagram(usize, Vec<u8>),
     /// A Cubic packet sent at this time is acknowledged or found lost.
@@ -853,7 +922,7 @@ impl Crowd {
                     Event::Tcp(flow, sent, true) => cubic[flow].acknowledged(now, sent),
                     Event::Tcp(flow, _, false) => cubic[flow].lost(now),
                     Event::Bbr(flow, noted, true) => bbr[flow].acknowledged(now, noted),
-                    Event::Bbr(flow, _, false) => bbr[flow].inflight -= 1,
+                    Event::Bbr(flow, _, false) => bbr[flow].lost(),
                     Event::Datagram(_, mut datagram) => {
                         let engine = &mut engines[copy][end];
                         let slot = match engine.receive(now, now, &mut datagram) {

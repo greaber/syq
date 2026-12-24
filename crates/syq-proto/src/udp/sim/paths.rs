@@ -985,6 +985,36 @@ fn copies_share_a_path_100m_q15_2_copies_5pct_loss() {
     check_shared_path(lossy_shared_crowd(0.05), 0.5, 0.0);
 }
 
+/// BBR does not give way to what slows down when packets are lost, as Cubic does.
+/// Beside it, a copy that did so would have next to nothing.
+fn check_beside_bbr(megabits: f64, times: (u64, u64), bbr: usize, least: f64) {
+    let shares = crowd(megabits, times, 1, 0, bbr).run();
+    assert!(
+        shares.copies[0] >= least * megabits && shares.dropped <= 0.12,
+        "{megabits} Mbit/s, {times:?} ms, {bbr} BBR: {shares:?}"
+    );
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q15_1_bbr() {
+    check_beside_bbr(100.0, (60, 15), 1, 0.12);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_100m_60ms_q60_1_bbr() {
+    check_beside_bbr(100.0, (60, 60), 1, 0.12);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q30_2_bbr() {
+    check_beside_bbr(130.0, (120, 30), 2, 0.08);
+}
+
+#[test]
+fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q150_2_bbr() {
+    check_beside_bbr(130.0, (120, 150), 2, 0.12);
+}
+
 /// Paths that several copies share, by themselves or with TCP: a name, what the
 /// path carries in megabits a second, and who is on it.
 fn crowds() -> Vec<(String, f64, Crowd)> {
@@ -1002,6 +1032,8 @@ fn crowds() -> Vec<(String, f64, Crowd)> {
         (20.0, 100, 30, 1, 8, 0),
         (100.0, 60, 15, 4, 0, 0),
         (100.0, 60, 60, 4, 0, 0),
+        (100.0, 60, 15, 8, 0, 0),
+        (100.0, 60, 60, 8, 0, 0),
         (100.0, 60, 200, 4, 0, 0),
         (100.0, 60, 15, 2, 1, 0),
         (100.0, 60, 15, 1, 8, 0),
@@ -1016,9 +1048,19 @@ fn crowds() -> Vec<(String, f64, Crowd)> {
         (100.0, 60, 60, 1, 0, 8),
         (100.0, 60, 200, 1, 0, 8),
         (100.0, 60, 15, 1, 0, 16),
+        (130.0, 120, 30, 1, 0, 1),
+        (130.0, 120, 30, 1, 0, 2),
+        (130.0, 120, 150, 1, 0, 2),
+        (130.0, 120, 30, 1, 4, 0),
+        (130.0, 120, 150, 1, 4, 0),
         // What TCP does by itself.
         (100.0, 60, 15, 0, 24, 0),
         (100.0, 60, 15, 0, 0, 24),
+        (130.0, 120, 30, 0, 0, 1),
+        (130.0, 120, 30, 0, 0, 2),
+        (130.0, 120, 30, 0, 0, 3),
+        (130.0, 120, 150, 0, 0, 2),
+        (130.0, 120, 15, 0, 0, 8),
         (100.0, 60, 15, 0, 16, 8),
         (100.0, 60, 60, 0, 16, 8),
         (100.0, 60, 15, 0, 8, 16),
@@ -1291,7 +1333,7 @@ held_back_normal_tests! {
     a_copy_notices_that_it_is_held_back_normal_cubic8_100m_60ms_q5 => (1, 8, 0, 100.0, (60, 5)),
     a_copy_notices_that_it_is_held_back_normal_cubic8_50m_60ms_q60 => (1, 8, 0, 50.0, (60, 60)),
     a_copy_notices_that_it_is_held_back_normal_cubic8_100m_20ms_q10 => (1, 8, 0, 100.0, (20, 10)),
-    a_copy_notices_that_it_is_held_back_normal_bbr1_100m_60ms_q5 => (1, 0, 1, 100.0, (60, 5)),
+    a_copy_notices_that_it_is_held_back_normal_bbr1_100m_60ms_q15 => (1, 0, 1, 100.0, (60, 15)),
     a_copy_notices_that_it_is_held_back_normal_bbr1_50m_60ms_q60 => (1, 0, 1, 50.0, (60, 60)),
     a_copy_notices_that_it_is_held_back_normal_bbr1_100m_20ms_q10 => (1, 0, 1, 100.0, (20, 10)),
 }
