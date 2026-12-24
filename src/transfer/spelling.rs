@@ -295,7 +295,7 @@ impl Alike {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Way {
     /// In the case of letters. There is a bit for each alphabet with such letters: some
-    /// file systems leave out the case of those in ASCII only. If the names are two
+    /// file systems leave out case only in ASCII or in Latin-1. If the names are two
     /// entries, case counts in one of the alphabets, and so they are with all names
     /// that differ in each of them.
     Case(u8),
@@ -324,8 +324,12 @@ impl Way {
         if in_case && one.chars().count() == other.chars().count() {
             return Some(Self::Case(alphabets));
         }
-        let decomposed = |name| DecomposingNormalizerBorrowed::new_nfd().normalize(name);
-        (decomposed(one) == decomposed(other)).then_some(Self::Composition)
+        // One by one, since not all put accents in order.
+        let decomposer = DecomposingNormalizerBorrowed::new_nfd();
+        let decomposed = |letter| decomposer.normalize_iter(std::iter::once(letter));
+        let one = one.chars().flat_map(decomposed);
+        let same = one.eq(other.chars().flat_map(decomposed));
+        same.then_some(Self::Composition)
     }
 
     /// How all of `names` differ from each other.
@@ -340,11 +344,12 @@ impl Way {
     }
 }
 
-/// Whether `letter` has been in Unicode since 2.0. Then all that treat any letters of
-/// its kind in some way do so with it.
+/// Whether `letter` has been in Unicode since 2.0, and is not a special case. Then all
+/// that treat any letters of its kind in some way do so with it.
 fn is_known_everywhere(letter: char) -> bool {
     matches!(letter,
-        '\0'..='\u{1f5}' | '\u{300}'..='\u{341}' | '\u{386}'..='\u{3ce}' | '\u{401}'..='\u{40c}'
+        '\0'..='\u{1c3}' | '\u{1cd}'..='\u{1f0}' | '\u{1f4}'..='\u{1f5}' | '\u{300}'..='\u{33f}'
+        | '\u{386}' | '\u{388}'..='\u{3ce}' | '\u{401}'..='\u{40c}'
         | '\u{40e}'..='\u{44f}' | '\u{451}'..='\u{45c}' | '\u{45e}'..='\u{45f}'
         | '\u{1100}'..='\u{1112}' | '\u{1161}'..='\u{1175}' | '\u{11a8}'..='\u{11c2}'
         | '\u{1e00}'..='\u{1e9b}' | '\u{1ea0}'..='\u{1ef9}' | '\u{3041}'..='\u{3094}'
@@ -352,14 +357,15 @@ fn is_known_everywhere(letter: char) -> bool {
         | '\u{ac00}'..='\u{d7a3}')
 }
 
-/// A bit for the alphabet of `letter`: ASCII, other Latin, Greek or Cyrillic. The others
-/// known everywhere have no case.
+/// A bit for the alphabet of `letter`: ASCII, Latin-1, Greek, Cyrillic, or more Latin.
+/// All others known everywhere have no case.
 fn alphabet(letter: char) -> u8 {
     match letter {
         '\0'..='\x7f' => 1,
+        '\u{80}'..='\u{ff}' => 2,
         '\u{386}'..='\u{3ce}' => 4,
         '\u{401}'..='\u{45f}' => 8,
-        _ => 2,
+        _ => 16,
     }
 }
 
@@ -479,9 +485,16 @@ mod tests {
             ("stra\u{df}e", "strasse", None),
             ("\u{3c3}", "\u{3c2}", None),
             ("\u{ff21}", "A", None),
+            // Those known longest, more of Latin, and one that goes by itself on NTFS.
+            ("\u{ff}", "\u{178}", None),
+            ("\u{103}\u{1eb1}", "\u{102}\u{1eb0}", case(16)),
+            ("\u{1c4}", "\u{1c6}", None),
             // The Kelvin sign, and what not all know.
             ("k", "\u{212a}", None),
             ("a\u{1fae0}", "A\u{1fae0}", None),
+            // Two accents in order, and in another.
+            ("\u{1ead}", "a\u{323}\u{302}", Some(Way::Composition)),
+            ("\u{1ead}", "\u{e2}\u{323}", None),
         ] {
             let ways = [(one, other), (other, one)];
             let ways = ways.map(|(one, other)| Way::between(one.as_bytes(), other.as_bytes()));

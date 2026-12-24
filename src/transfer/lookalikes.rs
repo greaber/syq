@@ -561,13 +561,12 @@ impl Looks {
         others.sort_unstable();
         for others in others.chunk_by(|one, other| one.0 == other.0) {
             let places = std::iter::once(others[0].0).chain(others.iter().map(|(_, at)| *at));
-            let names: Vec<_> = places.map(|place| table.at(place)).collect();
-            // Directories that are one get what both hold.
-            if names.iter().all(|name| name.is_directory) {
-                continue;
-            }
-            let names = names.iter();
-            let mut paths: Vec<_> = names
+            // Directories that are one get what both hold, and the copy fails if a file
+            // is one with a directory.
+            let files = places
+                .map(|place| table.at(place))
+                .filter(|name| !name.is_directory);
+            let mut paths: Vec<_> = files
                 .map(|name| [path(name.directory), name.name].concat())
                 .collect();
             paths.sort_unstable();
