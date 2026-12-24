@@ -167,12 +167,22 @@ fn retry_names_the_earlier_partials_it_leaves() {
 #[test]
 fn rerun_removes_the_partial_a_killed_copy_left() {
     // Where leases cannot show writers, the partial stays and the rerun says
-    // how to remove it.
-    for untrusted in [false, true] {
+    // how to remove it. A rerun without the limit is a direct copy, which reads
+    // nothing from the partial.
+    for (untrusted, direct, existing) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, true, true),
+    ] {
         let t = Tmp::new();
         let data = prng(6 * 1024 * 1024 + 7, 19);
         write(&t.path("src/big.bin"), &data);
         fs::create_dir_all(t.path("dst")).unwrap();
+        if existing {
+            write(&t.path("dst/big.bin"), b"an older version");
+        }
         let src = t.s("src/big.bin");
         let dst = t.s("dst/");
         let args = [
@@ -186,13 +196,22 @@ fn rerun_removes_the_partial_a_killed_copy_left() {
         // The copy is killed once its partial is prepared.
         let partial = interrupted_partial(&args, &t.path("dst"));
         let mut rerun = compat_command();
-        rerun.args(args).arg("--no-progress");
+        rerun.arg("--no-progress").env("SYQ_DEBUG", "1");
+        if direct {
+            rerun.args([&src, &dst]);
+        } else {
+            rerun.args(args);
+        }
         if untrusted {
             rerun.env("SYQ_TEST_LEASES", "unsupported");
         }
         let out = rerun.run().unwrap();
         assert_output_ok(&out);
-        assert_eq!(read(&t.path("dst/big.bin")), data);
+        assert!(read(&t.path("dst/big.bin")) == data);
+        if cfg!(target_os = "linux") {
+            let copies = tuning_observed(&out)["local_whole_files"].clone();
+            assert_eq!(copies, u64::from(direct), "{out:?}");
+        }
         if untrusted {
             assert!(partial.exists());
         } else {
@@ -203,6 +222,233 @@ fn rerun_removes_the_partial_a_killed_copy_left() {
             stderr.contains("1 file had a partial file from an earlier copy"),
             partial.exists(),
             "{stderr}"
+        );
+    }
+}
+
+/// A file named as a partial of one the copy writes can be a source itself.
+/// Where that is possible, partials are reported and all stay.
+#[test]
+fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
+    const SAVED: &str = ".y.syq-tmp.aaaaaaaaaaaaaaaa";
+    // The command, where the source that is or could be named as a partial is,
+    // what it is copied to, if it is, and where an earlier copy's partial is.
+    type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>, &'a str);
+    let cases: [Case; 13] = [
+        (&["cp", SAVED, "--as", "y"], SAVED, Some("y"), "."),
+        (
+            &["cp", "--follow-src", "link", "--as", "y"],
+            SAVED,
+            Some("y"),
+            ".",
+        ),
+        (
+            &["cp", "--mapping=mapping", "-C", "t", "--into", "."],
+            "t/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some("t/recovered"),
+            "t",
+        ),
+        // Writes sub/y beside sub/.y.syq-tmp…, which it copies too.
+        (
+            &["cp", "--srcs-in", "sub", "--into", "."],
+            "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some(SAVED),
+            "sub",
+        ),
+        // The same with -R, which reads its paths one by one.
+        (
+            &[
+                "rsync",
+                "-aR",
+                "sub/./sub/y",
+                "sub/./.y.syq-tmp.aaaaaaaaaaaaaaaa",
+                "./",
+            ],
+            "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some(SAVED),
+            "sub",
+        ),
+        // Writes dst/named/y beside a path that is inside dst.
+        (
+            &[
+                "rsync",
+                "-aR",
+                "named/y",
+                "dst/named/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+                "dst/",
+            ],
+            "dst/named/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some("dst/dst/named/.y.syq-tmp.aaaaaaaaaaaaaaaa"),
+            "dst/named",
+        ),
+        // The same as before, with hard links to an earlier copy's file.
+        (
+            &["cp", "--link-dest=old", "--srcs-in", "sub", "--into", "."],
+            "sub/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some(SAVED),
+            "sub",
+        ),
+        // One source is a link to a file beside the copy of the other.
+        (
+            &[
+                "cp",
+                "--if-exists=keep",
+                "--follow-src",
+                "a/y",
+                "a/b",
+                "--into",
+                "dst",
+            ],
+            "dst/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            None,
+            "dst",
+        ),
+        (
+            &["rsync", "-a", "--ignore-existing", "a/y", "a/b/", "dst/"],
+            "dst/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            None,
+            "dst",
+        ),
+        // Here none is, but until the sources have been read, only the overlap
+        // says that one could be.
+        (
+            &["rsync", "-aR", "sub/./sub/y", "sub/./z", "./"],
+            "sub/z",
+            Some("z"),
+            "sub",
+        ),
+        (
+            &["rsync", "-aR", "named/y", "dst/named/z", "dst/"],
+            "dst/named/z",
+            Some("dst/dst/named/z"),
+            "dst/named",
+        ),
+        (
+            &["cp", "--srcs-in", "sub/sub", "--into", "."],
+            "sub/sub/z",
+            Some("z"),
+            ".",
+        ),
+        // Only the name says that the copy writes it.
+        (
+            &["cp", "--srcs-in", "named", "--into", "dst"],
+            "named/.y.syq-tmp.aaaaaaaaaaaaaaaa",
+            Some("dst/.y.syq-tmp.aaaaaaaaaaaaaaaa"),
+            "dst",
+        ),
+    ];
+    for (command, source, copied, beside) in cases {
+        let one = "--performance-tuning=workers=1";
+        let limit = "--resource-limits=bandwidth=1G";
+        for options in [&[one][..], &[], &[limit]] {
+            if command[0] == "rsync" && options == [one] {
+                continue;
+            }
+            let t = Tmp::new();
+            let data = prng(6 * 1024 * 1024 + 7, 23);
+            let other = prng(6 * 1024 * 1024, 29);
+            write(&t.path(source), &data);
+            std::os::unix::fs::symlink(SAVED, t.path("link")).unwrap();
+            for name in ["t/x", "sub/sub/y", "old/sub/y", "a/y", "named/y"] {
+                write(&t.path(name), &other);
+                set_mtime(&t.path(name), 1_700_000_000);
+            }
+            std::os::unix::fs::symlink(format!("../dst/{SAVED}"), t.path("a/b")).unwrap();
+            write(&t.path("dst/b"), b"kept");
+            let left = t.path(beside).join(".y.syq-tmp.bbbbbbbbbbbbbbbb");
+            write(&left, &data[..1 << 20]);
+            let mapping = [("x", "t/y"), (SAVED, "t/recovered")].map(|(src, dst)| {
+                let path = |value| serde_json::json!({"encoding": "utf-8", "value": value});
+                let line = serde_json::json!({"src": path(src), "dst": path(dst), "kind": "file"});
+                format!("{line}\n")
+            });
+            write(&t.path("mapping"), mapping.concat().as_bytes());
+            let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .current_dir(&t.0)
+                .arg(command[0])
+                .arg("--no-progress")
+                .args(&command[1..])
+                .args(options)
+                .run()
+                .unwrap();
+            let context = format!("{command:?} {options:?}: {out:?}");
+            assert!(out.status.success(), "{context}");
+            for name in [Some(source), copied].into_iter().flatten() {
+                let kept = fs::read(t.path(name)).is_ok_and(|kept| kept == data);
+                assert!(kept, "{name}, {context}");
+            }
+            assert!(left.exists(), "{context}");
+            assert!(
+                stderr_of(&out).contains("left in place in case this copy read or wrote it"),
+                "{context}"
+            );
+        }
+    }
+}
+
+/// A mapping longer than what is planned at once names a file as a partial of
+/// one that is copied before the planner comes to it.
+#[test]
+fn a_long_mapping_keeps_the_partial_named_file_at_its_end() {
+    let t = Tmp::new();
+    let saved = ".y.syq-tmp.aaaaaaaaaaaaaaaa";
+    write(&t.path("src/y"), &prng(2 * 1024 * 1024, 37));
+    write(&t.path("src/x"), b"new");
+    write(&t.path(&format!("dst/{saved}")), b"kept");
+    let names = (0..8192).map(|i| ("x", format!("many/{i}")));
+    let mapping: String = std::iter::once(("y", "y".to_owned()))
+        .chain(names)
+        .chain([("x", saved.to_owned())])
+        .map(|(src, dst)| {
+            let path = |value: &str| serde_json::json!({"encoding": "utf-8", "value": value});
+            let line = serde_json::json!({"src": path(src), "dst": path(&dst), "kind": "file"});
+            format!("{line}\n")
+        })
+        .collect();
+    write(&t.path("mapping"), mapping.as_bytes());
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .current_dir(&t.0)
+        .args(["cp", "--mapping=mapping", "-C", "src", "--into", "dst"])
+        .args(["--if-exists=keep", "--no-progress"])
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_eq!(read(&t.path(&format!("dst/{saved}"))), b"kept", "{out:?}");
+}
+
+/// These copies follow a link, or copy from below the directory they write to,
+/// but no source can be beside what they write: earlier partials go.
+#[test]
+fn a_copy_that_writes_beside_no_source_removes_partials() {
+    for (command, left) in [
+        (&["cp", "--follow-src", "link", "--as", "dst/y"][..], "dst"),
+        (
+            &["cp", "--follow-src", "linked", "--into", "dst"],
+            "dst/linked",
+        ),
+        (&["cp", "a/project", "--into", "."], "project"),
+        (&["rsync", "-aR", "a/project/y", "dst/"], "dst/a/project"),
+    ] {
+        let t = Tmp::new();
+        let data = prng(6 * 1024 * 1024, 31);
+        write(&t.path("a/project/y"), &data);
+        std::os::unix::fs::symlink("a/project/y", t.path("link")).unwrap();
+        std::os::unix::fs::symlink("a/project", t.path("linked")).unwrap();
+        let left = t.path(left).join(".y.syq-tmp.bbbbbbbbbbbbbbbb");
+        write(&left, &data[..1 << 20]);
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args(command)
+            .arg("--no-progress")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&left.with_file_name("y")) == data, "{command:?}");
+        assert_earlier_partial_removed_where_possible(&left);
+        assert_eq!(
+            stderr_of(&out).contains("in case another copy is writing it"),
+            left.exists(),
+            "{command:?}: {out:?}"
         );
     }
 }
@@ -506,6 +752,7 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
     let t = Tmp::new();
     let contents = prng(9 * 1024 * 1024 + 123, 993);
     write(&t.path("src/source"), &contents);
+    fs::create_dir(t.path("dst")).unwrap();
     let partial = interrupted_partial(
         &[
             "-a",
@@ -514,9 +761,9 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
             "--resource-limits",
             "bandwidth=1G",
             &t.s("src/source"),
-            &t.s("destination"),
+            &t.s("dst/destination"),
         ],
-        &t.0,
+        &t.path("dst"),
     );
     let reused = 4 * 1024 * 1024;
     {
@@ -538,7 +785,7 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
         "-C",
         &t.s("src"),
         "--into",
-        &t.s(""),
+        &t.s("dst"),
         "--compare",
         "xxh3-128",
         "--resource-limits",
@@ -546,7 +793,7 @@ fn hash_policy_expected_hash_covers_resumed_bytes_after_algorithm_change() {
         "--results",
         &t.s("results.ndjson"),
     ]);
-    assert_eq!(read(&t.path("destination")), contents);
+    assert_eq!(read(&t.path("dst/destination")), contents);
     assert_earlier_partial_removed_where_possible(&partial);
     let records = fs::read_to_string(t.path("results.ndjson")).unwrap();
     let summary: serde_json::Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();

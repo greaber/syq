@@ -191,17 +191,21 @@ impl Cache {
         if names.as_ref().is_none_or(Vec::is_empty) {
             self.directories.remove(key);
             if names.is_some() {
-                if self.without.len() >= WITHOUT_MAX {
-                    self.without.clear();
-                }
-                let hash = self.directories.hasher().hash_one(key);
-                self.without.insert(hash);
+                self.without(key);
             }
         } else {
             self.clock += 1;
             entry.last_used = self.clock;
             entry.last_scan = self.scans;
         }
+    }
+
+    fn without(&mut self, key: &Directory) {
+        if self.without.len() >= WITHOUT_MAX {
+            self.without.clear();
+        }
+        let hash = self.directories.hasher().hash_one(key);
+        self.without.insert(hash);
     }
 
     fn names(&self) -> usize {
@@ -217,6 +221,13 @@ impl Cache {
 pub(crate) struct PartialDirectories(Mutex<Cache>);
 
 impl PartialDirectories {
+    /// This copy made `directory`, so no earlier copy left a partial in it:
+    /// there is nothing to list.
+    pub(super) fn made(&self, root: &Root, directory: &RelativePath) {
+        let key = (root.identity(), directory.clone());
+        self.0.lock().unwrap().without(&key);
+    }
+
     /// Return unknown on a failed scan and discard it so another request
     /// can retry. Only readers of the same directory wait on its I/O.
     fn with_matches<T>(

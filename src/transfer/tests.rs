@@ -12,7 +12,7 @@ fn command_hints_only_supply_exact_operands() {
         let error = named_symlink_sources_error(&[name], 1).to_string();
         assert!(error.contains("name it with --src-non-dir"), "{error}");
         assert!(!error.chars().any(crate::output::terminal_control));
-        let notice = earlier_partials_notice(1, &Endpoint::local(), false, name);
+        let notice = earlier_partials_notice(1, false, &Endpoint::local(), false, name);
         assert!(notice.ends_with("with syq clean-partials"), "{notice}");
     }
     let name = "O'Brien {a,b}!";
@@ -33,7 +33,7 @@ fn command_hints_only_supply_exact_operands() {
         Some(2222),
         vec!["ssh".into()],
     ));
-    let notice = earlier_partials_notice(2, &remote, false, b"-backup's dir");
+    let notice = earlier_partials_notice(2, false, &remote, false, b"-backup's dir");
     let command = notice.split_once(" with: ").unwrap().1;
     assert!(command.contains("'alice@[fe80::1%eth0]:2222'"), "{command}");
     assert_eq!(
@@ -47,7 +47,16 @@ fn command_hints_only_supply_exact_operands() {
             "-backup's dir"
         ]
     );
-    assert!(earlier_partials_notice(2, &remote, true, b"tree").ends_with("with syq clean-partials"));
+    assert!(earlier_partials_notice(2, false, &remote, true, b"tree")
+        .ends_with("with syq clean-partials"));
+    // Where a source may be among them, only list them.
+    let notice = earlier_partials_notice(2, true, &Endpoint::local(), false, b"tree");
+    assert!(
+        notice.ends_with(" list leftover partials with: syq clean-partials -nv tree"),
+        "{notice}"
+    );
+    let notice = earlier_partials_notice(1, true, &Endpoint::local(), false, b"a\tb");
+    assert!(notice.ends_with(" with syq clean-partials -nv"), "{notice}");
 }
 
 #[test]
@@ -6577,7 +6586,9 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
                 if failure == "error" {
                     Response::Err("injected copy failure".into())
                 } else {
-                    Response::Ok
+                    Response::CopiedLocal {
+                        earlier_partials: false,
+                    }
                 },
                 Response::Ok, // finalize
             ]);
@@ -6590,7 +6601,7 @@ fn local_copy_progress_is_live_but_failure_retracts_completion_credit() {
             .unwrap()
             .replies
             .push_back(Response::Stats(vec![Some(job.entry.to_entry())]));
-        let result = worker.try_copy_local(&job);
+        let result = worker.try_copy_local(0, &job);
         assert_eq!(result.is_ok(), failure == "none", "{failure}: {result:?}");
         if result.is_ok() {
             sched.ranges_ready(0, vec![]);
@@ -7570,7 +7581,9 @@ fn local_copy_dispatch_keeps_retirement_guard_through_progress_and_failures() {
         let dst = Arc::new(Mutex::new(PipelineState {
             replies: [
                 Response::CopyLocalProgress(64 << 10),
-                Response::Ok,
+                Response::CopiedLocal {
+                    earlier_partials: false,
+                },
                 Response::Ok,
             ]
             .into(),
@@ -14379,7 +14392,10 @@ fn snapshot_pull_fixture(files: usize) -> PublicationFixture {
                 if file.path[0] < b'c' {
                     SnapshotReply::Ready { partials: false }
                 } else {
-                    SnapshotReply::Unused { partials: false }
+                    SnapshotReply::Unused {
+                        partials: false,
+                        older: false,
+                    }
                 }
             }),
             Request::PublishSnapshots(links) => linked(&links),
@@ -14510,7 +14526,10 @@ fn snapshot_pull_compares_contents_before_the_last_source_check() {
             match (file.path[0], &file.plan.hash) {
                 (b'a' | b'b', None) => SnapshotReply::NeedsHash,
                 (b'a', Some(_)) => SnapshotReply::Ready { partials: false },
-                _ => SnapshotReply::Unused { partials: false },
+                _ => SnapshotReply::Unused {
+                    partials: false,
+                    older: false,
+                },
             }
         })),
         _ => None,
@@ -14644,7 +14663,10 @@ fn snapshot_pull_parking_during_discovery_keeps_link_eligibility() {
     answer_instead(&dst, |request| match request {
         Request::TrySnapshots { files, .. } => Some(look_ups(files, |file| {
             match (file.path[0], file.reserved) {
-                (b'c'.., _) => SnapshotReply::Unused { partials: false },
+                (b'c'.., _) => SnapshotReply::Unused {
+                    partials: false,
+                    older: false,
+                },
                 (name, None) => SnapshotReply::Shared((1, name.into())),
                 (name, reserved) => {
                     assert_eq!(reserved, Some((1, name.into())));
@@ -14710,7 +14732,10 @@ fn snapshot_pull_lets_others_copy_while_names_of_one_file_are_linked_in_turn() {
                 match (file.path[0] < b'e', file.reserved) {
                     (true, None) => SnapshotReply::Shared((1, 2)),
                     (true, _) => SnapshotReply::Ready { partials: false },
-                    (false, _) => SnapshotReply::Unused { partials: false },
+                    (false, _) => SnapshotReply::Unused {
+                        partials: false,
+                        older: false,
+                    },
                 }
             }))
         }
@@ -14769,7 +14794,10 @@ fn snapshot_pull_leaves_a_miss_with_earlier_partials_to_a_look_of_its_own() {
             if file.path[0] < b'c' {
                 SnapshotReply::Ready { partials }
             } else {
-                SnapshotReply::Unused { partials }
+                SnapshotReply::Unused {
+                    partials,
+                    older: false,
+                }
             }
         })),
         _ => None,

@@ -65,13 +65,13 @@ fn ensure_copy_length(file: &File, size: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// How much of a file of `old_len` bytes a new one of `len` may take over. With
-/// `whole_units`, as for a restricted receiver, that is whole units
-/// (`proto::MIN_HASH_BLOCK_BYTES`), or all of a file that is as long. The source
-/// sends what follows, as it gets no hash of it.
+/// How much of a file of `old_len` bytes a new one of `len` may take over: of a
+/// longer one, whole units (`proto::MIN_HASH_BLOCK_BYTES`), so that nobody gets
+/// a hash of less of it. With `whole_units`, as for a restricted receiver, that
+/// goes for a shorter one too. The source sends what follows.
 fn reusable_len(old_len: u64, len: u64, whole_units: bool) -> u64 {
     let common = old_len.min(len);
-    if whole_units && old_len != len {
+    if old_len > len || (whole_units && old_len < len) {
         unit_start(common)
     } else {
         common
@@ -4097,20 +4097,23 @@ impl FsOps {
             // A directory created without replacing anything is one this
             // receiver made, empty: recorded through the directory it was
             // made in, on the same filesystem.
-            let record = |parent: &File| {
+            let lookups = lookups.filter(|_| {
+                matches!(
+                    op,
+                    Op::Mkdir {
+                        condition: TargetCondition::Absent,
+                        ..
+                    }
+                )
+            });
+            let partials = &self.descriptor_session.partials;
+            let record = |made: &RootedTarget, parent: &File| {
+                partials.made(&made.root, &made.relative);
                 if let (Some(lookups), Some(root)) = (lookups, scope.root) {
                     lookups.record_empty(root, op_path(op), parent);
                 }
             };
-            let made: apply::MadeDirectory<'_> = matches!(
-                op,
-                Op::Mkdir {
-                    condition: TargetCondition::Absent,
-                    ..
-                }
-            )
-            .then_some(&record as &(dyn Fn(&File) + Sync))
-            .filter(|_| lookups.is_some());
+            let made: apply::MadeDirectory<'_> = Some(&record);
             let result = match op {
                 Op::Mkdir { path, mode, .. }
                     if groups.get(path.as_slice()).is_some_and(|&group| {

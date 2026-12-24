@@ -281,9 +281,10 @@ supports reflinks.
 ### Scattered edits in existing files
 
 Smaller comparison blocks send less data around scattered edits, and larger
-ones need fewer requests. For a replaced file over 64 MiB copied between
-machines, syq adjusts the block size as the copy runs, between 64 KiB and
-4 MiB, or at most 256 KiB when copying from a server to this machine. To
+ones need fewer requests. In copies between machines, syq adjusts the block
+size as the copy runs for a replaced file over 64 MiB, and for a file that
+starts from its version in a `--link-dest` directory. It stays between 64 KiB
+and 4 MiB, or at most 256 KiB when copying from a server to this machine. To
 compare with one fixed size instead, for example to see what block size costs
 on your link:
 
