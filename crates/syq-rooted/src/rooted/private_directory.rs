@@ -55,12 +55,12 @@ impl Root {
             name: found.leaf.clone(),
             label: path.label(),
         };
-        PrivateDirectory::open(entry).map(Some)
+        PrivateDirectory::open(entry, own_uid()).map(Some)
     }
 }
 
 impl PrivateDirectory {
-    fn open(entry: Entry) -> Result<Self> {
+    fn open(entry: Entry, account: u32) -> Result<Self> {
         let directory = open_directory_at(&entry.parent, entry.name.as_bytes())?;
         let metadata = directory.metadata()?;
         ensure!(
@@ -71,7 +71,7 @@ impl PrivateDirectory {
         Ok(Self {
             directory,
             owner,
-            ours: AtomicBool::new(owner == own_uid()),
+            ours: AtomicBool::new(owner == account),
             entry,
         })
     }
@@ -166,6 +166,15 @@ mod tests {
         RelativePath::new(path.as_bytes()).unwrap()
     }
 
+    /// The directory `own` in `tree`.
+    fn entry(tree: &std::path::Path) -> Entry {
+        Entry {
+            parent: File::open(tree).unwrap(),
+            name: c"own".into(),
+            label: "own".into(),
+        }
+    }
+
     #[test]
     fn everything_happens_in_the_directory_that_was_created() {
         let tree = crate::test_support::tempdir().unwrap();
@@ -212,11 +221,7 @@ mod tests {
         ] {
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            let opened = PrivateDirectory::open(Entry {
-                parent: File::open(tree.path()).unwrap(),
-                name: c"own".into(),
-                label: "own".into(),
-            });
+            let opened = PrivateDirectory::open(entry(tree.path()), own_uid());
             assert_eq!(
                 (opened.is_ok(), path.exists()),
                 (usable, usable),
@@ -235,12 +240,14 @@ mod tests {
     #[test]
     fn a_directory_of_another_owner_than_the_files_in_it_is_not_used() {
         let tree = crate::test_support::tempdir().unwrap();
-        let root = Root::open(tree.path()).unwrap();
-        let own = root.create_private_directory(&relative("own"));
-        let mut own = own.unwrap().unwrap();
+        fs::create_dir(tree.path().join("own")).unwrap();
+        let private = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(tree.path().join("own"), private).unwrap();
+        // It shows another owner than this account.
+        let mut own = PrivateDirectory::open(entry(tree.path()), own_uid() + 1).unwrap();
         let names = || fs::read_dir(tree.path().join("own")).unwrap().count();
-        // As if somebody else's had been opened.
-        (own.owner, own.ours) = (own.owner + 1, false.into());
+        // As if it were somebody else's.
+        own.owner += 1;
         assert!(own.create_file(b"file", 0o600).is_err());
         assert_eq!(names(), 0);
         // A file that was there before tells nothing, and is not used.

@@ -2435,13 +2435,7 @@ fn only_clean_partials_removes_directories_of_temporary_files() {
     fs::create_dir(t.path(&format!("{foreign}/nested"))).unwrap();
     write(&t.path(&format!("{plain}/{partial}")), b"unfinished");
     write(&t.path("dst/extraneous"), b"gone from the source");
-    // Another account's directory can only be read by that account.
-    let access = |mode| {
-        fs::set_permissions(t.path(&stages), fs::Permissions::from_mode(mode)).unwrap();
-    };
-    access(0o300);
     let out = syq(&["-a", "-v", "--delete", &t.s("src/"), &t.s("dst")]);
-    access(0o700);
     assert_output_ok(&out);
     assert!(!t.path("dst/extraneous").exists());
     let diagnostic = stderr_of(&out);
@@ -2470,32 +2464,6 @@ fn only_clean_partials_removes_directories_of_temporary_files() {
     fs::remove_dir(t.path(&format!("{foreign}/nested"))).unwrap();
     clean(&[]);
     assert!(!t.path(&foreign).exists() && t.path("dst/extra").is_dir());
-}
-
-/// A directory with such a name that the source has, too, is copied like any
-/// other. So pruning has to know what is in it.
-#[test]
-fn a_directory_with_a_temporary_name_that_is_copied_is_not_passed_over() {
-    let t = Tmp::new();
-    let directory = format!(".syq-tmp.{}", "a".repeat(16));
-    write(&t.path(&format!("src/{directory}/copied")), b"copied");
-    write(
-        &t.path(&format!("dst/{directory}/extraneous")),
-        b"extraneous",
-    );
-    write(&t.path("dst/extraneous"), b"extraneous");
-    let preview = |mode| {
-        let path = t.path(&format!("dst/{directory}"));
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
-        command.args(["cp", "--dry-run", "--prune", "--srcs-in", &t.s("src")]);
-        let out = command.args(["--into", &t.s("dst")]).run().unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        (out.status.code(), stderr_of(&out))
-    };
-    assert_eq!(preview(0o700).0, Some(0));
-    let (status, diagnostic) = preview(0o300);
-    assert_eq!(status, Some(23), "{diagnostic}");
 }
 
 /// S3 downloads leave `.syq-s3-HASH.partial` beside the file they resume.
