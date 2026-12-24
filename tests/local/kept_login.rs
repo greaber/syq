@@ -949,8 +949,9 @@ fn installing_the_helper_goes_on_without_a_login_that_is_ending() {
     let server = Server::new();
     write(&server.t.path("answers"), b"ending");
     let log = server.copy_with_managed_helper(|_| ());
-    let setup = ["finds the login ending", "another login", "another login"];
-    assert_eq!(log, [&[KEPT][..], &setup, &[KEPT]].concat());
+    let shared = [KEPT, "finds the login ending", "is told to end"];
+    let own = ["another login", "another login", KEPT];
+    assert_eq!(log, [shared, own].concat());
 }
 
 /// ssh then connects itself, to ask about the key.

@@ -3270,16 +3270,6 @@ impl RemoteSpec {
         kept.take(self.login_key(login, setups), &mux.path)
     }
 
-    /// The login that this command took over does not work, or not for this. No
-    /// other command can find it.
-    fn give_up_login(&self) {
-        if let Some(mux) = &self.ssh_multiplexer {
-            let by = std::time::Instant::now() + kept_login::answer_time();
-            end_open_login(&mux.path, by);
-            mux.forget_login();
-        }
-    }
-
     fn kept_login(&self) -> Option<&kept_login::KeptLogin> {
         self.ssh_multiplexer.as_ref()?.kept.as_ref()
     }
@@ -4249,8 +4239,6 @@ impl RemoteSpec {
             // The other command's login is gone, allows no further session, or
             // does not answer.
             (Err(error), Some(role)) if error.is::<SshConnectError>() => {
-                // Or a signal has ended its ssh, and is about to end syq.
-                crate::process::termination::wait_if_terminating();
                 self.give_up_login();
                 return self.connect_once(
                     compress,

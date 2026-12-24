@@ -234,7 +234,8 @@ impl KeptLogin {
         }
     }
 
-    /// The login at `socket` does not work for this command.
+    /// The login at `socket` does not work for this command, and no other one can
+    /// find it.
     pub(super) fn forget(&self, socket: &Path) {
         let mut state = self.state();
         if let Some((name, _)) = self.pool(&state) {
@@ -244,6 +245,7 @@ impl KeptLogin {
             own_only: true,
             ..Default::default()
         };
+        end(socket, std::time::Instant::now() + END);
         let _ = std::fs::remove_file(socket);
     }
 
