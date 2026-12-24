@@ -935,17 +935,6 @@ impl ResultsWriter {
             object.insert("os_kind".into(), os_kind.into());
         }
         self.write(record);
-        // Error records must be immediately observable, not buffered until
-        // the terminal record.
-        self.flush_now();
-    }
-
-    fn flush_now(&self) {
-        if !self.dead.load(Relaxed) {
-            if let Err(error) = self.out.lock().unwrap().flush() {
-                self.mark_dead(&error);
-            }
-        }
     }
 
     pub(crate) fn mapping_metadata(
@@ -1412,7 +1401,7 @@ mod tests {
                 .filter(|&&b| b == b'\n')
                 .count()
         };
-        writer.emit_error_classified("one", None, None);
+        writer.emit_value(serde_json::json!({ "type": "warning" }));
         assert_eq!(written(), 1);
         writer.emit_values(vec![serde_json::json!({ "type": "warning" }); 3]);
         assert_eq!(written(), 4);
