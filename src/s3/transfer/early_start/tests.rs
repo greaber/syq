@@ -278,3 +278,37 @@ fn a_directory_is_private_from_when_its_marker_is_listed() {
         assert_eq!(found.mode() & 0o777, 0o700, "{name}");
     }
 }
+
+/// A download to a new place needs connections as soon as the listing shows what there is, so
+/// a few are opened meanwhile. Otherwise the objects may be here already, and the user may
+/// allow fewer.
+#[tokio::test]
+async fn connections_are_opened_while_the_source_is_listed() {
+    // So that the open files leave room for them.
+    crate::raise_nofile();
+    let records = crate::test_support::tempdir().unwrap();
+    let opened = |begins: bool, options: &[&str]| {
+        let mut engine = download(options);
+        let limit = engine.args.transfer.bwlimit_bytes;
+        engine.bandwidth = (limit != 0).then(|| crate::bwlimit::BandwidthLimit::new(limit));
+        let seen = crate::s3::seen::Seen::open_in(records.path(), "bucket");
+        assert!(engine.seen.set(seen.into()).is_ok());
+        let mut each = |_: &Entry| Ok(());
+        let each = begins.then_some(&mut each as &mut client::Each<'_>);
+        let listing = engine.list_source("", None, "data/", None, false, each);
+        // It has begun, whatever comes of it.
+        let _ = Box::pin(listing).now_or_never();
+        engine.tuning.ahead().expected()
+    };
+    assert_eq!(opened(true, &[]), 16);
+    assert_eq!(opened(false, &[]), 0);
+    for limit in [
+        "--performance-tuning=s3-requests=100",
+        "--resource-limits=s3-requests=100",
+        "--performance-tuning=s3-objects=100",
+        "--resource-limits=s3-objects=100",
+        "--resource-limits=bandwidth=1M",
+    ] {
+        assert_eq!(opened(true, &[limit]), 0, "{limit}");
+    }
+}

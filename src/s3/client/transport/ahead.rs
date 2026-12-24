@@ -2,15 +2,18 @@
 //!
 //! Over HTTPS, a new connection takes two round trips before it can send a
 //! request. An upload starts by asking what is there already, and then sends many
-//! files at once, each on a connection of its own. So those can be opened while it
-//! waits for the answers to its questions. That is only worth it if the service is
-//! some way off, which the first connection shows.
+//! files at once, each on a connection of its own. A download first lists what there
+//! is to fetch. So those can be opened while it waits for the answers to its questions.
+//! That is only worth it if the service is some way off, which the first connection shows.
 //!
 //! On a slow path, those answers would wait behind the certificates that the service
 //! sends to each new connection. So all connections are opened at once, which takes
 //! only a few bytes, but no more than `FEW` go on to TLS. If they arrive so soon after
 //! each other that all handshakes fit into the time that these save, the others go on
 //! as well. Otherwise each waits until a request takes it.
+//!
+//! A download may find little to fetch. So it has only a few opened, and none of them goes
+//! on unless all handshakes fit into the round trip that the listing takes anyway.
 use super::{super::super::diagnostics, pool, Connecting, Stream};
 use aws_smithy_runtime_api::box_error::BoxError;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
@@ -27,8 +30,20 @@ use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 
 /// A round trip from which it is worth it.
 const FAR: Duration = Duration::from_millis(5);
-/// The connections that go on to TLS in any case.
+/// Which connections go on to TLS before a request takes them: so many in any case, and all
+/// if their handshakes fit into so many round trips.
+#[derive(Clone, Copy, Default)]
+struct GoOn {
+    few: usize,
+    rounds: u32,
+}
 const FEW: usize = 32;
+/// If requests are sure to need them, and if not.
+const SURE: GoOn = GoOn {
+    few: FEW,
+    rounds: 2,
+};
+const UNSURE: GoOn = GoOn { few: 0, rounds: 1 };
 /// About how much more a TLS handshake sends than it takes to connect.
 const HANDSHAKE: u32 = 60;
 /// How long an unused connection may wait for a request, or a request for one that is
@@ -60,8 +75,9 @@ impl fmt::Debug for Ahead {
 }
 #[derive(Default)]
 struct State {
-    /// How many connections there should be.
+    /// How many connections there should be, and which of them go on to TLS.
     wanted: usize,
+    go_on: GoOn,
     /// Where requests go, whether they went elsewhere before, and how long a round trip
     /// there took for the first connection.
     to: Option<http::Uri>,
@@ -96,6 +112,7 @@ struct Together {
     seen: Mutex<Seen>,
     /// Tells each that it may go on to TLS.
     go: Vec<Notify>,
+    go_on: GoOn,
     round: Duration,
 }
 struct Seen {
@@ -115,9 +132,9 @@ struct Seen {
     ready: Vec<Option<Instant>>,
 }
 impl Together {
-    fn new(connections: usize, round: Duration) -> Arc<Self> {
+    fn new(connections: usize, go_on: GoOn, round: Duration) -> Arc<Self> {
         let go: Vec<_> = (0..connections).map(|_| Notify::new()).collect();
-        go.iter().take(FEW).for_each(Notify::notify_one);
+        go.iter().take(go_on.few).for_each(Notify::notify_one);
         let seen = Seen {
             started: Vec::with_capacity(connections),
             there: vec![None; connections],
@@ -128,7 +145,12 @@ impl Together {
             ready: vec![None; connections],
         };
         let seen = Mutex::new(seen);
-        Arc::new(Self { seen, go, round })
+        Arc::new(Self {
+            seen,
+            go,
+            go_on,
+            round,
+        })
     }
     /// The one at `place` is there. That may show how fast the path is.
     fn comes(&self, place: usize) {
@@ -145,7 +167,7 @@ impl Together {
         let Some(each) = spread(&times) else {
             return;
         };
-        let fast = each * times.len() as u32 * HANDSHAKE <= 2 * self.round;
+        let fast = each * times.len() as u32 * HANDSHAKE <= self.go_on.rounds * self.round;
         if fast {
             self.go.iter().for_each(Notify::notify_one);
         }
@@ -219,7 +241,13 @@ impl Ahead {
     }
     /// So many requests will be sent at once when the next ones are answered.
     pub fn expect(&self, requests: usize) {
-        self.state.lock().unwrap().wanted = requests;
+        let mut state = self.state.lock().unwrap();
+        (state.wanted, state.go_on) = (requests, SURE);
+    }
+    /// So many may be.
+    pub fn may_expect(&self, requests: usize) {
+        let mut state = self.state.lock().unwrap();
+        (state.wanted, state.go_on) = (requests, UNSURE);
     }
     /// How long a round trip to the service took for the first connection.
     pub fn round(&self) -> Option<Duration> {
@@ -238,7 +266,7 @@ impl Ahead {
     }
     #[cfg(test)]
     fn ready(&self, ready: Vec<Option<Instant>>, round: Duration, each: Duration, fast: bool) {
-        let together = Together::new(ready.len(), round);
+        let together = Together::new(ready.len(), SURE, round);
         let seen = &mut *together.seen.lock().unwrap();
         (seen.each, seen.fast, seen.spaced) = (each, Some(fast), true);
         (seen.went_on, seen.ready) = ((0..ready.len()).collect(), ready);
@@ -263,7 +291,11 @@ impl Ahead {
         let seen = together.seen.lock().unwrap();
         let fast = seen.fast?;
         // On a slow path, the others wait for requests.
-        let at_once = if fast { seen.ready.len() } else { FEW };
+        let at_once = if fast {
+            seen.ready.len()
+        } else {
+            together.go_on.few
+        };
         let ready = seen.went_on.iter().map(|place| seen.ready[*place]);
         let ready = ready.chain(std::iter::repeat(None)).take(at_once);
         let all = spread(&ready.collect::<Vec<_>>());
@@ -325,7 +357,7 @@ impl Ahead {
             return;
         };
         state.opened += missing;
-        let together = Together::new(missing, round);
+        let together = Together::new(missing, state.go_on, round);
         state.together = Some(together.clone());
         for place in 0..missing {
             let turn = Turn(together.clone(), place);
@@ -373,6 +405,7 @@ impl State {
         place.path_and_query = Some(PathAndQuery::from_static("/"));
         *self = Self {
             wanted: self.wanted,
+            go_on: self.go_on,
             pools: std::mem::take(&mut self.pools),
             wait_for_pool: self.wait_for_pool,
             to: http::Uri::from_parts(place).ok(),

@@ -63,6 +63,9 @@ const FIRST: usize = 4096;
 /// Connections are only opened ahead if the open-file limit leaves room for so many more
 /// files at once than the user asked for.
 const ROOM_TO_SPARE: usize = 512;
+/// So many connections are opened while a download lists its source. A small directory needs
+/// no more to start all of its objects at once, and a large one gains little from more.
+const EARLY: usize = 16;
 /// Files to compare before listing where the others would be.
 const TRIED: usize = 8;
 /// Keys to look for before deciding whether to go on: about what full pages
@@ -243,6 +246,17 @@ impl Engine {
         };
         let sent = first.iter().filter(sent).take(most).count();
         self.tuning.expect(sent.min(limit.unwrap_or(sent)));
+    }
+    /// Have a few connections opened for the objects that a listing is about to show, none of
+    /// which are here yet.
+    pub(super) fn expect_downloads(&self) {
+        let limited = self.request_limits() != (None, None)
+            || self.object_limit().is_some()
+            || self.bandwidth.is_some();
+        let room = tuning::small_object_capacity(0).unwrap_or(0);
+        if !limited && room >= ROOM_TO_SPARE {
+            self.tuning.may_expect(EARLY);
+        }
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.
     fn upload_matches(

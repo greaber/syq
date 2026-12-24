@@ -3258,6 +3258,9 @@ impl Engine {
         // Copies that begin meanwhile need not make room, unless the user limits
         // the requests.
         let limited = each.is_some() && self.request_limits() != (None, None);
+        if each.is_some() {
+            self.expect_downloads();
+        }
         // Without a first page, a request about the name itself runs beside
         // the listing.
         let beside = usize::from(first.is_none());
