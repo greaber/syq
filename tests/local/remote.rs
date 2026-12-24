@@ -4036,6 +4036,68 @@ exec cat > "$LOGINS.in"
     }
 }
 
+/// A connection can die without notice, and whoever only waits for an answer
+/// would never find out.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn both_ends_of_a_data_connection_ask_for_signs_of_life() {
+    let t = Tmp::new();
+    write(&t.path("src/file"), b"contents");
+    let (held, go_on, printed) = (t.path("held"), t.path("go-on"), t.path("printed"));
+    let mut child = confinement_remote_command(&t, true)
+        .args(["-a", "--no-progress"])
+        .args([t.s("src/"), format!("127.0.0.1:{}/", t.s("dst"))])
+        .env("SYQ_DEBUG", "1")
+        .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
+        .env("SYQ_TEST_HOLD_REQUEST", "put-small-batch")
+        .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+        .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+        .stderr(File::create(&printed).unwrap())
+        .start()
+        .unwrap();
+    wait_for_confinement_marker(&mut child, &held, "the request");
+    let printed = fs::read_to_string(&printed).unwrap();
+    let (_, address) = printed.split_once("data connection via tcp ").unwrap();
+    let port = address.lines().next().unwrap();
+    let port: u64 = port.strip_prefix("127.0.0.1:").unwrap().parse().unwrap();
+
+    // The ports of each connection, and which timer runs for so many hundredths
+    // of a second.
+    let localhost = format!("{:08X}:", u32::from_ne_bytes([127, 0, 0, 1]));
+    let connections = || {
+        let connection = |line: &str| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let hex = |text: &str| u64::from_str_radix(text, 16).ok();
+            let port = |address: &str| hex(address.strip_prefix(&localhost)?);
+            let (kind, left) = fields.get(5)?.split_once(':')?;
+            let established = fields[3] == "01";
+            established.then_some((port(fields[1])?, port(fields[2])?, hex(kind)?, hex(left)?))
+        };
+        let table = fs::read_to_string("/proc/net/tcp").unwrap();
+        table.lines().filter_map(connection).collect::<Vec<_>>()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let all = connections();
+        let client = all.iter().find(|(_, to, ..)| *to == port).unwrap();
+        let server = all.iter().find(|end| (end.0, end.1) == (port, client.0));
+        let asks = |(_, _, kind, left): &(u64, u64, u64, u64)| *kind == 2 && *left <= 30 * 100;
+        if asks(client) && server.is_some_and(asks) {
+            break;
+        }
+        // Something may still be on its way.
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{client:?} {server:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    release_confinement_barrier(&go_on);
+    let out = wait_for_child_output(child, std::time::Duration::from_secs(30));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&t.path("dst/file")), b"contents");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn shared_ssh_upload_respects_worker_limits_and_companions() {

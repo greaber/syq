@@ -1,5 +1,29 @@
 use super::*;
 
+/// While there is nothing to send, the system asks the other end for a sign of
+/// life this often, and ends the connection after so many times in vain, a
+/// quarter of an hour. Linux normally tries to send something for about as long.
+/// A connection can die without notice, as when a laptop changes networks or a
+/// firewall forgets it, and whoever waits for an answer would wait for good. But
+/// it can also outlast an outage, so do not give up much sooner.
+pub(crate) const ASKS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const ASKS: u32 = 30;
+
+/// Have the system find out if the connection has died. It is good without that.
+pub(crate) fn ask_for_signs_of_life(stream: &TcpStream) {
+    let asks = socket2::TcpKeepalive::new()
+        .with_time(ASKS_EVERY)
+        .with_interval(ASKS_EVERY)
+        .with_retries(ASKS);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&asks);
+}
+
+/// What every data connection needs, at both ends.
+pub(crate) fn set_up_data_connection(stream: &TcpStream) -> std::io::Result<()> {
+    ask_for_signs_of_life(stream);
+    stream.set_nodelay(true)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn tcp_congestion_control<S: AsRawFd>(socket: &S) -> std::io::Result<String> {
     // Linux currently caps names at TCP_CA_NAME_MAX (16 including NUL). Leave

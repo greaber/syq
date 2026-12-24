@@ -1,5 +1,6 @@
-//! Private recovery records. Their identity includes the endpoint and request
-//! policy; values of custom headers and credentials are never written here.
+//! Private recovery records of copies with object storage and of downloads from
+//! web servers. Their identity includes the endpoint and request policy; values
+//! of custom headers and credentials are never written here.
 use crate::lock_file::LockFile;
 use crate::rooted::{RelativePath, Root};
 use anyhow::{bail, Context, Result};
@@ -16,7 +17,7 @@ use std::{
 
 // Keep the lock even after a checkpoint fails: another process must not reuse
 // an older checkpoint while this transfer is still writing the same partial.
-pub(super) struct State {
+pub(crate) struct State {
     persistent: OnceLock<PersistentState>,
     // The directory and the identity of a record that is put off.
     later: Mutex<Option<(std::path::PathBuf, Vec<u8>)>>,
@@ -44,8 +45,12 @@ impl State {
     /// object that is done in a few seconds that is a waste, and on a disk that
     /// is busy with the copy each of them has to wait.
     pub fn open_or_put_off(identity: &[u8]) -> Result<Self> {
+        Self::open_or_put_off_in("s3", identity)
+    }
+    /// The same among the records of another kind of copy.
+    pub fn open_or_put_off_in(kind: &str, identity: &[u8]) -> Result<Self> {
         match crate::user_dirs::cache_dir() {
-            Some(base) => Self::open_at_or_put_off(base.join("syq/s3"), identity),
+            Some(base) => Self::open_at_or_put_off(base.join("syq").join(kind), identity),
             None => Self::open(identity),
         }
     }
@@ -177,16 +182,16 @@ impl State {
         }
     }
     /// Add a finished part to the map that ends the record. It replaces one of
-    /// the same number.
-    pub fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<()> {
-        if let Some(state) = self
+    /// the same number. Returns whether the record has it now.
+    pub fn add<T: Serialize>(&self, number: u64, part: &T) -> Result<bool> {
+        let Some(state) = self
             .persistent
             .get()
             .filter(|_| self.writable.load(Relaxed))
-        {
-            self.optional(state.add(number, part))?;
-        }
-        Ok(())
+        else {
+            return Ok(false);
+        };
+        Ok(self.optional(state.add(number, part))?.is_some())
     }
     pub fn clear(&self) -> Result<()> {
         self.recorded.store(false, Relaxed);
@@ -207,7 +212,7 @@ impl State {
 }
 // A recovery problem the user should resolve rather than have syq bypass.
 #[derive(Debug)]
-pub(super) struct Blocked(String);
+pub(crate) struct Blocked(String);
 impl std::fmt::Display for Blocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -223,7 +228,7 @@ pub(super) fn warn(reason: &str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Relaxed) {
         crate::output::diagnostic!(
-            "syq: warning: cannot use S3 recovery cache ({reason}); continuing without saving recovery progress"
+            "syq: warning: cannot use the recovery cache ({reason}); continuing without saving recovery progress"
         );
     }
 }
@@ -242,7 +247,7 @@ pub(super) fn check_private(path: &std::path::Path) -> Result<std::fs::Metadata>
 /// The recovery cache's directory at `path`, created if it is missing: a
 /// directory of this user's that no one else can read, and no symlink.
 pub(super) fn private_directory(path: &std::path::Path) -> Result<Arc<Root>> {
-    std::fs::create_dir_all(path).context("create S3 recovery directory")?;
+    std::fs::create_dir_all(path).context("create recovery directory")?;
     let m = check_private(path)?;
     // A private, searchable cache can already be used read-only. Avoid
     // chmod on every open: even an unchanged mode fails on a read-only FS.
@@ -272,10 +277,10 @@ pub(super) fn lock_record(root: &Root, name: &str, busy: &str) -> Result<LockFil
     };
     let m = lock.metadata()?;
     if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
-        bail!("S3 recovery lock is not a private file owned by this user");
+        bail!("recovery lock is not a private file owned by this user");
     }
     let lock = LockFile::adopt(lock);
-    if !lock.try_exclusive().context("lock S3 recovery record")? {
+    if !lock.try_exclusive().context("lock recovery record")? {
         return Err(Blocked(busy.into()).into());
     }
     Ok(lock)
@@ -302,7 +307,7 @@ fn read_record(
     };
     let m = file.metadata()?;
     if m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
-        bail!("S3 recovery record is not a private file owned by this user");
+        bail!("recovery record is not a private file owned by this user");
     }
     let mut text = Vec::new();
     if m.len() <= MAX_RECORD {
@@ -381,7 +386,7 @@ impl PersistentState {
         let lock = lock_record(
             &root,
             &name,
-            "another S3 copy is using this recovery record; retry after it finishes",
+            "another copy is using this recovery record; retry after it finishes",
         )?;
         let state = Self {
             directory: path,
@@ -413,7 +418,7 @@ impl PersistentState {
         };
         let invalid = || {
             Blocked(format!(
-                "invalid S3 recovery record {}; preserve it for recovery or remove it to restart",
+                "invalid recovery record {}; preserve it for recovery or remove it to restart",
                 self.directory.join(format!("{}.json", self.name)).display()
             ))
         };
@@ -453,9 +458,9 @@ impl PersistentState {
         let mut end = self.end.lock().unwrap();
         let end = end
             .as_mut()
-            .context("the S3 recovery record cannot be written")?;
+            .context("the recovery record cannot be written")?;
         end.add(number, part)
-            .context("add a part to the S3 recovery record")
+            .context("add a part to the recovery record")
     }
     pub fn clear(&self) -> Result<()> {
         *self.end.lock().unwrap() = None;
@@ -762,6 +767,19 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_part_says_whether_the_record_has_it() {
+        let temp = crate::test_support::tempdir().unwrap();
+        let state = State::open_at(temp.path().join("cache"), b"download").unwrap();
+        state.save(&serde_json::json!({"parts": {}})).unwrap();
+        assert!(state.add(0, &"zero").unwrap());
+        // As when the disk is full.
+        *state.persistent.get().unwrap().end.lock().unwrap() = None;
+        assert!(!state.add(1, &"one").unwrap());
+        assert!(!state.add(2, &"two").unwrap());
+        assert!(state.has_record());
+    }
+
+    #[test]
     fn checkpoint_failure_keeps_previous_record_and_lock() {
         let temp = crate::test_support::tempdir().unwrap();
         let directory = temp.path().join("cache");
@@ -786,7 +804,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string()
-            .contains("another S3 copy"));
+            .contains("another copy"));
         std::fs::remove_dir(temporary).unwrap();
         // Clearing remains best-effort even after checkpointing was disabled.
         state.clear().unwrap();
