@@ -132,6 +132,7 @@ mod integration_tests {
             ssh_multiplexer: None,
             connections: Default::default(),
             given_up: Default::default(),
+            link: Default::default(),
             no_udp_option: None,
             quiet: true,
             pacing: Default::default(),
