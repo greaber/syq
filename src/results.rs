@@ -1091,8 +1091,8 @@ impl ResultsWriter {
         self.relayed_errors.load(Relaxed)
     }
 
-    /// Emit caller-built records in order with one write, as `emit_value`
-    /// would one by one.
+    /// Emit caller-built records in order with one write, but for those that
+    /// `syq mv` would pass over.
     pub(crate) fn emit_values(&self, mut records: Vec<serde_json::Value>) {
         self.count_relayed(&records);
         // As in `emit_operation_with`, for what a restricted destination reports.

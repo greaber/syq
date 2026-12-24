@@ -69,9 +69,9 @@ impl RemoteSpec {
         }
     }
 
-    /// The login that setup shares may have ended just then. What follows makes
-    /// another one.
-    fn forget_shared_login(&self) {
+    /// The login that this command shares or has taken over does not work for it,
+    /// or has ended just then. What follows makes another one.
+    pub(super) fn give_up_login(&self) {
         // Or a signal has ended ssh, and is about to end syq.
         crate::process::termination::wait_if_terminating();
         if let Some(mux) = &self.ssh_multiplexer {
@@ -106,7 +106,7 @@ impl RemoteSpec {
         let connection = self.setup_connection(command);
         let out = run(connection)?;
         if connection == SshConnection::Worker && out.status.code() == Some(SSH_FAILED) {
-            self.forget_shared_login();
+            self.give_up_login();
             return run(SshConnection::Independent);
         }
         Ok(out)
@@ -382,7 +382,7 @@ impl RemoteSpec {
                     && helper.is_none()
                     && integrity_warning.is_none() =>
             {
-                self.forget_shared_login();
+                self.give_up_login();
                 self.remote_download(target, command, SshConnection::Independent)
             }
             Some(remote_helper::REMOTE_DOWNLOAD_INTEGRITY_EXIT) => match integrity_warning {

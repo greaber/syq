@@ -1645,6 +1645,189 @@ fn mv_keeps_both_sources_that_would_become_one_entry() {
     assert_eq!(stdout, expected, "{output:?}");
 }
 
+/// Where the destination takes two names in the sources for one, only one of the
+/// two is there after a copy. A move notices that, and keeps both.
+#[cfg(target_os = "linux")]
+#[test]
+fn mv_keeps_every_source_if_the_destination_takes_two_names_for_one() {
+    const FOLDED: &str = "s --into $folded";
+    const PLAIN: &str = "s --into $plain";
+    const LINKS: &str = "s --copy-metadata=hardlinks --into";
+    let t = Tmp::new();
+    let ssh = fake_ssh(&t);
+    fs::create_dir_all(t.path("remote-home")).unwrap();
+    let mut expected = Vec::new();
+    // Files in `s`, what moves them, what is done at the destination first, and
+    // whether they all get there. `=` makes another link to the file before, `@` a
+    // symlink, and U+FFFD stands for a byte that is no text.
+    let mut case = |files: &[&str], arguments: &str, before: &str, moves: bool| {
+        let number = format!("{:02}", expected.len());
+        let directory = t.path("cases").join(&number);
+        let mut last = PathBuf::new();
+        for file in files {
+            let name = file.trim_start_matches(['=', '@']);
+            let name: Vec<_> = name.split('\u{fffd}').map(str::as_bytes).collect();
+            let path = std::ffi::OsString::from_vec(name.join(&0xff));
+            let path = directory.join("s").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let made = match file.as_bytes()[0] {
+                b'=' => fs::hard_link(&last, &path),
+                b'@' => std::os::unix::fs::symlink(file, &path),
+                _ => fs::write(&path, file),
+            };
+            made.unwrap();
+            last = path;
+        }
+        write(&directory.join("arguments"), arguments.as_bytes());
+        write(&directory.join("before"), before.as_bytes());
+        let count = files.len();
+        expected.push(match moves {
+            true => format!("{number}: exit 0, 0 told, 0 left, {count} there"),
+            false => format!("{number}: exit 23, 1 told, {count} left, some there"),
+        });
+    };
+
+    case(&["File", "file"], FOLDED, "", false);
+    case(&["File", "file"], PLAIN, "", true);
+    case(&["@Link", "@link"], FOLDED, "", false);
+    let remote = "s --to fake --syq-path $syq --into";
+    case(&["File", "file"], &format!("{remote} $folded"), "", false);
+    case(&["File", "=file"], &format!("{remote} $plain"), "", true);
+    // Sources that are named, and what several directories hold.
+    let named = "s/1/File s/2/file --into $folded";
+    case(&["1/File", "2/file"], named, "", false);
+    let held = "--srcs-in s/1 --srcs-in s/2 --into $folded";
+    case(&["1/d/File", "2/d/file"], held, "", false);
+    case(&["1/D/x", "2/d/x"], held, "", false);
+    case(&["1/D/x", "2/d/y"], held, "", true);
+    // An accent as part of its letter and after it, and a Korean syllable like that.
+    case(&["caf\u{e9}", "cafe\u{301}"], FOLDED, "", false);
+    case(&["\u{ac01}", "\u{ac00}\u{11a8}"], FOLDED, "", false);
+    // Three names look alike, and two are one entry.
+    case(&["e\u{e1}", "\u{e9}a", "\u{c9}A"], FOLDED, "", false);
+    case(&["\u{ff21}/x", "A/x", "a/x"], FOLDED, "", false);
+    // Names that are no text are never one here. That tells nothing about others.
+    case(&["0\u{fffd}A", "0\u{fffd}a"], FOLDED, "", true);
+    case(
+        &["0\u{fffd}A", "0\u{fffd}a", "File", "file"],
+        FOLDED,
+        "",
+        false,
+    );
+    // Nor do two directories tell about each other.
+    let one_folds = "mkdir -p $plain/s/A $plain/s/a; chattr +F $plain/s/a";
+    case(&["A/x", "A/X", "a/File", "a/file"], PLAIN, one_folds, false);
+    case(&["A/x", "A/X", "a/x", "a/File"], PLAIN, one_folds, true);
+    // Directories that are one get what both hold.
+    case(&["Sub/x", "sub/y", "Sub/a/b", "sub/A/c"], FOLDED, "", true);
+    case(&["Sub/a/x", "sub/a/x"], FOLDED, "", false);
+    case(&["Sub/a/x", "sub/A/X"], FOLDED, "", false);
+    // Hard links are entries of their own, if the directory has them all.
+    let links = ["File", "=file", "=other"];
+    case(&links, &format!("{LINKS} $folded"), "", false);
+    case(&links, &format!("{LINKS} $plain"), "", true);
+    let there = |directory: &str, names: [&str; 2]| {
+        let [one, other] = names.map(|name| format!("{directory}/s/{name}"));
+        format!("mkdir {directory}/s; cp s/1 {one}; ln {one} {other}")
+    };
+    let same = ["1", "=A", "=a"];
+    case(&same, PLAIN, &there("$plain", ["A", "a"]), true);
+    case(&same, FOLDED, &there("$folded", ["A", "b"]), false);
+    // Where a file can have a number for each name, the directory tells.
+    let numbers = "export SYQ_TEST_UNTRUSTED_LINK_COUNTS=1";
+    case(&["File", "file"], FOLDED, numbers, false);
+    case(&["File", "file"], PLAIN, numbers, true);
+    // At two levels, and the first and the last of three names.
+    case(&["A/B/x", "a/b/x"], FOLDED, numbers, false);
+    case(&["A/B/x", "a/b/y"], FOLDED, numbers, true);
+    let links = format!("{LINKS} $folded");
+    case(&["A/x", "A/x.", "=a/x"], &links, "", false);
+    // One of two was there in another case, and with another link.
+    let there = there("$folded", ["File", "other"]);
+    case(&["1", "=file", "=other", "file."], FOLDED, &there, true);
+    // Another name looks like them, which is an entry of its own here.
+    let dotless = ["Images/1", "images/1", "\u{131}mages/2"];
+    case(&dotless, FOLDED, "", false);
+    case(&dotless, FOLDED, numbers, false);
+    // Unicode has got a capital for the second letter, which this may not know.
+    let new = ["\u{100}\u{19b}", "\u{101}\u{19b}"];
+    case(&new, FOLDED, "", false);
+    // A directory that is there under two names, though case counts.
+    let mounted = "mkdir -p $plain/s/A $plain/s/a; mount --bind $plain/s/A $plain/s/a";
+    case(&["A/x", "a/x"], PLAIN, mounted, false);
+    // Others that are two say nothing about it.
+    case(&["A/x", "a/x", "B", "b"], PLAIN, mounted, false);
+    case(&["A/x", "a/y"], PLAIN, mounted, true);
+    let below = "mkdir -p $plain/s/A/c $plain/s/a/c; mount --bind $plain/s/A/c $plain/s/a/c";
+    case(&["A/c/x", "a/c/x"], PLAIN, below, false);
+    // Only some leave out what is at the end of these.
+    case(&["a", "a.", "a "], FOLDED, "", true);
+    // Large directories are listed in parts, and what is in one can come in between.
+    for (first, last, inside) in [
+        ("Name", "name", ""),
+        ("Name", "name", "/x"),
+        ("name", "Name", "/x"),
+    ] {
+        let names = (0..3500).map(|number| format!("n{number}"));
+        let names = std::iter::once(first.into())
+            .chain(names)
+            .chain([last.into()]);
+        let files: Vec<_> = names.map(|name| name + inside).collect();
+        let files: Vec<_> = files.iter().map(String::as_str).collect();
+        case(&files, FOLDED, "", false);
+    }
+
+    let script = r#"
+        syq=$1 folded=$PWD/at/folded plain=$PWD/at/plain
+        mkdir at && mount -t tmpfs -o casefold tmpfs at && mkdir $folded $plain && chattr +F $folded &&
+            : >$folded/x && [ -e $folded/X ] || { echo unsupported; exit 0; }
+        for case in cases/*; do
+            rm -rf at/folded/* at/plain/*; unset SYQ_TEST_UNTRUSTED_LINK_COUNTS
+            cd $case; eval "$(cat before)"
+            eval "$syq mv -q $(cat arguments)" 2>errors; ended=$?; cat errors >&2
+            umount $plain/s/a/c 2>/dev/null; umount $plain/s/a 2>/dev/null
+            there=some; [ $ended != 0 ] || there=$(find $folded $plain ! -type d | wc -l)
+            told=$(grep -c 'are one entry' errors); left=$(find s ! -type d 2>/dev/null | wc -l)
+            echo "${case#cases/}: exit $ended, $told told, $left left, $there there"
+            cd ../..
+        done
+    "#;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c", script])
+        .args(["sh", env!("CARGO_BIN_EXE_syq")])
+        .current_dir(&t.0)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("XDG_CONFIG_HOME", t.path("config"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("FAKE_RSH_LOG", t.path("rsh.log"))
+        .env("HOME", t.path("remote-home"))
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                ssh.parent().unwrap().display()
+            ),
+        )
+        .output();
+    let stdout = output
+        .as_ref()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if stdout.is_empty() || stdout == "unsupported\n" {
+        eprintln!("skipped: no filesystem that ignores case: {output:?}");
+        return;
+    }
+    let stderr = output.map(|output| String::from_utf8_lossy(&output.stderr).into_owned());
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        expected,
+        "{}",
+        stderr.unwrap()
+    );
+}
+
 /// A failure after some sources moved names those and the ones that did
 /// not, and moving the latter again works.
 #[test]

@@ -965,12 +965,15 @@ fn a_download_can_get_fewer_workers() {
     write(&t.path("source"), &vec![7; 60 << 20]);
     let (history, source) = (t.path("history.sqlite"), t.s("source"));
     // There can be no more than it starts with, so it tries fewer first.
-    let limits = ["--resource-limits", "bandwidth=30M,workers=8"];
-    let small = ["--performance-tuning", "request-size=256K"];
+    // Leave the pipe reader room to keep up on a busy machine. The tuner
+    // discards samples while output backs up. At this rate a 100 ms sample
+    // spans 16 requests, limiting the effect of any one late reply.
+    let limits = ["--resource-limits", "bandwidth=10M,workers=8"];
+    let small = ["--performance-tuning", "request-size=64K"];
     let place = ["--from", "server", &source, "--as-fd", "1"];
     let output = command(&t, &[&limits[..], &small, &place].concat())
         .env("SYQ_TUNING_HISTORY", &history)
-        .env("SYQ_TEST_TUNE_SAMPLE_MS", "50")
+        .env("SYQ_TEST_TUNE_SAMPLE_MS", "100")
         .run()
         .unwrap();
     assert_output_ok(&output);
@@ -983,7 +986,9 @@ fn a_download_can_get_fewer_workers() {
         AND json_extract(leaves.data, '$.data.state') = 'absent'
         AND json_extract(sample.data, '$.data.disposition') = 'stable'";
     let left: i64 = history.query_row(left, [], |row| row.get(0)).unwrap();
-    assert!(left > 0);
+    let all = "SELECT group_concat(data, char(10)) FROM events";
+    let all: String = history.query_row(all, [], |row| row.get(0)).unwrap();
+    assert!(left > 0, "{all}");
 }
 
 /// Its workers can be waiting for the producer, which does not notice.
@@ -1020,13 +1025,122 @@ fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {
         let output = child.wait_with_output().unwrap();
         drop(pipe);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+        // The server can complain about workers that it still starts then.
         let told = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(told, "syq: descriptor copy cancelled\n");
+        let told: Vec<_> = (told.lines())
+            .filter(|line| !line.starts_with("syq server: "))
+            .collect();
+        assert_eq!(told, ["syq: descriptor copy cancelled"]);
         assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
         wait_until("the removal of the partial file", || {
             fs::read_dir(t.path("into")).unwrap().next().is_none()
         });
     }
+}
+
+/// While this process waits for the disk, a signal cannot end it at once, or the
+/// partial file would stay.
+#[cfg(debug_assertions)]
+#[test]
+fn a_stream_that_is_interrupted_before_it_is_published_here_never_is() {
+    use std::os::unix::process::ExitStatusExt as _;
+    for closes in [false, true] {
+        let t = Tmp::new();
+        let target = t.path("into/target");
+        write(&target, b"old");
+        let (ready, go) = (t.path("ready"), t.path("continue"));
+        let mut command = command(&t, &["--src-fd", "0", "--as", &t.s("into/target")]);
+        command
+            .env("SYQ_TEST_STREAM_PUBLISH_READY_FILE", &ready)
+            .env("SYQ_TEST_STREAM_PUBLISH_CONTINUE_FILE", &go);
+        // Whatever the test runner ignores.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = command.start().unwrap();
+        child.stdin.take().unwrap().write_all(b"new").unwrap();
+        wait_until("its publication", || ready.exists());
+        let send = |signal| assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        send(libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(500));
+        if closes {
+            // Then its terminal closes, which ends it as it would without this.
+            send(libc::SIGHUP);
+            let mut status = None;
+            wait_until("the end", || {
+                status = child.try_wait().unwrap();
+                status.is_some()
+            });
+            assert_eq!(status.unwrap().signal(), Some(libc::SIGHUP));
+            assert_eq!(read(&target), b"old");
+            continue;
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        write(&go, b"");
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(told, "syq: descriptor copy cancelled\n");
+        assert_eq!(read(&target), b"old");
+        assert_eq!(fs::read_dir(t.path("into")).unwrap().count(), 1);
+    }
+}
+
+/// If nobody reads its results, a second signal ends syq.
+#[test]
+fn a_second_signal_ends_an_interrupted_stream_that_cannot_report() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    fs::create_dir(t.path("into")).unwrap();
+    let target = t.s("into/target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let (_unread, results) = std::os::unix::net::UnixStream::pair().unwrap();
+    let filled = results.try_clone().unwrap();
+    let mut command = command(&t, &[&place[..], &["--results-fd", "1"]].concat());
+    command.stdout(std::os::fd::OwnedFd::from(results));
+    // Whatever the test runner ignores.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut child = command.start().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(b"data").unwrap();
+    wait_for_bytes(&t.path("into"), 4);
+    // macOS waits for room in the buffer unless it gets MSG_NBIO.
+    let flags = libc::MSG_DONTWAIT
+        | if cfg!(target_os = "macos") {
+            0x20000
+        } else {
+            0
+        };
+    let send = |piece: &[u8]| unsafe {
+        let piece = (piece.as_ptr().cast(), piece.len());
+        libc::send(filled.as_raw_fd(), piece.0, piece.1, flags)
+    };
+    while send(&[0; 1 << 10]) > 0 {}
+    let interrupt = || assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    interrupt();
+    // It has cleaned up, and reports.
+    wait_until("the end of its login", || {
+        private_temporary_leftovers(&t.runtime()).is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    interrupt();
+    let mut status = None;
+    wait_until("the end", || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    });
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.unwrap().signal(), Some(libc::SIGINT));
+    drop(pipe);
 }
 
 #[test]

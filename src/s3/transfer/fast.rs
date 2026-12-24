@@ -20,6 +20,13 @@ const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
 /// The bytes that a new connection usually sends in its first round trip.
 const FIRST_TRIP: u64 = 14_600;
 
+/// One small payload for each of the 4,096 objects the usual budget can hold.
+pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
+/// Allow for a busy request and the extra connections the pool can finish
+/// opening beside it. In small HTTPS uploads we saw about 240 KiB more
+/// client memory per added request. This is an estimate, not a bound.
+const REQUEST_MEMORY: u64 = 256 << 10;
+
 /// About how many files of `average` size are sent at once at first if the service is
 /// some way off.
 pub(super) fn uploads_at_once(average: u64, tigris: bool) -> usize {
@@ -223,6 +230,8 @@ impl RangeHasher {
 pub(super) struct Mix {
     pub count: u64,
     bytes: u64,
+    /// Bytes beyond one small payload per object, across the entire batch.
+    excess: u64,
     pub largest: u64,
     /// The requests that move data, at least one for each object.
     requests: u64,
@@ -234,6 +243,26 @@ impl Mix {
     fn tiny(&self) -> bool {
         self.bytes / self.count.max(1) < 1024 * 1024
     }
+
+    pub(super) fn mixed_room(&self) -> usize {
+        if self.largest < SMALL_UPLOAD {
+            return 0;
+        }
+        self.payload_room()
+    }
+
+    fn payload_room(&self) -> usize {
+        (tuning::UPLOAD_BUFFER_BYTES.saturating_sub(self.excess) / SMALL_PAYLOAD) as usize
+    }
+
+    /// Keep a full payload budget and the connections within an eighth of
+    /// memory. Allow twice the usual descriptors per active request because
+    /// the pool can complete extra connections while reusing an existing one.
+    fn room(&self, memory: u64, slots: usize) -> usize {
+        let spare = (memory / 8).saturating_sub(tuning::UPLOAD_BUFFER_BYTES);
+        let connections = usize::try_from(spare / REQUEST_MEMORY).unwrap_or(usize::MAX);
+        self.payload_room().min(connections).min(slots / 2)
+    }
 }
 
 /// With smaller parts, an object of this size would have more than S3 allows.
@@ -242,8 +271,59 @@ fn least_part(size: u64) -> u64 {
 }
 
 impl Engine {
+    /// A few large files need not set the limit for thousands of small ones.
+    /// Allow for *all* their extra bytes beside a full set of small payloads,
+    /// independent of the order in which the objects are admitted. Copies
+    /// inside a service have no payload here, but can grow the same way.
+    fn small_neighbors(&self, mix: &Mix, room: impl FnOnce() -> Option<usize>) -> Option<usize> {
+        // A short copy ends before the new connections can pay for their
+        // setup. Server copies can have a check and a copy per object, and
+        // often start with just the first page of a listing.
+        let rounds = match self.options.route {
+            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => 3,
+            Route::Upload | Route::Download if mix.largest >= SMALL_UPLOAD => 6,
+            _ => return None,
+        };
+        if mix.count <= rounds * PARTS_IN_PROGRESS as u64
+            || !self.tuning.far()
+            || self.bandwidth.is_some()
+            || self.authorization.is_some()
+            || self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
+            || mix.payload_room() <= PARTS_IN_PROGRESS
+            // A mapping can name small objects that have since grown.
+            || self.args.mapping.input.is_some()
+            || self.args.transfer.tuning_options.is_some_and(|options| {
+                options.s3_object_workers.is_some() || options.s3_requests.is_some()
+            })
+        {
+            return None;
+        }
+        // Keep the connection-aware start if it suggests fewer than 256.
+        let average = mix.bytes / mix.count;
+        if self.options.route == Route::Upload
+            && mix.largest == SMALL_UPLOAD
+            && average <= FIRST_TRIP
+            && self.tuning.opens_fewer(mix.count as usize, average)
+        {
+            return None;
+        }
+        let capacity = mix
+            .room(tuning::initial_memory(), room()?)
+            .min(self.object_limit().unwrap_or(usize::MAX))
+            .min(self.request_limits().1.unwrap_or(usize::MAX));
+        // There must be room for at least one full step.
+        (capacity >= PARTS_IN_PROGRESS + PARTS_IN_PROGRESS / 8).then_some(capacity)
+    }
+
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
+    }
+
+    pub(super) fn comparison_workers(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+    ) -> Result<Concurrency> {
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, false)
     }
 
     pub(super) fn batch_workers(
@@ -251,7 +331,7 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, 0)
+        self.plan_batch(sizes, listed, 0, true)
     }
 
     /// Plan the workers of a small batch with a fixed count before deleting. A
@@ -300,7 +380,7 @@ impl Engine {
         } else {
             deletes.min(limit.maximum).saturating_sub(workers)
         };
-        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
+        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve, true)
             .map(Some)
     }
 
@@ -309,6 +389,7 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
+        copying: bool,
     ) -> Result<Concurrency> {
         let mut mix = Mix::default();
         let mut empty = 0u64;
@@ -400,7 +481,16 @@ impl Engine {
                 Ok(capacity.unwrap_or(256))
             }
         };
-        let capacity = if !single_request || route.is_server_copy() {
+        let neighbors = if copying {
+            self.small_neighbors(&mix, || {
+                tuning::small_object_capacity_reserving(0, reserve).ok()
+            })
+        } else {
+            None
+        };
+        let capacity = if let Some(room) = neighbors {
+            room
+        } else if !single_request || route.is_server_copy() {
             256
         } else if *route == Route::Upload {
             // Keep the measured Tigris ceiling for files of 1 to 8 MiB. The
@@ -433,7 +523,7 @@ impl Engine {
         } else {
             (budget / held.div_ceil(count)).max(1) as usize
         };
-        let objects = fixed_workers.unwrap_or(if single_request {
+        let objects = fixed_workers.unwrap_or(if single_request || neighbors.is_some() {
             capacity
         } else {
             self.objects_in_parts(&mix, more_objects)
@@ -461,10 +551,16 @@ impl Engine {
             capacity.min(requests)
         };
         let medium = self.medium_from_afar(&mix);
-        let (initial, gradual) = match medium {
+        let (initial, gradual) = if neighbors.is_some() {
+            // A request can reuse a connection while the one it started
+            // finishes opening in the background. Increase by an eighth
+            // at a time to avoid opening several times as many as pay.
+            tuning::small_object_requests(true)
+        } else if medium {
             // Doubling so many would be too much at once for some paths.
-            true => (tuning::FAR_REQUESTS, true),
-            false => self.initial_requests(tiny, small_upload, single_request, capacity),
+            (tuning::FAR_REQUESTS, true)
+        } else {
+            self.initial_requests(tiny, small_upload, single_request, capacity)
         };
         let initial = if more_objects && !medium {
             // Objects of one request fill a path with fewer. There can be one
@@ -483,7 +579,9 @@ impl Engine {
         // much as they do themselves.
         let average = bytes / count;
         let tiny_uploads = small_upload && average <= FIRST_TRIP;
-        let opens = tiny_uploads && fixed_workers.is_none() && self.tuning.far();
+        let opens =
+            tiny_uploads && neighbors.is_none() && fixed_workers.is_none() && self.tuning.far();
+        self.tuning.ahead().wait_for_pool(neighbors.is_some());
         if !opens || !self.tuning.open(count as usize, average, capacity) {
             self.tuning.configure(initial, capacity, gradual);
             self.configure_source(initial, capacity, gradual);
@@ -520,6 +618,14 @@ impl Engine {
             mix.requests += 1;
         }
         mix.count += 1;
+        let payload = if self.options.route == Route::Upload && size <= HELD_UPLOAD_LIMIT {
+            u64::from(crate::s3::file_body::held_size(size))
+        } else {
+            size
+        };
+        mix.excess = mix
+            .excess
+            .saturating_add(payload.saturating_sub(SMALL_PAYLOAD));
         mix.largest = mix.largest.max(size);
         mix.bytes = mix.bytes.saturating_add(size);
     }
@@ -580,13 +686,16 @@ impl Engine {
     /// more of them are moved in parts than when this was called last.
     pub(super) fn go_on_with(&self, mix: &Mix, room: Option<usize>, divided: bool) {
         let single = self.single_requests(mix.largest);
-        let capacity = match room {
-            Some(room) if single && mix.largest < 1024 * 1024 => {
+        let neighbors = self.small_neighbors(mix, || room);
+        self.tuning.ahead().wait_for_pool(neighbors.is_some());
+        let capacity = match (neighbors, room) {
+            (Some(room), _) => room,
+            (_, Some(room)) if single && mix.largest < 1024 * 1024 => {
                 room.min(tuning::small_object_room(mix.largest))
             }
             _ => 256,
         };
-        let objects = if single {
+        let objects = if single || neighbors.is_some() {
             capacity
         } else {
             let roomy = room.is_some_and(|room| room >= PARTS_IN_PROGRESS);

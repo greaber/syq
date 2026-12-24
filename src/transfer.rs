@@ -45,13 +45,14 @@ mod foreseen;
 mod hardlinks;
 mod itemize;
 mod last_listing;
+pub(crate) mod lookalikes;
 mod metadata_report;
 mod planner;
 mod previews;
 mod publication;
 mod small_compare;
 mod source_removal;
-mod spelling;
+pub(crate) mod spelling;
 mod summary;
 pub(crate) use summary::print_transfer_summary;
 mod work_budget;
@@ -1406,11 +1407,9 @@ pub fn endpoint(loc: &Location, args: &Args) -> Result<Endpoint> {
                         }
                     };
                     let handing_on = || {
-                        // Debug output would go on after the command, and an
-                        // operation that handles signals itself might not end
-                        // its login when it is interrupted.
+                        // Debug output would go on after the command.
                         let ends = crate::output::debug()
-                            || crate::process::signals::operation_cancels_on_signals();
+                            || crate::process::signals::operation_may_leave_its_login();
                         let multiplexer = (keep && !ends)
                             .then(|| SshMultiplexer::handing_on().ok())
                             .flatten()?;
@@ -6972,6 +6971,9 @@ fn run_transfer(
         dst_seen: DestinationClaims::new(
             automatic_scan && opts.src_remote && !opts.delete && args.mapping.input.is_none(),
         ),
+        lookalikes: (opts.moving && !opts.dry_run)
+            .then(|| lookalikes::Lookalikes::new(!multiple_distinct_sources)),
+        all_directories_new: true,
         missing_dirs: std::collections::HashSet::new(),
         blocked_directory_paths: std::collections::HashSet::new(),
         start_streaming: &start_streaming,
@@ -7685,7 +7687,9 @@ fn run_transfer(
             progress.error(&format!("syq: hardlink preservation: {error:#}"));
         }
         if opts.moving {
-            if let Err(error) = opts.tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
+            if let Err(error) = opts
+                .tell_of_doubtful_files(&progress, &mut *src_ctl, &mut *st.dst)
+                .and_then(|()| st.refuse_lookalikes())
             {
                 progress.error(&format!("syq: look at the moved files again: {error:#}"));
             }

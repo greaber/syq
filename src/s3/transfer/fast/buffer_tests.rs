@@ -1299,12 +1299,12 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
         concurrency.objects.min(2 * engine.tuning.request_limit())
     );
 
-    // An average below 1 MiB does not make every object small. Keep the
-    // existing ceiling when even one larger object needs streaming buffers.
+    // An average below 1 MiB does not make every object small. When the
+    // larger objects come together, they can fill the payload budget.
     let mixed = planning_engine(&[]);
     mixed.tuning.observe_control(Duration::from_millis(100));
     let concurrency = mixed
-        .object_workers(std::iter::repeat_n(64 * 1024, 8192).chain([1024 * 1024]))
+        .object_workers(std::iter::repeat_n(64 * 1024, 8192).chain([1024 * 1024; 256]))
         .unwrap();
     assert_eq!(concurrency.objects, 256);
     assert_eq!(mixed.tuning.request_capacity(), 256);
@@ -1317,6 +1317,190 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(concurrency.limit(), 1024);
     assert!(concurrency.requests.is_none());
     assert_eq!(fixed.tuning.request_limit(), 128);
+}
+
+#[test]
+fn small_neighbors_fit_the_payload_memory_and_descriptor_budgets() {
+    let mut mix = Mix::default();
+    assert_eq!(mix.room(2 << 30, 4096), 0);
+    assert_eq!(mix.room(3 << 30, 4096), 512);
+    assert_eq!(mix.room(4 << 30, 4096), 1024);
+    assert_eq!(mix.room(8 << 30, 1600), 800);
+    mix.excess = 216 << 20;
+    assert_eq!(mix.room(8 << 30, 4096), 640);
+    mix.excess = u64::MAX;
+    assert_eq!(mix.room(u64::MAX, 4096), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn distant_small_objects_have_room_beside_a_few_larger_ones() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    for (route, other) in [
+        ("upload", MIB),
+        ("upload", 20 * MIB),
+        ("download", MIB),
+        ("download", 2 * MIB),
+        ("download", 20 * MIB),
+        ("copy", 4096),
+    ] {
+        let sizes = || std::iter::repeat_n(4096, 10_000).chain([other]);
+        let (engine, _temp) = route_engine(route, &[]);
+        let round = Duration::from_millis(150);
+        engine.tuning.observe_control(round);
+        if route == "upload" {
+            // Quick TLS setup need not mean the service can keep up.
+            engine
+                .tuning
+                .ahead()
+                .opened(256, round, Duration::from_micros(80));
+        }
+        let room = tuning::small_object_capacity(0).unwrap();
+        let usual = if route == "upload" && other == MIB {
+            room.min(256)
+        } else {
+            256
+        };
+        let memory = tuning::initial_memory();
+        let available = Mix::default().room(memory, room);
+        let expected = if available >= 288 { available } else { usual };
+        let workers = engine.object_workers(sizes()).unwrap();
+        assert_eq!(workers.objects, expected, "{route} {other}");
+        assert_eq!(engine.tuning.request_capacity(), expected);
+        assert_eq!(engine.tuning.request_limit(), usual);
+        if expected > 256 {
+            assert!(engine.tuning.requests.gradual());
+        }
+        engine.tuning.requests.set_limit(expected);
+        assert_eq!(workers.limit(), expected);
+
+        let (capped, _temp) =
+            route_engine(route, &["--resource-limits=s3-requests=90,s3-objects=60"]);
+        capped.tuning.observe_control(Duration::from_millis(150));
+        let workers = capped.object_workers(sizes()).unwrap();
+        assert_eq!(
+            (workers.limit(), capped.tuning.request_capacity()),
+            (usual.min(60), usual.min(90))
+        );
+
+        let (fixed, _temp) = route_engine(route, &["--performance-tuning=s3-objects=8"]);
+        fixed.tuning.observe_control(Duration::from_millis(150));
+        assert_eq!(fixed.object_workers(sizes()).unwrap().limit(), 8);
+        assert_eq!(fixed.tuning.request_capacity(), usual);
+
+        if expected > 400 {
+            let (limited, _temp) = route_engine(route, &["--resource-limits=s3-requests=400"]);
+            limited.tuning.observe_control(round);
+            assert_eq!(limited.object_workers(sizes()).unwrap().objects, 400);
+            assert_eq!(limited.tuning.request_capacity(), 400);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn distant_mixed_copies_keep_a_slower_measured_opening() {
+    crate::raise_nofile();
+    let (engine, _temp) = route_engine("upload", &[]);
+    let round = Duration::from_millis(100);
+    engine.tuning.observe_control(round);
+    engine
+        .tuning
+        .ahead()
+        .opened(256, round, Duration::from_millis(4));
+    let sizes = std::iter::repeat_n(4096, 10_000).chain([1 << 20]);
+    engine.object_workers(sizes).unwrap();
+    assert_eq!(engine.tuning.request_limit(), 32);
+    assert!(engine.tuning.request_capacity() <= 256);
+}
+
+#[test]
+fn distant_mixed_copies_need_headroom_and_known_sizes() {
+    crate::raise_nofile();
+    let far = Duration::from_millis(150);
+    let sizes = || std::iter::repeat_n(4096, 10_000);
+    let (limited, _temp) = route_engine("copy", &["--resource-limits=s3-requests=257"]);
+    limited.tuning.observe_control(far);
+    assert_eq!(limited.object_workers(sizes()).unwrap().objects, 256);
+
+    // A mapped size can be out of date. Even a batch of small declared
+    // sizes can turn out to need multipart copies.
+    let (mut mapped, _temp) = route_engine("copy", &[]);
+    Arc::make_mut(&mut mapped.args).mapping.input =
+        Some(crate::mapping::MappingInput::Path(b"map".to_vec()));
+    mapped.tuning.observe_control(far);
+    assert_eq!(mapped.object_workers(sizes()).unwrap().objects, 256);
+    assert_eq!(mapped.part_workers(), 256);
+
+    let (comparison, _temp) = route_engine("download", &[]);
+    comparison.tuning.observe_control(far);
+    let planned = comparison
+        .comparison_workers(sizes().chain([1 << 20]))
+        .unwrap();
+    assert_eq!(planned.objects, 256);
+    assert_eq!(comparison.tuning.request_capacity(), 256);
+}
+
+/// Ten thousand tiny objects on a distant service. Each copy needs two
+/// requests, and a new connection takes another two round trips. Compare
+/// a service with room to spare with one that can accept only 500/s.
+#[tokio::test(start_paused = true)]
+async fn server_copies_grow_only_as_far_as_more_requests_pay() {
+    use tokio::time::{sleep_until, Instant};
+    crate::raise_nofile();
+    let round = Duration::from_millis(150);
+    for spacing in [Duration::ZERO, Duration::from_millis(2)] {
+        let (engine, _temp) = route_engine("copy", &[]);
+        engine.tuning.observe_control(round);
+        let workers = engine
+            .object_workers(std::iter::repeat_n(4096, 10_000))
+            .unwrap();
+        let requests = &engine.tuning.requests;
+        let began = Instant::now();
+        let path = Arc::new(std::sync::Mutex::new((began, 1usize)));
+        parallel(vec![(); 10_000], workers, |()| {
+            let (path, requests) = (path.clone(), requests.clone());
+            async move {
+                for _ in 0..2 {
+                    let mut permit = requests.acquire().await;
+                    let connected = {
+                        let mut path = path.lock().unwrap();
+                        let ready = path.1 > 0;
+                        path.1 = path.1.saturating_sub(1);
+                        ready
+                    };
+                    if !connected {
+                        tokio::time::sleep(2 * round).await;
+                    }
+                    let sent = {
+                        let mut path = path.lock().unwrap();
+                        path.0 = path.0.max(Instant::now()) + spacing;
+                        path.0
+                    };
+                    sleep_until(sent + round).await;
+                    path.lock().unwrap().1 += 1;
+                    permit.completed(0);
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = began.elapsed();
+        if spacing.is_zero() {
+            // With 256 requests this takes over 12 seconds.
+            assert!(
+                requests.capacity() < 512 || elapsed <= Duration::from_secs(8),
+                "{elapsed:?}"
+            );
+        } else {
+            assert!(elapsed < Duration::from_secs(42), "{elapsed:?}");
+            assert!(
+                requests.capacity() <= 256 || requests.limit() <= 128,
+                "{}",
+                requests.limit()
+            );
+        }
+    }
 }
 
 #[test]

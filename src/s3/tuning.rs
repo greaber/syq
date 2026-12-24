@@ -12,8 +12,8 @@
 //! queue on the link, at the service or in this process.
 //!
 //! - While N fills the limit, the limit doubles, and once a change has been
-//!   undone, or from the start of a batch that planning asks to grow
-//!   gradually, grows by an eighth.
+//!   undone, above a newly raised 256-request ceiling, or from the start of a batch
+//!   that planning asks to grow gradually, grows by an eighth.
 //! - A step up that gains too little rate in two windows is undone to what
 //!   the new rate needs at the old rate per request. Steps down by an eighth
 //!   follow until one costs enough rate to undo in turn, or the limit hits
@@ -402,6 +402,13 @@ impl Tuning {
         let requests = requests.min(self.request_capacity());
         self.control.ahead.expect(requests);
     }
+    /// Keep a slower start that the connections opened ahead already suggest.
+    pub fn opens_fewer(&self, files: usize, size: u64) -> bool {
+        let ahead = &self.control.ahead;
+        ahead
+            .tells()
+            .is_some_and(|round| Opening::new(files, size, round).starts_below_usual(ahead.cost()))
+    }
     /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
     /// and descriptors allow `ceiling` requests in flight at once. Returns whether
     /// the connections that were opened ahead tell how many of these pay.
@@ -414,7 +421,6 @@ impl Tuning {
         self.requests.open(opening, ceiling, move || ahead.cost());
         true
     }
-    #[cfg(test)]
     pub fn ahead(&self) -> &Arc<super::client::Ahead> {
         &self.control.ahead
     }
@@ -590,9 +596,10 @@ impl Point {
 /// The decisions, apart from the accounting that measures each window.
 #[derive(Debug, Default)]
 pub(super) struct Policy {
-    /// A change has been undone or the service throttled, so growth no
-    /// longer doubles.
+    /// Growth is gradual, either by plan or after backoff.
     settled: bool,
+    /// If later pages lift the ceiling, double only up to the old one.
+    double_to: Option<usize>,
     /// The service asked for fewer requests during this batch.
     throttled: bool,
     /// Steps lower the limit, after a step up did not pay, until one costs
@@ -650,10 +657,12 @@ impl Policy {
         let after = if self.down {
             limit.saturating_sub(step).max(1)
         } else if here.in_flight >= (limit - step) as f64 {
+            let double_to = self.double_to.unwrap_or(usize::MAX);
+            self.settled |= limit >= double_to;
             let grown = if self.settled {
                 limit + step
             } else {
-                limit * 2
+                (limit * 2).min(double_to)
             };
             grown.min(max).max(limit)
         } else {
@@ -1502,8 +1511,12 @@ impl Budget {
             return;
         };
         let max = ceiling.min(control.ceiling.unwrap_or(usize::MAX)).max(1);
-        if max == std::mem::replace(&mut control.max, max) {
+        let previous = std::mem::replace(&mut control.max, max);
+        if max == previous {
             return;
+        }
+        if max > previous && max > DEFAULT_CEILING {
+            control.policy.double_to.get_or_insert(previous);
         }
         if let Some(pressure) = &mut state.pressure {
             let change = pressure.lower(max, now);

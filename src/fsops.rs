@@ -222,6 +222,7 @@ pub(crate) mod keep;
 mod leases;
 use syq_rooted::limits;
 pub(crate) mod lookups;
+pub(crate) mod names;
 mod operator;
 pub(crate) mod owned;
 mod partial;
@@ -3289,7 +3290,9 @@ impl FsOps {
                 bail!("a scan is mapped as a single one of a known source")
             }
             Request::Scan { root, .. } | Request::NewFileOwner { path: root, .. } => map(root)?,
-            Request::StatMany { paths, .. } | Request::PruneLookup { paths } => {
+            Request::StatMany { paths, .. }
+            | Request::PruneLookup { paths }
+            | Request::JudgeNames { paths, .. } => {
                 for path in paths {
                     map(path)?;
                 }

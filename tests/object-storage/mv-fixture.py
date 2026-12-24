@@ -580,6 +580,38 @@ def undecided(s3):
             assert (failures > 1) == (name != 'upload'), (case, failures)
 
 
+def one_entry(s3):
+    """Two objects whose names the destination takes for the same: both stay."""
+    # The mount is gone with its namespace, so this also says what is there.
+    mounted = """
+        mkdir folded && mount -t tmpfs -o casefold tmpfs folded && mkdir folded/d && chattr +F folded/d &&
+            : >folded/d/x && [ -e folded/d/X ] && rm folded/d/x || exit 77
+        "$@"; ended=$?; find folded/d -type f >found; exit $ended
+    """
+    command = ['mv', '--from', 's3://bucket', *s3, '--src-dir', 'from', '--into', 'folded/d']
+    # Two folders can be one as well, with objects that say that they are there or without.
+    for names, there, moves in (
+        (('File', 'file', 'other'), 2, False), (('File', 'files', 'other'), 3, True),
+        (('A/x', 'a/x', 'other'), 2, False), (('A/x', 'a/y', 'other'), 3, True),
+        (('A/', 'a/', 'A/x', 'a/x'), 1, False), (('A/', 'a/', 'A/x', 'a/y'), 2, True),
+        (('e\u00e1', '\u00e9a', '\u00c9A'), 2, False),
+    ):
+        OBJECTS.clear()
+        OBJECTS.update({f'from/{name}': b'' if name.endswith('/') else name.encode() for name in names})
+        shutil.rmtree(Path(TEMP, 'folded'), ignore_errors=True)
+        result = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', mounted,
+                                 'sh', SYQ, *command],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, env=ENV, cwd=TEMP)
+        said = result.stderr.decode(errors='replace')
+        if result.returncode == 77 or 'unshare' in said:
+            print(f'skipped: no filesystem that ignores case: {said}')
+            return
+        assert (result.returncode == 0) == moves, (names, result.returncode, said)
+        assert ('are one entry at the destination' in said) != moves, said
+        assert len(OBJECTS) == (0 if moves else len(names)), (OBJECTS, said)
+        assert len(Path(TEMP, 'found').read_text().splitlines()) == there, said
+
+
 with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
         Server(('127.0.0.1', 0), Handler) as server:
     TEMP = str(Path(TEMP).resolve())
@@ -590,5 +622,5 @@ with tempfile.TemporaryDirectory(prefix='syq-mv-') as TEMP, \
                AWS_SHARED_CREDENTIALS_FILE=os.devnull, HOME=TEMP, SYQ_NO_UPDATE_CHECK='1',
                XDG_CACHE_HOME=os.path.join(TEMP, 'cache'), XDG_CONFIG_HOME=os.path.join(TEMP, 'config'))
     {'mv': mv_case, 'away': away_during_upload, 'changed': changed_during_comparison,
-     'undecided': undecided}[CASE](connection(server.server_port))
+     'undecided': undecided, 'one-entry': one_entry}[CASE](connection(server.server_port))
     print(f'{CASE}: passed')
