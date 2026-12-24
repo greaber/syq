@@ -1494,7 +1494,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             // The copy, or this process, is about to end.
             Some(_)
                 if lost.load(std::sync::atomic::Ordering::Acquire)
-                    || crate::process::termination::is_terminating() =>
+                    || crate::process::termination::is_terminating()
+                    || crate::process::signals::service_is_ending() =>
             {
                 break
             }

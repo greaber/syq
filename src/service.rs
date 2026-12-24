@@ -113,6 +113,9 @@ impl Server {
             || {
                 let mut registrations = crate::process::signals::Registrations::default();
                 for signal in [libc::SIGINT, libc::SIGTERM] {
+                    // First, for the connections that it serves.
+                    let note = crate::process::signals::mark_service_is_ending;
+                    registrations.push(unsafe { signal_hook::low_level::register(signal, note) }?);
                     registrations.push(signal_hook::flag::register(signal, stop.clone())?);
                     registrations.push(signal_hook::low_level::pipe::register(
                         signal,

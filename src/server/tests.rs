@@ -2647,3 +2647,51 @@ fn a_receiver_whose_client_left_starts_no_further_batch() {
     // The one under way ended.
     assert_eq!(files.map(|path| path.exists()), [false, true, true, true]);
 }
+
+/// A copy to a receiving name is served by a process that handles signals
+/// itself and closes its connections when it can.
+#[cfg(debug_assertions)]
+#[test]
+fn a_service_that_gets_a_signal_starts_no_further_batch() {
+    use crate::process::CommandExt as _;
+    // The signal is for the whole process.
+    const CHILD: &str = "SYQ_TEST_SERVICE_SIGNAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("server::tests::a_service_that_gets_a_signal_starts_no_further_batch")
+                .env(CHILD, signal.to_string())
+                .status_guarded()
+                .unwrap();
+            assert!(status.success(), "signal {signal}: {status}");
+        }
+        return;
+    }
+    let signal = std::env::var(CHILD).unwrap().parse().unwrap();
+    let tree = crate::test_support::tempdir().unwrap();
+    let scope = crate::test_support::short_tempdir().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut service = crate::service::Server::bind(&scope.path().join("s")).unwrap();
+    service.stop_on_signals(&stop).unwrap();
+    let [ready, go_on] = hold_request("apply", scope.path());
+    let target = tree.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let files = files_named(&target, ["a", "b"]);
+    let [a, b] = &files;
+    let authority = crate::restricted::tests::deleting_test_authority(tree.path(), 10);
+    let mut control = TestControl::new(tree.path(), Some(Arc::new(authority)));
+    control.writer.write_msg(&removals(&[&[a], &[b]])).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(unsafe { libc::raise(signal) }, 0);
+    assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+    std::fs::write(&go_on, b"").unwrap();
+    // The one under way is answered. The connection is still open here.
+    assert_eq!(control.answer(), Ran(vec![true]));
+    control.server.join().unwrap().unwrap();
+    assert_eq!(files.map(|path| path.exists()), [false, true]);
+}
