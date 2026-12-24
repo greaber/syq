@@ -171,15 +171,12 @@ impl Worker {
         if self.sched.is_failed(idx) || self.sched.is_aborted() {
             return Ok(None);
         }
-        let (job, mut earlier_partials) = {
+        let (job, earlier_partials) = {
             let jobs = self.sched.jobs.lock().unwrap();
             (jobs.snapshot(idx), jobs.has_earlier_partials(idx))
         };
-        // A source file this copy writes beside it, named as one of its
-        // partials, is not an earlier copy's: the receiver then removes none.
-        if earlier_partials && self.writes_partial_named_payload_for(&job.dst()) {
-            earlier_partials = false;
-        }
+        let earlier_partials =
+            earlier_partials && !self.progress.partials_may_be_payload.load(Relaxed);
         if job.done().load(Relaxed) != job.entry.size {
             if job.attempt == 0 && self.opts.ssh_channels.split_download.load(Relaxed) {
                 let now = single_recheck_reply(
