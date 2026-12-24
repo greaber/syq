@@ -116,11 +116,17 @@ requests at once and reduce how much data a failed request has to resend.
 Part size grows when needed to stay within S3's limit of 10,000 parts per
 upload. See [Retries](object-storage.md#retries).
 
-With objects in several parts, syq copies 32 at a time if each has many
-parts, and up to 256 if most have only one or a few. A folder of small files
-with a few larger ones can then take a few hundred megabytes of memory and
-more than a hundred connections. Use `--resource-limits s3-objects=32` for
-less of both.
+With objects in several parts, syq usually copies 32 at a time if each has
+many parts, and up to 256 if most have only one or a few. When thousands of
+small files share a folder with a few larger ones, syq can try up to 1,024
+requests at once if the service is far away and the larger files fit in
+memory alongside the small ones. It can do the same when copying small
+objects within one service. It measures how many requests finish as it
+adds connections and cuts back if the extra connections do little.
+
+Such a copy can take a few hundred megabytes of memory. Use
+`--resource-limits s3-objects=32` to keep fewer files in progress, or
+`--resource-limits s3-requests=100` to limit the connections in use.
 
 One object usually has at most 64 parts in progress. When only one to three
 large objects are being copied, they share up to 256 requests instead, as long

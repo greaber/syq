@@ -1,4 +1,60 @@
 use super::*;
+use crate::s3::tuning;
+
+#[tokio::test]
+async fn server_copies_fit_a_larger_object_after_the_sample() {
+    crate::raise_nofile();
+    for (last, fixed) in [(4096, false), (8 << 30, false), (8 << 30, true)] {
+        let mut args = vec![
+            "cp", "--from", "s3://src", "tree", "--to", "s3://dst", "--as", "tree",
+        ];
+        if fixed {
+            args.push("--performance-tuning=s3-requests=512,s3-objects=512");
+        }
+        let engine = Arc::new(super::super::tests::engine(&args));
+        engine.tuning.observe_control(Duration::from_millis(150));
+        let (sender, receiver) = mpsc::channel(SAMPLE + 1);
+        for size in std::iter::repeat_n(4096, SAMPLE).chain([last]) {
+            let job = Download {
+                expression_path: String::new(),
+                expression_destination_path: String::new(),
+                kind: ObjectKind::File,
+                key: String::new(),
+                path: String::new(),
+                size,
+                mapping: None,
+                copy_source: None,
+                source_object: None,
+            };
+            sender
+                .try_send(Work {
+                    job,
+                    listed: Listed::Unknown,
+                    ticket: None,
+                })
+                .unwrap();
+        }
+        drop(sender);
+        // Run admission without actually sending any requests.
+        let started = Arc::new(Started::default());
+        started.close();
+        engine
+            .stream_jobs(receiver, started, None, None)
+            .await
+            .unwrap();
+        let capacity = engine.tuning.request_capacity();
+        if fixed {
+            assert_eq!(capacity, 512);
+        } else if last > fast::SMALL_PAYLOAD {
+            assert_eq!(capacity, 256);
+        } else if tuning::initial_memory() >= 2 << 30 {
+            assert_eq!(
+                capacity,
+                tuning::small_object_capacity(0).unwrap().clamp(256, 1024)
+            );
+        }
+    }
+}
 
 fn paths(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()

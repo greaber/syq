@@ -1299,12 +1299,12 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
         concurrency.objects.min(2 * engine.tuning.request_limit())
     );
 
-    // An average below 1 MiB does not make every object small. Keep the
-    // existing ceiling when even one larger object needs streaming buffers.
+    // An average below 1 MiB does not make every object small. When the
+    // larger objects come together, they can fill the payload budget.
     let mixed = planning_engine(&[]);
     mixed.tuning.observe_control(Duration::from_millis(100));
     let concurrency = mixed
-        .object_workers(std::iter::repeat_n(64 * 1024, 8192).chain([1024 * 1024]))
+        .object_workers(std::iter::repeat_n(64 * 1024, 8192).chain([1024 * 1024; 256]))
         .unwrap();
     assert_eq!(concurrency.objects, 256);
     assert_eq!(mixed.tuning.request_capacity(), 256);
@@ -1317,6 +1317,124 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(concurrency.limit(), 1024);
     assert!(concurrency.requests.is_none());
     assert_eq!(fixed.tuning.request_limit(), 128);
+}
+
+#[test]
+fn distant_small_objects_have_room_beside_a_few_larger_ones() {
+    crate::raise_nofile();
+    const MIB: u64 = 1 << 20;
+    for (route, other) in [
+        ("upload", MIB),
+        ("upload", 20 * MIB),
+        ("download", MIB),
+        ("download", 2 * MIB),
+        ("download", 20 * MIB),
+        ("copy", 4096),
+    ] {
+        let sizes = || std::iter::repeat_n(4096, 10_000).chain([other]);
+        let (engine, _temp) = route_engine(route, &[]);
+        let round = Duration::from_millis(150);
+        engine.tuning.observe_control(round);
+        if route == "upload" {
+            // Quick TLS setup need not mean the service can keep up.
+            engine
+                .tuning
+                .ahead()
+                .opened(256, round, Duration::from_micros(80));
+        }
+        let room = tuning::small_object_capacity(0).unwrap();
+        let expected = if tuning::initial_memory() < 2 << 30 {
+            256
+        } else {
+            room.clamp(256, 1024)
+        };
+        let workers = engine.object_workers(sizes()).unwrap();
+        assert_eq!(workers.objects, expected, "{route} {other}");
+        assert_eq!(engine.tuning.request_capacity(), expected);
+        assert_eq!(
+            engine.tuning.request_limit(),
+            if expected > 256 { 128 } else { 256 }
+        );
+        engine.tuning.requests.set_limit(expected);
+        assert_eq!(workers.limit(), expected);
+
+        let (capped, _temp) =
+            route_engine(route, &["--resource-limits=s3-requests=90,s3-objects=60"]);
+        capped.tuning.observe_control(Duration::from_millis(150));
+        let workers = capped.object_workers(sizes()).unwrap();
+        assert_eq!(
+            (workers.limit(), capped.tuning.request_capacity()),
+            (60, 90)
+        );
+
+        let (fixed, _temp) = route_engine(route, &["--performance-tuning=s3-objects=8"]);
+        fixed.tuning.observe_control(Duration::from_millis(150));
+        assert_eq!(fixed.object_workers(sizes()).unwrap().limit(), 8);
+        assert_eq!(fixed.tuning.request_capacity(), 256);
+    }
+}
+
+/// Ten thousand tiny objects on a distant service. Each copy needs two
+/// requests, and a new connection takes another two round trips. Compare
+/// a service with room to spare with one that can accept only 500/s.
+#[tokio::test(start_paused = true)]
+async fn server_copies_grow_only_as_far_as_more_requests_pay() {
+    use tokio::time::{sleep_until, Instant};
+    crate::raise_nofile();
+    let round = Duration::from_millis(150);
+    for spacing in [Duration::ZERO, Duration::from_millis(2)] {
+        let (engine, _temp) = route_engine("copy", &[]);
+        engine.tuning.observe_control(round);
+        let workers = engine
+            .object_workers(std::iter::repeat_n(4096, 10_000))
+            .unwrap();
+        let requests = &engine.tuning.requests;
+        let began = Instant::now();
+        let path = Arc::new(std::sync::Mutex::new((began, 1usize)));
+        parallel(vec![(); 10_000], workers, |()| {
+            let (path, requests) = (path.clone(), requests.clone());
+            async move {
+                for _ in 0..2 {
+                    let mut permit = requests.acquire().await;
+                    let connected = {
+                        let mut path = path.lock().unwrap();
+                        let ready = path.1 > 0;
+                        path.1 = path.1.saturating_sub(1);
+                        ready
+                    };
+                    if !connected {
+                        tokio::time::sleep(2 * round).await;
+                    }
+                    let sent = {
+                        let mut path = path.lock().unwrap();
+                        path.0 = path.0.max(Instant::now()) + spacing;
+                        path.0
+                    };
+                    sleep_until(sent + round).await;
+                    path.lock().unwrap().1 += 1;
+                    permit.completed(0);
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = began.elapsed();
+        if spacing.is_zero() {
+            // With 256 requests this takes over 12 seconds.
+            assert!(
+                requests.capacity() < 1024 || elapsed < Duration::from_secs(6),
+                "{elapsed:?}"
+            );
+        } else {
+            assert!(elapsed < Duration::from_secs(42), "{elapsed:?}");
+            assert!(
+                requests.capacity() <= 256 || requests.limit() <= 128,
+                "{}",
+                requests.limit()
+            );
+        }
+    }
 }
 
 #[test]

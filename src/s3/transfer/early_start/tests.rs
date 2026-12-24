@@ -124,6 +124,35 @@ fn limits_follow_what_is_listed() {
     }
 }
 
+#[test]
+fn larger_downloads_together_lower_the_ceiling_before_the_next_page() {
+    crate::raise_nofile();
+    let engine = download(&[]);
+    engine
+        .tuning
+        .observe_control(std::time::Duration::from_millis(150));
+    let (mut start, _arriving, _directory) = start(&engine);
+    for _ in 0..10_000 {
+        start.send(&engine, job(4096)).unwrap();
+    }
+    start.send(&engine, job(100 * MIB)).unwrap();
+    let requests = &engine.tuning.requests;
+    let room = start.room.unwrap();
+    let expected = if crate::s3::tuning::initial_memory() < 2 << 30 {
+        256
+    } else {
+        room.clamp(256, 1024)
+    };
+    assert_eq!(requests.capacity(), expected);
+    requests.set_limit(expected);
+    // Neither a new page nor a new largest object. Together they no
+    // longer fit beside 1,024 small objects.
+    start.send(&engine, job(100 * MIB)).unwrap();
+    assert_eq!(requests.capacity(), 256);
+    assert_eq!(requests.limit(), 256);
+    assert_eq!(requests.objects(), Some(256));
+}
+
 /// A copy begins once its source is known to be a prefix. Whatever ends first,
 /// nothing that was planned early is lost, unless the source is an object.
 #[test]

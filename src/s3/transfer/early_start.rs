@@ -198,8 +198,10 @@ impl EarlyStart {
         self.directories.expect(root, &planned.0, &engine.args)?;
         let size = planned.0.size;
         let largest = size > self.mix.largest;
+        let fit = self.mix.fits_small_batch();
         engine.count(&mut self.mix, size);
-        if largest || self.mix.count.is_multiple_of(OFTEN) {
+        if largest || (fit && !self.mix.fits_small_batch()) || self.mix.count.is_multiple_of(OFTEN)
+        {
             self.fit(engine);
         }
         engine.progress.files_total.fetch_add(1, Relaxed);

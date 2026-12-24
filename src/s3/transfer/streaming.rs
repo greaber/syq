@@ -806,7 +806,18 @@ impl Engine {
             // Only what is all of a small copy is divided further.
             self.tuning.usual_parts();
         }
+        // A sample of small server copies can allow more connections than
+        // later objects need. Go back to the usual ceiling before admitting
+        // a larger one, which can itself have many parts.
+        let mut small = self.options.route.is_server_copy()
+            && workers.requests.is_some()
+            && workers.objects > fast::PARTS_IN_PROGRESS;
         super::super::admission::parallel_stream(receiver, first, workers, |work: Work| {
+            if small && work.job.size > fast::SMALL_PAYLOAD {
+                small = false;
+                let usual = fast::PARTS_IN_PROGRESS;
+                self.tuning.requests.fit(usual, usual);
+            }
             let engine = self.clone();
             let started = started.clone();
             let frontier = frontier.clone();
