@@ -25,7 +25,7 @@ OLD = 'Sun, 13 Sep 2020 12:26:40 GMT'
 REQUESTS = {'plain': 3, 'dated': 3, 'interrupted': 3, 'expiring': 4,
             'weak': 1, 'unversioned': 1, 'fresh': 1, 'unannounced': 1}
 
-# There it goes on once a range is asked for here, which takes an expired link.
+# There it goes on once a range was answered here, which takes an expired link.
 RENEWALS = {'renewed': '/renewed', 'misled': '/misled/other', 'unrenewed': '/unrenewed'}
 
 # The query names the resource, or signs the link.
@@ -44,10 +44,9 @@ class Source(BaseHTTPRequestHandler):
 
     def waited(self, name):
         """Whether the first response can go on."""
-        seen = self.server.seen[name]
         if name in RENEWALS:
-            return any(asked and path.partition('?')[0] == RENEWALS[name] for path, _, asked in seen)
-        return len(seen) >= REQUESTS.get(name, 2)
+            return RENEWALS[name] in self.server.answered
+        return len(self.server.seen[name]) >= REQUESTS.get(name, 2)
 
     def do_HEAD(self):
         assert self.name() == 'regrown', self.path
@@ -72,6 +71,9 @@ class Source(BaseHTTPRequestHandler):
         finally:
             with server.lock:
                 server.active[name] -= 1
+                if asked:
+                    server.answered.add(self.path.partition('?')[0])
+                    server.lock.notify_all()
 
     def answer(self, name, asked, number, active):
         headers = {'Accept-Ranges': 'bytes', 'ETag': '"one"', 'Last-Modified': OLD}
@@ -342,7 +344,7 @@ if __name__ == '__main__':
     # A connection that is turned away tries again only after seconds.
     ThreadingHTTPServer.request_queue_size = 512
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Source) as server:
-        server.seen, server.active, server.began, server.refused = {}, {}, {}, 0
+        server.seen, server.active, server.began, server.answered, server.refused = {}, {}, {}, set(), 0
         server.lock, server.release = Condition(), Event()
         server.daemon_threads = True
         thread = Thread(target=server.serve_forever)
