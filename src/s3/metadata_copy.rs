@@ -4,18 +4,26 @@
 //! and the same description is authorized and executed, so receivers whose
 //! requests must all be authorized before the source connection closes sign
 //! exactly what is later sent.
-use super::{authorization::Unsigned, client, tuning::Slot};
+use super::{authorization::Unsigned, client, source_version::SourceVersion, tuning::Slot};
 use anyhow::{Context, Result};
 use aws_sdk_s3::{
-    operation::head_object::HeadObjectOutput,
+    error::{ProvideErrorMetadata, SdkError},
+    operation::{
+        copy_object::{CopyObjectError, CopyObjectOutput},
+        head_object::HeadObjectOutput,
+    },
     types::{CompletedMultipartUpload, CompletedPart, Tag},
     Client,
 };
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use futures_util::{stream, StreamExt};
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
 };
 
 pub(super) const SINGLE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
@@ -124,6 +132,8 @@ pub(crate) struct Prepared {
     /// request's own destination condition.
     complete: Option<Condition>,
     multipart: Option<Multipart>,
+    /// Whether to name the version of a source that `request` names.
+    source_version: Option<Arc<SourceVersion>>,
 }
 
 impl Prepared {
@@ -215,7 +225,36 @@ impl Prepared {
             size,
             complete,
             multipart: None,
+            source_version: None,
         }
+    }
+
+    /// Leave the version of the source out where `source_version` does. Each
+    /// request still depends on the source's ETag.
+    pub(super) fn reading(mut self, source_version: Arc<SourceVersion>) -> Self {
+        self.source_version = Some(source_version);
+        self
+    }
+
+    /// Make the request that `send` makes for the copy source it is given.
+    async fn request_copy<T, E, F>(
+        &self,
+        send: impl Fn(String) -> F,
+    ) -> Result<T, SdkError<E, HttpResponse>>
+    where
+        E: ProvideErrorMetadata,
+        F: Future<Output = Result<T, SdkError<E, HttpResponse>>>,
+    {
+        let source = self.header("x-amz-copy-source");
+        let (Some(source_version), Some((object, version))) =
+            (&self.source_version, source.split_once('?'))
+        else {
+            return send(source.to_owned()).await;
+        };
+        let send = |version: Option<String>| {
+            send(version.map_or_else(|| object.into(), |version| format!("{object}?{version}")))
+        };
+        source_version.request(Some(version), send).await
     }
 
     /// Copy in parts instead, creating the destination with `headers` and
@@ -354,9 +393,19 @@ impl Prepared {
     {
         let Some(Multipart { id, part_size }) = &self.multipart else {
             let mut permit = acquire().await?;
+            let copy = self.request_copy(|source| {
+                let request = self.request.clone();
+                copy_object(client, bucket, request.header("x-amz-copy-source", &source))
+            });
+            // If both ends have preconditions, a 412 could be a destination
+            // policy refusal. Only identify a changed source when unambiguous.
+            let headers = &self.request.headers;
+            let source_only =
+                !headers.contains_key("if-none-match") && !headers.contains_key("if-match");
             permit
-                .run(copy_object(client, bucket, self.request.clone()))
-                .await?;
+                .run(copy)
+                .await
+                .map_err(|error| copy_error(error, source_only))?;
             copied(&mut permit, self.size);
             return Ok(());
         };
@@ -373,18 +422,20 @@ impl Prepared {
                         anyhow::ensure!(!failed.load(Relaxed), "another server-copy part failed");
                         let mut permit = acquire().await?;
                         anyhow::ensure!(!failed.load(Relaxed), "another server-copy part failed");
-                        let copy = client
-                            .upload_part_copy()
-                            .bucket(bucket)
-                            .key(key)
-                            .upload_id(id)
-                            .part_number(number)
-                            .copy_source(self.header("x-amz-copy-source"))
-                            .copy_source_if_match(self.header("x-amz-copy-source-if-match"))
-                            .copy_source_range(format!("bytes={start}-{end}"))
-                            .customize()
-                            .config_override(super::client::long_response_timeouts())
-                            .send();
+                        let copy = self.request_copy(|source| {
+                            client
+                                .upload_part_copy()
+                                .bucket(bucket)
+                                .key(key)
+                                .upload_id(id)
+                                .part_number(number)
+                                .copy_source(source)
+                                .copy_source_if_match(self.header("x-amz-copy-source-if-match"))
+                                .copy_source_range(format!("bytes={start}-{end}"))
+                                .customize()
+                                .config_override(super::client::long_response_timeouts())
+                                .send()
+                        });
                         let output = permit
                             .run(copy)
                             .await
@@ -451,11 +502,11 @@ impl Prepared {
 }
 
 /// Send a single CopyObject with exactly the described headers.
-async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result<()> {
-    // If both ends have preconditions, a 412 could be a destination
-    // policy refusal. Only identify a changed source when unambiguous.
-    let source_only =
-        !request.headers.contains_key("if-none-match") && !request.headers.contains_key("if-match");
+async fn copy_object(
+    client: &Client,
+    bucket: &str,
+    request: Unsigned,
+) -> Result<CopyObjectOutput, SdkError<CopyObjectError, HttpResponse>> {
     client
         .copy_object()
         .bucket(bucket)
@@ -471,8 +522,6 @@ async fn copy_object(client: &Client, bucket: &str, request: Unsigned) -> Result
         })
         .send()
         .await
-        .map_err(|error| copy_error(error, source_only))?;
-    Ok(())
 }
 
 /// A copy cannot read an archived source until it is restored.

@@ -32,6 +32,7 @@ mod report;
 pub(crate) use report::CopyDisplay;
 mod retry;
 mod seen;
+mod source_version;
 pub(crate) mod state;
 pub(crate) mod stream;
 mod transfer;

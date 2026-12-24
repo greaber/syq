@@ -538,16 +538,19 @@ impl Engine {
         let range = range.map(|range| format!("bytes={range}"));
         loop {
             self.check_cancelled()?;
-            let send = source
-                .client
-                .get_object()
-                .bucket(bucket)
-                .key(&relay.source_key)
-                .set_version_id(relay.version.clone())
-                .set_range(range.clone())
-                .customize()
-                .config_override(client::without_sdk_retries())
-                .send();
+            let version = relay.version.as_deref();
+            let send = self.source_version.request(version, |version| {
+                source
+                    .client
+                    .get_object()
+                    .bucket(bucket)
+                    .key(&relay.source_key)
+                    .set_version_id(version)
+                    .set_range(range.clone())
+                    .customize()
+                    .config_override(client::without_sdk_retries())
+                    .send()
+            });
             let error = match reading.slot.run(send).await {
                 Ok(output) => {
                     client::check_version(relay.version.as_deref(), output.version_id())?;

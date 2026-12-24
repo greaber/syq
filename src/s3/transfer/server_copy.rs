@@ -871,7 +871,8 @@ impl Engine {
             explicit.flags() != 0 || matching_contents,
             must_be_new,
         );
-        let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New));
+        let mut copy = Prepared::new(request, source.size, must_be_new.then_some(Condition::New))
+            .reading(self.source_version.clone());
         if source.size > self.copy_request_limit(source.size) {
             let selected_tags = if self.args.storage.metadata.tags {
                 Some(

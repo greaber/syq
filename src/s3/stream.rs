@@ -2,7 +2,7 @@
 //! Regular-file descriptors use the same object metadata as pathname copies.
 mod authorization;
 mod window;
-use super::{checksum::Algorithm, client, Options};
+use super::{checksum::Algorithm, client, source_version::SourceVersion, Options};
 use crate::descriptor_copy::fd::{Descriptor, Source};
 use anyhow::{bail, Context, Result};
 pub(crate) use authorization::request as authorization_request;
@@ -41,6 +41,7 @@ pub(crate) struct Session {
     bandwidth: Option<Arc<crate::bwlimit::BandwidthLimit>>,
     /// The destination rejected an upload without a checksum; send Content-MD5.
     content_md5: std::sync::atomic::AtomicBool,
+    source_version: SourceVersion,
 }
 impl Session {
     /// `streams` can run at once, of so many `in_all`.
@@ -66,6 +67,7 @@ impl Session {
         .await?;
         let content_md5 = super::checksum::plain_http(options.endpoint.as_deref());
         Ok(Self {
+            source_version: SourceVersion::new(&options, authorization.is_some()),
             client,
             authorization,
             // Shared across entries instead of multiplying it by the number of
@@ -1307,15 +1309,17 @@ async fn read_part(
     let range = format!("bytes={}-{}", part.start, part.end - 1);
     let expected = format!("bytes {}-{}/{size}", part.start, part.end - 1);
     for attempt in 0..=plan.options.retries {
-        let get = client
-            .get_object()
-            .bucket(&plan.options.bucket)
-            .key(&plan.key)
-            .range(&range)
-            .set_version_id(version.map(str::to_owned))
-            .customize()
-            .config_override(client::without_sdk_retries())
-            .send();
+        let get = plan.session.source_version.request(version, |version| {
+            client
+                .get_object()
+                .bucket(&plan.options.bucket)
+                .key(&plan.key)
+                .range(&range)
+                .set_version_id(version)
+                .customize()
+                .config_override(client::without_sdk_retries())
+                .send()
+        });
         let mut response = match request.run(get).await {
             Ok(response) => response,
             Err(e) if super::transfer::retryable(&e) && attempt < plan.options.retries => {
@@ -1331,7 +1335,7 @@ async fn read_part(
                     plan.session.authorization.is_none().then_some(client),
                     &plan.options.bucket,
                     &plan.key,
-                    version,
+                    plan.session.source_version.named(version),
                 )
                 .await;
                 return Err(error).context("download stream part");

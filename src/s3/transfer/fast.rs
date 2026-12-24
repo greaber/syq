@@ -1054,16 +1054,19 @@ impl Engine {
                     body
                 } else {
                     let end = offset + length.saturating_sub(1);
-                    let send = self
-                        .client
-                        .get_object()
-                        .bucket(&self.options.bucket)
-                        .key(&object.key)
-                        .set_range((length > 0).then(|| format!("bytes={attempt_offset}-{end}")))
-                        .set_version_id(object.version.clone())
-                        .customize()
-                        .config_override(crate::s3::client::without_sdk_retries())
-                        .send();
+                    let range = (length > 0).then(|| format!("bytes={attempt_offset}-{end}"));
+                    let version = object.version.as_deref();
+                    let send = self.source_version.request(version, |version| {
+                        self.client
+                            .get_object()
+                            .bucket(&self.options.bucket)
+                            .key(&object.key)
+                            .set_range(range.clone())
+                            .set_version_id(version)
+                            .customize()
+                            .config_override(crate::s3::client::without_sdk_retries())
+                            .send()
+                    });
                     let send = slot.run(send);
                     let response = read_body(send, &mut waited, |elapsed| recover(done, elapsed))
                         .await?
