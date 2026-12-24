@@ -333,6 +333,7 @@ impl HeldFile {
 
     /// Close it, and return the first error that closing a descriptor of the
     /// file ever reported.
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn close(mut self) -> io::Result<()> {
         self.close_once()
     }
