@@ -590,7 +590,9 @@ impl Looks {
             paths.dedup();
             if paths.len() > 1 {
                 let look = self.add(paths);
-                pair.map(|pair| pairs.insert(pair, look));
+                if let Some(pair) = pair {
+                    pairs.insert(pair, look);
+                }
             }
         }
     }
@@ -656,13 +658,15 @@ enum PairOf {
 
 impl PairOf {
     fn names(one: Name, other: Name) -> Option<Self> {
-        if one.directory != other.directory {
-            let same = one.name == other.name;
-            return same.then_some(Self::Directories(one.directory, other.directory));
+        if one.is_directory || other.is_directory {
+            return None;
         }
-        let files = !one.is_directory && !other.is_directory;
-        let way = files.then(|| Way::between(one.name, other.name))??;
-        Some(Self::Names(one.directory, way))
+        if one.directory == other.directory {
+            let way = Way::between(one.name, other.name)?;
+            return Some(Self::Names(one.directory, way));
+        }
+        let same = one.name == other.name;
+        same.then_some(Self::Directories(one.directory, other.directory))
     }
 }
 
