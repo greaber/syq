@@ -194,6 +194,7 @@ fn compact_reads_stream_only_above_the_differing_byte_limit() {
                 len: size as u32,
                 expected: vec![hash],
                 compare_only: false,
+                find_moved: false,
             }]
         };
         for compact in [true, false] {
@@ -253,6 +254,7 @@ fn compact_replies_share_one_payload_limit_across_files() {
                 len: len as u32,
                 expected: vec![hash],
                 compare_only: false,
+                find_moved: false,
             });
         }
         let Response::DifferingBlocks(reply) =
@@ -327,6 +329,7 @@ fn differing_reads_keep_only_differing_blocks() {
                 .map(|chunk| algorithm.hash(chunk))
                 .collect(),
             compare_only: *compare_only,
+            find_moved: false,
         });
         sources.push(source);
     }
@@ -12874,4 +12877,83 @@ fn a_connection_that_was_given_up_ends_its_long_requests() {
             assert!(ended && stop.cut_short(), "{request:?}");
         });
     }
+}
+
+#[test]
+fn moved_chunks_are_copied_only_while_they_still_hold_what_was_listed() {
+    use crate::chunks::{Piece, Sizes};
+    let sizes = Sizes {
+        least: 1024,
+        average: 4096,
+    };
+    for clone in [false, true] {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let path = temporary.path().join("file");
+        let id = [13; 16];
+        let old: Vec<u8> = (0..300_000u32)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+            .collect();
+        fs::write(&path, &old).unwrap();
+        let mut ops = destination_ops(temporary.path());
+        let seed = |ops: &mut FsOps, len, create, pieces: &[Piece]| {
+            let target = PartialTarget {
+                path: b"file",
+                id: &id,
+            };
+            ops.seed_moved(target, len, 0, create, pieces)
+        };
+        assert!(seed(&mut ops, 10, Some(clone), &[]).is_err());
+        let chunks = ops
+            .list_chunks(b"file", None, true, (0, old.len() as u64), sizes)
+            .unwrap();
+        let start = |n: usize| chunks[..n].iter().map(|c| c.len as usize).sum::<usize>();
+        // The first ten stay, the next five go away, and the rest moves up.
+        let gone = start(15) - start(10);
+        let len = old.len() - gone;
+        let piece = |to: usize, first, count: usize| Piece {
+            to: to as u64,
+            first,
+            count: count as u32,
+        };
+        let pieces = [
+            piece(0, 0, 10),
+            piece(start(10), 15, 5),
+            piece(start(20) - gone, 20, chunks.len() - 20),
+        ];
+        // One of them changes after it was listed.
+        let mut changed = old.clone();
+        changed[start(16)] ^= 1;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all_at(&changed[start(16)..=start(16)], start(16) as u64)
+            .unwrap();
+        let failed = seed(&mut ops, len as u64, Some(clone), &pieces).unwrap();
+        assert_eq!(failed, [1]);
+        let staged = fs::read(partial_path(&path, &id).unwrap()).unwrap();
+        assert_eq!(staged.len(), len);
+        assert!(staged[..start(10)] == old[..start(10)]);
+        assert!(staged[start(20) - gone..] == old[start(20)..]);
+        // No piece may reach past the file, or name chunks that do not exist.
+        for bad in [piece(len, 0, 1), piece(0, chunks.len() as u32, 1)] {
+            assert!(seed(&mut ops, len as u64, None, &[bad]).is_err());
+        }
+        assert!(fs::read(&path).unwrap() == changed);
+    }
+}
+
+#[test]
+fn a_restricted_receiver_lists_no_chunks() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    fs::write(temporary.path().join("file"), vec![1; 100_000]).unwrap();
+    let mut ops = destination_ops(temporary.path());
+    ops.require_whole_unit_writes();
+    let sizes = crate::chunks::Sizes {
+        least: 1024,
+        average: 4096,
+    };
+    assert!(ops
+        .list_chunks(b"file", None, true, (0, 100_000), sizes)
+        .is_err());
 }

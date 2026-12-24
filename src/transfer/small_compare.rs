@@ -241,6 +241,8 @@ pub(super) enum Compared {
     SourceChanged(Option<Entry>),
     /// Compare individually, retaining block reuse and partial recovery.
     ComparePerFile,
+    /// Look for contents that moved (`Worker::reuse_moved`).
+    Moved,
     /// The file could not be compared or patched: replace it whole.
     Differs,
     /// The destination no longer met the patch's target condition, as when
@@ -586,6 +588,13 @@ impl Worker {
                     let job = &mut jobs[i];
                     job.recompared = job.recompared.saturating_add(1);
                     job.compared = job.recompared > names;
+                    drop(jobs);
+                    self.sched.requeue(i);
+                }
+                Some(Compared::Moved) => {
+                    let mut jobs = self.sched.jobs.lock().unwrap();
+                    jobs[i].compare_per_file = true;
+                    jobs[i].comparison = RangeComparison::Moved;
                     drop(jobs);
                     self.sched.requeue(i);
                 }
@@ -1827,6 +1836,10 @@ impl Worker {
                         len: job.entry.size as u32,
                         expected: expected.clone(),
                         compare_only,
+                        find_moved: job
+                            .dst_entry
+                            .as_deref()
+                            .is_some_and(|existing| self.may_find_moved(job, existing)),
                     });
                     group.read_bytes += job.entry.size;
                     group.reads.push(PendingRead {
@@ -1921,6 +1934,15 @@ impl Worker {
                     let has_expected = self.opts.has_expected_for(job);
                     if streamed && has_expected {
                         outcomes[i] = Some(Compared::ComparePerFile);
+                        continue;
+                    }
+                    if streamed
+                        && job.dst_entry.as_deref().is_some_and(|existing| {
+                            self.may_find_moved(job, existing)
+                                && crate::chunks::seem_moved(&matching, expected.len())
+                        })
+                    {
+                        outcomes[i] = Some(Compared::Moved);
                         continue;
                     }
                     if streamed
@@ -2147,6 +2169,7 @@ impl Worker {
             }
             Compared::SourceChanged(_)
             | Compared::ComparePerFile
+            | Compared::Moved
             | Compared::Differs
             | Compared::StaleCondition => unreachable!("these files are requeued"),
             Compared::Completed => unreachable!("this file is complete"),

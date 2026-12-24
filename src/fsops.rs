@@ -222,6 +222,7 @@ pub(crate) mod keep;
 mod leases;
 use syq_rooted::limits;
 pub(crate) mod lookups;
+mod moved;
 mod operator;
 pub(crate) mod owned;
 mod partial;
@@ -831,6 +832,8 @@ pub struct FsOps {
     /// One final-file descriptor retained between the hash response and the
     /// controller's decision to repair or accept that exact inode.
     held_basis: Option<HeldBasis>,
+    /// The file whose chunks a copy lists to reuse moved ones.
+    moved_basis: Option<moved::Basis>,
     snapshot_links: std::collections::VecDeque<snapshots::PendingLink>,
     /// The copy whose stages and in-place files this connection's requests
     /// write (`stages`): its own in a process that serves several copies.
@@ -1331,6 +1334,7 @@ impl FsOps {
             fds: HashMap::new(),
             fd_order: Vec::new(),
             held_basis: None,
+            moved_basis: None,
             snapshot_links: Default::default(),
             stage_scope: 0,
             whole_unit_writes: false,
@@ -2946,6 +2950,9 @@ impl FsOps {
                 | Request::Prepare { .. }
                 | Request::SeedBasis { .. }
                 | Request::StageBasis { .. }
+                | Request::SeedMoved { .. }
+                | Request::WritePieces { .. }
+                | Request::ListChunks { hold: true, .. }
                 | Request::ReuseComparedRange { .. }
                 | Request::FinishBasis { .. }
                 | Request::TrySnapshots { .. }
@@ -3019,6 +3026,7 @@ impl FsOps {
         self.fds.clear();
         self.fd_order.clear();
         self.held_basis.take();
+        self.moved_basis.take();
         self.destination_prefix = Some(request_prefix.to_vec());
         self.destination_root = Some(root);
         #[cfg(target_os = "linux")]
@@ -3336,6 +3344,10 @@ impl FsOps {
             | Request::ReuseComparedRange { path, .. }
             | Request::HashWindow { path, .. }
             | Request::HashBlocks { path, .. }
+            | Request::ListChunks { path, .. }
+            | Request::SeedMoved { path, .. }
+            | Request::ReadPieces { path, .. }
+            | Request::WritePieces { path, .. }
             | Request::WriteRange { path, .. }
             | Request::WriteSparseRange { path, .. }
             | Request::Finalize { path, .. }

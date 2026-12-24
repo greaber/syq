@@ -2601,6 +2601,10 @@ impl WorkerSetups {
         let _ = self.round_trip.set(time);
     }
 
+    pub(crate) fn round_trip(&self) -> Option<std::time::Duration> {
+        self.round_trip.get().copied()
+    }
+
     #[cfg(test)]
     fn set_patience(&self, patience: std::time::Duration) {
         let _ = self.patience.set(patience);

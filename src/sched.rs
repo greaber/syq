@@ -284,6 +284,9 @@ pub enum RangeComparison {
     Off,
     Staged,
     Final,
+    /// A grouped comparison found that the contents seem to have moved
+    /// (`transfer::moved`), and no partial to resume.
+    Moved,
 }
 
 impl RangeComparison {

@@ -58,7 +58,7 @@ impl CopyCompare {
 pub enum TransferStrategy {
     /// Copy selected files without comparing blocks in the final destination.
     WholeFile,
-    /// Reuse matching blocks at the same offsets in the corresponding destination file.
+    /// Reuse matching blocks of the corresponding destination file: those at the same offsets and, between machines, those that moved in a file whose size changed.
     AlignedBlock,
     /// Whole-file when source and destination are on the same machine, aligned-block when they are on different machines.
     #[default]
@@ -323,7 +323,7 @@ pub struct Args {
     /// Copy selected files whole; the default for local copies
     #[arg(short = 'W', long, overrides_with_all = ["whole_file", "no_whole_file"])]
     pub whole_file: bool,
-    /// Reuse matching blocks at the same offsets in the destination file; the default for remote copies
+    /// Reuse matching blocks of the destination file; the default for remote copies
     #[arg(long, visible_alias = "no-W", overrides_with_all = ["whole_file", "no_whole_file"])]
     pub no_whole_file: bool,
     /// Override transfer internals for performance troubleshooting (normally automatic)

@@ -740,6 +740,7 @@ fn approved_source_compares_small_files_in_batches_within_its_limits() {
             len: 8,
             expected: vec![crate::hashing::HashAlgorithm::Sha256.hash(b"different")],
             compare_only: false,
+            find_moved: false,
         }],
     };
     assert!(
@@ -782,6 +783,7 @@ fn compact_and_regular_comparisons_share_one_source_allowance() {
             len: 8,
             expected: Vec::new(),
             compare_only: false,
+            find_moved: false,
         }]
     };
     let block = MIN_HASH_BLOCK_BYTES;

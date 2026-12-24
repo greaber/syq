@@ -46,6 +46,7 @@ mod hardlinks;
 mod itemize;
 mod last_listing;
 mod metadata_report;
+mod moved;
 mod planner;
 mod previews;
 mod publication;
@@ -4673,6 +4674,10 @@ fn run_transfer(
                         range_budget: None,
                         setup_latency: None,
                         comparison: Default::default(),
+                        link: moved::Link::new(
+                            sched.worker_setups().round_trip(),
+                            [&connector.src_ep, &connector.dst_ep],
+                        ),
                         setup_elapsed: t0.elapsed(),
                         publications: Default::default(),
                         on_shared_login,

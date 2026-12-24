@@ -3755,6 +3755,14 @@ impl RestrictedAuthority {
                     self.check_observation_path(&file.path)?;
                 }
             }
+            // They would show hashes of pieces smaller than a unit
+            // (`proto::MIN_HASH_BLOCK_BYTES`).
+            Request::ListChunks { .. }
+            | Request::SeedMoved { .. }
+            | Request::ReadPieces { .. }
+            | Request::WritePieces { .. } => {
+                bail!("moved contents are not reused on a restricted destination")
+            }
             Request::HashBlocks {
                 path,
                 source,

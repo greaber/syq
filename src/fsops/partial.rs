@@ -99,7 +99,7 @@ pub(super) fn cross_fs_userspace_copy(
 }
 
 /// A single resolved source and this worker's reusable read state.
-struct SourceReader<'a> {
+pub(super) struct SourceReader<'a> {
     cached: &'a mut CachedFile,
     buffer: &'a mut Option<Vec<u8>>,
     operation: &'a Arc<crate::transfer_observations::Actor>,
@@ -144,7 +144,7 @@ impl SourceReader<'_> {
         Ok(Some(extents))
     }
 
-    fn dense_block(&mut self, off: u64, len: u32, compress: bool) -> Result<Vec<u8>> {
+    pub(super) fn dense_block(&mut self, off: u64, len: u32, compress: bool) -> Result<Vec<u8>> {
         let len = len as usize;
         // The codecs need about 0.4% headroom. Allow twice that on bulk
         // reads for the frame metadata as well. Growing after serialization
@@ -2810,7 +2810,10 @@ impl FsOps {
             self.end_source_range();
         }
         compared?;
-        let streamed = !read.compare_only && differing > inline;
+        let moved = read.find_moved
+            && differing >= crate::chunks::LEAST_MOVED
+            && crate::chunks::seem_moved(&matching, read.expected.len());
+        let streamed = !read.compare_only && (differing > inline || moved);
         let data = if read.compare_only || differing == 0 || streamed {
             Vec::new()
         } else if !chunks && differing == len {
@@ -3460,7 +3463,7 @@ impl FsOps {
         })
     }
 
-    fn dense_range_hash(&self, data: &[u8]) -> ContentDigest {
+    pub(super) fn dense_range_hash(&self, data: &[u8]) -> ContentDigest {
         if self.hash_policy.transfer_integrity {
             let _hash = self
                 .operation
@@ -3516,7 +3519,7 @@ impl FsOps {
             .with_context(|| format!("read {} @{off}+{}", path.display(), data.len()))
     }
 
-    fn source_reader(
+    pub(super) fn source_reader(
         &mut self,
         path: &Path,
         source: Option<&RegisteredPath>,
@@ -3598,7 +3601,7 @@ impl FsOps {
         })
     }
 
-    fn write_range_bytes(
+    pub(super) fn write_range_bytes(
         &mut self,
         target: PartialTarget<'_>,
         inplace: bool,
@@ -4901,6 +4904,59 @@ impl FsOps {
                         None => Response::Applied(results),
                     })
                 }
+            }
+            Request::ListChunks {
+                path,
+                source,
+                hold,
+                off,
+                len,
+                sizes,
+            } => self
+                .list_chunks(path, source.as_ref(), *hold, (*off, *len), *sizes)
+                .map(Response::Chunks),
+            Request::ReadPieces {
+                path,
+                source,
+                attempt,
+                ranges,
+            } => self.read_pieces(path, source.as_ref(), *attempt, ranges),
+            Request::WritePieces {
+                path,
+                copy_id,
+                attempt,
+                ranges,
+                hash,
+                data,
+            } => self
+                .write_pieces(
+                    PartialTarget { path, id: copy_id },
+                    *attempt,
+                    ranges,
+                    *hash,
+                    data,
+                )
+                .map(|()| Response::Ok),
+            Request::SeedMoved {
+                path,
+                copy_id,
+                len,
+                attempt,
+                create,
+                last,
+                pieces,
+            } => {
+                let seeded = self.seed_moved(
+                    PartialTarget { path, id: copy_id },
+                    *len,
+                    *attempt,
+                    *create,
+                    pieces,
+                );
+                if *last || seeded.is_err() {
+                    self.moved_basis = None;
+                }
+                seeded.map(Response::MovedSeeded)
             }
             Request::HashBlocks {
                 off,

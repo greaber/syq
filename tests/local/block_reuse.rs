@@ -1016,6 +1016,134 @@ fn by_default_an_appended_remote_file_reuses_its_old_blocks() {
     }
 }
 
+/// Copy `source` over `old` with a remote end, and return the summary.
+fn replace_remotely(
+    source: &[u8],
+    old: &[u8],
+    pull: bool,
+    arrange: impl Fn(&Tmp, &mut Command),
+) -> serde_json::Value {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    t.expose_remote_syq();
+    write(&t.path("src/file"), source);
+    write(&t.path("dst/file"), old);
+    set_mtime(&t.path("dst/file"), 1);
+    let results = t.path("results.jsonl");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+    command.args(["cp", "--no-progress"]);
+    if pull {
+        command.args(["--from", "fake", "--srcs-in", &t.s("src")]);
+    } else {
+        command.args(["--srcs-in", &t.s("src"), "--to", "fake"]);
+    }
+    command
+        .args(["--no-tcp", "--no-bootstrap", "--rsh"])
+        .arg(&rsh)
+        .args(["--into", &t.s("dst"), "--results"])
+        .arg(&results)
+        .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+        .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+        .env("XDG_CACHE_HOME", t.path("cache"))
+        // Nothing is searched for on a very short link.
+        .env("SYQ_TEST_SSH_SETUP_MS", "5");
+    arrange(&t, &mut command);
+    let out = command.run().unwrap();
+    assert_output_ok(&out);
+    assert!(read(&t.path("dst/file")) == source, "pull={pull}");
+    let names: Vec<_> = fs::read_dir(t.path("dst")).unwrap().collect();
+    assert_eq!(names.len(), 1, "nothing is left beside the file");
+    let records = fs::read_to_string(&results).unwrap();
+    serde_json::from_str(records.lines().last().unwrap()).unwrap()
+}
+
+#[test]
+fn contents_that_moved_in_a_remote_file_are_not_sent_again() {
+    // Files compared in groups, and one that is too large for that.
+    for mib in [6, 70] {
+        let old = prng(mib << 20, 887);
+        let cut = old.len() / 3;
+        let inserted = [&old[..1000], b"inserted", &old[1000..]].concat();
+        let removed = [&old[..cut], &old[cut + 100_000..]].concat();
+        for source in [inserted, removed] {
+            for pull in [false, true] {
+                let summary = replace_remotely(&source, &old, pull, |_, _| {});
+                let sent = summary["bytes_transferred"].as_u64().unwrap();
+                let kept = summary["bytes_unchanged"].as_u64().unwrap();
+                assert_eq!(sent + kept, source.len() as u64, "{summary}");
+                // Chunks are larger where a remote source could learn from
+                // them what the old file holds.
+                let most = if pull { 2 << 20 } else { 100_000 };
+                assert!(sent > 0 && sent < most, "{mib} pull={pull}: {summary}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_remote_file_with_many_small_changes_is_sent_in_pieces() {
+    let old = prng(20 << 20, 888);
+    let mut source = Vec::new();
+    for part in old.chunks(100_000) {
+        source.extend_from_slice(part);
+        source.extend_from_slice(b"one more record");
+    }
+    let summary = replace_remotely(&source, &old, false, |_, _| {});
+    let sent = summary["bytes_transferred"].as_u64().unwrap();
+    assert!((210 * 15..210 * 16_384).contains(&sent), "{summary}");
+}
+
+/// The source is read again where the pieces failed, and what the copy finds
+/// then decides.
+#[cfg(debug_assertions)]
+#[test]
+fn a_read_that_fails_while_pieces_are_sent_fails_the_file_and_keeps_the_old_one() {
+    let old = prng(6 << 20, 891);
+    let source = [b"inserted", &old[..]].concat();
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    t.expose_remote_syq();
+    write(&t.path("src/file"), &source);
+    write(&t.path("dst/file"), &old);
+    set_mtime(&t.path("dst/file"), 1);
+    let run = |fail: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+        command
+            .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
+            .args(["--to", "fake", "--no-tcp", "--no-bootstrap", "--rsh"])
+            .arg(&rsh)
+            .args(["--into", &t.s("dst")])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("XDG_CACHE_HOME", t.path("cache"))
+            .env("SYQ_TEST_SSH_SETUP_MS", "5");
+        if fail {
+            command.env("SYQ_TEST_FAIL_READ_RANGE_NAME", "file");
+        }
+        command.run().unwrap()
+    };
+    let out = run(true);
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert!(
+        stderr_of(&out).contains("test read-range failure"),
+        "{out:?}"
+    );
+    assert!(read(&t.path("dst/file")) == old);
+    // What it staged is used by the next run.
+    assert_output_ok(&run(false));
+    assert!(read(&t.path("dst/file")) == source);
+}
+
+#[test]
+fn a_rewritten_remote_file_is_sent_whole() {
+    let (source, old) = (prng((5 << 20) + 77, 889), prng(6 << 20, 890));
+    for pull in [false, true] {
+        let summary = replace_remotely(&source, &old, pull, |_, _| {});
+        assert_eq!(summary["bytes_transferred"], source.len() as u64);
+        assert_eq!(summary["bytes_unchanged"], 0);
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_patch_whose_payload_fails_its_check_is_copied_whole() {

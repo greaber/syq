@@ -729,6 +729,7 @@ fn pipeline_worker(
         range_budget: None,
         setup_latency: None,
         comparison: Default::default(),
+        link: Default::default(),
         setup_elapsed: std::time::Duration::ZERO,
         publications: Default::default(),
         on_shared_login: false,

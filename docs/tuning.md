@@ -299,6 +299,9 @@ In `syq rsync`, `-B` / `--block-size` sets the comparison block size. Setting
 4 MiB unless you set another, or `request-size` if that is smaller, but between
 machines never less than 64 KiB.
 
+With any of these controls, syq only reuses blocks at the same offset, not ones
+that [moved](copy-files.md#choose-a-transfer-strategy).
+
 ### Batch size and splitting
 
 Tune small-file batches with `batch-files` and `batch-bytes`:

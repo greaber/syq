@@ -17,7 +17,7 @@ See [`syq rsync`](commands/rsync.md) for all accepted options.
 | Read-only destination directories | Briefly adds owner access, as rsync does, but then restores each directory's exact mode; `--syq-widen-dirs` changes this ([details](commands/rsync.md#copy-policy-and-filtering)) |
 | Resume | Keeps syq partial files a later copy can resume from; cannot reuse rsync partials |
 | Existing files | Often replaced where rsync changes them in place; see [below](#existing-files) |
-| Delta transfer | Reuses matching blocks only at the same offsets in the destination file. Local copies default to whole-file and remote copies to block reuse; `-W` / `--whole-file` disables reuse and `--no-W` enables it |
+| Delta transfer | Reuses matching blocks at the same offsets in the destination file and, between machines, [moved ones](copy-files.md#choose-a-transfer-strategy) in larger files whose size has changed. Local copies default to whole-file and remote copies to block reuse; `-W` / `--whole-file` disables reuse and `--no-W` enables it |
 | `--rsync-path PATH` | Exact syq executable path, not a shell fragment |
 | SSH login and host | The [same name restrictions as ordinary SSH copies](commands/cp.md#ssh-names) apply before the colon in `[USER@]HOST:PATH`. For IPv6, use an SSH config alias because the first colon starts the path |
 | `--remove-source-files` | Local sources only; removes regular files after the whole copy finishes ([details](#remove-source-files)) |

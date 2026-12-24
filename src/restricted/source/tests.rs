@@ -688,6 +688,7 @@ fn a_dry_runs_approval_lists_and_compares_but_reads_no_contents() {
                 len: 8,
                 expected: Vec::new(),
                 compare_only: true,
+                find_moved: false,
             }],
         },
         Request::ReadCompactDifferingBatch {
@@ -699,6 +700,7 @@ fn a_dry_runs_approval_lists_and_compares_but_reads_no_contents() {
                 len: 8,
                 expected: Vec::new(),
                 compare_only: true,
+                find_moved: false,
             }],
         },
         Request::ReadStream(ReadStreamRequest {

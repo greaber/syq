@@ -238,13 +238,16 @@ combinations.
 
 Use `--transfer-strategy` to choose whether syq reuses data from the
 file it replaces. By default, copies between machines reuse matching
-blocks at the same offset. This saves traffic for appended data, but
-an insertion near the start can shift every block.
+blocks, so a change sends little more than what is new. That also goes for
+blocks that an insertion or a removal has moved, as in a database dump or an
+archive: syq looks for those in files of 1 MiB or more whose size has changed,
+unless the network is likely to be faster than the search. A download sends
+more around each change than an upload does.
 
 | Strategy | Behavior |
 |---|---|
 | `whole-file` | Copy each selected file without reusing blocks from the file it replaces |
-| `aligned-block` | Send only the blocks that differ from the old destination file, matching blocks at the same offset |
+| `aligned-block` | Send only the blocks that differ from the old destination file, matching blocks at the same offset and, between machines, blocks that moved |
 | `locality` (default) | `whole-file` within one machine, including mounted network filesystems, and `aligned-block` between machines |
 
 ```sh

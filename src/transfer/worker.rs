@@ -137,6 +137,8 @@ pub(super) struct Worker {
     pub(super) setup_latency: Option<SetupLatency>,
     /// Comparison sizes this worker has learned during the copy.
     pub(super) comparison: super::comparing::ComparisonSizing,
+    /// What the data travels over, as far as that is known.
+    pub(super) link: super::moved::Link,
     pub(super) setup_elapsed: std::time::Duration,
     /// Files whose publication is in flight, oldest first
     /// (`transfer::publication`).
@@ -2276,6 +2278,8 @@ impl Worker {
         let size = job.entry.size;
         let opts = self.opts.clone();
         let mut upload_piece = None;
+        // Bytes sent while planning.
+        let mut sent = 0;
 
         let planned: Result<Plan> = (|| {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
@@ -2300,6 +2304,13 @@ impl Worker {
 
             if let Some(outcome) = self.try_expected_match(idx, &job)? {
                 return Ok(Plan::Matched(outcome));
+            }
+
+            if job.comparison == RangeComparison::Moved {
+                let existing = job.dst_entry.as_deref().context("nothing was compared")?;
+                let rest = self.reuse_moved(idx, &job, existing.size())?;
+                sent = rest.sent;
+                return Ok(Plan::Send(rest.ranges));
             }
 
             // A file a grouped comparison already found different, or could not
@@ -2520,6 +2531,13 @@ impl Worker {
                     return Ok(Plan::Send(full()));
                 }
             }
+            if let Some(existing) = final_entry {
+                if self.finds_moved(&job, existing)? {
+                    let rest = self.reuse_moved(idx, &job, existing.size())?;
+                    sent = rest.sent;
+                    return Ok(Plan::Send(rest.ranges));
+                }
+            }
             // Probe equality without creating a sidecar. A difference restarts
             // the staged pipeline; equal prefixes need not survive that restart.
             // Explicit checksums and protected/in-place checks stay separate.
@@ -2651,9 +2669,11 @@ impl Worker {
         if !job.wrote_in_place {
             self.progress
                 .bytes_unchanged
-                .fetch_add(size - to_send, Relaxed);
+                .fetch_add(size - to_send - sent, Relaxed);
         }
-        self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
+        self.progress
+            .bytes_total
+            .fetch_sub(size - to_send - sent, Relaxed);
         let empty_guard = ranges.is_empty().then(|| self.sched.begin_publication(idx));
         match self.sched.start_ranges(idx, ranges, upload_piece) {
             Some(h) => {
@@ -3341,7 +3361,7 @@ impl Worker {
             && !self.sched.is_upload_companion(idx)
     }
 
-    fn prepare_file(
+    pub(super) fn prepare_file(
         &mut self,
         idx: usize,
         job: &WorkerJob,
