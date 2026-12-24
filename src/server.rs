@@ -1261,6 +1261,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                 None => None,
             };
             role = requested_role;
+            #[cfg(debug_assertions)]
+            if !over_ssh {
+                refuse_data_connection_for_test(&role, &mut w)?;
+            }
             w.compress = compress;
         }
         _ => bail!("expected Hello"),
@@ -2568,6 +2572,29 @@ fn tcp_listen(
     Ok((port, families, effective_congestion_control))
 }
 
+/// Tests have the first data connections of a download end instead of an answer
+/// to their Hello, or refused: `ends 2`, `refuses 1`.
+#[cfg(debug_assertions)]
+fn refuse_data_connection_for_test<W: Write>(
+    role: &ConnectionRole,
+    w: &mut FrameWriter<W>,
+) -> Result<()> {
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    let wanted = std::env::var("SYQ_TEST_DATA_HELLO").unwrap_or_default();
+    let Some((what, count)) = wanted.split_once(' ') else {
+        return Ok(());
+    };
+    if !matches!(role, ConnectionRole::SourceWorker { .. })
+        || SEEN.fetch_add(1, Relaxed) >= count.parse()?
+    {
+        return Ok(());
+    }
+    if what == "refuses" {
+        w.write_msg(&Response::Err("no room for it".into()))?;
+    }
+    bail!("a test {what} this data connection");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accept_data_connections(
     listener: TcpListener,
@@ -2703,7 +2730,11 @@ fn serve_tcp(
     // key and token cannot take ids that the client's workers will use.
     // Until then, connections sharing an id each send only the server's
     // preamble, whose plaintext is the same for every connection.
-    let connection_id = TcpConnectionId { seen, id: conn_id };
+    let connection_id = TcpConnectionId {
+        seen,
+        id: conn_id,
+        claimed: Default::default(),
+    };
     connection_id.ensure_unclaimed()?;
     let (rc, wc) = match &key {
         Some(k) => (
@@ -2734,19 +2765,42 @@ fn serve_tcp(
         Box::new(stream.try_clone()?)
     };
     let writer = RecordWriter::new(output, wc);
-    serve(
+    let served = serve(
         reader,
         writer,
         ServeSession {
             expect_token: Some(token),
             connection_id: Some(&connection_id),
             data_socket: Some(stream.try_clone()?.into()),
-            handshake_pending: Some(handshake_pending),
+            handshake_pending: Some(handshake_pending.clone()),
             allow_tcp: true,
             checker,
             ..ServeSession::new(descriptor_session)
         },
-    )
+    );
+    let is_refused = served.is_err() && handshake_pending.load(Acquire);
+    if is_refused && connection_id.claimed.get() {
+        end_after_refusal(&stream);
+    }
+    served
+}
+
+/// How long to read on after a refusal.
+const REFUSED_FOR: Duration = Duration::from_secs(2);
+
+/// End a connection whose Hello was refused. The client may have sent requests
+/// behind that. If nobody read them, the system would reset the connection, and on
+/// macOS the client would not get to read why it was refused.
+fn end_after_refusal(mut stream: &TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let until = Instant::now() + REFUSED_FOR;
+    let mut unread = [0; 4096];
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        let limited = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+        if limited.is_err() || !matches!(stream.read(&mut unread), Ok(1..)) {
+            break;
+        }
+    }
 }
 
 /// A TCP data connection's id in its listener's replay set. An id is claimed
@@ -2757,6 +2811,8 @@ fn serve_tcp(
 struct TcpConnectionId<'a> {
     seen: &'a std::sync::Mutex<std::collections::HashSet<u32>>,
     id: u32,
+    /// Whether it is this connection that has authenticated with it.
+    claimed: std::cell::Cell<bool>,
 }
 
 impl TcpConnectionId<'_> {
@@ -2771,6 +2827,7 @@ impl TcpConnectionId<'_> {
         if !self.seen.lock().unwrap().insert(self.id) {
             bail!("duplicate connection id {} (possible replay)", self.id);
         }
+        self.claimed.set(true);
         Ok(())
     }
 }

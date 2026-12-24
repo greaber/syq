@@ -99,6 +99,14 @@ impl Membership {
         both.for_each(Replaced::give_up);
     }
 
+    /// Whether this copy gave the connection up, so that the receiver ends it.
+    pub(super) fn is_given_up(&self) -> bool {
+        self.itself.as_ref().is_some_and(|itself| {
+            let numbers = itself.given_up.numbers.lock().unwrap();
+            numbers.contains(&itself.number)
+        })
+    }
+
     /// What the receiver must hear over this connection before its next request.
     pub(super) fn news(&mut self) -> Option<Request> {
         if self.given_up.count.load(Ordering::Acquire) == self.named {
@@ -108,5 +116,26 @@ impl Membership {
         let news = numbers[self.named..].to_vec();
         self.named = numbers.len();
         Some(Request::GaveUp(news))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_can_be_given_up_with_its_partner() {
+        let given_up = Arc::new(GivenUp::default());
+        let member = |number| {
+            let mut member = Membership::new(&given_up);
+            member.set_number(number);
+            member
+        };
+        let (mut source, receiver, other) = (member(None), member(Some(1)), member(Some(2)));
+        source.set_partner(receiver.itself());
+        assert!(!receiver.is_given_up());
+        source.failed();
+        assert!(receiver.is_given_up());
+        assert!(!source.is_given_up() && !other.is_given_up());
     }
 }
