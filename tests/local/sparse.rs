@@ -962,8 +962,9 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
             write(&resume, b"continue");
             let out = child.wait_with_output().unwrap();
             let name = format!("sparse {sparse}, shrink {shrink}: {out:?}");
-            assert_eq!(paused, tells_holes(&t.0), "{name}");
-            if paused && (sparse || reserves_room(&t.0)) {
+            let skips = tells_holes(&t.0) && (sparse || reserves_room(&t.0));
+            assert_eq!(paused, skips, "{name}");
+            if paused {
                 // It went past the hole as it had seen it.
                 assert!(holes_passed(&events) >= 38 * MIB, "{name}");
             }
