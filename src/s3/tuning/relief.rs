@@ -28,9 +28,9 @@ const LEAST: u64 = 64 << 10;
 /// The seconds that another request has to save.
 const WORTH: f64 = 0.02;
 /// A connection with at least this share of the usual speed moves what it keeps while the
-/// other one moves the end. What the latter brings then waits for what is before it, so it
-/// gets this much at most. All of them together may keep so much in memory. The rest has to
-/// wait on its connections. A slower connection only goes on until the other one has begun.
+/// other one moves the end. What the latter brings then waits in memory for what is before
+/// it, so it gets this much at most, and nothing once all of them together have so much. A
+/// slower connection only goes on until the other one has begun.
 const USEFUL: f64 = 0.25;
 const AHEAD: u64 = 8 << 20;
 const AHEAD_IN_ALL: usize = 64 << 20;
@@ -130,7 +130,7 @@ struct Progress {
 /// that takes it over.
 pub(in crate::s3) struct Piece {
     pub range: Range<u64>,
-    /// The room in memory for all of it, unless it has to wait for what is before it.
+    /// The room in memory for all of it, if it comes ahead of its turn.
     pub ahead: Option<OwnedSemaphorePermit>,
     pub slot: Permit,
     replaced: bool,
@@ -220,18 +220,18 @@ impl Flying {
             flying: self.clone(),
         })
     }
-    /// Have `slot` take over everything behind what the request keeps, ahead of its turn if
-    /// there is `room` for that. Returns it if nothing is behind it any more.
+    /// Have `slot` take over everything behind what the request keeps. Returns it if nothing
+    /// is behind that any more, or if it would come ahead of its turn and there is no `room`.
     fn give(&self, share: &Share, room: &Arc<Semaphore>, slot: Permit) -> Option<Permit> {
         let mut progress = self.progress.lock().unwrap();
         let from = progress.bytes + share.keeps;
         let bytes = progress.until.saturating_sub(from);
-        if bytes == 0 {
+        let ahead = u32::try_from(bytes).ok().filter(|_| share.ahead);
+        let ahead = ahead.and_then(|bytes| room.clone().try_acquire_many_owned(bytes).ok());
+        if bytes == 0 || share.ahead && ahead.is_none() {
             return Some(slot);
         }
         let range = from..std::mem::replace(&mut progress.until, from);
-        let ahead = u32::try_from(bytes).ok().filter(|_| share.ahead);
-        let ahead = ahead.and_then(|bytes| room.clone().try_acquire_many_owned(bytes).ok());
         super::super::diagnostics::record(serde_json::json!({
             "phase": "download_shared",
             "bytes": bytes,
@@ -379,7 +379,6 @@ impl Budget {
     /// Look at the downloads in flight. Returns when to do so again, if there are any.
     fn relieve(self: &Arc<Self>) -> Option<Duration> {
         let job = self.job.get()?;
-        let mut spare = Vec::new();
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
         if state.relief.flights.is_empty() {
@@ -390,12 +389,13 @@ impl Budget {
         let (now, left) = (Instant::now(), (job.left)().0);
         // If the service refuses requests, that also says how many more it may get.
         let (free, room) = (state.admits(now), state.relief.ahead.clone());
+        let mut spare = None;
         for share in state.relief.shares(now, round.as_secs_f64(), left, free) {
-            if !state.admits(now) {
+            if spare.is_none() && !state.admits(now) {
                 break;
             }
-            let slot = self.admit(state, now);
-            spare.extend(share.flying.give(&share, &room, slot));
+            let slot = spare.take().unwrap_or_else(|| self.admit(state, now));
+            spare = share.flying.give(&share, &room, slot);
         }
         drop(guard);
         spare.into_iter().for_each(Permit::unused);

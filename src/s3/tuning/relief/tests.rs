@@ -334,20 +334,24 @@ async fn a_failed_file_does_not_keep_others_from_giving_anything_away() {
     assert_eq!(copy.requests[0].given.len(), 1);
 }
 
-/// What comes ahead of its turn takes memory. Without room for that, another request can
-/// start all the same.
+/// What comes ahead of its turn takes memory, so only so much is given away for that. A
+/// request that crawls still gets help.
 #[tokio::test(start_paused = true)]
 async fn only_so_much_waits_in_memory() {
     let mut copy = Copy::new(32, 12 * 200 * MIB + 20 * 8 * MIB);
     for _ in 0..12 {
         copy.ask(200 * MIB, 40 * MIB).await;
     }
-    copy.with_idle(20).await;
+    copy.ask(8 * MIB, 8 * MIB).await;
+    copy.with_idle(19).await;
     copy.run(0.02).await;
-    let given: Vec<_> = copy.requests.iter().flat_map(|r| &r.given).collect();
-    assert_eq!(given.len(), 12);
-    let ahead = given.iter().filter(|piece| piece.ahead.is_some());
-    assert_eq!(ahead.count(), 8);
+    let given = |requests: &[Request]| -> Vec<bool> {
+        let given = requests.iter().flat_map(|request| &request.given);
+        given.map(|piece| piece.ahead.is_some()).collect()
+    };
+    assert_eq!(given(&copy.requests[..12]), [true; 8]);
+    assert_eq!(given(&copy.requests[12..]), [false]);
+    assert_eq!(copy.active(), 13 + 9);
 }
 
 /// The user may limit the requests for one object. Then another one replaces a request that
