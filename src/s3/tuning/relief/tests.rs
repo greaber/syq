@@ -163,6 +163,76 @@ async fn a_request_of_the_usual_speed_shares_what_is_left() {
     }
 }
 
+/// What is usual tells how fast a request will be that is not much larger. Another one only gets
+/// help once its own speed shows.
+#[tokio::test(start_paused = true)]
+async fn what_is_usual_says_nothing_about_a_larger_request() {
+    for (size, at_once) in [(16, true), (17, false)] {
+        let mut copy = Copy::new(16, (size + 15 * 8) * MIB);
+        copy.with_idle(15).await;
+        copy.ask(size * MIB, MIB).await;
+        copy.run(ANSWER.as_secs_f64() + 0.05).await;
+        assert_eq!(!copy.requests[0].given.is_empty(), at_once, "{size}");
+        copy.run(0.1).await;
+        assert!(!copy.requests[0].given.is_empty(), "{size}");
+    }
+}
+
+/// Others still get help meanwhile, also from new connections if all are slow.
+#[tokio::test(start_paused = true)]
+async fn a_larger_request_does_not_keep_help_from_others() {
+    let mut copy = Copy::new(8, (8 * 8 + 40) * MIB);
+    copy.with_idle(4).await;
+    for _ in 0..4 {
+        copy.ask(8 * MIB, MIB).await;
+    }
+    copy.run(0.3).await;
+    copy.ask(40 * MIB, MIB).await;
+    copy.run(ANSWER.as_secs_f64() + 0.05).await;
+    let given = copy.requests.iter().map(|r| !r.given.is_empty());
+    let given = Vec::from_iter(given);
+    assert_eq!(given.iter().filter(|given| **given).count(), 3);
+    assert!(!given[4]);
+}
+
+/// Small objects are there before their connections are up to speed, so what is usual says little
+/// about a large one that moves twice as much in each round trip. Nor does what it has moved so
+/// far say that it is slow, if others were fast before. Once it no longer gets faster, others
+/// help.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_still_gets_faster_needs_no_help() {
+    for small in [4, 0] {
+        let mut copy = Copy::new(16, 32 * MIB);
+        if small == 0 {
+            copy.left.fetch_add(4 * 8 * MIB, Relaxed);
+            copy.with_idle(4).await;
+        }
+        copy.ask(32 * MIB, 0).await;
+        for _ in 0..small {
+            copy.ask(125_000, 1_250_000).await;
+        }
+        copy.run(ANSWER.as_secs_f64()).await;
+        copy.requests[0].moves(10 * 1448);
+        for round in 0..9 {
+            for _ in 0..2 {
+                let more = copy.requests[0].bytes / 2;
+                copy.requests[0].moves(more);
+                copy.run(0.01).await;
+            }
+            if round == 4 {
+                for mut small in copy.requests.split_off(1) {
+                    assert_eq!(small.bytes, 125_000);
+                    small.permit.completed(125_000);
+                }
+            }
+            assert!(copy.requests[0].given.is_empty(), "{small} {round}");
+        }
+        copy.requests[0].speed = MIB;
+        copy.run(0.3).await;
+        assert!(!copy.requests[0].given.is_empty(), "{small}");
+    }
+}
+
 /// A service that refuses requests gets no more than it takes, either.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {

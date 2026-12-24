@@ -405,6 +405,12 @@ impl Tuning {
         let requests = requests.min(self.request_capacity());
         self.control.ahead.expect(requests);
     }
+    /// Open connections for so many requests that may be sent when the first ones are
+    /// answered.
+    pub fn may_expect(&self, requests: usize) {
+        let requests = requests.min(self.request_capacity());
+        self.control.ahead.may_expect(requests);
+    }
     /// Keep a slower start that the connections opened ahead already suggest.
     pub fn opens_fewer(&self, files: usize, size: u64) -> bool {
         let ahead = &self.control.ahead;

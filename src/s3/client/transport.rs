@@ -323,17 +323,26 @@ impl Service<http::Uri> for Connect {
         self.tcp.poll_ready(cx)
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let (ahead, kept) = (self.ahead.take(&uri), self.ahead.kept);
-        let started = ahead.is_some();
+        let (ahead, mut opening) = (self.ahead.clone(), self.ahead.take(&uri, 0));
+        let started = opening.is_some();
         let (tcp, https) = (self.tcp.clone(), self.https.clone());
         let connect = async move {
-            if let Some(ahead) = ahead {
-                // If it was lost, there is time left for another.
-                if let Ok(Some(mut stream)) = tokio::time::timeout(kept, ahead).await {
-                    if is_open(&mut stream) {
-                        return Ok(stream);
+            // The service may have refused or closed some of those that were opened ahead. Then
+            // another that it has accepted is better than a new one.
+            let any = async {
+                while let Some(one) = opening {
+                    if let Some(mut stream) = one.await {
+                        if is_open(&mut stream) {
+                            return Some(stream);
+                        }
                     }
+                    opening = ahead.take(&uri, ahead::THERE);
                 }
+                None
+            };
+            // If they are stuck, there is time left for another.
+            if let Ok(Some(stream)) = tokio::time::timeout(ahead.kept, any).await {
+                return Ok(stream);
             }
             connect_to(uri, tcp, https).await
         };

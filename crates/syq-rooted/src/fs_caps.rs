@@ -1162,17 +1162,48 @@ fn mount_has_option(file: &File, key: FileSystemKey, option: &[u8]) -> bool {
         })
 }
 
-/// Whether another filesystem is mounted somewhere beneath `directory`, as
-/// far as can be seen.
+/// Whether changes to all directories beneath each of these wait for each other
+/// (`TypeFacts::one_tree`), with no other filesystem mounted there.
 #[cfg(target_os = "linux")]
-pub(crate) fn has_mounts_beneath(directory: &File) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::fs::read_link(crate::sys::proc_fd_path(directory));
-    path.and_then(|path| {
-        let mounts = std::fs::read("/proc/self/mountinfo")?;
-        Ok(any_mounted_beneath(&mounts, path.as_os_str().as_bytes()))
+pub fn in_one_tree<'a>(mut directories: impl Iterator<Item = &'a File>) -> bool {
+    let mounts = mounts_here();
+    // To ask what a directory on a network mount is on takes a request.
+    has_one_tree(&mounts)
+        && directories.all(|directory| {
+            file_system_of(directory).is_ok_and(|it| it.facts().one_tree)
+                && !has_mounts_beneath(directory, &mounts)
+        })
+}
+
+/// Whether any of these `mounts` (`mounts_here`) has `TypeFacts::one_tree`.
+#[cfg(target_os = "linux")]
+fn has_one_tree(mounts: &[u8]) -> bool {
+    mounts.split(|byte| *byte == b'\n').any(|line| {
+        let mut fields = line.split(|byte| *byte == b' ');
+        let kind = fields.find(|field| field == b"-").and(fields.next());
+        let is_kind = |facts: &TypeFacts| kind == Some(facts.kind.as_bytes());
+        KNOWN_TYPES.iter().any(|it| it.one_tree && is_kind(it))
     })
-    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn in_one_tree<'a>(_: impl Iterator<Item = &'a File>) -> bool {
+    false
+}
+
+/// What `/proc/self/mountinfo` says, or nothing if it cannot be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn mounts_here() -> Vec<u8> {
+    std::fs::read("/proc/self/mountinfo").unwrap_or_default()
+}
+
+/// Whether another filesystem is mounted somewhere beneath `directory`, as
+/// far as `mounts` (`mounts_here`) show.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_mounts_beneath(directory: &File, mounts: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::fs::read_link(crate::sys::proc_fd_path(directory))
+        .is_ok_and(|path| any_mounted_beneath(mounts, path.as_os_str().as_bytes()))
 }
 
 #[cfg(target_os = "linux")]
@@ -1653,6 +1684,17 @@ mod tests {
             let found = any_mounted_beneath(mounts, directory.as_bytes());
             assert_eq!(found, beneath, "{directory}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_table_shows_whether_there_is_any_btrfs() {
+        let btrfs = "22 1 0:20 / / rw shared:1 master:2 - btrfs /dev/sda2 rw\n";
+        let others = "30 22 0:21 / /btrfs rw - nfs4 btrfs:/ rw\n\
+            31 22 0:22 / /srv rw - ext4 /dev/btrfs rw\n";
+        assert!(has_one_tree(format!("{others}{btrfs}").as_bytes()));
+        assert!(!has_one_tree(others.as_bytes()));
+        assert!(!has_one_tree(b""));
     }
 
     #[test]

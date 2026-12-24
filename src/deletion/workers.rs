@@ -276,7 +276,11 @@ pub(crate) struct Executor<T: Work> {
 
 impl<T: Work> Executor<T> {
     pub(crate) fn new(concurrency: Concurrency, dry_run: bool) -> Self {
-        let (sender, receiver) = mpsc::sync_channel(concurrency.initial.saturating_mul(4).max(1));
+        // If few workers start, there is still room for the tasks of as many as
+        // usual. With fewer pending, `backlogged` would keep more from coming.
+        let usual = super::FILESYSTEM_START.min(concurrency.maximum);
+        let queued = concurrency.initial.max(usual).saturating_mul(4).max(1);
+        let (sender, receiver) = mpsc::sync_channel(queued);
         let (events, outcomes) = mpsc::channel();
         Self {
             pool: Arc::new(Pool {
@@ -522,6 +526,26 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("tasks waited for a thread that was not started");
         assert_eq!(started, [1, 3, 3, 8]);
+    }
+
+    #[test]
+    fn the_queue_can_show_a_backlog_for_any_number_of_workers() {
+        for (initial, maximum) in [(3, 256), (32, 256), (3, 8), (1, 1)] {
+            let concurrency = Concurrency {
+                initial,
+                maximum,
+                automatic: true,
+            };
+            let executor = Executor::<Entries>::new(concurrency, false);
+            let pool = &executor.pool;
+            while pool.submit(Entries(1)).is_ok() {}
+            let queued = *pool.pending.lock().unwrap();
+            for limit in 1..=maximum {
+                pool.set_limit(limit);
+                // Each worker is at another task.
+                assert!(!pool.too_few(queued + limit), "{limit} of {maximum}");
+            }
+        }
     }
 
     /// Reports this many entries as one outcome.
