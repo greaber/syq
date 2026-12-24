@@ -4321,6 +4321,10 @@ impl FsOps {
             Request::PutSmallBatch(puts) => Some(self.put_small_batch(puts)),
             _ => None,
         };
+        let ahead = match req {
+            Request::PrepareDestination { ahead, .. } => ahead.take(),
+            _ => None,
+        };
         let r: Result<Response> = match &req {
             Request::DescriptorCopy(operation) => {
                 if !self.source_roots.is_empty() || self.destination_root.is_some() {
@@ -4521,6 +4525,7 @@ impl FsOps {
                 require_search,
                 create,
                 names,
+                ahead: _,
             } => (|| {
                 #[cfg(debug_assertions)]
                 record_test_event("SYQ_TEST_DESTINATION_LOOKUPS", format_args!("lookup 1"))?;
@@ -4533,6 +4538,10 @@ impl FsOps {
                 )?;
                 if let (Some(names), Some(selected)) = (names, &mut prepared.selected) {
                     selected.found = self.look_up_in_root(names, selected);
+                    if let Some(ahead) = ahead {
+                        let root = prepared.entry.as_ref();
+                        selected.ahead = self.do_ahead(names, ahead, root, selected);
+                    }
                 }
                 Ok(Response::DestinationPrepared(Box::new(prepared)))
             })(),

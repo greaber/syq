@@ -22,7 +22,7 @@ use crate::scan::Peeked;
 
 /// The most entries, which are one batch of the scan, and bytes of destination
 /// paths that are looked up together.
-const ENTRIES: usize = 2048;
+pub(super) const ENTRIES: usize = 2048;
 const PATH_BYTES: usize = 64 << 10;
 
 /// The most that these paths take on the way. Together with the requests
@@ -60,6 +60,8 @@ pub(super) struct Telling<'a> {
     /// what each source is like, if there is room.
     pub hash_block: Option<u64>,
     pub keeps_newer: bool,
+    /// What may go along with the names.
+    pub ahead: Option<ahead::Offer<'a>>,
 }
 
 /// Start the scan of `source` for the planner to take later. If all that it
@@ -72,7 +74,7 @@ pub(super) fn scan_ahead(
     source: ScanRoot,
     ignore: &[String],
     telling: &Telling<'_>,
-) -> Option<PlannedNames> {
+) -> Option<(PlannedNames, Option<ahead::Chosen>)> {
     // Should this fail, the scan that is not started here reports it.
     src.scan_in_advance(source, ignore).ok()?;
     let most = ENTRIES.min(crate::scan::batch_entries());
@@ -88,6 +90,7 @@ pub(super) fn scan_ahead(
         return None;
     };
     let mut names = PlannedNames::default();
+    let (mut directories, mut others) = (Vec::new(), Vec::new());
     let mut room = PATH_BYTES;
     for entry in entries {
         // Nothing is said about what the copy leaves out.
@@ -102,28 +105,36 @@ pub(super) fn scan_ahead(
         let target = join(telling.base, &entry.path);
         room = room.checked_sub(target.len())?;
         list.push(target);
-        if entry.kind != Kind::Dir {
+        if entry.kind == Kind::Dir {
+            directories.push(entry);
+        } else {
             let stamp = (entry.size, entry.mtime, entry.mtime_nsec);
             let file = entry.kind == Kind::File;
             names.files.push(file.then_some(stamp));
+            others.push(entry);
         }
     }
-    let stamps = telling
-        .hash_block
-        .map_or(0, |_| names.files.len() * STAMP_BYTES);
+    let stamps = if telling.hash_block.is_some() || telling.ahead.is_some() {
+        names.files.len() * STAMP_BYTES
+    } else {
+        0
+    };
     let room = SENT_BYTES.checked_sub(sent_bytes(&names, telling.compress, stamps))?;
+    let room = room.checked_sub(stamps);
     names.hashing = telling
         .hash_block
-        .filter(|_| stamps <= room)
+        .filter(|_| room.is_some())
         .map(|block| HashingAhead {
             block,
             keeps_newer: telling.keeps_newer,
             most: time_for_hashing(dst.timed_round_trip()),
         });
-    if names.hashing.is_none() {
+    let chosen = telling.ahead.as_ref().zip(room);
+    let chosen = chosen.map(|(offer, room)| offer.choose(&directories, &others, room));
+    if names.hashing.is_none() && chosen.is_none() {
         names.files = Vec::new();
     }
-    Some(names)
+    Some((names, chosen))
 }
 
 fn time_for_hashing(round_trip: Option<std::time::Duration>) -> std::time::Duration {

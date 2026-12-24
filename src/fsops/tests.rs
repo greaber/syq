@@ -12164,6 +12164,144 @@ fn no_destination_is_anchored_after_its_directory_could_not_be_created() {
     assert!(ops.destination_root.is_none());
 }
 
+/// Contents that come along are written only where a sender that knows what is
+/// there would replace the file, and directories get their final time only if
+/// there is nothing else to do.
+#[test]
+fn contents_sent_ahead_only_replace_files_that_differ() {
+    const OLD: i64 = 1_600_000_000;
+    const NEW: i64 = 1_700_000_000;
+    let hashing = HashingAhead {
+        block: MIN_HASH_BLOCK_BYTES,
+        keeps_newer: false,
+        most: std::time::Duration::from_secs(60),
+    };
+    // What is there, what comes, and what that writes: by name, contents and time.
+    type Files<'a> = &'a [(&'a str, &'a str, i64)];
+    let run = |there: Files, all: Files, sent: &[usize], change: &dyn Fn(&Path)| {
+        let tree = crate::test_support::tempdir().unwrap();
+        let root = tree.path().join("root");
+        let bytes = |path: &Path| path.as_os_str().as_bytes().to_vec();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        for (name, contents, time) in there {
+            fs::write(root.join(name), contents).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(*time as u64);
+            File::options()
+                .write(true)
+                .open(root.join(name))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        change(&root);
+        let mut ops = FsOps::new();
+        let meta = |time| Meta {
+            mode: 0o600,
+            mtime: time,
+            ..Default::default()
+        };
+        let response = ops.handle(&Request::PrepareDestination {
+            root: bytes(&root),
+            within: DestinationDirectory::Root,
+            symlink_policy: OperatorSymlinkPolicy::Refuse,
+            require_search: true,
+            create: None,
+            names: Some(PlannedNames {
+                directories: vec![bytes(&root), bytes(&root.join("sub"))],
+                others: all
+                    .iter()
+                    .map(|(name, ..)| bytes(&root.join(name)))
+                    .collect(),
+                files: all
+                    .iter()
+                    .map(|(_, contents, time)| Some((contents.len() as u64, *time, 0)))
+                    .collect(),
+                hashing: Some(hashing),
+                ..Default::default()
+            }),
+            ahead: Some(SentAhead {
+                copy_id: [7; 16],
+                flags: flags::TIMES | flags::MODE,
+                precise_mtime: true,
+                files: sent
+                    .iter()
+                    .map(|&index| FileAhead {
+                        index: index as u32,
+                        data: all[index].1.as_bytes().to_vec(),
+                        hash: content_digest(all[index].1.as_bytes()),
+                        meta: meta(all[index].2),
+                    })
+                    .collect(),
+                directories: vec![DirectoryAhead {
+                    index: 1,
+                    meta: meta(OLD),
+                    flags: flags::TIMES,
+                    created: false,
+                }],
+            }),
+        });
+        let Response::DestinationPrepared(prepared) = response else {
+            panic!("{response:?}");
+        };
+        let selected = prepared.selected.unwrap();
+        // The sender plans with what was there before.
+        let done = selected.ahead.unwrap_or_default();
+        let found = selected.found.and_then(|found| found.others);
+        for (index, _) in &done.files {
+            let there = there.iter().find(|it| it.0 == all[*index as usize].0);
+            let found = found.as_ref().unwrap()[*index as usize].as_ref();
+            assert_eq!(found.map(|found| found.mtime), there.map(|it| it.2));
+            let (name, contents, time) = all[*index as usize];
+            assert_eq!(fs::read(root.join(name)).unwrap(), contents.as_bytes());
+            assert_eq!(fs::metadata(root.join(name)).unwrap().mtime(), time);
+        }
+        let time = fs::metadata(root.join("sub")).unwrap().mtime();
+        assert_eq!(done.directories.is_some(), time == OLD);
+        let mut files: Vec<_> = done.files.iter().map(|(index, _)| *index).collect();
+        files.sort_unstable();
+        (files, done.directories.is_some())
+    };
+    let nothing: &dyn Fn(&Path) = &|_| ();
+    let all: Files = &[("a", "new", NEW), ("sub/b", "b", OLD)];
+    // Missing, longer, and of the same size.
+    let current = ("sub/b", "b", OLD);
+    assert_eq!(run(&[current], all, &[0], nothing), (vec![0], true));
+    let longer = ("a", "older", OLD);
+    assert_eq!(run(&[longer, current], all, &[0], nothing), (vec![0], true));
+    let other = ("a", "old", OLD);
+    assert_eq!(run(&[other, current], all, &[0], nothing), (vec![0], true));
+    // Something is left to do.
+    assert_eq!(run(&[other], all, &[0], nothing), (vec![0], false));
+    assert_eq!(run(&[other], all, &[0, 1], nothing), (vec![0, 1], true));
+    // As its source already, or only in its contents.
+    let same = ("a", "new", NEW);
+    assert_eq!(run(&[same, current], all, &[0], nothing), (vec![], true));
+    let touched = ("a", "new", OLD);
+    assert_eq!(
+        run(&[touched, current], all, &[0], nothing),
+        (vec![], false)
+    );
+    // It may be better to compare the blocks of a large one that is there.
+    let large = "x".repeat(MIN_HASH_BLOCK_BYTES as usize + 1);
+    let large: Files = &[("a", &large, NEW), current];
+    assert_eq!(
+        run(&[other, current], large, &[0], nothing),
+        (vec![], false)
+    );
+    assert_eq!(run(&[current], large, &[0], nothing), (vec![0], true));
+    // The sender has to look at anything else that is in the way of any file,
+    // and to make directories.
+    let link: &dyn Fn(&Path) = &|root| std::os::unix::fs::symlink("sub/b", root.join("a")).unwrap();
+    assert_eq!(run(&[current], all, &[0, 1], link), (vec![], false));
+    let directory: &dyn Fn(&Path) = &|root| fs::create_dir(root.join("a")).unwrap();
+    assert_eq!(run(&[], all, &[1], directory), (vec![], false));
+    let gone: &dyn Fn(&Path) = &|root| {
+        fs::remove_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub"), "").unwrap();
+    };
+    assert_eq!(run(&[other], &all[..1], &[0], gone), (vec![], false));
+}
+
 /// What the copy will ask about first is looked up in the directory that was
 /// just prepared, as `PlanBatch` would in a request of its own.
 #[test]
@@ -12183,6 +12321,7 @@ fn a_prepared_destination_tells_what_is_at_the_names_it_is_given() {
             symlink_policy: OperatorSymlinkPolicy::Refuse,
             require_search: true,
             create: None,
+            ahead: None,
             names: Some(PlannedNames {
                 directories: named(directories),
                 others: named(others),
@@ -12281,6 +12420,7 @@ fn a_prepared_destination_hashes_the_small_files_that_differ() {
             require_search: true,
             create: None,
             names: Some(names.clone()),
+            ahead: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
@@ -12366,6 +12506,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             require_search: true,
             create: None,
             names: None,
+            ahead: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");
@@ -12396,6 +12537,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
             require_search: true,
             create: None,
             names: None,
+            ahead: None,
         });
         assert!(
             matches!(&again, Response::EndpointError(error)
@@ -12475,6 +12617,7 @@ fn a_destination_is_prepared_with_its_lookup_only_when_that_settles_it() {
         require_search: true,
         create: None,
         names: None,
+        ahead: None,
     });
     assert!(
         matches!(&prepared, Response::DestinationPrepared(prepared) if prepared.selected.is_none()),
@@ -12537,6 +12680,7 @@ fn a_missing_destination_is_created_while_it_is_prepared() {
                 require_absent,
             }),
             names: None,
+            ahead: None,
         });
         let Response::DestinationPrepared(prepared) = response else {
             panic!("{response:?}");

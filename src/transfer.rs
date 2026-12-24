@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::sync::Mutex;
 
+mod ahead;
 mod comparing;
 mod diagnostics;
 mod digests;
@@ -704,6 +705,7 @@ pub struct Opts {
     source_base: Option<PathBytes>,
     source_host: Option<String>,
     hashed_ahead: foreseen::HashedAhead,
+    done_ahead: ahead::Done,
     pub expressions: crate::expression::Policy,
     pub hash_policy: crate::hashing::HashPolicy,
     /// What came with the listing of a small source (`early_contents`).
@@ -3903,6 +3905,7 @@ fn run_transfer(
     };
     let mut opts = Opts {
         hashed_ahead: Default::default(),
+        done_ahead: Default::default(),
         source_base: args
             .native
             .source_root
@@ -4144,6 +4147,18 @@ fn run_transfer(
         && (opts.recursive || !srcs[0].copies_contents())
         && !opts.hardlinks
         && args.transfer.tuning_options.is_none();
+    // The same goes the other way for a directory, along with the request that
+    // prepares the destination (`ahead`).
+    let uploads_whole = opts.dst_remote
+        && !opts.src_remote
+        && !opts.restricted_receiver
+        && srcs.len() == 1
+        && opts.recursive
+        && !opts.dry_run
+        && !opts.existing
+        && opts.takes_whole_sources()
+        && args.files_from.is_none()
+        && args.mapping.input.is_none();
     // Tells which files have changed since this copy was made before.
     let mut last_listing = None;
     let (mut src_ctl, early_sources, mut dst_ctl, local_capacity) = {
@@ -4198,16 +4213,23 @@ fn run_transfer(
         destination_setup.exclude(
             real_remote_spec(&dst_ep).and_then(|spec| spec.diagnostics().helper_installation),
         );
-        // The cache can be on a network filesystem.
-        if let (true, Endpoint::Remote(server)) = (contents_ahead, &src_ep) {
-            // A new destination is copied to once.
-            if args.native.target_existence != Existence::New
-                && replaces_by_size_and_time(&args, &opts)
-            {
-                let source = (opts.source_base.as_deref(), &srcs[0]);
-                let exact = args.native.placement == Placement::As;
-                last_listing = last_listing::LastListing::look_up(server, source, dst, exact);
-            }
+        // The cache can be on a network filesystem. A new destination is copied
+        // to once.
+        if (contents_ahead || uploads_whole)
+            && args.native.target_existence != Existence::New
+            && replaces_by_size_and_time(&args, &opts)
+        {
+            let base = opts.source_base.as_deref();
+            let exact = args.native.placement == Placement::As;
+            last_listing = match (contents_ahead, &src_ep, &dst_ep) {
+                (true, Endpoint::Remote(server), _) => {
+                    last_listing::LastListing::of_download(server, (base, &srcs[0]), dst, exact)
+                }
+                (false, _, Endpoint::Remote(server)) => {
+                    last_listing::LastListing::of_upload(server, (base, &srcs[0]), dst)
+                }
+                _ => None,
+            };
         }
         let src_ctl = t
             .join()
@@ -4894,7 +4916,7 @@ fn run_transfer(
         && args.transfer.bwlimit_bytes == 0;
     let scan_at_once =
         source_goes_ahead && single_scan && !helpers_hold_the_only_tcp_port(tcp_ports);
-    let last_listing = last_listing.filter(|_| scan_at_once);
+    let last_listing = last_listing.filter(|_| scan_at_once || uploads_whole);
     let (registered_sources, small_entries) = match early_sources {
         Some(SmallCopySources { roots, entries, .. }) => (roots, entries),
         None => {
@@ -5233,7 +5255,10 @@ fn run_transfer(
     // One source directory that is copied entirely. The paths are a guess
     // where the destination's type decides them. The receiver is told no names
     // for a copy that will not take place, or that leaves some of them out.
-    let foreseen_names = |src_ctl: &mut dyn Conn, dst_ctl: &mut dyn Conn| {
+    let foreseen_names = |src_ctl: &mut dyn Conn,
+                          dst_ctl: &mut dyn Conn,
+                          sends_ahead: bool,
+                          last: Option<last_listing::Time>| {
         let ([source], [root]) = (srcs, source_roots.get()?.as_slice()) else {
             return None;
         };
@@ -5269,7 +5294,31 @@ fn run_transfer(
         });
         // What a worker compares by blocks before it replaces it.
         let hashes_differing = opts.reuses_blocks() && replaces_by_size_and_time(&args, &opts);
-        let mut names = foreseen::scan_ahead(
+        // Whatever else the copy does with a file that is there already is for
+        // the planner to decide.
+        let sends_ahead = sends_ahead
+            && replaces_by_size_and_time(&args, &opts)
+            && !opts.update
+            && !opts.hardlinks
+            && !opts.sparse
+            && !opts.moving
+            && opts.source_removals.is_none()
+            && !opts.snapshots.enabled()
+            && args.transfer.tuning_options.is_none()
+            && args.transfer.bwlimit_bytes == 0
+            && !progress.observations.enabled.load(Relaxed)
+            && !may_be_network(root.filesystem.as_ref());
+        // Its absence is to stop the copy before it changes anything.
+        #[cfg(debug_assertions)]
+        let sends_ahead = sends_ahead && std::env::var_os("SYQ_TEST_REQUIRE_TCP").is_none();
+        let offer = sends_ahead.then(|| ahead::Offer {
+            opts: &opts,
+            since: last,
+            bytes: control_copy_bytes(false, use_tcp, true),
+            prunes: opts.delete,
+            private_root: new_root_is_private,
+        });
+        let (mut names, chosen) = foreseen::scan_ahead(
             src_ctl,
             dst_ctl,
             (source.path.clone(), Some(root.selection.clone())),
@@ -5281,8 +5330,10 @@ fn run_transfer(
                 compress: args.compress,
                 hash_block: hashes_differing.then(|| small_compare::patch_block(&opts)),
                 keeps_newer: opts.update,
+                ahead: offer,
             },
         )?;
+        let ahead = chosen.and_then(|chosen| chosen.read(src_ctl, &root.selection, &opts));
         names.strict_metadata = looks_up_strictly(&opts);
         names.preview = opts.dry_run;
         #[cfg(debug_assertions)]
@@ -5290,7 +5341,7 @@ fn run_transfer(
             "SYQ_TEST_FORESEEN_LOOKUPS",
             format_args!("told {}", names.directories.len() + names.others.len()),
         );
-        Some(names)
+        Some((names, ahead))
     };
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
@@ -5332,7 +5383,11 @@ fn run_transfer(
                 },
             };
             hold_after_target_precondition_for_test(&args)?;
-            let names = foreseen_names(&mut *src_ctl, &mut *dst_ctl);
+            let last = last_listing.as_ref().and_then(|last| last.latest_change());
+            let (names, ahead) =
+                foreseen_names(&mut *src_ctl, &mut *dst_ctl, creates, last).unzip();
+            let ahead = ahead.flatten();
+            let directories = ahead.as_ref().map(|ahead| ahead.directories.clone());
             prepare_destination(
                 &mut *dst_ctl,
                 &operator_dst_root,
@@ -5343,9 +5398,19 @@ fn run_transfer(
                     mode: new_directory_mode,
                     require_absent: root_create_condition == TargetCondition::Absent,
                 }),
-                names.clone(),
+                (names.clone(), ahead),
             )
             .map(|mut prepared| {
+                let done = prepared.selected.as_mut().and_then(|selected| {
+                    let created = matches!(selected.created, Some(Ok(_)));
+                    Some((created, selected.ahead.take()?))
+                });
+                if let (Some(names), Some(directories), Some((created, done)), Some(sent)) =
+                    (&names, directories, done, dst_ctl.requests_sent())
+                {
+                    opts.done_ahead
+                        .keep(names, directories, created, done, sent);
+                }
                 let found = prepared.selected.as_mut().and_then(|s| s.found.take());
                 if let (Some(names), Some(mut found)) = (names, found) {
                     let hashes = std::mem::take(&mut found.hashes);
@@ -6982,7 +7047,11 @@ fn run_transfer(
         unselected_dirs: Default::default(),
         directory_expression_sources: Default::default(),
         source_partials: 0,
-        latest_change: last_listing::LatestChange::new(),
+        latest_change: last_listing::LatestChange::new(if opts.src_remote {
+            crate::scan::FIRST_BATCH
+        } else {
+            foreseen::ENTRIES
+        }),
         collision: false,
         deferred: Vec::new(),
         scan_warned: false,
@@ -8660,7 +8729,7 @@ fn prepare_destination(
     symlink_policy: OperatorSymlinkPolicy,
     require_search: bool,
     create: Option<NewDestinationDirectory>,
-    names: Option<PlannedNames>,
+    (names, ahead): (Option<PlannedNames>, Option<SentAhead>),
 ) -> Result<PreparedDestination> {
     match ok(
         conn.call(Request::PrepareDestination {
@@ -8670,6 +8739,7 @@ fn prepare_destination(
             require_search,
             create,
             names,
+            ahead,
         })?,
         "inspect placement target",
     )? {
