@@ -3748,7 +3748,6 @@ impl RemoteSpec {
         classify_ssh_failure: bool,
         setups: Option<&std::sync::Arc<WorkerSetups>>,
     ) -> Result<RemoteConn> {
-        let mut delay = std::time::Duration::from_millis(200);
         let mut last = None;
         // Initial control failures should surface after one SSH invocation.
         // Backoff serves concurrent worker admission (sshd MaxStartups), not
@@ -3757,11 +3756,12 @@ impl RemoteSpec {
         // may allow it one session: that of the command before can still be
         // ending, as no command waits for that.
         let approved = (self.ssh_multiplexer.as_ref()).filter(|mux| mux.existing_only);
-        let attempts = match (limited, approved) {
-            (true, _) => 6,
-            (false, Some(_)) => 5,
-            (false, None) => 1,
+        let (attempts, delay) = match (limited, approved) {
+            (true, _) => (6, 200),
+            (false, Some(_)) => (7, 50),
+            (false, None) => (1, 0),
         };
+        let mut delay = std::time::Duration::from_millis(delay);
         let refused = |error: &anyhow::Error| {
             let live = |mux: &std::sync::Arc<SshMultiplexer>| {
                 crate::persistence::socket_is_ready(&mux.path).unwrap_or(false)
@@ -3833,6 +3833,12 @@ impl RemoteSpec {
                         None => std::thread::sleep(delay),
                     }
                     delay *= 2;
+                    if approved.is_some() && compress && matches!(role, ConnectionRole::Control) {
+                        // The pool may have got that session meanwhile.
+                        if let Some(conn) = self.take_pooled_control(compress) {
+                            return Ok(conn);
+                        }
+                    }
                 }
             }
         }

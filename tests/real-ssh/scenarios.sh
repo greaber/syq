@@ -3080,7 +3080,7 @@ assert_same_tree source /tmp/syq-real-ssh/inplace-small \
 # Final checks after every selected case.
 # One that waits for the next command ends five seconds after the last.
 for host in source destination; do
-    if ! ssh "$host" 'for _ in $(seq 60); do pgrep -x syq >/dev/null || exit 0; sleep 0.25; done; exit 1'; then
+    if ! ssh "$host" 'for _ in $(seq 40); do pgrep -x syq >/dev/null || exit 0; sleep 0.25; done; exit 1'; then
         echo "a syq process survived the attached test suite at the $host" >&2
         exit 1
     fi
