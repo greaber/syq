@@ -1298,7 +1298,8 @@ pub(crate) async fn execute(
         if workers.upload {
             fd::await_commit(commit.take()).await?;
         }
-        let mut finish = move || prepared.entry.finish(size);
+        let is_cancelled = cancelled.clone();
+        let mut finish = move || prepared.entry.finish(size, &is_cancelled);
         if session.endpoint.is_remote() {
             tokio::task::spawn_blocking(finish).await??;
         } else {
