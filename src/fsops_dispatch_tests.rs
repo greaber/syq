@@ -264,6 +264,7 @@ fn a_sidecar_with_a_short_name_serves_every_worker() {
         scanned: crate::proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     });

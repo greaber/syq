@@ -4829,6 +4829,7 @@ fn signed_filters_bind_scans_mutations_and_prune_protection() {
         scanned: crate::proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     };
@@ -4908,6 +4909,7 @@ fn mixed_filter_mappings_keep_an_explicit_named_source_root() {
         scanned: crate::proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     };
@@ -4950,6 +4952,7 @@ fn signed_in_place_policies_admit_in_place_and_staged_file_mutations() {
             scanned: crate::proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         };
@@ -5328,6 +5331,7 @@ fn prepare_request(path: &Path) -> Request {
         scanned: crate::proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     }
@@ -8074,6 +8078,7 @@ fn unfinished_in_place_files_are_reported_failed() {
             scanned: crate::proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         };
@@ -8159,6 +8164,7 @@ fn refused_preparations_leave_nothing_behind() {
             scanned: crate::proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         };
@@ -8207,6 +8213,7 @@ fn a_refused_write_to_an_unfinished_file_lists_it_once() {
         scanned: crate::proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     };
@@ -8296,6 +8303,7 @@ fn in_place_final_step_honors_the_fingerprint_the_receiver_takes_after_the_write
             scanned: crate::proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         });
@@ -9339,6 +9347,7 @@ fn preparation_and_seeding_are_charged_against_the_byte_ceiling() {
         scanned: crate::proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     };
@@ -11307,6 +11316,7 @@ fn data_corrupted_in_transit_is_listed_as_an_integrity_failure() {
         scanned: crate::proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     };
@@ -11965,6 +11975,7 @@ fn parity_modes(preserve: bool, inplace: bool) -> [Vec<(String, u32)>; 2] {
                 scanned: crate::proto::ScannedDestination::Unknown,
                 attempt: 0,
                 create_if_missing: true,
+                holes: false,
                 group: None,
                 update: None,
             });
@@ -12116,6 +12127,7 @@ fn only_an_ordinary_receiver_takes_a_senders_word_for_what_a_file_replaces() {
                 scanned,
                 attempt: 0,
                 create_if_missing: true,
+                holes: false,
                 group: None,
                 update: None,
             });
@@ -12228,6 +12240,7 @@ fn both_receivers_write_only_files_they_created() {
             scanned: proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         });
@@ -12349,6 +12362,7 @@ fn both_receivers_update_in_place_only_files_they_vouch_for() {
             scanned: proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: update.then(|| {
                 Box::new(proto::InPlaceUpdate {
@@ -12846,6 +12860,7 @@ fn in_place_updates_need_a_grant_for_them() {
         scanned: proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: Some(Box::new(proto::InPlaceUpdate {
             meta: plain_meta(),
@@ -12981,6 +12996,7 @@ fn in_place_work_needs_a_grant_that_replaces_and_creates() {
         scanned: proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: None,
     };
@@ -13028,6 +13044,7 @@ fn both_receivers_restore_set_id_bits_after_writing_in_place() {
             scanned: proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         });
@@ -13112,6 +13129,7 @@ fn both_receivers_limit_a_new_in_place_file_by_a_narrower_default_acl() {
             scanned,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         });
@@ -13624,6 +13642,7 @@ fn a_new_file_under_an_in_place_grant_is_staged_and_published_without_replacing(
         group: None,
         attempt,
         create_if_missing: true,
+        holes: false,
         update: None,
     };
     let write = |inplace, attempt| {
@@ -13721,6 +13740,7 @@ fn a_refused_in_place_preparation_keeps_a_new_file_staged() {
         group: None,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         update: None,
     };
     let response = run(prepare(false)).unwrap();
@@ -13801,6 +13821,7 @@ fn a_new_file_inside_an_in_place_grant_is_staged_and_replaces_nothing() {
                 group: None,
                 attempt: 0,
                 create_if_missing: true,
+                holes: false,
                 update: None,
             },
             Request::WriteRange {
@@ -13901,6 +13922,7 @@ fn an_in_place_as_new_root_that_exists_is_refused_and_unchanged() {
         group: None,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         update: None,
     };
     assert!(run(prepare(true)).is_err());
@@ -16403,6 +16425,7 @@ fn a_sender_gets_no_hash_of_part_of_a_unit() {
         scanned: proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: Some(Box::new(proto::InPlaceUpdate {
             meta: plain_meta(),
@@ -16933,6 +16956,7 @@ fn an_in_place_update_clears_nothing_of_a_file_that_has_another_name() {
                     scanned: proto::ScannedDestination::Unknown,
                     attempt: 0,
                     create_if_missing: true,
+                    holes: false,
                     group: None,
                     update: Some(Box::new(proto::InPlaceUpdate {
                         meta: plain_meta(),
@@ -17097,6 +17121,7 @@ fn an_older_in_place_update_leaves_a_newer_one_its_length() {
         scanned: proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: Some(Box::new(proto::InPlaceUpdate {
             meta: plain_meta(),
@@ -17168,6 +17193,7 @@ fn an_unfinished_file_is_not_updated_in_place_by_its_name() {
         scanned: proto::ScannedDestination::Unknown,
         attempt: 0,
         create_if_missing: true,
+        holes: false,
         group: None,
         update: Some(Box::new(proto::InPlaceUpdate {
             meta: plain_meta(),
@@ -17322,6 +17348,7 @@ fn a_write_sent_again_takes_nothing_back() {
                         scanned: proto::ScannedDestination::Unknown,
                         attempt: 0,
                         create_if_missing: true,
+                        holes: false,
                         group: None,
                         update: Some(Box::new(proto::InPlaceUpdate {
                             meta: plain_meta(),

@@ -1150,6 +1150,8 @@ struct PrepareOptions<'a> {
     mode: u32,
     attempt: u32,
     create_if_missing: bool,
+    /// The copy keeps holes (`Request::Prepare`).
+    holes: bool,
     /// The group publication gives an in-place file, when it sets one.
     group: Option<u32>,
     /// `--in-place=update` (`Request::Prepare`).

@@ -1006,9 +1006,20 @@ impl FsOps {
         }
     }
 
-    pub(super) fn preallocate_new_partial(&mut self, file: &File, size: u64) -> Result<()> {
-        if self.sparse {
-            return crate::sparse::set_len(file, size).context("set sparse partial length");
+    /// `holes` as in `Request::Prepare`.
+    pub(super) fn preallocate_new_partial(
+        &mut self,
+        file: &File,
+        size: u64,
+        holes: bool,
+    ) -> Result<()> {
+        if self.sparse || holes {
+            crate::sparse::set_len(file, size).context("set sparse partial length")?;
+            // Where there are no holes, room is reserved for all of the file as ever.
+            if self.sparse || crate::sparse::make_hole(file, 0, size.min(1 << 20)).unwrap_or(false)
+            {
+                return Ok(());
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -1032,6 +1043,7 @@ impl FsOps {
             mode,
             attempt,
             create_if_missing,
+            holes,
             group,
             update,
         } = options;
@@ -1106,7 +1118,7 @@ impl FsOps {
                 Some(InplaceOutput::Updated(file)) => file,
                 Some(InplaceOutput::Created { file, stage }) => {
                     if stage.is_some() {
-                        self.preallocate_new_partial(&file, size)?;
+                        self.preallocate_new_partial(&file, size, holes)?;
                     } else {
                         self.set_copy_length(&file, size).with_context(|| {
                             format!("resize confined file {}", target.label.display())
@@ -1200,7 +1212,7 @@ impl FsOps {
                 }
             }
         } else {
-            self.preallocate_new_partial(&file, size)?;
+            self.preallocate_new_partial(&file, size, holes)?;
         }
         #[cfg(debug_assertions)]
         test_race_barrier(
@@ -1700,7 +1712,7 @@ impl FsOps {
                     {
                         // Keep the existing dense-file allocation policy. Do
                         // not materialize sparse donor holes or cloned extents.
-                        self.preallocate_new_partial(&output, len)?;
+                        self.preallocate_new_partial(&output, len, false)?;
                     }
                 } else {
                     let donor = input.metadata()?;
@@ -1716,7 +1728,7 @@ impl FsOps {
                             // Preserve sparse extents and successful clones. Dense
                             // donors still reserve capacity before copying begins.
                             if donor.blocks().saturating_mul(512) >= donor.len() {
-                                self.preallocate_new_partial(&output, len)?;
+                                self.preallocate_new_partial(&output, len, false)?;
                             }
                             Ok(())
                         },
@@ -1794,11 +1806,7 @@ impl FsOps {
             _ => false,
         };
         if basis_size.unwrap_or(0) == 0 && !cloned {
-            if holes {
-                crate::sparse::set_len(&output, len)?;
-            } else {
-                self.preallocate_new_partial(&output, len)?;
-            }
+            self.preallocate_new_partial(&output, len, holes)?;
         }
         // A cached donor can disappear or become unsuitable before opening.
         // Freshly allocated zeros are not old copy data worth scanning.
@@ -4771,6 +4779,7 @@ impl FsOps {
                 scanned,
                 attempt,
                 create_if_missing,
+                holes,
                 group,
                 update,
             } => self
@@ -4784,6 +4793,7 @@ impl FsOps {
                             mode,
                             attempt: *attempt,
                             create_if_missing: *create_if_missing,
+                            holes: *holes,
                             group: *group,
                             update: update.as_deref(),
                         },

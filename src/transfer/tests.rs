@@ -709,6 +709,7 @@ fn pipeline_worker(
         moving: false,
         numbered_devices: Default::default(),
         cards: Default::default(),
+        counted_blocks: Default::default(),
         numbered_destination: Default::default(),
         local_devices: Default::default(),
         doubtful: Default::default(),

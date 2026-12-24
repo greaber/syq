@@ -296,6 +296,7 @@ pub(crate) struct Entry {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    /// The device of a device file. For a regular file, see `Entry::holes`.
     pub rdev: u64,
     /// Device and inode, for detecting src==dst (same file / hardlink / alias).
     pub dev: u64,
@@ -1562,6 +1563,8 @@ pub(crate) enum WireRequest<Data> {
     /// `--inplace` file and a sidecar from them, the sidecar private while
     /// `acl` says an ACL will follow.
     /// `scanned` is what the sender's scan found at `path`.
+    /// `holes` says that the source has holes that stay holes (`Opts::holes`), so no room
+    /// is reserved for the whole of a new file.
     Prepare {
         path: PathBytes,
         size: u64,
@@ -1573,6 +1576,7 @@ pub(crate) enum WireRequest<Data> {
         scanned: ScannedDestination,
         attempt: u32,
         create_if_missing: bool,
+        holes: bool,
         /// The group publication gives the file, when it sets one. A new
         /// in-place file that would start with another group is created
         /// owner-only.

@@ -54,6 +54,7 @@ fn copy(sim: &mut Sim) {
             scanned: ScannedDestination::Absent,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         });

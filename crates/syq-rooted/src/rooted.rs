@@ -101,14 +101,18 @@ pub struct RootMetadata {
     pub uid: u32,
     pub gid: u32,
     pub rdev: u64,
+    /// The space an object takes up, in units of 512 bytes, if it was asked for.
+    pub blocks: Option<u64>,
 }
 
 impl RootMetadata {
     /// Equal apart from access time, which merely reading the object can
-    /// update (for example a symlink's first readlink under relatime).
+    /// update (for example a symlink's first readlink under relatime), and from
+    /// the space it takes up, which can change when its data is written out.
     pub fn same_except_access_time(self, other: Self) -> bool {
         Self {
             atime: other.atime,
+            blocks: other.blocks,
             ..self
         } == other
     }
@@ -195,6 +199,7 @@ impl RootDirectoryEntry {
                 uid: md.uid,
                 gid: md.gid,
                 rdev: md.rdev,
+                blocks: None,
             }),
         }
     }
@@ -5002,6 +5007,7 @@ pub fn metadata_at(parent: RawFd, name: &CStr) -> io::Result<RootMetadata> {
         uid: stat.st_uid,
         gid: stat.st_gid,
         rdev: stat_rdev(&stat),
+        blocks: Some(stat.st_blocks as u64),
     })
 }
 
@@ -5023,6 +5029,7 @@ pub fn root_metadata_from_std(metadata: &std::fs::Metadata) -> Result<RootMetada
         uid: metadata.uid(),
         gid: metadata.gid(),
         rdev: metadata.rdev(),
+        blocks: Some(metadata.blocks()),
     })
 }
 

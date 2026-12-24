@@ -853,6 +853,9 @@ pub struct Opts {
     pub numbered_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
     /// Those on which it can be the same file: memory cards (`fs_caps::kind_is_card`).
     pub cards: std::sync::OnceLock<std::collections::HashSet<u64>>,
+    /// The devices of sources whose files take up what they hold, so that what a file
+    /// takes up less than it is long are holes. Compression does the same elsewhere.
+    pub counted_blocks: std::sync::OnceLock<std::collections::HashSet<u64>>,
     /// The device of a move's destination, if that keeps its inode numbers. It
     /// cannot be such a card then, even if a server gives it the same number.
     pub numbered_destination: std::sync::OnceLock<u64>,
@@ -1202,6 +1205,19 @@ impl Opts {
             renamed || (!same_number && self.numbers_files(dev))
         };
         source_changed(before, now) || (self.moving && now.is_some_and(another))
+    }
+
+    /// How many bytes of a source file are holes that also stay holes without `--sparse`,
+    /// as far as that is known before it is read. `syq rsync` fills them as rsync does.
+    fn holes(&self, source: &Entry) -> u64 {
+        let known = self
+            .counted_blocks
+            .get()
+            .is_some_and(|devices| devices.contains(&source.dev));
+        if !known || self.sparse || self.rsync_creation || source.kind != Kind::File {
+            return 0;
+        }
+        source.rdev
     }
 
     /// Whether another inode number is another file on `device`. Elsewhere, as on
@@ -2110,7 +2126,7 @@ fn attempt_small_copy(
         }
         // The receiver decides whether an existing destination needs block
         // reuse. New files can use this shortcut at any comparison block size.
-        if entry.size > SMALL_COPY_MAX_FILE_BYTES {
+        if entry.size > SMALL_COPY_MAX_FILE_BYTES || opts.holes(&entry) != 0 {
             return Ok(SmallCopy::Declined);
         }
         selected_sources.push(source.clone());
@@ -4039,6 +4055,7 @@ fn run_transfer(
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
         cards: Default::default(),
+        counted_blocks: Default::default(),
         numbered_destination: Default::default(),
         local_devices: Default::default(),
         doubtful: Default::default(),
@@ -5020,16 +5037,19 @@ fn run_transfer(
                 .iter()
                 .all(|root| root.filesystem.as_ref() == Some(first))
         });
+    let devices = |of_kind: fn(&str) -> bool| {
+        let filesystems = registered_sources
+            .iter()
+            .filter_map(|root| root.filesystem.as_ref());
+        let devices = filesystems
+            .filter(|filesystem| of_kind(&filesystem.kind))
+            .map(|filesystem| filesystem.device);
+        devices.collect()
+    };
+    opts.counted_blocks
+        .set(devices(|kind| matches!(kind, "ext" | "xfs")))
+        .expect("source devices set once");
     if opts.moving {
-        let devices = |of_kind: fn(&str) -> bool| {
-            let filesystems = registered_sources
-                .iter()
-                .filter_map(|root| root.filesystem.as_ref());
-            let devices = filesystems
-                .filter(|filesystem| of_kind(&filesystem.kind))
-                .map(|filesystem| filesystem.device);
-            devices.collect()
-        };
         opts.numbered_devices
             .set(devices(crate::fsops::kind_numbers_files))
             .expect("source devices set once");

@@ -1095,7 +1095,7 @@ impl Worker {
             // A source-change retry may have a completed partial to reuse,
             // even when the new source is small enough for a batch.
             && j.attempt == 0
-            && self.batches_expected(j, jobs.destination(idx))
+            && self.may_batch(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
             && j.entry.size <= fast_file_size_limit(&self.opts, self.bwlimit.as_deref())
             && !j.compare_per_file
@@ -1113,6 +1113,7 @@ impl Worker {
         job.entry.size >= crate::fsops::RESUMABLE_PARTIAL_MIN
             && !job.compared
             && !job.inplace
+            && !job.holes
             && matches!(job.target_condition, TargetCondition::Any)
             && !self.inspects_destination(job, None)
             && self.automatic_remote_batches()
@@ -1260,7 +1261,7 @@ impl Worker {
             && !self.opts.done_ahead.has_job(j)
             && !self.opts.dry_run
             && j.attempt == 0
-            && self.batches_expected(j, jobs.destination(idx))
+            && self.may_batch(j, jobs.destination(idx))
             && !self.opts.tuning.force_ranges()
             && j.entry.size
                 <= if j.inplace {
@@ -1293,13 +1294,14 @@ impl Worker {
             })
     }
 
-    /// Whether a file's expected hash, if it has one, lets it go in a batch:
-    /// the receiver checks it there, and it does not first decide whether the
-    /// existing file is kept.
-    fn batches_expected(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
-        !self.opts.has_expected_for(job)
-            || (self.verifies_in_batch(job)
-                && !existing.is_some_and(|existing| self.digest_decides(job, existing)))
+    /// Whether a file may go in a batch, which carries zeros for holes. Its expected
+    /// hash, if it has one, lets it if the receiver checks it there, and it does
+    /// not first decide whether the existing file is kept.
+    fn may_batch(&self, job: &FileJobData, existing: Option<&Destination>) -> bool {
+        !job.holes
+            && (!self.opts.has_expected_for(job)
+                || (self.verifies_in_batch(job)
+                    && !existing.is_some_and(|existing| self.digest_decides(job, existing))))
     }
 
     pub(super) fn fail_small_batch(
@@ -3510,6 +3512,7 @@ impl Worker {
             scanned: job.scanned,
             attempt: job.attempt,
             create_if_missing,
+            holes: job.holes,
             group: self.publication_group(job),
             update: self.in_place_update(job),
         });

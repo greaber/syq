@@ -4612,6 +4612,7 @@ mod tests {
                 scanned: ScannedDestination::Unknown,
                 attempt: 0,
                 create_if_missing: true,
+                holes: false,
                 group: None,
                 update: None,
             };
@@ -5978,6 +5979,7 @@ mod tests {
                         inplace: false,
                         attempt: 0,
                         create_if_missing: true,
+                        holes: false,
                         group: None,
                         update: None,
                     },

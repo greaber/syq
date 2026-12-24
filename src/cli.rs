@@ -1781,7 +1781,7 @@ struct NativeCopyOperationalArgs {
     /// Request reads without access-time updates; warn and continue if unavailable
     #[arg(long)]
     open_noatime: bool,
-    /// Turn written zero ranges into sparse holes; most holes of the source stay holes without this
+    /// Turn written zero ranges into sparse holes; the holes of the source stay holes without this
     #[arg(long)]
     sparse: bool,
     /// Write files directly at their final names, with no staging file; interruption can leave them incomplete

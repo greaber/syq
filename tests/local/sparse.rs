@@ -909,8 +909,8 @@ fn assert_holes_kept(t: &Tmp, path: &str, expected: &[u8], zeros: u64) {
     }
 }
 
-/// The holes of a file that is too large for a patch (64 MiB) also stay holes on the way
-/// to and from another machine, unless `syq rsync` fills them.
+/// Holes also stay holes on the way to and from another machine, unless `syq rsync` fills
+/// them.
 #[cfg(debug_assertions)]
 #[test]
 fn holes_stay_holes_between_machines() {
@@ -921,10 +921,11 @@ fn holes_stay_holes_between_machines() {
     let image = |path: &str, seed| {
         write_sparse_extents(
             &t.path(path),
-            70 * MIB + 77,
-            &[(5 * MIB + 5, &data), (60 * MIB, &prng(10, seed))],
+            40 * MIB + 77,
+            &[(5 * MIB + 5, &data), (30 * MIB, &prng(10, seed))],
         )
     };
+    let small = |path: &str| write_sparse_extents(&t.path(path), MIB, &[(MIB / 2, &prng(100, 34))]);
     let run = |command: &str, args: &[&str]| {
         let arguments = [&[command, "--no-progress"], args].concat();
         let out = super::mv::remote_verb(&t, &arguments).run().unwrap();
@@ -958,18 +959,21 @@ fn holes_stay_holes_between_machines() {
         ),
         ("mv", &up[..], false),
     ] {
-        let expected = image("src/image", 33);
+        let expected = (image("src/image", 33), small("src/small"));
         let _ = fs::remove_dir_all(t.path("dst"));
         if has_old {
-            write(&t.path("dst/image"), &prng(80 * MIB as usize, 35));
+            write(&t.path("dst/image"), &prng(50 * MIB as usize, 35));
+            write(&t.path("dst/small"), &prng(5000, 36));
         }
         run(command, options);
         // APFS fills holes when a file that is written in place grows.
         if cfg!(target_os = "macos") && options.last().is_some_and(|o| o.contains("in-place")) {
-            assert!(read(&t.path("dst/image")) == expected);
+            assert!(read(&t.path("dst/image")) == expected.0);
+            assert!(read(&t.path("dst/small")) == expected.1);
             continue;
         }
-        assert_holes_kept(&t, "dst/image", &expected, zeros);
+        assert_holes_kept(&t, "dst/image", &expected.0, zeros);
+        assert_holes_kept(&t, "dst/small", &expected.1, 0);
     }
     // A newer version of the source, of which most is at the destination already.
     let expected = image("src/image", 37);
@@ -986,6 +990,57 @@ fn holes_stay_holes_between_machines() {
     if reserves_room(&t.0) && file_system_magic(&t.0) != 0x2fc1_2fc1 {
         let taken = fs::metadata(&to).unwrap().blocks() * 512;
         assert!(taken >= expected.len() as u64, "{taken} bytes");
+    }
+}
+
+/// A copy needs room for the data of a file and not for its holes, unless it fills them.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_copy_that_keeps_holes_needs_no_room_for_them() {
+    let t = Tmp::new();
+    t.expose_remote_syq();
+    let len = 40 << 20;
+    let expected = write_sparse_extents(&t.path("src/image"), len, &[(9 << 20, &prng(9000, 41))]);
+    let known = tells_holes(&t.0) && file_system_magic(&t.0) != 0x9123_683e;
+    for test in ["dry run", "no_space", "unsupported"] {
+        for command in ["cp", "rsync"] {
+            let name = format!("{command}, {test}");
+            let _ = fs::remove_dir_all(t.path("dst"));
+            let (from, to) = (t.s("src"), t.s("dst"));
+            let mut copy = match command {
+                "cp" => super::mv::remote_verb(
+                    &t,
+                    &["cp", "--srcs-in", &from, "--to", "fake", "--into", &to],
+                ),
+                _ => {
+                    let from = format!("{from}/");
+                    let to = format!("fake:{to}");
+                    let arguments = ["-a", "--syq-no-bootstrap", &from, &to];
+                    remote_syq_command(&t, &fake_rsh(&t), &arguments)
+                }
+            };
+            match test {
+                "dry run" => copy.arg("-n").env("SYQ_TEST_AVAILABLE_BYTES", "1000000"),
+                errno => copy.env("SYQ_TEST_FALLOCATE_ERRNO", errno),
+            };
+            let out = copy.run().unwrap();
+            let fits = command == "cp" && known;
+            if test == "dry run" {
+                assert_output_ok(&out);
+                let fitting = String::from_utf8_lossy(&out.stdout).contains("appears sufficient");
+                assert_eq!(fitting, fits, "{name}: {out:?}");
+            } else if fits && test == "no_space" {
+                assert_output_ok(&out);
+                assert_holes_kept(&t, "dst/image", &expected, 0);
+            } else if test == "unsupported" {
+                assert_output_ok(&out);
+                assert!(read(&t.path("dst/image")) == expected, "{name}");
+            } else if known {
+                assert!(!out.status.success(), "{name}: {out:?}");
+                let error = "No space left on device";
+                assert!(stderr_of(&out).contains(error), "{name}: {out:?}");
+            }
+        }
     }
 }
 

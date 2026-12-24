@@ -328,6 +328,7 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
             scanned: crate::proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         })
@@ -698,6 +699,7 @@ fn a_worker_that_was_given_up_ends_its_change_and_makes_no_other() {
             scanned: crate::proto::ScannedDestination::Unknown,
             attempt: 0,
             create_if_missing: true,
+            holes: false,
             group: None,
             update: None,
         })

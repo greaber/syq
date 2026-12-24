@@ -1221,7 +1221,8 @@ impl Planner<'_> {
             }
         }
         if entry.kind == Kind::File {
-            match plan.logical_bytes.checked_add(entry.size) {
+            let bytes = entry.size - self.opts.holes(entry);
+            match plan.logical_bytes.checked_add(bytes) {
                 Some(bytes) => plan.logical_bytes = bytes,
                 None => plan.overflowed = true,
             }
@@ -6056,6 +6057,7 @@ impl Planner<'_> {
                 src_rel,
             },
         );
+        let holes = self.opts.holes(&entry) != 0;
         self.sched.push_file(FileJob {
             dst_entry,
             data: FileJobData {
@@ -6072,6 +6074,7 @@ impl Planner<'_> {
                 inplace,
                 wrote_in_place: false,
                 not_cloned: false,
+                holes,
                 in_place_refusal,
                 scanned,
             },

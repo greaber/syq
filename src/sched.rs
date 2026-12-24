@@ -146,6 +146,9 @@ impl ScannedFile for Entry {
         self.link.as_deref()
     }
     fn rdev(&self) -> u64 {
+        if self.kind == Kind::File {
+            return 0;
+        }
         self.rdev
     }
     fn inode_metadata(&self) -> Option<&crate::inode_metadata::InodeMetadata> {
@@ -242,8 +245,9 @@ pub struct Destination {
 
 impl From<Entry> for Destination {
     fn from(mut entry: Entry) -> Self {
-        let other = (entry.link.is_some() || entry.rdev != 0)
-            .then(|| Box::new((entry.link.take(), entry.rdev)));
+        let rdev = entry.rdev();
+        let other =
+            (entry.link.is_some() || rdev != 0).then(|| Box::new((entry.link.take(), rdev)));
         Self {
             file: entry.into(),
             other,
@@ -350,6 +354,9 @@ pub struct FileJobData {
     /// The receiver could not clone this small file (`NotCloned::ThisFile`),
     /// so the copy reads and sends it.
     pub not_cloned: bool,
+    /// The source has holes that stay holes (`Opts::holes`). It is copied by itself, as
+    /// batches and streamed patches carry whole contents.
+    pub holes: bool,
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,

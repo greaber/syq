@@ -40,7 +40,7 @@ pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry 
         mode: md.mode(),
         uid: md.uid(),
         gid: md.gid(),
-        rdev: md.rdev(),
+        rdev: rdev_or_holes(kind, md.rdev(), md.len(), Some(md.blocks())),
         dev: md.dev(),
         ino: md.ino(),
         ctime: md.ctime(),
@@ -53,6 +53,18 @@ pub fn entry_from_meta(rel: PathBytes, full: &Path, md: &fs::Metadata) -> Entry 
         ctime_nsec: md.ctime_nsec() as u32,
         link,
     }
+}
+
+/// What `Entry::rdev` tells: for a regular file how much less space it takes up than it
+/// is long, from 64 KiB on.
+fn rdev_or_holes(kind: Kind, rdev: u64, len: u64, blocks: Option<u64>) -> u64 {
+    if kind != Kind::File {
+        return rdev;
+    }
+    let taken = blocks.map_or(len, |blocks| blocks.saturating_mul(512));
+    Some(len.saturating_sub(taken))
+        .filter(|holes| *holes >= 64 * 1024)
+        .unwrap_or(0)
 }
 
 /// The kind of entry with this file type (`S_IFMT` bits).
@@ -171,7 +183,7 @@ pub(super) fn entry_from_root_metadata(
         mode: metadata.mode,
         uid: metadata.uid,
         gid: metadata.gid,
-        rdev: metadata.rdev,
+        rdev: rdev_or_holes(kind, metadata.rdev, metadata.len, metadata.blocks),
         dev: metadata.dev,
         ino: metadata.ino,
         ctime: metadata.ctime,

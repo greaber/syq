@@ -68,9 +68,12 @@ impl Offer<'_> {
             .filter(|(_, entry)| entry.kind == Kind::File)
             .filter(|(_, entry)| self.since < Some((entry.ctime, entry.ctime_nsec)))
             .collect();
-        // Blocks of a larger one are compared, and a syq sidecar gets a warning.
+        // Blocks of a larger one are compared, holes stay holes, and a syq sidecar gets
+        // a warning.
         let can_go = |entry: &Entry| {
-            entry.size <= largest && !is_partial_name(OsStr::from_bytes(split_name(&entry.path).1))
+            entry.size <= largest
+                && self.opts.holes(entry) == 0
+                && !is_partial_name(OsStr::from_bytes(split_name(&entry.path).1))
         };
         // If this may be all that the copy sends, it can take as long as it would
         // later. If not, the others would have to wait for it. Without a copy
