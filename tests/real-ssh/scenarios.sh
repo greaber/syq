@@ -1890,7 +1890,6 @@ continue_after_receiving
 control_source=/tmp/syq-real-ssh/control-copy-source
 control_target=/tmp/syq-real-ssh/control-copy-destination
 control_debug=/tmp/syq-real-ssh-control-copy.debug
-control_results=/tmp/syq-real-ssh-control-copy.ndjson
 # shellcheck disable=SC2029
 ssh source "rm -rf $control_source && mkdir -p $control_source && cd $control_source && for i in \$(seq 20); do head -c 3000 /dev/urandom >f\$i; done && touch -d '2020-02-02 02:02:02' ."
 # shellcheck disable=SC2029
@@ -1898,6 +1897,7 @@ ssh destination "rm -rf $control_target $control_target-blocked $control_target-
 for control_case in new changed blocked; do
     control_files=20
     control_into=$control_target
+    control_results="/tmp/syq-real-ssh-control-copy-$control_case.ndjson"
     set --
     if [ "$control_case" = changed ]; then
         control_files=1
