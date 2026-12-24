@@ -1,8 +1,8 @@
 //! Multiplex signed requests on one syq data path. The endpoint still
-//! speaks ordinary HTTP/1.1 to each provider with syq's connection pool.
+//! uses syq's ordinary HTTP/1.1 and HTTP/2 pools to reach the provider.
 //! HTTP/2 between the two syq processes supplies independent streams,
 //! cancellation, framing, and connection and per-stream flow control.
-use super::transport;
+use super::transport::{self, Pool};
 use crate::{
     data_path::{mux, Pipe},
     s3::tuning,
@@ -64,9 +64,40 @@ impl Gateway {
 
 #[derive(Clone, Debug)]
 struct Connector(SendRequest<Bytes>);
+
+// Private to the exact-build link. Append our value last and remove just
+// that value before contacting storage, preserving any signed namesake.
+const POOL: &str = "syq-pool";
+
+fn push_pool(headers: &mut http::HeaderMap, pool: Pool) {
+    let value = match pool {
+        Pool::Usual => "usual",
+        Pool::Small => "small",
+        Pool::Fresh => "fresh",
+        Pool::Apart => "apart",
+    };
+    headers.append(POOL, http::HeaderValue::from_static(value));
+}
+
+fn pop_pool(headers: &mut http::HeaderMap) -> Result<Pool> {
+    let mut values = headers.get_all(POOL).iter().cloned().collect::<Vec<_>>();
+    let choice = values.pop().context("missing storage connection choice")?;
+    headers.remove(POOL);
+    for value in values {
+        headers.append(POOL, value);
+    }
+    match choice.as_bytes() {
+        b"usual" => Ok(Pool::Usual),
+        b"small" => Ok(Pool::Small),
+        b"fresh" => Ok(Pool::Fresh),
+        b"apart" => Ok(Pool::Apart),
+        _ => anyhow::bail!("unknown storage connection choice"),
+    }
+}
 impl HttpConnector for Connector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let channel = self.0.clone();
+        let pool = Pool::current();
         HttpConnectorFuture::new(async move {
             let request = request
                 .try_into_http1x()
@@ -75,6 +106,7 @@ impl HttpConnector for Connector {
             // The request is already signed. No profile, service credentials,
             // or permission to sign another request goes over the wire.
             parts.version = http::Version::HTTP_2;
+            push_pool(&mut parts.headers, pool);
             for (name, value) in &mut parts.headers {
                 if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
                     value.set_sensitive(true);
@@ -247,6 +279,7 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
                     let provider = async {
                         let (mut parts, stream) = request.into_parts();
                         parts.version = http::Version::HTTP_11;
+                        let pool = pop_pool(&mut parts.headers)?;
                         let length = content_length(&parts.headers);
                         let mut body = incoming(stream);
                         // Queued streams must never tie up the HTTP/2
@@ -270,7 +303,14 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
                             HttpRequest::try_from(http::Request::from_parts(parts, body))?;
                         let attempt = async {
                             tuning::sends(request.method());
-                            let reply = transport.call(request).await;
+                            let reply = if pool == Pool::Small {
+                                transport::whole_object(0, async {
+                                    transport.send(request, pool).await
+                                })
+                                .await
+                            } else {
+                                transport.send(request, pool).await
+                            };
                             let status = reply.as_ref().ok().map(|r| r.status().as_u16());
                             let wait = reply
                                 .as_ref()
@@ -348,6 +388,23 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_link_preserves_connection_choice_and_all_original_headers() {
+        for pool in [Pool::Usual, Pool::Small, Pool::Fresh, Pool::Apart] {
+            for existing in [false, true] {
+                let mut headers = http::HeaderMap::new();
+                if existing {
+                    headers.append(POOL, "signed".parse().unwrap());
+                    headers.append(POOL, "also-signed".parse().unwrap());
+                }
+                let before = headers.clone();
+                push_pool(&mut headers, pool);
+                assert_eq!(pop_pool(&mut headers).unwrap(), pool);
+                assert_eq!(headers, before);
+            }
+        }
+    }
 
     #[test]
     fn a_delegated_reader_only_contacts_the_selected_service() {

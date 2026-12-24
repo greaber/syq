@@ -48,6 +48,10 @@ pub(in crate::s3) fn whole_object<F: Future>(
     OBJECT_SIZE.scope(size, call)
 }
 
+pub(super) fn small_object() -> bool {
+    OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
+}
+
 pub(super) fn negotiated(uri: &Uri) -> Option<Stream> {
     if uri.scheme_str() != Some("https") {
         return None;
@@ -109,12 +113,9 @@ fn eligible(request: &Request<SdkBody>) -> bool {
     }
     let headers = request.headers();
     let small = match *request.method() {
-        Method::GET => {
-            !headers.contains_key(http::header::RANGE)
-                && OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false)
-        }
+        Method::GET => !headers.contains_key(http::header::RANGE) && small_object(),
         Method::PUT => {
-            OBJECT_SIZE.try_with(|&size| size <= SMALL).unwrap_or(false) && {
+            small_object() && {
                 put_size(request).is_some()
                     && !headers.contains_key("x-amz-copy-source")
                     && !request.uri().query().is_some_and(|query| {

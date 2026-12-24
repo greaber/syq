@@ -77,7 +77,7 @@ pub(super) fn transport(
     ahead: Arc<Ahead>,
     tls: Option<rustls::ClientConfig>,
     short_of_memory: bool,
-) -> impl HttpConnector + HttpClient + Clone {
+) -> Transport {
     let connect = Connect::new(ahead.clone(), tls, short_of_memory);
     let (tcp, https) = (connect.tcp.clone(), connect.https.clone());
     ahead.opens_with(move |to, turn| {
@@ -139,10 +139,35 @@ pub(in crate::s3) fn apart<F: Future>(request: F) -> impl Future<Output = F::Out
     APART.scope((), request)
 }
 
+/// Preserve the copy's connection choice when the pool lives on a
+/// different machine. The provider-side connector still checks whether
+/// an individual request is eligible for multiplexing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Pool {
+    Usual,
+    Small,
+    Apart,
+    Fresh,
+}
+
+impl Pool {
+    pub(super) fn current() -> Self {
+        if super::super::tuning::is_second_try() {
+            Self::Fresh
+        } else if APART.try_with(|()| ()).is_ok() {
+            Self::Apart
+        } else if multiplex::small_object() {
+            Self::Small
+        } else {
+            Self::Usual
+        }
+    }
+}
+
 /// The connections that are open, those for requests made [`apart`] by
 /// themselves.
 #[derive(Clone, Debug)]
-struct Transport {
+pub(super) struct Transport {
     usual: legacy::Client<Connect, SdkBody>,
     apart: legacy::Client<Connect, SdkBody>,
     /// Opens a new one for each request.
@@ -161,6 +186,11 @@ impl HttpClient for Transport {
 }
 impl HttpConnector for Transport {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        self.send(request, Pool::current())
+    }
+}
+impl Transport {
+    pub(super) fn send(&self, request: HttpRequest, pool: Pool) -> HttpConnectorFuture {
         let request = match request.try_into_http1x() {
             Ok(request) => request,
             Err(error) => {
@@ -175,10 +205,10 @@ impl HttpConnector for Transport {
                 http::Method::GET | http::Method::HEAD | http::Method::PUT
             )
         });
-        if super::super::tuning::is_second_try() {
+        if pool == Pool::Fresh {
             return http1(&self.fresh, request, None);
         }
-        if APART.try_with(|()| ()).is_ok() {
+        if pool == Pool::Apart {
             return http1(&self.apart, request, None);
         }
         if let Some(turn) = self.small.choose(&request) {
