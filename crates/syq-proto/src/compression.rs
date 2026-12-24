@@ -24,9 +24,9 @@ const SAMPLE_TIME: Duration = Duration::from_millis(100);
 /// The shortest round trip that counts as far. Machines in one building or
 /// data center answer sooner, even over SSH.
 const FAR: Duration = Duration::from_millis(2);
-/// A link is fast if it gets this much through in this time. Send buffers alone
-/// can take a third of it at once.
-const FAST_BYTES: usize = 16 << 20;
+/// A link is fast if it gets this much through in this time. On slow ones, send
+/// buffers alone took up to half of it at once.
+const FAST_BYTES: usize = 8 << 20;
 const FAST_TIME: Duration = Duration::from_millis(100);
 /// So is one that keeps this share of the processors at work, whatever it could
 /// get through otherwise.
@@ -417,12 +417,12 @@ mod tests {
         let (mib, ms) = (|n: usize| n << 20, Duration::from_millis);
         for (bytes, elapsed, used, processors, fast) in [
             // Buffers took some of it at once. It takes longer to say.
-            (mib(6), ms(10), ms(8), 1, None),
-            (mib(6), ms(60), ms(60), 4, None),
-            (mib(6), ms(100), ms(60), 4, Some(false)),
+            (mib(5), ms(10), ms(8), 1, None),
+            (mib(5), ms(60), ms(60), 4, None),
+            (mib(5), ms(100), ms(60), 4, Some(false)),
             // A small part of what a slow link is given to send.
             (30 << 10, ms(100), ms(1), 1, Some(false)),
-            (mib(16), ms(90), ms(60), 4, Some(true)),
+            (mib(8), ms(90), ms(60), 4, Some(true)),
             // Compressing less would leave time for the rest.
             (mib(3), ms(60), ms(50), 1, Some(true)),
             (mib(3), ms(60), ms(50), 2, None),
