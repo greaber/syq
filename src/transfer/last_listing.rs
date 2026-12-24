@@ -14,7 +14,6 @@ use crate::state_file::{
     open_private_dir, read_private_at, write_atomic_at, DirRule, Durability, FileRule, Publish,
 };
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 /// Seconds and nanoseconds.
