@@ -189,6 +189,9 @@ pub trait Conn: Send {
     fn timed_round_trip(&mut self) -> Option<std::time::Duration> {
         None
     }
+    /// A round trip took this long. The connections of this copy to the same
+    /// server choose how they compress by the first that they are told.
+    fn set_round_trip(&mut self, _time: std::time::Duration) {}
     fn call(&mut self, req: Request) -> Result<Response> {
         let expected = reply_shape(&req);
         self.send(req)?;
@@ -1607,9 +1610,7 @@ impl RemoteConn {
         reply: ReceivedResponse,
     ) {
         if let Some(sent) = timed {
-            let round_trip = reply.started_at.saturating_duration_since(sent);
-            self.w.distance().measured(round_trip);
-            self.deferred.round_trip = Some(round_trip);
+            self.deferred.round_trip = Some(reply.started_at.saturating_duration_since(sent));
         }
         let response = reply.into_inner();
         if configure {
@@ -1701,6 +1702,13 @@ impl RemoteConn {
 }
 
 impl Conn for RemoteConn {
+    fn set_round_trip(&mut self, time: std::time::Duration) {
+        #[cfg(debug_assertions)]
+        let time = (std::env::var("SYQ_TEST_ROUND_TRIP_MS").ok())
+            .and_then(|ms| ms.parse().ok())
+            .map_or(time, std::time::Duration::from_millis);
+        self.w.distance().measured(time);
+    }
     fn transport_paced(&self) -> bool {
         self.transport_stop.is_some()
     }

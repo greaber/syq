@@ -421,7 +421,7 @@ fn write_sparse_extents(path: &Path, total_len: u64, extents: &[(u64, &[u8])]) -
     expected
 }
 
-fn counting_rsh(t: &Tmp) -> PathBuf {
+pub(super) fn counting_rsh(t: &Tmp) -> PathBuf {
     let path = t.path("counting-rsh");
     executable(
         &path,
@@ -440,7 +440,7 @@ tee "$in_file" | /bin/sh -c "$1" | tee "$out_file"
     path
 }
 
-fn total_wire_bytes(dir: &Path) -> u64 {
+pub(super) fn total_wire_bytes(dir: &Path) -> u64 {
     fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().metadata().unwrap().len())

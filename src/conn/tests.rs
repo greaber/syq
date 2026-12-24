@@ -1366,15 +1366,15 @@ fn only_the_local_receiver_disables_requested_tcp_compression() {
     }
 }
 
-/// The control connection's first round trip tells the distance for all, and
-/// each tells it to the server before its next request.
+/// The first round trip that a copy reports tells the distance for all its
+/// connections, and each tells it to the server before its next request.
 #[test]
 fn a_distant_server_is_told_once_per_connection_that_it_is() {
     let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
     let far = |round_trip| {
         let (mut conn, mut replies, mut requests) = connection_with_peer();
         conn.w.compress = true;
-        conn.w.distance().measured(round_trip);
+        conn.set_round_trip(round_trip);
         for _ in 0..2 {
             conn.send_timing_ok(configure(), "configure").unwrap();
             replies.write_msg(&Response::Ok).unwrap();
@@ -1390,7 +1390,8 @@ fn a_distant_server_is_told_once_per_connection_that_it_is() {
     assert_eq!(far(Duration::from_millis(30)), [true, false, false]);
     assert_eq!(far(Duration::from_micros(300)), [false, false]);
 
-    // Measured by one connection, for those that share its distance.
+    // A reply that took long changes nothing by itself: commands other than
+    // copies time theirs as well.
     let (mut conn, mut replies, _requests) = connection_with_peer();
     let distance = conn.w.distance().clone();
     conn.send_timing_ok(configure(), "configure").unwrap();
@@ -1398,7 +1399,10 @@ fn a_distant_server_is_told_once_per_connection_that_it_is() {
     replies.write_msg(&Response::Ok).unwrap();
     replies.write_msg(&Response::Stats(vec![])).unwrap();
     conn.call(Request::Shutdown).unwrap();
-    assert!(distance.is_far());
+    assert!(!distance.is_far());
+    let round_trip = conn.take_timed_round_trip().unwrap();
+    conn.set_round_trip(round_trip);
+    assert!(distance.is_far(), "for those that share it");
 }
 
 #[test]

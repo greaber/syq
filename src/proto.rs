@@ -3025,8 +3025,13 @@ pub(crate) trait SizeHint {
     /// of CopySmallFiles, PutSmallBatch, and SmallBlocks found mixed results:
     /// larger payloads can benefit, but tiny-file and path-heavy batches slow
     /// down. Keep those variants buffered rather than opting in whole batches.
-    /// So this also tells parts of large files from the rest.
     fn direct_payload(&self) -> bool {
+        false
+    }
+    /// It carries part of one file that is too large for a group of files, and
+    /// others like it follow. Their size, not that of any span of data in them,
+    /// is what fills a connection.
+    fn is_part_of_file(&self) -> bool {
         false
     }
 }
@@ -3059,6 +3064,14 @@ impl SizeHint for Request {
             }
             _ => false,
         }
+    }
+    fn is_part_of_file(&self) -> bool {
+        matches!(
+            self,
+            Request::WriteRange { .. }
+                | Request::WriteSparseRange { .. }
+                | Request::PatchData { .. }
+        )
     }
     fn frame_limit(&self) -> usize {
         match self {
@@ -3280,6 +3293,9 @@ impl SizeHint for Response {
             _ => false,
         }
     }
+    fn is_part_of_file(&self) -> bool {
+        matches!(self, Response::Block { .. } | Response::SparseBlock { .. })
+    }
     fn frame_limit(&self) -> usize {
         match self {
             Response::HelloOk { .. } => MAX_HANDSHAKE_FRAME,
@@ -3487,7 +3503,9 @@ impl<W: Write> FrameWriter<W> {
         self.compression.distance()
     }
 
-    /// Whether the peer is to hear now, and only once, that it is far away.
+    /// Whether the peer is to hear now, and only once, that it is far away. A
+    /// server that sends a read stream takes no such notice before its end, so
+    /// this has to be known, and the notice sent, before one starts.
     pub(crate) fn has_to_tell_distance(&mut self) -> bool {
         self.compress && self.distance().is_far() && !std::mem::replace(&mut self.told_far, true)
     }
@@ -3575,7 +3593,7 @@ impl<W: Write> FrameWriter<W> {
             })?;
             return self.w.flush();
         }
-        self.compression.set_large_file(msg.direct_payload());
+        self.compression.set_large_file(msg.is_part_of_file());
         let payload = Self::serialize(msg)?;
         self.write_payload(payload)
     }
@@ -3594,7 +3612,7 @@ impl<W: Write> FrameWriter<W> {
             return self.write_msg(&msg);
         }
         self.write_preamble()?;
-        self.compression.set_large_file(msg.direct_payload());
+        self.compression.set_large_file(msg.is_part_of_file());
         let payload = Self::serialize(&msg)?;
         drop(msg);
         self.write_payload(payload)

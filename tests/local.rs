@@ -1834,6 +1834,9 @@ mod cli;
 mod comparison;
 #[path = "local/completion.rs"]
 mod completion;
+#[cfg(debug_assertions)]
+#[path = "local/compression.rs"]
+mod compression;
 #[path = "local/confinement.rs"]
 mod confinement;
 #[path = "local/copy.rs"]
