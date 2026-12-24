@@ -1234,7 +1234,7 @@ impl Controller {
         let link = self.bursts.rate().unwrap_or(0.0);
         self.held = overfull
             && self.trip.queue() <= self.small_queue()
-            && self.round >= self.queueing.others_until
+            && !self.is_crowded()
             && link > HELD_BACK * self.measured_rate();
         let more = 1.0 + (self.up_tried - 1.0) * 0.4;
         // In a crowd packets queue anyway. It gets more there if others get less.
