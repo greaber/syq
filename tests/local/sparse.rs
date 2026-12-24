@@ -932,3 +932,27 @@ fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
         }
     }
 }
+
+/// Without `--sparse` a copy that has no room for the holes of its source fails.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_local_copy_without_room_for_holes_is_not_published() {
+    let t = Tmp::new();
+    write_sparse_extents(&t.path("src"), 40 << 20, &[(9 << 20, &prng(9000, 21))]);
+    let kind = file_system_magic(&t.0);
+    if ![0xef53, 0x5846_5342, 0x9123_683e, 0x0102_1994].contains(&kind) {
+        return;
+    }
+    for (sparse, published) in [(false, false), (true, true)] {
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+        copy.args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+            .args(sparse.then_some("--sparse"))
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            .env("SYQ_TEST_FALLOCATE_ERRNO", libc::ENOSPC.to_string());
+        let out = copy.run().unwrap();
+        assert_eq!(out.status.success(), published, "{out:?}");
+        assert_eq!(t.path("dst").exists(), published);
+        let full = stderr_of(&out).contains("No space left on device");
+        assert_eq!(full, !published, "{out:?}");
+    }
+}

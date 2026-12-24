@@ -108,8 +108,11 @@ struct SourceHoles<'a> {
     size: u64,
     spans: crate::sparse::Spans,
     output: crate::sparse::RangeWriter<'a>,
-    /// Holes stay holes. Old bytes, up to here, have to be cleared.
-    kept: Option<u64>,
+    /// Old bytes, up to here, have to be cleared.
+    old_len: u64,
+    /// Whether nothing else has to be done about a hole, as it stays one or has
+    /// room already. Not known before the first one.
+    ready: Option<bool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -131,11 +134,17 @@ impl SourceHoles<'_> {
         if let crate::sparse::Span::Hole(end) = span {
             #[cfg(debug_assertions)]
             record_test_event("SYQ_TEST_COPY_LOCAL_HOLES", format_args!("{at} {end}"))?;
-            let cleared = self.kept.map_or(end, |old_len| end.min(old_len));
-            let written = self
-                .output
-                .gap(at, cleared.saturating_sub(at))
-                .with_context(|| format!("write {}", self.target_label.display()))?;
+            let write = || format!("write {}", self.target_label.display());
+            let ready = match self.ready {
+                Some(ready) => ready,
+                // Room for the whole file takes no longer than that for one hole, and
+                // shows at once if there is too little.
+                None => reserve_whole(output, self.size).with_context(write)?,
+            };
+            self.ready = Some(ready);
+            let cleared = if ready { end.min(self.old_len) } else { end };
+            let gap = self.output.gap(at, cleared.saturating_sub(at));
+            let written = gap.with_context(write)?;
             if let Some(pace) = pace {
                 pace.skip(end - at - written);
                 pace.advance(output, written, end == self.size)?;
@@ -2352,7 +2361,8 @@ impl FsOps {
                 crate::sparse::HoleWrite::dense(&d)
             }
             .writer(&d),
-            kept: keeps_holes.then_some(old_len),
+            old_len,
+            ready: keeps_holes.then_some(true),
         });
         while remaining > 0 && !userspace_fallback {
             let at = size - remaining;
@@ -2476,9 +2486,6 @@ impl FsOps {
             }
         }
         drop(read_ahead);
-        if has_holes && created_inplace && !userspace_fallback {
-            ensure_copy_length(&d, size)?;
-        }
 
         if userspace_fallback {
             // Reserve before writing as the range path would.
@@ -2562,6 +2569,11 @@ impl FsOps {
             if created_inplace {
                 ensure_copy_length(&d, size)?;
             }
+        }
+        // Nothing was written for a hole at the end. A longer file that is updated in place
+        // is cut later.
+        if has_holes && d.metadata()?.len() < size {
+            ensure_copy_length(&d, size)?;
         }
         if let Some(p) = pace {
             p.finish(&d)?;
@@ -5873,6 +5885,19 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
 #[cfg(target_os = "linux")]
 pub(super) fn reserve_stream_space(file: &File, traits: FileSystemTraits, size: u64) -> Result<()> {
     preallocate(file, size, traits, true)
+}
+
+/// Reserve space for all of a file without changing its length. Returns whether the
+/// filesystem does that, so that what is not written there reads as zeros.
+#[cfg(target_os = "linux")]
+fn reserve_whole(file: &File, size: u64) -> io::Result<bool> {
+    if zero_range_file_system(file).is_none() {
+        return Ok(false);
+    }
+    match fallocate_at(file, libc::FALLOC_FL_KEEP_SIZE, 0, size as i64) {
+        Err(error) if crate::sparse::extent_unsupported(&error) => Ok(false),
+        reserved => reserved.map(|()| true),
+    }
 }
 
 #[cfg(target_os = "linux")]
