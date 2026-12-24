@@ -124,6 +124,13 @@ struct Faults {
     after_listing: Option<(&'static [&'static str], Change)>,
     /// `If-None-Match` is ignored.
     ignore_conditions: bool,
+    /// Listings of the bucket `backup` that ask for objects name the directories
+    /// instead that these are in.
+    name_directories: bool,
+    /// Pages of listings of the bucket `backup` from this entry on are refused.
+    fail_listing_from: Option<usize>,
+    /// HEAD tells an object's SHA-256 checksum if asked to.
+    report_checksums: bool,
     /// Listing pages hold at most this many entries.
     page_size: Option<usize>,
     /// Listings return their first entry last, on their last page: out of
@@ -608,7 +615,10 @@ fn serve_store(
                 hold_continued_listing(faults);
             }
             let prefix = query.get("prefix").cloned().unwrap_or_default();
-            let delimiter = query.get("delimiter").cloned();
+            let mut delimiter = query.get("delimiter").cloned();
+            if bucket == "backup" && faults.lock().unwrap().name_directories {
+                delimiter = Some("/".into());
+            }
             // A token continues its own listing: it names where the page
             // starts and the key the listing started after.
             let token = query.get("continuation-token").map(|token| {
@@ -619,6 +629,16 @@ fn serve_store(
                 token.is_none() || !query.contains_key("start-after"),
                 "a page continues or starts, never both"
             );
+            let fails = faults.lock().unwrap().fail_listing_from;
+            let fails = fails.filter(|_| bucket == "backup");
+            if token
+                .as_ref()
+                .zip(fails)
+                .is_some_and(|((start, _), fails)| *start >= fails)
+            {
+                let text = b"<Error><Code>InvalidArgument</Code></Error>";
+                return reply(&mut socket, 400, &[], text, false);
+            }
             let start_after = match &token {
                 Some((_, after)) => after.clone(),
                 None => query.get("start-after").cloned().unwrap_or_default(),
@@ -738,6 +758,12 @@ fn serve_store(
                 Some(stored) => {
                     let mut fields = object_fields(&stored);
                     fields.push(("Content-Length".into(), stored.body.len().to_string()));
+                    let reports = faults.lock().unwrap().report_checksums;
+                    if reports && headers.contains_key("x-amz-checksum-mode") {
+                        let sum = base64_sha256(&stored.body);
+                        fields.push(("x-amz-checksum-sha256".into(), sum));
+                        fields.push(("x-amz-checksum-type".into(), "FULL_OBJECT".into()));
+                    }
                     reply(&mut socket, 200, &fields, b"", true);
                 }
                 None => not_found(&mut socket),

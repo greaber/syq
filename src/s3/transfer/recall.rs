@@ -465,25 +465,18 @@ impl Engine {
             .chain(locations.map(|location| &location.path))
             .map(|path| String::from_utf8_lossy(path))
             .collect();
-        let open = |endpoint: Option<&str>, bucket: &str, names: String, most| {
+        let open = |endpoint: Option<&str>, bucket: &str, names: String| {
             let seen = Arc::new(Seen::open(endpoint, bucket, &names, None));
-            seen.compare_all(most);
+            seen.compare_all();
             seen
         };
         let names = format!("copied from {}", named.join("\n"));
-        // Only copies are compared with all sources. A few tell whether what is
-        // at the destination is planned.
-        let most = match self.recognizes_copies() {
-            true => UNKNOWN,
-            false => LOOKS,
-        };
-        let sources = open(self.source_endpoint(), source, names, most);
+        let sources = open(self.source_endpoint(), source, names);
         let names = format!("copied to {prefix}\n{}", named.join("\n"));
         let copies = open(
             self.options.endpoint.as_deref(),
             &self.options.bucket,
             names,
-            UNKNOWN,
         );
         let _ = (self.sources.set(sources), self.seen.set(copies));
         Ok(())
@@ -567,6 +560,13 @@ impl Engine {
             let page = listing::engine::read(&store, &prefix, false, None);
             let page = slot.run(page).await?;
             drop(slot);
+            // With --prune, this policy asks about each object as it does
+            // without a listing.
+            let keeps = self.args.ignore_existing && !self.args.delete;
+            if keeps && page.complete && page.entries.is_empty() && self.trusts_empty() {
+                let _ = self.empty_destination.set(prefix);
+                return Ok(());
+            }
             if page.complete && page.entries.len() <= discovery::SAMPLE {
                 page.entries.iter().for_each(|entry| {
                     seen.listed(entry);
@@ -689,8 +689,9 @@ impl Engine {
         copied: bool,
     ) -> Result<Option<Expected>> {
         let new = |found: &super::DestinationListing| found.keys.len() <= discovery::SAMPLE;
+        let new = self.upload_keys.get().is_some_and(new) || self.empty_destination.get().is_some();
         // --only-existing adds nothing to them.
-        let new = !self.args.existing && self.upload_keys.get().is_some_and(new);
+        let new = new && !self.args.existing;
         if self.sources.get().is_none() || !(new || copied) || plan.len() < FEW {
             return Ok(None);
         }
@@ -739,13 +740,13 @@ impl Engine {
             Listed::Present(_) | Listed::Copied(_) => self.args.ignore_existing,
             Listed::Absent => self.args.existing,
             // A listing that did not come to its end shows what is there too.
-            Listed::Unknown => self.args.ignore_existing && self.shows_existing(key),
+            Listed::Unknown => self.args.ignore_existing && self.listed_there(key),
         };
         skips && self.goes_by_existence()
     }
-    /// Whether a listing has shown an object at `key` to such a copy.
-    fn shows_existing(&self, key: &str) -> bool {
-        self.goes_by_existence() && self.seen.get().is_some_and(|seen| seen.shows(key))
+    /// Whether a listing has shown any object at `key`.
+    fn listed_there(&self, key: &str) -> bool {
+        self.seen.get().is_some_and(|seen| seen.shows(key))
     }
     /// [`Listed::Copied`] instead of a present object, if that is so.
     pub(super) fn compare_listed(
@@ -936,7 +937,7 @@ impl Compared for Download {
     }
     fn shown(&self, engine: &Engine) -> bool {
         let key = Compared::key(self);
-        engine.shows_existing(&key) || engine.listed_copy(self, &key)
+        (engine.goes_by_existence() && engine.listed_there(&key)) || engine.listed_copy(self, &key)
     }
 }
 

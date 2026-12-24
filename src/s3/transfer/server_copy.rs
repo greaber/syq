@@ -481,7 +481,10 @@ impl Engine {
             let basis = match_basis(job.kind, self.args.copy_policy.compare);
             return Ok(CopyPreparation::Skipped(Outcome::Matched(basis)));
         }
+        let judges = self.args.existing || self.args.ignore_existing;
         let listed = match listed {
+            // These policies decide by what is there when they ask.
+            Listed::Present(_) | Listed::Copied(_) if judges => Listed::Unknown,
             Listed::Copied(size) => Listed::Present(size),
             listed => listed,
         };
@@ -494,8 +497,6 @@ impl Engine {
             Listed::Absent => true,
             Listed::Present(size) => {
                 size != job.size
-                    // What is gone by now must not be made anew.
-                    && !self.args.existing
                     && !self.args.ignore_existing
                     && !self.args.update
                     && matches!(

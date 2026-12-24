@@ -1854,6 +1854,45 @@ fn what_exists_between_buckets_needs_only_the_listings() {
     }
 }
 
+/// What is there can come behind far more that is new.
+#[test]
+fn what_exists_is_found_behind_many_new_objects() {
+    let store = uploaded(2300);
+    let mut objects = store.state.objects.lock().unwrap();
+    for i in 2200..2300 {
+        let object = objects[&format!("backup/tree/{i:05}")].clone();
+        objects.insert(format!("copy/{i:05}"), object);
+    }
+    drop(objects);
+    let counts = store.between(&["--srcs-in", "backup/tree", "--if-exists=keep", "--dry-run"]);
+    assert_eq!(asked(&counts, "HEAD"), 1 + 2 * 2200, "{counts:?}");
+}
+
+/// A source can sort before the one that was named before it, of which few
+/// objects were planned when the copy began to list the destination.
+#[test]
+fn the_order_in_which_sources_are_named_does_not_matter() {
+    let mut store = Store::new();
+    store.divides = "1";
+    for (directory, count) in [("large", 300), ("small", 10)] {
+        let directory = store.path(&format!("tree/{directory}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        for i in 0..count {
+            std::fs::write(directory.join(format!("{i:05}")), format!("line {i}")).unwrap();
+        }
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let names = ["backup/tree/small", "backup/tree/large"];
+    store.between(&names);
+    for policy in ["--if-exists=keep", "--only-existing"] {
+        let counts = store.between(&[&names[..], &[policy]].concat());
+        // One about each name.
+        assert_eq!(asked(&counts, "HEAD"), 2, "{policy} {counts:?}");
+        assert_eq!(asked(&counts, "COPY"), 0, "{policy} {counts:?}");
+    }
+}
+
 /// Where listings would take longer than the requests that they spare, or are
 /// refused, a copy that goes by what exists soon does without.
 #[test]

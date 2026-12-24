@@ -424,11 +424,11 @@ has the size and ETag of its source and was written after it. It asks about the
 others, such as large objects that the service gave another ETag when it copied
 them. A later change on either side, or one that the listings don't show yet,
 shows in the next copy. Syq also asks about each object with `--copy-metadata`,
-`--where`, `--compare` with a digest, `--auth-from`, a mapping, or any
-`--if-exists` other than `update` or `keep`. Without these options, syq may not
-notice if the destination has the same contents as another kind of object,
-written after the source, such as a file in place of a symlink, or if you may no
-longer read an object that has not changed.
+`--where`, `--compare` with a digest, `--auth-from`, a mapping, or `--if-exists`
+set to `update-if-older`, `error` or `error-if-different`. Without these options,
+syq may not notice if the destination has the same contents as another kind of
+object, written after the source, such as a file in place of a symlink, or if you
+may no longer read an object that has not changed.
 
 With `--if-exists=keep` or `--only-existing`, listings show what is there, also
 between services. Syq then skips an object without asking about it, or its
@@ -438,8 +438,11 @@ finds the destination empty. So `keep` also keeps what someone else has created
 since the listing, and `--only-existing` does not make anew what someone has
 deleted. Because of the shortcut:
 
-- You get no error if you may not read the source of a skipped object. So with
+- You get no error for a skipped object if you may not read it or its source, or
+  if the source has vanished or changed its size since it was listed. So with
   `--prune`, which deletes nothing after an error, syq then goes on to delete.
+- A listing can be a moment old. So a copy can skip an object that someone has
+  just deleted, or with `--only-existing`, just created. The next copy doesn't.
 - In the [results](automation.md), `files_unchanged` also counts the symlinks
   among the skipped objects.
 

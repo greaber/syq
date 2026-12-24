@@ -53,6 +53,10 @@ enum Fault {
     Unordered,
     /// All pages after the first fail.
     FirstPageOnly,
+    /// All after the third do.
+    ThreePagesOnly,
+    /// Only the directories are named.
+    Grouped,
 }
 
 struct Ended {
@@ -142,8 +146,13 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
         Fault::Unordered => faults.first_listed_last = true,
         Fault::FirstPageOnly => {
             faults.page_size = Some(30);
-            faults.fail_continued_listing = true;
+            faults.fail_listing_from = Some(30);
         }
+        Fault::ThreePagesOnly => {
+            faults.page_size = Some(30);
+            faults.fail_listing_from = Some(90);
+        }
+        Fault::Grouped => faults.name_directories = true,
     });
     let streams = matches!(plan, Plan::Streamed | Plan::StreamedToUndocumented);
     let text = &ended.text;
@@ -299,13 +308,18 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 Fault::Paged,
                 Fault::Unordered,
                 Fault::FirstPageOnly,
+                Fault::ThreePagesOnly,
+                Fault::Grouped,
             ] {
                 // The source is in the same store then, and a copy that takes
                 // its listing to be in order stops.
                 let both = route == Route::Server && plan != Plan::Undocumented;
-                let source_too = matches!(fault, Fault::Unordered | Fault::FirstPageOnly);
-                if (route == Route::Server && fault == Fault::FirstPageOnly) || (both && source_too)
-                {
+                if both && fault == Fault::Unordered {
+                    continue;
+                }
+                // Each request is a connection. What a listing leaves out does
+                // not depend on the other options.
+                if !more.is_empty() && !matches!(fault, Fault::None | Fault::Paged) {
                     continue;
                 }
                 let ended = copy(route, plan, fault, &options);
@@ -314,6 +328,8 @@ fn ends_the_same(route: Route, policy: &'static str) {
                 assert_eq!(ended.objects, asks.objects, "{case}");
                 assert_eq!(ended.said, asks.said, "{case}");
                 assert_eq!(ended.reported, asks.reported, "{case}");
+                // Nobody asked for the listing that it does without.
+                assert!(!case.contains("listing stopped"), "{case}");
                 // A listing does not tell that an object is a symlink, which
                 // is no unchanged file.
                 let unchanged = asks.unchanged..=asks.unchanged + links;
@@ -431,19 +447,201 @@ fn an_end_that_is_not_sure_shows_nothing_missing() {
                     continue;
                 }
                 let options = [&[policy][..], more].concat();
-                let ended = run(route, plan, &TREE, &options, &|faults| {
-                    faults.cut_listing = Some(45);
-                });
-                let case = format!("{route:?} {plan:?} {options:?}\n{}", ended.text);
-                let planned = |objects: &BTreeMap<String, _>| {
-                    let mut objects = objects.clone();
-                    objects.retain(|key, _| !key.ends_with("-extra"));
-                    objects
-                };
-                assert!(planned(&ended.objects) == planned(&asks.objects), "{case}");
+                // The first request asks for 2 or 40.
+                for cut in [1, 20, 45] {
+                    let first = matches!(plan, Plan::Undocumented | Plan::StreamedToUndocumented);
+                    if cut < 45 && !(first && more.is_empty()) {
+                        continue;
+                    }
+                    let ended = run(route, plan, &TREE, &options, &|faults| {
+                        faults.cut_listing = Some(cut);
+                    });
+                    let case = format!("{route:?} {plan:?} {options:?} {cut}\n{}", ended.text);
+                    assert_eq!(ended.code, Some(0), "{case}");
+                    let planned = |objects: &BTreeMap<String, _>| {
+                        let mut objects = objects.clone();
+                        objects.retain(|key, _| !key.ends_with("-extra"));
+                        objects
+                    };
+                    assert!(planned(&ended.objects) == planned(&asks.objects), "{case}");
+                }
             }
         }
     }
+}
+
+/// Pruning goes by what is there after the copy, not by what a listing has shown
+/// before.
+#[test]
+fn pruning_deletes_what_is_there_after_the_copy() {
+    const EARLY: &str = "copy/a/f000-extra";
+    const LATE: &str = "copy/a/f000-late";
+    for route in ROUTES {
+        for policy in POLICIES {
+            for plan in [Plan::Undocumented, Plan::ListedFirst] {
+                let ended = run(route, plan, &TREE, &[policy, "--prune"], &|faults| {
+                    let change = |state: &mut State| {
+                        let id = |key: &str| ("backup".to_owned(), key.to_owned());
+                        let object = state.objects.remove(&id(EARLY)).unwrap();
+                        assert!(state.objects.insert(id(LATE), object).is_none());
+                    };
+                    faults.after_listing = Some((&[EARLY, LATE], change));
+                });
+                let case = format!("{route:?} {plan:?} {policy}\n{}", ended.text);
+                assert_eq!(ended.code, Some(0), "{case}");
+                let left = ended.objects.keys();
+                let left: Vec<_> = left
+                    .filter(|key| key.contains("-extra") || *key == LATE)
+                    .collect();
+                assert_eq!(left, Vec::<&String>::new(), "{case}");
+                // It came in place of another one.
+                assert!(
+                    ended.text.contains("32 deletions planned, 32 removed"),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// An object of another size can have been replaced by the time that the copy
+/// asks. How it is compared then does not depend on what the listing showed.
+#[test]
+fn an_object_that_changed_after_the_listing_is_compared_as_it_is() {
+    let source: Vec<_> = (0..80)
+        .map(|i| (format!("tree/f{i:03}"), format!("contents {i:03}")))
+        .collect();
+    fn seeds<'a>(objects: &'a [(String, String)], bucket: &'a str) -> Vec<Seed<'a>> {
+        let objects = objects.iter();
+        objects
+            .map(|(key, body)| (bucket, &**key, body.as_bytes(), &[][..]))
+            .collect()
+    }
+    let mut old = source.clone();
+    old[3].1 = "older and longer contents".into();
+    for more in [&[][..], &["--if-exists=error-if-different"], &["--prune"]] {
+        for (documented, first) in [("0", "0"), ("1", "0"), ("1", "1")] {
+            let temp = crate::test_support::tempdir().unwrap();
+            let source = Store::start("source-key", &seeds(&source, "data"));
+            let destination = Store::start("destination-key", &seeds(&old, "backup"));
+            source.faults.lock().unwrap().report_checksums = true;
+            {
+                let mut faults = destination.faults.lock().unwrap();
+                faults.report_checksums = true;
+                let change = |state: &mut State| {
+                    let id = ("backup".to_owned(), "tree/f003".to_owned());
+                    let object = state.objects.get_mut(&id).unwrap();
+                    object.body = b"contents 003".to_vec();
+                };
+                faults.after_listing = Some((&["tree/f003"], change));
+            }
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            let output = command
+                .env("SYQ_TEST_S3_DIVIDE_LISTINGS", documented)
+                .env("SYQ_TEST_S3_LIST_FIRST", first)
+                .args(["cp", "--no-progress", "--from", "src://data/tree"])
+                .args(["--to", "dst://backup/tree", "--only-existing"])
+                .args(more)
+                .capture_output()
+                .unwrap();
+            let case = format!("{documented} {first} {more:?}\n{}", output_text(&output));
+            assert!(output.status.success(), "{case}");
+            assert!(case.contains("80 matched"), "{case}");
+            assert!(!destination.log().iter().any(Request::writes), "{case}");
+        }
+    }
+}
+
+/// A service that names the only directory of the destination, although it was
+/// asked for the objects, does not show that there are none.
+#[test]
+fn a_directory_named_instead_of_its_objects_is_not_empty() {
+    let names: Vec<_> = (0..80).map(|i| format!("tree/d/f{i:03}")).collect();
+    let seeds = |bucket, body: &'static [u8]| -> Vec<Seed<'_>> {
+        let seeds = names.iter();
+        seeds
+            .map(|name| (bucket, name.as_str(), body, &[][..]))
+            .collect()
+    };
+    let source = Store::start("source-key", &seeds("data", b"ours"));
+    for documented in ["0", "1", source.address.as_str()] {
+        for (policy, left) in [
+            ("--if-exists=keep", &b"theirs"[..]),
+            ("--only-existing", b"ours"),
+        ] {
+            let destination = Store::start("destination-key", &seeds("backup", b"theirs"));
+            {
+                let mut faults = destination.faults.lock().unwrap();
+                faults.name_directories = true;
+                faults.ignore_conditions = true;
+            }
+            let temp = crate::test_support::tempdir().unwrap();
+            let mut command = syq(temp.path());
+            configure(&mut command, &source, &destination);
+            let output = command
+                .env("SYQ_TEST_S3_DIVIDE_LISTINGS", documented)
+                .args(["cp", "--no-progress", "--from", "src://data/tree"])
+                .args(["--to", "dst://backup/tree", policy])
+                .capture_output()
+                .unwrap();
+            let case = format!("{documented} {policy}\n{}", output_text(&output));
+            assert!(output.status.success(), "{case}");
+            for name in &names {
+                assert_eq!(
+                    destination.object("backup", name).unwrap().body,
+                    left,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A key that is listed behind those that follow it has been taken for missing
+/// by then. The copy does not end as if all were well.
+#[test]
+fn a_key_out_of_order_does_not_leave_its_object_out_unnoticed() {
+    let names: Vec<_> = (0..600).map(|i| format!("tree/f{i:03}")).collect();
+    let source: Vec<Seed<'_>> = names
+        .iter()
+        .map(|name| ("data", name.as_str(), &b"contents"[..], &[][..]))
+        .collect();
+    // Enough are missing for the listing to go on to its end.
+    let old: Vec<Seed<'_>> = names
+        .iter()
+        .step_by(2)
+        .map(|name| ("backup", name.as_str(), &b"old"[..], &[][..]))
+        .collect();
+    let temp = crate::test_support::tempdir().unwrap();
+    let source = Store::start("source-key", &source);
+    let destination = Store::start("destination-key", &old);
+    {
+        let mut faults = destination.faults.lock().unwrap();
+        faults.page_size = Some(60);
+        faults.first_listed_last = true;
+    }
+    let mut command = syq(temp.path());
+    configure(&mut command, &source, &destination);
+    let output = command
+        .env("SYQ_TEST_S3_DIVIDE_LISTINGS", "1")
+        .args(["cp", "--no-progress", "--from", "src://data/tree"])
+        .args(["--to", "dst://backup/tree", "--only-existing"])
+        .capture_output()
+        .unwrap();
+    let first = destination.object("backup", "tree/f000").unwrap();
+    let left_out = first.body == b"old";
+    assert!(
+        !(output.status.success() && left_out),
+        "{}",
+        output_text(&output)
+    );
+    // It did come to that key.
+    assert!(
+        output_text(&output).contains("out of UTF-8 byte order"),
+        "{}",
+        output_text(&output)
+    );
 }
 
 /// Credentials for the directory that is copied to are enough, also to prune
@@ -532,17 +730,25 @@ fn conditions_on_the_destination_are_not_judged_by_a_listing() {
 /// Nothing at the destination can be kept. One request tells that, and the
 /// others that a preview would send tell no more than which kind each object is.
 #[test]
-fn a_preview_into_an_empty_directory_asks_about_nothing() {
-    let places = ["--from", "src://data/tree", "--to", "@://backup/new"];
-    for policy in POLICIES {
-        for plan in PLANS {
-            for options in [&[policy][..], &[policy, "--dry-run"]] {
-                let ended = run(Route::Relay, plan, &places, options, &|_| {});
-                let case = format!("{plan:?} {options:?}\n{}", ended.text);
-                assert_eq!(ended.code, Some(0), "{case}");
-                let asked = [ended.asked, ended.asked_source].concat();
-                let asked: Vec<_> = asked.iter().filter(|key| key.contains("/f")).collect();
-                assert_eq!(asked, Vec::<&String>::new(), "{case}");
+fn a_copy_into_an_empty_directory_asks_about_nothing() {
+    // All, or few.
+    for from in ["src://data/tree", "src://data/tree/a"] {
+        let places = ["--from", from, "--to", "@://backup/new"];
+        for policy in POLICIES {
+            for plan in PLANS {
+                let streams = matches!(plan, Plan::Streamed | Plan::StreamedToUndocumented);
+                if streams && from.ends_with("/a") {
+                    continue;
+                }
+                for options in [&[policy][..], &[policy, "--dry-run"]] {
+                    let ended = run(Route::Relay, plan, &places, options, &|_| {});
+                    let case = format!("{from} {plan:?} {options:?}\n{}", ended.text);
+                    assert_eq!(ended.code, Some(0), "{case}");
+                    assert_eq!(ended.listed, ["new/"], "{case}");
+                    let asked = [ended.asked, ended.asked_source].concat();
+                    let asked: Vec<_> = asked.iter().filter(|key| key.contains("/f")).collect();
+                    assert_eq!(asked, Vec::<&String>::new(), "{case}");
+                }
             }
         }
     }

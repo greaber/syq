@@ -1055,9 +1055,6 @@ fn rely(
     trusted: bool,
 ) -> Listed {
     match (complete, reached, empty_absent) {
-        // What a listing leaves out that only tells what is there can lie
-        // beneath a prefix that was empty.
-        (Some(Listed::Unknown), _, Some(absent)) => absent,
         (Some(listed), _, _) => listed,
         // A positive listing result from a concurrent listing always beats an
         // earlier empty probe so an object that appeared after the probe is

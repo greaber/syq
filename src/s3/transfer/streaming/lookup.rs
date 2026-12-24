@@ -232,7 +232,7 @@ impl Lookup {
             let page = match page {
                 Ok(page) => page,
                 Err(error) => {
-                    self.stopped(&error);
+                    self.stopped(error)?;
                     return Ok(State::Unknown);
                 }
             };
@@ -248,10 +248,16 @@ impl Lookup {
         Ok(State::Unknown)
     }
 
-    fn stopped(&self, error: &anyhow::Error) {
+    /// Go on without the rest of the listing. A copy that can do without all of
+    /// it does not mention that.
+    fn stopped(&self, error: anyhow::Error) -> Result<()> {
+        if self.optional {
+            return self.engine.optional_listing(Err(error));
+        }
         self.engine.progress.warning(&format!(
             "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
         ));
+        Ok(())
     }
 
     /// The jobs that follow come from another source: their keys may sort
@@ -349,14 +355,12 @@ impl Lookup {
                     Err(Stopped::Fatal(error))
                         if self.optional && !(follower.unordered && args.existing) =>
                     {
-                        self.engine.optional_listing(Err(error))?;
+                        self.stopped(error)?;
                         Listed::Unknown
                     }
                     Err(Stopped::Fatal(error)) => return Err(error),
                     Err(Stopped::Later(error)) => {
-                        self.engine.progress.warning(&format!(
-                            "S3 destination listing stopped; each destination key it did not reach is checked with its own request: {error:#}"
-                        ));
+                        self.stopped(error)?;
                         Listed::Unknown
                     }
                 }
