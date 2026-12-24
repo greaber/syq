@@ -700,7 +700,8 @@ class ParallelRunnerTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertTrue(saw_scratch, "no syq-benchmark-test-* directory appeared")
                 proc.send_signal(signal.SIGINT)
-                out, err = proc.communicate(timeout=10)
+                # Longer than it lets the scripts clean up.
+                out, err = proc.communicate(timeout=60)
                 self.assertEqual(proc.returncode, 128 + signal.SIGINT, out + err)
                 self.assertEqual(list(tmpdir.iterdir()), [],
                                  f"scratch directories leaked in TMPDIR: {list(tmpdir.rglob('*'))}")

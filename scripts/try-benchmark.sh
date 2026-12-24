@@ -64,7 +64,9 @@ Only newly created syq-bench.* directories are used. Existing data is not copied
 HELP
 }
 fail() { printf 'Benchmark: %s\n' "$*" >&2; exit 1; }
-quote() { printf '%s\n' "$1" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/"; }
+# On macOS, bash keeps a message that it could not write, and adds it to its next
+# output, so that must not be the path.
+quote() { echo > /dev/null; printf '%s\n' "$1" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/"; }
 ask() {
     local answer
     printf '%s [%s]: ' "$1" "$2" >&2
@@ -106,6 +108,9 @@ terminal_group() {
 cleanup() {
     local status=$? attempt
     trap - EXIT INT TERM HUP
+    # Clean up even if nobody reads the messages any more.
+    trap '' PIPE
+    set +e
     [[ -z $terminal_pgid ]] || terminal_group "$terminal_pgid" || :
     if [[ -n $active_pid ]]; then
         printf 'Stopping benchmark workers...\n' >&2
