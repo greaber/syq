@@ -94,8 +94,8 @@ struct OwnDirectory {
 }
 
 impl OwnDirectory {
-    /// Create one beside `target`, unless it would have an access list that
-    /// tells for whom (`Root::create_private_directory`).
+    /// Create one beside `target`, or none where new files inherit an access
+    /// list (`Root::create_private_directory`).
     fn create(target: &RootedTarget, apart: sidecars::Apart<'static>) -> Result<Option<Self>> {
         let mut random = [0; 10];
         getrandom::fill(&mut random).context("name a temporary directory")?;
