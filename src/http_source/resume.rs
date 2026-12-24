@@ -53,7 +53,7 @@ pub(super) fn worth_keeping() -> Duration {
 /// that redirect to a signed link sign a new one each time. In the formats that
 /// are known here, what signs a link and limits its time says nothing about the
 /// file, and does not count. All else does, as it is written.
-fn named(url: &Url) -> String {
+pub(super) fn named(url: &Url) -> String {
     let fields: Vec<_> = (url.query().unwrap_or_default().split('&'))
         .map(|field| {
             let name = field.split_once('=').map_or(field, |(name, _)| name);

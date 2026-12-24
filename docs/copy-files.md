@@ -47,6 +47,9 @@ faster. When one breaks, syq asks again for what is missing. The copy fails if
 the file changes on the server and syq can't get the rest of the version it
 began with, or if the file arrives at a different length than announced.
 
+Some servers redirect to a link that expires, often after an hour or less. If a
+download takes longer, syq asks the URL for a new link and goes on.
+
 If a download stops, run the same command again. Syq keeps what it has in a
 hidden partial file beside the destination, and downloads only the rest. It
 starts over if the URL differs or now leads elsewhere, if the file has changed
