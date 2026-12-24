@@ -256,28 +256,36 @@ async fn a_small_request_is_only_given_up_without_an_answer() {
     }
 }
 
-/// A new connection doubles what it moves in each round trip until it is up to speed. It
-/// does not give away more than any other.
+/// A new connection doubles what it moves in each round trip until it is up to speed, so it
+/// takes long for what others bring at once. It goes on beside the one that helps it, and
+/// keeps no more than it can bring meanwhile.
 #[tokio::test(start_paused = true)]
-async fn one_that_comes_up_to_speed_does_not_crawl() {
-    let mut copy = Copy::new(16, 16 * 8 * MIB);
+async fn one_that_comes_up_to_speed_gets_help() {
+    let mut copy = Copy::new(16, 15 * 8 * MIB + 2 * MIB);
     copy.with_idle(15).await;
-    copy.ask(8 * MIB, 0).await;
+    copy.ask(2 * MIB, 0).await;
     tokio::time::sleep(ANSWER).await;
-    let mut piece = 32 << 10;
-    for _ in 0..6 {
-        copy.requests[0].moves(piece);
-        piece = (2 * piece).min(800 << 10);
+    let mut brings = 16 << 10;
+    while copy.requests[0].given.is_empty() {
+        assert!(brings <= 128 << 10);
+        copy.requests[0].moves(brings);
+        brings *= 2;
         tokio::time::sleep(ROUND).await;
     }
-    assert!(!copy.requests[0].given.is_empty());
-    for piece in &copy.requests[0].given {
-        assert!(
-            piece.ahead.is_some() && piece.range.start > 2 * MIB,
-            "{:?}",
-            piece.range
-        );
-    }
+    let request = &copy.requests[0];
+    let piece = &request.given[0];
+    assert!(piece.ahead.is_some());
+    // It brings 8 times as much within three round trips. The others need two for an answer.
+    let keeps = piece.range.start - request.bytes;
+    assert!(
+        (3 * request.bytes..12 * request.bytes).contains(&keeps),
+        "{keeps}"
+    );
+    assert!(
+        piece.range.end - piece.range.start > MIB,
+        "{:?}",
+        piece.range
+    );
 }
 
 /// The connection is not to blame if the disk is slow.
@@ -334,24 +342,26 @@ async fn a_failed_file_does_not_keep_others_from_giving_anything_away() {
     assert_eq!(copy.requests[0].given.len(), 1);
 }
 
-/// What comes ahead of its turn takes memory, so only so much is given away for that. A
-/// request that crawls still gets help.
+/// What comes ahead of its turn takes memory, so only so much is given away for that. Without
+/// room, another one can take over a slow request. It would not save anything with others.
 #[tokio::test(start_paused = true)]
 async fn only_so_much_waits_in_memory() {
-    let mut copy = Copy::new(32, 12 * 200 * MIB + 20 * 8 * MIB);
+    let mut copy = Copy::new(32, 12 * 200 * MIB + 2 * 8 * MIB + 18 * 8 * MIB);
     for _ in 0..12 {
         copy.ask(200 * MIB, 40 * MIB).await;
     }
-    copy.ask(8 * MIB, 8 * MIB).await;
-    copy.with_idle(19).await;
+    for speed in [8, 16] {
+        copy.ask(8 * MIB, speed * MIB).await;
+    }
+    copy.with_idle(18).await;
     copy.run(0.02).await;
     let given = |requests: &[Request]| -> Vec<bool> {
         let given = requests.iter().flat_map(|request| &request.given);
         given.map(|piece| piece.ahead.is_some()).collect()
     };
     assert_eq!(given(&copy.requests[..12]), [true; 8]);
-    assert_eq!(given(&copy.requests[12..]), [false]);
-    assert_eq!(copy.active(), 13 + 9);
+    assert_eq!(given(&copy.requests[12..]), [false; 2]);
+    assert_eq!(copy.active(), 14 + 10);
 }
 
 /// The user may limit the requests for one object. Then another one replaces a request that
