@@ -554,6 +554,7 @@ mod tests {
         let results = write(&mut ops, puts(9));
         assert!(results.iter().all(Result::is_ok), "{results:?}");
         assert_eq!(fs::read_dir(many).unwrap().count(), 9);
-        assert_eq!(CREATED.get(), 0);
+        // Other directories can still have one beside their files.
+        assert_eq!((CREATED.get(), ops.stages_beside), (0, false));
     }
 }
