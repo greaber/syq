@@ -569,6 +569,65 @@ fn an_inheriting_sidecar_takes_no_bytes_its_readers_could_not_read() {
     }
 }
 
+/// The same goes for contents that a search moves, and for the blocks beside
+/// them.
+#[cfg(debug_assertions)]
+#[test]
+fn an_inheriting_sidecar_takes_no_moved_contents_its_readers_could_not_read() {
+    let secret = vec![b's'; 256 << 10];
+    for mib in [6, 70] {
+        for inherits in [false, true] {
+            let kept = prng(mib << 20, 967);
+            let middle = kept.len() / 2;
+            let old = [&kept[..middle], &secret, &kept[middle..]].concat();
+            let new = [
+                b"inserted",
+                &kept[..middle],
+                &prng(secret.len(), 968),
+                &kept[middle..],
+            ]
+            .concat();
+            let copy = super::block_reuse::Replacement::new(&new, &old, false);
+            let t = &copy.t;
+            let file = t.path("dst/file");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            if inherits {
+                chmod(
+                    &t.path("dst"),
+                    &["+a", "user:nobody allow read,file_inherit"],
+                );
+            }
+            assert!(acl(&file).is_empty());
+            // The first block that differs is sent after the search has ended.
+            let (held, go_on) = (t.path("held"), t.path("go-on"));
+            let mut child = copy
+                .command("results", &[])
+                .env("SYQ_TEST_HOLD_REQUEST", "write")
+                .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+                .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            wait_for_confinement_marker(&mut child, &held, "a write after the search");
+            let stages = partial_files(&t.path("dst"));
+            assert_eq!(stages.len(), 1, "{stages:?}");
+            let staged = read(&stages[0]);
+            assert_eq!(acl(&stages[0]).is_empty(), !inherits);
+            release_confinement_barrier(&go_on);
+            let output = child.wait_with_output().unwrap();
+            assert_output_ok(&output);
+            assert!(read(&file) == new);
+            assert!(stderr_of(&output).contains("\nfound "), "{output:?}");
+            let shown = staged.windows(4096).any(|part| part == &secret[..4096]);
+            assert!(
+                !(inherits && shown),
+                "{mib}: the old file's bytes were staged"
+            );
+        }
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn new_in_place_files_are_private_before_their_acl_is_set() {

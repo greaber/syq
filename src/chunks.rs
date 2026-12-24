@@ -251,7 +251,8 @@ pub(crate) struct Piece {
 }
 
 /// What of `window`, a part of the new file that begins and ends where blocks
-/// do, the old one probably holds: in order, and in whole blocks. Chunks under
+/// do, the old one probably holds: in order, in whole blocks, and each place
+/// once, whatever the list says. Chunks under
 /// `least` bytes, which only the end of a file leaves, are never found: whoever
 /// sent them would learn whether a guess at a few bytes was right.
 pub(crate) fn find<'a>(
@@ -269,12 +270,13 @@ pub(crate) fn find<'a>(
     for (to, chunk) in new.iter().flat_map(Part::places) {
         let len = u64::from(chunk.len);
         let last = found.last().copied();
-        if chunk.len < least || last.is_some_and(|last| to < last.to) {
+        let known = last.map_or(0, |last| last.to.saturating_add(last.len));
+        if chunk.len < least || to < known {
             continue;
         }
         // Prefer what follows the last piece: a chunk can occur often.
         let follows = last
-            .filter(|last| last.to.checked_add(last.len) == Some(to))
+            .filter(|_| to == known)
             .map(|last| last.from + last.len)
             .filter(|from| by_place.get(from) == Some(&chunk));
         match (follows, by_chunk.get(&chunk)) {

@@ -189,6 +189,19 @@ fn strange_lists_do_no_harm() {
             assert!(piece.from + piece.len <= 64 << 16);
         }
     }
+    // The same place again and again, in one list and in several.
+    let again = |start: u64| Part {
+        start,
+        chunks: vec![chunk(4 << 16, 9), chunk(0, 1), chunk(4 << 16, 9)],
+    };
+    let old = Part {
+        start: 0,
+        chunks: vec![chunk(4 << 16, 9)],
+    };
+    let new: Vec<Part> = (0..1000).map(|i| again((1 << 20) + i % 7)).collect();
+    let found = find([&old].into_iter(), &new, window, 1);
+    let written: u64 = found.iter().map(|piece| piece.len).sum();
+    assert!(written <= window.1 - window.0, "{written}");
 }
 
 #[test]

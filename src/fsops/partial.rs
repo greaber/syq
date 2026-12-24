@@ -1580,11 +1580,14 @@ impl FsOps {
             None if basis_size.is_some() => output.metadata()?.len(),
             None => 0,
         };
-        let reusable = reusable_len(old_len, len, self.whole_unit_writes);
+        // A comparison of what is staged would show a hash of the short end of
+        // the older contents. The block with that end never matches anyway.
+        let whole_units = self.whole_unit_writes || stage_only;
+        let reusable = reusable_len(old_len, len, whole_units);
         if input.is_none() {
             // The stage's own contents, before anything is hashed: the hashes
             // tell what it keeps.
-            keep_reusable(&output, len, self.whole_unit_writes)?;
+            keep_reusable(&output, len, whole_units)?;
         }
         // Another process can change the donor all the same. A sender that may
         // read what the destination holds learns nothing from that.
@@ -4938,12 +4941,11 @@ impl FsOps {
                 path,
                 copy_id,
                 attempt,
-                search,
                 window,
                 fill,
                 pieces,
             } => self
-                .seed_moved(path, copy_id, *attempt, (*search, *window, *fill), pieces)
+                .seed_moved(path, copy_id, *attempt, (*window, *fill), pieces)
                 .map(|()| Response::Ok),
             Request::HashBlocks {
                 off,

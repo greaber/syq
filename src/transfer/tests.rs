@@ -14982,3 +14982,68 @@ fn an_unidentified_source_filesystem_may_be_a_network_mount() {
     assert!(may_be_network(Some(&hint(true))));
     assert!(may_be_network(None));
 }
+
+/// Where contents repeat, the lists are soon there, and a search could have the
+/// whole file filled before anybody compares a part of it.
+#[test]
+fn a_search_does_not_get_far_ahead_of_the_comparison() {
+    use crate::chunks::{Chunk, Part, SEGMENT};
+    use crate::sched::RangeSplit;
+    let gib = 1 << 30;
+    let size = 4 * gib;
+    let sched = Arc::new(Sched::new(4 << 20, 32 << 20));
+    let mut file = pipeline_job(b"source", size);
+    let mut old = file.data.entry.to_entry();
+    old.size -= 8;
+    file.dst_entry = Some(old);
+    sched.push_file(file);
+    sched.scan_done();
+    assert!(matches!(sched.next(), Item::File(0)));
+    let searched = Some(RangeSplit::SEARCHED);
+    let handle = sched
+        .start_ranges_with(0, vec![(0, size)], None, searched)
+        .unwrap();
+    let job = sched.jobs.lock().unwrap().snapshot(0);
+    let answer = |request| match request {
+        Request::ListChunks { from, to, .. } => {
+            let parts = (from..to).step_by(SEGMENT as usize);
+            let chunk = Chunk {
+                len: 1 << 18,
+                hash: 5,
+            };
+            let part = |start| Part {
+                start,
+                chunks: vec![chunk; (SEGMENT >> 18) as usize],
+            };
+            Response::Chunks(parts.map(part).collect())
+        }
+        Request::SeedMoved { .. } => Response::Ok,
+        other => panic!("unexpected {other:?}"),
+    };
+    let [src, dst] = [(); 2].map(|()| {
+        Arc::new(Mutex::new(PipelineState {
+            answer: Some(Box::new(answer)),
+            ..Default::default()
+        }))
+    });
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    worker.transfer_searching_range(&job, &handle).unwrap();
+    let state = dst.lock().unwrap();
+    let filled = |requests: &[Request]| -> u64 {
+        let spans = requests.iter().filter_map(|request| match request {
+            Request::SeedMoved { window, .. } => Some(window.1 - window.0),
+            _ => None,
+        });
+        spans.sum()
+    };
+    // What was sent and not answered, whenever a reply was taken.
+    let waited = state.sent_at_receive.iter().enumerate();
+    let most = waited.map(|(taken, &sent)| filled(&state.requests[taken..sent]));
+    let most = most.max().unwrap();
+    assert!((1..=128 << 20).contains(&most), "{most}");
+    let all = filled(&state.requests);
+    assert!((256 << 20..448 << 20).contains(&all), "{all}");
+    assert_eq!(sched.queued_bytes_of(0), all);
+    // The rest of the search waits in the queue.
+    assert!(!sched.range_done(&handle));
+}

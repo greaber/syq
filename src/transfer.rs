@@ -845,8 +845,8 @@ pub struct Opts {
     pub source_removals: Option<source_removal::SourceRemovals>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
     pub moving: bool,
-    /// The devices of a move's sources on which another inode number is another
-    /// file (`fsops::kind_numbers_files`).
+    /// The devices of the sources on which another inode number is another file
+    /// (`fsops::kind_numbers_files`).
     pub numbered_devices: std::sync::OnceLock<std::collections::HashSet<u64>>,
     /// Those on which it can be the same file: memory cards (`fs_caps::kind_is_card`).
     pub cards: std::sync::OnceLock<std::collections::HashSet<u64>>,
@@ -5004,23 +5004,22 @@ fn run_transfer(
                 .iter()
                 .all(|root| root.filesystem.as_ref() == Some(first))
         });
-    if opts.moving {
-        let devices = |of_kind: fn(&str) -> bool| {
-            let filesystems = registered_sources
-                .iter()
-                .filter_map(|root| root.filesystem.as_ref());
-            let devices = filesystems
-                .filter(|filesystem| of_kind(&filesystem.kind))
-                .map(|filesystem| filesystem.device);
-            devices.collect()
-        };
-        opts.numbered_devices
-            .set(devices(crate::fsops::kind_numbers_files))
-            .expect("source devices set once");
-        opts.cards
-            .set(devices(syq_rooted::fs_caps::kind_is_card))
-            .expect("source devices set once");
-    }
+    // For `Opts::source_replaced`.
+    let devices = |of_kind: fn(&str) -> bool| {
+        let filesystems = registered_sources
+            .iter()
+            .filter_map(|root| root.filesystem.as_ref());
+        let devices = filesystems
+            .filter(|filesystem| of_kind(&filesystem.kind))
+            .map(|filesystem| filesystem.device);
+        devices.collect()
+    };
+    opts.numbered_devices
+        .set(devices(crate::fsops::kind_numbers_files))
+        .expect("source devices set once");
+    opts.cards
+        .set(devices(syq_rooted::fs_caps::kind_is_card))
+        .expect("source devices set once");
     source_roots
         .set(registered_sources)
         .expect("source roots set once");

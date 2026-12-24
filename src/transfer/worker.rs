@@ -2317,7 +2317,6 @@ impl Worker {
         let mut searched = None;
 
         let planned: Result<Plan> = (|| {
-            self.end_lost_searches(idx, &job)?;
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
                 anyhow::ensure!(
                     self.opts.if_exists != Some(crate::cli::IfExists::Error),
@@ -2343,11 +2342,13 @@ impl Worker {
             }
 
             if job.comparison == RangeComparison::Moved {
-                if !self.search_small(idx, &job)? {
-                    return Ok(Plan::Regroup);
-                }
-                searched = Some(crate::sched::RangeSplit::SEEDED);
-                return Ok(Plan::Send(vec![(0, size)]));
+                return Ok(match self.search_small(idx, &job)? {
+                    None => Plan::Regroup,
+                    Some(split) => {
+                        searched = split;
+                        Plan::Send(vec![(0, size)])
+                    }
+                });
             }
 
             // A file a grouped comparison already found different, or could not

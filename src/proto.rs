@@ -1637,16 +1637,12 @@ pub(crate) enum WireRequest<Data> {
     /// Copy pieces of the existing file to other places in the private output,
     /// within `window`. With `fill`, blocks that no piece covers get what the
     /// existing file holds at their own place. The caller compares it all: it
-    /// is only likely to be right.
-    ///
-    /// Nothing is written once a later `search` has asked for something, even
-    /// for no pieces: what was asked for on a connection that has been lost
-    /// must not be written after the comparison.
+    /// is only likely to be right. So this must not be carried out after that,
+    /// which `GaveUp` sees to if the connection is lost.
     SeedMoved {
         path: PathBytes,
         copy_id: CopyId,
         attempt: u32,
-        search: u32,
         window: (u64, u64),
         fill: bool,
         pieces: Vec<crate::chunks::Piece>,

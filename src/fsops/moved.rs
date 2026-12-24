@@ -43,22 +43,25 @@ impl FsOps {
         path: &[u8],
         copy_id: &CopyId,
         attempt: u32,
-        (search, window, fill): (u32, (u64, u64), bool),
+        (window, fill): ((u64, u64), bool),
         pieces: &[Piece],
     ) -> Result<()> {
         anyhow::ensure!(!self.whole_unit_writes, "invalid request to move contents");
         let target = self.destination_mutation_target(path)?;
-        let latest = stages::search(stages::of(self.stage_scope, &target, copy_id, false))
+        let stage = stages::get(stages::of(self.stage_scope, &target, copy_id, false))?
             .context("no output to move contents to")?;
-        let mut latest = latest.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(*latest <= search, "a later search goes on with this file");
-        *latest = search;
-        if window.0 >= window.1 {
-            return Ok(());
-        }
+        #[cfg(debug_assertions)]
+        anyhow::ensure!(
+            std::env::var("SYQ_TEST_SPOIL_SEARCH").as_deref() != Ok("refuse"),
+            "test refusal to move contents"
+        );
         #[cfg(debug_assertions)]
         let pieces = &spoilt_for_test(pieces, window)[..];
         let old = target.root.open_regular_read(&target.relative)?;
+        anyhow::ensure!(
+            SeedAccess::new(&stage.file).admits(&old),
+            "the output could be read by more users than the existing file"
+        );
         let metadata = old.metadata()?;
         let sparse = self.sparse || metadata.blocks().saturating_mul(512) < metadata.len();
         // A source must not have the short end of the old file hashed.

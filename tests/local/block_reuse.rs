@@ -1019,8 +1019,8 @@ fn by_default_an_appended_remote_file_reuses_its_old_blocks() {
 /// A copy of files over old ones, with a remote end some way off: nothing is
 /// searched for on a very short link. Only debug builds take the distance from
 /// the environment, so tests that need the search are for those.
-struct Replacement {
-    t: Tmp,
+pub(super) struct Replacement {
+    pub(super) t: Tmp,
     rsh: std::path::PathBuf,
     pull: bool,
     more: Vec<String>,
@@ -1029,7 +1029,7 @@ struct Replacement {
 }
 
 impl Replacement {
-    fn new(source: &[u8], old: &[u8], pull: bool) -> Self {
+    pub(super) fn new(source: &[u8], old: &[u8], pull: bool) -> Self {
         let t = Tmp::new();
         let rsh = fake_rsh(&t);
         t.expose_remote_syq();
@@ -1056,7 +1056,7 @@ impl Replacement {
         self
     }
 
-    fn command(&self, results: &str, variables: &[(&str, &str)]) -> Command {
+    pub(super) fn command(&self, results: &str, variables: &[(&str, &str)]) -> Command {
         let t = &self.t;
         self.resumed.set(!partial_files(&t.path("dst")).is_empty());
         let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
@@ -1417,21 +1417,163 @@ fn a_connection_lost_during_the_search_costs_little() {
     }
 }
 
+/// What a lost connection was asked to put into the staged file can be carried
+/// out late, and be wrong. The others compare the file only after that.
 #[cfg(debug_assertions)]
 #[test]
-fn a_read_that_fails_after_the_search_fails_the_file_and_keeps_the_old_one() {
+fn a_fill_of_a_lost_connection_does_not_change_the_finished_file() {
+    for mib in [9, 90] {
+        let old = prng(mib << 20, 963);
+        let source = [b"inserted", &old[..]].concat();
+        let mut copy = Replacement::new(&source, &old, false);
+        // The second login is the worker's. It goes through two processes that
+        // the test can end.
+        let rsh = copy.t.path("relayed-rsh");
+        executable(
+            &rsh,
+            br#"#!/bin/sh
+echo >> "$LOGINS"
+if [ "$(wc -l < "$LOGINS")" -ne 2 ]; then
+    exec "$REAL_RSH" "$@"
+fi
+mkfifo "$LOGINS.in" "$LOGINS.out"
+"$REAL_RSH" "$@" < "$LOGINS.in" > "$LOGINS.out" &
+cat < "$LOGINS.out" &
+echo $! $$ > "$LOGINS.relay"
+exec cat > "$LOGINS.in"
+"#,
+        );
+        let real = std::mem::replace(&mut copy.rsh, rsh);
+        let copy = copy.with(&["--resource-limits", "workers=1"]);
+        let [held, go_on, events, logins] =
+            ["held", "go-on", "events", "logins"].map(|name| copy.t.path(name));
+        let mut child = copy
+            .command("results", &[("SYQ_TEST_SPOIL_SEARCH", "places")])
+            .env("REAL_RSH", &real)
+            .env("LOGINS", &logins)
+            .env("SYQ_TEST_HANDED_WORKER_EVENTS", &events)
+            .env("SYQ_TEST_HOLD_REQUEST", "seed-moved")
+            .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+            .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &held, "the fill");
+        let relay = fs::read_to_string(copy.t.path("logins.relay")).unwrap();
+        let ended = Command::new("kill").args(relay.split_whitespace()).status();
+        assert!(ended.unwrap().success(), "{relay}");
+        let limit = std::time::Duration::from_secs(60);
+        wait_for("the connection to be given up", limit, || {
+            let events = fs::read_to_string(&events).unwrap_or_default();
+            events.contains("gave up")
+        });
+        // If the copy went on now, it would hardly take longer than this.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "{mib}: did not wait");
+        assert!(read(&copy.t.path("dst/file")) == old, "{mib}: did not wait");
+        release_confinement_barrier(&go_on);
+        let out = wait_for_child_output(child, limit);
+        copy.succeeded(&out, "results");
+    }
+}
+
+/// A receiver can refuse to move contents before it has staged anything. Then
+/// blocks at the same offsets are reused, as without a search.
+#[cfg(debug_assertions)]
+#[test]
+fn a_refused_fill_costs_no_reuse_in_place() {
+    for mib in [9, 90] {
+        let old = prng(mib << 20, 964);
+        let middle = old.len() / 2;
+        let source = [&old[..middle], b"inserted", &old[middle..]].concat();
+        for pull in [false, true] {
+            let copy = Replacement::new(&source, &old, pull);
+            let out = copy.run("results", &[("SYQ_TEST_SPOIL_SEARCH", "refuse")]);
+            assert!(stderr_of(&out).contains("\nfound "), "{out:?}");
+            let (sent, _) = copy.succeeded(&out, "results");
+            let most = (middle + middle / 4) as u64;
+            assert!(sent < most, "{mib} pull={pull}: {sent}");
+        }
+    }
+}
+
+/// What a source file shows of itself can be the same as of the one that takes
+/// its place, but for its number.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_source_of_the_same_size_and_times_is_known_for_another() {
+    use std::os::unix::fs::MetadataExt as _;
+    let old = prng(45 << 20, 965);
+    let source = [b"inserted", &old[..]].concat();
+    let other = [b"another!", &prng(45 << 20, 966)[..]].concat();
+    for pull in [false, true] {
+        let copy = Replacement::new(b"new", b"old", pull).with(&["--resource-limits", "workers=2"]);
+        let t = &copy.t;
+        for tree in ["src", "dst"] {
+            fs::remove_file(t.path(&format!("{tree}/file"))).unwrap();
+        }
+        let next = t.path("next/file");
+        copy.add("dir/file", &source, &old);
+        write(&next, &other);
+        let first = t.path("src/dir/file");
+        for path in [&first, &next] {
+            set_mtime(path, 1_000_000_000);
+        }
+        // Until both get their change time within one tick of the clock.
+        let mode = |path| fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        let changed = |path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.ctime(), metadata.ctime_nsec())
+        };
+        let same = (0..100_000).any(|_| {
+            for path in [&first, &next, &first, &next] {
+                mode(path);
+            }
+            changed(&first) == changed(&next)
+        });
+        if !same {
+            eprintln!("note: this system never gives two files the same change time");
+            return;
+        }
+        let (held, go_on) = (t.path("held"), t.path("go-on"));
+        let mut child = copy
+            .command("results", &[])
+            .env("SYQ_TEST_HOLD_REQUEST", "seed-moved")
+            .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+            .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &held, "the fill");
+        // This changes nothing about the files in it.
+        fs::rename(t.path("src/dir"), t.path("before")).unwrap();
+        fs::rename(t.path("next"), t.path("src/dir")).unwrap();
+        release_confinement_barrier(&go_on);
+        let out = wait_for_child_output(child, std::time::Duration::from_secs(60));
+        assert_output_ok(&out);
+        let copied = read(&t.path("dst/dir/file"));
+        assert!(copied == other, "pull={pull}: {}", stderr_of(&out));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_write_that_fails_after_the_search_fails_the_file_and_keeps_the_old_one() {
     let old = prng(6 << 20, 891);
     let source = [b"inserted", &old[..]].concat();
-    let copy = Replacement::new(&source, &old, false);
-    let out = copy.run("failed", &[("SYQ_TEST_FAIL_READ_RANGE_NAME", "file")]);
-    assert_eq!(out.status.code(), Some(23), "{out:?}");
-    assert!(
-        stderr_of(&out).contains("test read-range failure"),
-        "{out:?}"
-    );
-    assert!(read(&copy.t.path("dst/file")) == old);
-    let out = copy.run("results", &[]);
-    copy.succeeded(&out, "results");
+    for pull in [false, true] {
+        let copy = Replacement::new(&source, &old, pull);
+        let out = copy.run("failed", &[("SYQ_TEST_FAIL_WRITE_RANGE_NAME", "file")]);
+        assert_eq!(out.status.code(), Some(23), "{out:?}");
+        let stderr = stderr_of(&out);
+        assert!(stderr.contains("\nfound "), "{stderr}");
+        assert!(stderr.contains("test range write failure"), "{stderr}");
+        assert!(read(&copy.t.path("dst/file")) == old);
+        let out = copy.run("results", &[]);
+        copy.succeeded(&out, "results");
+    }
 }
 
 #[test]
