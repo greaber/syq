@@ -1439,6 +1439,65 @@ fn a_pull_sends_only_what_changed_since_the_snapshot() {
     });
 }
 
+/// Bytes sent for `dst/item` by a pull from `src` with `--link-dest=old`.
+fn sent_with_an_older_version(tree: &Tmp, options: &[&str]) -> u64 {
+    let output = ssh_pull_command(tree, "--link-dest=old")
+        .arg("--results-fd=1")
+        .args(options)
+        .arg("--srcs-in")
+        .arg(tree.path("src"))
+        .args(["--into", "dst"])
+        .run()
+        .unwrap();
+    assert_output_ok(&output);
+    assert!(read(&tree.path("dst/item")) == read(&tree.path("src/item")));
+    let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+    let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+    result["bytes_transferred"].as_u64().unwrap()
+}
+
+/// `whole-file`, and a file under 1 MiB, take nothing from an older version,
+/// even where an earlier copy left a partial that holds nothing.
+#[test]
+fn a_pull_that_reuses_no_blocks_leaves_the_older_version_alone() {
+    for (len, options, reuses) in [
+        (4 << 20, &[][..], true),
+        (4 << 20, &["--transfer-strategy=whole-file"], false),
+        (512 << 10, &[], false),
+    ] {
+        for partial in [false, true] {
+            let tree = Tmp::new();
+            let data = prng(len, 47);
+            fixture(&tree, "src/item", &data);
+            fixture(&tree, "old/item", &data);
+            set_mtime(&tree.path("old/item"), TIME - 1);
+            if partial {
+                fixture(&tree, "dst/.item.syq-tmp.aaaaaaaaaaaaaaaa", b"");
+            }
+            let sent = sent_with_an_older_version(&tree, options);
+            let expected = if reuses { 0 } else { len as u64 };
+            assert_eq!(sent, expected, "{len} {options:?} {partial}");
+        }
+    }
+}
+
+/// `--open-noatime` holds for the older version too: it can have a name in the
+/// new copy already.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_older_version_is_read_without_changing_its_access_time() {
+    let tree = Tmp::new();
+    let data = prng(2 << 20, 53);
+    fixture(&tree, "src/item", &data);
+    fixture(&tree, "old/item", &data);
+    set_mtime(&tree.path("old/item"), TIME - 1);
+    set_atime(&tree.path("old/item"), TIME - 2);
+    let sent = sent_with_an_older_version(&tree, &["--open-noatime"]);
+    assert_eq!(sent, 0);
+    let old = tree.path("old/item").metadata().unwrap();
+    assert_eq!(old.atime(), TIME - 2);
+}
+
 #[test]
 fn snapshot_pull_coordinates_aliases_between_workers() {
     let tree = Tmp::new();

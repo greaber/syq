@@ -1432,6 +1432,7 @@ impl FsOps {
             self.try_clone_basis(
                 &target,
                 copy_id,
+                len,
                 final_ranges.is_none_or(|ranges| !ranges.is_empty()),
             )?;
         }
@@ -1528,7 +1529,9 @@ impl FsOps {
         }
         // With `--link-dest`, a snapshot can hold an older version.
         if input.is_none() && basis_size.unwrap_or(0) == 0 && len > 0 {
-            input = snapshots::older_file(&target).filter(|donor| access.admits(donor));
+            let open_noatime = self.inode_preservation.open_noatime;
+            input = snapshots::older_file(&target, len, open_noatime)
+                .filter(|donor| access.admits(donor));
         }
         // A donor's bytes go only into a sidecar created for them: an empty
         // one found at the name may have been opened while its mode was
@@ -1631,7 +1634,7 @@ impl FsOps {
                         input,
                         &output,
                         kept,
-                        !self.sparse,
+                        (!self.sparse, self.sparse),
                         stop,
                         || {
                             // Preserve sparse extents and successful clones. Dense
@@ -1815,6 +1818,7 @@ impl FsOps {
         &mut self,
         target: &RootedTarget,
         copy_id: &CopyId,
+        len: u64,
         allow_final: bool,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
@@ -1846,7 +1850,7 @@ impl FsOps {
                 donor = target.root.open_regular_read(&target.relative).ok();
             }
             if donor.is_none() {
-                donor = snapshots::older_file(target);
+                donor = snapshots::older_file(target, len, self.inode_preservation.open_noatime);
             }
             let Some(file) = donor else {
                 return Ok(None);
