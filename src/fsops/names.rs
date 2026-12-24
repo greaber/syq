@@ -111,8 +111,11 @@ fn with_one_number(
                 root.profile_on(entry.dev, &parent)
             }
         };
+        // What has no links is gone. ZFS with `normalization` still leads there by the other
+        // spelling of a name that has replaced it, until that is no longer cached.
+        let gone = entry.nlink == 0;
         // FAT, which has no links, makes up numbers.
-        if !profile.link_counts_trusted || !profile.hard_links {
+        if !profile.link_counts_trusted || !profile.hard_links || gone {
             let mut seen = HashMap::new();
             let mut found = found.iter().flatten().enumerate();
             let same = found.find_map(|(at, it)| Some((seen.insert((it.dev, it.ino), at)?, at)));
@@ -432,6 +435,25 @@ mod tests {
         assert_eq!(judged(&[2, 2]).unwrap(), verdicts);
         for groups in [&[2, 1][..], &[2, 3], &[4, 0], &[0, 4], &[]] {
             assert!(judged(groups).is_err(), "{groups:?}");
+        }
+    }
+
+    /// Then its number is that of what was replaced, and tells nothing about the name.
+    #[test]
+    fn a_name_that_leads_to_what_is_gone_is_told_by_the_list() {
+        let (_directory, root) = root_with(&["File", "file"]);
+        let paths = bytes(&["File", "file"]);
+        for (links, told_by_list) in [(1, false), (0, true)] {
+            let found = look_up(&root, &paths, 2).into_iter();
+            let mut found = found.collect::<Result<Vec<_>>>().unwrap();
+            found[0].as_mut().unwrap().nlink = links;
+            let sets = with_one_number(&root, &paths, &found).unwrap();
+            let sets: Vec<_> = sets
+                .iter()
+                .map(|set| (&set.members[..], set.numbered))
+                .collect();
+            let all = [(&[0, 1][..], false)];
+            assert_eq!(sets, &all[..usize::from(told_by_list)], "{links}");
         }
     }
 
