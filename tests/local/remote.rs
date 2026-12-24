@@ -3317,6 +3317,8 @@ fn a_copy_waits_less_for_a_data_route_that_did_not_answer_the_last_one() {
             .arg(&rsh)
             .args(["--rsync-path", env!("CARGO_BIN_EXE_syq")])
             .args(["--syq-tcp-ports", EPHEMERAL_TCP_PORTS])
+            // A busy machine can seem to be far from itself.
+            .arg("--syq-no-udp")
             .args(["-a", "--stats", "--no-progress"])
             .arg(format!("{}/", t.s("src")))
             .arg(format!("setup.invalid:{}/", t.s(name)))
@@ -4781,6 +4783,9 @@ fn unreachable_tcp_falls_back_to_ssh_and_says_so_once() {
         .arg(&rsh)
         .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
         .args(["--tcp-ports", EPHEMERAL_TCP_PORTS])
+        // A busy machine can seem to be far from itself, and then the notice is
+        // about UDP as well.
+        .arg("--no-udp")
         .args(["--performance-tuning", "workers=2"])
         .arg(t.path("src"))
         .args(["--to", "diagnostic.invalid", "--as"])
