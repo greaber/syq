@@ -242,18 +242,21 @@ combinations.
 
 Use `--transfer-strategy` to choose whether syq reuses data from the
 file it replaces. By default, copies between machines reuse matching
-blocks, so a change sends little more than what is new. That also goes for
-blocks that an insertion or a removal has moved, as in a database dump or an
-archive. Syq looks for those in files of 1 MiB or more whose size has changed,
-unless the network is likely to be faster than the search. Around each change,
-it sends a block or two of 64 KiB, and more in a download.
+blocks, so a change sends little more than what is new.
 
-Syq does not find every block that moved: not behind several large new parts,
-nor where contents moved much farther than the file changed in size. A copy that
-goes on from an earlier partial file only looks there. And syq does not look for
-moved blocks at all with `--in-place=update`, `--sparse`, `--link-dest`,
-expected hashes or tuning options, nor in signed copies between servers and
-copies through [receiving](receive.md).
+Syq also tries to find blocks that an insertion or a removal has moved, as in a
+database dump or an archive. It looks for them in files of 1 MiB or more whose
+size has changed, unless the network is likely to be faster than the search.
+Around each change, it sends a block or two of 64 KiB, and more in a download.
+
+This is an attempt, not a promise. It can miss blocks behind several large new
+parts, and contents that moved much farther than the file changed in size. Syq
+does not search an old file with less than a sixteenth of the new one's size, and
+stops searching in a copy after three files in a row in which it found little. A
+copy that goes on from an earlier partial file only looks there. Nor does syq
+look for moved blocks with `--in-place=update`, `--sparse`, `--link-dest`,
+expected hashes or tuning options, in signed copies between servers, or in copies
+through [receiving](receive.md).
 
 | Strategy | Behavior |
 |---|---|
