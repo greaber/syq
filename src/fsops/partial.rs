@@ -3235,7 +3235,9 @@ impl FsOps {
                     copy_id: *partial.id,
                     attempt,
                     blocks: Vec::new(),
-                    sparse: metadata.blocks().saturating_mul(512) < metadata.len(),
+                    // A snapshot's holes can be on a filesystem that has them
+                    // when this one does not.
+                    sparse: !older && metadata.blocks().saturating_mul(512) < metadata.len(),
                 });
             let retained: u64 = window
                 .blocks
@@ -3325,6 +3327,7 @@ impl FsOps {
         while pos < end {
             let n = (end - pos).min(block) as usize;
             let bytes = &mut buffer[..n];
+            let mut lost = false;
             {
                 let reading = self
                     .operation
@@ -3333,8 +3336,13 @@ impl FsOps {
                     let known = file.metadata()?;
                     self.read_end(&file, &known, end, || Ok(file.read_exact_at(bytes, pos)?))?
                         .context("invalid hash window")?;
-                } else {
-                    file.read_exact_at(bytes, pos)?;
+                } else if let Err(error) = file.read_exact_at(bytes, pos) {
+                    // As a clone, the stage can hold damaged blocks of an
+                    // older file: the source sends them again.
+                    lost = error.raw_os_error() == Some(libc::EIO);
+                    if !lost {
+                        return Err(error.into());
+                    }
                 }
                 reading.bytes(n as u64);
             }
@@ -3342,6 +3350,7 @@ impl FsOps {
                 let _hash = self
                     .operation
                     .span(crate::transfer_observations::Stage::Hashing);
+                let bytes = if lost { &[] } else { &*bytes };
                 hashes.push(self.hash_policy.algorithm.hash(bytes));
             }
             pos += n as u64;
