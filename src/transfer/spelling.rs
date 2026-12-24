@@ -84,7 +84,8 @@ pub(crate) struct Alike {
 }
 
 /// What `letter` comes to: `text`, and the sum of its marks. File systems put
-/// marks in one order, so theirs does not count here.
+/// marks in one order, so theirs does not count here. A few signs stand for whole
+/// words, such as `㌖` for `キロメートル`. Of these, `text` has not all of `len`.
 #[derive(Clone, Copy)]
 struct Known {
     letter: char,
@@ -121,7 +122,6 @@ impl Known {
                 known.marks = known.marks.wrapping_add(mixed(u64::from(part)));
                 continue;
             }
-            // Only signs that stand for whole words come to more.
             let mut buffer = [0; 4];
             let part = match korean(part) {
                 Some(letter) => {
@@ -133,8 +133,8 @@ impl Known {
             let at = usize::from(known.len);
             if let Some(room) = known.text.get_mut(at..at + part.len()) {
                 room.copy_from_slice(part);
-                known.len += part.len() as u8;
             }
+            known.len += part.len() as u8;
         }
         known
     }
@@ -318,6 +318,12 @@ impl Alike {
                     if known.letter != letter {
                         *known = Known::new(letter);
                     }
+                    if usize::from(known.len) > Known::MOST {
+                        // None of the letters in its word comes to as much.
+                        let name = std::str::from_utf8(bytes).ok()?;
+                        let name = DecomposingNormalizerBorrowed::new_nfkd().normalize(name);
+                        return self.spell(name.as_bytes());
+                    }
                     self.text[to..to + Known::MOST].copy_from_slice(&known.text);
                     to += usize::from(known.len);
                     marks = marks.wrapping_add(known.marks);
@@ -449,7 +455,7 @@ fn alphabet(letter: char) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{letter_at, spelling, Alike, Way};
+    use super::{letter_at, spelling, Alike, DecomposingNormalizerBorrowed, Known, Way};
 
     #[test]
     fn names_that_are_one_somewhere_get_one_number() {
@@ -485,6 +491,22 @@ mod tests {
             let numbers = names.iter().map(|name| alike.number(7, name.as_bytes()));
             let numbers: Vec<_> = numbers.collect();
             assert!(numbers.iter().all(|it| *it == numbers[0]), "{names:?}");
+        }
+    }
+
+    /// This includes signs that stand for whole words, such as `㌫` for `パーセント`.
+    #[test]
+    fn every_letter_is_one_with_what_it_consists_of() {
+        let mut alike = Alike::new();
+        for letter in (0x80..=0x10ffff).filter_map(char::from_u32) {
+            let name = format!("\u{e9}5{letter}.JPG");
+            let apart = DecomposingNormalizerBorrowed::new_nfkd().normalize(&name);
+            if apart.contains(letter) {
+                assert!(usize::from(Known::new(letter).len) <= Known::MOST);
+                continue;
+            }
+            let numbers = [&name, &*apart].map(|name| alike.number(7, name.as_bytes()));
+            assert_eq!(numbers[0], numbers[1], "{name} {apart}");
         }
     }
 
