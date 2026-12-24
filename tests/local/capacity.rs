@@ -208,7 +208,10 @@ fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(stderr_of(&out).contains("a-late-error"), "{out:?}");
-        assert!(read(&t.path("dst/z-existing")) == [3; 16384], "limit={limit}");
+        assert!(
+            read(&t.path("dst/z-existing")) == [3; 16384],
+            "limit={limit}"
+        );
         // Only the four 64-file groups already in the write window may
         // finish. One slot in the first group belongs to a-late-error.
         let published = (0..384)
