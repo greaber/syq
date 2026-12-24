@@ -493,10 +493,9 @@ impl Engine {
         let decided = match listed {
             Listed::Absent => true,
             Listed::Present(size) => {
-                // A preview asks which kind of object this is.
-                let previews = self.args.existing && self.args.dry_run;
                 size != job.size
-                    && !previews
+                    // What is gone by now must not be made anew.
+                    && !self.args.existing
                     && !self.args.ignore_existing
                     && !self.args.update
                     && matches!(

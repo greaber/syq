@@ -836,8 +836,11 @@ fn serve(
             let keys: &[&str] = if path.starts_with("/source?") || path.starts_with("/source/?") {
                 &["data/a", "data/b"]
             } else {
+                // A copy that goes by what exists lists it before it copies, and
+                // again to prune.
+                let twice = fault.ends_with("skipped") || fault.ends_with("missing");
                 assert!(
-                    !gate.1.swap(true, Ordering::SeqCst),
+                    !gate.1.swap(true, Ordering::SeqCst) || twice,
                     "destination listing was not reused for prune"
                 );
                 if fault.ends_with("skipped") || fault.ends_with("missing") {
@@ -1460,7 +1463,7 @@ fn serve(
         } else {
             assert_eq!(method, "GET");
             assert!(
-                first.contains("max-keys=1"),
+                first.contains("max-keys=2&"),
                 "existence probe must be bounded"
             );
             assert!(first.contains("prefix=tree%2F"));
@@ -2089,7 +2092,7 @@ fn serve(
                     false,
                 ),
                 "listing-exists" => {
-                    assert_eq!(query.get("max-keys").map(|s| s.as_ref()), Some("1"));
+                    assert_eq!(query.get("max-keys").map(|s| s.as_ref()), Some("2"));
                     (object("data/other"), true)
                 }
                 "listing-budget" | "listing-budget-many" => {
@@ -6797,7 +6800,7 @@ fn serve_upload_pages(socket: &mut TcpStream, first: &str, probes: &AtomicUsize,
         );
         return;
     }
-    if query.get("max-keys").map(|n| n.as_ref()) == Some("1") {
+    if query.get("max-keys").map(|n| n.as_ref()) == Some("2") {
         // The one request a copy sends when it will not rely on a listing.
         reply(
             socket,
@@ -7957,11 +7960,11 @@ fn server_copy_automatic_sizing_uses_one_copy_request() {
 #[test]
 fn server_copy_prune_protects_keys_under_skip_options() {
     for (fault, option, requests) in [
-        // The listing leaves out two objects. Before it writes one, a copy that
-        // must keep what is there asks, and finds them.
-        ("server-tree-skipped", "--if-exists=keep", 7),
-        // The name of the source, and a listing of each side.
-        ("server-tree-missing", "--only-existing", 3),
+        // The name of the source, its listing, and two of the destination. They
+        // leave out two objects. Before it writes one, a copy that must keep
+        // what is there asks, and finds them.
+        ("server-tree-skipped", "--if-exists=keep", 8),
+        ("server-tree-missing", "--only-existing", 4),
     ] {
         let server = Server::start(fault);
         let temp = crate::test_support::tempdir().unwrap();

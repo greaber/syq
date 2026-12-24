@@ -558,6 +558,9 @@ fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S
 pub(super) struct DestinationListing {
     prefixes: Vec<String>,
     keys: HashMap<String, u64>,
+    /// Whether pruning goes by it. What was listed only to save requests is
+    /// listed again for that, after the copy.
+    prunes: bool,
 }
 impl DestinationListing {
     fn covers(&self, key: &str) -> bool {
@@ -1657,7 +1660,10 @@ impl Engine {
         key: impl for<'a> Fn(&'a T) -> std::borrow::Cow<'a, str>,
     ) -> Result<()> {
         // A copy between buckets may have listed all of it beside the source.
-        if plan.len() < 2 || (!self.args.delete && self.upload_keys.get().is_some()) {
+        // That tells --if-exists=keep only what is there.
+        let listed = self.upload_keys.get();
+        let keeps = self.args.ignore_existing;
+        if plan.len() < 2 || (!self.args.delete && listed.is_some() && !keeps) {
             return Ok(());
         }
         if self.args.existing || self.args.ignore_existing {
@@ -1676,6 +1682,7 @@ impl Engine {
                     && self.trusts_empty()
                     // A copy between buckets may have found objects there.
                     && self.sampled.lock().unwrap().is_none()
+                    && listed.is_none_or(|listed| listed.keys.is_empty())
                     && plan
                         .iter()
                         .filter(|planned| key(planned).starts_with(prefix))
@@ -1706,11 +1713,7 @@ impl Engine {
                 self.optional_listing(probed)?;
                 self.optional_listing(walked)?;
             }
-            // Pruning lists the destination anyway, and then it shows what a
-            // copy between buckets need not ask about.
-            if !(self.args.delete && self.goes_by_existence()) {
-                return Ok(());
-            }
+            return Ok(());
         }
         let prefixes = self.destination_prefixes()?;
         if !self.args.delete {
@@ -1818,7 +1821,7 @@ impl Engine {
     /// nothing, record that every planned key beneath it is absent, where
     /// the copy may rely on that ([`Self::trusts_empty`]).
     async fn probe_destination(&self, prefix: &str) -> Result<()> {
-        let page = client::list_one(&self.client, &self.options.bucket, prefix).await?;
+        let page = client::list_first(&self.client, &self.options.bucket, prefix).await?;
         if discovery::shows_empty(&page) && self.trusts_empty() {
             let _ = self.empty_destination.set(prefix.to_owned());
         }
@@ -1838,15 +1841,6 @@ impl Engine {
                 || args.dry_run
                 || !(args.ignore_existing
                     || args.copy_policy.if_exists == Some(crate::cli::IfExists::ErrorIfDifferent)))
-    }
-    /// Whether a copy between buckets may also take a key to be absent that a
-    /// complete listing of the destination leaves out. With `--if-exists=keep`,
-    /// that takes a write that must create its object. And a preview between
-    /// services asks, since only a request for the source tells a new symlink
-    /// from a file, and it sends no other.
-    fn trusts_complete(&self) -> bool {
-        !self.args.ignore_existing
-            || (self.trusts_empty() && !(self.args.dry_run && self.options.route.is_relay()))
     }
     /// The result of a listing the copy can do without: its failure leaves
     /// each key to its HEAD. A wrong region still gets the normal diagnostic.
@@ -1889,23 +1883,14 @@ impl Engine {
         position: usize,
         key: &str,
     ) -> impl std::future::Future<Output = Listed> + Send + 'static {
-        let doubts = self.upload_keys.get().is_some()
-            && self.options.route.between_buckets()
-            && !self.trusts_complete();
-        let listed = discovery::listed(
+        discovery::listed(
             &self.args,
             self.upload_keys.get(),
             self.empty_destination.get().map(String::as_str),
             self.discovery.get(),
             position,
             key,
-        );
-        async move {
-            match listed.await {
-                Listed::Absent if doubts => Listed::Unknown,
-                listed => listed,
-            }
-        }
+        )
     }
     /// What `listed` will say about `key`, if the listings have already
     /// decided it.
@@ -4616,7 +4601,9 @@ impl Engine {
             let downloaded = recorded_bytes(&parts, size, part_size);
             let output = file.try_clone()?;
             let copied = tokio::task::spawn_blocking(move || {
-                seed_download_parts(&donor, &output, (size, part_size), &parts, checks)
+                seed_download_parts(&donor, &output, (size, part_size), &parts, checks, &|| {
+                    Ok(())
+                })
             })
             .await
             .map_err(anyhow::Error::from)
@@ -5985,20 +5972,22 @@ async fn content_md5(
 /// The most threads seeding a new partial.
 const SEED_THREADS: usize = 4;
 
-/// Copy into the new partial `output` the parts of an earlier run's partial
-/// `donor` that its record vouches for, and return the sum of each kept part
-/// for the new record. The donor is only a hint: each part is hashed as the new
-/// partial now holds it, in bounded pieces, and one that does not match its
-/// record is not kept, so that a download overwrites it. The donor is cloned
-/// where the filesystem can, and its parts are otherwise copied in the
-/// kernel or through a bounded buffer. A few threads share the parts, as
-/// the parallel downloads that checked them in place used to.
-fn seed_download_parts(
+/// Copy into the new partial `output`, which has its length already, the parts
+/// of an earlier run's partial `donor` that its record vouches for, and return
+/// the sum of each kept part for the new record. The donor is only a hint: each
+/// part is hashed as the new partial now holds it, in bounded pieces, and one
+/// that does not match its record is not kept, so that a download overwrites
+/// it. The donor is cloned where the filesystem can, and its parts are
+/// otherwise copied in the kernel or through a bounded buffer. A few threads
+/// share the parts, as the parallel downloads that checked them in place used
+/// to. It ends early when `check` fails.
+pub(crate) fn seed_download_parts(
     donor: &File,
     output: &File,
     (size, part_size): (u64, u64),
     parts: &BTreeMap<u64, String>,
     (recorded, new): (PartCheck, PartCheck),
+    check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(u64, String)>> {
     #[cfg(debug_assertions)]
     if let Some(fault) = std::env::var_os("SYQ_TEST_FAIL_DOWNLOAD_SEED") {
@@ -6007,6 +5996,12 @@ fn seed_download_parts(
         }
         bail!("injected download seeding failure");
     }
+    #[cfg(debug_assertions)]
+    crate::fsops::test_race_barrier(
+        "SYQ_TEST_DOWNLOAD_SEED_READY_FILE",
+        "SYQ_TEST_DOWNLOAD_SEED_CONTINUE_FILE",
+        "download seeding",
+    )?;
     let cloned = crate::fsops::clone_donor(donor, output, size.min(donor.metadata()?.len()));
     let parts: Vec<(u64, &String)> = parts
         .iter()
@@ -6052,6 +6047,7 @@ fn seed_download_parts(
                     let buffer = &mut scratch[..length];
                     let mut kept = Vec::new();
                     while let Some(&(index, hash)) = parts.get(next.fetch_add(1, Relaxed)) {
+                        check()?;
                         if let Some(hash) = seed_part(buffer, index, hash)? {
                             kept.push((index, hash));
                         }
@@ -6085,7 +6081,7 @@ fn recorded_bytes(parts: &BTreeMap<u64, String>, size: u64, part_size: u64) -> u
 }
 
 /// Whether `error` says a filesystem, or the account's quota on it, is full.
-fn out_of_space(error: &anyhow::Error) -> bool {
+pub(crate) fn out_of_space(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -6640,7 +6636,7 @@ mod tests {
             let output = tempfile::tempfile().unwrap();
             output.set_len(data.len() as u64).unwrap();
             let sizes = (data.len() as u64, PART as u64);
-            seed_download_parts(&donor, &output, sizes, &parts, (old, new)).unwrap()
+            seed_download_parts(&donor, &output, sizes, &parts, (old, new), &|| Ok(())).unwrap()
         };
         assert_eq!(seed(old), [(0, keyed.clone()), (1, hash.clone())]);
         for key in [key, None] {

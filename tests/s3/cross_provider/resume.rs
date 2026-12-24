@@ -505,7 +505,7 @@ fn a_cache_that_cannot_be_used_is_reported_once_and_fails_nothing() {
     // Both objects went in parts; the cache is mentioned once.
     assert_eq!(
         output_text(&output)
-            .matches("cannot use S3 recovery cache")
+            .matches("cannot use the recovery cache")
             .count(),
         1,
         "{}",
@@ -563,7 +563,7 @@ fn checkpoints_of_a_newer_syq_are_left_untouched_and_the_copy_goes_on_without() 
         .unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
     let text = output_text(&output);
-    assert_eq!(text.matches("cannot use S3 recovery cache").count(), 1);
+    assert_eq!(text.matches("cannot use the recovery cache").count(), 1);
     assert!(text.contains("written by a newer syq"), "{text}");
     assert!(destination.object("backup", "big.bin").unwrap().body == big);
     assert_eq!(snapshot(), before);

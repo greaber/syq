@@ -42,7 +42,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -465,25 +465,36 @@ impl Engine {
             .chain(locations.map(|location| &location.path))
             .map(|path| String::from_utf8_lossy(path))
             .collect();
-        let open = |endpoint: Option<&str>, bucket: &str, names: String| {
+        let open = |endpoint: Option<&str>, bucket: &str, names: String, most| {
             let seen = Arc::new(Seen::open(endpoint, bucket, &names, None));
-            seen.compare_all();
+            seen.compare_all(most);
             seen
         };
         let names = format!("copied from {}", named.join("\n"));
-        let sources = open(self.source_endpoint(), source, names);
+        // Only copies are compared with all sources. A few tell whether what is
+        // at the destination is planned.
+        let most = match self.recognizes_copies() {
+            true => UNKNOWN,
+            false => LOOKS,
+        };
+        let sources = open(self.source_endpoint(), source, names, most);
         let names = format!("copied to {prefix}\n{}", named.join("\n"));
         let copies = open(
             self.options.endpoint.as_deref(),
             &self.options.bucket,
             names,
+            UNKNOWN,
         );
         let _ = (self.sources.set(sources), self.seen.set(copies));
         Ok(())
     }
-    /// Whether to list the destination of a copy beside its source.
+    /// Whether to list the destination of a copy beside its source. A copy that
+    /// prunes lists it anyway. Only one that goes by what exists lists it once
+    /// more, after the copy, to delete by that: of one source, it is the same.
     pub(super) fn lists_both(&self) -> bool {
-        self.sources.get().is_some() && !self.args.delete && self.tuning.request_limit() > 3
+        let prunes = self.args.delete
+            && !(self.goes_by_existence() && self.args.native.locations.len() == 2);
+        self.sources.get().is_some() && !prunes && self.tuning.request_limit() > 3
     }
     /// What is noted about the objects that a copy reads, if anything.
     pub(super) fn source_records(&self) -> Option<&Arc<Seen>> {
@@ -506,10 +517,26 @@ impl Engine {
             false => format!("{path}/"),
         })
     }
+    /// The prefix of everything that the source of a copy names, if it is one.
+    fn source_prefix(&self) -> Result<Option<String>> {
+        let native = &self.args.native;
+        let [source, _] = &native.locations[..] else {
+            return Ok(None);
+        };
+        let base = native.source_root.as_ref().or(native.source_cwd.as_ref());
+        let base = local::key_path(base.map_or(b".", |base| &base[..]))?;
+        let name = local::join(&base, &local::key_path(&source.path)?);
+        Ok(Some(match name.is_empty() {
+            true => name,
+            false => format!("{name}/"),
+        }))
+    }
     /// List the destination, for a copy that lists its source meanwhile and
-    /// tells `planned` when it has. If neither was listed before, the source
-    /// has to turn out large enough first.
-    async fn list_copies(&self, planned: &AtomicBool) -> Result<()> {
+    /// tells `planned` how much that is. If neither was listed before, the source
+    /// has to turn out large enough first. For a copy that goes by what exists, it
+    /// also has to hold what is there, or else be so large that a few pages are
+    /// worth learning that most is missing.
+    async fn list_copies(&self, planned: &OnceLock<usize>) -> Result<()> {
         let prefix = self.copies_prefix()?;
         // Several sources are not where their copies are, and the destination
         // need not hear of a directory with nothing but a marker, if this copy
@@ -517,10 +544,16 @@ impl Engine {
         let one = self.args.native.locations.len() == 2
             && self.options.directory_markers != super::super::DirectoryMarkers::None;
         let listed = |keys: HashMap<String, u64>| {
-            let prefixes = vec![prefix.clone()];
-            let _ = self
-                .upload_keys
-                .set(super::DestinationListing { prefixes, keys });
+            // --if-exists=keep asks about what is not there before it writes.
+            let prefixes = match self.args.ignore_existing {
+                true => Vec::new(),
+                false => vec![prefix.clone()],
+            };
+            let _ = self.upload_keys.set(super::DestinationListing {
+                prefixes,
+                keys,
+                prunes: false,
+            });
         };
         let (Some(sources), Some(seen)) = (self.sources.get(), self.seen.get()) else {
             return Ok(());
@@ -548,11 +581,25 @@ impl Engine {
             let keys: Vec<_> = page.entries.iter().map(|entry| entry.key.clone()).collect();
             *self.sampled.lock().unwrap() = Some((prefix.clone(), page));
             let expected = || one && seen.expect_copies(&prefix, sources, &keys);
-            while !expected() && sources.shown() < discovery::BACKGROUND_KEYS {
-                if planned.load(Relaxed) {
-                    return Ok(());
+            let from = self.source_prefix()?.filter(|_| self.goes_by_existence());
+            let enough = || match &from {
+                Some(from) => {
+                    let planned = |key: &&String| {
+                        let rest = key.strip_prefix(prefix.as_str());
+                        rest.is_some_and(|rest| sources.shows(&format!("{from}{rest}")))
+                    };
+                    keys.iter().filter(planned).count() * 2 >= keys.len()
                 }
-                tokio::time::sleep(LOOK).await;
+                None => sources.shown() >= discovery::BACKGROUND_KEYS,
+            };
+            while !expected() && !enough() {
+                match planned.get() {
+                    Some(planned) if from.is_some() && self.args.existing && *planned >= PAGE => {
+                        break
+                    }
+                    Some(_) => return Ok(()),
+                    None => tokio::time::sleep(LOOK).await,
+                }
             }
         }
         let requests = self
@@ -578,8 +625,10 @@ impl Engine {
     /// Run `plan`, and list the destination beside it, for as long as that is
     /// not far larger than the source. Once there is a plan, at least half of
     /// what the listing shows have to be copies of what is planned. Otherwise
-    /// the listing that follows the plan decides what is worth it. Returns
-    /// whether the destination is far larger, too.
+    /// the listing that follows the plan decides what is worth it. Only
+    /// `--only-existing` goes on for as many keys as it plans, since a complete
+    /// listing spares the requests about what is missing. Returns whether the
+    /// destination is far larger, too.
     pub(super) async fn plan_beside_copies(
         &self,
         plan: impl Future<Output = Result<super::DownloadPlan>>,
@@ -588,16 +637,16 @@ impl Engine {
         let Some((sources, seen)) = both.zip(self.seen.get()) else {
             return Ok((plan.await?, false));
         };
-        let is_planned = AtomicBool::new(false);
+        let size = OnceLock::new();
         let mut plan = pin!(plan);
-        let mut copies = Box::pin(self.list_copies(&is_planned));
+        let mut copies = Box::pin(self.list_copies(&size));
         let mut planned = None;
         let (mut enough, mut larger) = (0, false);
         let listed = loop {
             tokio::select! {
                 found = &mut plan, if planned.is_none() => {
                     let found = found?;
-                    is_planned.store(true, Relaxed);
+                    let _ = size.set(found.jobs.len());
                     enough = found.jobs.len().div_ceil(16);
                     planned = Some(found);
                     // Objects named one by one are asked about.
@@ -621,7 +670,8 @@ impl Engine {
                 let step = planned.jobs.len().div_ceil(LOOKS).max(1);
                 let some = planned.jobs.iter().step_by(step);
                 let copied = some.filter(|job| job.shown(self)).count() * step;
-                if copied * 2 < shown.min(UNKNOWN) {
+                let misses = self.args.existing && shown <= planned.jobs.len();
+                if copied * 2 < shown.min(UNKNOWN) && !misses {
                     break Ok(());
                 }
                 enough = shown * 2;

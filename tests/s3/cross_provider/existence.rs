@@ -65,8 +65,11 @@ struct Ended {
     /// Of files that it left alone, how many it counts.
     unchanged: u64,
     objects: BTreeMap<String, (Vec<u8>, BTreeMap<String, String>)>,
-    /// The keys it asked about at the destination.
+    /// The prefixes it listed at the destination.
+    listed: Vec<String>,
+    /// The keys it asked about at the destination, and at the source.
     asked: Vec<String>,
+    asked_source: Vec<String>,
 }
 
 /// A bucket, key, body, and the headers the object was written with.
@@ -132,6 +135,34 @@ fn objects() -> Vec<Object> {
 }
 
 fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
+    let ended = run(route, plan, &TREE, options, &|faults| match fault {
+        Fault::None => {}
+        Fault::Refused => faults.deny_listing_bucket = Some("backup"),
+        Fault::Paged => faults.page_size = Some(30),
+        Fault::Unordered => faults.first_listed_last = true,
+        Fault::FirstPageOnly => {
+            faults.page_size = Some(30);
+            faults.fail_continued_listing = true;
+        }
+    });
+    let streams = matches!(plan, Plan::Streamed | Plan::StreamedToUndocumented);
+    let text = &ended.text;
+    assert_eq!(text.contains("copy plans as it lists"), streams, "{text}");
+    ended
+}
+
+/// What [`copy`] copies where. `@` stands for the service of the destination.
+const TREE: [&str; 4] = ["--from", "src://data/tree", "--to", "@://backup/copy"];
+
+/// Copy between `places`, with the faults that `prepare` sets at the service of
+/// the destination.
+fn run(
+    route: Route,
+    plan: Plan,
+    places: &[&str],
+    options: &[&str],
+    prepare: &dyn Fn(&mut Faults),
+) -> Ended {
     let temp = crate::test_support::tempdir().unwrap();
     let objects = objects();
     let seeds = |bucket: Option<&str>| -> Vec<Seed<'_>> {
@@ -147,9 +178,9 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
     };
     let source = Store::start("source-key", &source);
     let destination = Store::start("destination-key", &destination);
-    let (holder, to) = match route {
-        Route::Relay => (&destination, "dst://backup/copy"),
-        Route::Server => (&source, "src://backup/copy"),
+    let (holder, service) = match route {
+        Route::Relay => (&destination, "dst"),
+        Route::Server => (&source, "src"),
     };
     // Every other copy is newer than its source, so that it can be known by
     // its ETag. A listing does not tell a file from a symlink of these bytes.
@@ -158,19 +189,7 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
             object.last_modified = WRITE_TIME;
         }
     }
-    {
-        let mut faults = holder.faults.lock().unwrap();
-        match fault {
-            Fault::None => {}
-            Fault::Refused => faults.deny_listing_bucket = Some("backup"),
-            Fault::Paged => faults.page_size = Some(30),
-            Fault::Unordered => faults.first_listed_last = true,
-            Fault::FirstPageOnly => {
-                faults.page_size = Some(30);
-                faults.fail_continued_listing = true;
-            }
-        }
-    }
+    prepare(&mut holder.faults.lock().unwrap());
     let mut command = syq(temp.path());
     configure(&mut command, &source, &destination);
     let documented = match plan {
@@ -184,15 +203,14 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
         .env("SYQ_TEST_S3_DIVIDE_LISTINGS", documented)
         .env("SYQ_TEST_S3_LIST_FIRST", first)
         .env("SYQ_TEST_S3_REPORT_PLAN", "1")
-        .args(["cp", "--no-progress", "--from", "src://data/tree"])
-        .args(["--to", to, "--results"])
+        .args(["cp", "--no-progress"])
+        .args(places.iter().map(|place| place.replace('@', service)))
+        .arg("--results")
         .arg(&results)
         .args(options)
         .capture_output()
         .unwrap();
     let text = output_text(&output);
-    let streams = matches!(plan, Plan::Streamed | Plan::StreamedToUndocumented);
-    assert_eq!(text.contains("copy plans as it lists"), streams, "{text}");
     let said = String::from_utf8_lossy(&output.stdout);
     let said = said.lines().map(|line| line.split(" in ").next().unwrap());
     let mut unchanged = 0;
@@ -216,8 +234,17 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
     let state = holder.state.lock().unwrap();
     let kept = state.objects.iter();
     let kept = kept.filter(|((bucket, _), _)| bucket == "backup");
-    let asked = state.log.iter();
-    let asked = asked.filter(|request| request.method == "HEAD" && request.bucket == "backup");
+    let asked = |log: &[Request], bucket| -> Vec<_> {
+        let asked = log.iter().filter(|request| request.method == "HEAD");
+        let asked = asked.filter(|request| request.bucket == bucket);
+        asked.map(|request| request.key.clone()).collect()
+    };
+    let asked_source = match route {
+        Route::Relay => asked(&source.log(), "data"),
+        Route::Server => asked(&state.log, "data"),
+    };
+    let listed = state.log.iter();
+    let listed = listed.filter(|request| request.bucket == "backup");
     Ended {
         code: output.status.code(),
         said: said.map(str::to_owned).collect(),
@@ -226,7 +253,12 @@ fn copy(route: Route, plan: Plan, fault: Fault, options: &[&str]) -> Ended {
         objects: kept
             .map(|((_, key), object)| (key.clone(), (object.body.clone(), object.headers.clone())))
             .collect(),
-        asked: asked.map(|request| request.key.clone()).collect(),
+        listed: listed
+            .filter(|request| request.query.contains_key("list-type"))
+            .map(|request| request.query["prefix"].clone())
+            .collect(),
+        asked: asked(&state.log, "backup"),
+        asked_source,
         text,
     }
 }
@@ -338,6 +370,179 @@ fn what_exists_is_kept_or_replaced_the_same_beside_what_is_pruned() {
                     assert_eq!(copies(&ended.reported), copies(&asks.reported), "{case}");
                     ended.asks_about_nothing_settled(policy, &case);
                 }
+            }
+        }
+    }
+}
+
+const POLICIES: [&str; 2] = ["--if-exists=keep", "--only-existing"];
+const ROUTES: [Route; 2] = [Route::Relay, Route::Server];
+
+/// Another client creates one object, and removes another one, once the copy has
+/// listed them. The first is left as it is, even by a service that ignores that
+/// the write must create it, and the second is not made anew.
+#[test]
+fn what_comes_or_goes_after_the_listing_is_looked_at_before_a_write() {
+    // That the source has, but not the destination, and that both have.
+    const NEW: &str = "copy/a/f000";
+    const GONE: &str = "copy/a0/f003";
+    for route in ROUTES {
+        for policy in POLICIES {
+            for plan in PLANS {
+                if route == Route::Server && plan == Plan::StreamedToUndocumented {
+                    continue;
+                }
+                let ended = run(route, plan, &TREE, &[policy], &|faults| {
+                    faults.ignore_conditions = true;
+                    let change = |state: &mut State| {
+                        let id = |key: &str| ("backup".to_owned(), key.to_owned());
+                        let object = state.objects.remove(&id(GONE)).unwrap();
+                        let body = b"theirs".to_vec();
+                        let object = Stored { body, ..object };
+                        assert!(state.objects.insert(id(NEW), object).is_none());
+                    };
+                    faults.after_listing = Some((&[NEW, GONE], change));
+                });
+                let case = format!("{route:?} {policy} {plan:?}\n{}", ended.text);
+                assert_eq!(ended.code, Some(0), "{case}");
+                assert_eq!(ended.objects[NEW].0, b"theirs", "{case}");
+                assert!(!ended.objects.contains_key(GONE), "{case}");
+            }
+        }
+    }
+}
+
+/// A listing that ends early, and doesn't say for sure that it is complete,
+/// shows nothing to be missing.
+#[test]
+fn an_end_that_is_not_sure_shows_nothing_missing() {
+    for route in ROUTES {
+        for policy in POLICIES {
+            let asks = copy(route, Plan::Undocumented, Fault::Refused, &[policy]);
+            for (plan, more) in [
+                (Plan::Undocumented, &[][..]),
+                (Plan::Undocumented, &["--prune"]),
+                (Plan::ListedFirst, &[]),
+                (Plan::ListedFirst, &["--prune"]),
+                (Plan::Streamed, &[]),
+                (Plan::StreamedToUndocumented, &[]),
+            ] {
+                if route == Route::Server && plan == Plan::StreamedToUndocumented {
+                    continue;
+                }
+                let options = [&[policy][..], more].concat();
+                let ended = run(route, plan, &TREE, &options, &|faults| {
+                    faults.cut_listing = Some(45);
+                });
+                let case = format!("{route:?} {plan:?} {options:?}\n{}", ended.text);
+                let planned = |objects: &BTreeMap<String, _>| {
+                    let mut objects = objects.clone();
+                    objects.retain(|key, _| !key.ends_with("-extra"));
+                    objects
+                };
+                assert!(planned(&ended.objects) == planned(&asks.objects), "{case}");
+            }
+        }
+    }
+}
+
+/// Credentials for the directory that is copied to are enough, also to prune
+/// there, and nothing beside it is listed.
+#[test]
+fn a_directory_among_others_is_pruned_with_access_to_it_alone() {
+    let into = [
+        "--from",
+        "src://data",
+        "tree",
+        "--to",
+        "@://backup",
+        "--into",
+    ];
+    for route in ROUTES {
+        for policy in POLICIES {
+            for plan in [Plan::Undocumented, Plan::ListedFirst, Plan::Streamed] {
+                let places = [&into[..], &["copies"]].concat();
+                let ended = run(route, plan, &places, &[policy, "--prune"], &|faults| {
+                    faults.list_only = Some("copies/tree/");
+                });
+                let case = format!("{route:?} {plan:?} {policy}\n{}", ended.text);
+                assert_eq!(ended.code, Some(0), "{case}");
+                assert!(!ended.listed.is_empty(), "{case}");
+                for prefix in &ended.listed {
+                    assert!(prefix.starts_with("copies/tree/"), "{prefix} {case}");
+                }
+            }
+        }
+    }
+}
+
+/// Named files have nothing beneath them to prune, so nothing is listed.
+#[test]
+fn named_files_that_prune_list_nothing() {
+    let names = ["src://data", "tree/a/f000", "tree/a0/f003", "tree/B/f004"];
+    let places = [
+        &["--from"][..],
+        &names,
+        &["--to", "@://backup", "--into", "copy"],
+    ]
+    .concat();
+    for route in ROUTES {
+        for policy in POLICIES {
+            let ended = run(
+                route,
+                Plan::Undocumented,
+                &places,
+                &[policy, "--prune"],
+                &|_| {},
+            );
+            let case = format!("{route:?} {policy}\n{}", ended.text);
+            assert_eq!(ended.code, Some(0), "{case}");
+            assert_eq!(ended.listed, Vec::<String>::new(), "{case}");
+            assert_eq!(
+                ended
+                    .objects
+                    .keys()
+                    .filter(|key| key.ends_with("-extra"))
+                    .count(),
+                32
+            );
+        }
+    }
+}
+
+/// What an expression can ask about the destination, only a request answers.
+#[test]
+fn conditions_on_the_destination_are_not_judged_by_a_listing() {
+    let condition = ["--copy-if", "dst.exists or not dst.exists"];
+    for route in ROUTES {
+        for policy in POLICIES {
+            for plan in [Plan::Streamed, Plan::Undocumented] {
+                for more in [&[][..], &["--prune"]] {
+                    let options = [&[policy][..], &condition, more].concat();
+                    let ended = copy(route, plan, Fault::None, &options);
+                    let asked: BTreeSet<_> = ended.asked.iter().collect();
+                    let files = asked.iter().filter(|key| key.contains("/f")).count();
+                    assert_eq!(files, 160, "{route:?} {plan:?} {options:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Nothing at the destination can be kept. One request tells that, and the
+/// others that a preview would send tell no more than which kind each object is.
+#[test]
+fn a_preview_into_an_empty_directory_asks_about_nothing() {
+    let places = ["--from", "src://data/tree", "--to", "@://backup/new"];
+    for policy in POLICIES {
+        for plan in PLANS {
+            for options in [&[policy][..], &[policy, "--dry-run"]] {
+                let ended = run(Route::Relay, plan, &places, options, &|_| {});
+                let case = format!("{plan:?} {options:?}\n{}", ended.text);
+                assert_eq!(ended.code, Some(0), "{case}");
+                let asked = [ended.asked, ended.asked_source].concat();
+                let asked: Vec<_> = asked.iter().filter(|key| key.contains("/f")).collect();
+                assert_eq!(asked, Vec::<&String>::new(), "{case}");
             }
         }
     }

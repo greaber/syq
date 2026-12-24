@@ -428,6 +428,8 @@ pub(super) struct Seen {
     /// comparing them is remembered for that very file: the stored times stay
     /// unknown, and another copy can have other files of the same times.
     unknown: Mutex<HashMap<KeyId, Shown>>,
+    /// So many of them at the most.
+    most: AtomicUsize,
     /// Those smaller than this.
     compares: AtomicU64,
     /// Files that did not have the contents of their objects, up to [`MISSES`],
@@ -529,6 +531,7 @@ impl Seen {
             likely: OnceLock::new(),
             learned: Mutex::default(),
             unknown: Mutex::default(),
+            most: AtomicUsize::new(UNKNOWN),
             compares: AtomicU64::new(0),
             misses: AtomicUsize::new(0),
             shown: AtomicUsize::new(0),
@@ -696,15 +699,17 @@ impl Seen {
                 }
             } else {
                 self.shown.fetch_add(1, Relaxed);
-                if unknown.len() < UNKNOWN {
+                if unknown.len() < self.most.load(Relaxed) {
                     unknown.insert(id, listed);
                 }
             }
         }
         same
     }
-    /// Keep what listings show of all objects, to compare with other objects.
-    pub fn compare_all(&self) {
+    /// Keep what listings show of all objects, to compare with other objects,
+    /// but of no more than `most`.
+    pub fn compare_all(&self, most: usize) {
+        self.most.store(most.min(UNKNOWN), Relaxed);
         self.compares.store(u64::MAX, Relaxed);
     }
     /// How many objects listings have shown, if they are to be compared.

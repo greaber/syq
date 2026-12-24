@@ -47,6 +47,14 @@ faster. When one breaks, syq asks again for what is missing. The copy fails if
 the file changes on the server and syq can't get the rest of the version it
 began with, or if the file arrives at a different length than announced.
 
+If a download stops, run the same command again. Syq keeps what it has in a
+hidden partial file beside the destination, and downloads only the rest. It
+starts over if the URL differs or now leads elsewhere, if the file has changed
+on the server, or if the server doesn't send parts of a file or doesn't say
+which version it has. For a moment, resuming needs room for a second copy of
+what is already there. If you don't want to finish the download, remove the
+partial file with [`syq clean-partials`](commands/clean-partials.md).
+
 To copy a local path that starts with `http://` or `https://`, write it as
 `./http://…` or `./https://…`.
 
@@ -411,6 +419,12 @@ file to or from a server, syq can keep a partial file once it has written
 at least 1 MiB. Smaller files may start over. If the source is missing at
 the final check, syq reports a failure and can leave even a complete file
 under a temporary name.
+
+If connections die without notice, for example because your laptop joined
+another network, syq can take a quarter of an hour to find out, and in rare
+cases half an hour. If you don't want to wait, interrupt the copy and rerun the
+command. If the files travel over SSH, `ServerAliveInterval 15` in your SSH
+configuration makes it about a minute.
 
 The rerun applies the same placement and `--if-exists` checks, so a `-new`
 placement or `--if-exists=error` refuses entries the first run created, and

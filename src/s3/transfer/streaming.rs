@@ -1060,6 +1060,12 @@ impl Planner {
             let key = sources.next().await?.unwrap();
             let joined = match (&destinations, &matched) {
                 (None, _) => Joined::Unlisted,
+                // An expression can ask more about the destination.
+                _ if (engine.args.existing || engine.args.ignore_existing)
+                    && !engine.goes_by_existence() =>
+                {
+                    Joined::Unlisted
+                }
                 (Some(_), Some(key)) => Joined::Present(key.size, key.shown),
                 // The write that follows must create the object, so this
                 // policy asks first (`discovery::trusts_listed_absence_of`).

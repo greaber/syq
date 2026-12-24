@@ -2400,6 +2400,11 @@ fn http_source_downloads_over_several_connections() {
     run_loopback("ranged-download.py", &[]);
 }
 
+#[test]
+fn http_source_resumes_what_an_earlier_run_left() {
+    run_loopback("resumed-download.py", &[]);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn http_source_refuses_to_publish_after_a_writeback_error() {

@@ -30,6 +30,8 @@ struct State {
     next_upload: u64,
     /// Each request: method, key and query names, and notable headers.
     log: Vec<Request>,
+    /// Prefixes in the bucket `backup` that were listed to the end.
+    listed: Vec<String>,
     /// The number of each UploadPart whose body has begun to arrive.
     arriving: Vec<u32>,
     aborted: Vec<String>,
@@ -108,6 +110,17 @@ struct Faults {
     deny_listing_prefix: Option<String>,
     /// Listings of this bucket are refused.
     deny_listing_bucket: Option<&'static str>,
+    /// Listings of the bucket `backup` are refused unless they are of this
+    /// prefix, or of one beneath it.
+    list_only: Option<&'static str>,
+    /// Listings of the bucket `backup` end after so many objects, and leave open
+    /// whether that is all.
+    cut_listing: Option<usize>,
+    /// What other clients do once listings of the bucket `backup` have shown all
+    /// that is beneath prefixes of these keys.
+    after_listing: Option<(&'static [&'static str], fn(&mut State))>,
+    /// `If-None-Match` is ignored.
+    ignore_conditions: bool,
     /// Listing pages hold at most this many entries.
     page_size: Option<usize>,
     /// Listings return their first entry last, on their last page: out of
@@ -544,12 +557,19 @@ fn serve_store(
             }
         }
     }
+    let conditional = !faults.lock().unwrap().ignore_conditions;
     match method.as_str() {
         "GET"
             if query.contains_key("list-type") && {
                 let faults = faults.lock().unwrap();
                 faults.deny_listing
                     || faults.deny_listing_bucket == Some(bucket.as_str())
+                    || bucket == "backup"
+                        && faults.list_only.is_some_and(|only| {
+                            !query
+                                .get("prefix")
+                                .is_some_and(|prefix| prefix.starts_with(only))
+                        })
                     || faults.deny_listing_prefix.as_deref().is_some_and(|prefix| {
                         query.get("prefix").map(String::as_str) == Some(prefix)
                     })
@@ -613,8 +633,8 @@ fn serve_store(
                 wait_for_release(directories.clone());
             }
             let mut items: Vec<Listed> = Vec::new();
-            let state = state.lock().unwrap();
-            for ((b, k), stored) in &state.objects {
+            let locked = state.lock().unwrap();
+            for ((b, k), stored) in &locked.objects {
                 if *b != bucket || !k.starts_with(&prefix) || k.as_str() <= start_after.as_str() {
                     continue;
                 }
@@ -642,7 +662,7 @@ fn serve_store(
                     )),
                 }
             }
-            drop(state);
+            drop(locked);
             if first_listed_last && !items.is_empty() {
                 let first = items.remove(0);
                 items.push(first);
@@ -652,6 +672,9 @@ fn serve_store(
                 items.truncate(1);
             }
             let start = token.map_or(0, |(start, _)| start);
+            let cut = faults.lock().unwrap().cut_listing;
+            let cut = cut.filter(|_| bucket == "backup");
+            items.truncate(cut.map_or(items.len(), |cut| start + cut));
             let end = items.len().min(start + max);
             let truncated = end < items.len();
             let encode = |text: &str| -> String {
@@ -666,6 +689,8 @@ fn serve_store(
                     "<NextContinuationToken>{end} {}</NextContinuationToken>",
                     xml_escape(&start_after)
                 ));
+            } else if cut.is_some() {
+                xml.push_str("<NextContinuationToken></NextContinuationToken>");
             }
             for (item, object) in &items[start..end] {
                 match object {
@@ -681,6 +706,18 @@ fn serve_store(
                 }
             }
             xml.push_str("</ListBucketResult>");
+            if bucket == "backup" && !truncated && delimiter.is_none() {
+                let mut state = state.lock().unwrap();
+                state.listed.push(prefix.clone());
+                let mut faults = faults.lock().unwrap();
+                let change = faults.after_listing.take_if(|(keys, _)| {
+                    let listed = |key: &&str| state.listed.iter().any(|at| key.starts_with(at));
+                    keys.iter().all(listed)
+                });
+                if let Some((_, change)) = change {
+                    change(&mut state);
+                }
+            }
             reply(&mut socket, 200, &[], xml.as_bytes(), false);
             if let (Some(_), Some(directories)) = (delimiter, directories) {
                 directories.store(true, Ordering::SeqCst);
@@ -990,7 +1027,8 @@ fn serve_store(
             }
             let mut state = state.lock().unwrap();
             let id = (bucket, key);
-            if headers.get("if-none-match").is_some_and(|v| v == "*")
+            if conditional
+                && headers.get("if-none-match").is_some_and(|v| v == "*")
                 && state.objects.contains_key(&id)
             {
                 drop(state);
@@ -1071,7 +1109,8 @@ fn serve_store(
                 "complete names every uploaded part, in order"
             );
             let id = (bucket, key);
-            if headers.get("if-none-match").is_some_and(|v| v == "*")
+            if conditional
+                && headers.get("if-none-match").is_some_and(|v| v == "*")
                 && state.objects.contains_key(&id)
             {
                 drop(state);
@@ -1318,6 +1357,7 @@ fn a_directory_marker_does_not_hide_the_objects_beside_it() {
             .args(["cp", "--no-progress"])
             .args(["--from", "src://data/logs", "--to", "dst://backup/logs"])
             .env("SYQ_TEST_S3_DIVIDE_LISTINGS", divides)
+            .env("SYQ_TEST_S3_REPORT_PLAN", "1")
             .capture_output()
             .unwrap()
     };
@@ -1328,15 +1368,14 @@ fn a_directory_marker_does_not_hide_the_objects_beside_it() {
         for written in [3, 0] {
             let before = destination.log().len();
             let output = copy(&destination, divides);
-            assert!(output.status.success(), "{}", output_text(&output));
+            let text = output_text(&output);
+            assert!(output.status.success(), "{text}");
+            // Only a debug build does the second, and says so.
+            let streams = cfg!(debug_assertions) && divides != "0";
+            assert_eq!(text.contains("copy plans as it lists"), streams, "{text}");
             let log = destination.log();
             let writes = log[before..].iter().filter(|request| request.writes());
-            assert_eq!(
-                writes.count(),
-                written,
-                "{divides} {}",
-                output_text(&output)
-            );
+            assert_eq!(writes.count(), written, "{divides} {text}");
         }
     }
 }
@@ -2479,7 +2518,7 @@ fn cancelling_during_a_retry_wait_aborts_an_upload_that_was_not_saved() {
     assert!(!status.success());
     assert!(stopped < Duration::from_secs(8), "{stopped:?}");
     assert_eq!(
-        text.matches("cannot use S3 recovery cache").count(),
+        text.matches("cannot use the recovery cache").count(),
         1,
         "{text}"
     );

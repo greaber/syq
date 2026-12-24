@@ -155,14 +155,15 @@ impl Lookup {
     /// Send the first requests for a plan of `planned` jobs.
     async fn look(&self, planned: usize) -> Result<State> {
         let engine = &self.engine;
-        // Only an empty destination shows a key absent to --if-exists=keep.
+        // Only an empty destination shows a key absent to --if-exists=keep. A
+        // complete listing begins with that request.
         let probes = match self.mode {
             Mode::Probe => true,
             Mode::Follow => engine.args.ignore_existing && engine.trusts_empty(),
             Mode::Unlisted | Mode::Whole => false,
         };
         if probes {
-            let page = client::list_one(&engine.client, &engine.options.bucket, &self.prefix);
+            let page = client::list_first(&engine.client, &engine.options.bucket, &self.prefix);
             if discovery::shows_empty(&page.await?) && engine.trusts_empty() {
                 return Ok(State::Empty);
             }
@@ -204,6 +205,9 @@ impl Lookup {
         };
         let first = Page::shown(store.first_keys(prefix).await)?;
         beneath(&first)?;
+        if first.complete && first.entries.is_empty() && self.engine.trusts_empty() {
+            return Ok(State::Empty);
+        }
         // A service that returns more than asked for settles nothing.
         if first.complete && first.entries.len() <= listing::FIRST_KEYS {
             return Ok(State::Complete(
@@ -313,15 +317,6 @@ impl Lookup {
             State::Complete(found) => match found.get(key) {
                 Some((size, _)) => Listed::Present(*size),
                 None if beneath && trusted => Listed::Absent,
-                // --if-exists=keep relies on a complete listing as on one
-                // that shows nothing at all.
-                None if beneath
-                    && args.ignore_existing
-                    && self.engine.trusts_complete()
-                    && discovery::trusts_absence_of(args, key) =>
-                {
-                    Listed::Absent
-                }
                 None => Listed::Unknown,
             },
             State::Following(follower) => {

@@ -52,6 +52,8 @@ struct State {
     undivided: AtomicUsize,
     /// An object that may be listed, but not read.
     unreadable: Mutex<Option<&'static str>>,
+    /// The marker of the directory that is listed has expired.
+    expired: AtomicBool,
     /// Leave out that a page is the last.
     undecided: AtomicBool,
     /// Give the last page an empty token, which could stand for more.
@@ -271,7 +273,8 @@ fn respond(
                 at.unwrap_or(order.len())
             });
             // As MinIO does: the marker of the directory listed is all it finds.
-            if most == 1 && objects.contains_key(&prefix) {
+            let expired = state.expired.load(Ordering::Relaxed);
+            if most == 1 && (expired || objects.contains_key(&prefix)) {
                 keys.retain(|key| **key == prefix);
             }
             let from: usize = text("continuation-token").parse().unwrap_or(0);
@@ -410,6 +413,7 @@ impl Store {
             unlisted: AtomicBool::new(false),
             undivided: AtomicUsize::new(0),
             unreadable: Mutex::default(),
+            expired: AtomicBool::new(false),
             undecided: AtomicBool::new(false),
             empty_token: AtomicBool::new(false),
             unlisted_key: Mutex::default(),
@@ -1723,6 +1727,29 @@ fn a_directory_marker_does_not_hide_the_files_beside_it() {
     assert_eq!(asked(&again, "PUT"), 100, "{again:?}");
 }
 
+/// If the marker has expired, but the files have not, MinIO answers it with
+/// nothing.
+#[test]
+fn a_directory_whose_marker_expired_is_not_empty() {
+    let store = Store::new();
+    store.files(100);
+    let args = ["tree", "--to", "s3://bucket"];
+    store.cp(&[&args[..], &["--as", "backup"]].concat());
+    let marker = store.state.objects.lock().unwrap().remove("backup/");
+    assert!(marker.is_some());
+    store.state.expired.store(true, Ordering::Relaxed);
+    for i in 0..100 {
+        std::fs::write(store.path(&format!("tree/{i:05}")), format!("other {i}")).unwrap();
+    }
+    // Only the marker is new.
+    let kept = store.cp(&[&args[..], &["--as", "backup", "--if-exists=keep"]].concat());
+    assert_eq!(asked(&kept, "PUT"), 1, "{kept:?}");
+    let refused = store.run(&[&args[..], &["--as-new", "backup"]].concat());
+    assert!(!refused.status.success(), "{}", output_text(&refused));
+    let objects = store.state.objects.lock().unwrap();
+    assert_eq!(objects["backup/00003"].bytes, b"contents 3");
+}
+
 /// The listings of both sides show which objects are copies of their sources.
 #[test]
 fn a_rerun_between_buckets_needs_only_the_listings() {
@@ -1835,7 +1862,7 @@ fn what_exists_among_many_others_is_asked_about() {
             let mut objects = store.state.objects.lock().unwrap();
             let other = objects["backup/tree/00001"].clone();
             for i in 0..30_000 {
-                objects.insert(format!("copy/{:05}/other", i % 20_000 + i), other.clone());
+                objects.insert(format!("copy/{i:05}/other"), other.clone());
             }
             drop(objects);
             if refused {
