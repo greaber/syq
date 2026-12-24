@@ -11,9 +11,9 @@
 //!   `PutSmallBatch`.
 //! - None is written if the sender would first change the mode or group of a
 //!   directory, so that nobody can reach the contents who may not.
-//! - A directory gets its final metadata only if every file of the copy then
-//!   looks like its source. Its mode and group are the right ones already, as
-//!   what the sender may still create in it can depend on them.
+//! - A directory gets its final time only if every file of the copy then looks
+//!   like its source, and if no directory needs more than that: the sender can
+//!   have more to do in it before others may reach it.
 //!
 //! The reply holds what the lookups found before that, and what was done. The
 //! sender plans with the first, and takes the second for the replies to what it
@@ -37,6 +37,12 @@ impl FsOps {
         {
             return None;
         }
+        // As `plan_batch` requires it of the directories within: the sender
+        // would first widen it.
+        let is_closed = |it: &Entry| it.kind == Kind::Dir && it.mode & 0o700 != 0o700;
+        if root.is_some_and(is_closed) {
+            return None;
+        }
         let created = match &selected.created {
             Some(Ok(created)) if created.created => Some(&created.entry),
             Some(_) => return None,
@@ -53,9 +59,7 @@ impl FsOps {
                 if !self.destination_relative(only).ok()?.is_empty() {
                     return None;
                 }
-                // As `plan_batch` requires it: the sender would widen it first.
-                let is_open = |it: &&Entry| it.kind == Kind::Dir && it.mode & 0o700 == 0o700;
-                let root = created.or(root).filter(is_open)?;
+                let root = created.or(root).filter(|root| root.kind == Kind::Dir)?;
                 nothing = vec![None; names.others.len()];
                 (vec![Some(root.clone())], &nothing)
             }
@@ -121,10 +125,10 @@ impl FsOps {
                 done.files.push((index as u32, identity));
             }
         }
-        let has_mode = |(found, last): &(Entry, DirectoryAhead)| {
-            last.flags & flags::MODE == 0 || (found.mode ^ last.meta.mode) & 0o7777 == 0
+        let only_times = |(found, last): &(Entry, DirectoryAhead)| {
+            needs_only_a_time(found, last, ahead.precise_mtime)
         };
-        if ahead.finish && missing.is_empty() && directories.iter().all(has_mode) {
+        if ahead.finish && missing.is_empty() && directories.iter().all(only_times) {
             done.directories = self.finish_ahead(names, &directories);
         }
         #[cfg(debug_assertions)]
@@ -232,10 +236,8 @@ impl DestinationFilesystemInfo {
     /// where each file takes a while. Rounded times are for the sender to
     /// compare. And what was found has to be known again.
     pub(crate) fn takes_files_ahead(&self) -> bool {
-        let kind = self.filesystem.as_ref().map(|it| &it.kind);
-        !self.network
-            && self.inode_numbers_trusted
-            && !kind.is_some_and(|kind| kind_has_two_second_mtimes(kind))
+        let rounds = |it: &FilesystemHint| kind_has_two_second_mtimes(&it.kind);
+        !self.network && self.inode_numbers_trusted && !self.filesystem.as_ref().is_some_and(rounds)
     }
 }
 
@@ -252,10 +254,28 @@ fn changes_first(found: &Entry, last: &DirectoryAhead) -> bool {
     narrows || regroups
 }
 
+/// Whether the final metadata of the directory that was `found` changes at most
+/// its time, unless that is one which the sender leaves as it is, as it only has
+/// fewer digits (`final_directory_metadata`). `changes_first` has looked at the
+/// group.
+fn needs_only_a_time(found: &Entry, last: &DirectoryAhead, precise: bool) -> bool {
+    let has = |flag| last.flags & flag != 0;
+    let mode = has(flags::MODE) && (found.mode ^ last.meta.mode) & 0o7777 != 0;
+    let owner = has(flags::OWNER)
+        && found.uid != last.meta.uid
+        && (has(flags::REQUIRE_OWNER) || is_superuser());
+    let rounded = has(flags::TIMES)
+        && precise
+        && found.mtime == last.meta.mtime
+        && found.mtime_nsec != last.meta.mtime_nsec
+        && destination_fraction_matches(last.meta.mtime_nsec, found.mtime_nsec);
+    !(mode || owner || rounded)
+}
+
 /// Whether this process may be able to give something of its own this group.
 fn may_set_group(gid: u32) -> bool {
     // macOS does not list all groups.
-    if is_superuser() || cfg!(not(target_os = "linux")) {
+    if crate::restricted::may_be_privileged() || cfg!(not(target_os = "linux")) {
         return true;
     }
     // SAFETY: without room, this only counts them.

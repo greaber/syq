@@ -5253,7 +5253,6 @@ fn run_transfer(
         *sampled.get_or_init(|| local_capacity.unwrap_or_else(crate::resources::Capacity::local))
     };
     let mut foreseen = None;
-    let mut root_before = None;
     // One source directory that is copied entirely. The paths are a guess
     // where the destination's type decides them. The receiver is told no names
     // for a copy that will not take place, or that leaves some of them out.
@@ -5306,6 +5305,8 @@ fn run_transfer(
             && !opts.moving
             && opts.source_removals.is_none()
             && !opts.snapshots.enabled()
+            // Workers then connect in any case, and would find nothing to do.
+            && !destination_path_prepared
             && args.transfer.tuning_options.is_none()
             && args.transfer.bwlimit_bytes == 0
             && !progress.observations.enabled.load(Relaxed)
@@ -5409,16 +5410,12 @@ fn run_transfer(
                     let created = matches!(selected.created, Some(Ok(_)));
                     Some((created, selected.ahead.take()?))
                 });
-                let changed_there = matches!(done, Some((false, _)));
-                if let (Some(names), Some(directories), Some((created, done)), Some(sent)) =
+                let found = prepared.selected.as_mut().and_then(|s| s.found.take());
+                if let (Some(names), Some(directories), Some(done), Some(sent)) =
                     (&names, directories, done, dst_ctl.requests_sent())
                 {
-                    opts.done_ahead
-                        .keep(names, directories, created, done, sent);
-                }
-                let found = prepared.selected.as_mut().and_then(|s| s.found.take());
-                if changed_there && found.is_none() {
-                    root_before = prepared.entry.clone();
+                    let before = (found.as_ref(), prepared.entry.as_ref());
+                    opts.done_ahead.keep(names, directories, done, before, sent);
                 }
                 if let (Some(names), Some(mut found)) = (names, found) {
                     let hashes = std::mem::take(&mut found.hashes);
@@ -5675,8 +5672,7 @@ fn run_transfer(
     let mut prepared_anchor = None;
     // The destination directory itself, where the receiver holds the one it
     // has just created open: every request reaches that very directory.
-    // An empty one is planned for as it was before something went ahead there.
-    let mut new_root = root_before.filter(|entry| dst_is_dir && entry.kind == Kind::Dir);
+    let mut new_root = None;
     let mut prepared_filesystem = None;
     let mut directory_selection = if let Some(prepared) = prepared_destination
         .filter(|prepared| prepared.is_root == dst_is_dir && request_prefix == operator_directory)

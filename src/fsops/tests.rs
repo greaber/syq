@@ -12370,10 +12370,12 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
             panic!("{response:?}");
         };
         let done = prepared.selected.unwrap().ahead;
+        let after = fs::metadata(&root).unwrap();
+        // For the removal.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let written = done.as_ref().is_some_and(|done| !done.files.is_empty());
         let contents = fs::read(root.join("file")).unwrap_or_default();
         assert_eq!(contents == b"new", written);
-        let after = fs::metadata(&root).unwrap();
         if let Some(before) = before {
             assert_eq!((before.mode(), before.gid()), (after.mode(), after.gid()));
         }
@@ -12395,6 +12397,8 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
         (0o755, 0o700, none),
         (0o750, 0o705, none),
         (0o700, 0o755, written),
+        // The sender would open it first.
+        (0o555, 0o555, none),
         (0o2755, 0o755, written),
         (0o755, 0o2755, written),
     ] {
@@ -12423,6 +12427,13 @@ fn contents_sent_ahead_wait_for_the_protection_of_their_directory() {
     assert_eq!(run(Some(0o755), group.clone(), true, long, "older"), other);
     group.1 |= flags::REQUIRE_GROUP;
     assert_eq!(run(Some(0o755), group, true, long, "older"), none);
+    // Another owner may see what the sender still has to protect in there.
+    let mut owner = times(flags::OWNER);
+    owner.0.uid = 3_000_000_000;
+    let other = if is_superuser() { written } else { all };
+    assert_eq!(run(Some(0o755), owner.clone(), true, long, "older"), other);
+    owner.1 |= flags::REQUIRE_OWNER;
+    assert_eq!(run(Some(0o755), owner, true, long, "older"), written);
     // Contents of the same size that could not be hashed in time are for the
     // sender to compare.
     assert_eq!(run(Some(0o755), times(0), true, long, "old"), all);

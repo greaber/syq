@@ -3144,6 +3144,12 @@ impl Planner<'_> {
             } else {
                 self.stat_directories_with_dry_run_overlay(&dirs, dir_stats, dst_root)?
             };
+            let hide_done = |stats: &mut Vec<Option<Entry>>| {
+                for ((path, ..), found) in dirs.iter().zip(stats) {
+                    opts.done_ahead.hide(path, found);
+                }
+            };
+            hide_done(&mut stats);
             if opts.moving {
                 // Before the copy changes anything about them, such as their mode.
                 for ((path, _, source), found) in dirs.iter().zip(&stats) {
@@ -3163,6 +3169,7 @@ impl Planner<'_> {
                     dirs.iter().map(|(path, _, _)| path.clone()).collect(),
                 )?;
                 stats = self.stat_directories_with_dry_run_overlay(&dirs, None, dst_root)?;
+                hide_done(&mut stats);
                 // Previously unsearchable children may now be visible.
                 other_stats = None;
             }
@@ -3226,8 +3233,22 @@ impl Planner<'_> {
     }
 
     /// The batch's leaves that are still to be planned, each with what the
-    /// destination holds at its path.
+    /// destination holds at its path, or held before something went ahead.
     fn leaf_entries(
+        &mut self,
+        others: Vec<Planned>,
+        other_stats: Option<Vec<Option<Entry>>>,
+        root_entry: Option<&Entry>,
+        dst_root: &[u8],
+    ) -> Result<Vec<(Planned, Option<Entry>)>> {
+        let mut leaves = self.leaf_entries_now(others, other_stats, root_entry, dst_root)?;
+        for (leaf, found) in &mut leaves {
+            self.opts.done_ahead.hide(&leaf.dst, found);
+        }
+        Ok(leaves)
+    }
+
+    fn leaf_entries_now(
         &mut self,
         mut others: Vec<Planned>,
         other_stats: Option<Vec<Option<Entry>>>,
@@ -3513,11 +3534,9 @@ impl Planner<'_> {
             }
             return;
         }
-        // What the receiver has just put there counts as copied (`Way::Ahead`).
-        let same = !opts.done_ahead.has(&dst_path)
-            && dst_entry
-                .as_ref()
-                .is_some_and(|d| opts.metadata_matches(&dst_rel, &e, d));
+        let same = dst_entry
+            .as_ref()
+            .is_some_and(|d| opts.metadata_matches(&dst_rel, &e, d));
         let dst_newer = opts.update
             && dst_entry.as_ref().is_some_and(|d| {
                 (d.kind == Kind::File || opts.if_exists.is_some())

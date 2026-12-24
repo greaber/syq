@@ -6,13 +6,14 @@
 //! sends all files if these are so few that the request takes no longer with
 //! them, whatever is there. So does one that will have to send more later.
 //!
-//! The plan is made as if nothing had been sent. For a file that the receiver
-//! has published already there is just nothing left to do (`Way::Ahead`), and
-//! the same goes for the final metadata of the directories
-//! (`Planner::applied_ahead`).
+//! The plan is made as if nothing had been sent, whenever the planner looks at
+//! the destination (`Done::hide`). For a file that the receiver has published
+//! already there is just nothing left to do (`Way::Ahead`), and the same goes
+//! for the final metadata of the directories (`Planner::applied_ahead`).
 
 use super::*;
-use crate::proto::{ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, SentAhead};
+use crate::proto::{ContentsAhead, DirectoryAhead, DoneAhead, FileAhead, FoundEntries, SentAhead};
+use std::collections::HashMap;
 
 /// The most files that one worker would send over the control connection.
 const FILES: usize = CONTROL_COPY_FILES;
@@ -183,8 +184,12 @@ pub(super) struct Done(std::sync::OnceLock<DoneByPath>);
 
 #[derive(Debug)]
 struct DoneByPath {
-    files: Mutex<std::collections::HashMap<PathBytes, Option<(u64, u64)>>>,
-    directories: std::collections::HashMap<PathBytes, (Meta, u8, crate::proto::ApplyResult)>,
+    files: Mutex<HashMap<PathBytes, Option<(u64, u64)>>>,
+    directories: HashMap<PathBytes, (Meta, u8, crate::proto::ApplyResult)>,
+    /// What was at the place of each of these files, and the time of each
+    /// directory, which its files can have changed.
+    files_before: HashMap<PathBytes, Option<Entry>>,
+    times_before: HashMap<PathBytes, (i64, u32)>,
     /// How many requests the destination had been sent by then.
     sent: u64,
 }
@@ -197,15 +202,44 @@ impl std::fmt::Debug for Done {
 
 impl Done {
     /// `directories` are those that were `SentAhead`, and `created` whether the
-    /// receiver created the root.
+    /// receiver created the root. If it `found` nothing at the names, an
+    /// existing `root` was empty.
     pub(super) fn keep(
         &self,
         names: &PlannedNames,
         directories: Vec<DirectoryAhead>,
-        created: bool,
-        done: DoneAhead,
+        (created, done): (bool, DoneAhead),
+        (found, root): (Option<&FoundEntries>, Option<&Entry>),
         sent: u64,
     ) {
+        let others = found.and_then(|found| found.others.as_ref());
+        let files_before = done.files.iter().filter_map(|(index, _)| {
+            let index = *index as usize;
+            let before = others.and_then(|others| others.get(index)?.clone());
+            Some((names.others.get(index)?.clone(), before))
+        });
+        let files_before = files_before.collect();
+        let time = |(path, entry): (&PathBytes, Option<&Entry>)| {
+            Some((path.clone(), entry.map(|it| (it.mtime, it.mtime_nsec))?))
+        };
+        let times_before = match found {
+            _ if created => HashMap::new(),
+            Some(found) => {
+                let found = found.directories.iter().map(Option::as_ref);
+                names
+                    .directories
+                    .iter()
+                    .zip(found)
+                    .filter_map(time)
+                    .collect()
+            }
+            None => names
+                .directories
+                .iter()
+                .zip([root])
+                .filter_map(time)
+                .collect(),
+        };
         let files = done.files.into_iter().filter_map(|(index, identity)| {
             Some((names.others.get(index as usize)?.clone(), identity))
         });
@@ -220,8 +254,22 @@ impl Done {
         let _ = self.0.set(DoneByPath {
             files: Mutex::new(files.collect()),
             directories: directories.collect(),
+            files_before,
+            times_before,
             sent,
         });
+    }
+
+    /// Make what was `found` at `path` look as before all that.
+    pub(super) fn hide(&self, path: &[u8], found: &mut Option<Entry>) {
+        let Some(done) = self.0.get() else {
+            return;
+        };
+        if let Some(before) = done.files_before.get(path) {
+            found.clone_from(before);
+        } else if let (Some(found), Some(time)) = (found, done.times_before.get(path)) {
+            (found.mtime, found.mtime_nsec) = *time;
+        }
     }
 
     /// Whether the receiver has published the file that goes there already.

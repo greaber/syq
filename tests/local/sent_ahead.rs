@@ -463,3 +463,70 @@ fn one_login_does_for_files_that_went_ahead() {
     let logins = fs::read_to_string(t.path("rsh.log")).unwrap();
     assert_eq!(logins.lines().count(), 1, "{logins}");
 }
+
+/// Something may have to be done about the directory that a copy goes into
+/// before that, even if everything goes to one within.
+#[test]
+fn nothing_goes_ahead_into_a_closed_directory() {
+    let run = |env: &[(&str, &str)]| {
+        let t = Tmp::new();
+        change(&t, "src/a", b"new", 1_600_000_001);
+        change(&t, "src/b", b"b", 1_600_000_001);
+        change(&t, "dst/src/a", b"old", 1_600_000_000);
+        set_mtime(&t.path("src"), 1_600_000_001);
+        let mode = |mode| fs::set_permissions(t.path("dst"), PermissionsExt::from_mode(mode));
+        mode(0o555).unwrap();
+        let (src, dst) = (t.s("src"), format!("host:{}/", t.s("dst")));
+        let args = ["rsync", "-a", "-i", "--syq-widen-dirs=all", &src, &dst];
+        let (output, log) = push(&t, &args, env);
+        mode(0o755).unwrap();
+        assert_output_ok(&output);
+        assert_eq!(log, "");
+        assert_same(&t, "src", "dst/src", true);
+        let text = String::from_utf8(output.stdout).unwrap();
+        let lines = text.lines().map(|line| line.split(", 0:0").next().unwrap());
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(run(&[]), run(&[("SYQ_TEST_NO_SENT_AHEAD", "1")]));
+}
+
+/// A time with fewer digits than that of the source is as good, and a copy that
+/// has nothing to do does not touch it.
+#[test]
+fn an_idle_upload_leaves_a_rounded_directory_time() {
+    let t = Tmp::new();
+    change(&t, "src/file", b"contents", 1_600_000_000);
+    change(&t, "dst/file", b"contents", 1_600_000_000);
+    let set = |path: &str, time: std::time::Duration| {
+        let directory = fs::File::open(t.path(path)).unwrap();
+        directory
+            .set_modified(std::time::UNIX_EPOCH + time)
+            .unwrap();
+    };
+    set("src", std::time::Duration::new(1_600_000_000, 123_456_789));
+    set("dst", std::time::Duration::new(1_600_000_000, 123_000_000));
+    let changed = || {
+        let found = fs::metadata(t.path("dst")).unwrap();
+        (found.ctime(), found.ctime_nsec(), found.mtime_nsec())
+    };
+    let before = changed();
+    let (src, dst) = (t.s("src"), t.s("dst"));
+    let args = [
+        "cp",
+        "--copy-metadata=mtime",
+        "--srcs-in",
+        &src,
+        "--into",
+        &dst,
+    ];
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 0");
+    assert_eq!(changed(), before);
+    // With the time of the source it is finished ahead, too.
+    set("src", std::time::Duration::new(1_600_000_001, 123_456_789));
+    let (output, log) = push(&t, &args, &[]);
+    assert_output_ok(&output);
+    assert_eq!(log, "wrote 0 and finished");
+    assert_same(&t, "src", "dst", true);
+}
