@@ -1461,7 +1461,8 @@ fn sent_with_an_older_version(tree: &Tmp, options: &[&str]) -> u64 {
 /// zeros. A clone shares the older version's blocks instead.
 #[test]
 fn a_sparse_pull_writes_no_zeros_of_the_older_version() {
-    for clones in [false, true] {
+    // Only debug builds can be told not to clone.
+    for clones in [!cfg!(debug_assertions), true] {
         let tree = Tmp::new();
         let zeros = vec![0; 8 << 20];
         fixture(&tree, "old/item", &zeros);
@@ -1474,13 +1475,17 @@ fn a_sparse_pull_writes_no_zeros_of_the_older_version() {
             pull.env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1");
         }
         let output = pull
-            .args(["--sparse", "--srcs-in"])
+            .args(["--sparse", "--results-fd=1", "--srcs-in"])
             .arg(tree.path("src"))
             .args(["--into", "dst"])
             .run()
             .unwrap();
         assert_output_ok(&output);
         assert!(read(&tree.path("dst/item")) == data);
+        let last = std::str::from_utf8(&output.stdout).unwrap().lines().last();
+        let result: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+        let sent = result["bytes_transferred"].as_u64().unwrap();
+        assert!(sent <= 256 << 10, "{sent}");
         let own = tree.path("dst/item").metadata().unwrap().blocks() * 512;
         assert!(clones || own <= 1 << 20, "{own}");
     }
