@@ -1284,6 +1284,10 @@ mod tests {
         );
         // Dirty (unsynced) non-zero write must be reported as data, never a hole.
         file.write_all_at(&[0x42; 65_536], 1024 * 1024).unwrap();
+        if !reliable_extent_map(&file, &file.metadata().unwrap()) {
+            // An ext filesystem without extents can miss it until it is written out.
+            file.sync_all().unwrap();
+        }
         let scan = collect_data_extents(&file, 0, len, MAX_SPARSE_EXTENTS, &mut (0..0)).unwrap();
         let ExtentScan::Sparse(extents) = scan else {
             panic!("expected sparse scan, got {scan:?}");
