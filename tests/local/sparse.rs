@@ -914,69 +914,87 @@ fn a_sparse_source_is_cloned_in_place_too() {
 }
 
 /// What a copy on one machine found out about the holes of its source can be out of date
-/// when it gets there.
+/// when it gets there. A copy in place that fails then leaves a file that takes up no more
+/// than it is long.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
     use std::os::unix::fs::FileExt;
     const MIB: u64 = 1 << 20;
-    for sparse in [false, true] {
-        for shrink in [false, true] {
-            let t = Tmp::new();
-            let mut expected = write_sparse_extents(
-                &t.path("src"),
-                48 * MIB,
-                &[(0, &prng(2 << 20, 11)), (40 * MIB, &prng(5000, 12))],
-            );
-            let (ready, resume, events) = (t.path("ready"), t.path("continue"), t.path("holes"));
-            let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
-                .args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
-                .args(sparse.then_some("--sparse"))
-                .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
-                // At the first hole, after 64 MiB of the source were looked at.
-                .env("SYQ_TEST_COPY_LOCAL_HOLE_READY_FILE", &ready)
-                .env("SYQ_TEST_COPY_LOCAL_HOLE_CONTINUE_FILE", &resume)
-                .env("SYQ_TEST_COPY_LOCAL_HOLES", &events)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .start()
-                .unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !ready.exists()
-                && child.try_wait().unwrap().is_none()
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+    for (sparse, shrink, in_place) in [
+        (false, false, ""),
+        (false, true, ""),
+        (true, false, ""),
+        (true, true, ""),
+        (false, false, "--in-place=new"),
+        (false, true, "--in-place=new"),
+        (false, true, "--in-place=update"),
+    ] {
+        let t = Tmp::new();
+        if in_place == "--in-place=update" {
+            write(&t.path("dst"), b"");
+        }
+        let mut expected = write_sparse_extents(
+            &t.path("src"),
+            48 * MIB,
+            &[(0, &prng(2 << 20, 11)), (40 * MIB, &prng(5000, 12))],
+        );
+        let (ready, resume, events) = (t.path("ready"), t.path("continue"), t.path("holes"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+            .args(sparse.then_some("--sparse"))
+            .args(Some(in_place).filter(|option| !option.is_empty()))
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            // At the first hole, after 64 MiB of the source were looked at.
+            .env("SYQ_TEST_COPY_LOCAL_HOLE_READY_FILE", &ready)
+            .env("SYQ_TEST_COPY_LOCAL_HOLE_CONTINUE_FILE", &resume)
+            .env("SYQ_TEST_COPY_LOCAL_HOLES", &events)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready.exists()
+            && child.try_wait().unwrap().is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let paused = ready.exists();
+        if paused {
+            let file = OpenOptions::new().write(true).open(t.path("src")).unwrap();
+            if shrink {
+                file.set_len(30 * MIB).unwrap();
+            } else {
+                let late = prng(70_000, 13);
+                file.write_all_at(&late, 20 * MIB + 3).unwrap();
+                expected[(20 << 20) + 3..][..late.len()].copy_from_slice(&late);
             }
-            let paused = ready.exists();
-            if paused {
-                let file = OpenOptions::new().write(true).open(t.path("src")).unwrap();
-                if shrink {
-                    file.set_len(30 * MIB).unwrap();
-                } else {
-                    let late = prng(70_000, 13);
-                    file.write_all_at(&late, 20 * MIB + 3).unwrap();
-                    expected[(20 << 20) + 3..][..late.len()].copy_from_slice(&late);
-                }
-            }
-            write(&resume, b"continue");
-            let out = child.wait_with_output().unwrap();
-            let name = format!("sparse {sparse}, shrink {shrink}: {out:?}");
-            let skips = tells_holes(&t.0) && (sparse || reserves_room(&t.0));
-            assert_eq!(paused, skips, "{name}");
-            if paused {
-                // It went past the hole as it had seen it.
-                assert!(holes_passed(&events) >= 38 * MIB, "{name}");
-            }
-            if paused && shrink {
-                assert_eq!(out.status.code(), Some(23), "{name}");
-                let error = "source shortened while copying";
-                assert!(stderr_of(&out).contains(error), "{name}");
+        }
+        write(&resume, b"continue");
+        let out = child.wait_with_output().unwrap();
+        let name = format!("sparse {sparse}, shrink {shrink}, {in_place}: {out:?}");
+        let reserves = sparse || reserves_room(&t.0);
+        let looks = tells_holes(&t.0) && (reserves || !in_place.is_empty());
+        assert_eq!(paused, looks, "{name}");
+        if paused && reserves {
+            // It went past the hole as it had seen it.
+            assert!(holes_passed(&events) >= 38 * MIB, "{name}");
+        }
+        if paused && shrink {
+            assert_eq!(out.status.code(), Some(23), "{name}");
+            let error = "source shortened while copying";
+            assert!(stderr_of(&out).contains(error), "{name}");
+            if in_place.is_empty() {
                 assert!(!t.path("dst").exists(), "{name}");
             } else {
-                assert_output_ok(&out);
-                assert!(read(&t.path("dst")) == expected, "{name}");
+                let left = fs::metadata(t.path("dst")).unwrap();
+                let (taken, len) = (left.blocks() * 512, left.len());
+                assert!(taken < len + MIB, "{name}: {taken} for {len} bytes");
             }
+        } else {
+            assert_output_ok(&out);
+            assert!(read(&t.path("dst")) == expected, "{name}");
         }
     }
 }

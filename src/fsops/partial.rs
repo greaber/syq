@@ -110,7 +110,10 @@ struct SourceHoles<'a> {
     spans: crate::sparse::Spans,
     /// Holes stay holes. Otherwise the copy gets room for them.
     keep: bool,
-    /// Up to here the copy has old bytes, which a hole has to replace.
+    /// The copy is written at its final name. It gets room hole by hole, so that one that
+    /// fails does not leave a file with more room than it is long.
+    in_place: bool,
+    /// Up to here it then has old bytes, which a hole has to replace.
     old_len: u64,
     /// There is no room to be had without writing: all is read and written.
     dense: bool,
@@ -147,7 +150,7 @@ impl SourceHoles<'_> {
                 let old = end.min(self.old_len.next_multiple_of(4096));
                 let mut output = crate::sparse::HoleWrite::Punch.writer(output);
                 output.gap(at, old.saturating_sub(at)).map(|_| true)
-            } else if self.old_len != 0 {
+            } else if self.in_place {
                 match allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at) {
                     // Zeros may still fit into the old blocks. But it can also have been
                     // an earlier write that found no room, and that must not get lost.
@@ -2362,13 +2365,13 @@ impl FsOps {
         let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
         // A clone has the holes already.
         let has_holes = has_holes && !cloned;
-        // Otherwise the copy gets room for the whole file. That takes no longer than room for
+        // Otherwise a staged copy gets room for the whole file. That takes no longer than for
         // one hole. Later XFS would count twice what is written by then, and also what it
         // sets aside for a file that grows.
         let keeps_holes = self.sparse;
         let reserved = !has_holes
             || keeps_holes
-            || old_len != 0
+            || inplace
             || allocate(&d, libc::FALLOC_FL_KEEP_SIZE, 0, size)
                 .with_context(|| format!("write {}", target_label.display()))?;
         let mut holes = has_holes.then(|| SourceHoles {
@@ -2378,6 +2381,7 @@ impl FsOps {
             size,
             spans: Default::default(),
             keep: keeps_holes,
+            in_place: inplace,
             old_len,
             dense: !reserved,
         });
