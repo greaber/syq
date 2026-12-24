@@ -2434,8 +2434,16 @@ fn only_clean_partials_removes_directories_of_temporary_files() {
     }
     fs::create_dir(t.path(&format!("{foreign}/nested"))).unwrap();
     write(&t.path(&format!("{plain}/{partial}")), b"unfinished");
+    write(&t.path("dst/extraneous"), b"gone from the source");
+    // Another account's directory can only be read by that account.
+    let access = |mode| {
+        fs::set_permissions(t.path(&stages), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    access(0o300);
     let out = syq(&["-a", "-v", "--delete", &t.s("src/"), &t.s("dst")]);
+    access(0o700);
     assert_output_ok(&out);
+    assert!(!t.path("dst/extraneous").exists());
     let diagnostic = stderr_of(&out);
     assert!(diagnostic.contains("syq clean-partials"), "{diagnostic}");
     for directory in [&stages, &foreign] {

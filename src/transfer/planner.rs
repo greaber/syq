@@ -6279,8 +6279,18 @@ impl Planner<'_> {
                         .collect()
                 };
             for (base, warning) in warnings {
-                self.delete_walk_failed = true;
                 let directory = warning.path.as_ref().map(|path| join(&base, path));
+                // Pruning keeps it, whatever another account's copy left in it.
+                let is_kept = |directory: &PathBytes| {
+                    let name = directory.rsplit(|&c| c == b'/').next();
+                    name.is_some_and(|name| {
+                        crate::fsops::is_stage_directory_name(OsStr::from_bytes(name))
+                    })
+                };
+                if directory.as_ref().is_some_and(is_kept) {
+                    continue;
+                }
+                self.delete_walk_failed = true;
                 let owned = match directory
                     .as_deref()
                     .and_then(|directory| unlisted.get(directory))
