@@ -1,5 +1,8 @@
 //! Automatic request scheduling and bounded writers, independent of hash policy.
-use super::{shared_range::Source, *};
+use super::{
+    shared_range::{Answer, Source},
+    *,
+};
 use crate::s3::{admission::Concurrency, tuning, writer};
 
 /// Maximum file size for the small-upload worker calculation.
@@ -852,7 +855,7 @@ impl Engine {
         output: &writer::Writer,
         offset: u64,
         length: u64,
-        initial: Option<ByteStream>,
+        initial: Option<Answer>,
         initial_slot: Option<crate::s3::tuning::Permit>,
         algorithm: Option<HashAlgorithm>,
         tree: Option<&mut subtrees::Part>,
@@ -879,7 +882,7 @@ impl Engine {
         mut output: DownloadSink<'_>,
         offset: u64,
         length: u64,
-        mut initial: Option<ByteStream>,
+        mut initial: Option<Answer>,
         initial_slot: Option<crate::s3::tuning::Permit>,
         hashing: Option<(PartCheck, u64)>,
         mut tree: Option<&mut subtrees::Part>,
@@ -887,10 +890,12 @@ impl Engine {
         siblings: Option<&Siblings>,
     ) -> Result<(String, Option<String>)> {
         let mut slot = match initial_slot {
-            Some(slot) => slot,
-            None => self.tuning.requests.acquire().await,
+            Some(slot) => Some(slot),
+            None => Some(self.tuning.requests.acquire().await),
         };
         let mut attempt = 0;
+        // How often others have failed to help.
+        let mut unhelped = 0;
         // Hold the process-local recovery slot until the retried range finishes.
         let mut recovery = None;
         let mut done = 0;
@@ -904,9 +909,13 @@ impl Engine {
         let mut fragments = bytes::BytesMut::new();
         loop {
             self.check_cancelled()?;
+            let held = match slot.take() {
+                Some(slot) => slot,
+                None => self.tuning.requests.acquire().await,
+            };
             let unsent = attempt == 0 && initial.is_none();
             if unsent && siblings.is_some_and(|s| s.failed.load(Relaxed)) {
-                slot.unused();
+                held.unused();
                 return Err(Stopped.into());
             }
             let started = crate::s3::diagnostics::start();
@@ -919,13 +928,16 @@ impl Engine {
             // How fast a comparison reads says nothing about the requests of the
             // copy, which may be uploads.
             let copies = matches!(output, DownloadSink::Writer(_) | DownloadSink::Memory(_));
-            let flight = copies
+            // The last retry of all is not to depend on others.
+            let helps = unhelped < shared_range::HELPS || attempt < self.options.retries;
+            let flight = (copies && helps)
                 .then(|| {
-                    let alone = !self.all_for_one();
-                    slot.flight(attempt_length, length, initial.is_some(), alone)
+                    let replaced = !self.all_for_one();
+                    held.flight(attempt_length, length, initial.is_some(), replaced)
                 })
                 .flatten()
                 .map(Arc::new);
+            let mut held = Some(held);
             // Whether this attempt's GET succeeded. A body or local write that
             // fails afterwards is not a sign that the service is down.
             let mut answered = initial.is_some();
@@ -938,8 +950,8 @@ impl Engine {
             let mut keeps_all = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
-                    // One that others can help need not start over.
-                    if flight.is_some()
+                    // One that others help need not start over.
+                    if flight.as_ref().is_some_and(|flight| flight.shares())
                         || attempt != 0
                         || self.options.retries == 0
                         || done >= length
@@ -971,7 +983,8 @@ impl Engine {
                         .customize()
                         .config_override(crate::s3::client::without_sdk_retries())
                         .send();
-                    let send = slot.run(send);
+                    let held = held.as_ref().expect("the request has a slot");
+                    let send = held.run(send);
                     let send = read_body(send, &mut waited, |elapsed| recover(done, elapsed));
                     let given_up = async {
                         match &flight {
@@ -1009,26 +1022,30 @@ impl Engine {
                             let version = self.options.source_version.as_deref();
                             let range = attempt_offset..attempt_offset + attempt_length;
                             shared_range::check(&response, object, version, &range)?;
-                            Some(response.body)
+                            Some(Answer::from(response))
                         }
                         // Another request brings all of it.
                         None => None,
                     }
                 };
-                // Once a small one is answered, it keeps all.
-                let body = match (&flight, body) {
-                    (Some(flight), body) if body.is_none() || flight.answered() => {
+                let shares = |flight: &&Arc<tuning::Flight>| {
+                    let answer = body.as_ref();
+                    answer.is_none_or(|answer| flight.answered(answer.whole))
+                };
+                let body = match flight.as_ref().filter(shares) {
+                    Some(flight) => {
                         let source = Source {
                             client: self.client.clone(),
                             bucket: self.options.bucket.clone(),
                             object: object.clone(),
                             version: self.options.source_version.clone(),
                         };
+                        held.take().into_iter().for_each(|slot| flight.holds(slot));
                         shared_range::shared(body, attempt_offset, flight.clone(), source.into())
                     }
-                    (_, body) => {
+                    None => {
                         keeps_all = true;
-                        body.expect("nothing else brings it")
+                        body.expect("nothing else brings it").body
                     }
                 };
                 let header_wait = waited;
@@ -1157,6 +1174,9 @@ impl Engine {
                 Ok::<(), anyhow::Error>(())
             }
             .await;
+            // It is free already if others have brought the rest.
+            slot = held.or_else(|| flight.as_ref()?.slot());
+            let failed_behind = flight.as_ref().and_then(|flight| flight.failed_behind());
             match result {
                 Ok(()) => {
                     self.tuning.reads.completed(
@@ -1170,7 +1190,9 @@ impl Engine {
                         flight.arrived(attempt_length as usize);
                     }
                     let brought = flight.as_ref().map(|flight| flight.brought());
-                    slot.completed(brought.map_or(length, |brought| done_before + brought));
+                    if let Some(slot) = &mut slot {
+                        slot.completed(brought.map_or(length, |brought| done_before + brought));
+                    }
                     if !matches!(output, DownloadSink::Buffer(_) | DownloadSink::Nowhere) {
                         self.progress.add_bytes(length);
                     }
@@ -1178,14 +1200,14 @@ impl Engine {
                     return Ok(hash.map(RangeHasher::finish).unwrap_or_default());
                 }
                 Err(e)
-                    if attempt < self.options.retries
-                        && !(unanswerable || unwritten || permanent(&e)) =>
+                    if failed_behind.is_some()
+                        || attempt < self.options.retries
+                            && !(unanswerable || unwritten || permanent(&e)) =>
                 {
                     // Only our own slow-read decision trusts the prefix, and that
                     // another request failed for what comes behind it. Errors from
                     // the response/transport restart the range.
-                    let goes_on = e.is::<SlowRead>()
-                        || flight.as_ref().is_some_and(|flight| flight.failed_behind());
+                    let goes_on = failed_behind.map_or(e.is::<SlowRead>(), |(_, unsure)| !unsure);
                     drop(flight);
                     output.flush().await?;
                     self.check_cancelled()?;
@@ -1199,13 +1221,26 @@ impl Engine {
                         fragments.clear();
                         batch_size = 0;
                         output.reset();
-                        self.back_off(
-                            &slot,
-                            retry_delay.unwrap_or_else(|| crate::s3::retry::delay(attempt, false)),
-                        )
-                        .await;
                     }
-                    attempt += 1;
+                    if let Some((delay, _)) = failed_behind {
+                        // This is not a retry, since its own request has not failed. But it
+                        // must not go on like this for good.
+                        attempt += u32::from(unhelped >= shared_range::HELPS);
+                        unhelped += 1;
+                        slot = None;
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        if !goes_on {
+                            let slot = match &mut slot {
+                                Some(slot) => slot,
+                                slot => slot.insert(self.tuning.requests.acquire().await),
+                            };
+                            let delay = retry_delay
+                                .unwrap_or_else(|| crate::s3::retry::delay(attempt, false));
+                            self.back_off(slot, delay).await;
+                        }
+                        attempt += 1;
+                    }
                 }
                 Err(e) => {
                     if let Some(siblings) = siblings {

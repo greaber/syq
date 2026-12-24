@@ -1557,6 +1557,10 @@ impl Budget {
             self.changed.notify_one();
         }
     }
+    #[cfg(test)]
+    pub fn in_flight(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
     pub fn limit(&self) -> usize {
         self.state.lock().unwrap().limit
     }

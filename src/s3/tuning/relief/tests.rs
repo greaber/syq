@@ -73,6 +73,12 @@ impl Copy {
     }
 }
 impl Request {
+    /// One for a piece that another one gave away.
+    fn takes(mut piece: Piece, speed: u64) -> Self {
+        let slot = piece.slot.take().unwrap();
+        let size = piece.range.end - piece.range.start;
+        Self::new(piece.flight(&slot, size), slot, speed)
+    }
     fn new(flight: Flight, permit: Permit, speed: u64) -> Self {
         Self {
             flight,
@@ -143,12 +149,14 @@ async fn a_request_of_the_usual_speed_shares_what_is_left() {
 #[tokio::test(start_paused = true)]
 async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {
     for case in ["", "more to ask for", "no slot", "refused"] {
-        let mut copy = Copy::new(16, 16 * 8 * MIB);
+        let mut copy = Copy::new(16, (8 + 12 + 14 * 8) * MIB);
         copy.ask(8 * MIB, MIB).await;
-        copy.with_idle(15).await;
+        // This one is done soon after the others.
+        copy.ask(12 * MIB, 40 * MIB).await;
+        copy.with_idle(14).await;
         match case {
-            "more to ask for" => copy.left.store(9 * MIB, Relaxed),
-            "no slot" => copy.budget.state.lock().unwrap().limit = 1,
+            "more to ask for" => copy.left.store(20_000 * MIB, Relaxed),
+            "no slot" => copy.budget.state.lock().unwrap().limit = 2,
             "refused" => {
                 // It has no room for a second one, and says to wait.
                 let permit = copy.budget.acquire().await;
@@ -166,6 +174,65 @@ async fn nothing_is_given_away_unless_a_slot_has_nothing_else_to_do() {
             "{case}"
         );
     }
+}
+
+/// Long before the end, all slots are in use. A request that would last longer than the copy
+/// has to do with its own. Otherwise there could be ever more of them.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_crawls_is_replaced_long_before_the_end() {
+    for (speed, replaced) in [(MIB / 10, true), (MIB, false)] {
+        let mut copy = Copy::new(4, 4000 * MIB);
+        copy.with_idle(4).await;
+        copy.ask(8 * MIB, speed).await;
+        for _ in 0..3 {
+            copy.ask(800 * MIB, 40 * MIB).await;
+        }
+        copy.run(0.2).await;
+        let given: Vec<_> = copy.requests.iter().map(|r| r.given.len()).collect();
+        assert_eq!(given, [usize::from(replaced), 0, 0, 0], "{speed}");
+        for piece in &copy.requests[0].given {
+            assert!(piece.slot.is_none() && piece.range.end == 8 * MIB);
+        }
+    }
+}
+
+/// An object may have fewer requests in flight than the copy, so that slots are free all the
+/// time. That is not the end, and nobody needs help.
+#[tokio::test(start_paused = true)]
+async fn free_slots_are_not_the_end() {
+    let mut copy = Copy::new(64, 4000 * MIB);
+    for i in 0..4 {
+        copy.ask(8 * MIB, (40 - i) * MIB).await;
+    }
+    for _ in 0..50 {
+        copy.run(0.05).await;
+        for i in 0..4 {
+            assert!(copy.requests[i].given.is_empty());
+            if copy.requests[i].bytes == 8 * MIB {
+                let mut request = copy.requests.remove(i);
+                request.permit.completed(8 * MIB);
+                copy.left.fetch_sub(8 * MIB, Relaxed);
+                drop(request);
+                copy.ask(8 * MIB, 39 * MIB).await;
+            }
+        }
+    }
+}
+
+/// A request may have to wait for others that bring what it gave away. That is not its speed.
+#[tokio::test(start_paused = true)]
+async fn waiting_for_others_does_not_count() {
+    let mut copy = Copy::new(16, 8 * MIB);
+    copy.ask(8 * MIB, 40 * MIB).await;
+    copy.run(0.1).await;
+    copy.requests[0].flight.gives_away(MIB);
+    copy.run(3.0).await;
+    let brought = copy.requests[0].flight.brought();
+    copy.requests.clear();
+    let state = copy.budget.state.lock().unwrap();
+    let (bytes, speed) = state.relief.speeds[0];
+    assert!(brought < 4 * MIB && bytes == brought as f64);
+    assert!(speed > 20.0 * MIB as f64, "{speed}");
 }
 
 /// One that is nearly done is faster than an answer, and one that has brought all that it
@@ -209,14 +276,13 @@ async fn a_slow_answer_is_waited_for_in_the_end() {
     copy.ask(8 * MIB, 0).await;
     let mut sent = Instant::now();
     let mut waited = Vec::new();
-    while waited.last().is_none_or(|last| *last < 5.0) {
+    while sent.elapsed() < Duration::from_secs(5) {
         copy.run(0.01).await;
         let request = copy.requests.last_mut().unwrap();
         if let Some(piece) = request.given.pop() {
             waited.push(sent.elapsed().as_secs_f64());
             sent = Instant::now();
-            let flight = piece.flight();
-            copy.requests.push(Request::new(flight, piece.slot, 0));
+            copy.requests.push(Request::takes(piece, 0));
         }
     }
     assert!((0.3..0.4).contains(&waited[0]), "{waited:?}");
@@ -224,6 +290,10 @@ async fn a_slow_answer_is_waited_for_in_the_end() {
         waited.windows(2).all(|two| two[1] > 1.9 * two[0]),
         "{waited:?}"
     );
+    // The next one is not given up.
+    assert_eq!(waited.len(), 3);
+    copy.run(50.0).await;
+    assert!(copy.requests.last().unwrap().given.is_empty());
 }
 
 /// The first request for an object has often been answered before anything follows it. That
@@ -249,7 +319,7 @@ async fn a_small_request_is_only_given_up_without_an_answer() {
         copy.with_idle(15).await;
         copy.ask(1000, 0).await;
         tokio::time::sleep(ANSWER).await;
-        assert!(!answered || !copy.requests[0].flight.answered());
+        assert!(!answered || !copy.requests[0].flight.answered(false));
         tokio::time::sleep(Duration::from_secs(1)).await;
         let given_up = copy.requests[0].flight.given_up().now_or_never();
         assert_eq!(given_up.is_none(), answered);
@@ -321,9 +391,7 @@ async fn a_piece_can_be_given_away_in_turn() {
     copy.run(0.02).await;
     let piece = copy.requests[0].given.pop().unwrap();
     let size = piece.range.end - piece.range.start;
-    let flight = piece.flight();
-    copy.requests
-        .push(Request::new(flight, piece.slot, MIB / 2));
+    copy.requests.push(Request::takes(piece, MIB / 2));
     copy.run(0.3).await;
     assert_eq!(copy.requests[1].given[0].range.end, size);
     // The first one has brought all of its part by now.
@@ -441,6 +509,25 @@ async fn what_was_given_away_meanwhile_does_not_count() {
     assert_eq!(flight.brought(), 1000);
 }
 
+/// Nobody else is about to leave a slot, so a request that crawls has to do with its own.
+#[tokio::test(start_paused = true)]
+async fn the_last_request_is_replaced_if_there_is_no_slot() {
+    for (speed, replaced) in [(1, true), (40, false)] {
+        let mut copy = Copy::new(1, 3 * 8 * MIB);
+        for _ in 0..2 {
+            copy.with_idle(1).await;
+        }
+        copy.ask(8 * MIB, speed * MIB).await;
+        copy.run(0.18).await;
+        let request = &copy.requests[0];
+        assert_eq!(request.given.len(), usize::from(replaced), "{speed}");
+        for piece in &request.given {
+            assert!(piece.slot.is_none() && piece.range == (request.bytes..8 * MIB));
+        }
+        assert_eq!(copy.active(), 1);
+    }
+}
+
 /// The range may fail before anybody asks for what it gave away.
 #[tokio::test(start_paused = true)]
 async fn the_slot_for_a_piece_that_nobody_asks_for_is_free_again() {
@@ -489,14 +576,16 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
             work: Result<Permit, Piece>,
         ) -> futures_util::future::BoxFuture<'static, ()> {
             async move {
-                let (mut slot, size, flight) = match work {
+                let (slot, size, flight) = match work {
                     Ok(slot) => {
                         let flight = slot.flight(PART, PART, false, false);
                         (slot, PART, flight)
                     }
-                    Err(piece) => {
-                        let (size, flight) = (piece.range.end - piece.range.start, piece.flight());
-                        (piece.slot, size, Some(flight))
+                    Err(mut piece) => {
+                        let slot = piece.slot.take().unwrap();
+                        let size = piece.range.end - piece.range.start;
+                        let flight = piece.flight(&slot, size);
+                        (slot, size, Some(flight))
                     }
                 };
                 // As good as random, but the same each time.
@@ -504,6 +593,7 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                 let starved = ((nth * 2_654_435_761) >> 7).is_multiple_of(8);
                 tokio::time::sleep(ANSWER).await;
                 self.sharing.fetch_add(usize::from(!starved), Relaxed);
+                let mut slot = Some(slot);
                 let (mut bytes, mut left, mut others) = (0, size, Vec::new());
                 while left > 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -520,11 +610,14 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                     let cx = Context::from_waker(futures_util::task::noop_waker_ref());
                     let given;
                     (left, given) = flight.reads(&cx);
-                    others.extend(given.map(|piece| tokio::spawn(self.clone().bring(Err(piece)))));
+                    others.extend(given.map(|mut piece| {
+                        piece.slot = piece.slot.take().or_else(|| slot.take());
+                        tokio::spawn(self.clone().bring(Err(piece)))
+                    }));
                 }
                 self.sharing.fetch_sub(usize::from(!starved), Relaxed);
-                slot.completed(bytes);
-                drop((slot, ()));
+                slot.iter_mut().for_each(|slot| slot.completed(bytes));
+                drop(slot);
                 for other in others {
                     other.await.unwrap();
                 }

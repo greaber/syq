@@ -1073,7 +1073,7 @@ async fn fragmented_downloads_release_receive_buffers_and_preserve_bytes() {
             &writer,
             7,
             expected.len() as u64,
-            Some(body),
+            Some(body.into()),
             None,
             Some(HashAlgorithm::Blake3),
             None,
@@ -1261,7 +1261,7 @@ fn completed_download_releases_blocking_capacity_for_secondary_hash() {
                         &path,
                         (&metadata, Some(&expected), Default::default()),
                         (None, None),
-                        SingleBody::Request(Some(ByteStream::from(data.clone())), None),
+                        SingleBody::Request(Some(ByteStream::from(data.clone()).into()), None),
                     ),
                 )
                 .await

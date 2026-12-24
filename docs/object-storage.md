@@ -131,8 +131,10 @@ many parts it has.
 
 A few requests can be much slower than the others, for example on a crowded
 network. At the end of a download, connections that have nothing left to do
-fetch part of what the slowest ones still lack. That usually takes a few dozen
-more requests, or up to about two hundred, however large the copy is.
+fetch part of what the slowest ones still lack. For a large copy, that usually
+takes a few dozen more requests, and up to a few hundred if many run at once.
+If you limit a copy to a few objects at a time, it can happen at the end of
+each of them.
 
 If an upload would end up waiting for a slow request, syq sends it again. That
 starts its part over, or its file if that takes only one request. At the end of
