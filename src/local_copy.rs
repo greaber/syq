@@ -12,35 +12,59 @@ enum Before {
     Nothing,
     /// Ask ZFS for a hole, so that it writes out what is pending.
     Ask,
-    /// ZFS answers without that, so it cannot be left to the kernel.
+    /// ZFS answers without that, or can. So it is not left to the kernel.
     Refuse,
 }
 
-/// Both files are on filesystems with these types. `enabled` and `syncs` are the
-/// parameters `zfs_bclone_enabled` and `zfs_dmu_offset_next_sync` of ZFS, `None`
-/// if they cannot be read. It clones by default since 2.2.0, which does not have
-/// the first one, except for later versions of 2.2.
-fn before(types: [u32; 2], enabled: Option<bool>, syncs: Option<bool>) -> Before {
-    // An overlay can have ZFS below it, and 0 is one that cannot be told.
-    let zfs = [ZFS_SUPER_MAGIC, libc::OVERLAYFS_SUPER_MAGIC as u32, 0];
-    if enabled == Some(false) || !types.iter().all(|kind| zfs.contains(kind)) {
-        Before::Nothing
-    } else if syncs == Some(false) {
-        Before::Refuse
-    } else {
-        Before::Ask
-    }
+/// What is known of ZFS on this machine. `None` is what cannot be seen, as in some
+/// containers.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Zfs {
+    loaded: Option<bool>,
+    /// `zfs_bclone_enabled`. It clones by default since 2.2.0, which does not have
+    /// this, except for later versions of 2.2.
+    clones: Option<bool>,
+    /// `zfs_dmu_offset_next_sync`.
+    syncs: Option<bool>,
 }
-
-/// The parameters for `before`. A sandbox can hide them, so they are read before
-/// it is applied, too.
-pub(crate) fn zfs_parameters() -> [Option<bool>; 2] {
-    static PARAMETERS: OnceLock<[Option<bool>; 2]> = OnceLock::new();
-    let read = |name: &str| {
-        let value = std::fs::read(format!("/sys/module/zfs/parameters/{name}"));
-        value.ok().map(|value| value.trim_ascii() != b"0")
-    };
-    *PARAMETERS.get_or_init(|| ["zfs_bclone_enabled", "zfs_dmu_offset_next_sync"].map(read))
+impl Zfs {
+    /// A sandbox can hide this, so it is looked up before one is applied, too.
+    pub(crate) fn here() -> Self {
+        static HERE: OnceLock<Zfs> = OnceLock::new();
+        *HERE.get_or_init(|| {
+            let modules = std::path::Path::new("/sys/module");
+            let set = |name: &str| {
+                let value = std::fs::read(modules.join("zfs/parameters").join(name)).ok()?;
+                Some(value.trim_ascii() != b"0")
+            };
+            Self {
+                loaded: match (modules.join("zfs").try_exists(), modules.try_exists()) {
+                    (Ok(true), _) => Some(true),
+                    // Without any module, they are hidden.
+                    (Ok(false), Ok(true)) => Some(false),
+                    _ => None,
+                },
+                clones: set("zfs_bclone_enabled"),
+                syncs: set("zfs_dmu_offset_next_sync"),
+            }
+        })
+    }
+    /// Both files are on filesystems with these types.
+    fn before(self, types: [u32; 2]) -> Before {
+        // An overlay can have ZFS below it, and 0 is one that cannot be told.
+        let may_be = [ZFS_SUPER_MAGIC, libc::OVERLAYFS_SUPER_MAGIC as u32, 0];
+        let is = types.contains(&ZFS_SUPER_MAGIC);
+        if !types.iter().all(|kind| may_be.contains(kind))
+            || self.clones == Some(false)
+            || (self.loaded == Some(false) && !is)
+        {
+            Before::Nothing
+        } else if self.syncs == Some(true) {
+            Before::Ask
+        } else {
+            Before::Refuse
+        }
+    }
 }
 
 /// Let ZFS write out what was cut out of `source` shortly before, by a
@@ -64,11 +88,8 @@ pub(crate) fn settle(source: &File, destination: &File) -> bool {
     let next = match test.as_deref() {
         Some("unsynced") => Before::Refuse,
         Some(_) => Before::Ask,
-        None if before(types, None, None) == Before::Nothing => Before::Nothing,
-        None => {
-            let [enabled, syncs] = zfs_parameters();
-            before(types, enabled, syncs)
-        }
+        None if Zfs::default().before(types) == Before::Nothing => Before::Nothing,
+        None => Zfs::here().before(types),
     };
     let settled = match next {
         Before::Nothing => return true,
@@ -366,41 +387,43 @@ mod tests {
 
     #[test]
     fn zfs_is_asked_before_it_clones() {
-        let zfs = ZFS_SUPER_MAGIC;
+        let (zfs, xfs) = (ZFS_SUPER_MAGIC, XFS_SUPER_MAGIC);
         let overlay = libc::OVERLAYFS_SUPER_MAGIC as u32;
-        for (types, enabled, syncs, expected) in [
-            ([zfs, zfs], Some(true), Some(true), Before::Ask),
-            // As in 2.2.0, or where the parameters are hidden.
-            ([zfs, zfs], None, None, Before::Ask),
-            ([overlay, zfs], None, Some(true), Before::Ask),
-            ([0, overlay], Some(true), None, Before::Ask),
-            // It would not wait.
-            ([zfs, zfs], Some(true), Some(false), Before::Refuse),
-            ([zfs, overlay], None, Some(false), Before::Refuse),
+        let [on, off] = [Some(true), Some(false)];
+        for (types, loaded, clones, syncs, expected) in [
+            ([zfs, zfs], on, on, on, Before::Ask),
+            ([overlay, zfs], on, on, on, Before::Ask),
+            ([0, overlay], on, on, on, Before::Ask),
+            // 2.2.0
+            ([zfs, zfs], on, None, on, Before::Ask),
+            // It would not wait, or that cannot be seen.
+            ([zfs, zfs], on, on, off, Before::Refuse),
+            ([zfs, zfs], on, on, None, Before::Refuse),
+            ([zfs, overlay], None, None, None, Before::Refuse),
+            ([overlay, overlay], None, None, None, Before::Refuse),
+            ([zfs, zfs], off, None, None, Before::Refuse),
+            // There is no ZFS.
+            ([overlay, overlay], off, None, None, Before::Nothing),
+            ([0, 0], off, None, None, Before::Nothing),
             // It does not clone at all, or not between these two.
-            ([zfs, zfs], Some(false), Some(false), Before::Nothing),
-            (
-                [zfs, XFS_SUPER_MAGIC],
-                Some(true),
-                Some(true),
-                Before::Nothing,
-            ),
-            ([BTRFS_SUPER_MAGIC, zfs], None, Some(false), Before::Nothing),
-            (
-                [XFS_SUPER_MAGIC; 2],
-                Some(true),
-                Some(false),
-                Before::Nothing,
-            ),
+            ([zfs, zfs], on, off, off, Before::Nothing),
+            ([zfs, xfs], on, on, on, Before::Nothing),
+            ([BTRFS_SUPER_MAGIC, zfs], None, None, off, Before::Nothing),
+            ([xfs, xfs], on, on, off, Before::Nothing),
             (
                 [libc::NFS_SUPER_MAGIC as u32; 2],
+                None,
                 None,
                 None,
                 Before::Nothing,
             ),
         ] {
-            let found = before(types, enabled, syncs);
-            assert_eq!(found, expected, "{types:x?} {enabled:?} {syncs:?}");
+            let here = Zfs {
+                loaded,
+                clones,
+                syncs,
+            };
+            assert_eq!(here.before(types), expected, "{types:x?} {here:?}");
         }
     }
 

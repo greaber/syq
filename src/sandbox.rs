@@ -897,7 +897,7 @@ mod linux {
                 // Landlock blocks procfs reads, so replacing a same-owner
                 // set-ID file still keeps its permitted set-ID bits.
                 crate::fsops::warm_unmapped_ids();
-                crate::local_copy::zfs_parameters();
+                crate::local_copy::Zfs::here();
                 let (root_fd, hardlinks) = authority
                     .sandbox_root()
                     .map_err(|error| format!("open destination sandbox root: {error:#}"))?;

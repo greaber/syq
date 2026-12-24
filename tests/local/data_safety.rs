@@ -1950,6 +1950,44 @@ fn a_source_on_zfs_is_settled_or_not_left_to_the_kernel() {
     }
 }
 
+/// The same for an older file, of which blocks are used again.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn an_older_file_on_zfs_is_settled_or_not_left_to_the_kernel() {
+    for zfs in ["synced", "unsynced"] {
+        for clones in [false, true] {
+            let t = Tmp::new();
+            let mut new = prng(20 << 20, 81);
+            write(&t.path("dst/file"), &new);
+            set_mtime(&t.path("dst/file"), 1_600_000_000);
+            new[9 << 20..][..100].fill(7);
+            write(&t.path("src/file"), &new);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
+            command
+                .args(["cp", "--transfer-strategy", "aligned-block", "--srcs-in"])
+                .args([&t.s("src"), "--into", &t.s("dst")])
+                .env("SYQ_TEST_DESTINATION_ZFS", zfs)
+                .env("SYQ_TEST_SETTLED_SOURCES", t.path("settled"));
+            if !clones {
+                command.env("SYQ_TEST_BASIS_CLONE_UNSUPPORTED", "1");
+            }
+            assert_output_ok(&command.run().unwrap());
+            let case = format!("{zfs}, clones {clones}");
+            assert!(read(&t.path("dst/file")) == new, "{case}");
+            let asked = fs::read_to_string(t.path("settled")).expect(&case);
+            let expected = if zfs == "synced" {
+                "settled"
+            } else {
+                "refused"
+            };
+            assert!(
+                asked.lines().all(|line| line == expected),
+                "{case}: {asked}"
+            );
+        }
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn inplace_small_updates_write_before_cutting_and_keep_old_data_on_failure() {
