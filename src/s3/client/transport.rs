@@ -12,6 +12,7 @@
 //! request asks for, since all share one pool. `cancel::client` wraps it, and
 //! bounds how long a response takes, except for that to an upload.
 use super::{super::dns::CoalescingDns, CONNECT_TIMEOUT};
+use crate::conn::{ASKS, ASKS_EVERY};
 use aws_smithy_runtime_api::{
     box_error::BoxError,
     client::{
@@ -45,7 +46,6 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
@@ -118,14 +118,6 @@ fn keep_little_unsent(stream: &TcpStream) {
     #[cfg(not(target_os = "linux"))]
     let _ = stream;
 }
-
-/// The system asks the other end for a sign of life this often while there is nothing to
-/// send, and ends the connection after so many times in vain, a quarter of an hour. Linux
-/// normally tries to send something for about as long. A connection can die without
-/// notice, as when a laptop changes networks, and an upload would then wait for its answer
-/// for good.
-const ASKS_EVERY: Duration = Duration::from_secs(30);
-const ASKS: u32 = 30;
 
 tokio::task_local! {
     /// Present while the current task makes a request [`apart`].

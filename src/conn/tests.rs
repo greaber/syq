@@ -2887,6 +2887,96 @@ fn ssh_connects_only_until_it_knows_the_hosts_key() {
     assert!(!left_to_ssh());
 }
 
+/// Copies show the other logins (`tests/local/ssh_connect.rs`).
+#[cfg(debug_assertions)]
+#[test]
+fn a_separate_login_asks_for_signs_of_life_unless_the_user_has_chosen() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = |config: &str, option: Option<&str>| {
+        let mut spec = RemoteSpec::local_receiver(true);
+        spec.local_process = false;
+        spec.rsh = vec![ssh_with_configuration(temporary.path(), &server, config)];
+        spec.rsh.extend(option.map(str::to_owned));
+        spec
+    };
+    let added = |spec: &RemoteSpec, remote: &str| {
+        let mut login = spec.ssh_command(SshConnection::Separate, false);
+        login.arg(remote);
+        let (command, _) = spec.offer_connection(SshConnection::Separate, &login, None)?;
+        let arguments = command.get_args().map(|a| a.to_str().unwrap().to_owned());
+        let added = command.get_args().len() - login.get_args().len();
+        assert!(command.get_args().skip(added).eq(login.get_args()));
+        Some(arguments.take(added).collect::<Vec<_>>())
+    };
+    let options = |config: &str, option| added(&endpoint(config, option), "syq --server");
+    let unset = "echo 'serveraliveinterval 0'\necho 'serveralivecountmax 3'";
+    // This asks for what is usual anyway. ssh would not tell, so it is not asked.
+    for option in [
+        "-oServerAliveInterval=0",
+        "-4oserveralivecountmax 3",
+        "-o=ServerAliveInterval=0",
+        "-o \"ServerAliveInterval\" 0",
+    ] {
+        assert_eq!(options(unset, Some(option)), None, "{option}");
+    }
+    assert!(!temporary.path().join("lookups").exists());
+    let asks = [
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=30",
+    ];
+    assert_eq!(options(unset, None).unwrap(), asks);
+    // But this is only about the host on the way.
+    let on_the_way = "-oProxyCommand=ssh -oServerAliveInterval=15 -W %h:%p bastion";
+    assert_eq!(options(unset, Some(on_the_way)).unwrap(), asks);
+    // Some builds of ssh ask by themselves in batch mode.
+    let chosen = "echo 'serveraliveinterval 300'\necho 'serveralivecountmax 3'";
+    assert_eq!(options(chosen, None), None);
+    // One that does not say is left alone.
+    assert_eq!(options("exit 255", None), None);
+    // With `Match exec`, ssh needs a shell. But nobody asked for this command to
+    // run, and either outcome counts.
+    let ran = temporary.path().join("ran");
+    let depends = |condition: &str, setting: &str| {
+        let command = format!("\"$SHELL\" -c 'touch \"{}\"'", ran.display());
+        let block = format!("if {condition} {command}; then {setting}; fi");
+        format!("[ -x \"$SHELL\" ] || exit 255\n{block}\n{unset}")
+    };
+    for condition in ["", "!"] {
+        let config = depends(condition, "echo 'proxyjump bastion'");
+        assert_eq!(options(&config, None).unwrap(), asks);
+        assert_eq!(options(&depends(condition, chosen), None), None);
+    }
+    assert!(!ran.exists());
+    // A session of the user's asks nothing of the server. So ssh is only asked
+    // how to connect, for one with a connection from syq and for one without.
+    let ssh = &endpoint(&depends("", "true"), None).rsh[0];
+    std::fs::remove_file(temporary.path().join("lookups")).unwrap();
+    let patient = crate::ssh_connect::Connections::as_patient_as_ssh();
+    let mut login = Command::new(ssh);
+    login.args(["--", "example"]);
+    assert!(patient.offer(&login, &[], None, &|| false).is_none());
+    assert!(patient.by_itself(&login, &|| false).is_none());
+    let lookups = std::fs::read_to_string(temporary.path().join("lookups")).unwrap();
+    assert_eq!(lookups.lines().count(), 2);
+    // As with `Match command`, each login has settings of its own.
+    let differs = format!("case \"$*\" in *chosen) {chosen} ;; esac\n{unset}");
+    let spec = endpoint(&differs, None);
+    assert_eq!(added(&spec, "one").unwrap(), asks);
+    assert_eq!(added(&spec, "chosen"), None);
+    assert_eq!(added(&spec, "one").unwrap(), asks);
+    // A session does as the first login, unless it asks anyway.
+    let session = |options: &[&str]| {
+        let mut session = Command::new("ssh");
+        session.args(options).args(["--", "example", "syq"]);
+        spec.connections.joining(&session).is_some()
+    };
+    assert!(session(&[]));
+    assert!(!session(PERSISTENT_SSH_OPTIONS));
+}
+
 /// Each has settings of its own, such as the socket of its agent.
 #[cfg(debug_assertions)]
 #[test]
@@ -3233,6 +3323,10 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         .windows(2)
         .any(|pair| pair[0] == "-S" && pair[1] == control_path));
     assert!(control.iter().any(|arg| arg == "ControlPersist=300"));
+    // If the server refuses a session, ssh makes a connection of its own.
+    for login in [control, args(SshConnection::Worker)] {
+        assert!(login.iter().any(|arg| arg == "ServerAliveInterval=15"));
+    }
     // Worker data channels never ride a cross-run master, even when the
     // small-file path asks for in-run multiplexing.
     spec.set_ssh_multiplexing(true);
@@ -3711,6 +3805,19 @@ fn connection_replaying(responses: &[Response]) -> RemoteConn {
         detached: false,
     };
     receive_hello(conn, false).unwrap()
+}
+
+#[test]
+fn data_connections_ask_for_signs_of_life() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    set_up_data_connection(&stream).unwrap();
+    assert!(stream.nodelay().unwrap());
+    let socket = socket2::SockRef::from(&stream);
+    assert!(socket.keepalive().unwrap());
+    assert_eq!(socket.tcp_keepalive_time().unwrap(), ASKS_EVERY);
+    assert_eq!(socket.tcp_keepalive_interval().unwrap(), ASKS_EVERY);
+    assert_eq!(socket.tcp_keepalive_retries().unwrap(), ASKS);
 }
 
 #[test]

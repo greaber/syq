@@ -3200,8 +3200,7 @@ impl RemoteSpec {
                         .arg("-S")
                         .arg(crate::persistence::openssh_control_path(&multiplexer.path))
                         .arg("-o")
-                        .arg(format!("ControlPersist={}", multiplexer.idle_timeout))
-                        .args(PERSISTENT_SSH_OPTIONS);
+                        .arg(format!("ControlPersist={}", multiplexer.idle_timeout));
                 } else {
                     if master {
                         // A failed control command can leave its socket briefly
@@ -3221,7 +3220,10 @@ impl RemoteSpec {
                         .arg("ControlPersist=no");
                 }
                 if multiplexer.persistent {
-                    cmd.args(PERSISTENT_NO_FORWARDING);
+                    // Also for a session: if the server refuses it, ssh makes a
+                    // connection of its own.
+                    cmd.args(PERSISTENT_SSH_OPTIONS)
+                        .args(PERSISTENT_NO_FORWARDING);
                 }
             } else {
                 // Large-file data connections need independent TCP streams and
@@ -3295,8 +3297,8 @@ impl RemoteSpec {
 
     /// Offer to connect for `login`, a complete command for a login to this
     /// host, and return the command to start instead, as
-    /// `ssh_connect::Connections::offer` does. None also if ssh needs no
-    /// connection.
+    /// `ssh_connect::Connections::offer` does. If ssh connects, or may have to,
+    /// the command asks the server for signs of life (`by_itself`, `joining`).
     fn offer_connection(
         &self,
         connection: SshConnection,
@@ -3312,18 +3314,20 @@ impl RemoteSpec {
         let cancelled = || setups.is_some_and(|setups| setups.cancelled());
         match connection {
             SshConnection::Independent | SshConnection::OptionalUpload => {}
-            SshConnection::Separate => return None,
+            SshConnection::Separate => return self.connections.by_itself(login, &cancelled),
             SshConnection::Control => match mux {
                 Some(mux) if mux.persistent => {
                     let connections = &self.connections;
                     return connections.offer_to_master(login, &mux.path, None, &cancelled);
                 }
-                Some(mux) if mux.login_is_open() => return None,
+                Some(mux) if mux.login_is_open() => return self.connections.joining(login),
                 _ => {}
             },
-            SshConnection::TakenControl
-            | SshConnection::Worker
-            | SshConnection::OptionalChannel => return None,
+            SshConnection::Worker | SshConnection::OptionalChannel => {
+                return self.connections.joining(login);
+            }
+            // Its ssh makes no connection.
+            SshConnection::TakenControl => return None,
         }
         let directory = mux.and_then(|mux| mux.directory.as_ref());
         let kept = mux
@@ -3341,7 +3345,7 @@ impl RemoteSpec {
             if let Some(kept) = kept {
                 kept.end_with_command();
             }
-            return None;
+            return self.connections.by_itself(login, &cancelled);
         };
         if !options.is_empty() {
             // The login must not keep the current directory in use.
@@ -4742,7 +4746,7 @@ impl RemoteSpec {
         if crate::output::debug() {
             crate::output::diagnostic!("syq: {}: data connection via tcp {addr_s}", self.label());
         }
-        stream.set_nodelay(true)?;
+        set_up_data_connection(&stream)?;
         let conn_id = next_tcp_connection_id(&TCP_CONN_ID)?;
         (&stream).write_all(&conn_id.to_be_bytes())?;
         let ciphers = match &info.key {

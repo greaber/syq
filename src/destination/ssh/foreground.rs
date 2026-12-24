@@ -299,7 +299,7 @@ fn run_session(
     let signals = Signals::new().context("watch SSH session interruption")?;
     let interrupted = || signals.received.load(Ordering::Acquire) != 0;
     let ended = || cancelled() || interrupted();
-    let connections = crate::ssh_connect::Connections::default();
+    let connections = crate::ssh_connect::Connections::as_patient_as_ssh();
     let directory = login.as_ref().and_then(|_| offer_directory().ok());
     let offered = login
         .as_ref()
