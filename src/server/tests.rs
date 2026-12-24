@@ -2424,16 +2424,24 @@ fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec() {
         .unwrap();
     let hello = FrameReader::new(client.try_clone().unwrap()).read_msg::<Response>();
     assert!(matches!(hello.unwrap(), Response::HelloOk { .. }));
-    let mut codec = || {
-        writer
-            .write_msg(&Request::ReadRange {
-                path: file.as_os_str().as_bytes().to_vec(),
-                source: None,
-                attempt: 0,
-                off: 0,
-                len: 20_000,
-            })
-            .unwrap();
+    let path = || file.as_os_str().as_bytes().to_vec();
+    let range = || Request::ReadRange {
+        path: path(),
+        source: None,
+        attempt: 0,
+        off: 0,
+        len: 20_000,
+    };
+    let small = || {
+        Request::ReadSmallBatch(vec![crate::proto::SmallRead {
+            path: path(),
+            source: None,
+            attempt: 0,
+            len: 20_000,
+        }])
+    };
+    let mut codec = |request| {
+        writer.write_msg(&request).unwrap();
         // A frame starts with its length, which counts the codec after it.
         let mut start = [0; 5];
         (&client).read_exact(&mut start).unwrap();
@@ -2442,10 +2450,12 @@ fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec() {
         (&client).read_exact(&mut body).unwrap();
         start[4]
     };
-    assert_eq!(codec(), crate::compression::LZ4);
+    use crate::compression::{LZ4, ZSTD};
+    assert_eq!([codec(range()), codec(small())], [LZ4, LZ4]);
     let mut notice = FrameWriter::with_preamble_written(client.try_clone().unwrap(), true);
     notice.write_msg(&Request::IsFar).unwrap();
-    assert_eq!(codec(), crate::compression::ZSTD);
+    // Parts of large files are left to what writing them shows.
+    assert_eq!([codec(range()), codec(small())], [LZ4, ZSTD]);
     client.shutdown(std::net::Shutdown::Both).unwrap();
     let _ = serving.join().unwrap();
 }

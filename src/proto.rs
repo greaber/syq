@@ -3025,6 +3025,7 @@ pub(crate) trait SizeHint {
     /// of CopySmallFiles, PutSmallBatch, and SmallBlocks found mixed results:
     /// larger payloads can benefit, but tiny-file and path-heavy batches slow
     /// down. Keep those variants buffered rather than opting in whole batches.
+    /// So this also tells parts of large files from the rest.
     fn direct_payload(&self) -> bool {
         false
     }
@@ -3574,6 +3575,7 @@ impl<W: Write> FrameWriter<W> {
             })?;
             return self.w.flush();
         }
+        self.compression.set_large_file(msg.direct_payload());
         let payload = Self::serialize(msg)?;
         self.write_payload(payload)
     }
@@ -3592,6 +3594,7 @@ impl<W: Write> FrameWriter<W> {
             return self.write_msg(&msg);
         }
         self.write_preamble()?;
+        self.compression.set_large_file(msg.direct_payload());
         let payload = Self::serialize(&msg)?;
         drop(msg);
         self.write_payload(payload)
@@ -3606,6 +3609,7 @@ impl<W: Write> FrameWriter<W> {
         }
         let payload = if self.compress {
             self.write_preamble()?;
+            self.compression.set_large_file(true);
             Some(Self::serialize(&req)?)
         } else {
             self.write_msg(&req)?;
@@ -3650,11 +3654,10 @@ impl<W: Write> FrameWriter<W> {
         } else {
             None
         };
-        let plain = payload.len();
-        let (flag, len) = encoded.unwrap_or((0, plain));
+        let (flag, len) = encoded.unwrap_or((0, payload.len()));
         // Time only the write and flush, excluding serialization/compression.
         // Tiny messages do not provide useful bandwidth evidence.
-        let start = (self.compress && plain >= 64 << 10).then(std::time::Instant::now);
+        let start = (self.compress && payload.len() >= 64 << 10).then(std::time::Instant::now);
         self.write_frame_header(len, flag)?;
         if flag == 0 {
             self.w.write_all(&payload)?;
@@ -3663,17 +3666,17 @@ impl<W: Write> FrameWriter<W> {
             self.w.write_all(self.compression.output(len))?;
         }
         self.w.flush()?;
-        let before = self.compression.name(plain);
+        let before = self.compression.name();
         if let Some(start) = start {
             self.compression.observe_write(len + 5, start.elapsed());
         }
         if self.compress {
             self.compression.sent(len + 5);
         }
-        if self.compression.name(plain) != before && crate::output::debug() {
+        if self.compression.name() != before && crate::output::debug() {
             crate::output::emit_diagnostic(format_args!(
                 "transport compression changed to {}",
-                self.compression.name(plain)
+                self.compression.name()
             ));
         }
         Ok(())
