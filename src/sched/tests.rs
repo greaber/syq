@@ -4027,8 +4027,8 @@ fn any_number_of_workers_may_wait_for_a_slow_source() {
 fn requests_are_larger_where_the_receiver_stages_apart() {
     // With so many microseconds for each change, and requests that take so
     // many times as long as they hold the directory.
-    let batch = |apart: bool, change: u64, busy: u32| {
-        let sched = spread_over(&[("a", 500)], true);
+    let batch_from = |reads_fast: bool, apart: bool, change: u64, busy: u32| {
+        let sched = spread_over(&[("a", 500)], reads_fast);
         if apart {
             sched.note_staged_apart();
         }
@@ -4040,10 +4040,13 @@ fn requests_are_larger_where_the_receiver_stages_apart() {
         };
         sched.directory_batch(first, 8)
     };
+    let batch = |apart, change, busy| batch_from(true, apart, change, busy);
     assert_eq!(batch(false, 40_000, 1), Some(8));
     assert_eq!(batch(true, 40_000, 1), Some(16));
     assert_eq!(batch(false, 40_000, 3), None);
     assert_eq!(batch(true, 40_000, 3), Some(16));
+    // Requests that wait for a slow source hold as many as without it.
+    assert_eq!(batch_from(false, true, 40_000, 3), None);
     // Where changes take little time, they are large anyway.
     assert_eq!(batch(false, 100, 1), Some(64));
     assert_eq!(batch(true, 100, 1), Some(64));

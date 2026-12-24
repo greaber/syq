@@ -1674,9 +1674,12 @@ impl Sched {
     }
 
     /// The receiver can stage new files in a directory of their request's
-    /// own (`fsops::small_batch`).
+    /// own (`fsops::small_batch`). If requests wait for a slow source, their
+    /// size is up to that.
     pub fn note_staged_apart(&self) {
-        self.change_spread(|spread| spread.apart = true);
+        if self.fills_requests() {
+            self.change_spread(|spread| spread.apart = true);
+        }
     }
 
     fn change_spread(&self, change: impl FnOnce(&mut Spread)) {

@@ -1,10 +1,11 @@
 //! A new directory for this account alone, held open.
 //!
 //! What is done in it goes through its handle. So it happens in the directory
-//! that was created here, whatever its name leads to by then.
+//! that was created here, whatever its name leads to by then. The directory
+//! is removed when it is dropped, by when it has to be empty.
 use super::{
     component_cstring, known_created_owner, open_directory_at, own_uid, unlink_at, RelativePath,
-    ResolvedParent, Root, SiblingDirectory,
+    Root, SiblingDirectory,
 };
 use crate::sys::{open_at, proc_fd_path, retry_zero};
 use anyhow::{ensure, Result};
@@ -13,13 +14,20 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::time::Duration;
 
 pub struct PrivateDirectory {
-    parent: File,
-    name: CString,
     directory: File,
     /// The owner that it shows, and so do the files that are created in it.
     owner: u32,
+    entry: Entry,
+}
+
+/// Its name, which goes when this is dropped.
+struct Entry {
+    parent: File,
+    name: CString,
+    label: String,
 }
 
 impl Root {
@@ -28,28 +36,24 @@ impl Root {
     /// if new entries beside it get something of an access list, since what is
     /// created in this directory may not get the same.
     pub fn create_private_directory(&self, path: &RelativePath) -> Result<PrivateDirectory> {
-        let parent = self.resolve_parent(path)?;
+        let found = self.resolve_parent(path)?;
         ensure!(
-            !crate::inode_metadata::passes_on_acl(parent.directory())?,
+            !crate::inode_metadata::passes_on_acl(found.directory())?,
             "new entries of the directory inherit an access list"
         );
-        parent.create_directory(0o700)?;
-        PrivateDirectory::adopt(&parent)
+        let parent = found.directory().try_clone()?;
+        found.create_directory(0o700)?;
+        PrivateDirectory::open(Entry {
+            parent,
+            name: found.leaf.clone(),
+            label: path.label(),
+        })
     }
 }
 
 impl PrivateDirectory {
-    /// Take the directory that was just created as `parent`'s leaf, or remove
-    /// it if it cannot be used.
-    fn adopt(parent: &ResolvedParent<'_>) -> Result<Self> {
-        Self::open(parent).inspect_err(|_| {
-            let directory = parent.directory().as_raw_fd();
-            let _ = unlink_at(directory, &parent.leaf, libc::AT_REMOVEDIR);
-        })
-    }
-
-    fn open(parent: &ResolvedParent<'_>) -> Result<Self> {
-        let directory = open_directory_at(parent.directory(), parent.leaf.as_bytes())?;
+    fn open(entry: Entry) -> Result<Self> {
+        let directory = open_directory_at(&entry.parent, entry.name.as_bytes())?;
         let metadata = directory.metadata()?;
         // Whoever can write to the parent can have put another one there.
         let owner = metadata.uid();
@@ -62,10 +66,9 @@ impl PrivateDirectory {
             "a new directory is open to others"
         );
         Ok(Self {
-            parent: parent.directory().try_clone()?,
-            name: parent.leaf.clone(),
             directory,
             owner,
+            entry,
         })
     }
 
@@ -88,23 +91,18 @@ impl PrivateDirectory {
         Ok((file, created))
     }
 
-    pub fn remove_file(&self, name: &[u8]) -> io::Result<()> {
-        unlink_at(self.directory.as_raw_fd(), &component_cstring(name), 0)
-    }
-
-    /// Remove the directory, which has to be empty.
-    pub fn remove(&self) -> io::Result<()> {
-        unlink_at(self.parent.as_raw_fd(), &self.name, libc::AT_REMOVEDIR)
-    }
-}
-
-impl SiblingDirectory<'_> {
-    /// Give `file` the new name `leaf` here by a hard link from its
-    /// descriptor. That links exactly this file and replaces nothing.
-    pub fn link(&self, leaf: &[u8], file: &File) -> io::Result<()> {
+    /// Give `file`, which was created here, the new name `leaf` in `directory`
+    /// by a hard link from its descriptor. That links exactly this file and
+    /// replaces nothing. It has to be the directory that this one lies in: in
+    /// another one the file could have got another group.
+    pub fn link(&self, file: &File, directory: &SiblingDirectory, leaf: &[u8]) -> io::Result<()> {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(error) = super::publication::LINK_ERROR.get() {
             return Err(io::Error::from_raw_os_error(error));
+        }
+        let lies_in = crate::cached_identity(&self.entry.parent);
+        if lies_in.is_none() || lies_in != crate::cached_identity(&directory.directory) {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
         let from = CString::new(proc_fd_path(file))?;
         let leaf = component_cstring(leaf);
@@ -113,11 +111,33 @@ impl SiblingDirectory<'_> {
             libc::linkat(
                 libc::AT_FDCWD,
                 from.as_ptr(),
-                self.directory.as_raw_fd(),
+                directory.directory.as_raw_fd(),
                 leaf.as_ptr(),
                 libc::AT_SYMLINK_FOLLOW,
             )
         })
+    }
+
+    pub fn remove_file(&self, name: &[u8]) -> io::Result<()> {
+        unlink_at(self.directory.as_raw_fd(), &component_cstring(name), 0)
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // A FUSE filesystem can still be closing a file. Otherwise somebody
+        // else has put something there, or has one of the files open.
+        for wait in [0, 10, 50, 200, 1000] {
+            std::thread::sleep(Duration::from_millis(wait));
+            match unlink_at(self.parent.as_raw_fd(), &self.name, libc::AT_REMOVEDIR) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+                _ => return,
+            }
+        }
+        crate::output::diagnostic!(
+            "syq: could not remove the temporary directory {:?} in the destination; remove it with syq clean-partials",
+            self.label
+        );
     }
 }
 
@@ -159,62 +179,95 @@ mod tests {
         own.remove_file(b"first").unwrap();
         assert!(!path("moved/first").exists());
         assert_eq!(fs::read(path("many/own/first")).unwrap(), b"not ours");
-        // The name now belongs to a directory that holds something.
-        assert!(own.remove().is_err());
+        own.remove_file(b"second").unwrap();
         fs::remove_dir_all(path("many/own")).unwrap();
         fs::rename(path("moved"), path("many/own")).unwrap();
-        assert!(own.remove().is_err());
-        own.remove_file(b"second").unwrap();
-        own.remove().unwrap();
+        drop(own);
         assert!(!path("many/own").exists());
     }
 
     #[test]
     fn only_a_directory_that_is_ours_alone_is_used() {
         let tree = crate::test_support::tempdir().unwrap();
-        let root = Root::open(tree.path()).unwrap();
+        let path = tree.path().join("own");
         for (mode, usable) in [
             (0o700, true),
             (0o2700, true),
             (0o710, false),
             (0o701, false),
         ] {
-            let path = tree.path().join("own");
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            let parent = root.resolve_parent(&relative("own")).unwrap();
-            let adopted = PrivateDirectory::adopt(&parent);
+            let opened = PrivateDirectory::open(Entry {
+                parent: File::open(tree.path()).unwrap(),
+                name: c"own".into(),
+                label: "own".into(),
+            });
             assert_eq!(
-                (adopted.is_ok(), path.exists()),
+                (opened.is_ok(), path.exists()),
                 (usable, usable),
                 "{mode:o}"
             );
-            let _ = fs::remove_dir(&path);
+            drop(opened);
+            assert!(!path.exists());
         }
-        // Nor one that was there before.
-        fs::create_dir(tree.path().join("own")).unwrap();
+        // Nor is one that was there before.
+        fs::create_dir(&path).unwrap();
+        let root = Root::open(tree.path()).unwrap();
         assert!(root.create_private_directory(&relative("own")).is_err());
-        assert!(tree.path().join("own").exists());
+        assert!(path.exists());
     }
 
     #[test]
-    fn a_link_names_exactly_its_file_and_replaces_nothing() {
+    fn a_directory_that_is_not_empty_yet_goes_a_little_later() {
+        let tree = crate::test_support::tempdir().unwrap();
+        let root = Root::open(tree.path()).unwrap();
+        let own = root.create_private_directory(&relative("own")).unwrap();
+        // As if a file that was removed there were still open.
+        let hidden = tree.path().join("own/.fuse_hidden");
+        fs::write(&hidden, b"").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                fs::remove_file(&hidden).unwrap();
+            });
+            drop(own);
+        });
+        assert!(!tree.path().join("own").exists());
+    }
+
+    #[test]
+    fn a_link_names_exactly_its_file_beside_the_directory_and_replaces_nothing() {
         let tree = crate::test_support::tempdir().unwrap();
         let path = |name: &str| tree.path().join(name);
         fs::create_dir(path("many")).unwrap();
-        fs::write(path("staged"), b"new").unwrap();
-        // The handle does not need the file to be open.
-        let handle = path_handle(&File::open(path("staged")).unwrap()).unwrap();
-        fs::rename(path("staged"), path("kept")).unwrap();
-        fs::write(path("staged"), b"other").unwrap();
-        fs::write(path("many/taken"), b"taken").unwrap();
         let root = Root::open(tree.path()).unwrap();
+        let own = root
+            .create_private_directory(&relative("many/own"))
+            .unwrap();
+        let (mut file, _) = own.create_file(b"staged", 0o600).unwrap();
+        file.write_all(b"new").unwrap();
+        // The handle does not need the file to be open.
+        let handle = path_handle(&file).unwrap();
+        drop(file);
+        fs::rename(path("many/own/staged"), path("kept")).unwrap();
+        fs::write(path("many/own/staged"), b"other").unwrap();
+        fs::write(path("many/taken"), b"taken").unwrap();
         let first = relative("many/first");
-        let siblings = root.sibling_directory(&first).unwrap();
-        siblings.link(b"first", &handle).unwrap();
-        let taken = siblings.link(b"taken", &handle).unwrap_err();
-        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        let link = |leaf: &[u8]| {
+            let directory = root.sibling_directory(&first).unwrap();
+            own.link(&handle, &directory, leaf)
+        };
+        link(b"first").unwrap();
         assert_eq!(fs::read(path("many/first")).unwrap(), b"new");
+        let taken = link(b"taken").unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(path("many/taken")).unwrap(), b"taken");
+        // Somebody puts another directory in the place of the one it is in.
+        fs::rename(path("many"), path("moved")).unwrap();
+        fs::create_dir(path("many")).unwrap();
+        assert!(link(b"second").is_err());
+        assert_eq!(fs::read_dir(path("many")).unwrap().count(), 0);
+        own.remove_file(b"staged").unwrap();
     }
 }

@@ -334,7 +334,8 @@ fn a_directory_of_temporary_files_that_cannot_go_is_reported() {
     release_confinement_barrier(&continuation);
     let (status, stderr, _) = finish(child, Duration::from_secs(60));
     assert!(status.success(), "{stderr}");
-    let expected = format!("could not remove the temporary directory {}", own.display());
+    let name = own.file_name().unwrap().to_str().unwrap();
+    let expected = format!("could not remove the temporary directory \"many/{name}\"");
     assert!(stderr.contains(&expected), "{stderr}");
     assert_eq!(stage_directories(&many), std::slice::from_ref(&own));
     assert_eq!(fs::read_dir(&own).unwrap().count(), 1);

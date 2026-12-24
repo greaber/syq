@@ -19,7 +19,6 @@
 use super::*;
 use crate::rooted::{PrivateDirectory, RootIdentity};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 /// Fewer files than this are not worth creating and removing a directory.
 const LEAST: usize = 8;
@@ -85,6 +84,7 @@ thread_local! {
 
 /// The directory that a run has for itself.
 struct OwnDirectory {
+    /// Which goes when this is dropped, before `_apart`.
     directory: PrivateDirectory,
     path: Vec<u8>,
     label: PathBuf,
@@ -124,24 +124,6 @@ impl OwnDirectory {
     fn remove_file(&self, index: usize) {
         // Whatever stays keeps the directory from going, which is reported.
         let _ = self.directory.remove_file(self.name(index).as_bytes());
-    }
-}
-
-impl Drop for OwnDirectory {
-    fn drop(&mut self) {
-        // A FUSE filesystem can still be closing a file. Otherwise somebody
-        // else has put something there, or has one of the files open.
-        for wait in [0, 10, 50, 200, 1000] {
-            std::thread::sleep(Duration::from_millis(wait));
-            match self.directory.remove() {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {}
-                _ => return,
-            }
-        }
-        crate::output::diagnostic!(
-            "syq: could not remove the temporary directory {}; remove it with syq clean-partials",
-            crate::output::display_name(self.label.as_os_str().as_bytes())
-        );
     }
 }
 
@@ -203,25 +185,26 @@ impl FsOps {
         });
         writing.bytes(bytes.into_inner());
         drop(writing);
-        // As it is now, like for any publication.
-        let siblings = root.sibling_directory(&path).ok();
         let mut clock = TurnClock(Some((Instant::now(), Default::default())));
         let (mut linked, mut left) = (0, Vec::new());
         pool.in_place_scope(|scope| {
             let _turn = root.mutation_turn(&path).ok();
             clock.lap(|turns| &mut turns.waited);
+            // As it is now, like for any publication.
+            let siblings = root.sibling_directory(&path).ok();
             for (index, target, staged) in staged {
                 let siblings = siblings.as_ref().filter(|_| !sidecars::stopping());
-                let is_linked = staged
-                    .as_ref()
-                    .zip(siblings)
-                    .is_some_and(|(staged, siblings)| {
-                        let (_, leaf) = target.relative.leaf().expect("the name of a file");
-                        siblings.link(leaf, &staged.0).is_ok()
-                    });
+                let is_linked = staged.as_ref().zip(siblings).is_some_and(|(staged, to)| {
+                    let (_, leaf) = target.relative.leaf().expect("the name of a file");
+                    own.directory.link(&staged.0, to, leaf).is_ok()
+                });
                 match &staged {
                     Some((_, created)) if is_linked => {
                         linked += 1;
+                        // A copy that keeps files links only those it made.
+                        if let Some(owned) = &this.owned {
+                            owned.record(created);
+                        }
                         results[index] = Ok(known_identity(created, puts[index].flags));
                     }
                     _ => left.push((index, target)),
@@ -270,13 +253,13 @@ impl FsOps {
         bytes: &AtomicU64,
     ) -> (RootedTarget, Option<(File, fs::Metadata)>) {
         let name = own.name(index);
+        if sidecars::stopping() {
+            return (target, None);
+        }
         let create = || {
-            if sidecars::stopping() {
-                bail!("the receiver is stopping");
-            }
             let partial = RelativePath::new(&[&own.path, name.as_bytes()].join(&b'/'))?;
             let mode = staged_file_mode(&put.meta, put.flags);
-            Ok((partial, own.directory.create_file(name.as_bytes(), mode)?))
+            anyhow::Ok((partial, own.directory.create_file(name.as_bytes(), mode)?))
         };
         let Ok((partial, (file, created))) = create() else {
             own.remove_file(index);
@@ -537,28 +520,20 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_is_not_empty_yet_goes_a_little_later() {
+    fn a_copy_that_keeps_files_can_link_those_it_staged_apart() {
         let tree = crate::test_support::tempdir().unwrap();
-        let (_ops, root) = receiver(tree.path());
-        let target = RootedTarget {
-            root,
-            relative: RelativePath::new(b"many/10").unwrap(),
-            label: tree.path().join("many/10"),
-            create_missing_parents: false,
-        };
-        let own = OwnDirectory::create(&target, sidecars::begin_apart(1).unwrap()).unwrap();
-        let path = tree.path().join("many").join(&own.suffix);
-        // As if a file that was removed there were still open.
-        let hidden = path.join(".fuse_hidden");
-        fs::write(&hidden, b"").unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(20));
-                fs::remove_file(&hidden).unwrap();
-            });
-            drop(own);
-        });
-        assert!(!path.exists());
+        let (mut ops, root) = receiver(tree.path());
+        ops.keep_links_to_own_files();
+        let _others = others(&root, OTHERS);
+        let results = write(&mut ops, puts(9));
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(CREATED.get(), 1);
+        for name in names(9) {
+            let path = tree.path().join("many").join(name);
+            let file = fs::metadata(&path).unwrap();
+            let owned = ops.owned.as_ref().unwrap();
+            owned.require_link((file.dev(), file.ino()), &path).unwrap();
+        }
     }
 
     #[test]
