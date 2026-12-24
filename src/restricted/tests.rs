@@ -4559,6 +4559,8 @@ fn prune_lookup_is_confined_to_authorized_observation_paths() {
     assert!(authority.authorize(&mut outside, false).is_err());
 }
 
+// Two names that differ in case are one entry on most Macs.
+#[cfg(target_os = "linux")]
 #[test]
 fn names_are_only_judged_where_the_authority_allows() {
     // Numbers would tell the first two apart, whatever else is there.

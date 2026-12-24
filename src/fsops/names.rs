@@ -102,6 +102,7 @@ fn with_one_number(
     found: &[Option<Entry>],
 ) -> Result<Vec<WithOneNumber>> {
     let mut sets: HashMap<_, WithOneNumber> = HashMap::new();
+    let (mut numbers_tell, mut same) = (true, None);
     for (at, entry) in found.iter().flatten().enumerate() {
         let profile = match root.known_profile(entry.dev) {
             Some(profile) => profile,
@@ -111,21 +112,10 @@ fn with_one_number(
                 root.profile_on(entry.dev, &parent)
             }
         };
-        // What has no links is gone. ZFS with `normalization` still leads there by the other
-        // spelling of a name that has replaced it, until that is no longer cached.
-        let gone = entry.nlink == 0;
-        // FAT, which has no links, makes up numbers.
-        if !profile.link_counts_trusted || !profile.hard_links || gone {
-            let mut seen = HashMap::new();
-            let mut found = found.iter().flatten().enumerate();
-            let same = found.find_map(|(at, it)| Some((seen.insert((it.dev, it.ino), at)?, at)));
-            return Ok(vec![WithOneNumber {
-                members: (0..paths.len()).collect(),
-                numbered: false,
-                certain: false,
-                same: same.filter(|_| profile.hard_links),
-            }]);
-        }
+        // FAT, which has no links, makes up numbers. And what has no links elsewhere is gone:
+        // ZFS with `normalization` still leads there by the other spelling of a name that has
+        // replaced it, until that is no longer cached.
+        numbers_tell &= profile.link_counts_trusted && profile.hard_links && entry.nlink > 0;
         let links = entry.nlink > 1 && entry.kind != Kind::Dir;
         let set = sets.entry((entry.dev, entry.ino));
         let set = set.or_insert_with(|| WithOneNumber {
@@ -136,6 +126,17 @@ fn with_one_number(
         });
         set.members.push(at);
         set.certain &= !links;
+        if set.members.len() > 1 && profile.hard_links {
+            same = same.or(Some((set.members[0], at)));
+        }
+    }
+    if !numbers_tell {
+        return Ok(vec![WithOneNumber {
+            members: (0..paths.len()).collect(),
+            numbered: false,
+            certain: false,
+            same,
+        }]);
     }
     let sets = sets.into_values().filter(|set| set.members.len() > 1);
     let mut sets: Vec<_> = sets.collect();
@@ -367,11 +368,12 @@ impl FsOps {
     }
 }
 
-#[cfg(test)]
+/// They need a file system where case counts, which those of most Macs are not.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    /// Files and directories in a temporary directory, on a file system where case counts.
+    /// Files and directories in a temporary directory.
     fn root_with(paths: &[&str]) -> (tempfile::TempDir, Arc<Root>) {
         let directory = crate::test_support::tempdir().unwrap();
         for path in paths {
@@ -455,6 +457,32 @@ mod tests {
             let all = [(&[0, 1][..], false)];
             assert_eq!(sets, &all[..usize::from(told_by_list)], "{links}");
         }
+    }
+
+    /// The numbers that FAT makes up tell nothing, but those of another file system do.
+    #[test]
+    fn each_file_system_says_whether_one_number_can_be_one_entry() {
+        use crate::fsops::override_profiles_for_test;
+        let (_directory, root) = root_with(&["A/File", "a/File", "a/file"]);
+        let paths = bytes(&["A/File", "a/File", "a/file"]);
+        let found = look_up(&root, &paths, 2).into_iter();
+        let mut found = found.collect::<Result<Vec<_>>>().unwrap();
+        for entry in found.iter_mut().flatten() {
+            entry.ino = 1;
+        }
+        let fat = override_profiles_for_test(|_, _| Profile {
+            hard_links: false,
+            ..Profile::CONSERVATIVE
+        });
+        let same = |found: &[_]| with_one_number(&root, &paths, found).unwrap()[0].same;
+        assert_eq!(same(&found), None);
+        drop(fat);
+        // The last two are on a file system of their own.
+        let _share = override_profiles_for_test(|_, _| Profile::CONSERVATIVE);
+        for entry in found[1..].iter_mut().flatten() {
+            entry.dev += 1;
+        }
+        assert_eq!(same(&found), Some((1, 2)));
     }
 
     /// What the names that directories list say about groups.
