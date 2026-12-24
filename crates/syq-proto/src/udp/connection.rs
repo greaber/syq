@@ -404,6 +404,15 @@ impl Connection {
 
     // Receiving.
 
+    /// Whether the packet with this `number` says where the peer is: it was sent
+    /// after all that have arrived, and the peer has not confirmed yet that what
+    /// is sent to it gets there. Once it has, what comes from elsewhere is only
+    /// somebody repeating its packets.
+    pub(super) fn is_looked_for(&self, number: u64) -> bool {
+        let last = self.arrived.iter().next_back();
+        self.newest_acked.is_none() && last.is_none_or(|(_, end)| number >= end)
+    }
+
     /// Handle an authenticated packet.
     pub(super) fn receive(
         &mut self,

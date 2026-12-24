@@ -19,8 +19,9 @@ pub(super) const LARGEST_SEGMENT: usize = 1472;
 pub(super) enum Received {
     /// It was not sealed by the peer, or repeats one that was.
     Ignored,
-    /// It concerns the connection in this slot.
-    Known(usize),
+    /// It concerns the connection in this slot, and says where the peer is if
+    /// this is true ([`Connection::is_looked_for`]).
+    Known(usize, bool),
     /// It opened a new connection, now in this slot.
     Opened(usize),
     /// It asks whether this server can be reached. This is the answer.
@@ -298,6 +299,7 @@ impl Engine {
             self.open(now, id)
         });
         let connection = self.connections[slot].as_mut().expect("an open connection");
+        let from_peer = connection.is_looked_for(number);
         self.pause |= matches!(packet, Packet::Data { after, .. } if after != After::More);
         if let Err(broken) = connection.receive(now, arrival, number, packet, &common.path) {
             self.failed.push((slot, broken));
@@ -311,7 +313,7 @@ impl Engine {
         // Timers are looked at once for all that has arrived.
         self.attention = 0;
         if known.is_some() {
-            Received::Known(slot)
+            Received::Known(slot, from_peer)
         } else {
             Received::Opened(slot)
         }
@@ -545,6 +547,39 @@ mod tests {
         // A copy of an old packet does not start a connection again.
         server.close(0);
         assert_eq!(server.receive(2, 2, &mut packet), Received::Ignored);
+    }
+
+    #[test]
+    fn a_server_looks_for_a_client_until_an_answer_gets_there() {
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut server = Engine::new(Side::Server, &[3; 32], 0, None, SMALL_SEGMENT);
+        client.open(0, 7);
+        let ask = |client: &mut Engine, now| {
+            client.connection(0).write(b"hello".to_vec());
+            let mut packet = Vec::new();
+            assert!(client.transmit(now, &mut packet).is_some());
+            packet
+        };
+        let first = ask(&mut client, 0);
+        let second = ask(&mut client, MILLISECOND);
+        let arrives = |server: &mut Engine, packet: &[u8]| {
+            server.receive(2 * MILLISECOND, 2 * MILLISECOND, &mut packet.to_vec())
+        };
+        assert_eq!(arrives(&mut server, &first), Received::Opened(0));
+        // Anyone can repeat an old packet.
+        assert_eq!(arrives(&mut server, &first), Received::Known(0, false));
+        assert_eq!(arrives(&mut server, &second), Received::Known(0, true));
+        assert_eq!(arrives(&mut server, &second), Received::Known(0, false));
+        // Until the client says that an answer has arrived, it may be elsewhere.
+        let mut answer = Vec::new();
+        server.connection(0).write(b"hello".to_vec());
+        while server.transmit(3 * MILLISECOND, &mut answer).is_some() {
+            client.receive(4 * MILLISECOND, 4 * MILLISECOND, &mut answer);
+        }
+        let third = ask(&mut client, SECOND);
+        assert_eq!(arrives(&mut server, &third), Received::Known(0, true));
+        let fourth = ask(&mut client, 2 * SECOND);
+        assert_eq!(arrives(&mut server, &fourth), Received::Known(0, false));
     }
 
     const SECOND: Time = 1000 * MILLISECOND;

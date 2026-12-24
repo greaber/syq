@@ -355,6 +355,60 @@ mod tests {
         assert!(took < Duration::from_millis(1900), "{took:?}");
     }
 
+    /// Passes datagrams to a server, from a port of its own for each address they
+    /// come from, as a router does. What the server sends to the first `silent`
+    /// of these ports is lost.
+    fn router(server: SocketAddr, silent: usize) -> SocketAddr {
+        let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = front.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut ports = std::collections::HashMap::new();
+            let mut packet = [0; 2000];
+            while let Ok((length, from)) = front.recv_from(&mut packet) {
+                let answers = ports.len() >= silent;
+                let port = ports.entry(from).or_insert_with(|| {
+                    let port = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+                    port.connect(server).unwrap();
+                    let (back, front) = (port.clone(), front.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let mut packet = [0; 2000];
+                        while let Ok(length) = back.recv(&mut packet) {
+                            if answers {
+                                let _ = front.send_to(&packet[..length], from);
+                            }
+                        }
+                    });
+                    port
+                });
+                let _ = port.send(&packet[..length]);
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_connection_whose_first_answers_are_lost_goes_on_from_another_port() {
+        let server = Echo::start();
+        let route = Route {
+            // The first port is the doorbell's, which needs no answers.
+            address: router(server.address, 2),
+            round_trip: Duration::from_millis(1),
+            segment: engine::SMALL_SEGMENT,
+            guarded: true,
+        };
+        let doorbell = bind(0, 0, true).unwrap().1.pop();
+        let client = Client::new(route, &SECRET, doorbell, || false, || ()).unwrap();
+        let started = Instant::now();
+        let stream = client.connect().unwrap();
+        stream.set_read_deadline(Some(started + Duration::from_secs(10)));
+        let mut ends = stream.split();
+        exchange(&mut ends, b"hello");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(500), "{took:?}");
+        assert!(took < Duration::from_millis(1400), "{took:?}");
+        exchange(&mut ends, b"hello again");
+    }
+
     #[test]
     fn data_comes_back_over_several_connections_at_once() {
         let server = Echo::start();

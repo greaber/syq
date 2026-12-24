@@ -639,7 +639,7 @@ impl Copy {
                         let id = u32::from_be_bytes(datagram[..4].try_into().unwrap()) as usize - 1;
                         let slot = match engines[end].receive(clock, clock, &mut datagram) {
                             Received::Ignored | Received::Probe(_) | Received::LetIn(_) => continue,
-                            Received::Known(slot) => slot,
+                            Received::Known(slot, _) => slot,
                             Received::Opened(slot) => {
                                 assert_eq!(slot, slots.len());
                                 slots.push(Some(id));
@@ -858,7 +858,7 @@ impl Crowd {
                         let engine = &mut engines[copy][end];
                         let slot = match engine.receive(now, now, &mut datagram) {
                             Received::Ignored | Received::Probe(_) | Received::LetIn(_) => continue,
-                            Received::Known(slot) | Received::Opened(slot) => slot,
+                            Received::Known(slot, _) | Received::Opened(slot) => slot,
                         };
                         let connection = engine.connection(slot);
                         while let Some(segment) = connection.take() {

@@ -594,6 +594,7 @@ impl Reactor {
         let mut opened = Vec::new();
         let mut replies = Vec::new();
         let mut callers = Vec::new();
+        let mut found = Vec::new();
         let mut known: Vec<usize> = Vec::new();
         let time = now();
         let arrived = &mut self.arrived;
@@ -606,7 +607,10 @@ impl Reactor {
                     Received::Probe(reply) => replies.extend(from.map(|from| (reply, from))),
                     Received::LetIn(port) => callers.extend(from.map(|from| (port, from))),
                     Received::Opened(slot) => opened.extend(from.map(|from| (slot, from))),
-                    Received::Known(slot) => {
+                    Received::Known(slot, from_peer) => {
+                        if from_peer {
+                            found.extend(from.map(|from| (slot, from)));
+                        }
                         if known.last() != Some(&slot) {
                             known.push(slot);
                         }
@@ -633,6 +637,9 @@ impl Reactor {
         for (slot, from) in opened {
             self.accept(slot, listener, from);
         }
+        for (slot, from) in found {
+            self.follow(slot, listener, from);
+        }
         for slot in known {
             if let Some(Some(entry)) = self.entries.get_mut(slot) {
                 entry.touched = true;
@@ -650,6 +657,20 @@ impl Reactor {
             self.exchange(now(), slot);
         } else {
             self.remove(slot, true);
+        }
+    }
+
+    /// Send to a client where it is now. It takes another port when no answer
+    /// reaches it, for the reason that `ring` has.
+    fn follow(&mut self, slot: usize, listener: usize, from: Peer) {
+        let (Some(accepting), Some(Some(entry))) = (&self.accepting, self.entries.get_mut(slot))
+        else {
+            return;
+        };
+        if entry.peer.is_some_and(|peer| peer.address != from.address) {
+            let listeners = &accepting.listeners;
+            entry.socket = socket::beside(&listeners[listener], from.local, from.address).ok();
+            (entry.peer, entry.listener) = (Some(from), listener);
         }
     }
 
