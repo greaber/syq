@@ -414,6 +414,7 @@ mod tests {
             };
             let hello = channel.call(crate::proto::Request::Hello {
                 compress: false,
+                far: false,
                 debug: false,
                 token: Vec::new(),
                 role,

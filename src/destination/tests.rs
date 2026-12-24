@@ -939,6 +939,7 @@ fn worker_stream(registration: &Registration, approved: &Approved) -> UnixStream
     writer
         .write_msg(&Request::Hello {
             compress: false,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: crate::proto::ConnectionRole::DestinationWorker {

@@ -1293,6 +1293,7 @@ impl RemoteConn {
         compress: bool,
         label: String,
         given_up: &std::sync::Arc<given_up::GivenUp>,
+        distance: &crate::compression::Distance,
     ) -> Result<Self> {
         let observation =
             std::sync::Arc::new(crate::transfer_observations::RemoteSample::default());
@@ -1300,6 +1301,7 @@ impl RemoteConn {
         let output = answers(session.stdout);
         let (rx, reader, batch_receipts) =
             spawn_observed_reader(output, replies, None, observation.clone())?;
+        let input: Box<dyn Write + Send> = Box::new(session.stdin);
         let stderr = session.stderr;
         std::thread::Builder::new()
             .spawn(move || {
@@ -1314,7 +1316,7 @@ impl RemoteConn {
             child: None,
             approved_login: None,
             worker_setup: None,
-            w: FrameWriter::with_preamble_written(Box::new(session.stdin), compress),
+            w: FrameWriter::with_preamble_written(input, compress).to(distance.clone()),
             rx: Some(rx),
             replies,
             deferred: Default::default(),
@@ -1605,7 +1607,9 @@ impl RemoteConn {
         reply: ReceivedResponse,
     ) {
         if let Some(sent) = timed {
-            self.deferred.round_trip = Some(reply.started_at.saturating_duration_since(sent));
+            let round_trip = reply.started_at.saturating_duration_since(sent);
+            self.w.distance().measured(round_trip);
+            self.deferred.round_trip = Some(round_trip);
         }
         let response = reply.into_inner();
         if configure {
@@ -1713,16 +1717,16 @@ impl Conn for RemoteConn {
             &mut self.w,
             FrameWriter::new(Box::new(std::io::sink()), false),
         );
-        let compress = old.compress;
+        let (compress, distance) = (old.compress, old.distance().clone());
         let stopped = scheduler.clone();
         let unpaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = crate::bwlimit::transport::PacedWriter {
+        let writer: Box<dyn Write + Send> = Box::new(crate::bwlimit::transport::PacedWriter {
             inner: old.into_inner()?,
             budget,
             unpaced: Some(unpaced.clone()),
             stopped: move || stopped.upgrade().is_none_or(|s| s.is_aborted()),
-        };
-        self.w = FrameWriter::with_preamble_written(Box::new(writer), compress);
+        });
+        self.w = FrameWriter::with_preamble_written(writer, compress).to(distance);
         self.transport_stop = Some(scheduler);
         Ok(OutgoingPacing(unpaced))
     }
@@ -3018,6 +3022,9 @@ pub struct RemoteSpec {
     pub(crate) connections: std::sync::Arc<crate::ssh_connect::Connections>,
     /// Shared across clones, since every connection has to name them.
     pub(crate) given_up: std::sync::Arc<given_up::GivenUp>,
+    /// How far away the host is, which the control connection finds out for
+    /// all of them.
+    pub(crate) distance: crate::compression::Distance,
     /// The option that would keep data off UDP. Without one, it is.
     pub(crate) no_udp_option: Option<&'static str>,
     /// `-q`: suppress the "falling back to ssh" notice.
@@ -3084,6 +3091,7 @@ impl RemoteSpec {
             ssh_multiplexer: None,
             connections: Default::default(),
             given_up: Default::default(),
+            distance: Default::default(),
             no_udp_option: None,
             quiet: false,
             pacing: Default::default(),
@@ -3421,6 +3429,7 @@ impl RemoteSpec {
             compress,
             self.label(),
             &self.given_up,
+            &self.distance,
         )
         .ok()?;
         match receive_hello(conn, false) {
@@ -3472,6 +3481,7 @@ impl RemoteSpec {
             true,
             self.label(),
             &self.given_up,
+            &self.distance,
         )
         .and_then(|conn| receive_hello(conn, false))
         .and_then(|mut conn| {
@@ -3506,7 +3516,7 @@ impl RemoteSpec {
         let mut args = vec!["--server".to_owned()];
         if self.runs_this_build() {
             args.push("--hello".into());
-            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control);
+            let hello = hello_request(true, false, false, Vec::new(), ConnectionRole::Control);
             args.push(encoded_hello(true, hello)?);
         }
         Ok(crate::session_pool::PoolEndpoint {
@@ -3954,7 +3964,13 @@ impl RemoteSpec {
             server_args.push("--hello".into());
             server_args.push(encoded_hello(
                 compress,
-                hello_request(compress, crate::output::debug(), Vec::new(), role.clone()),
+                hello_request(
+                    compress,
+                    false,
+                    crate::output::debug(),
+                    Vec::new(),
+                    role.clone(),
+                ),
             )?);
         }
         // An enrolled receiver reads its admission frame before anything
@@ -4933,7 +4949,8 @@ impl RemoteSpec {
             child: transport.child,
             approved_login: transport.approved_login,
             worker_setup: transport.worker_setup,
-            w: FrameWriter::with_admission(output, compress, transport.admission),
+            w: FrameWriter::with_admission(output, compress, transport.admission)
+                .to(self.distance.clone()),
             rx: Some(rx),
             replies,
             deferred: Default::default(),
@@ -5597,12 +5614,14 @@ impl std::fmt::Debug for TcpInfo {
 /// command's behalf with a default command's flags.
 pub(crate) fn hello_request(
     compress: bool,
+    far: bool,
     debug: bool,
     token: Vec<u8>,
     role: ConnectionRole,
 ) -> Request {
     Request::Hello {
         compress,
+        far,
         debug,
         token,
         role,
@@ -5633,7 +5652,14 @@ fn hello(
     role: ConnectionRole,
 ) -> Result<RemoteConn> {
     let worker = !matches!(role, ConnectionRole::Control);
-    conn.send(hello_request(compress, crate::output::debug(), token, role))?;
+    let far = conn.w.distance().is_far();
+    conn.send(hello_request(
+        compress,
+        far,
+        crate::output::debug(),
+        token,
+        role,
+    ))?;
     receive_hello(conn, worker)
 }
 

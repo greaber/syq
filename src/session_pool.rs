@@ -980,6 +980,7 @@ fn greet_spare(child: &mut Child) -> Result<(File, File, File)> {
     writer.write_msg(&crate::conn::hello_request(
         true,
         false,
+        false,
         Vec::new(),
         ConnectionRole::Control,
     ))?;

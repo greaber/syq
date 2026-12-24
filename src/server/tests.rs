@@ -302,6 +302,7 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
     writer
         .write_msg(&Request::Hello {
             compress: true,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::DestinationWorker {
@@ -627,6 +628,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
         writer
             .write_msg(&Request::Hello {
                 compress: true,
+                far: false,
                 debug: false,
                 token: Vec::new(),
                 role: ConnectionRole::DestinationWorker {
@@ -1024,6 +1026,7 @@ fn a_read_stream_does_not_hold_room_its_stop_needs() {
     writer
         .write_msg(&Request::Hello {
             compress: false,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::SourceWorker {
@@ -1164,6 +1167,7 @@ fn tcp_server_joins_request_reader_on_shutdown() {
     writer
         .write_msg(&Request::Hello {
             compress: false,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::SourceWorker {
@@ -1404,6 +1408,7 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
     writer
         .write_msg(&Request::Hello {
             compress: false,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::DestinationWorker {
@@ -1461,6 +1466,7 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
     writer
         .write_msg(&Request::Hello {
             compress: false,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::SourceWorker {
@@ -1479,6 +1485,7 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
 fn tcp_test_hello(token: &[u8]) -> Request {
     Request::Hello {
         compress: true,
+        far: false,
         debug: false,
         token: token.to_vec(),
         role: ConnectionRole::DestinationWorker {
@@ -1761,6 +1768,7 @@ fn authenticated_worker(port: u16, token: &[u8]) -> std::result::Result<TcpStrea
     let mut reader = FrameReader::new(RecordReader::new(socket.try_clone()?, None));
     writer.write_msg(&Request::Hello {
         compress: true,
+        far: false,
         debug: false,
         token: token.to_vec(),
         role: ConnectionRole::DestinationWorker {
@@ -1906,6 +1914,7 @@ fn stream_worker_rebinds_only_live_files_from_its_original_session() {
     writer
         .write_msg(&Request::Hello {
             compress: true,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::StreamWorker {
@@ -2096,6 +2105,7 @@ fn a_receiver_ends_after_the_workers_handed_to_it_report_their_end() {
     writer
         .write_msg(&Request::Hello {
             compress: false,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::DestinationWorker {
@@ -2190,6 +2200,7 @@ fn a_scan_without_a_registered_source_or_destination_root_is_refused() {
     writer
         .write_msg(&Request::Hello {
             compress: false,
+            far: false,
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
@@ -2318,6 +2329,7 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
     };
     let hello = ask(Request::Hello {
         compress: false,
+        far: false,
         debug: false,
         token: Vec::new(),
         role: ConnectionRole::Control,
@@ -2395,4 +2407,54 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
     writer.write_msg(&Request::Shutdown).unwrap();
     drop((writer, reader));
     served.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec_from_the_start() {
+    let root = crate::test_support::tempdir().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, b"text that compresses\n".repeat(1000)).unwrap();
+    for (far, codec) in [
+        (false, crate::compression::LZ4),
+        (true, crate::compression::ZSTD),
+    ] {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let serving = std::thread::spawn(move || {
+            let session = ServeSession {
+                over_ssh: true,
+                ..ServeSession::new(Default::default())
+            };
+            serve(server.try_clone().unwrap(), server, session)
+        });
+        let mut writer = FrameWriter::new(client.try_clone().unwrap(), true);
+        writer
+            .write_msg(&Request::Hello {
+                compress: true,
+                far,
+                debug: false,
+                token: Vec::new(),
+                role: ConnectionRole::Control,
+            })
+            .unwrap();
+        let hello = FrameReader::new(client.try_clone().unwrap()).read_msg::<Response>();
+        assert!(matches!(hello.unwrap(), Response::HelloOk { .. }));
+        writer
+            .write_msg(&Request::ReadRange {
+                path: file.as_os_str().as_bytes().to_vec(),
+                source: None,
+                attempt: 0,
+                off: 0,
+                len: 20_000,
+            })
+            .unwrap();
+        // A frame starts with its length and its codec.
+        let mut start = [0; 5];
+        (&client).read_exact(&mut start).unwrap();
+        assert_eq!(start[4], codec);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        let _ = serving.join().unwrap();
+    }
 }

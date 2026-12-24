@@ -1275,6 +1275,7 @@ fn connecting_socket_congestion_rejection_is_attributed_to_coordinator() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let info = TcpInfo {
@@ -1362,6 +1363,48 @@ fn only_the_local_receiver_disables_requested_tcp_compression() {
             assert_eq!(conn.w.compress, expected);
             assert_eq!(server.join().unwrap(), expected);
         }
+    }
+}
+
+/// The control connection's first round trip tells the distance, which the
+/// connections of the workers then say in their Hello.
+#[test]
+fn a_worker_tells_a_distant_server_that_it_is_far() {
+    let configure = || Request::ConfigureHashing(crate::hashing::HashPolicy::default());
+    for delay in [None, Some(std::time::Duration::from_millis(40))] {
+        let (mut control, mut replies, _requests) = connection_with_peer();
+        let mut spec = RemoteSpec::local_receiver(false);
+        spec.local_process = false;
+        control.w = FrameWriter::new(Box::new(std::io::sink()) as Box<dyn Write + Send>, false)
+            .to(spec.distance.clone());
+        control.send_timing_ok(configure(), "configure").unwrap();
+        // Without a delay, only the time that this takes is measured.
+        delay.map(std::thread::sleep);
+        replies.write_msg(&Response::Ok).unwrap();
+        replies.write_msg(&Response::Stats(vec![])).unwrap();
+        control.call(Request::Shutdown).unwrap();
+        let round_trip = control.take_timed_round_trip().unwrap();
+        let far = round_trip >= std::time::Duration::from_millis(2);
+        assert!(far || delay.is_none());
+
+        let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut reader = FrameReader::new(peer.try_clone().unwrap());
+            let hello = reader.read_msg::<Request>().unwrap();
+            FrameWriter::new(peer, false)
+                .write_msg(&hello_ok())
+                .unwrap();
+            hello
+        });
+        let role = ConnectionRole::SourceWorker {
+            roots: Vec::new(),
+            send_budget: None,
+        };
+        let worker = spec.stream_connection(client, true, role).unwrap();
+        let Request::Hello { far: said, .. } = server.join().unwrap() else {
+            panic!("expected Hello");
+        };
+        assert_eq!((said, worker.w.distance().is_far()), (far, far));
     }
 }
 
@@ -2385,6 +2428,7 @@ fn ssh_inherits_host_key_policy() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let command = spec.ssh_command(SshConnection::Independent, false);
@@ -2455,6 +2499,7 @@ fn worker_tcp_fallback_survives_broken_stderr() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let endpoint = Endpoint::Remote(spec.clone());
@@ -2498,6 +2543,7 @@ fn ssh_workers_reuse_the_private_control_socket_only_when_enabled() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -2595,6 +2641,7 @@ fn entry_key_connections_share_only_the_copys_own_connection() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let resolved = |connection| {
@@ -3356,6 +3403,7 @@ fn persistent_reuse_uses_auto_master_and_never_shares_with_workers() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let args = |connection| {
@@ -3568,6 +3616,7 @@ fn persistent_control_path_is_one_byte_exact_openssh_argument() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
 
@@ -4391,6 +4440,7 @@ fn only_sessions_within_a_run_use_the_handshake_platform() {
         receiver_host: None,
         connections: Default::default(),
         given_up: Default::default(),
+        distance: Default::default(),
         read_ahead: crate::transfer_tuning::DEFAULT_PIPELINE_DEPTH,
     };
     let server = ["--server".to_string()];

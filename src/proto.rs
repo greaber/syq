@@ -1329,6 +1329,9 @@ pub(crate) type ScanRoot = (PathBytes, Option<RegisteredPath>);
 pub(crate) enum WireRequest<Data> {
     Hello {
         compress: bool,
+        /// This machine is far from the server, as `Distance` has it. A control
+        /// connection says hello before it can know.
+        far: bool,
         debug: bool,
         token: Vec<u8>,
         role: ConnectionRole,
@@ -3468,6 +3471,18 @@ impl<W: Write> FrameWriter<W> {
         }
     }
 
+    /// Compress for a peer at this distance.
+    pub(crate) fn to(mut self, distance: crate::compression::Distance) -> Self {
+        self.compression = crate::compression::Compressor::to(distance);
+        self
+    }
+
+    /// The distance it compresses for, which it learns with the others that
+    /// share it.
+    pub(crate) fn distance(&self) -> &crate::compression::Distance {
+        self.compression.distance()
+    }
+
     /// A writer for a stream whose preamble another process already sent:
     /// a control session taken from the session pool.
     pub fn with_preamble_written(w: W, compress: bool) -> Self {
@@ -3628,8 +3643,10 @@ impl<W: Write> FrameWriter<W> {
         };
         let (flag, len) = encoded.unwrap_or((0, payload.len()));
         // Time only the write and flush, excluding serialization/compression.
-        // Tiny messages do not provide useful bandwidth evidence.
-        let start = (self.compress && payload.len() >= 64 << 10).then(std::time::Instant::now);
+        // Tiny messages do not provide useful bandwidth evidence, except far
+        // away, where all count together.
+        let timed = payload.len() >= 64 << 10 || self.distance().is_far();
+        let start = (self.compress && timed).then(std::time::Instant::now);
         self.write_frame_header(len, flag)?;
         if flag == 0 {
             self.w.write_all(&payload)?;

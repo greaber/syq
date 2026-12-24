@@ -1206,6 +1206,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     match hello {
         Request::Hello {
             compress,
+            far,
             debug: d,
             token,
             role: requested_role,
@@ -1247,6 +1248,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             };
             role = requested_role;
             w.compress = compress;
+            w.distance().set_far(far);
         }
         _ => bail!("expected Hello"),
     }
