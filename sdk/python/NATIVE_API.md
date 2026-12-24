@@ -402,6 +402,9 @@ I/O can overlap. Callbacks that share a CPU or lock may run best with fewer
 workers. The SDK allows up to 256 callback workers per copy, fewer when
 resources are limited. An entry with both a producer and a consumer needs
 two workers. A paced copy or one following links keeps the initial limit.
+If the mapping includes file callbacks, a ceiling on file transfer workers
+also limits how far syq can scale up. Every active file callback has a worker
+available even if a producer starts sending a large file.
 Let each callback finish independently. The number of available slots
 depends on the machine, and an entry can be skipped entirely.
 

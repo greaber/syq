@@ -109,7 +109,19 @@ fn run_inner(args: &Args, writer: Arc<ResultsWriter>, totals: &mut Totals) -> Re
                 let maximum = channel
                     .maximum
                     .filter(|_| args.streams.concurrency.is_none())
-                    .map(|n| admission::capacity(n, manifest.callbacks.len()));
+                    .map(|offered| {
+                        let available = admission::capacity(offered, manifest.callbacks.len());
+                        // Any file callback could need a range worker
+                        // while holding an application lock, even if all
+                        // the earlier entries fit into small batches.
+                        if manifest.callbacks.iter().any(|entry| {
+                            callback_location(args, entry).is_some_and(|loc| !stored(loc))
+                        }) {
+                            available.min(copy::session::Resources::worker_limit(args))
+                        } else {
+                            available
+                        }
+                    });
                 // A fixed CLI limit cannot enlarge the client's pool.
                 let fixed = args
                     .streams
@@ -509,6 +521,21 @@ struct Sessions {
     files: std::collections::HashMap<String, Arc<copy::session::Session>>,
     objects: std::collections::HashMap<String, Arc<crate::s3::stream::Session>>,
 }
+fn stored(location: &Location) -> bool {
+    location
+        .host
+        .as_deref()
+        .is_some_and(crate::s3::prefix::is_storage)
+}
+
+fn callback_location<'a>(args: &'a Args, entry: &Entry) -> Option<&'a Location> {
+    match (entry.src.path(), entry.dst.path()) {
+        (Some(_), _) => args.native.locations.first(),
+        (None, Some(_)) => args.native.locations.last(),
+        (None, None) => None,
+    }
+}
+
 fn identity(location: &Location) -> String {
     format!(
         "{:?}:{:?}:{:?}",
@@ -527,16 +554,8 @@ impl Sessions {
         let destination = args.native.locations.last().unwrap();
         // What goes between two callbacks, or to files, takes nothing of what
         // the streams with storage share.
-        let stored = |location: &Location| {
-            let host = location.host.as_deref();
-            host.is_some_and(crate::s3::prefix::is_storage)
-        };
         let streams = (manifest.callbacks.iter())
-            .filter(|e| match (e.src.path(), e.dst.path()) {
-                (Some(_), _) => stored(source),
-                (None, Some(_)) => stored(destination),
-                (None, None) => false,
-            })
+            .filter(|entry| callback_location(args, entry).is_some_and(stored))
             .count();
         for location in [source, destination] {
             let needed = if std::ptr::eq(location, source) {
@@ -737,11 +756,7 @@ impl Sessions {
             return copy::fd::await_commit(Some(consumer)).await;
         }
         let upload = entry.src.callback();
-        let location = if upload {
-            args.native.locations.last().unwrap()
-        } else {
-            &args.native.locations[0]
-        };
+        let location = callback_location(args, &entry).unwrap();
         let path = if upload {
             entry.dst.path().unwrap()
         } else {

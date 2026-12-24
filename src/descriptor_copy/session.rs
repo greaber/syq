@@ -56,6 +56,7 @@ impl Drop for LocalSession {
 pub(crate) struct Resources {
     workers: Arc<Semaphore>,
     first: Option<Arc<Semaphore>>,
+    dedicated: Option<Arc<Semaphore>>,
     pub(super) per_entry: usize,
     pub budget: Arc<Semaphore>,
     buffers: Mutex<VecDeque<Vec<u8>>>,
@@ -70,20 +71,46 @@ impl Resources {
     // when other callbacks have stopped consuming their buffered ranges.
     pub(super) const RESERVED: usize = 64 << 10;
 
-    pub fn for_entries(args: &Args, live: usize) -> Arc<Self> {
-        let workers = if args.transfer.connections_default {
-            args.automatic_worker_limit()
+    // Take the callback's reservation before application code can start.
+    // Only when the first-worker and extra pools overlap do we need to
+    // account for this here. Borrowing one shared worker for each entry
+    // beyond the dedicated pool keeps their sum within the copy ceiling.
+    pub(super) async fn reserve_worker(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let dedicated = self.dedicated.as_ref()?;
+        let permit = tokio::select! {
+            biased;
+            permit = dedicated.clone().acquire_owned() => permit,
+            permit = self.workers.clone().acquire_owned() => permit,
+        };
+        Some(permit.expect("worker pool stays open"))
+    }
+
+    pub fn worker_limit(args: &Args) -> usize {
+        if args.transfer.connections_default {
+            let limit = args.automatic_worker_limit();
+            if args.streams.mapping_fd.is_some() {
+                limit.min(crate::server::MAX_WORKER_CONNECTIONS)
+            } else {
+                limit
+            }
         } else {
             args.transfer.connections
         }
-        .min(Semaphore::MAX_PERMITS);
+        .min(Semaphore::MAX_PERMITS)
+    }
+
+    pub fn for_entries(args: &Args, live: usize) -> Arc<Self> {
+        let workers = Self::worker_limit(args);
         // A producer can be waiting at a barrier after a write. A
         // consumer can be holding a lock across reads. Neither may
         // depend on getting a worker back from a sibling. Reserve one
         // per admitted entry within the user's worker limit. The live
         // callback bound already budgets descriptors for that worker.
         let first = if live > 1 { live.min(workers) } else { 0 };
-        let mut extra = workers - first;
+        // Only the starting cohort needs unconditional reservations.
+        // A worker for a future callback is still available for ranges
+        // of a running one until we choose to admit that callback.
+        let mut extra = workers - first.min(args.streams.concurrency());
         if first != 0 && args.transfer.connections_default {
             // Every large entry starts its own range workers. Share
             // the remaining capacity across the entire mapping,
@@ -100,9 +127,11 @@ impl Resources {
                 extra = extra.min(files.source_workers(1));
             }
         }
+        let dedicated = workers - extra;
         let shared = BUFFER_BYTES - if first == 0 { 0 } else { live * Self::RESERVED };
         Arc::new(Self {
             first: (first > 0).then(|| Arc::new(Semaphore::new(first))),
+            dedicated: (dedicated < first).then(|| Arc::new(Semaphore::new(dedicated))),
             per_entry: extra + usize::from(first > 0),
             workers: Arc::new(Semaphore::new(extra)),
             budget: Arc::new(Semaphore::new(shared / GRANULE)),
@@ -445,6 +474,39 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn future_callbacks_leave_idle_workers_available_to_active_ranges() {
+        let mut args = Args::parse_args(&[
+            "cp".into(),
+            "--src-fd".into(),
+            "0".into(),
+            "--as".into(),
+            "file".into(),
+        ])
+        .unwrap();
+        args.streams.mapping_fd = Some(3);
+        assert!(Resources::worker_limit(&args) <= crate::server::MAX_WORKER_CONNECTIONS);
+        args.transfer.connections_default = false;
+        args.transfer.connections = 16;
+        let resources = Resources::for_entries(&args, 16);
+        let mut reservations = Vec::new();
+        for n in 1usize..=16 {
+            reservations.push(resources.reserve_worker().await);
+            assert_eq!(resources.workers.available_permits(), 16 - n.max(4));
+        }
+        assert!(resources.workers.try_acquire().is_err());
+        reservations.truncate(4);
+        assert_eq!(resources.workers.available_permits(), 12);
+        // A callback in the original group can finish while the later
+        // ones are working. We can still admit its replacement.
+        let ranges = resources.workers.try_acquire_many(12).unwrap();
+        drop(reservations.pop());
+        let _next = resources.reserve_worker().await;
+        drop(ranges);
+        assert_eq!(resources.workers.available_permits(), 12);
+    }
+
     struct Unresponsive {
         reads: Arc<AtomicU64>,
     }

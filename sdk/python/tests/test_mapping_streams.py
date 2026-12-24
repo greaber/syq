@@ -128,6 +128,33 @@ class MappingStreamCopies(unittest.TestCase):
                 for name in names:
                     self.assertEqual((self.root / name).read_bytes(), block * 3)
 
+    def test_automatic_file_callbacks_respect_the_available_workers_before_promotion(self):
+        import threading
+        import time
+        small = self.root / "tiny"
+        small.write_bytes(b"a")
+        lock = threading.Lock()
+        active = 0
+
+        def consume(reader):
+            nonlocal active
+            with lock:
+                self.assertLess(active, limit)
+                active += 1
+            try:
+                time.sleep(.01)
+                self.assertEqual(reader.read(), b"a")
+            finally:
+                with lock:
+                    active -= 1
+
+        entries = [syq.MappingEntry("tiny", syq.StreamDestination(consume)) for _ in range(40)]
+        for limit, settings in [(4, {"resource_limits": "workers=4"}),
+                                (1, {"performance_tuning": "workers=1"})]:
+            with self.subTest(limit=limit):
+                result = self.client.cp(mapping=entries, cwd=self.root, **settings)
+                self.assertEqual(result.files_transferred, len(entries))
+
     def test_a_shared_output_lock_does_not_starve_a_consumer_of_workers(self):
         import threading
         barrier = threading.Barrier(2)

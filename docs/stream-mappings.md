@@ -41,9 +41,10 @@ four entries and try more when other callbacks are waiting. Syq compares
 completed work at different counts and adjusts up or down, keeping at least
 the initial number of slots available. The maximum is
 an entry count from 1 to 256. It also caps a larger explicit limit. Allow
-room for both endpoints of a pair to run at once. The Python SDK requests
-this behavior by default. A paced copy
-or one following links retains the original entry limit.
+room for both endpoints of a pair to run at once. For mappings with file
+callbacks, a file worker limit also caps automatic callback admission.
+The Python SDK requests this behavior by default. A paced copy or one
+following links retains the original entry limit.
 
 With `"pipeline":false`, syq can batch work within the entry limit. The
 Python SDK uses this when you set `stream_concurrency` explicitly. Omit
