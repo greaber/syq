@@ -5194,31 +5194,29 @@ fn a_copy_does_not_wait_for_a_session_whose_output_stays_open() {
     }
 }
 
-/// The copy can seem to have ended just when its session is open.
+/// The copy can seem to have ended, and go on with its session.
 #[test]
-fn a_session_that_is_open_is_read_to_its_end() {
-    let setups = std::sync::Arc::new(WorkerSetups::default());
-    let is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let opens = is_open.clone();
-    setups.set_ended(move || {
-        opens.store(true, Ordering::Release);
-        true
-    });
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", "sleep 0.2; printf hello"])
-        .stdout(Stdio::piped())
-        .spawn_guarded()
-        .unwrap();
-    let copy = setups;
-    let mut answer = kept_login::Answer {
-        output: child.stdout.take().unwrap(),
-        by: None,
-        opening: Some(kept_login::Opening { copy, is_open }),
-    };
-    let mut said = String::new();
-    answer.read_to_string(&mut said).unwrap();
-    assert_eq!(said, "hello");
-    assert!(child.wait().unwrap().success());
+fn only_a_copy_that_has_returned_gives_up_on_its_session() {
+    for returned in [false, true] {
+        let copy = std::sync::Arc::new(WorkerSetups::default());
+        copy.set_ended(|| true);
+        copy.closed.store(returned, Ordering::SeqCst);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 0.2; printf hello"])
+            .stdout(Stdio::piped())
+            .spawn_guarded()
+            .unwrap();
+        let is_open = Default::default();
+        let mut answer = kept_login::Answer {
+            output: child.stdout.take().unwrap(),
+            by: None,
+            opening: Some(kept_login::Opening { copy, is_open }),
+        };
+        let mut said = String::new();
+        let read = answer.read_to_string(&mut said);
+        assert_eq!((read.is_err(), said.is_empty()), (returned, returned));
+        child.wait().unwrap();
+    }
 }
 
 #[test]

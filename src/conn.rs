@@ -2734,7 +2734,12 @@ impl WorkerSetups {
 
     /// Whether the copy has ended, as it says now.
     pub(crate) fn cancelled(&self) -> bool {
-        self.closed.load(Ordering::SeqCst) || self.ended.get().is_some_and(|ended| ended())
+        self.is_closed() || self.ended.get().is_some_and(|ended| ended())
+    }
+
+    /// Whether the copy has returned. It can seem to have ended before, and go on.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Wait before a retry, unless the copy ends first.

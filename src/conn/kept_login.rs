@@ -604,7 +604,7 @@ pub(super) struct Answer {
     /// Until something came.
     pub(super) by: Option<std::time::Instant>,
     /// The same for a session that the copy does not need. Until it is open, reading
-    /// times out if the copy ends.
+    /// times out once the copy has returned.
     pub(super) opening: Option<Opening>,
 }
 
@@ -622,16 +622,13 @@ impl Read for Answer {
             wait(&self.output, libc::POLLIN, by)?;
         }
         while let Some(Opening { copy, is_open }) = &self.opening {
-            let soon = std::time::Instant::now() + Duration::from_millis(50);
-            let waited = wait(&self.output, libc::POLLIN, soon);
-            // A copy can seem to have ended for a moment, and then use the session.
-            let gives_up = copy.cancelled();
             if is_open.load(Ordering::Acquire) {
                 self.opening = None;
                 break;
             }
-            match waited {
-                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !gives_up => {}
+            let soon = std::time::Instant::now() + Duration::from_millis(50);
+            match wait(&self.output, libc::POLLIN, soon) {
+                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !copy.is_closed() => {}
                 waited => {
                     waited?;
                     break;
