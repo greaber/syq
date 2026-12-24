@@ -1016,16 +1016,6 @@ fn copies_share_a_path_100m_q15_2_copies_5pct_loss() {
     check_shared_path(lossy_shared_crowd(0.05), 0.5, 0.0);
 }
 
-/// Packets that arrive in batches make the path look faster than it is, and what
-/// each copy has of it smaller.
-#[test]
-fn copies_share_a_path_100m_q15_3_copies_in_batches() {
-    let mut crowd = crowd(100.0, (60, 15), 3, 0, 0);
-    crowd.there.batch = 4 * MILLISECOND;
-    let shares = crowd.run();
-    assert!(shares.dropped <= 0.04, "{shares:?}");
-}
-
 /// The same crowd on paths that carry a little more or less. The least difference
 /// can change what a copy gets, so what counts is what comes of all of them.
 fn on_similar_paths(megabits: f64, crowd: impl Fn(f64) -> Crowd) -> Vec<Shares> {
@@ -1047,6 +1037,33 @@ fn slowest(shares: &Shares) -> f64 {
 fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
     let count = values.len() as f64;
     values.sum::<f64>() / count
+}
+
+/// Packets that arrive in batches make a path look faster than it is, and what a
+/// copy has of it smaller.
+fn check_batches(copies: u64, cubic: usize, batch: u64, most_dropped: f64) {
+    let shares = on_similar_paths(100.0, |megabits| {
+        let mut crowd = crowd(megabits, (60, 15), copies, cubic, 0);
+        crowd.there.batch = batch * MILLISECOND;
+        crowd
+    });
+    let dropped = mean(shares.iter().map(|shares| shares.dropped));
+    assert!(dropped <= most_dropped, "{dropped:.3} dropped: {shares:?}");
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_10ms_1_copy() {
+    check_batches(1, 0, 10, 0.02);
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_10ms_2_copies() {
+    check_batches(2, 0, 10, 0.04);
+}
+
+#[test]
+fn batches_do_not_look_like_a_crowd_4ms_3_copies_with_4_cubic() {
+    check_batches(3, 4, 4, 0.04);
 }
 
 /// When several copies begin on a slow path, it seems to lose a lot anyway. They
@@ -1114,7 +1131,7 @@ fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_90ms_q45_2_bbr() {
 
 #[test]
 fn a_copy_keeps_a_part_of_a_path_beside_bbr_130m_120ms_q30_2_bbr() {
-    check_beside_bbr(130.0, (120, 30), 2, 0.05);
+    check_beside_bbr(130.0, (120, 30), 2, 0.08);
 }
 
 #[test]

@@ -435,17 +435,20 @@ impl Controller {
         self.round_rates[0].max(self.round_rates[1])
     }
 
+    /// Whether packets queue most of the time, and others show.
+    fn is_crowded(&self) -> bool {
+        self.round < self.queueing.others_until && self.queueing.usual > CROWDED
+    }
+
     /// Whether others leave only little of a crowded path. A full queue has no
     /// room for the bursts that show how much it carries, so that may not be
     /// known.
     fn holds_on(&self) -> bool {
-        let has_little = match self.bursts.surely() {
-            Some(link) => self.arrived_lately() < LITTLE * link,
-            None => self.round < self.queueing.others_until,
-        };
+        let link = self.bursts.mean();
+        let has_little = link.is_none_or(|link| self.arrived_lately() < LITTLE * link);
         // BBR does not fill a queue that is much longer than the path.
         let is_long = self.round_trip > LONG_QUEUE * self.min_round_trip;
-        has_little && self.queueing.usual > CROWDED && !is_long
+        self.is_crowded() && has_little && !is_long
     }
 
     /// What the path loses anyway. In a crowd that cannot be told from what is
@@ -805,8 +808,7 @@ impl Controller {
     pub(super) fn burst_arrived(&mut self, now: Time, stamp: &Stamp, bytes: u64, spread: Time) {
         if stamp.settled {
             self.burst_at = now;
-            self.bursts
-                .add(bytes as f64 * SECOND as f64 / spread as f64);
+            self.bursts.add(bytes, spread);
         }
     }
 
@@ -1221,11 +1223,9 @@ impl Controller {
             self.ceiling = self.ceiling.max(self.up_best);
         }
         let link = self.bursts.rate().unwrap_or(0.0);
-        let others = self.round < self.queueing.others_until;
-        let is_crowd = others && self.queueing.usual > CROWDED;
         self.held = overfull
             && self.trip.queue() <= self.small_queue()
-            && !is_crowd
+            && !self.is_crowded()
             && link > HELD_BACK * self.measured_rate();
         let more = 1.0 + (self.up_tried - 1.0) * 0.4;
         // In a crowd packets queue anyway. It gets more there if others get less.
@@ -1438,35 +1438,42 @@ impl MaxRate {
 /// How fast bursts arrived.
 #[derive(Default)]
 struct Bursts {
-    recent: VecDeque<f64>,
+    /// How many bytes of each arrived after its first packet, and in how many
+    /// seconds.
+    recent: VecDeque<(f64, f64)>,
     rate: Option<f64>,
-    surely: Option<f64>,
+    mean: Option<f64>,
 }
 
 impl Bursts {
-    fn add(&mut self, rate: f64) {
+    fn add(&mut self, bytes: u64, spread: Time) {
         if self.recent.len() == 31 {
             self.recent.pop_front();
         }
-        self.recent.push_back(rate);
+        self.recent
+            .push_back((bytes as f64, spread as f64 / SECOND as f64));
         if self.recent.len() >= 3 {
-            let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
-            sorted.sort_by(f64::total_cmp);
-            self.rate = Some(sorted[sorted.len() / 3]);
-            self.surely = Some(sorted[sorted.len() / 8]);
+            let rates = self.recent.iter().map(|(bytes, time)| bytes / time);
+            let mut rates: Vec<f64> = rates.collect();
+            rates.sort_by(f64::total_cmp);
+            self.rate = Some(rates[rates.len() / 3]);
+            let bytes: f64 = self.recent.iter().map(|(bytes, _)| bytes).sum();
+            let time: f64 = self.recent.iter().map(|(_, time)| time).sum();
+            self.mean = Some(bytes / time);
         }
-    }
-
-    /// What nearly all of them exceeded. Where packets are often released
-    /// together, as in wireless networks, most look too fast.
-    fn surely(&self) -> Option<f64> {
-        self.surely
     }
 
     /// What most of them exceeded, once there are enough to tell. Packets that
     /// were held up and then released together make some look too fast.
     fn rate(&self) -> Option<f64> {
         self.rate
+    }
+
+    /// What they show together. Where packets are passed on in batches, as in
+    /// wireless networks, nearly all look too fast, but the few that end up in two
+    /// batches look as much too slow.
+    fn mean(&self) -> Option<f64> {
+        self.mean
     }
 }
 
@@ -1539,49 +1546,63 @@ impl ShortestTrip {
 mod tests {
     use super::*;
 
-    /// A copy at `rate` on a path on which packets always queue, in packets a
-    /// second, and what bursts say that the path carries.
-    fn crowded(rate: f64, bursts: &[f64]) -> Controller {
+    /// A copy at `rate` packets a second on a path with others on which packets
+    /// always queue, and in how many milliseconds bursts of eleven arrived.
+    fn crowded(rate: f64, bursts: &[Time]) -> Controller {
         let mut path = Controller::new(0, Some(100 * MILLISECOND));
         (path.tried, path.phase) = (true, Phase::Cruise { until: 6 });
-        path.queueing.usual = 1.0;
+        (path.queueing.usual, path.queueing.others_until) = (1.0, 64);
         path.round_rates = [rate * PACKET as f64; 2];
         path.rates.add(0, 0, rate * PACKET as f64);
-        bursts
-            .iter()
-            .for_each(|rate| path.bursts.add(rate * PACKET as f64));
+        for spread in bursts {
+            path.bursts.add(10 * PACKET, spread * MILLISECOND);
+        }
         path
     }
 
     #[test]
     fn who_has_little_of_a_crowded_path_holds_on_to_it() {
-        assert!(crowded(1000.0, &[1e4; 31]).holds_on());
-        assert!(!crowded(2000.0, &[1e4; 31]).holds_on());
-        // Bursts that were held up and then arrive at once look too fast.
-        let mut bursts = [1e5; 31];
-        bursts[..5].fill(1e4);
-        assert!(!crowded(2000.0, &bursts).holds_on());
-        // If they say nothing, others must have shown in another way.
-        let mut path = crowded(1000.0, &[]);
-        assert!(!path.holds_on());
-        path.queueing.others_until = 64;
-        assert!(path.holds_on());
-        // It has room for others' packets, too.
-        let cap = path.cap();
-        path.round_trip = 300 * MILLISECOND;
-        assert!(path.holds_on() && path.cap() > 2 * cap);
-        // A path that has become much longer looks as if they queued.
-        path.round_trip = 500 * MILLISECOND;
-        assert!(!path.holds_on());
-        path.round_trip = 100 * MILLISECOND;
-        path.queueing.usual = 0.4;
+        // The path carries ten thousand packets a second, if that is known.
+        let known = [1; 31];
+        for bursts in [&known[..], &[]] {
+            let mut path = crowded(1000.0, bursts);
+            assert!(path.holds_on());
+            // There is room in flight for others' packets, too.
+            let cap = path.cap();
+            path.round_trip = 300 * MILLISECOND;
+            assert!(path.holds_on() && path.cap() > 2 * cap);
+            // A path that has become much longer looks as if they queued.
+            path.round_trip = 500 * MILLISECOND;
+            assert!(!path.holds_on());
+            path = crowded(1000.0, bursts);
+            path.queueing.usual = 0.4;
+            assert!(!path.holds_on());
+            // Without others, it is a mistake that a copy has little.
+            path = crowded(1000.0, bursts);
+            path.queueing.others_until = 0;
+            assert!(!path.holds_on());
+        }
+        assert!(!crowded(2000.0, &known).holds_on());
+    }
+
+    #[test]
+    fn batches_do_not_make_a_large_part_of_a_path_look_small() {
+        let mut path = crowded(2000.0, &[]);
+        // The path carries ten thousand packets a second, in batches of a hundred.
+        // So only one burst in ten arrives in two of them, ten milliseconds apart.
+        for number in 0..31 {
+            let spread = [MILLISECOND / 100, 10 * MILLISECOND];
+            let is_split = number % 10 == 5;
+            path.bursts.add(10 * PACKET, spread[usize::from(is_split)]);
+        }
+        assert!(path.bursts.rate().unwrap() > 1e5 * PACKET as f64);
         assert!(!path.holds_on());
     }
 
     #[test]
     fn a_crowd_is_not_taken_for_a_limiter() {
         for others_until in [0, 64] {
-            let mut path = crowded(1000.0, &[1e4; 31]);
+            let mut path = crowded(1000.0, &[1; 31]);
             path.queueing.others_until = others_until;
             // Bursts show that the path carries much more, but half of what goes
             // out faster is lost, and right now nothing queues.
@@ -1595,7 +1616,6 @@ mod tests {
     #[test]
     fn what_was_known_of_others_does_not_outlast_an_outage() {
         let mut path = crowded(1000.0, &[]);
-        path.queueing.others_until = 64;
         path.queueing.rates.push_back((1, 1e6));
         assert!(path.holds_on());
         path.recover(SECOND);
