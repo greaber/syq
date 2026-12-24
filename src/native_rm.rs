@@ -271,6 +271,15 @@ enum ResolvedSelection {
 }
 
 impl ResolvedSelection {
+    /// The directory that entries are removed from.
+    fn directory(&self) -> Option<&File> {
+        match self {
+            Self::Missing => None,
+            Self::Leaf(leaf) => Some(leaf.name.parent.file()),
+            Self::Directory(directory) => Some(&directory.directory),
+        }
+    }
+
     /// The directory it was found in, by its name there.
     fn parent(&self) -> Option<&Arc<File>> {
         let name = match self {
@@ -1226,7 +1235,11 @@ pub(crate) fn remove_listed(
         }
     }
 
-    let concurrency = crate::deletion::Concurrency::filesystem(workers);
+    let concurrency = crate::deletion::Concurrency::filesystem(workers).in_one_tree(|| {
+        // The first selection stands for all of them.
+        let first = resolved.first().and_then(ResolvedSelection::directory);
+        first.is_some_and(syq_rooted::fs_caps::in_one_tree)
+    });
     let shared = Arc::new(Shared {
         listed,
         waiting: AtomicUsize::new(0),

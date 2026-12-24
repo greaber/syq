@@ -1130,10 +1130,25 @@ fn mount_has_option(file: &File, key: FileSystemKey, option: &[u8]) -> bool {
         })
 }
 
+/// Whether changes to all directories beneath this one wait for each other
+/// (`TypeFacts::one_tree`), with no other filesystem mounted there.
+pub fn in_one_tree(directory: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        file_system_of(directory).is_ok_and(|it| it.facts().one_tree)
+            && !has_mounts_beneath(directory)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = directory;
+        false
+    }
+}
+
 /// Whether another filesystem is mounted somewhere beneath `directory`, as
 /// far as can be seen.
 #[cfg(target_os = "linux")]
-pub fn has_mounts_beneath(directory: &File) -> bool {
+pub(crate) fn has_mounts_beneath(directory: &File) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let path = std::fs::read_link(crate::sys::proc_fd_path(directory));
     path.and_then(|path| {

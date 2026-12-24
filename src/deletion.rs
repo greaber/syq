@@ -13,6 +13,9 @@ use std::time::Duration;
 
 pub(crate) const SAMPLE: Duration = Duration::from_millis(250);
 pub(crate) const FILESYSTEM_START: usize = 32;
+/// Where removals wait for each other in all directories, as on btrfs, more
+/// workers than this take longer, and several times the processor time.
+const ONE_TREE_START: usize = 3;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Concurrency {
@@ -43,6 +46,15 @@ impl Concurrency {
             maximum,
             automatic: true,
         }
+    }
+
+    /// Start with few workers if they would wait for each other whichever
+    /// directories they are in. More follow where that helps after all.
+    pub fn in_one_tree(mut self, one_tree: impl FnOnce() -> bool) -> Self {
+        if self.automatic && one_tree() {
+            self.initial = self.initial.min(ONE_TREE_START);
+        }
+        self
     }
 
     /// For S3 removal, `initial` is the number of batches it starts with.
@@ -395,9 +407,12 @@ impl Batch {
             }
             return Ok(results);
         }
-        let executor = self
-            .executor
-            .get_or_insert_with(|| workers::Executor::new(Concurrency::filesystem(0), false));
+        let executor = self.executor.get_or_insert_with(|| {
+            // All are beneath the same destination.
+            let one_tree = || tasks[0].0[0].1.root.one_tree();
+            let concurrency = Concurrency::filesystem(0).in_one_tree(one_tree);
+            workers::Executor::new(concurrency, false)
+        });
         let backlogged = results.len()
             >= executor
                 .pool
@@ -421,6 +436,21 @@ mod tests {
 
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_automatic_removals_in_one_tree_start_with_few_workers() {
+        let initial = |workers, one_tree| {
+            let concurrency = Concurrency::filesystem(workers);
+            let maximum = concurrency.maximum;
+            let concurrency = concurrency.in_one_tree(|| one_tree);
+            assert_eq!(concurrency.maximum, maximum, "more can follow");
+            concurrency.initial
+        };
+        assert_eq!(initial(0, true), ONE_TREE_START);
+        assert!(initial(0, false) > ONE_TREE_START);
+        assert_eq!(initial(20, true), 20);
+        assert_eq!(initial(1, true), 1);
+    }
 
     fn remove(
         batch: &mut DirectoryBatch,
