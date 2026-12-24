@@ -4942,8 +4942,9 @@ impl RemoteSpec {
         if opened.tested {
             // The server may have given that one up, or something on the way has
             // forgotten it.
-            let _opening = udp::end_unless_dropped(&opened.stream, udp::HELLO_WAIT)?;
-            match self.open_tcp(info, opened.stream, None, compress, role.clone()) {
+            let opening = udp::end_unless_dropped(&opened.stream, udp::HELLO_WAIT)?;
+            let conn = self.open_tcp(info, opened.stream, None, compress, role.clone());
+            match conn.and_then(|conn| opening.has_opened().map(|()| conn)) {
                 Err(error) if !udp::fails_either_way(info, &error) => {}
                 conn => return conn.map(Some),
             }

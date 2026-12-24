@@ -728,21 +728,41 @@ fn note_end(label: &str, kind: std::fmt::Arguments) {
     }
 }
 
+/// Ends a connection that is opening, unless this is dropped before its time.
+pub(super) struct Opening {
+    /// Whether it has been ended, or is not going to be.
+    settled: Arc<AtomicBool>,
+    _kept: std::sync::mpsc::Sender<()>,
+}
+
+impl Opening {
+    /// It has opened. This fails if that is too late.
+    pub(super) fn has_opened(self) -> Result<()> {
+        let is_over = self.settled.swap(true, Ordering::Relaxed);
+        anyhow::ensure!(!is_over, "the server took too long to answer");
+        Ok(())
+    }
+}
+
 /// End `stream` after this `time` unless the result is dropped before.
-pub(super) fn end_unless_dropped(
-    stream: &TcpStream,
-    time: Duration,
-) -> Result<std::sync::mpsc::Sender<()>> {
+pub(super) fn end_unless_dropped(stream: &TcpStream, time: Duration) -> Result<Opening> {
     use std::sync::mpsc::{channel, RecvTimeoutError};
     let (kept, dropped) = channel();
     let stream = stream.try_clone()?;
+    let settled = Arc::new(AtomicBool::new(false));
+    let is_settled = settled.clone();
     let watch = std::thread::Builder::new().name("syq-tcp-trial".into());
     watch.spawn(move || {
-        if dropped.recv_timeout(time) == Err(RecvTimeoutError::Timeout) {
+        if dropped.recv_timeout(time) == Err(RecvTimeoutError::Timeout)
+            && !is_settled.swap(true, Ordering::Relaxed)
+        {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     })?;
-    Ok(kept)
+    Ok(Opening {
+        settled,
+        _kept: kept,
+    })
 }
 
 /// Whether `error`, of a new connection of one kind, would meet one of the
@@ -930,8 +950,10 @@ impl RemoteSpec {
         let (udp, role) = (udp.cloned(), role.clone());
         let opened = info.connect_socket().and_then(|stream| {
             // Something on the way may let it open and no more.
-            let _opening = end_unless_dropped(&stream, HELLO_WAIT)?;
-            self.open_tcp(info, stream, udp, compress, role)
+            let opening = end_unless_dropped(&stream, HELLO_WAIT)?;
+            let conn = self.open_tcp(info, stream, udp, compress, role)?;
+            opening.has_opened()?;
+            Ok(conn)
         });
         match opened {
             Ok(conn) => Ok(Some(conn)),
@@ -1351,8 +1373,14 @@ mod tests {
         let in_time = started.elapsed() < time;
         assert!(!in_time || !ended(stream));
         let stream = connect(Duration::from_secs(20));
-        let _kept = end_unless_dropped(&stream, time).unwrap();
+        let kept = end_unless_dropped(&stream, time).unwrap();
         assert!(ended(stream));
+        // An answer that came meanwhile is too late.
+        assert!(kept.has_opened().is_err());
+        let stream = connect(4 * time);
+        let kept = end_unless_dropped(&stream, Duration::from_secs(20)).unwrap();
+        kept.has_opened().unwrap();
+        assert!(!ended(stream));
     }
 
     #[test]

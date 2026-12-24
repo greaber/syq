@@ -260,6 +260,8 @@ mod tests {
         info.addrs.push("127.0.0.2".into());
         let conn = connect(&info);
         assert!(conn.label.contains("127.0.0.1"), "{}", conn.label);
+        // That was one turn.
+        assert_eq!(info.next.load(Ordering::Relaxed), 1);
         server.join().unwrap();
     }
 }
