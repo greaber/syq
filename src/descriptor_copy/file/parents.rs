@@ -45,10 +45,12 @@ impl Parents {
     /// active workers, leave this entry for the ordinary stream open.
     pub fn save(&mut self, id: u64, selection: PinnedPath) -> Result<()> {
         anyhow::ensure!(!self.contains(id), "duplicate stream admission");
-        anyhow::ensure!(
-            self.entries.len() < batch::WINDOW,
-            "too many waiting producers"
-        );
+        // A producer can fail while this control turn is still admitting
+        // others. Its cancellation travels on the next turn. Use a normal
+        // range open for overflow, as for a tight descriptor budget.
+        if self.entries.len() >= batch::WINDOW {
+            return Ok(());
+        }
         let (directory, name) = match selection {
             PinnedPath::Leaf(leaf) => {
                 let (parent, name, ..) = leaf.into_parts();
@@ -122,4 +124,46 @@ impl Parents {
             &mut Vec::new(),
         )
     }
+}
+
+#[test]
+fn pending_cancellations_do_not_reject_the_next_admission() {
+    let tmp = crate::test_support::tempdir().unwrap();
+    let dir = Arc::new(File::open(tmp.path()).unwrap());
+    let resolver = OperatorResolver::beneath(&dir, true, OperatorSymlinkPolicy::Refuse).unwrap();
+    let select = || {
+        resolver
+            .resolve(
+                b"next",
+                OperatorFinalComponent::UnpinnedEntry {
+                    follow_symlink: false,
+                },
+                true,
+                &mut Vec::new(),
+            )
+            .unwrap()
+    };
+    let mut parents = Parents {
+        limit: Some(1),
+        ..Default::default()
+    };
+    for id in 0..batch::WINDOW as u64 {
+        parents.entries.insert(
+            id,
+            Ticket {
+                directory: dir.clone(),
+                key: Key::Private(id),
+                name: id.to_string().into_bytes(),
+            },
+        );
+    }
+    // The full table requests a normal open. The next batch can pin
+    // again once an abort arrives.
+    parents.save(u64::MAX, select()).unwrap();
+    assert!(!parents.contains(u64::MAX));
+    parents.cancel(1);
+    parents.save(u64::MAX, select()).unwrap();
+    assert!(parents.contains(u64::MAX));
+    parents.cancel(u64::MAX);
+    assert!(parents.directories.is_empty());
 }

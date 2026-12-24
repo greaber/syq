@@ -735,10 +735,11 @@ Descriptor copies can't be resumed.
 
 For small callback entries syq can start the next request while a previous
 one finishes. These uploads and downloads can hold up to 64 MiB more data
-in all, besides the part buffers. With delegated signing, a pipelined
-producer of unknown length may start before **storage authorization ready**.
-Syq waits to see whether it fills a whole part before requesting multipart
-signatures. Wait for the ready message before disconnecting.
+in all, besides the part buffers. When a mapping uses delegated signing
+and automatic concurrency with several uploads of unknown length, those
+producers can start before **storage authorization ready**. Syq waits to
+see which fill a whole part before requesting multipart signatures. Wait
+for the ready message before disconnecting.
 
 An upload replaces the object only when it completes. If it fails, syq tries
 to abort the multipart upload; if that fails too, clean it up with provider

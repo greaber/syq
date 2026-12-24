@@ -51,6 +51,21 @@ pub(crate) enum Outcome {
 }
 
 impl Item {
+    #[cfg(test)]
+    pub(super) fn read_for_test() -> Self {
+        Self {
+            path: b"item".to_vec(),
+            admission: None,
+            root: None,
+            follow: false,
+            only_new: false,
+            only_existing: false,
+            settings: Settings::default(),
+            metadata: Default::default(),
+            action: Action::Read,
+        }
+    }
+
     fn new(plan: &Plan, controls: &Controls, action: Action) -> Self {
         Self {
             path: plan.location.as_ref().unwrap().path.clone(),

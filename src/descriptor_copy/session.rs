@@ -18,24 +18,32 @@ use tokio::sync::Semaphore;
 
 struct Control {
     connection: Box<dyn Conn>,
-    pending_aborts: usize,
+    pending_abort: bool,
 }
 impl Control {
     fn send_aborts(&mut self, entries: Vec<u64>) -> Result<()> {
-        for entry in entries {
+        // Many producers can abandon their reservations in one control
+        // turn. Sending one abort per entry could fill the reply queue
+        // before we have a chance to drain it.
+        if !entries.is_empty() {
             self.connection
-                .send(Request::DescriptorCopy(super::Operation::Abort { entry }))?;
-            self.pending_aborts += 1;
+                .send(Request::DescriptorCopy(super::Operation::Abort(entries)))?;
+            self.pending_abort = true;
         }
         Ok(())
     }
     fn drain(&mut self) -> Result<()> {
-        while self.pending_aborts != 0 {
+        if self.pending_abort {
             let reply = self.connection.recv()?;
-            self.pending_aborts -= 1;
+            self.pending_abort = false;
             conn::ok(reply, "abort stream entry")?;
         }
         Ok(())
+    }
+    fn flush_aborts(&mut self, entries: Vec<u64>) -> Result<()> {
+        self.drain()?;
+        self.send_aborts(entries)?;
+        self.drain()
     }
 }
 
@@ -138,7 +146,7 @@ impl Session {
             args: args.clone(),
             control: Mutex::new(Control {
                 connection: control,
-                pending_aborts: 0,
+                pending_abort: false,
             }),
             batches: Mutex::new(None),
             waiting: Default::default(),
@@ -183,8 +191,7 @@ impl Session {
     /// turn, or all copies are.
     fn call_unless(&self, cancelled: &AtomicBool, request: Request) -> Result<Response> {
         let mut control = self.control();
-        control.send_aborts(self.abandoned())?;
-        control.drain()?;
+        control.flush_aborts(self.abandoned())?;
         let is_cancelled =
             cancelled.load(Relaxed) || crate::process::signals::operation_is_cancelled();
         anyhow::ensure!(!is_cancelled, "stream cancelled");
@@ -197,7 +204,9 @@ impl Session {
         // idle; otherwise the next control call flushes and checks the replies.
         // Closing the session itself also discards all unpublished entries.
         if let Ok(mut control) = self.control.try_lock() {
-            let _ = control.send_aborts(self.abandoned());
+            if !control.pending_abort {
+                let _ = control.send_aborts(self.abandoned());
+            }
         }
     }
     pub fn start_data(&self) -> Result<()> {
@@ -208,8 +217,7 @@ impl Session {
         if let Endpoint::Remote(spec) = &self.endpoint {
             if !self.args.no_tcp && spec.tcp.lock().unwrap().is_none() {
                 let mut control = self.control();
-                control.send_aborts(self.abandoned())?;
-                control.drain()?;
+                control.flush_aborts(self.abandoned())?;
                 // Serialize both the check and listener setup across entry opens.
                 if spec.tcp.lock().unwrap().is_some() {
                     return Ok(());
@@ -482,9 +490,9 @@ mod tests {
         // A later control operation must check the pending abort reply, so a
         // transport failure cannot be mistaken for the next entry's response.
         assert!(session
-            .call(Request::DescriptorCopy(super::super::Operation::Abort {
-                entry: 999
-            }))
+            .call(Request::DescriptorCopy(super::super::Operation::Abort(
+                vec![999]
+            )))
             .unwrap_err()
             .to_string()
             .contains("unresponsive"));

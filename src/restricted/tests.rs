@@ -9080,7 +9080,8 @@ fn receiver_rejects_descriptor_copy_operations() {
             settings: Default::default(),
         },
         crate::descriptor_copy::Operation::Finish { entry: 1, size: 0 },
-        crate::descriptor_copy::Operation::Abort { entry: 1 },
+        crate::descriptor_copy::Operation::Abort(vec![1]),
+        crate::descriptor_copy::Operation::Batch(Vec::new()),
     ] {
         let mut request = Request::DescriptorCopy(operation);
         assert!(authority.authorize(&mut request, true).is_err());

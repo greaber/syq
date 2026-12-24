@@ -57,9 +57,12 @@ impl Session {
                 *entry
             }
             Operation::Finish { entry, .. } => *entry,
-            Operation::Abort { entry } => {
-                slot.parents.cancel(*entry);
-                *entry
+            Operation::Abort(entries) => {
+                for entry in entries {
+                    slot.parents.cancel(*entry);
+                    slot.entries.remove(entry);
+                }
+                return Ok(Response::Ok);
             }
         };
         let mut file = slot.entries.remove(&entry);
@@ -413,7 +416,9 @@ impl FileSession {
         check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<Response> {
         let result = (|| match operation {
-            Operation::Batch(_) => bail!("unexpected nested stream batch"),
+            Operation::Batch(_) | Operation::Abort(_) => {
+                bail!("unexpected nested stream operation")
+            }
             Operation::Open {
                 entry: _,
                 dry_run,
@@ -680,10 +685,6 @@ impl FileSession {
                 } else {
                     stream.unchanged()?;
                 }
-                slot.take();
-                Ok(Response::Ok)
-            }
-            Operation::Abort { .. } => {
                 slot.take();
                 Ok(Response::Ok)
             }

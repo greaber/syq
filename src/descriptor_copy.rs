@@ -99,9 +99,7 @@ pub(crate) enum Operation {
         entry: u64,
         size: u64,
     },
-    Abort {
-        entry: u64,
-    },
+    Abort(Vec<u64>),
     Batch(Vec<batch::Item>),
 }
 pub(crate) use file::{

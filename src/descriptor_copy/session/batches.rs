@@ -74,8 +74,7 @@ impl Session {
             .turn
             .wait_while(self.control.lock().unwrap(), |_| waiting())
             .unwrap();
-        control.send_aborts(self.abandoned())?;
-        control.drain()?;
+        control.flush_aborts(self.abandoned())?;
         let connection = &mut *control.connection;
         let depth = self
             .args
@@ -189,4 +188,92 @@ fn pump(
         deliver(pending, connection.recv()?)?;
     }
     Ok(())
+}
+
+#[test]
+fn submission_arriving_while_yielding_still_gets_an_answer() {
+    struct Mock {
+        waiting: Arc<AtomicBool>,
+        queue: mpsc::Sender<Submission>,
+        arriving: Option<Submission>,
+        replies: VecDeque<Response>,
+    }
+    impl Conn for Mock {
+        fn send(&mut self, req: Request) -> Result<()> {
+            let Request::DescriptorCopy(Operation::Batch(items)) = req else {
+                panic!("unexpected batch request")
+            };
+            self.replies.push_back(Response::DescriptorBatch(vec![
+                Ok(Outcome::Stream);
+                items.len()
+            ]));
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<Response> {
+            Ok(self.replies.pop_front().unwrap())
+        }
+        fn try_recv_with_arrival(&mut self) -> Option<Result<(Response, Instant)>> {
+            // Both a range worker and a new submission arrive between
+            // the non-blocking poll and the timed receive.
+            self.waiting.store(true, Relaxed);
+            self.queue.send(self.arriving.take().unwrap()).unwrap();
+            None
+        }
+        fn scan(
+            &mut self,
+            _: &[u8],
+            _: Option<&crate::proto::RegisteredPath>,
+            _: bool,
+            _: &[String],
+            _: bool,
+            _: &mut dyn FnMut(Vec<crate::proto::Entry>) -> Result<()>,
+            _: &mut dyn FnMut(Vec<crate::proto::PathBytes>) -> Result<()>,
+            _: &mut dyn FnMut(crate::proto::ScanWarning),
+        ) -> Result<u64> {
+            unreachable!("stream control does not scan")
+        }
+        fn native_remove(
+            &mut self,
+            _: Option<&[u8]>,
+            _: Option<&[u8]>,
+            _: &[crate::proto::NativeRemoveSelection],
+            _: bool,
+            _: bool,
+            _: usize,
+            _: &mut dyn FnMut(Vec<String>) -> Result<()>,
+            _: &mut dyn FnMut(Vec<crate::proto::NativeRemoveOutcome>) -> Result<()>,
+        ) -> Result<()> {
+            unreachable!("stream control does not remove paths")
+        }
+    }
+    let (queue, receive) = mpsc::channel();
+    let waiting = Arc::new(AtomicBool::new(false));
+    let new = || {
+        let (answer, result) = oneshot::channel();
+        (
+            Submission {
+                item: Item::read_for_test(),
+                cancelled: Arc::default(),
+                answer,
+            },
+            result,
+        )
+    };
+    let (old, mut old_answer) = new();
+    let (first, mut first_answer) = new();
+    let (late, mut late_answer) = new();
+    let mut connection = Mock {
+        waiting: waiting.clone(),
+        queue,
+        arriving: Some(late),
+        replies: VecDeque::from([Response::DescriptorBatch(vec![Ok(Outcome::Stream)])]),
+    };
+    let mut pending = VecDeque::from([vec![old.answer]]);
+    pump(&mut connection, first, &receive, &mut pending, 2, || {
+        waiting.load(Relaxed)
+    })
+    .unwrap();
+    assert!(matches!(old_answer.try_recv(), Ok(Ok(Outcome::Stream))));
+    assert!(matches!(first_answer.try_recv(), Ok(Ok(Outcome::Stream))));
+    assert!(matches!(late_answer.try_recv(), Ok(Ok(Outcome::Stream))));
 }
