@@ -142,9 +142,11 @@ fn one_shared_run_does_not_keep_the_search_going() {
     }
     search.judged.push_back((600_000, 64 * MIB));
     assert!(search.brings_little());
+    assert_eq!(search.windows_ahead(), WINDOWS_AHEAD);
     search.judged.pop_front();
     search.judged.push_back((64 * MIB, 64 * MIB));
     assert!(!search.brings_little());
+    assert_eq!(search.windows_ahead(), MORE_WINDOWS_AHEAD);
 }
 
 /// A connection that answers with what the test gives it.

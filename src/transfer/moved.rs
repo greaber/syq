@@ -25,8 +25,10 @@ use std::collections::VecDeque;
 
 const UNIT: u64 = crate::proto::MIN_HASH_BLOCK_BYTES;
 const LEAST_CHUNK: u32 = 1 << 10;
-/// Windows listed ahead of the one being settled.
-const WINDOWS_AHEAD: u64 = 3;
+/// Windows listed ahead of the one being settled, at first and after one that
+/// brought little, and after one that was worth it.
+const WINDOWS_AHEAD: u64 = 1;
+const MORE_WINDOWS_AHEAD: u64 = 3;
 const LEAST_WINDOW: u64 = 4 << 20;
 /// Most that sizes may differ for all between to be listed: windows.
 const NEAR_WINDOWS: i64 = 4;
@@ -263,6 +265,20 @@ impl Search {
             .iter()
             .fold((0, 0), |sum, window| (sum.0 + window.0, sum.1 + window.1));
         self.judged.len() >= JUDGED && found * WORTHWHILE < all
+    }
+
+    fn windows_ahead(&self) -> u64 {
+        match self.judged.back() {
+            Some((found, all)) if found * WORTHWHILE >= *all => MORE_WINDOWS_AHEAD,
+            _ => WINDOWS_AHEAD,
+        }
+    }
+
+    /// Nobody knows yet how the file is staged.
+    fn staging(&self) -> bool {
+        self.destination
+            .iter()
+            .any(|reply| matches!(reply, FromDestination::Staged))
     }
 
     fn unit(&mut self, number: u64) -> &mut Unit {
@@ -513,10 +529,7 @@ impl Worker {
                 return Ok(());
             }
             if self.hands_back_ranges() {
-                // Another worker goes on with the search, and wants to know
-                // how the file is staged.
-                self.drain_search(job, idx, search)?;
-                self.sched.release_rest(handle);
+                self.release_range(job, handle, idx, search, Some(RangeSplit::SEARCHED))?;
             }
             let (start, stop) = {
                 let range = handle.lock().unwrap();
@@ -535,11 +548,7 @@ impl Worker {
             }
             if search.stopped || (search.brings_little() && left < chunks::WINDOW / 2) {
                 // The usual way does the rest, with all the workers it wants.
-                self.drain_search(job, idx, search)?;
-                handle.lock().unwrap().split = None;
-                self.sched.release_rest(handle);
-                handle.lock().unwrap().split = Some(RangeSplit::SEARCHED);
-                return Ok(());
+                return self.release_range(job, handle, idx, search, None);
             }
             // A part of a window that is searched again ends where it does.
             let end = search.window_end(start).min(stop);
@@ -554,10 +563,29 @@ impl Worker {
         }
     }
 
+    /// Leave the rest of the range to others at once, before the lists that
+    /// were asked for ahead have come.
+    fn release_range(
+        &mut self,
+        job: &WorkerJob,
+        handle: &RangeHandle,
+        idx: usize,
+        search: &mut Search,
+        split: Option<RangeSplit>,
+    ) -> Result<()> {
+        while search.staging() {
+            self.take_next_destination(job, idx, search)?;
+        }
+        handle.lock().unwrap().split = split;
+        self.sched.release_rest(handle);
+        handle.lock().unwrap().split = Some(RangeSplit::SEARCHED);
+        Ok(())
+    }
+
     /// Ask for the lists that the window ending at `end` needs, and for those of
     /// the next ones.
     fn ask_for_lists(&mut self, job: &WorkerJob, search: &mut Search, end: u64) -> Result<()> {
-        let ahead = end.saturating_add(WINDOWS_AHEAD * search.window);
+        let ahead = end.saturating_add(search.windows_ahead() * search.window);
         // The destination first, so that it works while a source in this
         // process does.
         let needed = search.old_needed(ahead.min(search.size));
@@ -1036,11 +1064,7 @@ impl Worker {
             && !self.dst.is_dead()
             && self.take_next_destination(job, idx, search).is_ok()
         {}
-        if search
-            .destination
-            .iter()
-            .any(|reply| matches!(reply, FromDestination::Staged))
-        {
+        if search.staging() {
             // Nobody knows whether there is a stage. Nothing was confirmed.
             handle.lock().unwrap().pos = from;
             search.units.clear();
