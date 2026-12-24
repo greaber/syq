@@ -2885,7 +2885,8 @@ pub(crate) struct ProbedRoutes {
     pub(crate) candidates: Vec<TcpCandidate>,
     /// How long they waited, when some address gave no answer in that time.
     pub(crate) unanswered_after: Option<std::time::Duration>,
-    pub(crate) tried_udp: bool,
+    /// UDP was tried where TCP does not get through. An answer may still come.
+    pub(crate) tried_udp: Option<udp::Awaited>,
     pub(crate) udp: Option<UdpRoute>,
 }
 
@@ -4647,23 +4648,20 @@ impl RemoteSpec {
             .collect();
         if addrs.is_empty() && udp.is_none() {
             // A refusal comes back at once and costs a copy no time.
+            let no_route = NoTcpRoute {
+                unanswered_after,
+                tried_udp: tried_udp.is_some(),
+            };
             match unanswered_after {
                 Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
                 Some(waited) if waited < usual_wait => {
-                    await_late_answer(blocked, candidates, port, usual_wait);
+                    await_late_answer(blocked, candidates, port, usual_wait, tried_udp);
                 }
                 _ => {}
             }
-            return Err(NoTcpRoute {
-                unanswered_after,
-                tried_udp,
-            }
-            .into());
+            return Err(no_route.into());
         }
-        // Whether TCP would get through as well is not known if UDP was sooner.
-        if !addrs.is_empty() {
-            blocked.answered();
-        }
+        blocked.answered();
         if crate::output::debug() {
             crate::output::diagnostic!(
                 "syq: {}: data paths {:?} (advertised {:?})",
@@ -5096,7 +5094,9 @@ fn probe_candidates(
 ) -> Result<ProbedRoutes> {
     let resolved = resolve_candidates(&mut candidates, port, wait, look_up)?;
     let udp = udp.and_then(|mut listener| {
-        let probes = listener.probe(resolved.iter().flatten().copied(), wait)?;
+        // An answer that comes later than this copy waits is for the next one.
+        let longest = wait.max(TCP_PROBE_CEILING);
+        let probes = listener.probe(resolved.iter().flatten().copied(), longest)?;
         let asked = listener.at(resolved.iter().flatten().copied());
         // The other addresses of a name that SSH does not connect to are not.
         let ssh = listener.ssh.as_ref().map_or_else(Vec::new, |(host, port)| {
@@ -5107,7 +5107,7 @@ fn probe_candidates(
         });
         Some((listener, probes, asked, ssh))
     });
-    let (tried_udp, since) = (udp.is_some(), std::time::Instant::now());
+    let since = std::time::Instant::now();
     let over_udp = |tx: std::sync::mpsc::Sender<Found>| {
         let Some((listener, probes, asked, _)) = &udp else {
             return;
@@ -5124,6 +5124,7 @@ fn probe_candidates(
         });
     };
     let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again, over_udp)?;
+    let mut tried_udp = None;
     let udp = udp.and_then(|(listener, probes, asked, ssh)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
@@ -5135,7 +5136,15 @@ fn probe_candidates(
             .filter(|address| accepted.contains(address))
             .collect();
         if addresses.is_empty() {
-            UdpRoute::without_tcp(listener, (&probes, since), &asked, ssh)
+            let shortest = listener.shortest();
+            let route = UdpRoute::without_tcp(listener, (&probes, since), &asked, ssh);
+            tried_udp = Some(udp::Awaited {
+                probes,
+                addresses: asked,
+                since,
+                shortest,
+            });
+            route
         } else {
             Some(UdpRoute::new(listener, probes, addresses))
         }
@@ -5157,9 +5166,20 @@ fn await_late_answer(
     candidates: Vec<TcpCandidate>,
     port: u16,
     usual: std::time::Duration,
+    udp: Option<udp::Awaited>,
 ) {
     // Each on its own, since the copy may end before the last one. That leaves
     // nothing behind.
+    if let Some(udp) = udp {
+        let blocked = blocked.clone();
+        let _ = std::thread::Builder::new()
+            .name("syq-late-answer".into())
+            .spawn(move || {
+                if udp.comes_within(usual) {
+                    blocked.answered();
+                }
+            });
+    }
     for candidate in candidates {
         let blocked = blocked.clone();
         let _ = std::thread::Builder::new()

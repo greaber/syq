@@ -52,7 +52,7 @@ impl RemoteSpec {
                 result.map(|candidates| ProbedRoutes {
                     candidates,
                     unanswered_after: None,
-                    tried_udp: false,
+                    tried_udp: None,
                     udp: None,
                 })
             })

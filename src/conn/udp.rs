@@ -117,6 +117,25 @@ impl UdpListener {
     }
 }
 
+/// An answer over UDP that this copy no longer waits for.
+pub(crate) struct Awaited {
+    pub(super) probes: Arc<udp::Probes>,
+    pub(super) addresses: Vec<SocketAddr>,
+    /// When the probes began.
+    pub(super) since: Instant,
+    /// The shortest round trip to use UDP for.
+    pub(super) shortest: Duration,
+}
+
+impl Awaited {
+    /// Whether it comes within this `time` of when the probes began, and a copy
+    /// would use UDP then.
+    pub(super) fn comes_within(&self, time: Duration) -> bool {
+        let route = self.probes.first(&self.addresses, self.since + time);
+        route.is_some_and(|route| route.round_trip >= self.shortest)
+    }
+}
+
 /// The UDP path that a copy's data takes if a probe of it is answered in time.
 pub(crate) struct UdpRoute {
     listener: UdpListener,
@@ -791,29 +810,36 @@ mod tests {
         secret: Vec<u8>,
         over: Arc<AtomicBool>,
         _tcp: Option<TcpListener>,
+        /// Until it answers.
+        sockets: Vec<UdpSocket>,
     }
 
     impl Server {
         fn start(tcp: bool) -> Self {
+            let mut server = Self::silent(tcp);
+            server.answer();
+            server
+        }
+
+        /// One that does not answer yet.
+        fn silent(tcp: bool) -> Self {
             let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            let secret = crate::tcp_records::random_bytes(udp::SECRET_LEN);
-            let over = Arc::new(AtomicBool::new(false));
             let (_, sockets) = udp::bind(port, port, true).unwrap();
-            let done = over.clone();
-            udp::serve(
-                sockets,
-                &secret,
-                |_| true,
-                move || done.load(Ordering::Relaxed),
-            )
-            .unwrap();
             Self {
                 port,
-                secret,
-                over,
+                secret: crate::tcp_records::random_bytes(udp::SECRET_LEN),
+                over: Arc::new(AtomicBool::new(false)),
                 _tcp: tcp.then_some(listener),
+                sockets,
             }
+        }
+
+        /// Answer everything, including what came before.
+        fn answer(&mut self) {
+            let (sockets, over) = (std::mem::take(&mut self.sockets), self.over.clone());
+            let is_over = move || over.load(Ordering::Relaxed);
+            udp::serve(sockets, &self.secret, |_| true, is_over).unwrap();
         }
 
         fn listener(&self, round_trip: u64, shortest: u64) -> UdpListener {
@@ -832,6 +858,15 @@ mod tests {
         }
 
         fn probed(&self, addresses: &[&str], listener: UdpListener) -> ProbedRoutes {
+            self.probed_for(Duration::from_millis(500), addresses, listener)
+        }
+
+        fn probed_for(
+            &self,
+            wait: Duration,
+            addresses: &[&str],
+            listener: UdpListener,
+        ) -> ProbedRoutes {
             let candidates = addresses
                 .iter()
                 .map(|address| TcpCandidate {
@@ -843,7 +878,6 @@ mod tests {
                     same_as_ssh_target: false,
                 })
                 .collect();
-            let wait = Duration::from_millis(500);
             probe_candidates(candidates, self.port, wait, true, Some(listener)).unwrap()
         }
     }
@@ -861,7 +895,7 @@ mod tests {
         listener.ssh = Some(("127.0.0.1".into(), 2222));
         let probed = server.probed(&["127.0.0.1"], listener);
         assert_eq!(probed.candidates[0].reachable, Some(false));
-        assert!(probed.tried_udp);
+        assert!(probed.tried_udp.is_some());
         let route = probed.udp.unwrap();
         assert!(route.works());
         // SSH takes over, and shows whether the network works.
@@ -869,7 +903,61 @@ mod tests {
         assert!(matches!(&route.instead, Instead::Ssh(at) if *at == [ssh]));
         // Unless the server is near.
         let probed = server.probed(&["127.0.0.1"], server.listener(20, 8000));
-        assert!(probed.udp.is_none() && !probed.tried_udp);
+        assert!(probed.udp.is_none() && probed.tried_udp.is_none());
+    }
+
+    #[test]
+    fn a_blocked_port_is_remembered_until_udp_answers() {
+        let cache = crate::test_support::tempdir().unwrap();
+        let spec = RemoteSpec::new(None, "example".into(), None, vec!["ssh".into()]);
+        let look_up = || {
+            let addresses = ["127.0.0.1"].into_iter();
+            blocked_port::BlockedPort::look_up_in(cache.path(), "example", None, (1, 2), addresses)
+        };
+        let finish = |probed: ProbedRoutes| {
+            let pending = PendingTcpSetup {
+                pacing: None,
+                reverse: None,
+                port: 1,
+                key: None,
+                token: Vec::new(),
+                congestion_control: None,
+                remote_congestion_control: None,
+                probe: std::thread::spawn(move || Ok(probed)),
+                blocked: look_up(),
+                usual_wait: TCP_PROBE_CEILING,
+                _lookup: None,
+            };
+            spec.finish_tcp_setup(pending).is_ok()
+        };
+        look_up().did_not_answer();
+        let mut server = Server::silent(false);
+        let short = Duration::from_millis(20);
+        let probed = server.probed_for(short, &["127.0.0.1"], server.listener(20, 0));
+        assert!(probed.udp.is_none());
+        // As behind a firewall that does not refuse TCP connections either.
+        assert!(!finish(ProbedRoutes {
+            unanswered_after: Some(short),
+            ..probed
+        }));
+        assert!(look_up().is_remembered());
+        // This copy goes over SSH, but the next one waits for an answer.
+        server.answer();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while look_up().is_remembered() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        look_up().did_not_answer();
+        assert!(finish(
+            server.probed(&["127.0.0.1"], server.listener(20, 0))
+        ));
+        assert!(!look_up().is_remembered());
+        // Nobody needs an answer from a server that is too near.
+        let probed = server.probed(&["127.0.0.1"], server.listener(20_000, 8000));
+        assert!(probed.udp.is_none());
+        assert!(!probed.tried_udp.unwrap().comes_within(HELLO_WAIT));
     }
 
     #[test]

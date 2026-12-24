@@ -1,4 +1,4 @@
-//! Remembers the servers whose data port did not answer.
+//! Remembers the servers whose data port did not answer, over TCP or UDP.
 //!
 //! A firewall that drops packets looks like a slow network. To be sure, a copy
 //! waits for an answer much longer than one usually takes, and then sends its
@@ -92,7 +92,7 @@ impl BlockedPort {
         Some((mark, mark.file_name()?))
     }
 
-    /// An address accepted a connection.
+    /// An address accepted a connection, or answered over UDP.
     pub(super) fn answered(&self) {
         if !self.marked {
             return;
@@ -108,7 +108,7 @@ impl BlockedPort {
         }
     }
 
-    /// No address accepted a connection in the usual time.
+    /// No address did in the usual time.
     pub(super) fn did_not_answer(&self) {
         let Some((mark, name)) = self.mark_and_name() else {
             return;

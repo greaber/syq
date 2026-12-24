@@ -5233,7 +5233,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
         let probed = ProbedRoutes {
             candidates: vec![candidate],
             unanswered_after: (!answers).then_some(std::time::Duration::from_millis(200)),
-            tried_udp: false,
+            tried_udp: None,
             udp: None,
         };
         spec.finish_tcp_setup(PendingTcpSetup {

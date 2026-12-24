@@ -10,10 +10,10 @@ use std::os::fd::AsRawFd;
 /// grants less where its limits are lower. macOS refuses what is above them.
 const SOCKET_BUFFERS: [usize; 5] = [8 << 20, 4 << 20, 2 << 20, 1 << 20, 256 << 10];
 
-/// How many routers the packet of [`let_in`] gets past. The firewall that
-/// protects a machine is nearer to it than that, and the other end of a long
-/// path is further away.
-const HOPS: u32 = 8;
+/// How far the packet of [`let_in`] gets, in routers. The firewall that protects
+/// a machine is nearer to it than that, and the other end of a long path is
+/// further away.
+const HOPS: u32 = 5;
 
 /// The current time on the clock all of this module's times are from.
 pub(super) fn now() -> Time {
