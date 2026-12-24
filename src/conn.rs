@@ -3186,16 +3186,13 @@ impl RemoteSpec {
                 .env_remove("SSH_ASKPASS")
                 .env_remove("DISPLAY");
         }
-        let options = &self.rsh[1..];
         if matches!(
             connection,
             SshConnection::TakenControl | SshConnection::Trial
         ) {
             cmd.args(["-q", "-o", "ProxyCommand=false"]);
-            cmd.args(jumps_as_settings(options));
-        } else {
-            cmd.args(options);
         }
+        cmd.args(&self.rsh[1..]);
         if self.rsh[0].ends_with("ssh") {
             // Only foreground helper sessions get verbose SSH diagnostics.
             // A persistent master keeps verbose stderr open after detaching;

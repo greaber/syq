@@ -3504,32 +3504,6 @@ fn only_a_session_on_another_commands_login_must_not_log_in() {
     assert!(socket.exists());
 }
 
-/// ssh refuses `-J` after the `ProxyCommand` that keeps it from logging in.
-#[test]
-fn a_session_that_must_not_log_in_goes_without_the_jump_option() {
-    let words = |command: &str| shell_words::split(command).unwrap();
-    for (options, expected) in [
-        ("-J a,b -p 22", "-oProxyJump=a,b -p 22"),
-        ("-p22 -4AJa", "-p22 -4A -oProxyJump=a"),
-        ("-i -J -l J -4J a", "-i -J -l J -4 -oProxyJump=a"),
-        ("-o ProxyJump=a -oUser=J -4", "-o ProxyJump=a -oUser=J -4"),
-    ] {
-        assert_eq!(jumps_as_settings(&words(options)), words(expected));
-    }
-    let spec = RemoteSpec::new(None, "example".into(), None, words("ssh -J a"));
-    for (connection, option) in [
-        (SshConnection::Control, "-J"),
-        (SshConnection::Independent, "-J"),
-        (SshConnection::TakenControl, "-oProxyJump=a"),
-        (SshConnection::Trial, "-oProxyJump=a"),
-    ] {
-        let command = spec.ssh_command(connection, false);
-        let mut arguments = command.get_args();
-        assert!(arguments.any(|one| one == option), "{connection:?}");
-        assert_eq!(arguments.any(|one| one == "a"), option == "-J");
-    }
-}
-
 #[test]
 fn only_the_files_of_i_and_f_are_named_from_the_root() {
     let words = |command: &str| shell_words::split(command).unwrap();
