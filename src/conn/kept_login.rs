@@ -251,9 +251,12 @@ impl KeptLogin {
     /// a signal ends the command. That may have ended its ssh first, and this
     /// be the result.
     pub(super) fn leave(&self, socket: &Path) {
+        use crate::process::{signals, termination};
         let mut state = self.state();
-        crate::process::signals::handle_pending();
-        if crate::process::termination::is_terminating() || state.silent.load(Ordering::Relaxed) {
+        if termination::is_terminating()
+            || signals::operation_has_failed()
+            || state.silent.load(Ordering::Relaxed)
+        {
             return end(socket, std::time::Instant::now() + END);
         }
         let sessions = state.endpoint.take().zip(self.pool(&state));

@@ -16,10 +16,7 @@ use crate::process::signals;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{
-        AtomicBool,
-        Ordering::{Relaxed, SeqCst},
-    },
+    atomic::{AtomicBool, Ordering::Relaxed},
     Arc,
 };
 
@@ -181,7 +178,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         // What failed may have noticed the signal first.
         Some(Ok(Ok(result))) if result.is_ok() || !signals::operation_is_cancelled() => result,
         Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        _ if controls.is_complete.load(SeqCst) => Ok(()),
+        _ if signals::operation_is_complete() => Ok(()),
         _ => Err(anyhow::anyhow!("descriptor copy cancelled")),
     };
     // A caller-owned quiet pipe cannot be interrupted by changing its shared

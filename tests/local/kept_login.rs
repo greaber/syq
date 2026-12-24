@@ -323,6 +323,12 @@ fn copies_from_and_to_pipes_share_that_login() {
     assert_eq!(download(), ["joins"; 2]);
     assert_eq!(server.copy(|_| ()), ["joins"]);
     assert_eq!(download(), ["joins"; 2]);
+    // One that fails may have been interrupted, so it ends the login.
+    let failing = server.piped(&["--from", "server", &server.t.s("none"), "--as-fd", "1"]);
+    let output = failing.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(server.logged(), ["joins", "is told to end"]);
+    assert_eq!(upload(), [KEPT, "joins"]);
 }
 
 /// Its workers can still use the login then.

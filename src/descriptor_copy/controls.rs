@@ -3,10 +3,7 @@ use super::Settings;
 use crate::{cli::Args, progress::Progress};
 use anyhow::{bail, Result};
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc,
-    },
+    sync::{atomic::Ordering::Relaxed, Arc},
     time::Instant,
 };
 
@@ -53,8 +50,6 @@ pub(crate) struct Controls {
     pub s3_request_limit: Option<usize>,
     pub s3_objects: usize,
     pub progress: Arc<Progress>,
-    /// The data, and what belongs to it, are where they should be.
-    pub is_complete: AtomicBool,
     pub parent_progress: Option<Arc<Progress>>,
     limit: Option<Arc<crate::bwlimit::BandwidthLimit>>,
     stats: bool,
@@ -135,7 +130,6 @@ impl Controls {
                     .unwrap_or(usize::MAX),
             ),
             progress,
-            is_complete: AtomicBool::new(false),
             parent_progress: None,
             limit,
             stats: args.stats,

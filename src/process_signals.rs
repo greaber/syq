@@ -14,6 +14,7 @@ static OPERATION_CANCELS: AtomicBool = AtomicBool::new(false);
 static OPERATION_CANCELLED: AtomicBool = AtomicBool::new(false);
 static OPERATION_HUNG_UP: AtomicBool = AtomicBool::new(false);
 static OPERATION_ENDS_ITS_LOGIN: AtomicBool = AtomicBool::new(false);
+static OPERATION_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// This process runs an operation that cancels gracefully on SIGINT and
 /// SIGTERM (`interrupt_and_terminate`), such as a descriptor copy: nothing
@@ -48,28 +49,24 @@ pub(crate) fn operation_was_hung_up() -> bool {
     OPERATION_HUNG_UP.load(Ordering::SeqCst)
 }
 
+/// Such an operation has done all that it should.
+pub(crate) fn mark_operation_complete() {
+    OPERATION_COMPLETE.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn operation_is_complete() -> bool {
+    OPERATION_COMPLETE.load(Ordering::SeqCst)
+}
+
+/// Whether such an operation ends without that. A signal can be the reason
+/// before it is noted here, if it has ended an ssh of the operation, too.
+pub(crate) fn operation_has_failed() -> bool {
+    OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed) && !operation_is_complete()
+}
+
 /// Whether one of them is about to end this process as if it had no listener.
 pub(super) fn operation_is_ending() -> bool {
     OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed) && operation_is_cancelled()
-}
-
-/// Handle a termination signal that this process has received, but none of its
-/// threads yet. On a busy machine, what the signal did to another process of the
-/// group, such as an ssh, can be noticed first.
-pub(crate) fn handle_pending() {
-    // SAFETY: both sets are initialized before they are read.
-    unsafe {
-        let mut signals: libc::sigset_t = std::mem::zeroed();
-        let mut previous = std::mem::zeroed();
-        libc::sigemptyset(&mut signals);
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::sigaddset(&mut signals, signal);
-        }
-        // What is pending is delivered before the call that unblocks it returns.
-        if libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous) == 0 {
-            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
-        }
-    }
 }
 
 struct State {
@@ -378,8 +375,11 @@ mod tests {
                 terminate();
                 assert!(operation_is_cancelled() && !operation_was_hung_up());
                 assert!(!is_terminating());
+                assert!(!operation_has_failed());
                 mark_operation_ends_its_login();
-                assert!(is_terminating());
+                assert!(is_terminating() && operation_has_failed());
+                mark_operation_complete();
+                assert!(is_terminating() && !operation_has_failed());
                 drop((signals, entered));
             }
             _ => panic!("unknown signal test mode"),
