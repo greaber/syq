@@ -57,6 +57,10 @@ const REQUEST: Duration = if cfg!(debug_assertions) {
 /// How often a wait looks for an interrupt, in milliseconds.
 const LOOK: libc::c_int = 20;
 
+/// How long a process may take to receive a connection. Before version 7.2, which
+/// is older than what any supported macOS comes with, ssh does not say that it has.
+const RECEIPT: Duration = Duration::from_secs(5);
+
 /// ssh starts a `ProxyCommand` with this shell instead of the user's. That
 /// one may print something as it starts, which would go to ssh in place of
 /// the socket, may be slow to start, or may run no commands at all.
@@ -299,13 +303,34 @@ impl Offer {
     /// Connect for the process that asks, unless ssh has `ended`.
     fn hand_over(&self, asking: Option<&UnixStream>, ended: &mut dyn FnMut() -> bool) -> bool {
         asking.is_some_and(|asking| {
-            self.route.connect(ended).is_some_and(|connection| {
-                let descriptors = [connection.as_raw_fd()];
-                crate::descriptor_broker::send_message(asking.as_raw_fd(), &[0], &descriptors)
-                    .is_ok()
-            })
+            self.route
+                .connect(ended)
+                .is_some_and(|connection| hand_to(asking.as_raw_fd(), &[0], &connection, ended))
         })
     }
+}
+
+/// Send `connection` to the process at the other end of `socket`, and keep it open
+/// here until that has it, and so closes its end, or ssh has `ended`. While a
+/// connection is on its way and no process has it open, macOS may shut it down when
+/// any program closes a Unix socket.
+fn hand_to(
+    socket: RawFd,
+    payload: &[u8],
+    connection: &impl AsFd,
+    ended: &mut dyn FnMut() -> bool,
+) -> bool {
+    let descriptors = [connection.as_fd().as_raw_fd()];
+    let sent = crate::descriptor_broker::send_message(socket, payload, &descriptors).is_ok();
+    if sent && cfg!(target_os = "macos") {
+        wait_for_receipt(socket, ended);
+    }
+    sent
+}
+
+fn wait_for_receipt(socket: RawFd, ended: &mut dyn FnMut() -> bool) {
+    let deadline = Instant::now() + RECEIPT;
+    while !wait(socket, libc::POLLIN, LOOK) && !ended() && Instant::now() < deadline {}
 }
 
 /// Wait up to `milliseconds` until `descriptor` is ready for `events`.
@@ -618,12 +643,13 @@ pub(crate) fn run(argv: &[OsString]) -> bool {
     let [socket] = argv else {
         return false;
     };
+    // This closes the socket, by which syq sees that the connection is here.
     let connection = UnixStream::connect(socket)
         .and_then(|syq| crate::descriptor_broker::receive_message(&syq, 1));
+    // If ssh ends, that closes its end of the other socket.
+    let mut ended = || false;
     connection.is_ok_and(|(payload, connection)| {
-        connection.len() == 1
-            && crate::descriptor_broker::send_message(1, &payload, &[connection[0].as_raw_fd()])
-                .is_ok()
+        connection.len() == 1 && hand_to(1, &payload, &connection[0], &mut ended)
     })
 }
 
@@ -1046,6 +1072,23 @@ globalknownhostsfile /etc/ssh/ssh_known_hosts
             .collect();
         config.push_str(line);
         config
+    }
+
+    /// A process that is stopped before it receives its connection would hold up
+    /// syq, even while a signal ends that.
+    #[test]
+    fn nobody_waits_for_a_receipt_once_ssh_has_ended() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let mut looks = 0;
+        wait_for_receipt(ours.as_raw_fd(), &mut || {
+            looks += 1;
+            looks == 3
+        });
+        assert_eq!(looks, 3);
+        assert!(started.elapsed() < RECEIPT);
+        drop(theirs);
+        wait_for_receipt(ours.as_raw_fd(), &mut || panic!("it is received"));
     }
 
     #[test]
