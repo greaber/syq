@@ -1882,13 +1882,15 @@ impl Conn for RemoteConn {
         self.deferred.sent += 1;
         // The peer may have to send replies before it reads this request.
         let _sending = self.rx.as_ref().and_then(Replies::sending);
-        // It does not know this connection before the Hello.
-        let news = self.peer.as_ref().and_then(|_| self.given_up.news());
+        // It does not know this connection before the Hello. And a server that
+        // sends a read stream takes neither.
+        let knows = self.peer.is_some() || self.deferred.hello.is_some();
+        let news = knows.then(|| self.given_up.news()).flatten();
         if let Some(news) = news {
             let sent = self.w.write_request(news);
             sent.map_err(|e| self.io_err(e.into()))?;
         }
-        if self.peer.is_some() && self.w.has_to_tell_far() {
+        if knows && self.w.has_to_tell_far() {
             let sent = self.w.write_request(Request::IsFar);
             sent.map_err(|e| self.io_err(e.into()))?;
         }

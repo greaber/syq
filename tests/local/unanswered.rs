@@ -7,6 +7,10 @@ use super::*;
 /// A download over TCP, or UDP first, where the server does this to the first
 /// data connections (`refuse_data_connection_for_test`).
 fn pull(t: &Tmp, udp: bool, hello: &str, more: &[&str]) -> Output {
+    pull_with(t, udp, more, &[("SYQ_TEST_DATA_HELLO", hello)])
+}
+
+fn pull_with(t: &Tmp, udp: bool, more: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .args(["cp", "-vv", "--no-progress", "--rsh"])
@@ -16,7 +20,7 @@ fn pull(t: &Tmp, udp: bool, hello: &str, more: &[&str]) -> Output {
         .args(["--from", "127.0.0.1", "--srcs-in", &t.s("src")])
         .args(["--into", &t.s("dst")])
         .args(more)
-        .env("SYQ_TEST_DATA_HELLO", hello)
+        .envs(env.iter().copied())
         .env("SYQ_TEST_TCP_LOOPBACK_ONLY", "1")
         .env("SYQ_TEST_NO_INTERFACE_ADDRESSES", "1")
         .env("FAKE_REMOTE_HOME", t.path("remote-home"))
@@ -118,5 +122,22 @@ fn a_download_fails_with_the_reason_why_its_connection_was_refused() {
         assert!(!output.status.success(), "{log}");
         assert!(log.contains("no room for it"), "{log}");
         assert!(!log.contains(OVER_SSH) && !log.contains(NO_UDP), "{log}");
+    }
+}
+
+/// A server that sends a long read stream takes only what ends that. All that it
+/// has to know, such as how far away it is, it hears before.
+#[test]
+fn a_long_download_from_a_distant_server_keeps_its_connections() {
+    for udp in [false, true] {
+        let t = Tmp::new();
+        write(&t.path("src/large"), &prng(150 << 20, 7));
+        // Workers share it, and then need less of a stream than they asked for.
+        let more = ["--resource-limits", "workers=4"];
+        let output = pull_with(&t, udp, &more, &[("SYQ_TEST_ROUND_TRIP_MS", "30")]);
+        assert_output_ok(&output);
+        assert_copied(&t);
+        let log = stderr_of(&output);
+        assert!(!log.contains("connection dropped"), "{udp}: {log}");
     }
 }

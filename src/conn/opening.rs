@@ -196,16 +196,19 @@ mod tests {
     /// A connection to a server whose answer nobody has waited for, or the next
     /// one like that.
     fn begun(info: &TcpInfo) -> RemoteConn {
+        begun_by(&RemoteSpec::local_receiver(false), info, false)
+    }
+
+    fn begun_by(spec: &RemoteSpec, info: &TcpInfo, compress: bool) -> RemoteConn {
         let role = ConnectionRole::SourceWorker {
             roots: Vec::new(),
             send_budget: None,
         };
         let wanted = Wanted {
-            compress: false,
+            compress,
             role,
             unanswered: true,
         };
-        let spec = RemoteSpec::local_receiver(false);
         spec.connect_data(info, wanted).unwrap().unwrap()
     }
 
@@ -227,6 +230,36 @@ mod tests {
         // That it ends later is something else.
         assert!(conn.recv().is_err());
         assert!(conn.is_dead() && conn.unopened().is_none());
+    }
+
+    /// A server that sends a read stream hears nothing else before its end.
+    #[test]
+    fn a_distant_server_hears_that_it_is_before_anything_is_asked() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let info = found(listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.read_exact(&mut [0; 4]).unwrap();
+            let mut reader = FrameReader::new(RecordReader::new(socket, None));
+            [(); 4].map(|()| reader.read_msg::<Request>().unwrap())
+        });
+        let mut spec = RemoteSpec::local_receiver(false);
+        spec.local_process = false;
+        spec.link.set_far(true);
+        let mut conn = begun_by(&spec, &info, true);
+        for _ in 0..2 {
+            configure(&mut conn).unwrap();
+        }
+        let heard = server.join().unwrap();
+        assert!(matches!(
+            heard,
+            [
+                Request::Hello { .. },
+                Request::IsFar,
+                Request::ConfigureHashing(_),
+                Request::ConfigureHashing(_)
+            ]
+        ));
     }
 
     /// However the worker finds out, and as often as it asks.
