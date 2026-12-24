@@ -255,8 +255,9 @@ pub trait Conn: Send {
     }
     /// Close without reading what is still on its way.
     fn end_early(&mut self) {}
-    /// Close at once, and refuse all further requests: the peer broke the
-    /// protocol, so that its replies can't be told apart any more.
+    /// Close at once, without waiting for an answer, and refuse all further
+    /// requests. The peer may neither read nor answer any more, or it broke the
+    /// protocol, so that its replies can't be told apart.
     fn abandon(&mut self) {}
     /// Whether sending several requests before receiving their responses can
     /// overlap useful work. LocalConn executes requests synchronously, so
@@ -1379,8 +1380,6 @@ impl RemoteConn {
         })
     }
 
-    /// Give the connection up after a failure, without waiting for an answer. Its
-    /// peer may neither read nor answer any more.
     /// Pass on the replies to a `ReadTree`.
     fn receive_tree(
         &mut self,
