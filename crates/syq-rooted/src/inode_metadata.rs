@@ -1111,15 +1111,11 @@ pub fn inherited_acl(directory: &File) -> Result<Inherited> {
 
 /// Whether new entries of `directory` get something of its access list. On an
 /// NFSv4 mount that is a request to the server.
+#[cfg(target_os = "linux")]
 pub fn passes_on_acl(directory: &File) -> Result<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        let read = |name| platform::get(directory, name);
-        Ok(read(b"system.posix_acl_default")?.is_some()
-            || read(b"system.nfs4_acl")?.is_some_and(|acl| nfs4_acl_passes_on(&acl)))
-    }
-    #[cfg(not(target_os = "linux"))]
-    Ok(inherited_acl(directory)? != Inherited::Nothing)
+    let read = |name| platform::get(directory, name);
+    Ok(read(b"system.posix_acl_default")?.is_some()
+        || read(b"system.nfs4_acl")?.is_some_and(|acl| nfs4_acl_passes_on(&acl)))
 }
 
 /// Whether an NFSv4 access list, as `system.nfs4_acl` holds it, has entries
@@ -1139,7 +1135,7 @@ fn nfs4_acl_passes_on(acl: &[u8]) -> bool {
             if flags? & (FILE_INHERIT | DIRECTORY_INHERIT) != 0 {
                 return Some(true);
             }
-            acl = acl.get(who?.next_multiple_of(4) as usize..)?;
+            acl = acl.get(who?.checked_next_multiple_of(4)? as usize..)?;
         }
         Some(false)
     };

@@ -3336,7 +3336,11 @@ fn replies_tell_how_many_workers_a_directory_can_use() {
                 let results = vec![Ok(Applied::Done); puts.len()];
                 match held {
                     Some(held) => {
-                        let turns = crate::proto::DirectoryTurns { waited, held };
+                        let turns = crate::proto::DirectoryTurns {
+                            waited,
+                            held,
+                            apart: false,
+                        };
                         Response::AppliedInTurns(results, turns)
                     }
                     None => Response::Applied(results),

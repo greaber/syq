@@ -8,9 +8,10 @@
 //! Each sidecar is known by the inode it was created as. A sweep removes a
 //! name only while it still holds that inode as a singly linked regular
 //! file, so it never touches a published file, a file that has replaced the
-//! sidecar at its name, or another run's partial. A stage in a directory of
-//! its own (`small_batch::apart`) is published by a hard link, and its own
-//! name goes even then. Nothing scans directories.
+//! sidecar at its name, or another run's partial. Nothing scans directories.
+//! What a run of small files stages in a directory of its own is not
+//! registered (`small_batch::apart`). The run removes it, and a sweep waits
+//! for that.
 //!
 //! Only a process that serves one copy, and so can sweep, registers its
 //! sidecars. There, each thread registers in a shard of its own, where its
@@ -47,11 +48,6 @@ const ROOT_SLOTS: usize = 8;
 pub(super) enum Sidecar {
     /// A stage a rerun replaces in full: always removed.
     Stage,
-    /// A stage in a directory of its own, which stays registered until its
-    /// name is gone: removed whether or not it was published.
-    Apart,
-    /// Such a directory: removed after what it holds.
-    Directory,
     /// A partial a rerun can reuse: kept when long enough to be worth resuming.
     Partial,
 }
@@ -80,15 +76,6 @@ pub(crate) struct Swept {
     /// Sidecars the sweep could not remove, or did not reach before its
     /// deadline.
     pub(crate) left: usize,
-}
-
-impl std::ops::AddAssign for Swept {
-    fn add_assign(&mut self, other: Self) {
-        self.removed += other.removed;
-        self.kept += other.kept;
-        self.gone += other.gone;
-        self.left += other.left;
-    }
 }
 
 /// Mixes the device and inode numbers that key the registry.
@@ -128,6 +115,8 @@ pub(super) struct Registry {
     entries: [Padded<Mutex<Entries>>; SHARDS],
     /// Sweeps run one at a time; a later one finds what an earlier left.
     sweeping: Mutex<()>,
+    /// How many `Apart` there are.
+    apart: AtomicUsize,
 }
 
 /// This thread's shard.
@@ -207,6 +196,7 @@ impl Registry {
             entries: [const { Padded(Mutex::new(HashMap::with_hasher(BuildHasherDefault::new()))) };
                 SHARDS],
             sweeping: Mutex::new(()),
+            apart: AtomicUsize::new(0),
         }
     }
 
@@ -259,6 +249,20 @@ impl Registry {
         Ok(creation)
     }
 
+    /// Begin a run that stages in a directory of its own, as one of `most` at
+    /// a time. None once a sweep has begun, or where this process does not
+    /// sweep, so that nobody would wait for the run.
+    #[cfg(target_os = "linux")]
+    fn begin_apart(&self, most: usize) -> Option<Apart<'_>> {
+        if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        // Paired with the sweep as in `begin`.
+        let others = self.apart.fetch_add(1, SeqCst);
+        let apart = Apart(self);
+        (others < most && !self.closed.load(SeqCst)).then_some(apart)
+    }
+
     /// A sidecar is usually published by the thread that created it. One
     /// that is not, such as a partial another range worker finishes, is
     /// looked for in the other shards.
@@ -292,8 +296,9 @@ impl Registry {
 
     /// Stop creating sidecars and remove those registered: stages, and
     /// partials too short to resume when `partials` is set. Other partials
-    /// stay registered for a later sweep that includes them. Removal stops
-    /// at `deadline`.
+    /// stay registered for a later sweep that includes them. Runs with a
+    /// directory of their own notice (`stopping`) and remove it. Removal and
+    /// waiting stop at `deadline`.
     pub(super) fn sweep(&self, partials: bool, deadline: Instant) -> Swept {
         let _one = self.sweeping.lock().unwrap_or_else(PoisonError::into_inner);
         self.closed.store(true, SeqCst);
@@ -309,39 +314,21 @@ impl Registry {
         let mut entries = Vec::new();
         for shard in &self.entries {
             let mut registered = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
-            entries.extend(
-                registered.extract_if(|_, entry| partials || entry.kind != Sidecar::Partial),
-            );
+            entries
+                .extend(registered.extract_if(|_, entry| partials || entry.kind == Sidecar::Stage));
         }
-        let is_directory = |(_, entry): &mut ((u64, u64), Entry)| entry.kind == Sidecar::Directory;
-        let directories: Vec<_> = entries.extract_if(.., is_directory).collect();
-        let mut swept = remove_all(&entries, &|entry| self.root_of(entry), deadline);
-        swept += remove_all(&directories, &|entry| self.root_of(entry), deadline);
+        let roots = |entry: &Entry| -> Option<Arc<Root>> {
+            match &entry.root {
+                EntryRoot::Slot(slot) => self.roots[*slot].get().cloned(),
+                EntryRoot::Held(root) => Some(Arc::clone(root)),
+            }
+        };
+        let mut swept = remove_all(&entries, &roots, deadline);
+        while self.apart.load(SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        swept.left += self.apart.load(SeqCst);
         swept
-    }
-
-    fn root_of(&self, entry: &Entry) -> Option<Arc<Root>> {
-        match &entry.root {
-            EntryRoot::Slot(slot) => self.roots[*slot].get().cloned(),
-            EntryRoot::Held(root) => Some(Arc::clone(root)),
-        }
-    }
-
-    /// Remove the directories of stages that could not be removed when the
-    /// last stage in them was, and return those that stay. An NFS client
-    /// leaves a file there that another program had open.
-    fn remove_directories(&self) -> Vec<Vec<u8>> {
-        let mut left = Vec::new();
-        for shard in &self.entries {
-            let mut registered = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let is_directory = |_: &_, entry: &mut Entry| entry.kind == Sidecar::Directory;
-            left.extend(registered.extract_if(is_directory));
-        }
-        left.retain(|(identity, entry)| {
-            let root = self.root_of(entry);
-            root.is_none_or(|root| remove(&root, entry, *identity).is_err())
-        });
-        left.into_iter().map(|(_, entry)| entry.path).collect()
     }
 
     #[cfg(test)]
@@ -402,7 +389,10 @@ fn remove_all(
                 // A thread the system refused: this one removes its part.
                 Err(part) => remove_part(part),
             };
-            swept += part;
+            swept.removed += part.removed;
+            swept.kept += part.kept;
+            swept.gone += part.gone;
+            swept.left += part.left;
         }
         swept
     })
@@ -422,27 +412,42 @@ fn remove(root: &Root, entry: &Entry, (dev, ino): (u64, u64)) -> Result<Removal>
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::Gone),
         Err(error) => return Err(error.into()),
     };
-    let is_kind = match entry.kind {
-        Sidecar::Stage | Sidecar::Partial => is_safe_rooted_partial(current),
-        // It can have been published under another name already.
-        Sidecar::Apart => current.is_file(),
-        Sidecar::Directory => current.is_dir(),
-    };
-    if !is_kind || current.dev != dev || current.ino != ino {
+    if !is_safe_rooted_partial(current) || current.dev != dev || current.ino != ino {
         return Ok(Removal::Gone);
     }
     if entry.kind == Sidecar::Partial && current.len >= RESUMABLE_PARTIAL_MIN {
         return Ok(Removal::Kept);
     }
-    let removed = match entry.kind {
-        Sidecar::Directory => parent.remove_directory(),
-        _ => parent.unlink(),
-    };
-    match removed {
+    match parent.unlink() {
         Ok(()) => Ok(Removal::Removed),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Removal::Gone),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Held by a run that stages in a directory of its own, from before that is
+/// there until it is gone with everything in it.
+#[cfg(target_os = "linux")]
+pub(super) struct Apart<'a>(&'a Registry);
+
+#[cfg(target_os = "linux")]
+impl Drop for Apart<'_> {
+    fn drop(&mut self) {
+        self.0.apart.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Begin a run that stages in a directory of its own; see
+/// `Registry::begin_apart`.
+#[cfg(target_os = "linux")]
+pub(super) fn begin_apart(most: usize) -> Option<Apart<'static>> {
+    SIDECARS.begin_apart(most)
+}
+
+/// Whether a sweep has begun, so that this receiver is to stop.
+#[cfg(target_os = "linux")]
+pub(super) fn stopping() -> bool {
+    SIDECARS.closed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Begin creating a sidecar; see `Registry::begin`.
@@ -461,8 +466,8 @@ pub(crate) fn forget(identity: (u64, u64)) {
 /// register its sidecars knows only the length.
 pub(super) fn discard_unpublished(identity: (u64, u64), len: u64) -> bool {
     match SIDECARS.kind(identity) {
+        Some(Sidecar::Stage) => true,
         Some(Sidecar::Partial) | None => len < RESUMABLE_PARTIAL_MIN,
-        Some(_) => true,
     }
 }
 
@@ -470,18 +475,6 @@ pub(super) fn discard_unpublished(identity: (u64, u64), len: u64) -> bool {
 /// removes them when interrupted or when the copy's connection ends.
 pub(crate) fn track() {
     SIDECARS.enable()
-}
-
-/// Whether this process registers its sidecars and so removes them when it
-/// is interrupted.
-pub(super) fn tracked() -> bool {
-    SIDECARS.enabled.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// At the end of a copy that was not interrupted, remove what is left of the
-/// directories that stages had for themselves (`Registry::remove_directories`).
-pub(crate) fn remove_directories() -> Vec<Vec<u8>> {
-    SIDECARS.remove_directories()
 }
 
 /// Remove the sidecars this process created and has not published; see
@@ -552,55 +545,6 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, [OsString::from(".d.syq-tmp.long")]);
-    }
-
-    /// Register the directory `name` and its stage `a`, as a run that stages
-    /// apart does.
-    fn create_apart(registry: &Registry, root: &Arc<Root>, name: &str) {
-        let creation = registry.begin().unwrap();
-        let relative = RelativePath::new(name.as_bytes()).unwrap();
-        root.create_directory(&relative, 0o700).unwrap();
-        let created = root.metadata(&relative).unwrap();
-        let identity = (created.dev, created.ino);
-        creation.register(root, &relative, identity, Sidecar::Directory);
-        create(registry, root, &format!("{name}/a"), 5, Sidecar::Apart);
-    }
-
-    #[test]
-    fn a_sweep_removes_stages_in_a_directory_of_their_own_even_when_published() {
-        for partials in [true, false] {
-            let (directory, root) = root();
-            let registry = tracking();
-            let path = |name: &str| directory.path().join(name);
-            for name in ["unpublished", "published", "foreign"] {
-                create_apart(&registry, &root, name);
-            }
-            fs::hard_link(path("published/a"), path("target")).unwrap();
-            fs::write(path("foreign/b"), b"not ours").unwrap();
-            let swept = registry.sweep(partials, far());
-            assert_eq!((swept.removed, swept.left), (5, 1), "{swept:?}");
-            assert!(!path("unpublished").exists() && !path("published").exists());
-            assert_eq!(fs::read(path("target")).unwrap(), [0; 5]);
-            // A directory with something else in it stays.
-            assert_eq!(fs::read_dir(path("foreign")).unwrap().count(), 1);
-        }
-    }
-
-    #[test]
-    fn directories_that_were_not_empty_are_tried_again_when_the_copy_ends() {
-        let (directory, root) = root();
-        let registry = tracking();
-        for name in ["emptied", "foreign"] {
-            create_apart(&registry, &root, name);
-        }
-        create(&registry, &root, "stage", 5, Sidecar::Stage);
-        fs::remove_file(directory.path().join("emptied/a")).unwrap();
-        assert_eq!(registry.remove_directories(), [b"foreign".to_vec()]);
-        assert!(!directory.path().join("emptied").exists());
-        // Everything else is as it was.
-        assert!(directory.path().join("foreign/a").exists());
-        assert!(directory.path().join("stage").exists());
-        assert!(registry.remove_directories().is_empty());
     }
 
     #[test]
@@ -726,6 +670,32 @@ mod tests {
             assert_eq!(sweep.join().unwrap().removed, 1);
         });
         assert!(!directory.path().join(".late.syq-tmp.x").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sweep_waits_for_runs_with_a_directory_of_their_own() {
+        let registry = tracking();
+        let (first, second) = (registry.begin_apart(2), registry.begin_apart(2));
+        assert!(first.is_some() && registry.begin_apart(2).is_none());
+        drop(second);
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| registry.sweep(true, far()));
+            while !registry.closed.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!sweep.is_finished(), "sweep did not wait for the run");
+            drop(first);
+            assert_eq!(sweep.join().unwrap(), Swept::default());
+        });
+        // None begins afterwards, and one that takes too long is left.
+        assert!(registry.begin_apart(2).is_none());
+        let registry = tracking();
+        let _run = registry.begin_apart(1).unwrap();
+        assert_eq!(registry.sweep(true, Instant::now()).left, 1);
+        // Nobody would wait for one in a process that does not sweep.
+        assert!(Registry::new().begin_apart(1).is_none());
     }
 
     #[test]

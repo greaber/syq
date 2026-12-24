@@ -5117,53 +5117,24 @@ impl Read for ReadAt<'_> {
 /// an NFS client only renames an open file's removed name. Dropped, it
 /// removes the name anyway, ignoring a failure.
 #[must_use = "remove the staged name once the file is closed"]
-pub(super) struct PublishedStage {
-    link: Option<(Arc<Root>, crate::rooted::StagedLink)>,
-    /// The file stays registered until its staged name is gone
-    /// (`Sidecar::Apart`).
-    registered: Option<(u64, u64)>,
-}
+pub(super) struct PublishedStage(Option<(Arc<Root>, crate::rooted::StagedLink)>);
 
 impl PublishedStage {
-    /// Of a stage in a directory of its own.
-    pub(super) fn linked_apart(
-        root: &Arc<Root>,
-        link: crate::rooted::StagedLink,
-        identity: (u64, u64),
-    ) -> Self {
-        Self {
-            link: Some((root.clone(), link)),
-            registered: Some(identity),
-        }
-    }
-
-    pub(super) fn is_linked(&self) -> bool {
-        self.link.is_some()
-    }
-
     /// Remove the staged name, if one is left, once the caller has closed
     /// the file.
     pub(super) fn remove(mut self) -> Result<()> {
-        self.remove_link()
-    }
-
-    fn remove_link(&mut self) -> Result<()> {
-        let Some((root, link)) = self.link.take() else {
-            return Ok(());
-        };
-        let Some(identity) = self.registered else {
-            return root.remove_staged_link(link);
-        };
-        let _alone = root.turn_alone();
-        root.remove_staged_link(link)?;
-        sidecars::forget(identity);
-        Ok(())
+        match self.0.take() {
+            Some((root, link)) => root.remove_staged_link(link),
+            None => Ok(()),
+        }
     }
 }
 
 impl Drop for PublishedStage {
     fn drop(&mut self) {
-        let _ = self.remove_link();
+        if let Some((root, link)) = self.0.take() {
+            let _ = root.remove_staged_link(link);
+        }
     }
 }
 
@@ -5181,10 +5152,6 @@ impl Drop for PublishedStage {
 /// already found it there, and a name another program changes in that
 /// moment is replaced. A patch's own condition (`MatchesFingerprint`),
 /// which the receiver set when it compared the file, is checked.
-///
-/// A stage in another directory (`small_batch::apart`) is linked to a new
-/// name whatever the condition, as a rename between directories holds a
-/// lock of the whole filesystem. That is only made where the link fails.
 pub(super) fn publish_partial_rooted(
     root: &Arc<Root>,
     source: &RelativePath,
@@ -5201,13 +5168,7 @@ pub(super) fn publish_partial_rooted(
     let staged_dev = metadata.dev();
     let staged_ino = metadata.ino();
     let staged_identity = (staged_dev, staged_ino);
-    let apart = source.leaf()?.0 != target.leaf()?.0;
-    let link = || root.publish_new_staged(source, target, staged_identity, Some(staged));
     let published = match condition {
-        TargetCondition::Any if apart => link().or_else(|_| {
-            root.rename_regular_in(source, target, staged_identity, None)
-                .map(|()| None)
-        }),
         TargetCondition::Any | TargetCondition::Matches { .. } => root
             .rename_regular_in(source, target, staged_identity, siblings)
             .map(|()| None),
@@ -5216,14 +5177,14 @@ pub(super) fn publish_partial_rooted(
         // link where the filesystem has no no-replace rename
         // (`FsOps::unchecked_keep`).
         TargetCondition::Absent
-            if unchecked_keep
-                && !apart
-                && !root.renames_without_replacing_on(metadata.dev(), staged) =>
+            if unchecked_keep && !root.renames_without_replacing_on(metadata.dev(), staged) =>
         {
             root.rename_regular_in(source, target, staged_identity, siblings)
                 .map(|()| None)
         }
-        TargetCondition::Absent => link(),
+        TargetCondition::Absent => {
+            root.publish_new_staged(source, target, staged_identity, Some(staged))
+        }
         TargetCondition::MatchesFingerprint {
             dev,
             ino,
@@ -5259,17 +5220,11 @@ pub(super) fn publish_partial_rooted(
             return Err(error);
         }
     };
-    let registered = (apart && published.is_some()).then_some(staged_identity);
-    if registered.is_none() {
-        sidecars::forget(staged_identity);
-    }
+    sidecars::forget(staged_identity);
     if let Some(owned) = owned {
         owned.record(&metadata);
     }
-    Ok(PublishedStage {
-        link: published.map(|link| (root.clone(), link)),
-        registered,
-    })
+    Ok(PublishedStage(published.map(|link| (root.clone(), link))))
 }
 
 /// Open an existing leaf without following a last-component symlink. Parent

@@ -1294,6 +1294,9 @@ impl Worker {
             let took = completed.saturating_duration_since(self.answered);
             self.answered = completed;
             if let Some(turns) = turns {
+                if turns.apart {
+                    self.sched.note_staged_apart();
+                }
                 let busy = took.saturating_sub(turns.waited);
                 self.sched
                     .note_directory_turns(sent.len(), busy, turns.held);

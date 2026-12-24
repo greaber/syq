@@ -242,12 +242,6 @@ impl SweepOnLoss {
     /// answering, ends the process rather than leaving it running.
     fn run(&self) {
         if self.ended.load(std::sync::atomic::Ordering::Acquire) {
-            for left in crate::fsops::remove_stage_directories() {
-                crate::output::diagnostic!(
-                    "syq: could not remove the temporary directory {} in the destination; remove it with syq clean-partials",
-                    String::from_utf8_lossy(&left)
-                );
-            }
             return;
         }
         crate::process::termination::bounded(|deadline| {

@@ -15,8 +15,6 @@ use super::RootIdentity;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-#[cfg(any(target_os = "linux", test))]
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 // Linux changes a directory's entries under one lock, so only one
@@ -65,9 +63,6 @@ struct State {
 pub struct Gate {
     state: Mutex<State>,
     available: Condvar,
-    /// The runs of changes under way (`Visit`), in a turn or between two.
-    #[cfg(any(target_os = "linux", test))]
-    visits: AtomicUsize,
 }
 
 impl Gate {
@@ -79,8 +74,6 @@ impl Gate {
                 limit,
             }),
             available: Condvar::new(),
-            #[cfg(any(target_os = "linux", test))]
-            visits: AtomicUsize::new(0),
         }
     }
 
@@ -155,10 +148,7 @@ impl<K: Eq + std::hash::Hash> Registry<K> {
     /// How many may enter one gate, by how many are in use.
     #[cfg(any(target_os = "linux", test))]
     fn limit(&self) -> usize {
-        let mut in_use = (self.gates.values()).filter(|gate| {
-            let gate = gate.upgrade();
-            gate.is_some_and(|gate| Arc::strong_count(&gate) - 1 > gate.visits.load(Relaxed))
-        });
+        let mut in_use = (self.gates.values()).filter(|gate| gate.strong_count() != 0);
         if in_use.nth(FEW_DIRECTORIES).is_some() {
             1
         } else {
@@ -231,12 +221,6 @@ pub(super) fn turn(root: RootIdentity, parents: &[u8], network: bool) -> Turn {
     enter(acquire_on(root, parents, network))
 }
 
-/// A turn that waits for nothing, and in which this thread does not either.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn turn_alone() -> Turn {
-    enter(Permit(None))
-}
-
 fn enter(permit: Permit) -> Turn {
     TURNS.with(|turns| turns.set(turns.get() + 1));
     Turn {
@@ -251,50 +235,16 @@ pub(super) fn acquire(root: RootIdentity, parents: &[u8]) -> Permit {
 }
 
 #[cfg(any(target_os = "linux", test))]
-static DIRECTORIES: OnceLock<Mutex<Registry<Directory>>> = OnceLock::new();
-
-/// A run of changes to a directory, from before the first until after the
-/// last of them. It takes no turn.
-#[cfg(any(target_os = "linux", test))]
-pub(super) struct Visit(Arc<Gate>);
-
-#[cfg(any(target_os = "linux", test))]
-impl Visit {
-    /// How many other runs are under way.
-    pub(super) fn others(&self) -> usize {
-        self.0.visits.load(Relaxed) - 1
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl Drop for Visit {
-    fn drop(&mut self) {
-        self.0.visits.fetch_sub(1, Relaxed);
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn visit(root: RootIdentity, parents: &[u8]) -> Visit {
-    let key = Directory {
-        root,
-        parents: parents.to_vec(),
-    };
-    let registry = DIRECTORIES.get_or_init(|| Mutex::new(Registry::new()));
-    let gate = registry.lock().unwrap().gate(key);
-    gate.visits.fetch_add(1, Relaxed);
-    Visit(gate)
-}
-
-#[cfg(any(target_os = "linux", test))]
 fn acquire_on(root: RootIdentity, parents: &[u8], network: bool) -> Permit {
     if TURNS.with(Cell::get) != 0 {
         return Permit(None);
     }
+    static REGISTRY: OnceLock<Mutex<Registry<Directory>>> = OnceLock::new();
     let key = Directory {
         root,
         parents: parents.to_vec(),
     };
-    let registry = DIRECTORIES.get_or_init(|| Mutex::new(Registry::new()));
+    let registry = REGISTRY.get_or_init(|| Mutex::new(Registry::new()));
     let mut registry = registry.lock().unwrap();
     let gate = registry.gate(key);
     let limit = network.then(|| registry.limit());
@@ -444,40 +394,6 @@ mod tests {
                 drop(held.pop());
             });
         }
-    }
-
-    #[test]
-    fn visits_count_each_other_and_take_no_turns() {
-        let root = RootIdentity { dev: 6, ino: 6 };
-        let first = visit(root, b"visited");
-        assert_eq!(first.others(), 0);
-        let (second, _elsewhere) = (visit(root, b"visited"), visit(root, b"elsewhere"));
-        assert_eq!((first.others(), second.others()), (1, 1));
-        // All turns are free, and a turn is no visit.
-        let turns: Vec<_> = (0..MUTATORS).map(|_| acquire(root, b"visited")).collect();
-        assert!(turns.iter().all(|turn| turn.0.is_some()));
-        assert_eq!(first.others(), 1);
-        drop(second);
-        assert_eq!(first.others(), 0);
-        // Nor does a visit alone count as changing a directory.
-        let mut registry = Registry::new();
-        let gates =
-            (0..=FEW_DIRECTORIES as u64).map(|directory| registry.gate(key(directory, b"")));
-        let mut visited: Vec<_> = gates.collect();
-        for gate in &visited {
-            gate.visits.fetch_add(1, Relaxed);
-        }
-        assert_eq!(registry.limit(), MUTATORS);
-        let _turns: Vec<_> = visited.iter_mut().map(|gate| gate.acquire()).collect();
-        assert_eq!(registry.limit(), 1);
-    }
-
-    #[test]
-    fn a_turn_alone_waits_for_nobody() {
-        let root = RootIdentity { dev: 5, ino: 5 };
-        let _held: Vec<_> = (0..MUTATORS).map(|_| acquire(root, b"busy")).collect();
-        let _alone = turn_alone();
-        assert!(acquire(root, b"busy").0.is_none());
     }
 
     #[test]

@@ -3,8 +3,6 @@
 //! kernel for each directory, so a batch takes the directory once for each
 //! burst of changes instead of competing for it once per file. File data and
 //! inode metadata are written between the two bursts, outside any turn.
-//! On a network filesystem, new files are staged in a directory of their own
-//! where others are changing theirs (`apart`).
 //! On Linux FAT and exFAT, small puts instead finish one file before
 //! staging the next to limit temporary directory entries.
 use super::*;
@@ -12,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 mod apart;
 mod stream;
 pub(super) use stream::PatchStream;
@@ -128,8 +127,6 @@ pub(super) struct SmallStage {
     file: File,
     /// Made as a clone of the file its patch replaces, as macOS clones.
     cloned: bool,
-    /// In a directory of its run's own rather than beside `target`.
-    apart: bool,
     /// Read right after the sidecar was opened, when an NFS client answers
     /// from the create's reply; it decides the metadata step and gives the
     /// published identity, which a rename does not change.
@@ -237,9 +234,6 @@ impl TurnClock {
         }
     }
 }
-
-/// A put's index, its published file, and what is left of its staged name.
-type Published = (usize, SmallStage, PublishedStage);
 
 /// Keep each connection's network writes independent of other workers.
 fn map_writes<T: Send, R: Send>(
@@ -2154,6 +2148,17 @@ impl FsOps {
             return;
         };
         let (root, directory) = (first.root.clone(), first.relative.clone());
+        #[cfg(target_os = "linux")]
+        let under_way = apart::Run::begin(&root, &directory);
+        #[cfg(target_os = "linux")]
+        let run = if built || !sources.is_empty() {
+            run
+        } else {
+            self.put_run_apart(puts, run, &under_way, results)
+        };
+        if run.is_empty() {
+            return;
+        }
         // Keep the gate across the run, but take separate turns for creation
         // and publication so that file writes never occupy a slot.
         #[cfg(target_os = "macos")]
@@ -2162,42 +2167,23 @@ impl FsOps {
         let turn = || gate.as_ref().map(crate::rooted::directory_gate::apfs_turn);
         #[cfg(not(target_os = "macos"))]
         let turn = || root.mutation_turn(&directory).ok();
-        #[cfg(target_os = "macos")]
-        let turn_alone = || None;
-        #[cfg(not(target_os = "macos"))]
-        let turn_alone = || Some(root.turn_alone());
         let source = |index: usize| sources.get(index).and_then(Option::as_ref);
         // A coordinator on this machine spreads its workers over the
         // directories of a network filesystem by what this tells.
         let told = !built && !self.restricted_destination() && root.on_network_file_system();
         let mut clock = TurnClock(told.then(|| (Instant::now(), Default::default())));
-        let may_move =
-            !built && sources.is_empty() && self.may_stage_apart(root.as_ref(), puts, &run);
-        let mut site = apart::Site::new(root.as_ref(), &directory, may_move);
         let mut stages = Vec::with_capacity(run.len());
         let mut retry = Vec::new();
         {
             // A turn only schedules. If it cannot be taken, the operations
             // themselves report what is wrong with the path.
-            let mut held = None;
+            let _turn = turn();
+            clock.lap(|turns| &mut turns.waited);
             let reuse_clone_staging = run.len() > 1;
             #[cfg(target_os = "macos")]
             let first_index = run[0].0;
             let mut remaining = run.into_iter();
             while let Some((index, target)) = remaining.next() {
-                if site.choose(&target, remaining.len() + 1) {
-                    if held.take().is_some() && site.is_apart() {
-                        clock.lap(|turns| &mut turns.held);
-                    }
-                    clock.skip();
-                    held = if site.is_apart() {
-                        turn_alone()
-                    } else {
-                        turn()
-                    };
-                    clock.lap(|turns| &mut turns.waited);
-                    site.begin();
-                }
                 #[cfg(debug_assertions)]
                 let refuse = std::env::var("SYQ_TEST_STAGING_LIMIT")
                     .ok()
@@ -2209,17 +2195,14 @@ impl FsOps {
                     Err(std::io::Error::from_raw_os_error(libc::EMFILE).into())
                 } else {
                     let mode = staged_file_mode(&puts[index].meta, puts[index].flags);
-                    match site.count() {
-                        Some(own) => self.create_stage_apart(&puts[index], own, target, mode),
-                        None => self.create_stage(
-                            &puts[index],
-                            source(index),
-                            target,
-                            mode,
-                            false,
-                            reuse_clone_staging,
-                        ),
-                    }
+                    self.create_stage(
+                        &puts[index],
+                        source(index),
+                        target,
+                        mode,
+                        false,
+                        reuse_clone_staging,
+                    )
                     .map(|mut stage| {
                         stage.replaced = replaced(index);
                         stage
@@ -2227,8 +2210,6 @@ impl FsOps {
                 };
                 match created {
                     Ok(stage) => stages.push((index, stage)),
-                    // Whatever is wrong there, it is tried beside its name.
-                    Err(_) if site.is_apart() => retry.push(index),
                     Err(error)
                         if retry_stage_open(&error, || {
                             if let Some((_, stage)) = stages.first() {
@@ -2269,9 +2250,6 @@ impl FsOps {
                 }
             }
         }
-        if site.is_apart() {
-            clock.skip();
-        }
         clock.lap(|turns| &mut turns.held);
         // Writing data and metadata needs no directory turn. On a network
         // filesystem each step waits a round trip, so the files of a run
@@ -2282,15 +2260,7 @@ impl FsOps {
         let network = stages.first().is_some_and(|(_, stage)| {
             stages.len() > 1 && on_network_file_system(&stage.file, stage.created.dev())
         });
-        let pool = network
-            .then(|| {
-                self.small_writers
-                    .get_or_init(|| {
-                        crate::resources::optional_pool("syq-small-write", PARALLEL_WRITES)
-                    })
-                    .as_ref()
-            })
-            .flatten();
+        let pool = network.then(|| self.small_writer_pool()).flatten();
         let written: Vec<Result<()>> = if network {
             let writing = self
                 .operation
@@ -2311,27 +2281,18 @@ impl FsOps {
                 .collect()
         };
         let mut written = written.into_iter();
-        stages.retain(|(index, stage)| {
-            let written = written.next().expect("one result per stage");
-            if let Err(error) = &written {
-                results[*index] = Err(wire_error(error));
-                if site.has_own_directory() {
-                    // The directory it can be in is to go.
-                    stream::discard_stage(stage);
+        stages.retain(
+            |(index, _)| match written.next().expect("one result per stage") {
+                Ok(()) => true,
+                Err(error) => {
+                    results[*index] = Err(wire_error(&error));
+                    false
                 }
-            }
-            written.is_ok()
-        });
-        // Closing a file is a round trip on NFS too, so on a network
-        // filesystem the files are finished and closed on threads as well.
-        let finish = |(index, stage, staged): Published| {
-            let put = &puts[index];
-            let result = stage.finish(&put.meta, put.flags, staged);
-            (index, result.map_err(|error| wire_error(&error)))
-        };
-        let mut links_refused = false;
+            },
+        );
+        let mut published = Vec::with_capacity(stages.len());
         clock.skip();
-        let publish = |published: &mut dyn FnMut(Published)| {
+        {
             // Replacing files contends across the whole filesystem on some
             // filesystems, so a burst that replaces any waits for admission
             // there first. New names need none.
@@ -2342,79 +2303,46 @@ impl FsOps {
             let _turn = turn();
             clock.lap(|turns| &mut turns.waited);
             // Reopen from the root at the start of publication. Only ordinary
-            // renames and links from the run's own directory borrow this
-            // handle. Leave its descriptor available if any publication in
-            // the run needs to open its own parent.
-            let siblings = if site.has_own_directory()
-                || stages.len() > 1
-                    && !self.restricted_destination()
-                    && directory.leaf().is_ok_and(|(parent, _)| !parent.is_empty())
-                    && stages.iter().all(|(i, _)| {
-                        matches!(
-                            puts[*i].condition,
-                            TargetCondition::Any | TargetCondition::Matches { .. }
-                        )
-                    }) {
+            // renames borrow this handle. Leave its descriptor available if
+            // any publication in the run needs to open its own parent.
+            let siblings = if stages.len() > 1
+                && !self.restricted_destination()
+                && directory.leaf().is_ok_and(|(parent, _)| !parent.is_empty())
+                && stages.iter().all(|(i, _)| {
+                    matches!(
+                        puts[*i].condition,
+                        TargetCondition::Any | TargetCondition::Matches { .. }
+                    )
+                }) {
                 root.sibling_directory(&directory).ok()
             } else {
                 None
             };
             for (index, stage) in stages {
-                let apart = stage.apart;
-                let linked = siblings
-                    .as_ref()
-                    .filter(|_| apart)
-                    .and_then(|siblings| self.link_stage(&stage, siblings));
-                let outcome = match linked {
-                    Some(linked) => Ok(linked),
-                    None => stage.publish(
-                        puts[index].condition,
-                        self.publication_permissions(),
-                        siblings.as_ref(),
-                    ),
-                };
-                match outcome {
-                    Ok(staged) => {
-                        // Or its name was taken in the meantime, which is rare.
-                        links_refused |= apart && !staged.is_linked();
-                        published((index, stage, staged));
-                    }
+                match stage.publish(
+                    puts[index].condition,
+                    self.publication_permissions(),
+                    siblings.as_ref(),
+                ) {
+                    Ok(staged) => published.push((index, stage, staged)),
                     Err(error) => results[index] = Err(wire_error(&error)),
                 }
             }
-            clock.lap(|turns| &mut turns.held);
+        }
+        clock.lap(|turns| &mut turns.held);
+        // Closing a file is a round trip on NFS too, so on a network
+        // filesystem the files are finished and closed on threads as well.
+        let finish = |(index, stage, staged): (usize, SmallStage, PublishedStage)| {
+            let result = self
+                .finish_small_stage(&puts[index], stage, staged)
+                .map_err(|error| wire_error(&error));
+            (index, result)
         };
-        let finished = match pool.filter(|_| site.has_own_directory()) {
-            // Remove the names in the run's own directory while it still
-            // links others: nobody waits for that directory.
-            Some(pool) => {
-                let finished = Mutex::new(Vec::with_capacity(puts.len()));
-                let finish = |published| {
-                    let result = finish(published);
-                    finished.lock().unwrap().push(result);
-                };
-                pool.in_place_scope(|scope| {
-                    let finish = &finish;
-                    publish(&mut |published| scope.spawn(move |_| finish(published)));
-                });
-                finished.into_inner().unwrap()
-            }
-            None => {
-                let mut published = Vec::new();
-                publish(&mut |file| published.push(file));
-                map_writes(pool, published, finish)
-            }
-        };
+        let finished = map_writes(pool, published, finish);
         for (index, result) in finished {
             results[index] = result;
         }
-        if let Some((_, turns)) = clock.0 {
-            let all = self.directory_turns.get_or_insert_default();
-            all.waited += turns.waited;
-            all.held += turns.held;
-        }
-        self.links_refused |= links_refused;
-        drop(site);
+        self.note_turns(clock);
         drop(burst);
         if !retry.is_empty() {
             // Other workers must publish and close their existing bursts too.
@@ -2430,6 +2358,24 @@ impl FsOps {
                     replaced(index),
                 )
                 .map_err(|error| wire_error(&error));
+        }
+    }
+
+    /// The threads that the files of a run are written on, on a network
+    /// filesystem.
+    fn small_writer_pool(&self) -> Option<&rayon::ThreadPool> {
+        self.small_writers
+            .get_or_init(|| crate::resources::optional_pool("syq-small-write", PARALLEL_WRITES))
+            .as_ref()
+    }
+
+    /// Add what `clock` shows to the turns of the batch.
+    fn note_turns(&mut self, clock: TurnClock) {
+        if let Some((_, turns)) = clock.0 {
+            let all = self.directory_turns.get_or_insert_default();
+            all.waited += turns.waited;
+            all.held += turns.held;
+            all.apart |= turns.apart;
         }
     }
 
@@ -2503,7 +2449,6 @@ impl FsOps {
                     label,
                     file,
                     cloned: true,
-                    apart: false,
                     created,
                     replaced: None,
                 };
@@ -2543,7 +2488,6 @@ impl FsOps {
             label: stage.label,
             file: stage.file,
             cloned: false,
-            apart: false,
             created,
             replaced: None,
         })
@@ -2631,7 +2575,8 @@ impl FsOps {
         // A new name published by a hard link has its permission check
         // done here, on the writing thread, rather than under the
         // directory's lock as it links (`Root::prepare_link_from`).
-        if (stage.apart || put.condition == TargetCondition::Absent && !self.unchecked_keep)
+        if put.condition == TargetCondition::Absent
+            && !self.unchecked_keep
             && stage
                 .target
                 .root

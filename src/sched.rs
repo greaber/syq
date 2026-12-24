@@ -985,6 +985,8 @@ struct Spread {
     /// The files that a worker takes at a time, where it can by itself keep
     /// a directory busy for most of the time.
     batch: Option<usize>,
+    /// The receiver has staged files in a directory of their request's own.
+    apart: bool,
 }
 
 /// A worker that copies a batch of files of a directory.
@@ -1001,7 +1003,8 @@ impl Spread {
     /// A batch of small files holds its directory for about this long, so
     /// that other workers soon get their turn there.
     const BATCH: Duration = Duration::from_millis(16);
-    /// The workers for one directory as long as nothing is known.
+    /// The workers for one directory while nothing is known but that the
+    /// source is read in no time.
     const AT_FIRST: usize = 8;
 
     fn workers_in(&self, directory: usize) -> usize {
@@ -1021,8 +1024,9 @@ impl Spread {
     /// While a worker reads, writes and closes files, others can hold its
     /// directory. While directories still come, leave the workers that
     /// overlap only a little for those. Afterwards they have nothing better to
-    /// do: let in several at first, and more than would do if all took turns
-    /// perfectly once that number is known.
+    /// do: let in several at first, or any number if they may wait for the
+    /// source, and more than would do if all took turns perfectly once that
+    /// number is known.
     fn count(&mut self) {
         let (busy, held) = (self.busy.as_secs_f64(), self.held.as_secs_f64());
         // Holding a directory is part of the time, but clocks can say less.
@@ -1034,12 +1038,20 @@ impl Spread {
         self.most = if self.planning {
             needed as usize
         } else if self.files == 0.0 {
-            Self::AT_FIRST
+            if self.held.is_zero() {
+                usize::MAX
+            } else {
+                Self::AT_FIRST
+            }
         } else {
             (3.0 * needed).ceil() as usize
         };
         let batch = Self::BATCH.as_secs_f64() * self.files / held;
-        self.batch = (needed < 1.5).then_some((batch as usize).clamp(8, 64));
+        // It pays to create a directory for more files. Workers then hold
+        // the one that the files are for only for a part of their time, but
+        // more files would still keep others waiting longer.
+        let least = if self.apart { 16 } else { 8 };
+        self.batch = (needed < 1.5 || self.apart).then_some((batch as usize).clamp(least, 64));
     }
 }
 
@@ -1575,6 +1587,7 @@ impl Sched {
             planning: true,
             most: 0,
             batch: None,
+            apart: false,
         };
         spread.count();
         let mut inner = self.inner.lock().unwrap();
@@ -1599,26 +1612,14 @@ impl Sched {
     /// files, so that others soon get their turn. If there is room for only
     /// one, together with the directory's last few files, which would
     /// otherwise need a batch of their own.
-    ///
-    /// Of a directory with many files left, workers take more at a time,
-    /// as they may stage those apart (`fsops::small_batch`), which takes a
-    /// directory for each request. The first ones begin with few, so that the
-    /// directory gets its first files soon.
     pub fn directory_batch(&self, first: usize, active: usize) -> Option<usize> {
-        if !self.spreads_over_directories() || active <= 1 {
+        if !self.spreads_over_directories() {
             return None;
         }
         let mut g = self.inner.lock().unwrap();
-        let directory = g.files.group_of[first];
-        let left = 1 + g.files.groups[directory].len();
+        let left = 1 + g.files.groups[g.files.group_of[first]].len();
         let spread = g.files.spread.as_mut()?;
-        let mut batch = spread.batch;
-        if !spread.planning && self.fills_requests() {
-            let others = spread.workers_in(directory).saturating_sub(1);
-            let share = (left / 8).min(8 << others.min(3));
-            batch = batch.max((share > 8).then_some(share));
-        }
-        let batch = batch?;
+        let batch = spread.batch.filter(|_| active > 1)?;
         if let Some(inside) = spread.inside.get_mut(&first) {
             inside.small = true;
         }
@@ -1654,6 +1655,12 @@ impl Sched {
     /// line, and held their directory for part of that.
     pub fn note_directory_turns(&self, files: usize, busy: Duration, held: Duration) {
         self.change_spread(|spread| spread.note(files, busy, held));
+    }
+
+    /// The receiver can stage new files in a directory of their request's
+    /// own (`fsops::small_batch`).
+    pub fn note_staged_apart(&self) {
+        self.change_spread(|spread| spread.apart = true);
     }
 
     fn change_spread(&self, change: impl FnOnce(&mut Spread)) {

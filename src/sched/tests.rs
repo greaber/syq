@@ -4001,31 +4001,37 @@ fn a_batch_leaves_most_files_of_a_large_directory_to_others() {
 }
 
 #[test]
-fn workers_that_share_a_large_directory_take_more_files_at_a_time() {
-    // By how many files it has, and how many workers are there already.
-    for (files, sizes) in [
-        (2000, &[8, 16, 32, 64, 64][..]),
-        (300, &[8, 16, 32, 30, 26]),
-        (60, &[8, 8, 8, 8, 8]),
-    ] {
-        let sched = spread_over(&[("a", files)], true);
-        sched.scan_done();
-        for (others, &size) in sizes.iter().enumerate() {
-            let Some(Item::File(first)) = sched.try_next() else {
-                panic!("expected a file")
-            };
-            let batch = sched.directory_batch(first, 32).unwrap();
-            assert_eq!(batch, size, "{files} files, {others} others");
-            sched.take_small_near(first, 4096, batch - 1, 1 << 20);
-        }
-    }
-    // A slow source is what they wait for, not the directory.
-    let sched = spread_over(&[("a", 2000)], false);
+fn any_number_of_workers_may_wait_for_a_slow_source() {
+    let sched = spread_over(&[("a", 30), ("b", 20)], false);
     sched.scan_done();
-    let Some(Item::File(first)) = sched.try_next() else {
-        panic!("expected a file")
+    let entered: Vec<_> = std::iter::from_fn(|| enter(&sched)).collect();
+    assert_eq!(entered.len(), 50);
+}
+
+#[test]
+fn requests_are_larger_where_the_receiver_stages_apart() {
+    // With so many microseconds for each change, and requests that take so
+    // many times as long as they hold the directory.
+    let batch = |apart: bool, change: u64, busy: u32| {
+        let sched = spread_over(&[("a", 500)], true);
+        if apart {
+            sched.note_staged_apart();
+        }
+        let held = Duration::from_micros(8 * change);
+        sched.note_directory_turns(8, held * busy, held);
+        sched.scan_done();
+        let Some(Item::File(first)) = sched.try_next() else {
+            panic!("expected a file")
+        };
+        sched.directory_batch(first, 8)
     };
-    assert_eq!(sched.directory_batch(first, 32), None);
+    assert_eq!(batch(false, 40_000, 1), Some(8));
+    assert_eq!(batch(true, 40_000, 1), Some(16));
+    assert_eq!(batch(false, 40_000, 3), None);
+    assert_eq!(batch(true, 40_000, 3), Some(16));
+    // Where changes take little time, they are large anyway.
+    assert_eq!(batch(false, 100, 1), Some(64));
+    assert_eq!(batch(true, 100, 1), Some(64));
 }
 
 #[test]
