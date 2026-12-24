@@ -35,10 +35,10 @@ Some networks limit UDP to a low speed. When something seems to hold a copy back
 one or two of its connections try TCP. If that is faster, the whole copy changes
 to TCP and says so. If TCP soon falls behind, as it can where packets are lost,
 the copy changes back. Over long distances all this can take ten seconds or more,
-and a minute or more if the files have a few megabytes each. Copies in the next 24
-hours then use TCP from the start, except to other servers or once your machine is
-on another network. `--no-udp` keeps data on TCP in any case. Streams from
-`--src-fd` or to `--as-fd` don't change.
+and a minute or more if the files have a few megabytes each. For the next 24 hours,
+copies in the same direction between your network and that server then use TCP from
+the start. `--no-udp` keeps data on TCP in any case. Streams from `--src-fd` or to
+`--as-fd` don't change.
 
 TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU

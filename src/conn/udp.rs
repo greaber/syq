@@ -6,9 +6,10 @@
 //! until the first of those connections is up to arrive, and a copy whose
 //! probes are not answered loses no time.
 
-use super::slow_udp::SlowUdp;
+use super::slow_udp::{SlowUdp, Way};
 use super::udp_or_tcp::{this_worker, Comparison, Connection, Kind, Outcome, Times};
 use super::*;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use syq_proto::udp;
@@ -24,6 +25,8 @@ pub(super) struct RequestedUdp {
     secret: Vec<u8>,
     ports: (u16, u16),
     reply: PendingReply,
+    /// Which way the data of files goes. None for a stream.
+    pub(super) way: Option<Way>,
 }
 
 /// Where a UDP listener is, and the secret it shares with this copy.
@@ -37,6 +40,9 @@ pub(super) struct UdpListener {
     round_trip: Duration,
     /// The shortest round trip to use it for.
     shortest: Duration,
+    way: Option<Way>,
+    /// Where this machine is, as the server sees it.
+    client: Option<IpAddr>,
     /// Whether TCP was faster than UDP lately.
     slow: SlowUdp,
     /// `-q`: do not say why data goes over TCP after all.
@@ -58,7 +64,9 @@ impl UdpListener {
             return None;
         }
         let addresses = self.at(addresses);
-        self.slow = SlowUdp::look_up(&self.label, self.ports, &addresses);
+        if let (Some(way), Some(client)) = (self.way, self.client) {
+            self.slow = SlowUdp::look_up(&self.label, self.ports, &addresses, client, way);
+        }
         if self.slow.is_remembered() {
             return Some(Choice::Slow);
         }
@@ -478,6 +486,7 @@ impl RemoteSpec {
             secret,
             ports,
             reply,
+            way: None,
         }))
     }
 
@@ -493,9 +502,10 @@ impl RemoteSpec {
             secret,
             ports,
             reply,
+            way,
         } = requested;
         match ctl.take_reply(reply)? {
-            Response::UdpListening { port } => {
+            Response::UdpListening { port, client } => {
                 let (low, high) = ports;
                 anyhow::ensure!(
                     is_requested_port(port, ports),
@@ -513,6 +523,8 @@ impl RemoteSpec {
                     } else {
                         LONG_ROUND_TRIP
                     },
+                    way,
+                    client,
                     slow: SlowUdp::default(),
                     quiet: self.quiet,
                     no_udp_option: self.no_udp_option.unwrap_or_default(),
@@ -678,6 +690,8 @@ mod tests {
                 secret: self.secret.clone(),
                 round_trip: Duration::from_millis(round_trip),
                 shortest: Duration::from_millis(shortest),
+                way: None,
+                client: None,
                 slow: SlowUdp::default(),
                 quiet: true,
                 no_udp_option: "--no-udp",

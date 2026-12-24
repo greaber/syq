@@ -55,6 +55,16 @@ struct InterfaceAddress {
     speed_mbps: u32,
 }
 
+/// The two ends of the SSH connection that this process serves: where the client
+/// is, as seen from here, and the address of this machine that it reached.
+pub(super) fn ssh_addresses() -> Option<(IpAddr, IpAddr)> {
+    let connection = std::env::var("SSH_CONNECTION").ok()?;
+    let mut fields = connection.split_whitespace();
+    let client = fields.next()?.parse::<IpAddr>().ok()?;
+    let here = fields.nth(1)?.parse::<IpAddr>().ok()?;
+    Some((client.to_canonical(), here.to_canonical()))
+}
+
 /// Advertise reachable candidates on this endpoint; SSH's arrival IP remains
 /// available even when enumeration fails or filters its interface out.
 pub(super) fn local_addrs(families: BoundFamilies) -> Vec<(String, u32)> {

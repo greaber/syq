@@ -254,45 +254,52 @@ fn changed_to_tcp(log: &str) -> bool {
     said.contains("sending file data over TCP now")
 }
 
-/// For a day, copies to the same server then use TCP from the start.
+/// For a day, copies that go the same way then use TCP from the start.
 #[test]
 fn a_copy_remembers_that_tcp_was_faster() {
     let t = Tmp::new();
     let data = prng(20 << 20, 16);
     write(&t.path("src/file"), &data);
-    let copy = |to: &str| {
-        let out = command(&t, false)
+    let copy = |to: &str, pull: bool, from: &str| {
+        let mut args = paths(&t, pull);
+        *args.last_mut().unwrap() = t.s(to);
+        let out = command(&t, pull)
             .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
             .args(["--performance-tuning", "request-size=256K"])
             .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
-            .args(["--srcs-in".into(), t.s("src"), "--to".into()])
-            .args(["127.0.0.1".into(), "--into".into(), t.s(to)])
+            .env("FAKE_SSH_CONNECTION", from)
+            .args(args)
             .run()
             .unwrap();
         assert_output_ok(&out);
         assert!(read(&t.path(&format!("{to}/file"))) == data);
         stderr_of(&out)
     };
-    let log = copy("first");
-    assert!(changed_to_tcp(&log), "{log}");
-    assert!(
-        log.contains("over TCP now, and from the start for the next 24 hours"),
-        "{log}"
-    );
-    let log = copy("second");
+    let changed = |log: &str| {
+        assert!(changed_to_tcp(log), "{log}");
+        assert!(
+            log.contains("over TCP now, and from the start for the next 24 hours"),
+            "{log}"
+        );
+    };
+    let home = "198.51.100.4 50000 192.0.2.1 22";
+    changed(&copy("first", false, home));
+    let log = copy("second", false, home);
     assert!(log.contains("transport: encrypted TCP"), "{log}");
     assert!(
         log.contains("UDP: not tried, since TCP was faster"),
         "{log}"
     );
     assert!(!log.contains("UDP reached"), "{log}");
+    // The other way, from another network, and a day later.
+    changed(&copy("down", true, home));
+    changed(&copy("elsewhere", false, "203.0.113.9 50000 192.0.2.1 22"));
     let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
     for mark in fs::read_dir(t.path("cache/syq/slow-udp")).unwrap() {
         let mark = fs::File::options().write(true).open(mark.unwrap().path());
         mark.unwrap().set_modified(long_ago).unwrap();
     }
-    let log = copy("third");
-    assert!(changed_to_tcp(&log), "{log}");
+    changed(&copy("later", false, home));
 }
 
 /// With two workers, each copies half of the file.

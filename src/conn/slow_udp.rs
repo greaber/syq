@@ -1,12 +1,20 @@
 //! Remembers the servers that TCP reached faster than UDP.
 //!
 //! Some networks let only little UDP through. A copy finds that out and changes to
-//! TCP, but only after some slow seconds. So within a day, copies from the same
-//! network to the same server use TCP from the start.
+//! TCP, but only after some slow seconds. So within a day, copies that go the same
+//! way between the same network and the same server use TCP from the start.
 
 use super::mark::Mark;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+
+/// Which way the data goes. A network may limit only one, and the ends may differ
+/// in how TCP deals with loss.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Way {
+    ToServer,
+    FromServer,
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SlowUdp {
@@ -15,30 +23,37 @@ pub(super) struct SlowUdp {
 
 impl SlowUdp {
     /// The server that messages call `label`, which has one of these `addresses`,
-    /// and a UDP listener on one of these `ports`.
-    pub(super) fn look_up(label: &str, ports: (u16, u16), addresses: &[SocketAddr]) -> Self {
-        let own = addresses.iter().filter_map(|address| own_address(*address));
-        let own = own.collect();
+    /// and a UDP listener on one of these `ports`. It sees this machine at `client`,
+    /// which tells one network from another, even if both give it the same address.
+    pub(super) fn look_up(
+        label: &str,
+        ports: (u16, u16),
+        addresses: &[SocketAddr],
+        client: IpAddr,
+        way: Way,
+    ) -> Self {
         crate::user_dirs::cache_dir()
-            .map(|cache| Self::look_up_in(&cache, label, ports, addresses, own))
+            .map(|cache| Self::look_up_in(&cache, label, ports, addresses, client, way))
             .unwrap_or_default()
     }
 
-    /// This machine has these addresses of its `own` on the ways there.
     fn look_up_in(
         cache: &Path,
         label: &str,
         ports: (u16, u16),
         addresses: &[SocketAddr],
-        own: Vec<IpAddr>,
+        client: IpAddr,
+        way: Way,
     ) -> Self {
-        let addresses = addresses.iter().map(SocketAddr::ip).collect();
-        let [addresses, own] = [addresses, own].map(|mut addresses: Vec<IpAddr>| {
-            addresses.sort_unstable();
-            addresses.dedup();
-            addresses
-        });
-        let server = format!("{label}\n{ports:?}\n{addresses:?}\n{own:?}");
+        let mut addresses: Vec<_> = addresses.iter().map(SocketAddr::ip).collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        // The second half of an IPv6 address may change every day.
+        let client = match client {
+            IpAddr::V6(client) => Ipv6Addr::from_bits(client.to_bits() >> 64 << 64).into(),
+            client => client,
+        };
+        let server = format!("{label}\n{ports:?}\n{addresses:?}\n{client}\n{way:?}");
         Self {
             mark: Mark::look_up(cache, "slow-udp", &server),
         }
@@ -58,55 +73,37 @@ impl SlowUdp {
     }
 }
 
-/// The address that this machine has on the way to `server`. It tells one network
-/// from another. The second half of an IPv6 address may change every day.
-fn own_address(server: SocketAddr) -> Option<IpAddr> {
-    let any = match server {
-        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-    };
-    let socket = UdpSocket::bind((any, 0)).ok()?;
-    // This sends nothing.
-    socket.connect(server).ok()?;
-    Some(match socket.local_addr().ok()?.ip() {
-        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
-        address => address,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_server_is_remembered_for_this_network() {
+    fn a_server_is_remembered_for_one_way_from_one_network() {
         let cache = crate::test_support::tempdir().unwrap();
-        let there = |address: &str| SocketAddr::new(address.parse().unwrap(), 47_600);
-        let own = |address: &str| vec![address.parse::<IpAddr>().unwrap()];
-        let look_up = |label: &str, own| {
+        let look_up = |label: &str, client: &str, way| {
+            let there = |address: &str| SocketAddr::new(address.parse().unwrap(), 47_600);
             let addresses = [there("192.0.2.1"), there("10.0.0.7")];
-            SlowUdp::look_up_in(cache.path(), label, (47_600, 47_699), &addresses, own)
+            let client = client.parse().unwrap();
+            let ports = (47_600, 47_699);
+            SlowUdp::look_up_in(cache.path(), label, ports, &addresses, client, way)
         };
-        let home = look_up("server", own("192.168.0.20"));
-        assert!(!home.is_remembered());
-        assert!(home.remember());
-        assert!(look_up("server", own("192.168.0.20")).is_remembered());
-        assert!(!look_up("server", own("172.16.0.5")).is_remembered());
-        assert!(!look_up("other", own("192.168.0.20")).is_remembered());
-        look_up("server", own("192.168.0.20")).forget();
-        assert!(!look_up("server", own("192.168.0.20")).is_remembered());
+        for home in ["198.51.100.4", "2001:db8:0:1:2:3:4:5"] {
+            let slow = look_up("server", home, Way::ToServer);
+            assert!(!slow.is_remembered());
+            assert!(slow.remember());
+            assert!(look_up("server", home, Way::ToServer).is_remembered());
+            assert!(!look_up("server", home, Way::FromServer).is_remembered());
+            assert!(!look_up("other", home, Way::ToServer).is_remembered());
+            for elsewhere in ["198.51.100.5", "2001:db8:0:2:2:3:4:5"] {
+                assert!(!look_up("server", elsewhere, Way::ToServer).is_remembered());
+            }
+        }
+        // The same network the next day.
+        let home = "2001:db8:0:1:6:7:8:9";
+        assert!(look_up("server", home, Way::ToServer).is_remembered());
+        look_up("server", home, Way::ToServer).forget();
+        assert!(!look_up("server", home, Way::ToServer).is_remembered());
         // Nothing can be remembered without a cache.
         assert!(!SlowUdp::default().remember());
-    }
-
-    #[test]
-    fn this_machines_address_on_the_way_is_known() {
-        let loopback = Ipv4Addr::LOCALHOST;
-        assert_eq!(
-            own_address((loopback, 47_600).into()),
-            Some(loopback.into())
-        );
-        let six = own_address((Ipv6Addr::LOCALHOST, 47_600).into());
-        assert!(six.is_none_or(|address| address == Ipv6Addr::UNSPECIFIED));
     }
 }
