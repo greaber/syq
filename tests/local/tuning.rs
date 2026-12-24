@@ -3899,3 +3899,37 @@ fn check_released_planning_records(t: &Tmp, listed: bool) {
         "{groups:?}"
     );
 }
+
+/// Small files from a disk that has to seek are read ahead in turns, which changes only
+/// when they are read.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn small_files_are_read_ahead_in_turns() {
+    use std::os::fd::AsRawFd;
+    let t = Tmp::new();
+    let sizes = [0, 1, 4096, 9000, 40_000];
+    for i in 0..600 {
+        let path = t.path(&format!("src/d{}/file{i}", i / 60));
+        write(&path, &prng(sizes[i % sizes.len()], i as u64));
+        let file = File::open(&path).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: a live descriptor, and advice only.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+    let turns = t.path("turns");
+    let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+        .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
+        .args(["--into", &t.s("dst")])
+        .env("SYQ_TEST_DISK_TURNS", &turns)
+        // On btrfs the files could be cloned instead.
+        .env("SYQ_TEST_CLONE_SMALL_FILES", "0")
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_tree(&t.path("src"), &t.path("dst"));
+    // ext4 and XFS drop what is cached. tmpfs keeps it, and then no turn is needed.
+    let kind = syq_rooted::fs_caps::file_system_of(&File::open(&t.0).unwrap()).unwrap();
+    if [0xef53, 0x5846_5342].contains(&kind.magic()) {
+        assert!(turns.exists(), "{out:?}");
+    }
+}

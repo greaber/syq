@@ -36,6 +36,15 @@ pub(super) struct Disk {
 
 /// The disk of a device, if it is one that turns. None as well if that is unknown.
 fn disk(device: u64) -> Option<&'static Disk> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_DISK_TURNS").is_some() {
+        static DISK: Disk = Disk {
+            seen: Mutex::new((0, Duration::ZERO)),
+            seeks: AtomicBool::new(true),
+            turn: Mutex::new(()),
+        };
+        return Some(&DISK);
+    }
     static DISKS: OnceLock<Mutex<HashMap<u64, Option<&Disk>>>> = OnceLock::new();
     let mut disks = DISKS.get_or_init(Default::default).lock().unwrap();
     *disks.entry(device).or_insert_with(|| {
@@ -55,6 +64,10 @@ fn disk(device: u64) -> Option<&'static Disk> {
 
 /// Whether to call `read_ahead_in_turn`.
 pub(crate) fn disks_take_turns() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYQ_TEST_DISK_TURNS").is_some() {
+        return true;
+    }
     TURNS.load(Relaxed)
 }
 
@@ -157,6 +170,8 @@ impl FsOps {
             return;
         };
         let _turn = disk.turn.lock().unwrap_or_else(|error| error.into_inner());
+        #[cfg(debug_assertions)]
+        let _ = record_test_event("SYQ_TEST_DISK_TURNS", format_args!("turn"));
         let mut waiting = VecDeque::new();
         while let Some(read) = reads.next().filter(|_| !needless()) {
             let Some((file, len)) = open_uncached(read) else {
@@ -177,5 +192,55 @@ impl FsOps {
             }
         }
         waiting.into_iter().for_each(wait);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_disk_that_has_to_seek_gets_turns() {
+        let seeks = |milliseconds: f64, readers| {
+            let disk = Disk::default();
+            for _ in 0..SAMPLES {
+                disk.read(Duration::from_secs_f64(milliseconds / 1e3), readers);
+            }
+            disk.seeks.load(Relaxed)
+        };
+        // One disk serves all readers one after the other, neighbors in 1.5 ms.
+        for each in [1.5, 6.0] {
+            assert!(seeks(each * 32.0, 32));
+            assert!(seeks(each * 16.0, 16));
+        }
+        assert!(seeks(12.0, 2));
+        // A dozen disks, each of which has a few of the readers.
+        assert!(!seeks(3.0 * 6.0, 32));
+        // Virtual disks with 1 and 5 ms, for all at once or for eight.
+        for wait in [1.0, 5.0, 5.0 * 32.0 / 8.0] {
+            assert!(!seeks(wait, 32));
+        }
+        // When a copy begins, few read yet.
+        assert!(!seeks(5.0, 1));
+        assert!(!seeks(5.0, 2));
+    }
+
+    #[test]
+    fn the_page_cache_is_only_asked() {
+        let directory = crate::test_support::tempdir().unwrap();
+        let path = directory.path().join("file");
+        fs::write(&path, vec![1; 100_000]).unwrap();
+        let file = File::open(&path).unwrap();
+        file.sync_all().unwrap();
+        if !cached(&file, 100_000) {
+            // An older kernel cannot tell, and ZFS has a cache of its own.
+            return;
+        }
+        // SAFETY: a live descriptor, and advice only.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        // tmpfs keeps it. Elsewhere asking does not bring it back.
+        let before = cached(&file, 100_000);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cached(&file, 100_000), before);
     }
 }
