@@ -61,15 +61,33 @@ pub(crate) struct Resources {
 }
 impl Resources {
     pub fn new(args: &Args) -> Arc<Self> {
+        let workers = if args.transfer.connections_default {
+            let mut workers = args.automatic_worker_limit();
+            if args.streams.mapping_fd.is_some() {
+                // Every large entry starts its own range workers. Share
+                // one machine budget across the entire mapping, including
+                // streams promoted from an unknown-length producer. Only
+                // as many full requests as fit the shared byte window can
+                // make progress at once.
+                let request = args
+                    .transfer
+                    .tuning_options
+                    .unwrap_or_default()
+                    .streaming_request_size(super::CHUNK as u64, None)
+                    as usize;
+                workers = workers
+                    .min(BUFFER_BYTES.div_ceil(request))
+                    .min(crate::resources::Capacity::current().workers());
+                if let Some(files) = crate::resources::Descriptors::current() {
+                    workers = workers.min(files.source_workers(1));
+                }
+            }
+            workers
+        } else {
+            args.transfer.connections
+        };
         Arc::new(Self {
-            workers: Arc::new(Semaphore::new(
-                (if args.transfer.connections_default {
-                    args.automatic_worker_limit()
-                } else {
-                    args.transfer.connections
-                })
-                .min(Semaphore::MAX_PERMITS),
-            )),
+            workers: Arc::new(Semaphore::new(workers.min(Semaphore::MAX_PERMITS))),
             budget: Arc::new(Semaphore::new(BUFFER_BYTES / GRANULE)),
             buffers: Mutex::new(VecDeque::new()),
             bandwidth: (args.transfer.bwlimit_bytes != 0).then(|| {

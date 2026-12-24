@@ -38,7 +38,8 @@ To let syq adjust how many entries run callbacks as the copy proceeds, omit
 `--stream-concurrency` and include `max_callbacks` in the reply. For example,
 `{"version":1,"pipeline":true,"max_callbacks":32}` lets syq start with up to
 four entries and try more when other callbacks are waiting. Syq compares
-completed work at different counts and adjusts up or down. The maximum is
+completed work at different counts and adjusts up or down, keeping at least
+the initial number of slots available. The maximum is
 an entry count from 1 to 256. It also caps a larger explicit limit. Allow
 room for both endpoints of a pair to run at once. The Python SDK requests
 this behavior by default. A paced copy

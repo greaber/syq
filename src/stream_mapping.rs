@@ -273,7 +273,7 @@ fn run_callback_phase(
                 } else {
                     copy::batch::WINDOW
                 };
-                slots.maximum.max(queued.min(slots.window))
+                slots.entries(queued)
             }
             _ => args
                 .streams

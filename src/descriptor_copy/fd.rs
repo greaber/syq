@@ -352,7 +352,17 @@ impl Descriptor {
             self.check_cancelled()?;
             let attempt = ready.async_io(interest, |_| op(&self.file));
             match tokio::time::timeout(Duration::from_millis(100), attempt).await {
-                Err(_) => continue,
+                // Some FIFO implementations miss a readiness event when
+                // a large write is pending. Recheck the descriptor itself
+                // on the cancellation timer.
+                Err(_) => match op(&self.file) {
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                    {
+                        continue
+                    }
+                    outcome => return Ok(outcome?),
+                },
                 Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => continue,
                 Ok(outcome) => return Ok(outcome?),
             }

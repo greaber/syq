@@ -1350,7 +1350,7 @@ async fn download(
         prefix = Bytes::copy_from_slice(&part);
     }
     let offset = prefix.len() as u64;
-    let count = (size - offset).div_ceil(part_size);
+    let count = size.div_ceil(part_size);
     if offset != 0 {
         check.add(&prefix)?;
         ready.push_back(prefix);
@@ -1368,9 +1368,12 @@ async fn download(
         }
         None => (output.context("missing stream output")?, None),
     };
-    let length = |index: u64| part_size.min(size - offset - index * part_size);
     let mut share = plan.session.window.enter();
-    let mut next = 0;
+    let mut next = if offset == size {
+        count
+    } else {
+        offset / part_size
+    };
     let mut room = std::pin::pin!(Fuse::terminated());
     let mut reads = FuturesUnordered::new();
     // The finished parts: those that came before an earlier one, and in order
@@ -1398,8 +1401,10 @@ async fn download(
         }
         tokio::select! {
             room = &mut room, if !room.is_terminated() => {
-                let start = offset + next * part_size;
-                let range = start..start + length(next);
+                // Continue the partial first range. All subsequent parts
+                // keep the same alignment as a download planned with HEAD.
+                let start = next * part_size;
+                let range = start.max(offset)..start + part_size.min(size - start);
                 let (index, room) = (next, room?);
                 let part = read_part(client, plan, Object::Known(&head), range, room);
                 reads.push(share.ask(part.map_ok(move |part| (index, part))));
@@ -1512,6 +1517,11 @@ async fn read_part(
                 return Err(error).context("download stream part");
             }
         };
+        // Some services ignore Range on empty objects. As for 416,
+        // confirm with HEAD rather than trusting a zero-length response.
+        if source.head().is_none() && response.content_length() == Some(0) {
+            return Ok(Bytes::new());
+        }
         client::check_version(version, response.version_id())?;
         if let Object::First(head) = &mut source {
             if head.is_none() {

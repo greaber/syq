@@ -94,8 +94,8 @@ class MappingStreamCopies(unittest.TestCase):
             self.assertEqual(_capacity(producers), 256)
             self.assertEqual(_capacity(pairs), 128)
         with patch("resource.getrlimit", return_value=(64, 64)), patch("os.listdir", return_value=list(range(24))):
-            self.assertEqual(_capacity(producers), 12)
-            self.assertEqual(_capacity(pairs), 6)
+            self.assertEqual(_capacity(producers), 3)
+            self.assertEqual(_capacity(pairs), 1)
 
     def test_automatic_pairs_fit_a_pool_smaller_than_the_old_default(self):
         from unittest.mock import patch
@@ -108,6 +108,49 @@ class MappingStreamCopies(unittest.TestCase):
                 for _ in range(8)
             ])
         self.assertEqual(got, [payload] * 8)
+
+    def test_automatic_workers_share_descriptors_across_small_and_large_callbacks(self):
+        import subprocess
+        # Set the hard limit only in the disposable child. A run of slow
+        # tiny entries encourages overlap before many range workers start.
+        script = """
+import os, resource, sys, time
+from pathlib import Path
+import syq
+
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+limit = 128 if hard == resource.RLIM_INFINITY else min(128, hard)
+resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
+root = Path(sys.argv[2])
+client = syq.Client(executable=sys.argv[1], timeout=20)
+tiny = b'a' * 2048
+large = b'b' * (16 << 20)
+(root / 'tiny').write_bytes(tiny)
+(root / 'large').write_bytes(large)
+
+def consume(stream, data):
+    with (root / 'tiny').open('rb') as extra:
+        time.sleep(.025 if data is tiny else .15)
+        assert stream.read() == data and extra.read() == tiny
+
+copies = [('tiny', tiny)] * 48 + [('large', large)] * 12
+entries = [syq.MappingEntry(name, syq.StreamDestination(lambda f, d=data: consume(f, d)))
+           for name, data in copies]
+summary = client.cp(mapping=entries, cwd=root, performance_tuning='request-size=512K')
+assert summary.files_transferred == len(entries), summary
+
+def produce(stream):
+    with (root / 'large').open('rb') as source:
+        stream.write(source.read(2 << 20))
+
+summary = client.cp(mapping=[syq.MappingEntry(syq.StreamSource(produce), str(i)) for i in range(12)],
+                    into=root, resource_limits='workers=2', performance_tuning='request-size=64K')
+assert summary.files_transferred == 12, summary
+for i in range(12):
+    assert (root / str(i)).read_bytes() == large[:2 << 20]
+"""
+        subprocess.run([sys.executable, "-c", script, self.binary, self.root],
+                       env=self.env, check=True, timeout=50)
 
     def test_batch_and_range_callbacks_share_a_bounded_pool_and_run_once(self):
         import hashlib
@@ -454,7 +497,7 @@ class MappingStreamCopies(unittest.TestCase):
                 if self.key().split("/")[-1].isdigit():
                     together.wait()
                 if not data:
-                    self.send_response(416)
+                    self.send_response(200 if self.key().endswith("plain") else 416)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -497,15 +540,15 @@ class MappingStreamCopies(unittest.TestCase):
                 # The probe can find an empty object, or turn into the
                 # first bytes of a stream. Never mix object revisions.
                 data = os.urandom(65536)
-                objects.update({"/bucket/empty": b"", "/bucket/large": data, "/bucket/changed": data})
+                objects.update({"/bucket/empty": b"", "/bucket/plain": b"", "/bucket/large": data, "/bucket/changed": data})
                 requests.clear()
                 received.clear()
                 result = client.cp(mapping=[syq.MappingEntry(key, syq.StreamDestination(
                     lambda reader, k=key: received.update({k: reader.read()})))
-                    for key in ("empty", "large", "changed")], check=False, from_="s3://bucket", **options)
-                self.assertEqual((result.files_transferred, result.errors), (2, 1))
-                self.assertEqual(received, {"empty": b"", "large": data})
-                self.assertEqual(heads, ["/bucket/empty"])
+                    for key in ("empty", "plain", "large", "changed")], check=False, from_="s3://bucket", **options)
+                self.assertEqual((result.files_transferred, result.errors), (3, 1))
+                self.assertEqual(received, {"empty": b"", "plain": b"", "large": data})
+                self.assertCountEqual(heads, ["/bucket/empty", "/bucket/plain"])
                 self.assertIn(("/bucket/large", 16384, len(data)-1), requests)
             finally:
                 server.shutdown()
@@ -535,6 +578,44 @@ class MappingStreamCopies(unittest.TestCase):
                 for _ in range(8)
             ])
             self.assertEqual(received, [data] * 8)
+
+        asyncio.run(test())
+
+    def test_cancelling_async_context_managers_preserves_both_cancellations(self):
+        import asyncio
+
+        async def test():
+            client = syq.AsyncClient(executable=self.binary, env=self.env, timeout=10)
+            ready = [asyncio.Event(), asyncio.Event()]
+            finished = [asyncio.Event(), asyncio.Event()]
+            cancelled = []
+
+            async def block(stream, index):
+                try:
+                    async with stream:
+                        ready[index].set()
+                        await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.append(index)
+                    raise
+                finally:
+                    finished[index].set()
+            async def producer(out):
+                await block(out, 0)
+            async def consumer(source):
+                await block(source, 1)
+
+            task = asyncio.create_task(client.cp(mapping=[
+                syq.MappingEntry(syq.StreamSource(producer), syq.StreamDestination(consumer))
+            ]))
+            for event in ready:
+                await asyncio.wait_for(event.wait(), 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 8)
+            for event in finished:
+                await asyncio.wait_for(event.wait(), 5)
+            self.assertCountEqual(cancelled, [0, 1])
 
         asyncio.run(test())
 

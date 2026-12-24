@@ -7,16 +7,18 @@ use crate::{
 };
 use std::{
     sync::{atomic::Ordering::Relaxed, Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 /// An entry with both a producer and a consumer needs two pipes and two
 /// completion sockets. Allow for both ends while passing them, and leave
-/// room for the session, transports and staging.
+/// room for the session, transports and staging. Leave half the available
+/// descriptors for pinned parents and the shared range worker pool.
 pub(super) fn capacity(offered: usize, entries: usize) -> usize {
     let room = crate::resources::Descriptors::current().map_or(usize::MAX, |fds| {
-        (fds.limit.saturating_sub(fds.open).saturating_sub(32) / 8) as usize
+        (fds.limit.saturating_sub(fds.open).saturating_sub(32) / 2 / 8) as usize
     });
     offered.min(entries).min(room).max(1)
 }
@@ -24,8 +26,8 @@ pub(super) fn capacity(offered: usize, entries: usize) -> usize {
 pub(super) struct Slots {
     permits: Arc<Semaphore>,
     control: Option<Mutex<Control>>,
-    pub maximum: usize,
-    pub window: usize,
+    maximum: usize,
+    window: usize,
 }
 
 impl Slots {
@@ -39,11 +41,18 @@ impl Slots {
         Arc::new(Self {
             permits: Arc::new(Semaphore::new(start)),
             control: automatic
-                .filter(|&n| n > 1)
+                .filter(|&n| n > start)
                 .map(|maximum| Mutex::new(Control::new(start, maximum))),
             maximum: automatic.unwrap_or(fixed),
             window,
         })
+    }
+
+    pub fn entries(&self, queued: usize) -> usize {
+        // A mapping of callback pairs can have no independent network
+        // queue. Keep a second group at the semaphore even at the ceiling,
+        // so we can still tell whether a trial increase paid for itself.
+        (2 * self.maximum).max(queued.min(self.window))
     }
 
     pub(super) async fn admit(self: &Arc<Self>, progress: &Arc<Progress>) -> Slot {
@@ -120,7 +129,10 @@ struct Sample {
 impl Control {
     fn new(start: usize, maximum: usize) -> Self {
         Self {
-            policy: Policy::new(start, 1, maximum).prefer_fewer(),
+            // Existing applications may synchronize a group of four.
+            // Dropping below the original count can strand such a group
+            // forever, since only completions cause further adjustments.
+            policy: Policy::new(start, start, maximum).prefer_fewer(),
             generation: 0,
             retiring: 0,
             sample: Sample::default(),
@@ -228,8 +240,8 @@ mod tests {
                 control.observe(Duration::from_secs(1), true, 0);
             }
         }
-        // The policy can probe below its starting point. The semaphore
-        // follows the chosen count without interrupting running callbacks.
+        // The semaphore follows the chosen count without interrupting
+        // running callbacks.
         drop(active.pop());
         let target = slots
             .control
@@ -239,7 +251,7 @@ mod tests {
             .unwrap()
             .policy
             .active();
-        assert!((1..=4).contains(&target));
+        assert_eq!(target, 4);
         active.truncate(target);
         assert!(futures_util::poll!(&mut queued).is_pending());
         drop(active);
@@ -257,14 +269,57 @@ mod tests {
                 control.observe(each, true, 4096);
             }
             if parallel == 1 {
-                assert!(
-                    control.policy.settled() <= 4,
-                    "{}",
-                    control.policy.settled()
-                );
+                assert_eq!(control.policy.settled(), 4);
             } else {
                 assert_eq!(control.policy.settled(), 64);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pairs_keep_sampling_even_when_the_last_increase_reaches_the_maximum() {
+        use futures_util::{stream, StreamExt};
+        use std::cell::RefCell;
+        let progress = Progress::new(false, false, None);
+        let slots = Arc::new(Slots {
+            permits: Arc::new(Semaphore::new(4)),
+            control: Some(Mutex::new(Control::new(4, 8))),
+            maximum: 8,
+            window: 512,
+        });
+        let observed = RefCell::new(Vec::new());
+        stream::iter(0..512)
+            .map(|_| async {
+                let _permit = slots.admit(&progress).await;
+                let active = slots
+                    .control
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .policy
+                    .active();
+                observed.borrow_mut().push(active);
+                // Fixed total throughput at all counts.
+                tokio::time::sleep(Duration::from_millis(5 * active as u64)).await;
+            })
+            .buffer_unordered(slots.entries(0))
+            .collect::<()>()
+            .await;
+        let counts = observed.borrow();
+        let peak = counts.iter().position(|&n| n == 8).unwrap();
+        assert!(counts[peak..].contains(&4));
+        assert!(counts.iter().all(|&n| n >= 4));
+        assert_eq!(
+            slots
+                .control
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .policy
+                .settled(),
+            4
+        );
     }
 }

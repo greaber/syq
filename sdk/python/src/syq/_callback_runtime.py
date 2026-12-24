@@ -39,7 +39,9 @@ def _capacity(entries: dict[int, MappingEntry]) -> int:
             used = len(os.listdir("/dev/fd"))
         except OSError:
             used = 3
-        workers = min(workers, (limit - used - 16) // 2)
+        # Reserve three quarters for files, sockets and other descriptors
+        # opened by the application while its callbacks run.
+        workers = min(workers, (limit - used - 16) // 8)
     return max(1, min(len(entries), workers // endpoints))
 
 

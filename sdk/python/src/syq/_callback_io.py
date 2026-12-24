@@ -114,10 +114,15 @@ class AsyncPayload:
         self._lock = threading.Lock()
         self._finished = False
 
-    async def _call(self, operation, *args):
+    async def _call(self, operation, *args, closing=False):
         future = Future()
         with self._lock:
             if self._finished:
+                # Cancellation can retire the worker while an async
+                # context manager is unwinding. The owner already closes
+                # the descriptor once any outstanding I/O has stopped.
+                if closing:
+                    return None
                 raise ValueError("I/O after the stream callback returned")
             self._pending.put((future, operation, args))
         return await asyncio.wrap_future(future)
@@ -154,7 +159,7 @@ class AsyncPayload:
         await self._call(self.stream.flush)
 
     async def close(self) -> None:
-        await self._call(self.stream.close)
+        await self._call(self.stream.close, closing=True)
 
     async def __aenter__(self):
         return self

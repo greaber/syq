@@ -396,7 +396,8 @@ only in a `cp(mapping=...)` call, not in a saved manifest.
 
 Entries with paths copy first. By default syq starts callbacks for up to
 four entries at a time. When more callbacks are waiting, syq tries different
-counts and keeps increases that improve throughput. Callbacks that wait for
+counts and keeps increases that improve throughput. It can return to the
+initial count, keeping those slots available throughout. Callbacks that wait for
 I/O can overlap. Callbacks that share a CPU or lock may run best with fewer
 workers. The SDK allows up to 256 callback workers per copy, fewer when
 resources are limited. An entry with both a producer and a consumer needs
