@@ -9,7 +9,7 @@ mod test_support;
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -393,4 +393,106 @@ fn a_copy_refused_before_it_starts_shows_only_the_error() {
         assert_eq!(record["status"], "failed", "{source}");
         assert!(!root.join("out").exists(), "{source}");
     }
+}
+
+/// A pipe for both of a command's output streams that does not wait for its
+/// reader. An `ssh` that a command starts makes the one it shares like that.
+fn shared_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    // As for `broken_output`.
+    let (reader, writer) = process::with_inheritance_guard(|| std::io::pipe().unwrap());
+    let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    assert_eq!(set, 0);
+    (reader, writer)
+}
+
+/// What `command` writes to such a pipe, and its status, if nobody reads
+/// before the pipe is full.
+fn read_once_full(mut command: Command) -> (std::process::ExitStatus, String) {
+    let (mut reader, writer) = shared_pipe();
+    command
+        .stdout(Stdio::from(OwnedFd::from(writer.try_clone().unwrap())))
+        .stderr(Stdio::from(OwnedFd::from(writer.try_clone().unwrap())));
+    let mut child = command.spawn_guarded().unwrap();
+    // It holds the pipe, too.
+    drop(command);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut room = libc::pollfd {
+            fd: writer.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut room, 1, 0) } == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the pipe never filled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(writer);
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    (child.wait().unwrap(), text)
+}
+
+#[test]
+fn a_pipe_that_does_not_wait_loses_no_output() {
+    const FILES: usize = 2000;
+    let directory = crate::test_support::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    for index in 0..FILES {
+        let name = format!("a-name-that-is-long-enough-to-fill-a-pipe-soon-{index:05}");
+        fs::write(root.join("src").join(name), b"x").unwrap();
+    }
+    let copy = ["cp", "src", "--no-progress", "--as"];
+    for (arguments, results) in [
+        (vec!["find", "src"], false),
+        (vec!["find", "src", "--json"], false),
+        (vec!["ls", "src"], false),
+        (vec!["map", "src"], false),
+        ([&copy[..], &["one", "-v"]].concat(), false),
+        ([&copy[..], &["two", "--results-fd", "1"]].concat(), true),
+        (vec!["rm", "--src-dir", "one", "-v"], false),
+    ] {
+        let mut listing = command(&root);
+        listing.args(&arguments);
+        let (status, text) = read_once_full(listing);
+        assert!(status.success(), "{arguments:?}: {status}");
+        let named = |line: &&str| line.contains("a-name-that-is-long-enough");
+        assert_eq!(text.lines().filter(named).count(), FILES, "{arguments:?}");
+        if results {
+            let last: serde_json::Value =
+                serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(last["type"], "result");
+        }
+    }
+}
+
+/// Another descriptor for the results can be the same pipe.
+#[test]
+fn results_on_a_pipe_that_does_not_wait_are_complete() {
+    const FILES: usize = 1000;
+    let directory = crate::test_support::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    for index in 0..FILES {
+        fs::write(root.join(format!("src/file-{index:05}")), b"x").unwrap();
+    }
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .current_dir(&root)
+        .env("SYQ_NO_UPDATE_CHECK", "1")
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .stdin(Stdio::null())
+        .args(["-c", r#"exec "$0" cp src --as dst --results-fd 3 3>&1"#])
+        .arg(env!("CARGO_BIN_EXE_syq"));
+    let (status, text) = read_once_full(shell);
+    assert!(status.success(), "{status}");
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let copied = |record: &&serde_json::Value| record["action"] == "transfer_file";
+    assert_eq!(records.iter().filter(copied).count(), FILES);
+    assert_eq!(records.last().unwrap()["type"], "result");
 }

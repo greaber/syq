@@ -263,7 +263,7 @@ fn relay_stdout(stdout: impl std::io::Read, mut relay: Relay) -> Result<Relay> {
         // stdout. Do not hold an output lock while it processes each line.
         relay_output(
             stdout,
-            &mut std::io::stderr(),
+            &mut crate::output::stderr(),
             &mut output_error,
             &mut relay,
         )?;
@@ -271,7 +271,7 @@ fn relay_stdout(stdout: impl std::io::Read, mut relay: Relay) -> Result<Relay> {
     }
     let result = relay_output(
         stdout,
-        &mut std::io::stdout().lock(),
+        &mut crate::output::stdout().lock(),
         &mut output_error,
         &mut relay,
     );

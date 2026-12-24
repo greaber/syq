@@ -590,7 +590,7 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
             if flags == -1 || flags & libc::O_ACCMODE == libc::O_RDONLY {
                 bail!("--results-fd 1 needs writable stdout for its result stream");
             }
-            Box::new(std::io::stdout())
+            Box::new(crate::output::stdout())
         }
         Some(ResultsTarget::Descriptor(fd)) => {
             let fd = *fd;
@@ -610,7 +610,8 @@ pub fn start(args: &Args, mode: RunMode) -> Result<Option<Arc<ResultsWriter>>> {
             }
             // Safety: the descriptor is inherited, open, and explicitly handed
             // to syq. The operation owns it until the writer is dropped.
-            Box::new(unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) })
+            let file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) };
+            Box::new(crate::output::Waiting::new(file))
         }
         Some(ResultsTarget::File(results)) => {
             let path = std::path::PathBuf::from(OsStr::from_bytes(results).to_os_string());

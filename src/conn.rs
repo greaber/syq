@@ -1303,7 +1303,7 @@ impl RemoteConn {
         let stderr = session.stderr;
         std::thread::Builder::new()
             .spawn(move || {
-                let _ = crate::output::pass_through(stderr, &mut std::io::stderr());
+                let _ = crate::output::pass_through(stderr, &mut crate::output::stderr());
             })
             .map_err(crate::resources::allocation_error)
             .context("start pooled stderr reader")?;

@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt::Arguments;
 use std::io::{self, IsTerminal, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -13,6 +14,89 @@ use std::sync::Mutex;
 pub(crate) fn terminal_control(ch: char) -> bool {
     ch.is_control()
         || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Output that waits for room, also where a write would fail for lack of it.
+/// An `ssh` makes its output streams such, and with them what syq writes to,
+/// where they are the same pipe, as under `2>&1 |`.
+pub(crate) struct Waiting<W>(W);
+
+pub(crate) fn stdout() -> Waiting<io::Stdout> {
+    Waiting(io::stdout())
+}
+
+pub(crate) fn stderr() -> Waiting<io::Stderr> {
+    Waiting(io::stderr())
+}
+
+impl<W> Waiting<W> {
+    pub(crate) fn new(output: W) -> Self {
+        Self(output)
+    }
+}
+
+impl Waiting<io::Stdout> {
+    pub(crate) fn lock(&self) -> Waiting<io::StdoutLock<'static>> {
+        Waiting(self.0.lock())
+    }
+}
+
+impl Waiting<io::Stderr> {
+    pub(crate) fn lock(&self) -> Waiting<io::StderrLock<'static>> {
+        Waiting(self.0.lock())
+    }
+}
+
+impl<W: IsTerminal> Waiting<W> {
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.0.is_terminal()
+    }
+}
+
+// `write_all` stays the one that calls `write` for each part: another does
+// not say how much it wrote before it failed.
+impl<W: Write + AsFd> Write for Waiting<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.0.write(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait_for_room(self.0.as_fd())?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        loop {
+            match self.0.flush() {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait_for_room(self.0.as_fd())?;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+fn wait_for_room(output: BorrowedFd<'_>) -> io::Result<()> {
+    let mut room = libc::pollfd {
+        fd: output.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid entry, borrowed for the call.
+    if unsafe { libc::poll(&mut room, 1, -1) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // Darwin cannot poll some devices, and says so at once.
+    if room.revents & libc::POLLNVAL != 0 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 /// One name in a human-readable line. Quote literal backslashes and quotes
@@ -96,20 +180,17 @@ impl Terminal {
 }
 
 pub(crate) fn draw_progress(line: String) {
-    let _ = TERMINAL
-        .lock()
-        .unwrap()
-        .draw(&mut io::stderr().lock(), line);
+    let _ = TERMINAL.lock().unwrap().draw(&mut stderr().lock(), line);
 }
 
 pub(crate) fn clear_progress() {
-    let _ = TERMINAL.lock().unwrap().clear(&mut io::stderr().lock());
+    let _ = TERMINAL.lock().unwrap().clear(&mut stderr().lock());
 }
 
 pub(crate) fn finish_progress() {
     let mut terminal = TERMINAL.lock().unwrap();
     if terminal.line.take().is_some() {
-        let _ = writeln!(io::stderr().lock());
+        let _ = writeln!(stderr().lock());
     }
 }
 
@@ -117,7 +198,7 @@ pub(crate) fn emit_diagnostic(args: Arguments<'_>) {
     let _ = TERMINAL
         .lock()
         .unwrap()
-        .diagnostic(&mut io::stderr().lock(), args);
+        .diagnostic(&mut stderr().lock(), args);
 }
 
 // Set in the invoking process before starting any workers. Helpers still
@@ -144,13 +225,13 @@ pub(crate) fn emit_human_stdout(args: Arguments<'_>) {
 /// its caller handle failure. The stdout lock is released before returning.
 pub(crate) fn write_stdout(args: Arguments<'_>) -> io::Result<()> {
     // A full pipe must not freeze stderr progress or diagnostics.
-    if !io::stdout().is_terminal() {
-        let mut out = io::stdout().lock();
+    if !stdout().is_terminal() {
+        let mut out = stdout().lock();
         return writeln!(out, "{args}").and_then(|()| out.flush());
     }
     let mut terminal = TERMINAL.lock().unwrap();
-    let _ = terminal.clear(&mut io::stderr().lock());
-    let mut out = io::stdout().lock();
+    let _ = terminal.clear(&mut stderr().lock());
+    let mut out = stdout().lock();
     writeln!(out, "{args}").and_then(|()| out.flush())
 }
 
@@ -185,7 +266,7 @@ pub(crate) fn emit_command_stdout(args: Arguments<'_>) {
     if command_stdout_lost() {
         return;
     }
-    let mut out = io::stdout().lock();
+    let mut out = stdout().lock();
     if let Err(error) = out.write_fmt(args).and_then(|()| out.flush()) {
         command_stdout_failed(&error);
     }
@@ -242,10 +323,10 @@ pub(crate) fn exit_with(error: impl std::borrow::Borrow<clap::Error>) -> ! {
 /// `exit_on_error` ends it quietly for a closed stdout. Dropping it flushes
 /// what it holds.
 pub(crate) fn command_stdout() -> CommandStdout {
-    CommandStdout(io::stdout().lock())
+    CommandStdout(stdout().lock())
 }
 
-pub(crate) struct CommandStdout(io::StdoutLock<'static>);
+pub(crate) struct CommandStdout(Waiting<io::StdoutLock<'static>>);
 
 /// Set once a command's stdout stream has returned an error: the command's
 /// own failure that follows is that end, already handled. Serializers such

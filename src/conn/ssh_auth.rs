@@ -46,7 +46,7 @@ pub(crate) fn capture(
             match stderr.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(count) => {
-                    let _ = std::io::stderr().write_all(&chunk[..count]);
+                    let _ = crate::output::stderr().write_all(&chunk[..count]);
                     tail.extend_from_slice(&chunk[..count]);
                     if tail.len() > 8192 {
                         tail.drain(..tail.len() - 8192);

@@ -2,7 +2,7 @@
 use crate::private_broker::SignalCleanedDir;
 use crate::process::CommandExt as _;
 use anyhow::{bail, Context, Result};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -203,7 +203,7 @@ pub(super) fn run(command: &mut Command, cancelled: impl Fn() -> bool) -> Result
 }
 
 pub(super) fn run_cached(command: &mut Command, cancelled: impl Fn() -> bool) -> Result<i32> {
-    let mut stderr = std::io::stderr();
+    let mut stderr = crate::output::stderr();
     if stderr.is_terminal() {
         return run(command, cancelled);
     }
@@ -226,7 +226,7 @@ pub(super) fn run_login(
     login: Login,
     cancelled: impl Fn() -> bool,
 ) -> Result<i32> {
-    let mut stderr = std::io::stderr();
+    let mut stderr = crate::output::stderr();
     let relay = login.leaves_master && !stderr.is_terminal();
     let relay = relay.then_some(&mut stderr as &mut dyn Write);
     run_session(command, Some(login), cancelled, relay)
