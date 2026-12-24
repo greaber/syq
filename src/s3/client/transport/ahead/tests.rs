@@ -264,39 +264,45 @@ async fn a_request_takes_a_connection_that_is_ready() {
     assert_eq!(unused(&ahead), 2);
 }
 
-/// If that has been refused after all, it takes the next one instead of opening another.
+/// If that has been refused after all, it goes on to another one that has been accepted. If there
+/// is none, it opens its own, and does not wait for one that may be stuck.
 #[tokio::test]
 async fn a_request_takes_the_next_connection_if_one_has_failed() {
-    let (service, ahead) = (Service::start().await, ahead(ANY));
-    let client = http_client_for(ahead.clone(), None, false);
-    let first = get(&client, &service.url);
-    tokio::join!(first, service.answer(1, 1)).0.unwrap();
-    let to: http::Uri = service.url.parse().unwrap();
-    let refused = || tokio::spawn(async { Err("refused".into()) });
-    let accepted = tokio::spawn(async move {
-        let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
-        Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
-    });
-    let turn = |there: bool| {
-        let together = Together::new(1, SURE, ANY);
-        together.seen.lock().unwrap().there[0] = there.then(Instant::now);
-        Turn(together, 0)
-    };
-    let stuck = tokio::spawn(std::future::pending());
-    for (one, there) in [
-        (stuck, false),
-        (refused(), true),
-        (refused(), true),
-        (accepted, true),
-    ] {
-        let unused = &mut ahead.state.lock().unwrap().unused;
-        unused.push_back((Instant::now(), Opening(one, turn(there))));
+    for one_is_accepted in [true, false] {
+        let service = Service::start().await;
+        let ahead = Arc::new(Ahead {
+            far: ANY,
+            kept: Duration::from_secs(1000),
+            ..Ahead::default()
+        });
+        let client = http_client_for(ahead.clone(), None, false);
+        let first = get(&client, &service.url);
+        tokio::join!(first, service.answer(1, 1)).0.unwrap();
+        let to: http::Uri = service.url.parse().unwrap();
+        let refused = || tokio::spawn(async { Err("refused".into()) });
+        let stuck = tokio::spawn(std::future::pending());
+        let mut opened = vec![(stuck, false), (refused(), true), (refused(), true)];
+        if one_is_accepted {
+            let accepted = tokio::spawn(async move {
+                let stream = TcpStream::connect(to.authority().unwrap().as_str()).await?;
+                Ok(Stream::Http(hyper_util::rt::TokioIo::new(stream)))
+            });
+            opened.push((accepted, true));
+        }
+        for (one, there) in opened {
+            let together = Together::new(1, SURE, ANY);
+            together.seen.lock().unwrap().there[0] = there.then(Instant::now);
+            let opening = Opening(one, Turn(together, 0));
+            let unused = &mut ahead.state.lock().unwrap().unused;
+            unused.push_back((Instant::now(), opening));
+        }
+        // One goes over the connection of the first request.
+        let others = [(); 2].map(|()| get(&client, &service.url));
+        let others = futures_util::future::join_all(others);
+        let (others, ()) = tokio::join!(others, service.answer(2, 2));
+        assert!(others.into_iter().all(|other| other.is_ok()));
+        assert_eq!(unused(&ahead), 1);
     }
-    // One goes over the connection of the first request.
-    let others = futures_util::future::join(get(&client, &service.url), get(&client, &service.url));
-    let ((one, other), ()) = tokio::join!(others, service.answer(2, 2));
-    assert!(one.is_ok() && other.is_ok());
-    assert_eq!(unused(&ahead), 1);
 }
 
 /// Over HTTPS, a service may send session tickets before it gets a request.
