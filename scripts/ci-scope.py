@@ -384,6 +384,8 @@ def classify(paths, preparation_only):
                      "scripts/evaluate-tuner.py", "scripts/tuner_*.py", "tests/tooling/test-evaluate-tuner.py",
                      "scripts/benchmark-concurrency.py", "tests/tooling/test-benchmark-concurrency.py",
                      "scripts/test-netem-chaos.py", "tests/tooling/test-netem-chaos.py",
+                     "scripts/random-copies.py", "scripts/random_copies/*",
+                     "tests/tooling/test-random-copies.py",
                      "scripts/check-perf-budgets.py", "tests/tooling/test-perf-budgets.py",
                      "scripts/wind-tunnel.py", "scripts/wind_tunnel/*", "tests/wind-tunnel/*",
                      "tests/tooling/test-wind-tunnel*.py",
