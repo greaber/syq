@@ -983,7 +983,9 @@ fn a_download_can_get_fewer_workers() {
         AND json_extract(leaves.data, '$.data.state') = 'absent'
         AND json_extract(sample.data, '$.data.disposition') = 'stable'";
     let left: i64 = history.query_row(left, [], |row| row.get(0)).unwrap();
-    assert!(left > 0);
+    let all = "SELECT group_concat(data, char(10)) FROM events";
+    let all: String = history.query_row(all, [], |row| row.get(0)).unwrap();
+    assert!(left > 0, "{all}");
 }
 
 /// Its workers can be waiting for the producer, which does not notice.

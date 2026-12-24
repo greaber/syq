@@ -421,14 +421,17 @@ fn sessions(server: &Server) -> (usize, usize) {
 fn a_session_waits_for_the_next_command() {
     let server = Server::new();
     copy_keeping_sessions(&server, "first", "60", &[]);
-    let mut opened = 0;
     for turn in 1..4 {
-        opened = wait_for_more_sessions(&server, opened);
+        // In a loop, two can wait, and after a pause, only one.
+        wait_for_more_sessions(&server, turn - 1);
+        if turn == 3 {
+            std::thread::sleep(Duration::from_millis(1200));
+        }
         copy_keeping_sessions(&server, &format!("copy{turn}"), "60", &[]);
         assert_eq!(sessions(&server).1, turn);
     }
     // This one begins in another way, so it opens its own.
-    wait_for_more_sessions(&server, opened);
+    wait_for_more_sessions(&server, 3);
     copy_keeping_sessions(&server, "uncompressed", "60", &["--no-compress"]);
     assert_eq!(sessions(&server).1, 3);
     let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
@@ -616,6 +619,8 @@ fn a_session_is_used_only_with_the_same_variables() {
     let mut count = 0;
     let mut opened_next = || {
         count = wait_for_more_sessions(&server, count);
+        // In a loop, two would wait, and the last of it opens no other.
+        std::thread::sleep(Duration::from_millis(800));
     };
     assert_eq!(copy("first", "WORK1", "a"), 0);
     opened_next();
