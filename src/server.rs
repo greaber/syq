@@ -554,11 +554,13 @@ fn handed_worker_ticket(hello: &Request) -> Option<crate::descriptor_broker::Des
 
 /// The answer of a worker that cannot start. A new SSH login can land on a
 /// different host, where the helper that the copy started with is absent.
-/// Distinguish that from one that refused the worker. The client decides
-/// (`receive_hello`): without a word, it would take the server for a busy one.
+/// Distinguish that from one that refused the worker, and from anything else
+/// that is missing. The client decides (`receive_hello`): without a word, it
+/// would take the server for a busy one.
 fn worker_failure(error: &anyhow::Error) -> Response {
-    let failure = crate::fsops::wire_error(error);
-    if failure.io_kind == Some(WireIoKind::NotFound) {
+    let mut failure = crate::fsops::wire_error(error);
+    if error.is::<crate::descriptor_broker::NoHelper>() {
+        failure.io_kind = Some(WireIoKind::NotFound);
         Response::EndpointError(failure)
     } else {
         Response::Err(failure.message)

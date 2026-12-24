@@ -506,40 +506,43 @@ fn copy_with_helpers(t: &Tmp, first: &str, pull: bool, limits: &str) -> Command 
 /// and went on trying, for longer than this waits.
 #[test]
 fn a_capped_download_ends_soon_after_its_first_connection_is_lost() {
-    let t = Tmp::new();
-    let contents = prng(6 << 20, 4171);
-    write(&t.path("src/file"), &contents);
-    let mut child = copy_with_helpers(&t, "", true, "bandwidth=500K,workers=2")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .start()
-        .unwrap();
-    let begun = || {
-        let partials = fs::read_dir(t.path("dst")).into_iter().flatten();
-        partials
-            .filter_map(|entry| fs::read(entry.unwrap().path()).ok())
-            .any(|partial| partial.iter().any(|&byte| byte != 0))
-    };
-    wait_for("the first data", Duration::from_secs(60), || {
-        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
-        begun()
-    });
-    // The login ends, and everything on it.
-    let pids = fs::read_to_string(t.path("helpers")).unwrap();
-    assert!(pids.lines().count() > 1, "{pids}");
-    for pid in pids.lines() {
-        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) };
-    }
-    let out = wait_for_child_output(child, Duration::from_secs(12));
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let stderr = stderr_of(&out);
-    let ended = "127.0.0.1: the connection that this copy started with has ended: \
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let t = Tmp::new();
+        let contents = prng(6 << 20, 4171);
+        write(&t.path("src/file"), &contents);
+        let mut child = copy_with_helpers(&t, "", true, "bandwidth=500K,workers=2")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        let begun = || {
+            let partials = fs::read_dir(t.path("dst")).into_iter().flatten();
+            partials
+                .filter_map(|entry| fs::read(entry.unwrap().path()).ok())
+                .any(|partial| partial.iter().any(|&byte| byte != 0))
+        };
+        wait_for("the first data", Duration::from_secs(60), || {
+            assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+            begun()
+        });
+        // The login ends, and everything on it. A helper that is killed leaves its
+        // socket behind.
+        let pids = fs::read_to_string(t.path("helpers")).unwrap();
+        assert!(pids.lines().count() > 1, "{pids}");
+        for pid in pids.lines() {
+            unsafe { libc::kill(pid.parse().unwrap(), signal) };
+        }
+        let out = wait_for_child_output(child, Duration::from_secs(12));
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = stderr_of(&out);
+        let ended = "127.0.0.1: the connection that this copy started with has ended: \
                  initialize source worker: cannot reach the helper that this copy started with";
-    assert!(stderr.contains(ended), "{stderr}");
-    assert!(!t.path("dst/file").exists());
+        assert!(stderr.contains(ended), "{stderr}");
+        assert!(!t.path("dst/file").exists());
 
-    assert_output_ok(&copy_with_helpers(&t, "", true, "workers=2").run().unwrap());
-    assert!(read(&t.path("dst/file")) == contents);
+        assert_output_ok(&copy_with_helpers(&t, "", true, "workers=2").run().unwrap());
+        assert!(read(&t.path("dst/file")) == contents);
+    }
 }
 
 /// One name can stand for several machines. A worker whose login reaches

@@ -1634,6 +1634,28 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
     server.join().unwrap();
 }
 
+/// Only a missing helper can be at home on another machine. A source that has
+/// gone, as a named pipe that is opened by its path can, is missing there too.
+#[test]
+fn a_worker_tells_a_missing_helper_from_a_missing_file() {
+    use crate::descriptor_broker::NoHelper;
+    let missing = || anyhow::Error::from(std::io::Error::from(ErrorKind::NotFound));
+    let refused = anyhow::Error::from(std::io::Error::from(ErrorKind::ConnectionRefused));
+    for (error, no_helper) in [
+        (missing().context(NoHelper), true),
+        (refused.context(NoHelper), true),
+        (missing().context("open source"), false),
+    ] {
+        let answer = worker_failure(&error.context("initialize source worker"));
+        assert_eq!(
+            matches!(&answer, Response::EndpointError(e) if e.io_kind == Some(WireIoKind::NotFound)),
+            no_helper,
+            "{answer:?}"
+        );
+        assert_eq!(matches!(answer, Response::Err(_)), !no_helper);
+    }
+}
+
 #[test]
 fn rejected_source_ticket_is_not_acknowledged_as_ready() {
     let selected = crate::test_support::tempdir().unwrap();
