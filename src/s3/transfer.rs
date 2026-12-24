@@ -2658,7 +2658,7 @@ impl Engine {
                                 let payload = request_payload(payload.as_ref(), source).await?;
                                 let body = report.on(upload_body(&payload, 0, size, None));
                                 self.pace(size).await?;
-                                let result = self
+                                let put = self
                                     .client
                                     .put_object()
                                     .bucket(&self.options.bucket)
@@ -2674,9 +2674,12 @@ impl Engine {
                                     .customize()
                                     .config_override(super::client::upload_config())
                                     .disable_payload_signing()
-                                    .send()
-                                    .await;
-                                Ok(result)
+                                    .send();
+                                // Keep local read failures on the streaming path.
+                                Ok(match payload {
+                                    Payload::Held(_) => client::whole_object(size, put).await,
+                                    Payload::File(_) => put.await,
+                                })
                             }
                         })
                     },
@@ -4160,6 +4163,7 @@ impl Engine {
                     )
                     .send()
             });
+            let get = client::whole_object(job.size, get);
             Some(slot.run(get).await.map_err(client::get_error)?)
         } else {
             None
@@ -5295,7 +5299,7 @@ impl Engine {
         retry_delay: &mut Option<Duration>,
         unanswerable: &mut bool,
     ) -> Result<ByteStream> {
-        let response = self
+        let get = self
             .source_version
             .request(object.version.as_deref(), |version| {
                 self.client
@@ -5306,21 +5310,20 @@ impl Engine {
                     .customize()
                     .config_override(client::without_sdk_retries())
                     .send()
-            })
-            .await
-            .map_err(|e| {
-                if retryable(&e) {
-                    *retry_delay = Some(super::retry::error_delay(attempt, &e));
-                    client::get_error(e)
-                } else if client::archived(&e) {
-                    client::Archived.into()
-                } else if super::retry::permanent(&e) {
-                    *unanswerable = true;
-                    client::get_error(e)
-                } else {
-                    client::get_error(e).context(Permanent("object request refused".into()))
-                }
-            })?;
+            });
+        let response = client::whole_object(object.size, get).await.map_err(|e| {
+            if retryable(&e) {
+                *retry_delay = Some(super::retry::error_delay(attempt, &e));
+                client::get_error(e)
+            } else if client::archived(&e) {
+                client::Archived.into()
+            } else if super::retry::permanent(&e) {
+                *unanswerable = true;
+                client::get_error(e)
+            } else {
+                client::get_error(e).context(Permanent("object request refused".into()))
+            }
+        })?;
         client::check_planned_version(
             &object.key,
             self.options.source_version.as_deref(),
