@@ -207,10 +207,25 @@ impl Policy {
     }
 }
 
+/// What a message carries, which decides how it is compressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Content {
+    /// Part of one large file. Others like it follow and fill the send buffers,
+    /// so what writing them shows is enough.
+    PartOfFile,
+    /// What an end finds in its file system, as it is asked for at the start of
+    /// a copy. It goes out before anybody knows how far the peer is, and can be
+    /// nearly all that a copy sends. Even where a network is fast, compressing it
+    /// well takes no time to speak of: 0.1 ms more for a thousand entries.
+    Listing,
+    #[default]
+    Other,
+}
+
 pub struct Compressor {
     policy: Policy,
     link: Link,
-    large_file: bool,
+    content: Content,
     output: Vec<u8>,
     zstd: Option<(i32, zstd::bulk::Compressor<'static>)>,
 }
@@ -231,7 +246,7 @@ impl Compressor {
         Self {
             policy: Policy::new(),
             link,
-            large_file: false,
+            content: Content::default(),
             output: Vec::new(),
             zstd: None,
         }
@@ -242,13 +257,14 @@ impl Compressor {
     }
 
     /// Whether the frames that follow are parts of large files.
-    pub fn set_large_file(&mut self, large_file: bool) {
-        self.large_file = large_file;
+    pub fn set_content(&mut self, content: Content) {
+        self.content = content;
     }
 
     fn mode(&self) -> Mode {
         match self.policy.mode {
-            Mode::Lz4 if !self.large_file && self.link.is_slow() => Mode::Zstd1,
+            Mode::Lz4 if self.content == Content::Listing => Mode::Zstd1,
+            Mode::Lz4 if self.content == Content::Other && self.link.is_slow() => Mode::Zstd1,
             // Writes that did take long can have led to an even stronger one.
             mode => mode,
         }
@@ -268,7 +284,7 @@ impl Compressor {
     /// Every eligible frame is attempted, including after incompressible data.
     /// A compressed representation must save at least 1%, including its prefix.
     pub fn encode(&mut self, input: &[u8]) -> io::Result<Option<(u8, usize)>> {
-        if !self.large_file {
+        if self.content != Content::PartOfFile {
             self.link.begin();
         }
         // Another channel can find the link to be fast at any moment.
@@ -329,7 +345,7 @@ impl Compressor {
     /// A frame was written, however long it took. Parts of large files do not
     /// count: they can fill all send buffers at once, also on a slow link.
     pub fn sent(&self, bytes: usize) {
-        if !self.large_file {
+        if self.content != Content::PartOfFile {
             self.link.sent(bytes);
         }
     }
@@ -488,24 +504,27 @@ mod tests {
             channels.each_mut().map(codec)
         }
         assert_eq!(codecs(&mut channels, &text), [LZ4; 2], "nothing is known");
+        channels[1].set_content(Content::Listing);
+        assert_eq!(codecs(&mut channels, &text), [LZ4, ZSTD]);
+        channels[1].set_content(Content::Other);
         link.measured(FAR);
         assert_eq!(codecs(&mut channels, &text), [ZSTD; 2]);
         // It counts once. Later ones may have waited behind data.
         link.measured(Duration::from_micros(300));
         assert_eq!(codecs(&mut channels, &text), [ZSTD; 2]);
         // Large files are left to what their writes show.
-        channels[0].set_large_file(true);
+        channels[0].set_content(Content::PartOfFile);
         assert_eq!(codecs(&mut channels, &text), [LZ4, ZSTD]);
-        channels[0].set_large_file(false);
+        channels[0].set_content(Content::Other);
         // What its own writes showed counts if it is stronger.
         assert_eq!(channels[0].name(), "zstd level 1");
         channels[0].observe_write(MIN_SAMPLE_BYTES, SAMPLE_TIME);
         assert_eq!(channels[0].name(), "zstd level 3");
         channels[0].observe_write(1 << 30, Duration::from_millis(1));
         // Nor do they tell anything about the link.
-        channels[0].set_large_file(true);
+        channels[0].set_content(Content::PartOfFile);
         channels[0].sent(FAST_BYTES);
-        channels[0].set_large_file(false);
+        channels[0].set_content(Content::Other);
         assert_eq!(codecs(&mut channels, &text), [ZSTD; 2]);
         // Both change back once the link is found to be fast.
         let now = Instant::now();
