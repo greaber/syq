@@ -52,6 +52,7 @@ const _: () = assert!(MAX_WINDOW_BLOCKS * MIN_BLOCK >= MAX_WINDOW);
 const BLOCK_COST: Duration = Duration::from_micros(25);
 /// File data the source's queued replies may carry (`conn::SOURCE_REPLY_BYTES`).
 const SOURCE_DATA_IN_FLIGHT: u64 = 16 << 20;
+/// Blocks to ask a source for at a time that is limited to a bandwidth.
 const LIMITED_REQUESTS: usize = 8;
 /// Measurements count for about this many compared bytes, and the link's
 /// rate for about this much differing data, so that sizes follow a file or
@@ -291,7 +292,7 @@ impl Worker {
 
     /// With `seeded`, only small blocks around what a search did not find
     /// differ.
-    fn comparison_sizes(&self, seeded: bool) -> Sizes {
+    fn comparison_sizes(&self, idx: usize, seeded: bool) -> Sizes {
         let most = if seeded { MIN_BLOCK } else { u64::MAX };
         let configured = self.largest_comparison_block().min(most);
         let src_pipelines = self.src.supports_request_pipelining();
@@ -346,7 +347,7 @@ impl Worker {
             } else {
                 self.comparison.ahead()
             },
-            source_requests: if self.bandwidth_limited_remote_source() {
+            source_requests: if self.bandwidth_limited_remote_source() && self.moves.searched(idx) {
                 // What differs counts against the limit only once it is here.
                 LIMITED_REQUESTS
             } else if src_pipelines {
@@ -375,7 +376,7 @@ impl Worker {
             (range.idx, range.split)
         };
         let seeded = split == Some(crate::sched::RangeSplit::SEEDED);
-        let mut sizes = self.comparison_sizes(seeded);
+        let mut sizes = self.comparison_sizes(idx, seeded);
         #[cfg(debug_assertions)]
         crate::fsops::record_test_event(
             "SYQ_TEST_COMPARISON_REQUESTS",

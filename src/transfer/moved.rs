@@ -69,8 +69,16 @@ pub(super) struct Moves {
 }
 
 impl Moves {
-    /// Whether the file was searched, for the last time that this is asked.
+    pub fn begin(&self, idx: usize) {
+        self.searched.lock().unwrap().insert(idx);
+    }
+
     pub fn searched(&self, idx: usize) -> bool {
+        self.searched.lock().unwrap().contains(&idx)
+    }
+
+    /// `searched`, before the file is published or copied again.
+    pub fn end(&self, idx: usize) -> bool {
         self.searched.lock().unwrap().remove(&idx)
     }
 }
@@ -356,7 +364,6 @@ impl Worker {
             (None, None) => bail!("nothing to search for moved contents"),
         };
         search.number = self.moves.numbers.fetch_add(1, Relaxed) + 1;
-        self.moves.searched.lock().unwrap().insert(idx);
         let mut flow = Flow {
             left,
             windows: VecDeque::new(),

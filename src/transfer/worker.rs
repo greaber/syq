@@ -2705,7 +2705,10 @@ impl Worker {
         }
         self.progress.bytes_total.fetch_sub(size - to_send, Relaxed);
         let empty_guard = ranges.is_empty().then(|| self.sched.begin_publication(idx));
-        let split = searched.then_some(crate::sched::RangeSplit::SEARCHED);
+        let split = searched.then(|| {
+            self.moves.begin(idx);
+            crate::sched::RangeSplit::SEARCHED
+        });
         match self
             .sched
             .start_ranges_with(idx, ranges, upload_piece, split)
@@ -4732,8 +4735,7 @@ impl Worker {
         let destination_completed = !matches!(destination, DestinationAtRecheck::Unpublished);
         // The workers that compare what a search left open the source later
         // than it did, and could each have another version of it.
-        let replaced =
-            self.moves.searched(idx) && self.opts.source_replaced(&job.entry, now.as_ref());
+        let replaced = self.moves.end(idx) && self.opts.source_replaced(&job.entry, now.as_ref());
         if replaced || self.opts.source_changed(&job.entry, now.as_ref()) {
             // A retry is held to the same condition, which a file this
             // attempt already completed at the destination would fail.
