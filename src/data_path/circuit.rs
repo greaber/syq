@@ -47,6 +47,10 @@ fn check_identity(input: impl BufRead) -> Result<()> {
     let mut line = Vec::new();
     input.take(1024).read_until(b'\n', &mut line)?;
     ensure!(
+        !line.is_empty(),
+        "the data helper closed the connection before sending its build identity"
+    );
+    ensure!(
         line == greeting().as_bytes(),
         "data helper must run the same syq build"
     );

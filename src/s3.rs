@@ -755,7 +755,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         authorization::started::attach(&mut args)?;
         runtime()?.block_on(async {
             let engine = transfer::Engine::new(Arc::new(args.clone()), progress.clone()).await?;
-            let result = engine.run().await?;
+            engine.run().await?;
             // A relay signs as it streams, including metadata discovered
             // while reading and any multipart cleanup on the destination.
             if args.storage.source_authorization.is_some() {
@@ -766,7 +766,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
                     .finish()
                     .await?;
             }
-            anyhow::Ok(result)
+            anyhow::Ok(())
         })
     })();
     diagnostics::finish();
