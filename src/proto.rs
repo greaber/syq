@@ -2452,6 +2452,8 @@ pub(crate) enum WireResponse<Data> {
     },
     UdpListening {
         port: u16,
+        /// Where the client's SSH connection comes from, as seen from here.
+        client: Option<std::net::IpAddr>,
     },
     /// The peer understood the requested per-socket override but its kernel
     /// could not honor it. Keep this distinct from ordinary TCP reachability

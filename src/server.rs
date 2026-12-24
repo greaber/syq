@@ -1883,7 +1883,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     ),
                 };
                 match listening {
-                    Ok(port) => w.write_msg(&Response::UdpListening { port })?,
+                    Ok(port) => {
+                        let client = interfaces::ssh_addresses().map(|(client, _)| client);
+                        w.write_msg(&Response::UdpListening { port, client })?
+                    }
                     Err(e) => w.write_msg(&Response::Err(format!("{e:#}")))?,
                 }
             }

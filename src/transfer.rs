@@ -5519,6 +5519,7 @@ fn run_transfer(
     if !requested_tcp_listeners.is_empty() {
         let _setup = progress.clock.setup.begin();
         for (source, spec, requested) in requested_tcp_listeners {
+            let requested = requested.for_files(source);
             let ctl = if source { &mut src_ctl } else { &mut dst_ctl };
             match spec.begin_requested_tcp_setup(&mut **ctl, requested) {
                 Ok(pending) => pending_tcp_setups.push((spec, pending)),
