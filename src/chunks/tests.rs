@@ -142,7 +142,12 @@ fn a_short_chunk_is_never_found() {
         ],
     };
     let window = (0, old.len() as u64);
-    let found = find([&part].into_iter(), &[part.clone()], window, BLOCK as u32);
+    let found = find(
+        [&part].into_iter(),
+        std::slice::from_ref(&part),
+        window,
+        BLOCK as u32,
+    );
     assert_eq!(
         found,
         [Piece {
@@ -151,7 +156,7 @@ fn a_short_chunk_is_never_found() {
             len: 3 * BLOCK
         }]
     );
-    let found = find([&part].into_iter(), &[part.clone()], window, 1);
+    let found = find([&part].into_iter(), std::slice::from_ref(&part), window, 1);
     assert_eq!(found[0].len, old.len() as u64);
 }
 

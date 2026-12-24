@@ -63,7 +63,7 @@ fn a_search_that_finds_everything_covers_the_file_from_its_end() {
         assert!(windows.windows(2).all(|pair| pair[0].0 == pair[1].1));
         assert!(windows
             .iter()
-            .all(|w| w.0 % UNIT == 0 && w.1 - w.0 < WINDOW + UNIT));
+            .all(|w| w.0.is_multiple_of(UNIT) && w.1 - w.0 < WINDOW + UNIT));
         assert!(listed <= old.next_multiple_of(SEGMENT));
     }
 }
@@ -112,7 +112,7 @@ fn windows_begin_where_blocks_do() {
     let first = search.next(&mut left).unwrap();
     assert_eq!(first.1, GIB + 5);
     assert_eq!(left, (5 * UNIT, first.0));
-    assert!(first.0 % UNIT == 0 && first.1 - first.0 >= FIRST_WINDOW);
+    assert!(first.0.is_multiple_of(UNIT) && first.1 - first.0 >= FIRST_WINDOW);
     // What is left at the end is taken whole.
     let mut left = (5 * UNIT, 7 * UNIT);
     assert_eq!(search.next(&mut left), Some((5 * UNIT, 7 * UNIT)));

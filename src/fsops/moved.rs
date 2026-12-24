@@ -127,7 +127,7 @@ fn spoilt_for_test(pieces: &[Piece], window: (u64, u64)) -> Vec<Piece> {
                 piece.len = piece.len.div_ceil(3);
             }
         }
-        Ok("window") if window.0 / (64 << 20) % 2 == 0 => pieces.clear(),
+        Ok("window") if (window.0 / (64 << 20)).is_multiple_of(2) => pieces.clear(),
         _ => {}
     }
     pieces
