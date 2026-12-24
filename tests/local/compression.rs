@@ -22,6 +22,8 @@ fn sent(t: &Tmp, name: &str, round_trip: &str, args: &[&str], code: i32) -> u64 
         .env("XDG_CONFIG_HOME", t.path("config"))
         .env("XDG_CACHE_HOME", t.path("cache"))
         .env("SYQ_TEST_ROUND_TRIP_MS", round_trip)
+        // Neither end can keep that many busy, and then compress less.
+        .env("SYQ_TEST_PROCESSORS", "1000")
         .run()
         .unwrap();
     assert_eq!(output.status.code(), Some(code), "{output:?}");

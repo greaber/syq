@@ -12,7 +12,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const ZSTD: u8 = 1;
@@ -78,53 +78,70 @@ impl Link {
     /// A frame is about to be compressed.
     fn begin(&self) {
         if self.is_slow() {
-            let mut sample = self.0.sample.lock().unwrap_or_else(PoisonError::into_inner);
-            sample.get_or_insert_with(Sample::new);
+            self.begin_at(Instant::now(), processor_time);
         }
+    }
+
+    fn begin_at(&self, since: Instant, used: impl FnOnce() -> Duration) {
+        self.sample().get_or_insert_with(|| Sample {
+            since,
+            used: used(),
+            bytes: 0,
+        });
     }
 
     /// A frame of `bytes` was written.
     fn sent(&self, bytes: usize) {
-        if !self.is_slow() {
-            return;
+        if self.is_slow() {
+            self.sent_at(bytes, Instant::now(), processor_time, processors());
         }
-        let mut current = self.0.sample.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// `used` gives the processor time of this process, once it can count.
+    fn sent_at(
+        &self,
+        bytes: usize,
+        now: Instant,
+        used: impl FnOnce() -> Duration,
+        processors: usize,
+    ) {
+        let mut current = self.sample();
         let Some(sample) = current.as_mut() else {
             return;
         };
         sample.bytes += bytes;
-        let elapsed = sample.since.elapsed();
-        if sample.bytes < FAST_BYTES && elapsed < BUSY_TIME {
-            return;
+        let elapsed = now.saturating_duration_since(sample.since);
+        let busy = || {
+            let used = used().saturating_sub(sample.used);
+            used.as_secs_f64() >= BUSY * elapsed.as_secs_f64() * processors as f64
+        };
+        if (sample.bytes >= FAST_BYTES && elapsed <= FAST_TIME) || (elapsed >= BUSY_TIME && busy())
+        {
+            self.0.fast.store(true, Ordering::Relaxed);
+        } else if elapsed >= FAST_TIME {
+            *current = None;
         }
-        let used = processor_time().saturating_sub(sample.used);
-        let processors = std::thread::available_parallelism().map_or(1, usize::from);
-        match is_fast(sample.bytes, elapsed, used, processors) {
-            None => {}
-            Some(false) => *current = None,
-            Some(true) => self.0.fast.store(true, Ordering::Relaxed),
-        }
+    }
+
+    fn sample(&self) -> MutexGuard<'_, Option<Sample>> {
+        self.0.sample.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Sample {
-    fn new() -> Self {
-        Self {
-            since: Instant::now(),
-            used: processor_time(),
-            bytes: 0,
+/// How many processors this process may use. Finding out reads files.
+fn processors() -> usize {
+    static PROCESSORS: OnceLock<usize> = OnceLock::new();
+    *PROCESSORS.get_or_init(|| {
+        // Tests of what is compressed how must not depend on how busy they are.
+        #[cfg(debug_assertions)]
+        if let Some(count) = std::env::var("SYQ_TEST_PROCESSORS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+        {
+            return count;
         }
-    }
-}
-
-/// Whether a link that got this much through is a fast one, or its machine was
-/// as busy as if it were. None if it takes a longer sample to say.
-fn is_fast(bytes: usize, elapsed: Duration, used: Duration, processors: usize) -> Option<bool> {
-    let busy = used.as_secs_f64() >= BUSY * elapsed.as_secs_f64() * processors as f64;
-    if bytes >= FAST_BYTES || (elapsed >= BUSY_TIME && busy) {
-        return Some(true);
-    }
-    (elapsed >= FAST_TIME).then_some(false)
+        std::thread::available_parallelism().map_or(1, usize::from)
+    })
 }
 
 /// The processor time that this process has used.
@@ -412,25 +429,48 @@ mod tests {
         assert_eq!(policy.mode, Mode::Lz4);
     }
 
-    #[test]
-    fn a_link_is_fast_if_much_gets_through_or_the_processors_are_busy() {
-        let (mib, ms) = (|n: usize| n << 20, Duration::from_millis);
-        for (bytes, elapsed, used, processors, fast) in [
-            // Buffers took some of it at once. It takes longer to say.
-            (mib(5), ms(10), ms(8), 1, None),
-            (mib(5), ms(60), ms(60), 4, None),
-            (mib(5), ms(100), ms(60), 4, Some(false)),
-            // A small part of what a slow link is given to send.
-            (30 << 10, ms(100), ms(1), 1, Some(false)),
-            (mib(8), ms(90), ms(60), 4, Some(true)),
-            // Compressing less would leave time for the rest.
-            (mib(3), ms(60), ms(50), 1, Some(true)),
-            (mib(3), ms(60), ms(50), 2, None),
-            (mib(3), ms(100), ms(170), 2, Some(true)),
-        ] {
-            let found = is_fast(bytes, elapsed, used, processors);
-            assert_eq!(found, fast, "{bytes} bytes in {elapsed:?}, {used:?}");
+    /// Whether a link is fast after these frames, each with its bytes, when it
+    /// was written, and the processor time used until then.
+    fn is_fast(processors: usize, frames: &[(usize, u64, u64)]) -> bool {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let link = Link::default();
+        link.set_far(true);
+        for &(bytes, written, used) in frames {
+            // The channels take turns: they share what they find out.
+            let channel = link.clone();
+            channel.begin_at(start + ms(written), || ms(used));
+            channel.sent_at(bytes, start + ms(written), || ms(used), processors);
         }
+        !link.is_slow()
+    }
+
+    #[test]
+    fn a_link_is_fast_if_much_gets_through_in_a_short_time() {
+        let mib = |n: usize| n << 20;
+        assert!(!is_fast(4, &[(mib(4), 0, 0), (mib(3), 90, 9)]));
+        assert!(is_fast(4, &[(mib(4), 0, 0), (mib(4), 90, 9)]));
+        assert!(is_fast(4, &[(mib(4), 0, 0), (mib(4), 100, 9)]));
+        // As much, but in a longer time: a write that had to wait.
+        assert!(!is_fast(4, &[(mib(4), 0, 0), (mib(4), 101, 9)]));
+        assert!(!is_fast(4, &[(mib(4), 0, 0), (mib(40), 1500, 9)]));
+        // The next sample starts anew, and what is found out stays.
+        let late = [(mib(4), 0, 0), (mib(4), 1500, 9), (mib(1), 1600, 9)];
+        assert!(!is_fast(4, &late));
+        assert!(is_fast(4, &[&late[..], &[(mib(7), 1650, 9)]].concat()));
+        assert!(is_fast(4, &[(mib(8), 0, 0), (1, 5000, 9), (1, 9000, 9)]));
+    }
+
+    #[test]
+    fn a_link_counts_as_fast_if_compressing_less_would_leave_time_for_the_rest() {
+        let used =
+            |processors, written, used| is_fast(processors, &[(1, 0, 0), (1, written, used)]);
+        assert!(used(1, 50, 41));
+        assert!(!used(1, 50, 39));
+        assert!(!used(2, 50, 79));
+        assert!(used(2, 100, 161));
+        // Too soon to say.
+        assert!(!used(1, 49, 49));
     }
 
     #[test]
@@ -457,13 +497,13 @@ mod tests {
         channels[0].observe_write(MIN_SAMPLE_BYTES, SAMPLE_TIME);
         assert_eq!(channels[0].name(), "zstd level 3");
         channels[0].observe_write(1 << 30, Duration::from_millis(1));
-        // Neither channel sends that much, but both together do. A machine
-        // that stops in between makes it start over.
-        let together = |channels: &mut [Compressor; 2]| {
-            channels.iter().for_each(|c| c.sent(FAST_BYTES / 2));
-            codecs(channels, &text) == [LZ4; 2]
-        };
-        assert!((0..100).any(|_| together(&mut channels)));
+        // Both change back once the link is found to be fast.
+        let now = Instant::now();
+        for channel in &channels {
+            channel.link.begin_at(now, Duration::default);
+            channel.link.sent_at(FAST_BYTES, now, Duration::default, 1);
+        }
+        assert_eq!(codecs(&mut channels, &text), [LZ4; 2]);
 
         let near = Link::default();
         near.measured(FAR - Duration::from_nanos(1));
