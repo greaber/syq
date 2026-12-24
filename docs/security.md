@@ -497,8 +497,9 @@ sooner. Commands in a loop can keep two running.
 A connection through a jump host or another proxy closes with its command. So
 does that of a [stream mapping](stream-mappings.md), and one made with SSH debug
 output or a log file, or with SSH settings that forward ports or name a file by
-a relative path. To close another connection with its command, add `--rsh 'ssh -o ControlPersist=no'` if the command takes
-`--rsh`. Each of its data connections over SSH then logs in separately.
+a relative path. To close another connection with its command, add
+`--rsh 'ssh -o ControlPersist=no'` if the command takes `--rsh`. Each of its data
+connections over SSH then logs in separately.
 
 A copy from or to a pipe can end while more of its logins are under way, also
 through a jump host. Each of these connections closes as soon as it has logged

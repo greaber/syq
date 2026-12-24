@@ -363,20 +363,25 @@ fn an_interrupted_copy_from_a_pipe_ends_its_login() {
 /// The copy is complete, but syq still waits for its sessions to end.
 #[test]
 fn a_signal_while_a_copy_from_a_pipe_closes_its_connections_ends_its_login() {
-    let server = Server::new();
-    assert_eq!(server.copy(|_| ()), [KEPT]);
-    write(&server.t.path("lingers"), b"");
-    let target = server.t.s("copy");
-    let mut syq = server.piped(&["--src-fd", "0", "--to", "server", "--as", &target]);
-    syq.stdin.take().unwrap().write_all(b"payload").unwrap();
-    wait_for("the end", Duration::from_secs(20), || {
-        server.t.path("lingering").exists()
-    });
-    unsafe { libc::kill(syq.id() as i32, libc::SIGTERM) };
-    syq.wait_with_output().unwrap();
-    fs::remove_file(server.t.path("lingers")).unwrap();
-    assert_eq!(server.logged(), ["joins", "joins", "is told to end"]);
-    assert_eq!(server.copy(|_| ()), [KEPT]);
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let server = Server::new();
+        assert_eq!(server.copy(|_| ()), [KEPT]);
+        write(&server.t.path("lingers"), b"");
+        let target = server.t.s("copy");
+        let mut syq = server.piped(&["--src-fd", "0", "--to", "server", "--as", &target]);
+        syq.stdin.take().unwrap().write_all(b"payload").unwrap();
+        wait_for("the end", Duration::from_secs(20), || {
+            server.t.path("lingering").exists()
+        });
+        unsafe { libc::kill(syq.id() as i32, signal) };
+        let output = syq.wait_with_output().unwrap();
+        // It has been published.
+        let expected = (signal == libc::SIGHUP).then_some(signal);
+        assert_eq!(output.status.signal(), expected, "{output:?}");
+        fs::remove_file(server.t.path("lingers")).unwrap();
+        assert_eq!(server.logged(), ["joins", "joins", "is told to end"]);
+        assert_eq!(server.copy(|_| ()), [KEPT]);
+    }
 }
 
 /// How many sessions the ssh here has opened, and how many commands used one
@@ -933,19 +938,22 @@ fn a_login_to_a_host_not_known_yet_is_shared_as_well() {
 /// By itself it would wait for the server to end the session.
 #[test]
 fn an_interrupted_command_ends_its_login() {
-    interrupt(&Server::new(), KEPT);
+    interrupt(&Server::new(), KEPT, &["source"]);
+    interrupt(&Server::new(), KEPT, &["--src-fd", "0"]);
 }
 
 /// What the signal does to its ssh does not mean that the login is of no use.
 #[test]
 fn an_interrupted_command_ends_a_login_it_took_over_and_makes_none() {
-    let server = Server::new();
-    assert_eq!(server.copy(|_| ()), [KEPT]);
-    interrupt(&server, "joins");
+    for source in [&["source"][..], &["--src-fd", "0"]] {
+        let server = Server::new();
+        assert_eq!(server.copy(|_| ()), [KEPT]);
+        interrupt(&server, "joins", source);
+    }
 }
 
 /// Interrupt a command whose remote syq hangs, once its ssh has logged `ready`.
-fn interrupt(server: &Server, ready: &str) {
+fn interrupt(server: &Server, ready: &str, source: &[&str]) {
     let hangs = server.t.path("hangs");
     let script = format!("#!/bin/sh\n: > {}\nexec sleep 60\n", server.t.s("hanging"));
     executable(&hangs, script.as_bytes());
@@ -965,9 +973,11 @@ fn interrupt(server: &Server, ready: &str) {
         })
     };
     let mut syq = server
-        .syq(&["cp", "--no-tcp", "source", "--to", "server", "--as", "copy"])
-        .arg("--syq-path")
+        .syq(&["cp", "--no-tcp"])
+        .args(source)
+        .args(["--to", "server", "--as", "copy", "--syq-path"])
         .arg(&hangs)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)

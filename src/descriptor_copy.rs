@@ -140,7 +140,6 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         (signals, crate::process::signals::hang_up()?)
     };
     crate::process::signals::mark_operation_ends_its_login();
-    let mut hung_up = false;
     let result = runtime.block_on(async {
         let (sigint, term) = &mut *signals;
         tokio::select! {
@@ -149,7 +148,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
             }
             _ = sigint.recv() => Ok(false),
             _ = term.recv() => Ok(false),
-            _ = hang_up.recv() => { hung_up = true; Ok(false) },
+            _ = hang_up.recv() => Ok(false),
         }
     });
     let result = match result {
@@ -159,11 +158,6 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
         _ => Err(anyhow::anyhow!("descriptor copy cancelled")),
     };
     cancelled.store(true, Relaxed);
-    controls.progress.stop();
-    if let Some(ticker) = ticker {
-        let _ = ticker.join();
-    }
-    controls.finish(result.as_ref().err());
     // A caller-owned quiet pipe cannot be interrupted by changing its shared
     // flags, so after a signal, workers can still be waiting here. They would
     // panic without the runtime's timer, and they keep the session, whose end
@@ -171,9 +165,16 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     std::mem::forget(runtime);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     crate::private_broker::clean_up(deadline);
-    if hung_up {
+    if crate::process::signals::operation_was_hung_up() {
         // As without a listener.
         let _ = signal_hook::low_level::emulate_default_handler(libc::SIGHUP);
     }
+    // What follows can wait for someone to read it. Another signal ends that.
+    drop((signals, hang_up));
+    controls.progress.stop();
+    if let Some(ticker) = ticker {
+        let _ = ticker.join();
+    }
+    controls.finish(result.as_ref().err());
     result.map(|()| 0)
 }

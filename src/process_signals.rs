@@ -5,12 +5,13 @@
 //! applies the normal termination action when no live operation handles it.
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 static OPERATION_CANCELS: AtomicBool = AtomicBool::new(false);
-static OPERATION_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// The first signal that such an operation has received, or 0.
+static OPERATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static OPERATION_ENDS_ITS_LOGIN: AtomicBool = AtomicBool::new(false);
 
 /// This process runs an operation that cancels gracefully on SIGINT and
@@ -38,7 +39,17 @@ pub(crate) fn operation_may_leave_its_login() -> bool {
 
 /// Whether such an operation has received one of them.
 pub(crate) fn operation_is_cancelled() -> bool {
-    OPERATION_CANCELLED.load(Ordering::Relaxed)
+    OPERATION_SIGNAL.load(Ordering::Relaxed) != 0
+}
+
+/// Whether the first one was that its terminal closed.
+pub(crate) fn operation_was_hung_up() -> bool {
+    OPERATION_SIGNAL.load(Ordering::Relaxed) == libc::SIGHUP
+}
+
+/// Whether one of them is about to end this process as if it had no listener.
+pub(super) fn operation_is_ending() -> bool {
+    OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed) && operation_is_cancelled()
 }
 
 struct State {
@@ -184,9 +195,13 @@ impl OperationSignal {
         } else {
             let listener = signal(kind)?;
             // The listener can be polled much later, or not any more.
-            let note = || OPERATION_CANCELLED.store(true, Ordering::Relaxed);
-            // Only an atomic runs in the handler.
-            unsafe { signal_hook::low_level::register(kind.as_raw_value(), note) }?;
+            let signal = kind.as_raw_value();
+            let note = move || {
+                let relaxed = Ordering::Relaxed;
+                let _ = OPERATION_SIGNAL.compare_exchange(0, signal, relaxed, relaxed);
+            };
+            // Only an atomic is used in the handler.
+            unsafe { signal_hook::low_level::register(signal, note) }?;
             Ok(Self(Some(listener)))
         }
     }
@@ -327,6 +342,24 @@ mod tests {
                     }
                 });
             }
+            "operation-ends-its-login" => {
+                drop(initial);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let entered = runtime.enter();
+                let signals = interrupt_and_terminate().unwrap();
+                let is_terminating = crate::process::termination::is_terminating;
+                assert!(!operation_is_cancelled());
+                // Nothing polls the listeners.
+                terminate();
+                assert!(operation_is_cancelled() && !operation_was_hung_up());
+                assert!(!is_terminating());
+                mark_operation_ends_its_login();
+                assert!(is_terminating());
+                drop((signals, entered));
+            }
             _ => panic!("unknown signal test mode"),
         }
         terminate();
@@ -342,6 +375,7 @@ mod tests {
             "last-drop",
             "failed-install",
             "tokio-ignore-interrupt",
+            "operation-ends-its-login",
             "inherited-ignore",
         ] {
             let mut command = Command::new(std::env::current_exe().unwrap());

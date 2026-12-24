@@ -1013,22 +1013,70 @@ fn an_interrupted_stream_says_only_that_and_leaves_nothing_behind() {
         }
         let mut child = command.start().unwrap();
         let mut pipe = child.stdin.take().unwrap();
-        // Little enough for one worker. The server can complain about others that
-        // it still starts then.
-        let data = 1 << 20;
+        let data = 9 << 20;
         pipe.write_all(&vec![7; data]).unwrap();
         wait_for_bytes(&t.path("into"), data as u64);
         assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
         let output = child.wait_with_output().unwrap();
         drop(pipe);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+        // The server can complain about workers that it still starts then.
         let told = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(told, "syq: descriptor copy cancelled\n");
+        let told: Vec<_> = (told.lines())
+            .filter(|line| !line.starts_with("syq server: "))
+            .collect();
+        assert_eq!(told, ["syq: descriptor copy cancelled"]);
         assert_eq!(private_temporary_leftovers(&t.runtime()), [""; 0]);
         wait_until("the removal of the partial file", || {
             fs::read_dir(t.path("into")).unwrap().next().is_none()
         });
     }
+}
+
+/// If nobody reads its results, a second signal ends syq.
+#[test]
+fn a_second_signal_ends_an_interrupted_stream_that_cannot_report() {
+    let t = Tmp::new();
+    write(&t.path("go"), b"");
+    fs::create_dir(t.path("into")).unwrap();
+    let target = t.s("into/target");
+    let place = ["--src-fd", "0", "--to", "server", "--as", &target];
+    let (_unread, results) = std::os::unix::net::UnixStream::pair().unwrap();
+    let filled = results.try_clone().unwrap();
+    let mut command = command(&t, &[&place[..], &["--results-fd", "1"]].concat());
+    command.stdout(std::os::fd::OwnedFd::from(results));
+    // Whatever the test runner ignores.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut child = command.start().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(b"data").unwrap();
+    wait_for_bytes(&t.path("into"), 4);
+    let send = |piece: &[u8]| unsafe {
+        let piece = (piece.as_ptr().cast(), piece.len());
+        libc::send(filled.as_raw_fd(), piece.0, piece.1, libc::MSG_DONTWAIT)
+    };
+    while send(&[0; 1 << 10]) > 0 {}
+    let interrupt = || assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    interrupt();
+    // It has cleaned up, and reports.
+    wait_until("the end of its login", || {
+        private_temporary_leftovers(&t.runtime()).is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    interrupt();
+    let mut status = None;
+    wait_until("the end", || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    });
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.unwrap().signal(), Some(libc::SIGINT));
+    drop(pipe);
 }
 
 #[test]
