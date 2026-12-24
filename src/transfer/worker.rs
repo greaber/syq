@@ -4233,9 +4233,8 @@ impl Worker {
         let mut read_failed = false;
         let mut expected = start;
         // A slow SSH login can outlast all the others with too little
-        // left for an ordinary steal. Compare progress on this file over
-        // the life of this stream so a slow link alone isn't evidence.
-        let download = (self.opts.src_remote
+        // left for an ordinary steal.
+        let mut download = (self.opts.src_remote
             && !self.opts.dst_remote
             && self.automatic_remote_batches()
             && self.src.uses_ssh()
@@ -4244,10 +4243,10 @@ impl Worker {
             // Opening the stream can read the deferred configuration
             // reply. Use its round trip for the first handoff as well.
             self.settle_setup_latency();
-            (
+            crate::streaming::DownloadPace::new(
                 job.done().load(Relaxed),
-                self.gate.active() as u64,
-                std::time::Instant::now(),
+                self.gate.active(),
+                self.range_latency_target(),
             )
         });
         let result = (|| -> Result<()> {
@@ -4371,13 +4370,12 @@ impl Worker {
                 self.progress.add_bytes(claimed);
                 let before = job.done().fetch_add(claimed, Relaxed);
                 *credited += claimed;
-                // Require a sustained lag behind half the per-worker file
-                // rate. Count the latest frame against this reader before
+                // Count the latest frame against this reader before
                 // including it in the file total, to err on the safe side.
-                if download.is_some_and(|(initial, workers, since)| {
-                    before.saturating_sub(initial) > (expected - start).saturating_mul(2 * workers)
-                        && since.elapsed() >= 2 * self.range_latency_target()
-                }) {
+                if download
+                    .as_mut()
+                    .is_some_and(|pace| pace.lagging(before, expected - start, self.gate.active()))
+                {
                     let window = self
                         .opts
                         .tuning
