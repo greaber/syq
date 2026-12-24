@@ -2396,3 +2396,66 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
     drop((writer, reader));
     served.join().unwrap().unwrap();
 }
+
+#[test]
+fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec() {
+    let root = crate::test_support::tempdir().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, b"text that compresses\n".repeat(1000)).unwrap();
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let serving = std::thread::spawn(move || {
+        let session = ServeSession {
+            over_ssh: true,
+            ..ServeSession::new(Default::default())
+        };
+        serve(server.try_clone().unwrap(), server, session)
+    });
+    let mut writer = FrameWriter::new(client.try_clone().unwrap(), true);
+    writer
+        .write_msg(&Request::Hello {
+            compress: true,
+            debug: false,
+            token: Vec::new(),
+            role: ConnectionRole::Control,
+        })
+        .unwrap();
+    let hello = FrameReader::new(client.try_clone().unwrap()).read_msg::<Response>();
+    assert!(matches!(hello.unwrap(), Response::HelloOk { .. }));
+    let path = || file.as_os_str().as_bytes().to_vec();
+    let range = || Request::ReadRange {
+        path: path(),
+        source: None,
+        attempt: 0,
+        off: 0,
+        len: 20_000,
+    };
+    let small = || {
+        Request::ReadSmallBatch(vec![crate::proto::SmallRead {
+            path: path(),
+            source: None,
+            attempt: 0,
+            len: 20_000,
+        }])
+    };
+    let mut codec = |request| {
+        writer.write_msg(&request).unwrap();
+        // A frame starts with its length, which counts the codec after it.
+        let mut start = [0; 5];
+        (&client).read_exact(&mut start).unwrap();
+        let length = u32::from_le_bytes(start[..4].try_into().unwrap()) as usize;
+        let mut body = vec![0; length - 1];
+        (&client).read_exact(&mut body).unwrap();
+        start[4]
+    };
+    use crate::compression::{LZ4, ZSTD};
+    assert_eq!([codec(range()), codec(small())], [LZ4, LZ4]);
+    let mut notice = FrameWriter::with_preamble_written(client.try_clone().unwrap(), true);
+    notice.write_msg(&Request::IsFar).unwrap();
+    // Parts of large files are left to what writing them shows.
+    assert_eq!([codec(range()), codec(small())], [LZ4, ZSTD]);
+    client.shutdown(std::net::Shutdown::Both).unwrap();
+    let _ = serving.join().unwrap();
+}
