@@ -1974,6 +1974,18 @@ impl Planner<'_> {
         result
     }
 
+    /// Keep partials where a file with one of these names, which this copy
+    /// reads or writes, could be taken for one
+    /// (`Progress::partials_may_be_payload`).
+    pub(super) fn note_partial_names<'n>(&self, paths: impl IntoIterator<Item = &'n [u8]>) {
+        if paths
+            .into_iter()
+            .any(|path| is_partial_name(OsStr::from_bytes(split_name(path).1)))
+        {
+            self.progress.partials_may_be_payload.store(true, Relaxed);
+        }
+    }
+
     /// Consume an already-acquired NDJSON mapping manifest: each entry claims
     /// exactly one source object (relative to `src_root`) at an explicit
     /// destination (relative to `dst_root`). The caller buffers the complete
@@ -1989,6 +2001,9 @@ impl Planner<'_> {
     ) -> Result<()> {
         use std::collections::{HashMap, HashSet};
         self.mapping_mode = true;
+        for (_, manifest) in &entries {
+            self.note_partial_names([manifest.src.as_slice(), &manifest.dst]);
+        }
         let source_base = self
             .active_source
             .clone()
@@ -2405,26 +2420,10 @@ impl Planner<'_> {
         if self.collision {
             return Ok(());
         }
-        if self.source_partials > 0 {
-            let mut payload = self
-                .progress
-                .partial_named_payload
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            payload.extend(
-                mapped
-                    .others
-                    .iter()
-                    .filter(|planned| {
-                        planned.e.kind == Kind::File
-                            && planned
-                                .dst
-                                .rsplit(|&byte| byte == b'/')
-                                .next()
-                                .is_some_and(|name| is_partial_name(OsStr::from_bytes(name)))
-                    })
-                    .map(|planned| planned.dst.clone()),
-            );
+        // Before any of these files is queued. A mapping can give a file named
+        // as a partial another name, or another file such a name.
+        for planned in &mapped.others {
+            self.note_partial_names([planned.src.as_slice(), &planned.dst]);
         }
         self.inspect_destination_batch(&mut mapped, early.take())?;
         match &mut self.buffer {

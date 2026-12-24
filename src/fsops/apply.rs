@@ -20,9 +20,9 @@ pub(super) fn op_path(op: &Op) -> &[u8] {
 /// receiver's session never creates missing parents on the way
 /// (`create_missing_parents`): each directory it creates passes its
 /// authority.
-/// Told the directory a new directory was made in, once a creation made
-/// one (`mkdir_rooted`).
-pub(super) type MadeDirectory<'a> = Option<&'a (dyn Fn(&File) + Sync)>;
+/// Told of a new directory, and the directory it was made in, once a
+/// creation made one (`mkdir_rooted`).
+pub(super) type MadeDirectory<'a> = Option<&'a (dyn Fn(&RootedTarget, &File) + Sync)>;
 
 pub(super) fn apply_one(
     op: &Op,
@@ -996,8 +996,8 @@ pub(crate) fn created_directory_mode_permitted(permitted: u32, proposed: u32, cu
 /// Create the directory `target` names, or accept an existing one as the
 /// condition allows, without changing an existing directory. With `identify`,
 /// return the identity of a directory this call created; `None` means it
-/// found one already there. `made` is told the directory a directory this
-/// call created is in.
+/// found one already there. `made` is told of a directory this call
+/// created, and the directory it is in.
 fn mkdir_rooted(
     target: &RootedTarget,
     mode: u32,
@@ -1027,7 +1027,7 @@ fn mkdir_rooted(
         {
             Ok(()) => {
                 if let Some(made) = made {
-                    made(parent.directory());
+                    made(target, parent.directory());
                 }
                 let created = identify
                     .then(|| {
