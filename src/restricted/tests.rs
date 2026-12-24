@@ -4560,6 +4560,33 @@ fn prune_lookup_is_confined_to_authorized_observation_paths() {
 }
 
 #[test]
+fn names_are_only_looked_for_where_the_authority_allows() {
+    let temporary = crate::test_support::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let authority = test_authority(&root, DeletionPolicy::Forbid, 4);
+    let file = target.join("file");
+    fs::write(&file, b"data").unwrap();
+    let names = |paths: [&Path; 2]| Request::FindNames {
+        paths: paths
+            .map(|path| path.as_os_str().as_bytes().to_vec())
+            .into(),
+    };
+    let mut request = names([&file, &target.join("missing")]);
+    authority.authorize(&mut request, false).unwrap();
+    let response = authority.test_ops().handle(&request);
+    let proto::Response::NamesFound(found) = response else {
+        panic!("names not found: {response:?}")
+    };
+    let inode = fs::metadata(&file).unwrap().ino();
+    assert_eq!(found[0].unwrap().ino, inode);
+    assert_eq!(found[1], None);
+    let mut outside = names([&file, &root.join("other")]);
+    assert!(authority.authorize(&mut outside, false).is_err());
+}
+
+#[test]
 fn authority_rejects_scope_and_option_escalation() {
     let temporary = crate::test_support::tempdir().unwrap();
     let root = temporary.path().join("root");

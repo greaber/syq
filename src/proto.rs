@@ -1715,6 +1715,12 @@ pub(crate) enum WireRequest<Data> {
         #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
         paths: Vec<PathBytes>,
     },
+    /// Tell for names at the destination that look alike whether they are entries of
+    /// their own. As with `PruneLookup`, only a missing one is None.
+    FindNames {
+        #[serde(with = "crate::wire_budget::budgeted_vec_bytes")]
+        paths: Vec<PathBytes>,
+    },
     ConfigureHashing(crate::hashing::HashPolicy),
     ValidateDigest {
         path: PathBytes,
@@ -2327,6 +2333,7 @@ impl Request {
                 | Request::PrepareSmallFiles(_)
                 | Request::CopySmallFiles(_)
                 | Request::PruneLookup { .. }
+                | Request::FindNames { .. }
                 | Request::DestinationResults { .. }
                 | Request::FinishDestinationResults
                 | Request::MappingChunk { .. }
@@ -2563,6 +2570,8 @@ pub(crate) enum WireResponse<Data> {
     ScanContents(Vec<(PathBytes, SmallBlock)>),
     /// Reply to NewFileOwner.
     NewFileOwner(NewFileOwner),
+    /// Reply to FindNames, in order.
+    NamesFound(Vec<Option<FoundName>>),
     /// The planner should request directory and leaf metadata separately.
     BatchPlanDeferred,
     /// A logical `len`-byte block at `off` encoded as its allocated `extents`,
@@ -2579,6 +2588,17 @@ pub(crate) enum WireResponse<Data> {
     SnapshotNotices(u8),
     /// A successful ConfigureTransferHashing response with optional worker limits.
     Configured(crate::resources::Capacity),
+}
+
+/// What a name leads to (`Request::FindNames`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FoundName {
+    pub dev: u64,
+    pub ino: u64,
+    /// Whether its directory lists this very name. This is known only where the
+    /// numbers do not tell: for a file with several links, and where each name can
+    /// have its own number.
+    pub listed: Option<bool>,
 }
 
 /// Who a file the receiver creates in the destination belongs to.
@@ -3023,9 +3043,9 @@ impl SizeHint for Request {
                     .sum::<usize>()
                     + 16
             }
-            Request::StatMany { paths, .. } | Request::PruneLookup { paths, .. } => {
-                paths.iter().map(|p| p.len() + 8).sum::<usize>() + 16
-            }
+            Request::StatMany { paths, .. }
+            | Request::PruneLookup { paths, .. }
+            | Request::FindNames { paths } => paths.iter().map(|p| p.len() + 8).sum::<usize>() + 16,
             Request::PlanBatch {
                 directories,
                 others,

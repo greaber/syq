@@ -2442,6 +2442,9 @@ impl Planner<'_> {
     }
 
     pub(super) fn finish_planning(&mut self) -> Result<()> {
+        if let Some(lookalikes) = &mut self.lookalikes {
+            lookalikes.close();
+        }
         if self.buffer.is_none() {
             self.retire_planning_state();
         }
@@ -2614,7 +2617,9 @@ impl Planner<'_> {
                 continue;
             }
             if let Some(lookalikes) = &mut self.lookalikes {
-                lookalikes.note(&dst, &e);
+                if claim != Claim::Weak {
+                    lookalikes.note(&dst_rel, claim == Claim::Dir);
+                }
             }
             self.record_fresh_entry(&dst, &dst_rel, src_root, &e, new_capacity_object)?;
             let src = match self.src_overrides.get(&e.path) {

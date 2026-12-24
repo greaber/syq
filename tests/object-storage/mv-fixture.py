@@ -589,7 +589,12 @@ def one_entry(s3):
         "$@"; ended=$?; find folded/d -type f >found; exit $ended
     """
     command = ['mv', '--from', 's3://bucket', *s3, '--src-dir', 'from', '--into', 'folded/d']
-    for names, moves in (('File', 'file', 'other'), False), (('File', 'files', 'other'), True):
+    # No object says that there is a folder, and two of those can be one as well.
+    for names, moves in (
+        (('File', 'file', 'other'), False), (('File', 'files', 'other'), True),
+        (('A/x', 'a/x', 'other'), False), (('A/x', 'a/y', 'other'), True),
+        (('e\u00e1', '\u00e9a', '\u00c9A'), False),
+    ):
         OBJECTS.clear()
         OBJECTS.update({f'from/{name}': name.encode() for name in names})
         shutil.rmtree(Path(TEMP, 'folded'), ignore_errors=True)

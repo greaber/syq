@@ -34,7 +34,7 @@ use crate::{
     hashing::{Digest, HashAlgorithm},
     progress::Progress,
     rooted::{RelativePath, Root},
-    transfer::CopyProblem,
+    transfer::{lookalikes, CopyProblem},
 };
 use anyhow::{bail, Context, Result};
 use aws_sdk_s3::{
@@ -1208,7 +1208,7 @@ impl Engine {
                 // (`transfer::lookalikes`). For a move, all are known by now.
                 let moves = self.args.copy_policy.moving && !self.args.dry_run;
                 let paths = plan.iter().filter(|_| moves).map(|job| job.path.as_bytes());
-                let alike = crate::transfer::lookalikes::among(paths);
+                let alike = lookalikes::among(paths);
                 let mut timed = |job| (job, service_times.next().flatten());
                 let mut end_if_failed = |result: Result<()>| {
                     if result.is_err() && !self.cancelled.load(Relaxed) {
@@ -1240,14 +1240,13 @@ impl Engine {
                 }
                 finishes = true;
                 self.progress.finish_transfer();
-                let find = |path: &[u8]| {
-                    let found = destination.root.metadata(&RelativePath::new(path).ok()?);
-                    found.ok().map(|found| (found.dev, found.ino, found.nlink))
-                };
-                for pair in &alike {
-                    if let (Some(one), Some(other)) = (find(&pair.one), find(&pair.other)) {
-                        pair.report_conflict(one, other, &self.progress);
-                    }
+                if !alike.is_empty() {
+                    let root = &destination.root;
+                    let minimum = crate::fsops::parallel_minimum(root.on_network_file_system());
+                    let paths = lookalikes::paths(&alike);
+                    let found = crate::fsops::names::find_names(root, &paths, minimum)
+                        .context("look for the moved files")?;
+                    lookalikes::report_conflicts(&alike, found, b"", &self.progress)?;
                 }
                 #[cfg(debug_assertions)]
                 crate::fsops::test_race_barrier(

@@ -8,18 +8,20 @@
 //! Only if some look alike does it see at its end where they lead.
 
 use super::planner::Planner;
-use super::spelling::Alike;
+use super::spelling::{Alike, Way};
+use super::{join, ok, source_request_bytes, SOURCE_BATCH_PATH_BYTES};
+use crate::conn::Conn;
 use crate::output::display_name;
 use crate::progress::Progress;
-use crate::proto::{Entry, Kind, PathBytes};
-use anyhow::{Context, Result};
-use std::collections::{hash_map, HashMap};
+use crate::proto::{FoundName, PathBytes, Request, Response};
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::{hash_map, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 
-/// Large directories are scanned in parts, and some of them in turns. So names
-/// can go to one again after as many others as are scanned together, twice.
+/// A scan takes several directories in turns, and large ones in parts. So a directory
+/// has all its names once names went to this many others since.
 const IN_TURNS: usize = 2 * crate::scan::TOGETHER;
 
 /// From how many names on it is worth starting a thread.
@@ -29,94 +31,116 @@ const MANY: usize = 1024;
 /// processor is written much faster.
 const PORTION: usize = 128 << 10;
 
+/// How many portions can wait for the thread.
+const WAITING: usize = 16;
+
 /// Finds those destinations of a move that look alike. The planner, which the copy
 /// can wait for, only writes them down. A thread compares them.
 pub(super) struct Lookalikes {
     /// No directory gets names from several sources.
     one_source: bool,
     written: Written,
-    /// Once there are many names.
-    thread: Option<Comparing>,
+    comparing: Comparing,
 }
 
 /// Paths one after the other.
 #[derive(Default)]
 struct Written {
     paths: Vec<u8>,
+    /// Twice where each ends, and one more if it is a directory.
     ends: Vec<usize>,
-    /// The device and inode of sources with several hard links, and where in `ends`
-    /// they are.
-    links: Vec<(usize, (u64, u64))>,
 }
 
-/// The names that went into each directory lately.
-struct Directories {
-    alike: Alike,
-    /// How many directories to know the names of.
-    most: usize,
-    known: Vec<Directory>,
-    /// Where in `known` the one with a number is.
-    places: HashMap<u64, usize, BuildHasherDefault<Numbered>>,
-    last: usize,
-    turns: u64,
-    /// The sources with several links, by the number of the name.
-    links: HashMap<u64, (u64, u64), BuildHasherDefault<Numbered>>,
-    found: Vec<Pair>,
+/// Who compares the names.
+enum Comparing {
+    /// There are only few yet.
+    Later,
+    Thread {
+        thread: JoinHandle<Vec<Look>>,
+        /// None once there are no more.
+        written: Option<SyncSender<Written>>,
+        /// What has been compared comes back to be written again. To get new memory
+        /// each time would take longer than to write.
+        compared: Receiver<Written>,
+    },
+    /// There can be no more threads.
+    Here(Box<Names>),
 }
 
-struct Directory {
-    number: u64,
-    path: PathBytes,
-    /// The last turn in which a name went to it.
-    turn: u64,
-    /// Each name, and a slash.
-    names: Vec<u8>,
-    /// Where in `names` the one with a number is.
-    seen: HashMap<u64, usize, BuildHasherDefault<Numbered>>,
-    /// Two names here differ only in the case of ASCII letters. Whether that makes
-    /// them one entry holds for all others of that kind.
-    differs_in_case: bool,
-}
-
-/// Two destinations that look alike.
+/// Paths that must not be one entry, or else others are.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Pair {
-    pub(crate) one: PathBytes,
-    pub(crate) other: PathBytes,
-    /// Both come from one source file, by two hard links.
-    linked: bool,
+pub(crate) struct Look {
+    paths: Vec<PathBytes>,
+    /// Those others: the same names in directories that `paths` are.
+    /// Empty if it is about `paths` themselves.
+    beneath: PathBytes,
+    /// How many more this answers for.
+    more: usize,
 }
 
-/// What is found at a destination: its device and inode, and its number of links.
-pub(crate) type Found = (u64, u64, u64);
-
-impl Pair {
-    /// Whether both names lead to one entry.
-    fn is_one_entry(&self, one: Found, other: Found) -> bool {
-        // Two hard links of one file are two entries, unless it has only one.
-        let links = self.linked && one.2 > 1;
-        (one.0, one.1) == (other.0, other.1) && !links
-    }
-
-    /// Fail the copy if so: then one source is not there, and a move that fails
-    /// removes none.
-    pub(crate) fn report_conflict(&self, one: Found, other: Found, progress: &Progress) {
-        if self.is_one_entry(one, other) {
-            let message = format!(
-                "syq: {} and {} are one entry at the destination, which takes such names for the same, so only one of the two is there; rename one to move both",
-                display_name(&self.one),
-                display_name(&self.other),
-            );
-            progress.error_classified(&message, Some("conflict"), None);
-        }
-    }
+/// Names that went to a move's destination.
+struct Names {
+    alike: Alike,
+    one_source: bool,
+    now: Now,
+    turns: usize,
+    /// Directories of a single source that can still get names, those in them, and up
+    /// to `most` in all.
+    recent: HashMap<PathBytes, Recent>,
+    most: usize,
+    spare: Vec<Table>,
+    /// Directories to keep to the end, with their places in `kept` and their numbers:
+    /// with several sources all, and otherwise those that look alike and all in them.
+    lasting: HashMap<PathBytes, (u32, u64)>,
+    kept: Table,
+    /// Those of a single source, even if no names went there yet.
+    watched: HashSet<PathBytes>,
+    looks: Looks,
 }
 
-/// Those of `paths` that look alike.
-pub(crate) fn among<'a>(paths: impl Iterator<Item = &'a [u8]>) -> Vec<Pair> {
-    let mut directories = Directories::new(false);
-    paths.for_each(|path| directories.add(path, None));
-    directories.found
+/// The directory that names go to.
+#[derive(Default)]
+struct Now {
+    path: PathBytes,
+    number: u64,
+    /// Its place if it is a lasting one, which has no names here.
+    lasting: Option<u32>,
+    names: Table,
+}
+
+struct Recent {
+    number: u64,
+    /// The last turn in which names went there.
+    turn: usize,
+    names: Table,
+}
+
+/// Names by their numbers.
+#[derive(Default)]
+struct Table {
+    /// Each name between the place of its directory and what it is: a slash if it is a
+    /// directory too, and otherwise NUL.
+    names: Vec<u8>,
+    /// Where in `names` the first one with a number is.
+    first: HashMap<u64, usize, BuildHasherDefault<Numbered>>,
+    /// Where the others are, each after where the first one with its number is.
+    others: Vec<(usize, usize)>,
+}
+
+/// A name in a table.
+#[derive(Clone, Copy, PartialEq)]
+struct Name<'a> {
+    directory: u32,
+    name: &'a [u8],
+    is_directory: bool,
+}
+
+/// What to look at in the end.
+#[derive(Default)]
+struct Looks {
+    looks: Vec<Look>,
+    /// Which of them is about the names in a directory that differ in one way.
+    known: HashMap<(PathBytes, Option<Way>), usize>,
 }
 
 /// Takes what is already a good hash for one.
@@ -137,24 +161,68 @@ impl Hasher for Numbered {
     }
 }
 
+/// What to look at if a move puts files at `paths`.
+pub(crate) fn among<'a>(paths: impl Iterator<Item = &'a [u8]>) -> Vec<Look> {
+    let mut names = Names::new(false);
+    paths.for_each(|path| names.add(path, false));
+    names.finish()
+}
+
+/// All paths of `looks`, in order.
+pub(crate) fn paths(looks: &[Look]) -> Vec<PathBytes> {
+    looks.iter().flat_map(|look| look.paths.clone()).collect()
+}
+
+/// Fail the copy if what was `found` at the paths of `looks` beneath `root` shows that
+/// two names are one entry: then one source is not there, and a move that fails removes
+/// none.
+pub(crate) fn report_conflicts(
+    looks: &[Look],
+    found: Vec<Option<FoundName>>,
+    root: &[u8],
+    progress: &Progress,
+) -> Result<()> {
+    let shown = |path: &[u8]| display_name(&join(root, path)).into_owned();
+    let mut found = found.into_iter();
+    for look in looks {
+        let entries: Vec<_> = found.by_ref().take(look.paths.len()).collect();
+        let conflict = look.one_entry(&entries);
+        let conflict = conflict.map_err(|path| anyhow!("{} is not there", shown(path)))?;
+        let Some((one, other)) = conflict else {
+            continue;
+        };
+        let [one, other] = [one, other].map(|at| {
+            let path = [&look.paths[at][..], &look.beneath].concat();
+            shown(&path)
+        });
+        let more = match look.more {
+            0 => String::new(),
+            1 => ", and likewise for one more such name".into(),
+            more => format!(", and likewise for {more} more such names"),
+        };
+        let message = format!(
+            "syq: {one} and {other} are one entry at the destination, which takes such names for the same, so only one of the two is there; rename one to move both{more}",
+        );
+        progress.error_classified(&message, Some("conflict"), None);
+    }
+    Ok(())
+}
+
 impl Lookalikes {
     pub(super) fn new(one_source: bool) -> Self {
         Self {
             one_source,
             written: Written::default(),
-            thread: None,
+            comparing: Comparing::Later,
         }
     }
 
-    /// `source` goes to `path`.
+    /// Something goes to `path`.
     #[inline]
-    pub(super) fn note(&mut self, path: &[u8], source: &Entry) {
-        if source.nlink > 1 && source.kind != Kind::Dir {
-            let at = self.written.ends.len();
-            self.written.links.push((at, (source.dev, source.ino)));
-        }
+    pub(super) fn note(&mut self, path: &[u8], is_directory: bool) {
         self.written.paths.extend_from_slice(path);
-        self.written.ends.push(self.written.paths.len());
+        let end = 2 * self.written.paths.len() + usize::from(is_directory);
+        self.written.ends.push(end);
         if self.written.paths.len() >= PORTION {
             self.compare();
         }
@@ -165,164 +233,413 @@ impl Lookalikes {
         if self.written.ends.len() < MANY {
             return;
         }
-        if self.thread.is_none() {
-            // If there can be no more threads, all are compared at the end.
-            self.thread = Comparing::start(Directories::new(self.one_source)).ok();
+        if let Comparing::Later = self.comparing {
+            self.comparing = Comparing::start(self.one_source);
         }
-        if let Some(thread) = &self.thread {
-            let empty = thread.compared.try_recv().unwrap_or_default();
-            let written = std::mem::replace(&mut self.written, empty);
-            let _ = thread.written.send(written);
+        self.comparing.take(&mut self.written);
+    }
+
+    /// There are no more, so a thread can end.
+    pub(super) fn close(&mut self) {
+        if let Comparing::Thread { .. } = self.comparing {
+            self.comparing.take(&mut self.written);
+        }
+        if let Comparing::Thread { written, .. } = &mut self.comparing {
+            *written = None;
         }
     }
 
-    /// All that look alike, or None if that could not be found out.
-    fn finish(self) -> Option<Vec<Pair>> {
-        let Some(thread) = self.thread else {
-            let mut directories = Directories::new(self.one_source);
-            directories.compare(&self.written);
-            return Some(directories.found);
+    fn finish(mut self) -> Result<Vec<Look>> {
+        self.close();
+        let mut names = match self.comparing {
+            Comparing::Later => Box::new(Names::new(self.one_source)),
+            Comparing::Here(names) => names,
+            Comparing::Thread { thread, .. } => {
+                return thread.join().ok().context("the names were not compared");
+            }
         };
-        thread.written.send(self.written).ok()?;
-        drop(thread.written);
-        thread.thread.join().ok()
+        names.compare(&self.written);
+        Ok(names.finish())
     }
-}
-
-/// The thread that compares names.
-struct Comparing {
-    thread: JoinHandle<Vec<Pair>>,
-    written: Sender<Written>,
-    /// What has been compared comes back to be written again. To get new memory each
-    /// time would take longer than to write.
-    compared: Receiver<Written>,
 }
 
 impl Comparing {
-    fn start(mut directories: Directories) -> std::io::Result<Self> {
-        let (written, more) = mpsc::channel::<Written>();
+    fn start(one_source: bool) -> Self {
+        let (written, more) = mpsc::sync_channel::<Written>(WAITING);
         let (back, compared) = mpsc::channel();
         let compare = move || {
+            let mut names = Names::new(one_source);
             for mut written in more {
-                directories.compare(&written);
-                written.paths.clear();
-                written.ends.clear();
-                written.links.clear();
+                names.compare(&written);
+                written.clear();
                 let _ = back.send(written);
             }
-            directories.found
+            names.finish()
         };
         let thread = std::thread::Builder::new().name("syq-lookalikes".into());
-        Ok(Self {
-            thread: thread.spawn(compare)?,
-            written,
-            compared,
-        })
+        match thread.spawn(compare) {
+            Ok(thread) => Self::Thread {
+                thread,
+                written: Some(written),
+                compared,
+            },
+            Err(_) => Self::Here(Box::new(Names::new(one_source))),
+        }
+    }
+
+    /// Compare what is `written`, which is empty then.
+    fn take(&mut self, written: &mut Written) {
+        match self {
+            Self::Later => {}
+            Self::Here(names) => {
+                names.compare(written);
+                written.clear();
+            }
+            Self::Thread {
+                written: thread,
+                compared,
+                ..
+            } => {
+                if let Some(thread) = thread {
+                    let empty = compared.try_recv().unwrap_or_default();
+                    // It only fails if the thread has, which `finish` notices.
+                    let _ = thread.send(std::mem::replace(written, empty));
+                }
+            }
+        }
     }
 }
 
-impl Directories {
+impl Written {
+    fn clear(&mut self) {
+        self.paths.clear();
+        self.ends.clear();
+    }
+}
+
+impl Names {
     fn new(one_source: bool) -> Self {
-        Self {
+        let mut names = Self {
             alike: Alike::new(),
-            most: if one_source { IN_TURNS } else { usize::MAX },
-            known: Vec::new(),
-            places: HashMap::default(),
-            last: 0,
+            one_source,
+            now: Now::default(),
             turns: 0,
-            links: HashMap::default(),
-            found: Vec::new(),
-        }
+            recent: HashMap::new(),
+            most: 2 * IN_TURNS,
+            spare: Vec::new(),
+            lasting: HashMap::new(),
+            kept: Table::default(),
+            watched: HashSet::new(),
+            looks: Looks::default(),
+        };
+        names.turn_to(b"");
+        names
     }
 
     fn compare(&mut self, written: &Written) {
-        let mut links = written.links.iter().peekable();
         let mut start = 0;
-        for (index, &end) in written.ends.iter().enumerate() {
-            let link = links.next_if(|(at, _)| *at == index).map(|(_, id)| *id);
-            self.add(&written.paths[start..end], link);
-            start = end;
+        for end in &written.ends {
+            self.add(&written.paths[start..end / 2], end % 2 == 1);
+            start = end / 2;
         }
     }
 
-    /// Something goes to `path`: if it has several hard links, that of `link`.
-    fn add(&mut self, path: &[u8], link: Option<(u64, u64)>) {
-        let name = self.known.get(self.last).and_then(|last| {
-            let name = path.strip_prefix(&last.path[..])?;
-            (!name.contains(&b'/')).then_some(name)
-        });
+    fn add(&mut self, path: &[u8], is_directory: bool) {
+        let name = path.strip_prefix(&self.now.path[..]);
+        let name = name.filter(|name| !name.contains(&b'/'));
         let name = name.unwrap_or_else(|| {
             let slash = path.iter().rposition(|byte| *byte == b'/');
             let (parent, name) = path.split_at(slash.map_or(0, |at| at + 1));
-            self.last = self.turn_to(parent);
+            self.turn_to(parent);
             name
         });
-        let directory = &mut self.known[self.last];
-        let number = self.alike.number(directory.number, name);
-        let linked = link.is_some_and(|link| self.links.insert(number, link) == Some(link));
-        match directory.seen.entry(number) {
-            hash_map::Entry::Vacant(place) => {
-                place.insert(directory.names.len());
-                directory.names.extend_from_slice(name);
-                directory.names.push(b'/');
+        let number = self.alike.number(self.now.number, name);
+        let name = Name {
+            directory: self.now.lasting.unwrap_or(0),
+            name,
+            is_directory,
+        };
+        if self.now.lasting.is_some() {
+            self.kept.add(number, name);
+            if self.one_source && is_directory {
+                self.watched.insert([path, b"/"].concat());
             }
-            hash_map::Entry::Occupied(place) => {
-                let rest = &directory.names[*place.get()..];
-                let end = rest.iter().position(|byte| *byte == b'/');
-                let other = &rest[..end.expect("a name ends with a slash")];
-                let in_case = other.eq_ignore_ascii_case(name);
-                if other == name || in_case && directory.differs_in_case {
-                    return;
+            return;
+        }
+        let Some(first) = self.now.names.add(number, name) else {
+            return;
+        };
+        // What is in directories that look alike can be one entry too.
+        let path = |name: &[u8]| [&self.now.path, name, b"/"].concat();
+        let first = first.is_directory.then(|| path(first.name));
+        let this = is_directory.then(|| path(name.name));
+        for path in first.into_iter().chain(this) {
+            self.watch(path);
+        }
+    }
+
+    /// Keep all names in the directory at `path`: those to come, and those that went
+    /// there before all names in its parent were known.
+    fn watch(&mut self, path: PathBytes) {
+        let mut paths = vec![path];
+        while let Some(path) = paths.pop() {
+            if let Some(directory) = self.recent.remove(&path) {
+                let place = self.keep(&path, directory.number);
+                for name in directory.names.all() {
+                    let number = self.alike.number(directory.number, name.name);
+                    self.kept.add(
+                        number,
+                        Name {
+                            directory: place,
+                            ..name
+                        },
+                    );
+                    if name.is_directory {
+                        paths.push([&path, name.name, b"/"].concat());
+                    }
                 }
-                directory.differs_in_case |= in_case && !linked;
-                self.found.push(Pair {
-                    one: [&directory.path, other].concat(),
-                    other: path.to_vec(),
-                    linked,
-                });
+            }
+            self.watched.insert(path);
+        }
+    }
+
+    /// Returns the place of a directory whose names are to be kept.
+    fn keep(&mut self, path: &[u8], number: u64) -> u32 {
+        let place = u32::try_from(self.lasting.len()).expect("memory for fewer");
+        self.lasting.insert(path.to_vec(), (place, number));
+        place
+    }
+
+    /// From now on names go to the directory at `path`, which ends with a slash.
+    fn turn_to(&mut self, path: &[u8]) {
+        let before = std::mem::take(&mut self.now);
+        if before.lasting.is_none() {
+            let recent = Recent {
+                number: before.number,
+                turn: self.turns,
+                names: before.names,
+            };
+            self.recent.insert(before.path, recent);
+        }
+        self.turns += 1;
+        self.now.path = path.to_vec();
+        if !self.one_source || self.watched.contains(path) {
+            let known = self.lasting.get(path).copied();
+            let (place, number) = known.unwrap_or_else(|| {
+                let number = self.alike.path(path);
+                (self.keep(path, number), number)
+            });
+            (self.now.lasting, self.now.number) = (Some(place), number);
+        } else if let Some(recent) = self.recent.remove(path) {
+            (self.now.number, self.now.names) = (recent.number, recent.names);
+        } else {
+            if self.recent.len() >= self.most {
+                self.let_go();
+            }
+            self.now.number = self.alike.path(path);
+            self.now.names = self.spare.pop().unwrap_or_default();
+        }
+    }
+
+    /// Take up what looks alike in the directories that get no more names, unless one
+    /// above them can: it can turn out to look like another.
+    fn let_go(&mut self) {
+        let in_turn = |path: &[u8]| {
+            let recent = self.recent.get(path);
+            recent.is_some_and(|recent| recent.turn + IN_TURNS > self.turns)
+        };
+        let old = self.recent.keys().filter(|path| {
+            let slashes = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+            let mut above = slashes.map(|(at, _)| &path[..=at]);
+            !in_turn(b"") && !above.any(in_turn)
+        });
+        for path in old.cloned().collect::<Vec<_>>() {
+            let Some(mut old) = self.recent.remove(&path) else {
+                continue;
+            };
+            self.looks.add_all(&old.names, |_| &path);
+            // To empty a large one would take longer than to get another.
+            if old.names.first.capacity() <= 1024 {
+                old.names.clear();
+                self.spare.push(old.names);
+            }
+        }
+        self.most = 2 * self.recent.len().max(IN_TURNS);
+    }
+
+    fn finish(mut self) -> Vec<Look> {
+        self.turn_to(b"");
+        self.looks.add_all(&self.now.names, |_| b"");
+        for (path, recent) in &self.recent {
+            self.looks.add_all(&recent.names, |_| path);
+        }
+        let mut paths = vec![&[][..]; self.lasting.len()];
+        for (path, (place, _)) in &self.lasting {
+            paths[*place as usize] = path;
+        }
+        let path = |place| paths[place as usize];
+        self.looks.add_all(&self.kept, path);
+        let mut looks = self.looks.looks;
+        looks.sort_unstable_by(|one, other| one.paths.cmp(&other.paths));
+        looks
+    }
+}
+
+impl Table {
+    /// Returns the first name with this number, if that is another one.
+    #[inline]
+    fn add(&mut self, number: u64, name: Name) -> Option<Name<'_>> {
+        let place = self.names.len();
+        let first = match self.first.entry(number) {
+            hash_map::Entry::Vacant(first) => {
+                first.insert(place);
+                None
+            }
+            hash_map::Entry::Occupied(first) => Some(*first.get()),
+        };
+        if let Some(first) = first {
+            let found = self.at(first);
+            if (found.directory, found.name) == (name.directory, name.name) {
+                return None;
+            }
+            self.others.push((first, place));
+        }
+        self.names.extend_from_slice(&name.directory.to_le_bytes());
+        self.names.extend_from_slice(name.name);
+        self.names.push(if name.is_directory { b'/' } else { 0 });
+        first.map(|first| self.at(first))
+    }
+
+    fn all(&self) -> impl Iterator<Item = Name<'_>> {
+        let mut place = 0;
+        std::iter::from_fn(move || {
+            let name = (place < self.names.len()).then(|| self.at(place))?;
+            place += size_of::<u32>() + name.name.len() + 1;
+            Some(name)
+        })
+    }
+
+    fn at(&self, place: usize) -> Name<'_> {
+        let start = place + size_of::<u32>();
+        let directory = self.names[place..start].try_into();
+        let name = &self.names[start..];
+        let end = name.iter().position(|byte| matches!(byte, b'/' | 0));
+        let end = end.expect("a name has an end");
+        Name {
+            directory: u32::from_le_bytes(directory.expect("as many bytes as it has")),
+            name: &name[..end],
+            is_directory: name[end] == b'/',
+        }
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+        self.first.clear();
+        self.others.clear();
+    }
+}
+
+impl Looks {
+    /// Take up all names in `table` that look alike. `path` is that of a directory.
+    fn add_all<'a>(&mut self, table: &Table, path: impl Fn(u32) -> &'a [u8]) {
+        let mut others = table.others.clone();
+        others.sort_unstable();
+        for others in others.chunk_by(|one, other| one.0 == other.0) {
+            let places = std::iter::once(others[0].0).chain(others.iter().map(|(_, at)| *at));
+            let names: Vec<_> = places.map(|place| table.at(place)).collect();
+            // Directories that are one get what both hold.
+            if names.iter().all(|name| name.is_directory) {
+                continue;
+            }
+            let names = names.iter();
+            let mut paths: Vec<_> = names
+                .map(|name| [path(name.directory), name.name].concat())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            if paths.len() > 1 {
+                self.add(paths);
             }
         }
     }
 
-    /// Where in `known` the directory at `path` is, which can be a new one.
-    fn turn_to(&mut self, path: &[u8]) -> usize {
-        self.turns += 1;
-        let number = self.alike.number(0, path);
-        let known = self.places.get(&number).copied();
-        let place = known.unwrap_or_else(|| {
-            let mut directory = Directory {
-                number,
-                path: path.to_vec(),
-                turn: 0,
-                names: Vec::new(),
-                seen: HashMap::default(),
-                differs_in_case: false,
-            };
-            let place = if self.known.len() < self.most {
-                self.known.push(directory);
-                self.known.len() - 1
-            } else {
-                let turns = self.known.iter().map(|directory| directory.turn);
-                let oldest = turns.enumerate().min_by_key(|(_, turn)| *turn);
-                let place = oldest.map_or(0, |(place, _)| place);
-                let old = &mut self.known[place];
-                self.places.remove(&old.number);
-                // Emptying this takes as long as it is large, which is too long for
-                // each of many small directories after a huge one.
-                if old.seen.capacity() <= 1024 {
-                    old.seen.clear();
-                    old.names.clear();
-                    std::mem::swap(&mut old.seen, &mut directory.seen);
-                    std::mem::swap(&mut old.names, &mut directory.names);
+    /// `paths` look alike, and are in order.
+    fn add(&mut self, mut paths: Vec<PathBytes>) {
+        // They part in one directory. What comes there is a name, and then the rest.
+        let (first, last) = (&paths[0], &paths[paths.len() - 1]);
+        let same = first
+            .iter()
+            .zip(last)
+            .take_while(|(one, other)| one == other);
+        let slash = first[..same.count()].iter().rposition(|byte| *byte == b'/');
+        let start = slash.map_or(0, |at| at + 1);
+        let end = |path: &PathBytes| {
+            let slash = path[start..].iter().position(|byte| *byte == b'/');
+            slash.map_or(path.len(), |at| start + at)
+        };
+        let rest = first[end(first)..].to_vec();
+        if paths.iter().any(|path| path[end(path)..] != rest) {
+            self.looks.push(Look::new(paths, Vec::new()));
+            return;
+        }
+        // So they are different entries only if those names are.
+        for path in &mut paths {
+            path.truncate(end(path));
+        }
+        let names: Vec<_> = paths.iter().map(|path| &path[start..]).collect();
+        let about = match Way::among(&names) {
+            // One look tells about all names in the directory that differ like that.
+            Some(way) => {
+                paths.truncate(2);
+                (paths[0][..start].to_vec(), Some(way))
+            }
+            None if rest.is_empty() => {
+                self.looks.push(Look::new(paths, rest));
+                return;
+            }
+            None => (paths.join(&0), None),
+        };
+        match self.known.entry(about) {
+            hash_map::Entry::Occupied(look) => self.looks[*look.get()].more += 1,
+            hash_map::Entry::Vacant(place) => {
+                place.insert(self.looks.len());
+                self.looks.push(Look::new(paths, rest));
+            }
+        }
+    }
+}
+
+impl Look {
+    fn new(paths: Vec<PathBytes>, beneath: PathBytes) -> Self {
+        Self {
+            paths,
+            beneath,
+            more: 0,
+        }
+    }
+
+    /// Two of the paths that are one entry, going by what was found at each. An error
+    /// is a path at which there is nothing.
+    fn one_entry(&self, found: &[Option<FoundName>]) -> Result<Option<(usize, usize)>, &[u8]> {
+        let name = |at: usize| self.paths[at].rsplit(|byte| *byte == b'/').next();
+        let mut entries = HashMap::new();
+        for (at, path) in self.paths.iter().enumerate() {
+            let entry = found.get(at).copied().flatten().ok_or(&path[..])?;
+            let other = entries.insert((entry.dev, entry.ino), (at, entry));
+            let conflict = match other {
+                // Two hard links are two entries, each with its name.
+                Some((other, first)) => {
+                    let listed = [first, entry].map(|entry| entry.listed == Some(true));
+                    listed != [true; 2] || name(other) == name(at)
                 }
-                *old = directory;
-                place
+                None => entry.listed == Some(false),
             };
-            self.places.insert(number, place);
-            place
-        });
-        self.known[place].turn = self.turns;
-        place
+            if conflict {
+                let other = other.map_or(usize::from(at == 0), |(other, _)| other);
+                return Ok(Some((other, at)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -332,19 +649,29 @@ impl Planner<'_> {
         let Some(lookalikes) = self.lookalikes.take() else {
             return Ok(());
         };
-        let pairs = lookalikes.finish().context("compare the names")?;
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        let both = pairs.iter().flat_map(|pair| [&pair.one, &pair.other]);
-        let found = super::stat_many(&mut *self.dst, both.cloned().collect(), false)?;
-        for (pair, found) in pairs.iter().zip(found.chunks(2)) {
-            if let [Some(one), Some(other)] = found {
-                let [one, other] = [one, other].map(|entry| (entry.dev, entry.ino, entry.nlink));
-                pair.report_conflict(one, other, self.progress);
-            }
-        }
-        Ok(())
+        let looks = lookalikes.finish()?;
+        let paths = paths(&looks);
+        let paths = paths.iter().map(|path| join(&self.dst_root, path));
+        let found = find_names(&mut *self.dst, paths.collect())?;
+        report_conflicts(&looks, found, &self.dst_root, self.progress)
+    }
+}
+
+fn find_names(conn: &mut dyn Conn, mut paths: Vec<PathBytes>) -> Result<Vec<Option<FoundName>>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sizes = paths.iter().map(|path| source_request_bytes(path, None));
+    if paths.len() > 1 && sizes.sum::<usize>() > SOURCE_BATCH_PATH_BYTES {
+        let rest = paths.split_off(paths.len() / 2);
+        let mut found = find_names(conn, paths)?;
+        found.extend(find_names(conn, rest)?);
+        return Ok(found);
+    }
+    let count = paths.len();
+    match ok(conn.call(Request::FindNames { paths })?, "find names")? {
+        Response::NamesFound(found) if found.len() == count => Ok(found),
+        other => bail!("unexpected response {other:?}"),
     }
 }
 
@@ -352,91 +679,179 @@ impl Planner<'_> {
 mod tests {
     use super::*;
 
-    fn entry(ino: u64, nlink: u64) -> Entry {
-        let directory = crate::test_support::tempdir().unwrap();
-        let mut entry = crate::fsops::lstat_entry(Vec::new(), directory.path()).unwrap();
-        (entry.kind, entry.dev, entry.ino, entry.nlink) = (Kind::File, 1, ino, nlink);
-        entry
-    }
-
-    fn found(mut lookalikes: Lookalikes, paths: &[String], batch: usize) -> Vec<(String, String)> {
-        let file = entry(1, 1);
+    /// What a move of `paths` looks at. Those that end with a slash are directories.
+    fn looks(one_source: bool, batch: usize, paths: &[String]) -> Vec<Look> {
+        let mut lookalikes = Lookalikes::new(one_source);
         for paths in paths.chunks(batch) {
-            paths
-                .iter()
-                .for_each(|path| lookalikes.note(path.as_bytes(), &file));
+            for path in paths {
+                let name = path.strip_suffix('/');
+                lookalikes.note(name.unwrap_or(path).as_bytes(), name.is_some());
+            }
             lookalikes.compare();
         }
-        let text = |path: PathBytes| String::from_utf8(path).unwrap();
-        let pairs = lookalikes.finish().unwrap().into_iter();
-        pairs
-            .map(|pair| (text(pair.one), text(pair.other)))
-            .collect()
+        lookalikes.finish().unwrap()
+    }
+
+    fn look(paths: &[&str], beneath: &str, more: usize) -> Look {
+        Look {
+            paths: paths.iter().map(|path| path.as_bytes().to_vec()).collect(),
+            beneath: beneath.into(),
+            more,
+        }
+    }
+
+    fn strings(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
     }
 
     /// Names are found that are far apart, with a thread and without, and in
     /// directories that are listed in turns.
     #[test]
     fn names_that_look_alike_are_found_however_they_come() {
-        let pair = |one: &str, other: &str| (one.to_owned(), other.to_owned());
         for count in [10, 5000] {
             for batch in [7, 4096] {
                 // As many large directories as a scan lists together, in parts.
-                let mut paths = Vec::new();
+                let mut paths = strings(&["d/", "d/NAME", "d/3/Name"]);
                 for number in 0..count {
                     let directory = number / 3 % crate::scan::TOGETHER;
                     paths.push(format!("d/{directory}/n{number}"));
                 }
-                paths.insert(0, "d/3/Name".into());
-                paths.push("d/3/name".into());
                 // The same name elsewhere is another one.
-                paths.push("d/NAME".into());
-                let expected = [pair("d/3/Name", "d/3/name")];
-                assert_eq!(found(Lookalikes::new(true), &paths, batch), expected);
-                assert_eq!(found(Lookalikes::new(false), &paths, batch), expected);
+                paths.push("d/3/name".into());
+                for one_source in [true, false] {
+                    let found = looks(one_source, batch, &paths);
+                    assert_eq!(found, [look(&["d/3/Name", "d/3/name"], "", 0)]);
+                }
             }
         }
         // Several sources can go to one directory at any time.
-        let mut paths: Vec<_> = (0..100).map(|number| format!("{number}/x")).collect();
-        paths.insert(0, "top/A".into());
+        let mut paths = strings(&["top/A"]);
+        paths.extend((0..100).map(|number| format!("{number}/x")));
         paths.push("top/a".into());
-        assert_eq!(
-            found(Lookalikes::new(false), &paths, 9),
-            [pair("top/A", "top/a")]
-        );
-        assert_eq!(found(Lookalikes::new(true), &paths, 9), []);
+        assert_eq!(looks(false, 9, &paths), [look(&["top/A", "top/a"], "", 0)]);
+        assert_eq!(looks(true, 9, &paths), []);
     }
 
-    /// If one pair in a directory shows that case counts there, others need no look.
+    /// All names that look alike are looked at, not only each with the first.
     #[test]
-    fn one_pair_stands_for_all_that_differ_in_case() {
-        let mut paths: Vec<_> = (0..50).map(|number| format!("d/a{number}")).collect();
-        paths.extend((0..50).map(|number| format!("d/A{number}")));
-        paths.extend(["e/x", "e/X", "d/\u{e9}", "d/e\u{301}"].map(String::from));
-        let pairs = found(Lookalikes::new(true), &paths, 4096);
-        let pairs: Vec<_> = pairs.iter().map(|(one, _)| one.as_str()).collect();
-        assert_eq!(pairs, ["d/a0", "e/x", "d/\u{e9}"]);
-    }
-
-    #[test]
-    fn two_names_are_one_entry_unless_they_are_hard_links() {
-        let links = |two: u64, nlink| {
-            let mut lookalikes = Lookalikes::new(true);
-            lookalikes.note(b"a", &entry(5, nlink));
-            lookalikes.note(b"A", &entry(two, nlink));
-            lookalikes.finish().unwrap().remove(0)
-        };
-        for (pair, one, other, conflict) in [
-            (links(6, 1), (1, 10, 1), (1, 11, 1), false),
-            (links(6, 1), (1, 10, 1), (1, 10, 1), true),
-            (links(6, 1), (1, 10, 1), (2, 10, 1), false),
-            // Both names of one file, and only one of them.
-            (links(5, 2), (1, 10, 2), (1, 10, 2), false),
-            (links(5, 2), (1, 10, 1), (1, 10, 1), true),
-            // Each has other links, so what is there has them too.
-            (links(6, 2), (1, 10, 2), (1, 10, 2), true),
-        ] {
-            assert_eq!(pair.is_one_entry(one, other), conflict, "{pair:?}");
+    fn three_names_are_looked_at_together() {
+        let paths = strings(&["d/\u{ff21}", "d/A", "d/a", "d/b", "e/\u{e9}a", "e/e\u{e1}"]);
+        for one_source in [true, false] {
+            let expected = [
+                look(&["d/A", "d/a", "d/\u{ff21}"], "", 0),
+                look(&["e/e\u{e1}", "e/\u{e9}a"], "", 0),
+            ];
+            assert_eq!(looks(one_source, 9, &paths), expected);
         }
+    }
+
+    /// One look tells about all names in a directory that differ in the same way.
+    #[test]
+    fn one_look_answers_for_many() {
+        let mut paths = Vec::new();
+        for number in 0..50 {
+            paths.extend(["a", "A"].map(|name| format!("d/{name}{number}")));
+            paths.extend(["\u{e9}", "e\u{301}"].map(|name| format!("d/{name}{number}")));
+        }
+        // Not those elsewhere, in another way, or in several.
+        paths.extend(strings(&[
+            "e/x",
+            "e/X",
+            "e/y.",
+            "e/y",
+            "e/z",
+            "e/Z",
+            "e/\u{ff3a}",
+        ]));
+        let expected = [
+            look(&["d/A0", "d/a0"], "", 49),
+            look(&["d/e\u{301}0", "d/\u{e9}0"], "", 49),
+            look(&["e/X", "e/x"], "", 0),
+            look(&["e/Z", "e/z", "e/\u{ff3a}"], "", 0),
+            look(&["e/y", "e/y."], "", 0),
+        ];
+        for one_source in [true, false] {
+            assert_eq!(looks(one_source, 4096, &paths), expected);
+        }
+    }
+
+    /// Directories that look alike are only looked at if what they hold does too,
+    /// whether that comes before or after the second of them.
+    #[test]
+    fn directories_that_look_alike_can_hold_one_entry() {
+        let before = ["d/", "d/A/", "d/A/s/", "d/A/s/x", "d/A/s/y", "d/A/z"];
+        for others in [0, 2 * IN_TURNS] {
+            // The first of them has long been listed, while its parent has not.
+            let mut paths = strings(&before);
+            for number in 0..others {
+                paths.push(format!("d/{number}/"));
+                paths.push(format!("d/{number}/x"));
+            }
+            for (inside, expected) in [
+                ("s/x", vec![look(&["d/A", "d/a"], "/s/x", 0)]),
+                ("s/X", vec![look(&["d/A/s/x", "d/a/s/X"], "", 0)]),
+                ("s/v", vec![]),
+            ] {
+                let mut paths = paths.clone();
+                paths.extend(strings(&["d/a/", "d/a/s/"]));
+                paths.push(format!("d/a/{inside}"));
+                for one_source in [true, false] {
+                    assert_eq!(looks(one_source, 9, &paths), expected, "{inside}");
+                }
+            }
+        }
+        // Without entries for them, as for objects.
+        let paths = ["A/b/x", "a/b/x", "a/b/y", "A/b/y", "a/z"].map(str::as_bytes);
+        let found = among(paths.into_iter());
+        assert_eq!(found, [look(&["A", "a"], "/b/x", 1)]);
+    }
+
+    /// Only what can still turn out to matter is remembered.
+    #[test]
+    fn names_are_let_go() {
+        let mut names = Names::new(true);
+        names.add(b"d", true);
+        for number in 0..2000 {
+            names.add(format!("d/{number}").as_bytes(), true);
+        }
+        for number in 0..2000 {
+            names.add(format!("d/{number}/x").as_bytes(), false);
+            assert!(names.recent.len() <= 4 * IN_TURNS, "{}", names.recent.len());
+        }
+        assert_eq!(names.lasting.len() + names.watched.len(), 0);
+    }
+
+    #[test]
+    fn two_names_are_one_entry_unless_a_directory_lists_both() {
+        let found = |ino, listed| {
+            let dev = 1;
+            Some(FoundName { dev, ino, listed })
+        };
+        let (yes, no) = (Some(true), Some(false));
+        let two = look(&["d/A", "d/a"], "", 0);
+        let three = look(&["d/A", "d/a", "d/\u{ff21}"], "", 0);
+        let folders = look(&["d/A/x", "d/a/x"], "", 0);
+        for (look, found, conflict) in [
+            (&two, vec![found(5, None), found(6, None)], None),
+            (&two, vec![found(5, None), found(5, None)], Some((0, 1))),
+            // Two hard links, or one name of a file with others.
+            (&two, vec![found(5, yes), found(5, yes)], None),
+            (&two, vec![found(5, yes), found(5, no)], Some((0, 1))),
+            (&two, vec![found(5, no), found(5, yes)], Some((1, 0))),
+            // Where each name gets its own number.
+            (&two, vec![found(5, yes), found(6, no)], Some((0, 1))),
+            (&two, vec![found(5, yes), found(6, yes)], None),
+            (
+                &three,
+                vec![found(5, None), found(6, None), found(6, None)],
+                Some((1, 2)),
+            ),
+            // Both directories list it, but they can be one.
+            (&folders, vec![found(5, yes), found(5, yes)], Some((0, 1))),
+        ] {
+            assert_eq!(look.one_entry(&found), Ok(conflict), "{found:?}");
+        }
+        let missing = two.one_entry(&[found(5, None), None]);
+        assert_eq!(missing, Err(&b"d/a"[..]));
     }
 }

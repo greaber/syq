@@ -71,12 +71,14 @@ fn in_one_case(decomposed: &str) -> impl Iterator<Item = char> + '_ {
         .filter_map(georgian)
 }
 
-/// Gives names a number that is the same for those that differ only in case or
-/// in how their letters are composed. Unlike `spelling`, it tells names apart
-/// that differ in an accent or a sign, as file systems do.
+/// Gives names a number that is the same for those that differ only in case, in
+/// how their letters are composed, or in the dots and spaces at their end. Unlike
+/// `spelling`, it tells names apart that differ in an accent or a sign, as file
+/// systems do.
 pub(super) struct Alike {
     seed: u64,
-    /// What letters beyond ASCII come to, which takes long to find out.
+    /// What letters beyond ASCII come to, which takes long to find out. Each has one
+    /// place, which it can share with others.
     known: Box<[Known]>,
     text: Vec<u8>,
 }
@@ -167,21 +169,6 @@ fn lower(word: u64) -> u64 {
     word | (capital >> 2)
 }
 
-/// The Korean syllable that `text` starts with in two or three letters, and how
-/// many of its bytes they are.
-fn syllable(text: &str) -> Option<(char, usize)> {
-    let mut letters = text.chars().map(u32::from);
-    let mut next = |first, count| {
-        let index = letters.next()?.checked_sub(first)?;
-        (index < count).then_some(index)
-    };
-    let (initial, vowel) = (next(0x1100, 19)?, next(0x1161, 21)?);
-    let last = next(0x11a7, 28).filter(|last| *last != 0);
-    let index = (initial * 21 + vowel) * 28 + last.unwrap_or(0);
-    let count = 2 + usize::from(last.is_some());
-    Some((char::from_u32(0xac00 + index)?, 3 * count))
-}
-
 impl Alike {
     pub(super) fn new() -> Self {
         use std::hash::{BuildHasher, Hasher};
@@ -191,6 +178,13 @@ impl Alike {
             known: Box::default(),
             text: Vec::new(),
         }
+    }
+
+    /// The number of a directory, or of all that `path` comes through.
+    pub(super) fn path(&mut self, path: &[u8]) -> u64 {
+        let names = path.split(|byte| *byte == b'/');
+        let names = names.filter(|name| !name.is_empty());
+        names.fold(0, |number, name| self.number(number, name))
     }
 
     /// The number of `name` in a directory with the number `directory`.
@@ -204,6 +198,10 @@ impl Alike {
                 number = number.wrapping_add(marks);
                 bytes = &self.text[..len];
             }
+        }
+        // FAT and Windows leave these out.
+        while let [rest @ .., b'.' | b' '] = bytes {
+            bytes = rest;
         }
         // The last eight bytes can be among those before.
         let last = bytes.len().saturating_sub(8);
@@ -221,10 +219,7 @@ impl Alike {
     /// Put into `text` what `name` comes to, but for capitals in ASCII. Returns how
     /// long that is, and the sum of the marks.
     fn spell(&mut self, name: &str) -> (usize, u64) {
-        /// Letters below this have a place of their own among the known ones, and
-        /// share the others.
-        const OWN: usize = 0x3400;
-        const SHARED: usize = 1024;
+        const PLACES: usize = 2048;
         let bytes = name.as_bytes();
         // No letter has less than two bytes.
         let room = bytes.len() * Known::MOST / 2 + Known::MOST;
@@ -248,44 +243,129 @@ impl Alike {
                 to += 1;
                 continue;
             }
-            let rest = &name[from..];
-            let letter = rest.chars().next().expect("there are more bytes");
-            let (mut same, mut len) = (letter, letter.len_utf8());
-            if let '\u{1100}'..='\u{1112}' = letter {
-                (same, len) = syllable(rest).unwrap_or((letter, len));
+            let letter = name[from..].chars().next();
+            let letter = letter.expect("there are more bytes");
+            let start = from;
+            from += letter.len_utf8();
+            match letter {
+                // Chinese characters have no case or accent.
+                '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2f7ff}' | '\u{30000}'..='\u{3ffff}' => {
+                    self.text[to..to + from - start].copy_from_slice(&bytes[start..from]);
+                    to += from - start;
+                }
+                // Korean syllables consist of two or three letters.
+                '\u{ac00}'..='\u{d7a3}' => {
+                    let index = u32::from(letter) - 0xac00;
+                    let last = index % 28;
+                    let letters = [
+                        0x1100 + index / 588,
+                        0x1161 + index % 588 / 28,
+                        0x11a7 + last,
+                    ];
+                    for letter in &letters[..2 + usize::from(last != 0)] {
+                        let bytes = [
+                            0xe1,
+                            0x80 | (letter >> 6 & 0x3f) as u8,
+                            0x80 | (letter & 0x3f) as u8,
+                        ];
+                        self.text[to..to + 3].copy_from_slice(&bytes);
+                        to += 3;
+                    }
+                }
+                _ => {
+                    if self.known.is_empty() {
+                        self.known = vec![Known::NONE; PLACES].into();
+                    }
+                    let known = &mut self.known[letter as usize % PLACES];
+                    if known.letter != letter {
+                        *known = Known::new(letter);
+                    }
+                    self.text[to..to + Known::MOST].copy_from_slice(&known.text);
+                    to += usize::from(known.len);
+                    marks = marks.wrapping_add(known.marks);
+                }
             }
-            from += len;
-            // Chinese characters and Korean syllables have no case or accent.
-            if matches!(same, '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{20000}'..='\u{2f7ff}' | '\u{30000}'..='\u{3ffff}')
-            {
-                same.encode_utf8(&mut self.text[to..to + 4]);
-                to += same.len_utf8();
-                continue;
-            }
-            if self.known.is_empty() {
-                self.known = vec![Known::NONE; OWN + SHARED].into();
-            }
-            let place = letter as usize;
-            let place = if place < OWN {
-                place
-            } else {
-                OWN + place % SHARED
-            };
-            let known = &mut self.known[place];
-            if known.letter != letter {
-                *known = Known::new(letter);
-            }
-            self.text[to..to + Known::MOST].copy_from_slice(&known.text);
-            to += usize::from(known.len);
-            marks = marks.wrapping_add(known.marks);
         }
         (to, marks)
     }
 }
 
+/// How two names differ, if a file system either keeps apart all that differ so, or
+/// none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Way {
+    /// In the case of letters. There is a bit for each alphabet with such letters: some
+    /// file systems leave out the case of those in ASCII only. If the names are two
+    /// entries, case counts in one of the alphabets, and so they are with all names
+    /// that differ in each of them.
+    Case(u8),
+    /// In how their letters are composed.
+    Composition,
+}
+
+impl Way {
+    pub(super) fn between(one: &[u8], other: &[u8]) -> Option<Self> {
+        let text = |name| std::str::from_utf8(name).ok();
+        let (one, other) = (text(one)?, text(other)?);
+        // A file system may take a name with a letter that it does not know for
+        // something else than text.
+        if !one.chars().chain(other.chars()).all(is_known_everywhere) {
+            return None;
+        }
+        let mut alphabets = 0;
+        let mut letters = one.chars().zip(other.chars());
+        let in_case = letters.all(|(one, other)| {
+            let alphabet = [one, other].map(alphabet);
+            if one != other {
+                alphabets |= alphabet[0];
+            }
+            alphabet[0] == alphabet[1] && one.to_lowercase().eq(other.to_lowercase())
+        });
+        if in_case && one.chars().count() == other.chars().count() {
+            return Some(Self::Case(alphabets));
+        }
+        let decomposed = |name| DecomposingNormalizerBorrowed::new_nfd().normalize(name);
+        (decomposed(one) == decomposed(other)).then_some(Self::Composition)
+    }
+
+    /// How all of `names` differ from each other.
+    pub(super) fn among(names: &[&[u8]]) -> Option<Self> {
+        let (first, others) = names.split_first()?;
+        let mut ways = others.iter().map(|other| Self::between(first, other));
+        let way = ways.next()??;
+        // Two that differ from another in two alphabets can differ in only one.
+        let several = matches!(way, Self::Case(alphabets) if alphabets.count_ones() > 1);
+        let all = others.len() == 1 || !several && ways.all(|other| other == Some(way));
+        all.then_some(way)
+    }
+}
+
+/// Whether `letter` has been in Unicode since 2.0. Then all that treat any letters of
+/// its kind in some way do so with it.
+fn is_known_everywhere(letter: char) -> bool {
+    matches!(letter,
+        '\0'..='\u{1f5}' | '\u{300}'..='\u{341}' | '\u{386}'..='\u{3ce}' | '\u{401}'..='\u{40c}'
+        | '\u{40e}'..='\u{44f}' | '\u{451}'..='\u{45c}' | '\u{45e}'..='\u{45f}'
+        | '\u{1100}'..='\u{1112}' | '\u{1161}'..='\u{1175}' | '\u{11a8}'..='\u{11c2}'
+        | '\u{1e00}'..='\u{1e9b}' | '\u{1ea0}'..='\u{1ef9}' | '\u{3041}'..='\u{3094}'
+        | '\u{3099}'..='\u{309e}' | '\u{30a1}'..='\u{30fe}' | '\u{4e00}'..='\u{9fa5}'
+        | '\u{ac00}'..='\u{d7a3}')
+}
+
+/// A bit for the alphabet of `letter`: ASCII, other Latin, Greek or Cyrillic. The others
+/// known everywhere have no case.
+fn alphabet(letter: char) -> u8 {
+    match letter {
+        '\0'..='\x7f' => 1,
+        '\u{386}'..='\u{3ce}' => 4,
+        '\u{401}'..='\u{45f}' => 8,
+        _ => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{spelling, Alike};
+    use super::{spelling, Alike, Way};
 
     #[test]
     fn names_that_are_one_somewhere_get_one_number() {
@@ -306,6 +386,8 @@ mod tests {
             &[
                 "\u{ac00}\u{ac01}",
                 "\u{1100}\u{1161}\u{1100}\u{1161}\u{11a8}",
+                "\u{ac00}\u{ac00}\u{11a8}",
+                "\u{1100}\u{200d}\u{1161}\u{ac01}",
             ],
             &["stra\u{df}e", "STRASSE", "Strasse"],
             &["\u{3c3}", "\u{3c2}", "\u{3a3}"],
@@ -313,6 +395,7 @@ mod tests {
             &["\u{212a}elvin", "kelvin"],
             &["\u{2764}\u{fe0f}.png", "\u{2764}.PNG"],
             &["a\u{200d}b\u{ad}", "ab", "\u{feff}AB"],
+            &["name", "name.", "Name. ."],
         ];
         for names in one {
             let numbers = names.iter().map(|name| alike.number(7, name.as_bytes()));
@@ -354,6 +437,7 @@ mod tests {
             "~",
             "\u{1100}",
             "\u{1100}\u{1161}x",
+            ".a",
         ] {
             number(1, name.into());
         }
@@ -368,6 +452,49 @@ mod tests {
                 number(1, format!("{:x<length$}{count:04}.jpg", "").into());
                 number(1, format!("\u{e9}{:x<length$}{count:04}", "").into());
             }
+        }
+    }
+
+    #[test]
+    fn names_differ_in_one_way_only_if_all_file_systems_agree() {
+        let case = |alphabets| Some(Way::Case(alphabets));
+        for (one, other, way) in [
+            ("a1", "A1", case(1)),
+            ("a", "b", None),
+            ("a", "a.", None),
+            ("\u{e9}t\u{e9}", "\u{c9}t\u{c9}", case(2)),
+            ("\u{e9}t\u{e9}", "\u{c9}T\u{c9}", case(3)),
+            // The letter before the accent is in ASCII.
+            ("e\u{301}", "E\u{301}", case(1)),
+            ("\u{3c0}\u{3b9}", "\u{3a0}\u{399}", case(4)),
+            ("\u{439}.txt", "\u{419}.txt", case(8)),
+            ("e\u{301}", "\u{e9}", Some(Way::Composition)),
+            (
+                "\u{ac01}",
+                "\u{1100}\u{1161}\u{11a8}",
+                Some(Way::Composition),
+            ),
+            // In both, in letters that become several, or in another form.
+            ("e\u{301}", "\u{c9}", None),
+            ("stra\u{df}e", "strasse", None),
+            ("\u{3c3}", "\u{3c2}", None),
+            ("\u{ff21}", "A", None),
+            // The Kelvin sign, and what not all know.
+            ("k", "\u{212a}", None),
+            ("a\u{1fae0}", "A\u{1fae0}", None),
+        ] {
+            let ways = [(one, other), (other, one)];
+            let ways = ways.map(|(one, other)| Way::between(one.as_bytes(), other.as_bytes()));
+            assert_eq!(ways, [way; 2], "{one:?} {other:?}");
+        }
+        assert_eq!(Way::between(b"0\xffa", b"0\xffA"), None);
+        for (names, way) in [
+            (["ab", "Ab", "aB"], case(1)),
+            (["ab", "Ab", "b"], None),
+            // Without case in ASCII, the last two are one.
+            (["a\u{e9}b", "A\u{c9}b", "a\u{c9}B"], None),
+        ] {
+            assert_eq!(Way::among(&names.map(str::as_bytes)), way, "{names:?}");
         }
     }
 
