@@ -42,16 +42,16 @@ pub(crate) fn find_names(
         }
     }
     for (directory, names) in &mut wanted {
-        let directory = root.open_directory(&RelativePath::new(directory)?)?;
-        let metadata = directory.metadata()?;
+        let directory = RelativePath::new(directory)?;
+        let metadata = root.open_directory(&directory)?.metadata()?;
         for place in names.values_mut() {
             place.directory = (metadata.dev(), metadata.ino());
         }
-        for name in root.read_open_directory(&directory)? {
-            if let Some(place) = names.get_mut(&name[..]) {
+        root.visit_directory_names(&directory, |name| {
+            if let Some(place) = names.get_mut(name) {
                 place.listed = true;
             }
-        }
+        })?;
     }
     let found = paths.iter().zip(found).map(|(path, entry)| {
         let (parent, name) = split(path);
