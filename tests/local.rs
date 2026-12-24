@@ -578,6 +578,39 @@ fn file_system_magic(dir: &Path) -> u32 {
     unsafe { stats.assume_init() }.f_type as u32
 }
 
+#[cfg(target_os = "linux")]
+const FS_EXTENT_FL: libc::c_int = 0x0008_0000;
+
+/// Whether syq relies on what the filesystem of `dir` says about the holes of a file there
+/// (`reliable_extent_map`): not on tmpfs and overlayfs, nor on ext filesystems that keep
+/// files without extents.
+fn holes_are_relied_on(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        match file_system_magic(dir) {
+            0xef53 => {
+                let probe = dir.join("probe-extents");
+                let file = File::create(&probe).unwrap();
+                fs::remove_file(probe).unwrap();
+                let mut flags: libc::c_int = 0;
+                // SAFETY: the request takes an int, whatever its number says.
+                let result =
+                    unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+                result == 0 && flags & FS_EXTENT_FL != 0
+            }
+            magic => {
+                ![libc::TMPFS_MAGIC as u32, libc::OVERLAYFS_SUPER_MAGIC as u32].contains(&magic)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
 /// Check what a rerun that published the file left of the partial an earlier
 /// copy left for it, which nothing had open for writing.
 fn assert_earlier_partial_removed_where_possible(partial: &Path) {
