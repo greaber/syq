@@ -186,7 +186,9 @@ order. You can set each option once on each link.
 The default between syq machines is `transport=auto`. Syq tries encrypted TCP,
 then tries the reverse direction if needed. On a connection from this
 machine to its neighbor, syq can use its existing SSH login if neither
-direction works. To require SSH, use `transport=ssh` on that link or
+direction works. A reverse connection can open a temporary TCP listener
+on this machine's network interfaces. Syq authenticates the connection
+before transferring data. To require SSH, use `transport=ssh` on that link or
 `--no-tcp` throughout. An SSH link between other machines requires one to
 reach the other with its own noninteractive SSH access and TCP forwarding.
 Syq doesn't forward your agent for this. A data path doesn't use UDP.
@@ -197,6 +199,9 @@ restricted destination's approval for each copy. With
 `--peer-auth own-credentials` or `--rsh` on a copy run by the source, the
 source needs its own access to the helpers and the destination.
 `--data-via .` uses the invoking machine's logins on the two sides.
+It can't enforce `--receiver-max-entries` or `--receiver-max-bytes`, so
+syq refuses that combination. Between storage and a server, an SSH link
+from `.` starts a separate noninteractive login and needs TCP forwarding.
 
 Use an attached copy. Explicit paths aren't available with `--detach`,
 `--peer-auth broker`, `--peer-auth full-agent`, an unencrypted TCP

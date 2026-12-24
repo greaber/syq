@@ -3717,6 +3717,7 @@ fn run_transfer(
     // A remote coordinator started by an attached syq ends with it. Its
     // manifest, if any, arrives first on the same input.
     crate::remote_to_remote::follow_requester(&mut args)?;
+    crate::data_path::prepare(&mut args)?;
     // The executing build consumes stdin once, then shares immutable bytes with
     // authorization and remote coordination. Neither may reopen the manifest.
     let mapping_entries = if args.mapping.input.is_some() {

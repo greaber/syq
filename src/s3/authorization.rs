@@ -744,6 +744,9 @@ struct State {
     /// while an exchange uses it, and gone once preparation finishes or fails.
     connection: Option<std::os::unix::net::UnixStream>,
     requests: BTreeMap<Unsigned, String>,
+    /// Simultaneous relay requests can share a signature. A relay signs
+    /// on demand, so the last caller can release it immediately.
+    relay_users: BTreeMap<Unsigned, usize>,
     /// Why signing failed. A failed exchange ends the signing session, so
     /// every later request it has not prepared fails for the same reason.
     failure: Option<String>,
@@ -829,6 +832,7 @@ impl Authorization {
             state: Mutex::new(State {
                 connection: Some(connection),
                 requests: BTreeMap::new(),
+                relay_users: BTreeMap::new(),
                 failure: None,
                 queued: VecDeque::new(),
                 last_queued: 0,
@@ -1061,6 +1065,24 @@ impl Authorization {
     }
     pub(crate) fn signed(&self, request: Unsigned) -> Result<String> {
         self.check_expiry()?;
+        if self.pair.is_some() {
+            {
+                let mut state = self.state.lock().unwrap();
+                *state.relay_users.entry(request.clone()).or_default() += 1;
+            }
+            let result = self.authorize(vec![request.clone()]);
+            let mut state = self.state.lock().unwrap();
+            let users = state.relay_users.get_mut(&request).unwrap();
+            *users -= 1;
+            let url = if *users == 0 {
+                state.relay_users.remove(&request);
+                state.requests.remove(&request)
+            } else {
+                state.requests.get(&request).cloned()
+            };
+            result?;
+            return url.context("the storage relay received no signature");
+        }
         if request.method == "PUT" {
             let mut streaming = request.clone();
             streaming.headers.remove("content-md5");

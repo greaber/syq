@@ -1856,6 +1856,11 @@ pub(crate) fn coordinator_arguments(
         // profile and headers stay here: its signer applies them, and the
         // headers reach the coordinator on the signing session.
         if let Some(source) = storage.for_source() {
+            for (name, enabled) in args.storage.metadata.options() {
+                if enabled {
+                    remote.push(format!("--copy-metadata={name}"));
+                }
+            }
             remote.push(format!(
                 "--s3-retries={}={}",
                 storage.prefix, storage.retries
@@ -1994,6 +1999,10 @@ pub(crate) fn run_storage(
         .context("storage copy has no destination")?;
     let server_is_destination = dst.is_ssh_server();
     if crate::data_path::storage_engine(args).is_some() {
+        anyhow::ensure!(
+            args.mapping.input.is_none() && args.mapping.parsed.is_none(),
+            "cannot delegate a streaming storage mapping to a remote helper"
+        );
         return run_remote(args, srcs, dst, false, results);
     }
     anyhow::ensure!(
@@ -2698,18 +2707,13 @@ fn run_remote(
             }
         })?;
         let _path = if let Some(path) = &path {
-            match path.start(args, &mut child, endpoint) {
+            let identified = match crate::data_path::identify_helper(&mut child) {
+                Ok(Some(status)) => return Ok((status, relay)),
+                other => other,
+            };
+            match identified.and_then(|_| path.start(args, &mut child, endpoint)) {
                 Ok(lifetime) => Some(lifetime),
                 Err(error) => {
-                    drop(child.stdin.take());
-                    if let Some(status) = child
-                        .try_wait()
-                        .ok()
-                        .flatten()
-                        .filter(|status| crate::remote_helper::needs_install(status.code()))
-                    {
-                        return Ok((status, relay));
-                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(error).context("establish the selected data path");

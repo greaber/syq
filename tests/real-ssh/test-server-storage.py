@@ -95,9 +95,11 @@ def data_paths(root, prefix):
     key = prefix + '/pipe'
     payload = (tree / 'nested/17').read_bytes()
     common = ['syq', 'cp', *storage_options(), *via, '--quiet']
-    subprocess.run([*common, '--src-fd', '0', '--to', 's3://' + BUCKET, '--as', key],
+    subprocess.run([*common, '--src-fd', '0', '--to', 's3://' + BUCKET, '--as', key,
+                    '--link', 'destination->dst,bwlimit=8M'],
                    env=profile_only(), input=payload, check=True, timeout=60)
-    result = subprocess.run([*common, '--from', 's3://' + BUCKET, key, '--as-fd', '1'],
+    result = subprocess.run([*common, '--from', 's3://' + BUCKET, key, '--as-fd', '1',
+                             '--link', 'src->source,bwlimit=8M'],
                             env=profile_only(), stdout=subprocess.PIPE, check=True, timeout=60)
     assert result.stdout == payload
     spec = importlib.util.spec_from_file_location('stream_checks', '/usr/local/libexec/syq-test-stream-mappings.py')
@@ -120,17 +122,59 @@ def data_paths(root, prefix):
     assert lab.remote('source', f'cat {REMOTE}/routed/sub/small') == 'small\n'
     assert lab.remote('source', f'sha256sum {REMOTE}/routed/large').split()[0] == hashlib.sha256(PAYLOAD).hexdigest()
 
+    print('case: an SSH-only link through the invoking machine', flush=True)
+    syq(['--from', 'source', REMOTE + '/dataset/sub/small', '--data-via', '.', '--no-tcp',
+         '--to', 's3://' + BUCKET, '--as', prefix + '/through-ssh'])
+    assert checks.request('GET', prefix + '/through-ssh')[1] == b'small\n'
+
     print('case: two storage prefixes over two SSH helpers, with a signer for each service', flush=True)
-    command = ['syq', 'cp', '--from', 'left://' + BUCKET, '--srcs-in', keys, *via,
-               '--to', 'right://' + BUCKET, '--into', prefix + '/other', '--no-progress']
+    command = ['syq', 'cp', '--from', 'left://' + BUCKET, *via, '--no-progress']
     for service in ('left', 'right'):
         command.extend(['--s3-profile', service + '=server-storage-test', '--s3-region', service + '=us-east-1',
                         '--s3-endpoint', service + '=' + ENDPOINT, '--s3-retries', service + '=0'])
-    result = subprocess.run(command, env=profile_only(), text=True, capture_output=True, timeout=120)
-    assert result.returncode == 0, result
-    assert 'X-Amz-Signature' not in result.stdout + result.stderr
+    def between(selection, destination, *arguments, success=True):
+        result = subprocess.run([*command, *selection, '--to', 'right://' + BUCKET,
+                                 '--into', destination, *arguments], env=profile_only(), text=True,
+                                capture_output=True, timeout=120)
+        assert 'X-Amz-Signature' not in result.stdout + result.stderr
+        assert (result.returncode == 0) == success, result.stderr
+
+    between(['--srcs-in', keys], prefix + '/other')
     assert checks.request('GET', prefix + '/other/nested/37')[1] == (tree / 'nested' / '37').read_bytes()
     assert checks.request('GET', prefix + '/other/large')[1] == PAYLOAD + b'end'
+
+    print('case: a storage mapping must not turn into a whole-prefix copy', flush=True)
+    selected, target = prefix + '/selection', prefix + '/mapped'
+    checks.request('PUT', selected + '/one', b'one')
+    checks.request('PUT', selected + '/two', b'two')
+    manifest = root / 'selected.ndjson'
+    def path(name):
+        return {'encoding': 'utf-8', 'value': name}
+
+    mapping = ['-C', selected, '--mapping', str(manifest)]
+    between(mapping, target, success=False)
+    manifest.write_text(json.dumps({'src': path('one'), 'dst': path('chosen'), 'size': 3}) + '\n')
+    between(mapping, target, success=False)
+    assert not checks.listing(target)
+    between(mapping, target, '--data-via', '.')
+    assert checks.request('GET', target + '/chosen')[1] == b'one'
+    assert len(checks.listing(target)) == 1
+
+    print('case: metadata, tags and scoped deletion between services', flush=True)
+    checks.request('PUT', selected + '/one', b'one', headers={
+        'content-type': 'application/x-routed', 'x-amz-meta-kind': 'example', 'x-amz-tagging': 'color=blue',
+    })
+    for mode in ('--prune', '--prune-before'):
+        stale = target + '/stale'
+        checks.request('PUT', stale, b'stale')
+        between(['--srcs-in', selected], target, '--copy-metadata=tags,user-metadata,content-type', mode)
+        absent(stale)
+        headers = checks.request('HEAD', target + '/one')[0]
+        headers = {k.lower(): v for k, v in headers.items()}
+        assert headers.get('x-amz-meta-kind') == 'example'
+        assert headers.get('content-type') == 'application/x-routed'
+        tags = checks.request('GET', target + '/one', query={'tagging': ''})[1]
+        assert b'<Key>color</Key>' in tags and b'<Value>blue</Value>' in tags
 
 
 with tempfile.TemporaryDirectory(prefix='syq-server-storage-') as directory:

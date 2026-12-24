@@ -198,6 +198,22 @@ class MappingStreamCopies(unittest.TestCase):
         self.assertEqual(len(errors), 1, records)
         self.assertEqual((result.exit_code, result.errors), (1, 1))
 
+    def test_unavailable_helper_settles_file_and_storage_copies(self):
+        import io
+        import json
+        path = self.root / "source"
+        path.write_bytes(b"source")
+        for destination in ("store", "s3://bucket"):
+            with self.subTest(destination=destination):
+                saved = io.BytesIO()
+                result = self.client.cp(path, to=destination, data_via="offline", rsh="/bin/false",
+                                        into="copies", results=saved, check=False)
+                records = [json.loads(line) for line in saved.getvalue().splitlines()]
+                errors = [record for record in records if record["type"] == "error"]
+                self.assertEqual(len(errors), 1, records)
+                self.assertIn("offline", str(errors[0]))
+                self.assertEqual((result.exit_code, result.errors), (1, 1))
+
     def test_unavailable_helper_reports_a_copy_error_before_starting_callbacks(self):
         import io
         import json

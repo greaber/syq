@@ -4,8 +4,12 @@
 //! cancellation, framing, and connection and per-stream flow control.
 use super::transport::{self, Pool};
 use crate::{
+    bwlimit::BandwidthLimit,
     data_path::{mux, Pipe},
-    s3::tuning,
+    s3::{
+        retry::{self, Permanent},
+        tuning,
+    },
 };
 use anyhow::{Context, Result};
 use aws_smithy_runtime_api::client::{
@@ -122,6 +126,7 @@ impl HttpConnector for Connector {
                 response.await
             } else {
                 tokio::select! {
+                    biased;
                     result = &mut response => result,
                     written = send_body(body, sender) => {
                         written.map_err(|_| ConnectorError::io(std::io::Error::other("storage data path upload interrupted").into()))?;
@@ -136,8 +141,63 @@ impl HttpConnector for Connector {
     }
 }
 
+// Private reset codes on our exact-build connection. A provider URL
+// (which may itself grant access) must never be in a diagnostic.
+const PROVIDER_IO: u32 = 0x53590001;
+const PROVIDER_TIMEOUT: u32 = 0x53590002;
+const PROVIDER_TLS: u32 = 0x53590003;
+const PROVIDER_DNS: u32 = 0x53590004;
+const PROVIDER_REJECTED: u32 = 0x53590005;
+
+fn provider_error(error: &ConnectorError) -> h2::Reason {
+    for cause in retry::causes(error) {
+        if cause.is::<rustls::Error>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+        {
+            return PROVIDER_TLS.into();
+        }
+        if cause.is::<aws_smithy_runtime_api::client::dns::ResolveDnsError>() {
+            return PROVIDER_DNS.into();
+        }
+    }
+    if error.is_user() || retry::marked_permanent(error) {
+        PROVIDER_REJECTED.into()
+    } else if error.is_timeout() {
+        PROVIDER_TIMEOUT.into()
+    } else {
+        PROVIDER_IO.into()
+    }
+}
+
 fn link_error(error: h2::Error) -> ConnectorError {
-    ConnectorError::io(std::io::Error::other(format!("storage data path: {error}")).into())
+    if !error.is_reset() {
+        // The helper session cannot be reopened midway through a copy.
+        return Permanent::connector("the storage data path closed");
+    }
+    match error.reason().map(u32::from) {
+        Some(PROVIDER_TLS) => {
+            Permanent::connector("the storage helper could not establish TLS with the service")
+        }
+        Some(PROVIDER_REJECTED) => {
+            Permanent::connector("the storage helper could not send the request")
+        }
+        Some(PROVIDER_DNS) => {
+            ConnectorError::io("the storage helper could not resolve the service name".into())
+        }
+        Some(PROVIDER_TIMEOUT) => {
+            ConnectorError::timeout("the storage helper timed out contacting the service".into())
+        }
+        Some(PROVIDER_IO) => ConnectorError::io(
+            "the storage helper lost its connection to the service or could not connect".into(),
+        ),
+        _ if error.reason() == Some(h2::Reason::REFUSED_STREAM) => Permanent::connector(
+            "the storage helper refused a request outside the selected service",
+        ),
+        _ => ConnectorError::io("the storage helper interrupted this request".into()),
+    }
 }
 
 fn incoming(stream: RecvStream) -> SdkBody {
@@ -171,7 +231,13 @@ impl Body for Incoming {
 }
 
 async fn send_body(mut body: SdkBody, mut sender: SendStream<Bytes>) -> Result<()> {
-    while let Some(frame) = body.frame().await {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = std::future::poll_fn(|cx| sender.poll_reset(cx)) => anyhow::bail!("storage stream cancelled"),
+            frame = body.frame() => frame,
+        };
+        let Some(frame) = frame else { break };
         let frame = frame.map_err(anyhow::Error::from_boxed)?;
         let data = match frame.into_data() {
             Ok(data) => data,
@@ -248,8 +314,37 @@ impl Origin {
     }
 }
 
-pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
+/// Charge actual service body bytes on this side of the tunnel. Keep
+/// trailers intact, and do not count private framing or tunnel headers.
+fn paced(body: SdkBody, limit: Option<&Arc<BandwidthLimit>>) -> SdkBody {
+    use futures_util::StreamExt as _;
+    let Some(limit) = limit.filter(|_| !body.is_end_stream()) else {
+        return body;
+    };
+    let state = (body, Bytes::new(), limit.clone());
+    let frames = futures_util::stream::unfold(state, |(mut body, mut data, limit)| async move {
+        if data.is_empty() {
+            let frame = body.frame().await?;
+            data = match frame {
+                Ok(frame) => match frame.into_data() {
+                    Ok(bytes) => bytes,
+                    Err(other) => return Some((Ok(other), (body, data, limit))),
+                },
+                Err(error) => return Some((Err(error), (body, data, limit))),
+            };
+        }
+        let piece = data.split_to(data.len().min(limit.request_bytes() as usize));
+        let at = limit.reserve(tokio::time::Instant::now().into_std(), piece.len() as u64);
+        tokio::time::sleep_until(at.into()).await;
+        Some((Ok(Frame::data(piece)), (body, data, limit)))
+    });
+    // The SDK may poll the body one last time for trailers after EOF.
+    SdkBody::from_body_1_x(http_body_util::StreamBody::new(frames.fuse()))
+}
+
+pub(crate) fn serve(pipe: Pipe, target: Option<Target>, bwlimit: u64) -> Result<()> {
     let target = target.map(Target::origin).transpose()?;
+    let limit = (bwlimit != 0).then(|| Arc::new(BandwidthLimit::new(bwlimit)));
     crate::s3::runtime()?.block_on(async {
         let (mut connection, _lifetime) = mux::server(pipe).await?;
         // A WAN's worth of requests queued over one link need far fewer
@@ -271,6 +366,7 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
             }
             let room = room.clone();
             let transport = transport.clone();
+            let limit = limit.clone();
             tokio::spawn(async move {
                 let forward = async {
                     // Dropping the SDK request drops its provider connection
@@ -299,8 +395,10 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
                         } else {
                             None
                         };
-                        let request =
-                            HttpRequest::try_from(http::Request::from_parts(parts, body))?;
+                        let request = HttpRequest::try_from(http::Request::from_parts(
+                            parts,
+                            paced(body, limit.as_ref()),
+                        ))?;
                         let attempt = async {
                             tuning::sends(request.method());
                             let reply = if pool == Pool::Small {
@@ -319,7 +417,7 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
                                 .and_then(crate::s3::retry::server_delay)
                                 .unwrap_or_default();
                             tuning::attempted(status, wait);
-                            reply.map_err(|_| anyhow::anyhow!("object service request failed"))
+                            reply.map_err(anyhow::Error::from)
                         };
                         let reply = match &permit {
                             Some(slot) => slot.run(attempt).await?,
@@ -327,7 +425,7 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
                         };
                         anyhow::Ok((permit, reply, length.unwrap_or_default()))
                     };
-                    let (permit, reply, sent) = tokio::select! {
+                    let (mut permit, reply, sent) = tokio::select! {
                         biased;
                         _ = std::future::poll_fn(|cx| response.poll_reset(cx)) => return Ok(()),
                         outcome = provider => outcome?,
@@ -340,23 +438,34 @@ pub(crate) fn serve(pipe: Pipe, target: Option<Target>) -> Result<()> {
                         content_length(&parts.headers).unwrap_or_default()
                     });
                     let success = parts.status.is_success();
+                    // This is the near-service small-object budget. A large
+                    // response already occupies one of the copy's range
+                    // slots. It can take longer than the header deadline of
+                    // the next request to cross a slow link.
+                    if bytes > tuning::PATH_BUFFER {
+                        permit.take();
+                    }
                     parts.version = http::Version::HTTP_2;
                     strip_hop_headers(&mut parts.headers);
                     let end = body.is_end_stream();
                     let sender =
                         response.send_response(http::Response::from_parts(parts, ()), end)?;
                     if !end {
-                        send_body(body, sender).await?;
+                        send_body(paced(body, limit.as_ref()), sender).await?;
                     }
                     if let Some(mut slot) = permit.filter(|_| success) {
                         slot.completed(bytes);
                     }
                     Ok::<_, anyhow::Error>(())
                 };
-                if forward.await.is_err() {
+                if let Err(error) = forward.await {
                     // A reset is scoped to this request. A signed URI or
                     // provider error containing one must not reach stderr.
-                    response.send_reset(h2::Reason::INTERNAL_ERROR);
+                    response.send_reset(
+                        error
+                            .downcast_ref::<ConnectorError>()
+                            .map_or(h2::Reason::INTERNAL_ERROR, provider_error),
+                    );
                 }
             });
         }
@@ -388,6 +497,65 @@ fn strip_hop_headers(headers: &mut http::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_stream_releases_a_stalled_provider_body() {
+        let (client, server) = tokio::io::duplex(8192);
+        let handle = tokio::spawn(async move {
+            let mut server = h2::server::handshake(server).await.unwrap();
+            let (_, mut response) = server.accept().await.unwrap().unwrap();
+            let stream = response
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            let body = http_body_util::StreamBody::new(futures_util::stream::pending::<
+                std::io::Result<Frame<Bytes>>,
+            >());
+            tokio::select! {
+                next = server.accept() => panic!("unexpected request: {next:?}"),
+                result = send_body(SdkBody::from_body_1_x(body), stream) => result,
+            }
+        });
+        let (mut client, connection) = h2::client::handshake(client).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let (response, mut request) = client
+            .send_request(
+                http::Request::get("https://fixture/key").body(()).unwrap(),
+                true,
+            )
+            .unwrap();
+        let response = response.await.unwrap();
+        request.send_reset(h2::Reason::CANCEL);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        drop(response);
+        drop(client);
+        driver.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uploads_and_downloads_share_the_provider_body_limit() {
+        let limit = Arc::new(BandwidthLimit::new(4096));
+        let start = tokio::time::Instant::now();
+        for value in [7, 11] {
+            let input = vec![value; 4096];
+            let bytes = paced(SdkBody::from(input.clone()), Some(&limit))
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(bytes.as_ref(), input);
+        }
+        assert!(
+            limit
+                .reservations
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 2
+        );
+        assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
+    }
 
     #[test]
     fn the_link_preserves_connection_choice_and_all_original_headers() {

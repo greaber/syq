@@ -4816,15 +4816,22 @@ impl RemoteSpec {
         &self,
         advertised: Vec<(String, u32)>,
     ) -> Result<(Vec<TcpCandidate>, Option<SshDestination>)> {
+        let ssh_target = self.ssh_destination();
+        let candidates = Self::data_candidates(advertised, ssh_target.as_ref())?;
+        Ok((candidates, ssh_target))
+    }
+
+    fn data_candidates(
+        advertised: Vec<(String, u32)>,
+        ssh_target: Option<&SshDestination>,
+    ) -> Result<Vec<TcpCandidate>> {
         if advertised.len() > MAX_ADVERTISED_TCP_ADDRESSES {
             bail!(
                 "TCP listener advertised too many addresses (limit {MAX_ADVERTISED_TCP_ADDRESSES})"
             );
         }
-        let ssh_target = self.ssh_destination();
-        let reached_locally = ssh_target
-            .as_ref()
-            .is_some_and(|target| target.direct && names_this_machine(&target.hostname));
+        let reached_locally =
+            ssh_target.is_some_and(|target| target.direct && names_this_machine(&target.hostname));
         let mut candidates: Vec<TcpCandidate> = advertised
             .into_iter()
             .filter(|(address, _)| dials_advertised_address(address, reached_locally))
@@ -4843,7 +4850,7 @@ impl RemoteSpec {
         // what we connected to. It goes after the LAN / fast-NIC addresses
         // (better when reachable) but before CGNAT / Tailscale ones, which
         // are overlay paths and must not win over the direct public address.
-        if let Some(h) = ssh_target.as_ref().map(|target| target.hostname.clone()) {
+        if let Some(h) = ssh_target.map(|target| target.hostname.clone()) {
             if !candidates.iter().any(|candidate| candidate.address == h) {
                 let at = candidates
                     .iter()
@@ -4862,7 +4869,7 @@ impl RemoteSpec {
                 );
             }
         }
-        Ok((candidates, ssh_target))
+        Ok(candidates)
     }
 
     fn finish_tcp_setup_inner(&self, pending: PendingTcpSetup) -> Result<()> {
@@ -5412,6 +5419,26 @@ pub(crate) fn select_tcp_candidates(mut candidates: Vec<TcpCandidate>) -> Vec<Tc
 }
 
 const MAX_ADVERTISED_TCP_ADDRESSES: usize = 64;
+
+/// Only the command machine knows the SSH configuration that selected this
+/// server. The dialer may be on a different network, so it resolves the
+/// resulting host name and probes its addresses from there.
+pub(crate) fn path_candidates(
+    advertised: Vec<(String, u32)>,
+    server: Option<&RemoteSpec>,
+) -> Result<Vec<TcpCandidate>> {
+    let target = server.and_then(RemoteSpec::ssh_destination);
+    RemoteSpec::data_candidates(advertised, target.as_ref())
+}
+
+pub(crate) fn path_connection(candidates: Vec<TcpCandidate>, port: u16) -> Result<TcpStream> {
+    let probed = probe_candidates(candidates, port, TCP_PROBE_CEILING, false, None)?;
+    probed
+        .candidates
+        .iter()
+        .find_map(|candidate| probed.tested.take(&candidate.address))
+        .context("no reachable TCP address for the selected data link")
+}
 
 /// Whether each of these addresses answers on `port` within `wait`, if it is
 /// asked `again` when no answer comes (`probe_address`), and which ones answer

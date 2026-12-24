@@ -750,6 +750,7 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let ticker = progress.spawn_ticker();
     let result = (|| {
         args.read_copy_inputs()?;
+        crate::data_path::prepare(&mut args)?;
         // A copy another machine started here takes its storage signatures
         // from that machine.
         authorization::started::attach(&mut args)?;
@@ -859,7 +860,8 @@ fn run_on_server(mut args: Args) -> Result<i32> {
             mapping: false,
         },
     )?;
-    let outcome = crate::remote_to_remote::run_storage(&args, writer.clone());
+    let outcome = crate::data_path::prepare(&mut args)
+        .and_then(|()| crate::remote_to_remote::run_storage(&args, writer.clone()));
     if let (Err(error), Some(writer)) = (&outcome, &writer) {
         // A failure before or outside the server's own results still settles
         // the stream; one that already settled it ignores these records.

@@ -107,6 +107,10 @@ pub(crate) use file::{
 pub(crate) fn run(mut args: Args) -> Result<i32> {
     crate::process::signals::mark_operation_cancels_on_signals();
     let report = report::Report::start(&args)?;
+    if let Err(error) = crate::data_path::prepare(&mut args) {
+        Controls::new(&args, report).finish(Some(&error));
+        return Err(error);
+    }
     let plan = args.streams.plan.take().unwrap();
     let controls = Arc::new(Controls::new(&args, report));
     if args.storage.options.is_some() {

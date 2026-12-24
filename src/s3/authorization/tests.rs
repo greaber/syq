@@ -776,6 +776,25 @@ fn prepared(authorization: &Authorization) -> usize {
 }
 
 #[test]
+fn a_relay_releases_signatures_after_the_last_caller() {
+    let (mut authorization, server) = session(None);
+    authorization.pair = Some((Arc::new(Mutex::new(())), false));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for i in 0..32 {
+                    authorization.signed(upload(i)).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(prepared(&authorization), 0);
+    assert!(authorization.state.lock().unwrap().relay_users.is_empty());
+    authorization.finish_preparation().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[test]
 fn exchanges_carry_at_most_the_request_limit() {
     let sizes = |count: usize| -> Vec<usize> {
         exchanges((0..count).map(upload), EXCHANGE_REQUESTS)

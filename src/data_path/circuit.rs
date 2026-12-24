@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -64,8 +64,9 @@ enum CommandMessage {
         local: bool,
     },
     Dial {
-        to: Address,
-        tunnel: Option<NativeEndpoint>,
+        candidates: Vec<crate::conn::TcpCandidate>,
+        port: u16,
+        tunnel: Option<(NativeEndpoint, Vec<String>)>,
         key: Key,
         congestion: Option<String>,
     },
@@ -85,7 +86,7 @@ enum CommandMessage {
 #[derive(Serialize, Deserialize)]
 enum Role {
     Forward,
-    Engine { key: Option<Key>, bwlimit: u64 },
+    Engine { key: Option<Key> },
     End { service: Service, key: Option<Key> },
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -103,7 +104,7 @@ pub(crate) enum Service {
 
 #[derive(Serialize, Deserialize)]
 struct Address {
-    candidates: Vec<SocketAddr>,
+    candidates: Vec<(String, u32)>,
     port: u16,
 }
 type Answer = Result<Option<Address>, String>;
@@ -123,24 +124,24 @@ impl State {
                 local,
             } => {
                 let (port, listeners) = crate::server::bind_data_listeners(lo, hi, local)?;
-                let candidates = crate::server::return_tcp_addresses(&listeners)
-                    .into_iter()
-                    .filter_map(|(host, _)| host.parse::<IpAddr>().ok())
-                    .map(|host| SocketAddr::new(host, port))
-                    .collect();
+                let candidates = crate::server::return_tcp_addresses(&listeners);
                 self.listeners = listeners;
                 return Ok(Some(Address { candidates, port }));
             }
             CommandMessage::Dial {
-                to,
+                candidates,
+                port,
                 tunnel,
                 key,
                 congestion,
             } => {
-                let pipe = if let Some(target) = tunnel {
-                    ssh_forward(&target, to.port)?
+                let pipe = if let Some((target, rsh)) = tunnel {
+                    ssh_forward(&target, port, rsh)?
                 } else {
-                    Pipe::tcp(dial(to.candidates)?, congestion.as_deref())?
+                    Pipe::tcp(
+                        crate::conn::path_connection(candidates, port)?,
+                        congestion.as_deref(),
+                    )?
                 };
                 let mut pipe = pipe.encrypted(key, true);
                 pipe.timeout(Some(SETUP_TIMEOUT))?;
@@ -178,40 +179,41 @@ impl State {
     }
 }
 
-fn dial(addresses: Vec<SocketAddr>) -> Result<TcpStream> {
-    // All candidates come from the selected peer, over its control login.
-    // Once a TCP connection is established, authenticate that one only.
-    let deadline = Instant::now() + SETUP_TIMEOUT;
-    let mut failure = None;
-    for address in addresses {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match TcpStream::connect_timeout(&address, left.min(Duration::from_secs(2))) {
-            Ok(stream) => return Ok(stream),
-            Err(error) => failure = Some(error),
-        }
-    }
-    Err(failure
-        .context("the selected neighbour advertised no data addresses")?
-        .into())
-}
-
 fn accept(listeners: Vec<TcpListener>) -> Result<TcpStream> {
     for listener in &listeners {
         listener.set_nonblocking(true)?;
     }
     let deadline = Instant::now() + SETUP_TIMEOUT;
+    // The selected probe sends the authenticated greeting. The rest
+    // close without sending anything, regardless of accept order.
+    let mut waiting = Vec::new();
     loop {
         for listener in &listeners {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    return Ok(stream);
+                    stream.set_nonblocking(true)?;
+                    waiting.push(stream);
+                    ensure!(waiting.len() <= 128, "too many waiting data connections");
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error.into()),
+            }
+        }
+        let mut i = 0;
+        while i < waiting.len() {
+            match waiting[i].peek(&mut [0]) {
+                Ok(0) => {
+                    waiting.swap_remove(i);
+                }
+                Ok(_) => {
+                    let stream = waiting.swap_remove(i);
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => i += 1,
+                Err(_) => {
+                    waiting.swap_remove(i);
+                }
             }
         }
         ensure!(
@@ -225,8 +227,10 @@ fn accept(listeners: Vec<TcpListener>) -> Result<TcpStream> {
 // Explicit SSH between two remote machines uses a login from one neighbour
 // to the other. The target only listens on loopback and authenticates the
 // forwarded connection just as it would a direct one.
-fn ssh_forward(target: &NativeEndpoint, port: u16) -> Result<Pipe> {
-    let mut command = Command::new("ssh");
+fn ssh_forward(target: &NativeEndpoint, port: u16, rsh: Vec<String>) -> Result<Pipe> {
+    let (program, options) = rsh.split_first().context("missing remote shell")?;
+    let mut command = Command::new(program);
+    command.args(options);
     command.args([
         "-a",
         "-T",
@@ -249,10 +253,7 @@ fn ssh_forward(target: &NativeEndpoint, port: u16) -> Result<Pipe> {
             .stdout(Stdio::piped())
             .spawn_guarded()?,
     );
-    let mut pipe = Pipe::plain(
-        child.0.stdout.take().unwrap(),
-        child.0.stdin.take().unwrap(),
-    );
+    let mut pipe = Pipe::ssh(&mut child.0);
     pipe.lifetime.logins.push(child);
     Ok(pipe)
 }
@@ -305,7 +306,7 @@ fn setup(engine: bool) -> Result<(State, Role)> {
 
 pub(crate) fn receive() -> Result<Pipe> {
     let (mut state, role) = setup(true)?;
-    let Role::Engine { key, bwlimit } = role else {
+    let Role::Engine { key } = role else {
         unreachable!()
     };
     let mut pipe = state.connected.pop().unwrap();
@@ -313,7 +314,7 @@ pub(crate) fn receive() -> Result<Pipe> {
         pipe = pipe.encrypted(key, true);
     }
     confirm(&mut pipe)?;
-    Ok(pipe.paced(bwlimit))
+    Ok(pipe)
 }
 
 fn confirm(pipe: &mut Pipe) -> Result<()> {
@@ -344,7 +345,7 @@ pub(crate) fn serve() -> Result<()> {
                     generation,
                 } => super::files::serve(pipe, Some((enrollment, generation))),
                 Service::Storage { bwlimit, target } => {
-                    crate::s3::serve_path(pipe.paced(bwlimit), target)
+                    crate::s3::serve_path(pipe, target, bwlimit)
                 }
             }
         }
@@ -355,6 +356,28 @@ struct Remote {
     host: NativeEndpoint,
     login: Login,
 }
+/// An SSH client can close stdout just before exiting with the launcher's
+/// missing-build status. Only a failed startup may trigger installation.
+pub(crate) fn identify_helper(child: &mut Child) -> Result<Option<std::process::ExitStatus>> {
+    let Err(error) = identify(child) else {
+        return Ok(None);
+    };
+    child.stdin.take();
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if crate::remote_helper::needs_install(status.code()) {
+                return Ok(Some(status));
+            }
+            return Err(error);
+        }
+        if Instant::now() >= deadline || crate::process::signals::operation_is_cancelled() {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl Remote {
     fn here() -> Result<Self> {
         let mut login = Login(
@@ -375,7 +398,7 @@ impl Remote {
         })
     }
 
-    fn launch(args: &Args, host: &NativeEndpoint) -> Result<Self> {
+    fn spec(args: &Args, host: &NativeEndpoint) -> Result<crate::conn::RemoteSpec> {
         let location = Location {
             host: Some(host.host.clone()),
             user: host.user.clone(),
@@ -386,6 +409,11 @@ impl Remote {
         let Endpoint::Remote(spec) = crate::transfer::endpoint(&location, args)? else {
             bail!("data path needs an SSH helper")
         };
+        Ok(spec)
+    }
+
+    fn launch(args: &Args, host: &NativeEndpoint) -> Result<Self> {
+        let spec = Self::spec(args, host)?;
         let remote = spec.with_helper(
             |_| {
                 let mut login = Login(
@@ -394,26 +422,8 @@ impl Remote {
                         .stdout(Stdio::piped())
                         .spawn_guarded()?,
                 );
-                if let Err(error) = identify(&mut login.0) {
-                    // Bootstrap is only safe before setup. A later failure must
-                    // never retry any part of the actual transfer.
-                    login.0.stdin.take();
-                    let until = Instant::now() + SETUP_TIMEOUT;
-                    loop {
-                        if let Some(status) = login.0.try_wait()? {
-                            if crate::remote_helper::needs_install(status.code()) {
-                                return Ok(None);
-                            }
-                            break;
-                        }
-                        if Instant::now() >= until
-                            || crate::process::signals::operation_is_cancelled()
-                        {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    return Err(error);
+                if identify_helper(&mut login.0)?.is_some() {
+                    return Ok(None);
                 }
                 Ok(Some(Self {
                     login,
@@ -478,6 +488,39 @@ impl Peer<'_> {
         }
     }
     fn connect(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<()> {
+        let result = self.try_link(next, link, args);
+        // A dot in a server-to-storage path is a local helper. It
+        // cannot carry data on the engine's control channel, so use a
+        // separate local SSH login to its neighbour if TCP failed.
+        if link.transport == Transport::Auto
+            && args.tcp_congestion.is_none()
+            && [self.host(), next.host()]
+                .into_iter()
+                .flatten()
+                .any(|host| host.host == ".")
+        {
+            if let Err(error) = result {
+                self.call(CommandMessage::Reset)?;
+                next.call(CommandMessage::Reset)?;
+                if !args.quiet {
+                    crate::output::diagnostic!(
+                        "syq: using SSH from this machine (TCP setup failed: {error:#})"
+                    );
+                }
+                return self.try_link(
+                    next,
+                    Link {
+                        transport: Transport::Ssh,
+                        ..link
+                    },
+                    args,
+                );
+            }
+        }
+        result
+    }
+
+    fn try_link(&mut self, next: &mut Self, link: Link, args: &Args) -> Result<()> {
         let tunnel = link.transport == Transport::Ssh;
         let attempt = |from: &mut Self, to: &mut Self| -> Result<()> {
             ensure!(
@@ -497,9 +540,31 @@ impl Peer<'_> {
                 .context("missing data listener")?;
             let key = Key::fresh();
             let congestion = args.tcp_congestion.clone();
+            let candidates = if tunnel {
+                Vec::new()
+            } else {
+                let server = to
+                    .host()
+                    .filter(|host| host.host != ".")
+                    .map(|host| Remote::spec(args, host))
+                    .transpose()?;
+                crate::conn::path_candidates(address.candidates, server.as_ref())?
+            };
             from.call(CommandMessage::Dial {
-                to: address,
-                tunnel: if tunnel { to.host().cloned() } else { None },
+                candidates,
+                port: address.port,
+                tunnel: if tunnel {
+                    // Never forward the command machine's SSH options to
+                    // another login. A remote dialer uses its own account.
+                    let rsh = if from.host().is_some_and(|host| host.host == ".") {
+                        crate::cli::parse_rsh(&args.rsh)?
+                    } else {
+                        vec!["ssh".to_owned()]
+                    };
+                    to.host().cloned().map(|host| (host, rsh))
+                } else {
+                    None
+                },
                 key: key.clone(),
                 congestion: congestion.clone(),
             })?;
@@ -544,7 +609,6 @@ pub(super) fn remote(
     child: &mut Child,
     host: &NativeEndpoint,
 ) -> Result<super::pipe::Lifetime> {
-    identify(child).with_context(|| format!("start data path on {}", host.label()))?;
     let Start::Remote(guard) = establish(args, hops, service, Some((child, host)))? else {
         unreachable!()
     };
@@ -614,10 +678,6 @@ fn establish(
                 )
             })?;
     }
-    let bwlimit = match &service {
-        Service::Storage { bwlimit, .. } => *bwlimit,
-        _ => 0,
-    };
     let key = (nodes.len() > 1).then(Key::fresh);
     let mut end = Some(Role::End {
         service,
@@ -633,7 +693,7 @@ fn establish(
         call(
             child,
             CommandMessage::Run {
-                role: Role::Engine { key, bwlimit },
+                role: Role::Engine { key },
                 stdio: None,
             },
         )?;
@@ -645,7 +705,7 @@ fn establish(
     }
     let mut pipe = if stdio {
         let child = &mut nodes[0].login.0;
-        Pipe::plain(child.stdout.take().unwrap(), child.stdin.take().unwrap()).paced(first.bwlimit)
+        Pipe::ssh(child).paced(first.bwlimit)
     } else {
         local.connected.pop().unwrap()
     };
@@ -656,5 +716,66 @@ fn establish(
         pipe = pipe.encrypted(key, true);
     }
     confirm(&mut pipe)?;
-    Ok(Start::Local(pipe.paced(bwlimit)))
+    Ok(Start::Local(pipe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listener_can_be_reached_by_its_ssh_address_alone() {
+        let args = Args::parse_args(
+            &["cp", "file", "--rsh", "/bin/false", "--to", "127.0.0.1"].map(Into::into),
+        )
+        .unwrap();
+        let host = super::super::server(args.native.locations.last().unwrap()).unwrap();
+        let spec = Remote::spec(&args, &host).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A probe that was not chosen can arrive before the chosen one.
+        let unused = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let candidates = crate::conn::path_candidates(Vec::new(), Some(&spec)).unwrap();
+        let mut selected = crate::conn::path_connection(candidates, port).unwrap();
+        selected.write_all(b"hello").unwrap();
+        let stream = accept(vec![listener]).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), selected.local_addr().unwrap());
+        drop(unused);
+    }
+
+    #[test]
+    fn the_missing_build_status_can_follow_eof() {
+        // Make the child wait until the parent has observed EOF and
+        // closed its input. No scheduler timing is required.
+        let mut login = Login(
+            Command::new("sh")
+                .args(["-c", "exec 1>&-; read -r line; exit 125"])
+                .stdout(Stdio::piped())
+                .stdin(Stdio::piped())
+                .spawn_guarded()
+                .unwrap(),
+        );
+        let status = identify_helper(&mut login.0).unwrap().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(crate::remote_helper::HELPER_MISSING_EXIT)
+        );
+    }
+
+    #[test]
+    fn unanswered_ssh_greetings_have_a_deadline() {
+        let mut login = Login(
+            Command::new("cat")
+                .stdout(Stdio::piped())
+                .stdin(Stdio::piped())
+                .spawn_guarded()
+                .unwrap(),
+        );
+        let mut pipe = Pipe::ssh(&mut login.0);
+        pipe.timeout(Some(Duration::ZERO)).unwrap();
+        assert!(pipe.check().is_err());
+        pipe.timeout(None).unwrap();
+        pipe.hello().unwrap();
+        pipe.check().unwrap();
+    }
 }

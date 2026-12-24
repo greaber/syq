@@ -11,8 +11,8 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::process::Child;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub(super) type Input = Box<dyn Read + Send>;
 pub(super) type Output = Box<dyn Write + Send>;
@@ -52,6 +52,26 @@ pub(crate) struct Pipe {
     pub input: Input,
     pub output: Output,
     pub lifetime: Lifetime,
+    login_deadline: Option<Deadline>,
+}
+
+type Deadline = Arc<Mutex<Option<Instant>>>;
+
+struct LoginReader(std::process::ChildStdout, Deadline);
+impl Read for LoginReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let deadline = *self.1.lock().unwrap();
+        if let Some(deadline) = deadline {
+            crate::destination::DeadlineIo {
+                inner: &mut self.0,
+                deadline,
+                cancelled: Some(&crate::process::signals::operation_is_cancelled),
+            }
+            .read(buf)
+        } else {
+            self.0.read(buf)
+        }
+    }
 }
 
 impl Pipe {
@@ -63,11 +83,20 @@ impl Pipe {
             input: Box::new(input),
             output: Box::new(output),
             lifetime: Lifetime::default(),
+            login_deadline: None,
         }
     }
 
+    pub(super) fn ssh(child: &mut Child) -> Self {
+        let deadline = Deadline::default();
+        let reader = LoginReader(child.stdout.take().unwrap(), deadline.clone());
+        let mut pipe = Self::plain(reader, child.stdin.take().unwrap());
+        pipe.login_deadline = Some(deadline);
+        pipe
+    }
+
     pub(super) fn tcp(stream: TcpStream, congestion: Option<&str>) -> Result<Self> {
-        stream.set_nodelay(true)?;
+        crate::conn::set_up_data_connection(&stream)?;
         crate::conn::configure_tcp_congestion(&stream, congestion)?;
         let mut pipe = Self::plain(stream.try_clone()?, stream.try_clone()?);
         pipe.lifetime.sockets.push(stream);
@@ -97,6 +126,9 @@ impl Pipe {
     }
 
     pub(super) fn timeout(&self, value: Option<Duration>) -> Result<()> {
+        if let Some(deadline) = &self.login_deadline {
+            *deadline.lock().unwrap() = value.map(|after| Instant::now() + after);
+        }
         for socket in &self.lifetime.sockets {
             socket.set_read_timeout(value)?;
             socket.set_write_timeout(value)?;

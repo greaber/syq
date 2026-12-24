@@ -41,7 +41,24 @@ fn service_request(args: &crate::cli::Args, mut options: crate::s3::Options) -> 
             .or_else(|| std::env::var("AWS_ENDPOINT_URL_S3").ok())
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
     }
-    request_for(args, &options)
+    let mut request = request_for(args, &options)?;
+    // The source is on a separate service. Its signer has no write
+    // permission. A read scope also admits GET tagging on the same keys
+    // and version, but only when the original command selected tags.
+    if args.storage.metadata.tags
+        && !request.upload
+        && args
+            .storage
+            .options
+            .as_ref()
+            .is_some_and(|options| options.route.is_relay())
+    {
+        request.source = Some(ReadAccess {
+            bucket: request.bucket.clone(),
+            scopes: request.scopes.clone(),
+        });
+    }
+    Ok(request)
 }
 
 pub(crate) struct Authority {
@@ -323,6 +340,36 @@ mod tests {
         Unsigned::new("GET", "")
             .query("list-type", "2")
             .query("prefix", prefix)
+    }
+
+    #[test]
+    fn only_a_selected_tag_set_enables_reading_tags_at_the_source() {
+        for tags in [false, true] {
+            let mut words = vec![
+                "cp",
+                "--from",
+                "first://same/input",
+                "--data-via",
+                "nearby",
+                "--to",
+                "second://same/output",
+                "--s3-profile",
+                "first=one",
+                "--s3-profile",
+                "second=two",
+            ];
+            if tags {
+                words.push("--copy-metadata=tags");
+            }
+            let args = command(&words);
+            let (_, reader) =
+                Authority::for_copy(&args, args.storage.options.as_ref().unwrap()).unwrap();
+            let reader = reader.unwrap().request;
+            let tag = |method, key| Unsigned::new(method, key).query("tagging", "");
+            assert_eq!(permits(&reader, tag("GET", "input/x")), tags);
+            assert!(!permits(&reader, tag("PUT", "input/x")));
+            assert!(!permits(&reader, tag("GET", "output/x")));
+        }
     }
 
     #[test]

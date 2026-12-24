@@ -6,7 +6,7 @@ pub(crate) mod mux;
 mod pipe;
 use crate::cli::{parse_native_endpoint, Args, NativeEndpoint};
 use anyhow::{bail, ensure, Context, Result};
-pub(crate) use circuit::{receive, serve};
+pub(crate) use circuit::{identify_helper, receive, serve};
 pub(crate) use files::Client as FileClient;
 pub(crate) use pipe::Pipe;
 use serde::{Deserialize, Serialize};
@@ -105,12 +105,23 @@ impl PathFlags {
         );
         if path.via.contains(&Hop::Here) {
             ensure!(src && dst, "--data-via . requires two remote endpoints");
+            ensure!(
+                args.receiver.max_entries.is_none() && args.receiver.max_bytes.is_none(),
+                "--receiver-max-entries and --receiver-max-bytes require a restricted receiver, which --data-via . does not use"
+            );
             args.route.relay = args.storage.options.is_none();
         } else if src && dst && args.streams.mapping_fd.is_some() {
             bail!("callbacks run on this machine, include --data-via . between the servers");
         }
         if let Some(storage) = &args.storage.options {
             use crate::s3::Route;
+            // A mapping stands in for the source operands. Never hand a
+            // remote engine its placeholder as if it were the selection.
+            ensure!(
+                !storage.route.is_relay() || args.mapping.input.is_none()
+                    || path.via.is_empty() || path.here().is_some(),
+                "a mapping between storage services must be read here. Include --data-via . in the path or omit the helpers"
+            );
             ensure!(
                 !storage.route.is_server_copy(),
                 "a server-side copy stays inside object storage and has no syq data path"
@@ -310,6 +321,16 @@ pub(crate) fn prepare(args: &mut Args) -> Result<()> {
     let Some(path) = args.route.path.clone() else {
         return Ok(());
     };
+    // A mixed mapping's pathname phase inherits its open sessions.
+    if !args.route.file_paths.is_empty()
+        || args
+            .storage
+            .options
+            .as_ref()
+            .is_some_and(|s| s.gateway.is_some() || s.source_gateway.is_some())
+    {
+        return Ok(());
+    }
     let Some(storage) = args.storage.options.as_ref() else {
         return path.files(args);
     };
@@ -557,6 +578,78 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
     }
+    #[test]
+    fn a_remote_engine_never_substitutes_a_whole_prefix_for_a_mapping() {
+        for input in [["--mapping", "missing"], ["--mapping-fd", "0"]] {
+            let args = [
+                "--from",
+                "first://same/input",
+                input[0],
+                input[1],
+                "--data-via",
+                "nearby",
+                "--to",
+                "second://same/output",
+                "--s3-profile",
+                "first=one",
+                "--s3-profile",
+                "second=two",
+            ];
+            let error = parse(&args).err().unwrap().to_string();
+            assert!(
+                error.contains("a mapping between storage services"),
+                "{error}"
+            );
+            let mut here = args.to_vec();
+            here.extend(["--data-via", "."]);
+            assert!(storage_engine(&parse(&here).unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_local_relay_cannot_apply_restricted_receiver_limits() {
+        for flag in ["--receiver-max-entries", "--receiver-max-bytes"] {
+            let error = parse(&[
+                "--from",
+                "origin",
+                "f",
+                "--data-via",
+                ".",
+                "--to",
+                "target",
+                flag,
+                "1",
+            ])
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.contains("require a restricted receiver"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_source_machine_reconstructs_the_path_with_its_own_credentials() {
+        let args = parse(&[
+            "--from",
+            "origin",
+            "f",
+            "--data-via",
+            "alice@east:2022",
+            "--data-via",
+            "west",
+            "--link",
+            "alice@east:2022->west,transport=tcp,bwlimit=4M",
+            "--to",
+            "target",
+            "--peer-auth=own-credentials",
+        ])
+        .unwrap();
+        let mut words = vec!["f".to_owned(), "--to=target".to_owned()];
+        args.route.path.as_ref().unwrap().append(&mut words);
+        let peer = parse(&words.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        assert_eq!(peer.route.path, args.route.path);
+    }
+
     #[test]
     fn endpoints_and_links_keep_data_order() {
         let args = parse(&[

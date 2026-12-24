@@ -486,6 +486,12 @@ a file or from an open descriptor (`--mapping-fd 0` for stdin). The memory
 it uses does not grow with the mapping's length. Syq sends no listing request
 to the source bucket.
 
+The machine where you start a copy between services reads the mapping.
+If you name helpers, include `--data-via .` where this machine appears
+in the path. For example, `--data-via west --data-via . --data-via east`
+reads through `west` and writes through `east`. A path entirely on other
+machines can't take a mapping between services.
+
 Give each entry its object's `size` and no `kind`, and syq plans the copy
 from the mapping alone; any other entry costs an extra HEAD request. `--where`
 and `--copy-if` can rule an entry out by its `size` and `s3_last_modified`
@@ -632,6 +638,8 @@ This can help with many small files over a long-distance connection. The
 helper shares one connection to syq across many requests and can open
 multiple connections to storage. Each key still has its own request and
 each object retains its own name and contents.
+The extra login and forwarding work can make a short copy slower.
+Without a path, syq keeps its usual direct connections.
 
 ```sh
 syq cp --from s3://bucket/photos --data-via nearby --into photos
