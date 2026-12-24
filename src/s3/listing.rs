@@ -321,6 +321,17 @@ impl S3 {
             complete,
         };
         // Here, where every page comes from, so that no listing can forget it.
+        if !delimiter && !page.prefixes.is_empty() {
+            return Err(InvalidPagination(
+                "incomplete S3 listing: the service named directories instead of the objects in them",
+                Some(Page {
+                    next: None,
+                    complete: false,
+                    ..page
+                }),
+            )
+            .into());
+        }
         if page.next.is_none() && response.is_truncated().is_none() {
             return Err(InvalidPagination(
                 "incomplete S3 listing: the service did not say whether more objects follow. Try again, and tell the storage provider if it keeps happening",

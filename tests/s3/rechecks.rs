@@ -1811,6 +1811,145 @@ fn a_rerun_between_buckets_needs_only_the_listings() {
     }
 }
 
+/// As if `count` objects had been uploaded, and those in `copied` copied since.
+fn copied(count: usize, copied: std::ops::Range<usize>) -> Store {
+    let store = Store::new();
+    let mut objects = store.state.objects.lock().unwrap();
+    for i in 0..count {
+        let object = |modified| Stored {
+            bytes: format!("contents {i}").into(),
+            modified,
+            parts: false,
+            metadata: BTreeMap::new(),
+        };
+        objects.insert(format!("backup/tree/{i:05}"), object(START));
+        if copied.contains(&i) {
+            objects.insert(format!("copy/{i:05}"), object(START + 10));
+        }
+    }
+    drop(objects);
+    store.wait(20);
+    store
+}
+
+/// A copy between buckets that goes by what exists asks about no object that this
+/// settles.
+#[test]
+fn what_exists_between_buckets_needs_only_the_listings() {
+    for (count, divides) in [(20, "0"), (300, "0"), (300, "1"), (1100, "1"), (1100, "0")] {
+        // Nothing is there, or all, or three in four. The last ones are missing,
+        // since this service counts keys to find the next page.
+        for there in [0, count, count - count / 4] {
+            let mut store = copied(count, 0..there);
+            store.divides = divides;
+            let copy = |options: &[&str]| {
+                let args = ["--from", "s3://bucket", "--srcs-in", "backup/tree"];
+                let into = ["--to", "s3://bucket", "--into", "copy"];
+                let counts = store.cp(&[&args[..], &into, options].concat());
+                let sent = (asked(&counts, "HEAD"), asked(&counts, "COPY"));
+                let most = 4 + 2 * count.div_ceil(200);
+                assert!(asked(&counts, "LIST") <= most, "{counts:?}");
+                sent
+            };
+            let case = format!("{there} of {count} {divides}");
+            // One is about the name of the source.
+            for _ in 0..2 {
+                assert_eq!(copy(&["--only-existing"]), (1, 0), "{case}");
+            }
+            if there == 0 {
+                continue;
+            }
+            // All that is there is kept, whatever became of its source.
+            store.edit("backup/tree/00003", |object| object.bytes[0] = b'X');
+            // New objects are asked about, since not every service refuses to
+            // replace one that another client has written meanwhile.
+            let new = count - there;
+            assert_eq!(copy(&["--if-exists=keep"]), (1 + 2 * new, new), "{case}");
+            assert_eq!(copy(&["--if-exists=keep"]), (1, 0), "{case}");
+        }
+    }
+}
+
+/// What is there can come behind far more that is not.
+#[test]
+fn what_exists_is_found_behind_many_missing_objects() {
+    let store = copied(2300, 2200..2300);
+    let counts = store.between(&["--srcs-in", "backup/tree", "--only-existing"]);
+    assert_eq!(asked(&counts, "HEAD"), 1, "{counts:?}");
+}
+
+/// A source can sort before the one that was named before it, of which few
+/// objects were planned when the copy began to list the destination.
+#[test]
+fn the_order_in_which_sources_are_named_does_not_matter() {
+    let mut store = Store::new();
+    store.divides = "1";
+    for (directory, count) in [("large", 300), ("small", 10)] {
+        let directory = store.path(&format!("tree/{directory}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        for i in 0..count {
+            std::fs::write(directory.join(format!("{i:05}")), format!("line {i}")).unwrap();
+        }
+    }
+    store.upload(&[]);
+    store.wait(10);
+    let names = ["backup/tree/small", "backup/tree/large"];
+    store.between(&names);
+    for policy in ["--if-exists=keep", "--only-existing"] {
+        let counts = store.between(&[&names[..], &[policy]].concat());
+        // One about each name.
+        assert_eq!(asked(&counts, "HEAD"), 2, "{policy} {counts:?}");
+        assert_eq!(asked(&counts, "COPY"), 0, "{policy} {counts:?}");
+    }
+}
+
+/// Where listings would take longer than the requests that they spare, or are
+/// refused, a copy that goes by what exists soon does without.
+#[test]
+fn what_exists_among_many_others_is_asked_about() {
+    for (count, divides) in [(20, "0"), (20, "1"), (100, "0"), (100, "1"), (1000, "0")] {
+        for refused in [false, true] {
+            // Many requests are not needed to see that it takes few listings.
+            if refused && count == 1000 {
+                continue;
+            }
+            let mut store = copied(count, 0..0);
+            store.divides = divides;
+            let mut objects = store.state.objects.lock().unwrap();
+            let other = objects["backup/tree/00001"].clone();
+            for i in 0..30_000 {
+                objects.insert(format!("copy/{i:05}/other"), other.clone());
+            }
+            drop(objects);
+            if refused {
+                *store.state.only.lock().unwrap() = Some("backup/tree/");
+            }
+            for policy in ["--if-exists=keep", "--only-existing"] {
+                if count == 1000 && policy == "--only-existing" {
+                    continue;
+                }
+                store.forget();
+                let counts = store.between(&["--srcs-in", "backup/tree", policy, "--dry-run"]);
+                let case = format!("{count} {divides} {refused} {policy} {counts:?}");
+                // A look at the destination, and what lists the source. In a
+                // documented order, three pages at the destination.
+                let most = if divides == "1" { 6 } else { 4 };
+                assert!(asked(&counts, "LIST") <= most, "{case}");
+                assert!(asked(&counts, "HEAD") <= 1 + 2 * count, "{case}");
+                let new = if policy == "--only-existing" {
+                    0
+                } else {
+                    count
+                };
+                let said = store.said.lock().unwrap();
+                let would = said.split_once("Would copy ").map_or("0", |(_, rest)| rest);
+                let would = would.split(' ').next().unwrap().replace(',', "");
+                assert_eq!(would.parse(), Ok(new), "{case} {said}");
+            }
+        }
+    }
+}
+
 /// The same without anything remembered, and for few objects.
 #[test]
 fn a_first_rerun_between_buckets_needs_only_the_listings() {

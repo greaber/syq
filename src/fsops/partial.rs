@@ -2287,10 +2287,11 @@ impl FsOps {
         let mut destination_offset: libc::off64_t = 0;
         let mut remaining = if cloned { 0 } else { size };
         let mut previous_input = crate::read_ahead::Activity::sample();
+        let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
         while remaining > 0 && !userspace_fallback {
             // SAFETY: each offset is its own local that outlives the call, so
             // the kernel reads and advances the two through distinct pointers.
-            let n = unsafe {
+            let mut copy = || unsafe {
                 libc::copy_file_range(
                     s.as_raw_fd(),
                     &mut source_offset,
@@ -2313,9 +2314,15 @@ impl FsOps {
                     0,
                 )
             };
+            let n = if settled { copy() } else { -1 };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                let raw = e.raw_os_error().unwrap_or(0);
+                // What is not left to the kernel is as if it refused this file.
+                let raw = if settled {
+                    e.raw_os_error().unwrap_or(0)
+                } else {
+                    libc::EINVAL
+                };
                 // First-block failure with a "can't offload" errno: signal fallback.
                 if remaining == size
                     && matches!(
