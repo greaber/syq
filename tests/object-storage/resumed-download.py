@@ -167,6 +167,19 @@ def interrupted(download):
     only_the_rest(download, before)
 
 
+def on_zfs(download):
+    """There nothing is cut out of the partial file, or cloned: OpenZFS can lose data then."""
+    before = kept(download.stop(SYQ_TEST_DESTINATION_ZFS='1'))
+    [partial] = download.partials()
+    assert partial.stat().st_size == SIZE, partial.stat()
+    download.case.pace = 64 * MIB
+    process = download.start(SYQ_TEST_DESTINATION_ZFS='1')
+    output = process.communicate(timeout=60)[1]
+    assert process.returncode == 0 and 'Resuming' in output, output
+    assert download.target.read_bytes() == CONTENT and download.partials() == download.records() == []
+    only_the_rest(download, before)
+
+
 def twice(download):
     """What the first run left goes on to the second and the third."""
     first = kept(download.stop(after=5 * MIB))
@@ -458,12 +471,12 @@ def together(download):
 
 
 def check(binary, directory, server):
-    cases = [interrupted, twice, killed, disconnected, changed, moved, signed, damaged, zeros, truncated, emptied,
+    cases = [interrupted, on_zfs, twice, killed, disconnected, changed, moved, signed, damaged, zeros, truncated, emptied,
              locked, homeless, removed, replaced, whole,
              dated, refused, flushed, resuming, full, unreadable, broken, unrecorded, cleaned, protected, small, quick, together]
     if 'release' in binary.parts:
         # Only a debug build records sooner than after ten seconds, or fails on demand.
-        cases = [case for case in cases if case not in (killed, together, flushed, resuming, full, unreadable)]
+        cases = [case for case in cases if case not in (killed, together, flushed, resuming, full, unreadable, on_zfs)]
     with ThreadPoolExecutor(len(cases)) as pool:
         running = {case.__name__: pool.submit(case, Download(binary, directory, server, case.__name__)) for case in cases}
         failed = {name: run.exception() for name, run in running.items() if run.exception()}

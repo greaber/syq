@@ -137,6 +137,34 @@ fn require_only_name(target: &RootedTarget, current: &fs::Metadata) -> Result<()
     Ok(())
 }
 
+/// Whether `file` may be on ZFS. An overlay does not say what is below it.
+pub(crate) fn may_be_zfs(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SYQ_TEST_DESTINATION_ZFS").is_some() {
+            return true;
+        }
+        opened_file_system(file).map_or(true, |(_, traits)| {
+            [0, fs_caps::ZFS_SUPER_MAGIC, 0x794c_7630].contains(&traits.file_system_type)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// Whether `preallocate_download` can have reserved room for `file`.
+pub(crate) fn reserves_room(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    if opened_file_system(file).is_ok_and(|(_, traits)| traits.is_nfs) {
+        return false;
+    }
+    !may_be_zfs(file)
+}
+
 /// Clone all of `input` into `output`, if the filesystem can.
 pub(crate) fn clone_donor(input: &File, output: &File, len: u64) -> bool {
     #[cfg(target_os = "linux")]
@@ -151,15 +179,19 @@ pub(crate) fn clone_donor(input: &File, output: &File, len: u64) -> bool {
 }
 
 /// Copy the bytes of `input` from `start` to `end` to the same offsets of
-/// `output`, in the kernel where it can, else through a bounded buffer. A
-/// shorter `input` leaves the rest as it was.
+/// `output`, in the kernel where it can and with `in_kernel`, else through a
+/// bounded buffer. A shorter `input` leaves the rest as it was.
 pub(crate) fn copy_donor_range(
     input: &File,
     output: &File,
-    start: u64,
-    end: u64,
+    (start, end): (u64, u64),
+    in_kernel: bool,
 ) -> io::Result<()> {
-    basis_copy::copy_extent(input, output, start, end)
+    if in_kernel {
+        basis_copy::copy_extent(input, output, start, end)
+    } else {
+        basis_copy::buffered(input, output, start, end)
+    }
 }
 #[cfg(all(target_os = "linux", test))]
 use syq_rooted::btrfs;
