@@ -998,9 +998,9 @@ struct Spread {
     /// The files that a worker takes at a time, where it can by itself keep
     /// a directory busy for most of the time.
     batch: Option<usize>,
-    /// The receiver staged the files of its last request in a directory of
-    /// their own.
-    apart: bool,
+    /// The directories where the receiver staged the files of the last
+    /// request in another one.
+    apart: HashSet<usize>,
 }
 
 /// A worker that copies a batch of files of a directory.
@@ -1071,7 +1071,7 @@ impl Spread {
     /// apart, it creates a directory for each request, which pays for more of
     /// them. It may as long as enough workers fill the same directory.
     fn batch_in(&self, directory: usize) -> Option<usize> {
-        if self.apart && self.workers_in(directory) >= Self::APART {
+        if self.apart.contains(&directory) && self.workers_in(directory) >= Self::APART {
             return Some(self.batch.unwrap_or(16).max(16));
         }
         self.batch
@@ -1626,7 +1626,7 @@ impl Sched {
             planning: true,
             most: 0,
             batch: None,
-            apart: false,
+            apart: HashSet::new(),
         };
         spread.count();
         let mut inner = self.inner.lock().unwrap();
@@ -1697,12 +1697,19 @@ impl Sched {
         self.change_spread(|spread| spread.note(files, busy, held));
     }
 
-    /// Whether the receiver staged the files of its last request apart
-    /// (`fsops::small_batch`). If requests wait for a slow source, their size
-    /// is up to that.
-    pub fn note_staged_apart(&self, apart: bool) {
-        let apart = apart && self.fills_requests();
-        self.change_spread(|spread| spread.apart = apart);
+    /// Whether the receiver staged the files of the last request to the
+    /// directory of `file` apart (`fsops::small_batch`). If requests wait for
+    /// a slow source, their size is up to that.
+    pub fn note_staged_apart(&self, file: usize, apart: bool) {
+        let mut g = self.inner.lock().unwrap();
+        let directory = g.files.group_of[file];
+        if let Some(spread) = &mut g.files.spread {
+            if apart && self.fills_requests() {
+                spread.apart.insert(directory);
+            } else {
+                spread.apart.remove(&directory);
+            }
+        }
     }
 
     fn change_spread(&self, change: impl FnOnce(&mut Spread)) {

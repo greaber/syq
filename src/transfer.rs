@@ -4667,6 +4667,7 @@ fn run_transfer(
                         cached_clone_staging: false,
                         fast_batch_files,
                         one_request: false,
+                        first: 0,
                         answered: std::time::Instant::now(),
                         batch_budget: WorkBudget::default(),
                         sharing: None,

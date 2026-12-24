@@ -4080,11 +4080,12 @@ fn any_number_of_workers_may_wait_for_a_slow_source() {
 
 #[test]
 fn requests_are_larger_where_the_receiver_stages_apart() {
-    // Of the last one of so many workers in a directory.
-    let batch = |reads_fast: bool, replies: &[bool], workers: usize| {
-        let sched = spread_over(&[("a", 500)], reads_fast);
+    // Of the last one of so many workers in each of two directories, where
+    // the replies are for files of the first one.
+    let batches = |reads_fast: bool, replies: &[bool], workers: usize| {
+        let sched = spread_over(&[("a", 500), ("b", 500)], reads_fast);
         for &apart in replies {
-            sched.note_staged_apart(apart);
+            sched.note_staged_apart(0, apart);
             let held = Duration::from_millis(320);
             sched.note_directory_turns(8, 3 * held, held);
         }
@@ -4093,15 +4094,17 @@ fn requests_are_larger_where_the_receiver_stages_apart() {
             Some(Item::File(first)) => Some(first),
             _ => None,
         });
-        let first = files.take(workers).last().unwrap();
-        sched.directory_batch(first, 8)
+        let mut last: Vec<_> = files.take(2 * workers).skip(2 * workers - 2).collect();
+        last.sort();
+        assert!(last[0] < 500 && last[1] >= 500, "{last:?}");
+        [0, 1].map(|directory| sched.directory_batch(last[directory], 8))
     };
-    assert_eq!(batch(true, &[true], 4), Some(16));
+    assert_eq!(batches(true, &[true], 4), [Some(16), None]);
     // With fewer workers it does not do so, or has stopped.
-    assert_eq!(batch(true, &[true], 3), None);
-    assert_eq!(batch(true, &[true, false], 4), None);
+    assert_eq!(batches(true, &[true], 3), [None, None]);
+    assert_eq!(batches(true, &[true, false], 4), [None, None]);
     // Requests that wait for a slow source hold as many as without it.
-    assert_eq!(batch(false, &[true], 4), None);
+    assert_eq!(batches(false, &[true], 4), [None, None]);
 }
 
 #[test]
