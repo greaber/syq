@@ -2910,6 +2910,19 @@ pub(crate) struct RequestedTcpListener {
     udp: Option<udp::RequestedUdp>,
 }
 
+impl RequestedTcpListener {
+    /// It is for the data of files, which the server sends if it has the `source`.
+    pub(crate) fn for_files(mut self, source: bool) -> Self {
+        let way = if source {
+            slow_udp::Way::FromServer
+        } else {
+            slow_udp::Way::ToServer
+        };
+        self.udp.iter_mut().for_each(|udp| udp.way = Some(way));
+        self
+    }
+}
+
 enum TcpListenReply {
     Pending(PendingReply),
     /// Named destinations set up their reverse listener at once.
