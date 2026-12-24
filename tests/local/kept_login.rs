@@ -77,7 +77,7 @@ if joined or options.get('ProxyCommand') == 'false':
     status = subprocess.call(['/bin/sh', '-c', arguments[-1]])
     if os.path.exists(root + '/lingers'):
         open(root + '/lingering', 'w')
-        time.sleep(1)
+        time.sleep(30)
     sys.exit(status)
 elif master == 'yes':
     fetch_connection()
@@ -360,9 +360,10 @@ fn an_interrupted_copy_from_a_pipe_ends_its_login() {
     }
 }
 
-/// The copy is complete, but syq still waits for its sessions to end.
+/// The copy is complete, but syq still waits for its sessions to end, and they
+/// do not.
 #[test]
-fn a_signal_while_a_copy_from_a_pipe_closes_its_connections_ends_its_login() {
+fn a_signal_ends_a_copy_from_a_pipe_whose_connections_do_not_close() {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
         let server = Server::new();
         assert_eq!(server.copy(|_| ()), [KEPT]);
@@ -374,10 +375,13 @@ fn a_signal_while_a_copy_from_a_pipe_closes_its_connections_ends_its_login() {
             server.t.path("lingering").exists()
         });
         unsafe { libc::kill(syq.id() as i32, signal) };
-        let output = syq.wait_with_output().unwrap();
-        // It has been published.
-        let expected = (signal == libc::SIGHUP).then_some(signal);
-        assert_eq!(output.status.signal(), expected, "{output:?}");
+        let mut status = None;
+        wait_for("the end of syq", Duration::from_secs(15), || {
+            status = syq.try_wait().unwrap();
+            status.is_some()
+        });
+        let hung_up = signal == libc::SIGHUP;
+        assert_eq!(status.unwrap().signal(), hung_up.then_some(signal));
         fs::remove_file(server.t.path("lingers")).unwrap();
         assert_eq!(server.logged(), ["joins", "joins", "is told to end"]);
         assert_eq!(server.copy(|_| ()), [KEPT]);
