@@ -45,9 +45,12 @@ pub(crate) fn judge_names(
     }
     ensure!(paths.is_empty(), "names without a group");
     // If a directory does not take yet another spelling of a name for it, it takes none.
-    // If this cannot be found out, it tells nothing.
-    let others = unsure.iter().map(|(_, group, _)| other_spelling(group));
-    let others: Vec<_> = others.map(|other| other.filter(|_| !secret)).collect();
+    // If this cannot be found out, or two share a number, it tells nothing.
+    let others = unsure.iter().map(|(_, group, sets)| {
+        let ask = !secret && sets.iter().all(|set| set.same.is_none());
+        other_spelling(group).filter(|_| ask)
+    });
+    let others: Vec<_> = others.collect();
     let known: Vec<_> = others.iter().flatten().cloned().collect();
     let mut known = look_up(root, &known, minimum).into_iter();
     let mut sets = Vec::new();
@@ -86,6 +89,10 @@ struct WithOneNumber {
     numbered: bool,
     /// They cannot be several links, so they are one entry.
     certain: bool,
+    /// Two that share a number where numbers mean nothing. They can be one entry even if
+    /// their directory lists both: a Windows share that is mounted with `nocase` lists what
+    /// the server has, but opens one file for both names.
+    same: Option<(usize, usize)>,
 }
 
 /// Those of `paths` that share an inode number, or all if numbers mean nothing.
@@ -106,10 +113,14 @@ fn with_one_number(
         };
         // FAT, which has no links, makes up numbers.
         if !profile.link_counts_trusted || !profile.hard_links {
+            let mut seen = HashMap::new();
+            let mut found = found.iter().flatten().enumerate();
+            let same = found.find_map(|(at, it)| Some((seen.insert((it.dev, it.ino), at)?, at)));
             return Ok(vec![WithOneNumber {
                 members: (0..paths.len()).collect(),
                 numbered: false,
                 certain: false,
+                same: same.filter(|_| profile.hard_links),
             }]);
         }
         let links = entry.nlink > 1 && entry.kind != Kind::Dir;
@@ -118,6 +129,7 @@ fn with_one_number(
             members: Vec::new(),
             numbered: true,
             certain: true,
+            same: None,
         });
         set.members.push(at);
         set.certain &= !links;
@@ -190,6 +202,8 @@ struct Routes<'a> {
     settled: bool,
     /// Two of them that can do so, if nothing tells whether they do.
     unsure: Option<(usize, usize)>,
+    /// Two that can be one entry even if they lead to different places.
+    same: Option<(usize, usize)>,
 }
 
 /// The names in a directory by their numbers (`Alike`), if they were looked for.
@@ -227,6 +241,7 @@ impl<'a> Routes<'a> {
             numbered: set.numbered,
             settled: names.iter().all(|names| names.len() == first),
             unsure: None,
+            same: set.same,
             members: set.members,
             names,
             first,
@@ -296,10 +311,12 @@ impl<'a> Routes<'a> {
         }
         let mut seen = HashMap::new();
         let mut places = self.places.iter().enumerate();
-        places.find_map(|(at, place)| {
+        let one = places.find_map(|(at, place)| {
             let other = seen.insert(place, at)?;
             Some(NameVerdict::One(member(other), member(at)))
-        })
+        });
+        let same = self.same;
+        one.or_else(|| same.map(|(one, other)| NameVerdict::Unsure(member(one), member(other))))
     }
 }
 
@@ -374,12 +391,17 @@ mod tests {
             let path = |name| directory.path().join(name);
             fs::hard_link(path(from), path(to)).unwrap();
         };
-        // One with and one without another spelling, and one in two directories.
+        // One with and one without another spelling, and one in two directories. Without
+        // numbers to trust, two names of one file can also be one that is listed twice.
         link("b/other", "b/Other");
         link("b/A", "b/a");
         link("b/A", "A/y");
         link("b/A", "a/y");
         for trusted in [true, false] {
+            let links = match trusted {
+                true => NameVerdict::Apart,
+                false => NameVerdict::Unsure(0, 1),
+            };
             root.assume_profile_for_test(Profile {
                 link_counts_trusted: trusted,
                 ..Profile::LOCAL
@@ -387,9 +409,9 @@ mod tests {
             for (group, verdict) in [
                 (&["File", "file"][..], NameVerdict::Apart),
                 (&["A", "a"], NameVerdict::Apart),
-                (&["b/other", "b/Other"], NameVerdict::Apart),
-                (&["b/A", "b/a"], NameVerdict::Apart),
-                (&["A/y", "a/y"], NameVerdict::Apart),
+                (&["b/other", "b/Other"], links),
+                (&["b/A", "b/a"], links),
+                (&["A/y", "a/y"], links),
                 (&["A/x", "a/x", "a/y"], NameVerdict::Apart),
                 (&["File", "FILE", "file"], NameVerdict::Missing(1)),
                 (&["b/A", "b/a", "b/A"], NameVerdict::One(0, 2)),
@@ -419,6 +441,7 @@ mod tests {
             members: (0..group.len()).collect(),
             numbered: false,
             certain: false,
+            same: None,
         });
         let groups = groups.iter().zip(sets).enumerate();
         let none = HashMap::new();
