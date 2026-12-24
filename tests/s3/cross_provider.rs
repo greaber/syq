@@ -67,6 +67,9 @@ impl Request {
     }
 }
 
+/// What other clients do to the objects.
+type Change = fn(&mut State);
+
 #[derive(Clone, Default)]
 struct Faults {
     /// UploadPart of this part number fails with an error retries cannot fix.
@@ -118,7 +121,7 @@ struct Faults {
     cut_listing: Option<usize>,
     /// What other clients do once listings of the bucket `backup` have shown all
     /// that is beneath prefixes of these keys.
-    after_listing: Option<(&'static [&'static str], fn(&mut State))>,
+    after_listing: Option<(&'static [&'static str], Change)>,
     /// `If-None-Match` is ignored.
     ignore_conditions: bool,
     /// Listing pages hold at most this many entries.

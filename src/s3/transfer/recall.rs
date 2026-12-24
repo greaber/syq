@@ -488,9 +488,10 @@ impl Engine {
         let _ = (self.sources.set(sources), self.seen.set(copies));
         Ok(())
     }
-    /// Whether to list the destination of a copy beside its source. A copy that
-    /// prunes lists it anyway. Only one that goes by what exists lists it once
-    /// more, after the copy, to delete by that: of one source, it is the same.
+    /// Whether to list the destination of a copy beside its source. One that
+    /// prunes has another listing for that. If it goes by what exists, it only
+    /// makes that one after the copy, and this one can still spare requests. For
+    /// several sources, it would list more than what is pruned.
     pub(super) fn lists_both(&self) -> bool {
         let prunes = self.args.delete
             && !(self.goes_by_existence() && self.args.native.locations.len() == 2);

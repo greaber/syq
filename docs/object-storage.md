@@ -434,8 +434,9 @@ With `--if-exists=keep` or `--only-existing`, listings show what is there, also
 between services. Syq then skips an object without asking about it, or its
 source, if it is there with `keep`, or if it is missing with `--only-existing`.
 It still asks about an object before it writes it, unless a copy between services
-finds the destination empty. So one that someone else has created or deleted
-meanwhile is treated by what it is then. Because of the shortcut:
+finds the destination empty. So `keep` also keeps what someone else has created
+since the listing, and `--only-existing` does not make anew what someone has
+deleted. Because of the shortcut:
 
 - You get no error if you may not read the source of a skipped object. So with
   `--prune`, which deletes nothing after an error, syq then goes on to delete.
