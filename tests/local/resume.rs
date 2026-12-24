@@ -234,7 +234,7 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
     // The command, where the source that is or could be named as a partial is,
     // what it is copied to, if it is, and where an earlier copy's partial is.
     type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>, &'a str);
-    let cases: [Case; 11] = [
+    let cases: [Case; 13] = [
         (&["cp", SAVED, "--as", "y"], SAVED, Some("y"), "."),
         (
             &["cp", "--follow-src", "link", "--as", "y"],
@@ -311,6 +311,18 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
         ),
         // Here none is, but until the sources have been read, only the overlap
         // says that one could be.
+        (
+            &["rsync", "-aR", "sub/./sub/y", "sub/./z", "./"],
+            "sub/z",
+            Some("z"),
+            "sub",
+        ),
+        (
+            &["rsync", "-aR", "named/y", "dst/named/z", "dst/"],
+            "dst/named/z",
+            Some("dst/dst/named/z"),
+            "dst/named",
+        ),
         (
             &["cp", "--srcs-in", "sub/sub", "--into", "."],
             "sub/sub/z",
