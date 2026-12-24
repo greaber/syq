@@ -336,8 +336,8 @@ impl FsOps {
     /// still leads to it, or the stage it writes instead because the name
     /// already held a file (`create_inplace_output`). When the new file is no
     /// longer at its name, the file fails: nothing is written to what is
-    /// there now. A stage no longer at its own name is let go, and a new one
-    /// is made, as for any stage.
+    /// there now. A stage no longer at its own name, or that failed to keep what
+    /// was written, is let go, and a new one is made, as for any stage.
     fn held_inplace(&self, target: &RootedTarget, copy_id: &CopyId) -> Result<Option<stages::Got>> {
         let held_for = stages::of(self.stage_scope, target, copy_id, true);
         let Some(held) = stages::get(held_for)? else {
@@ -345,10 +345,19 @@ impl FsOps {
         };
         let opened = held.file.metadata()?;
         let named = target.root.metadata_optional(&held.relative)?;
-        if named.is_some_and(|named| (named.dev, named.ino) == (opened.dev(), opened.ino())) {
+        let stage = held.relative != target.relative;
+        // As in `reuse_held_stage`.
+        let unkept = stage
+            && held
+                .file
+                .writes()
+                .is_some_and(|writes| writes.closed().is_err());
+        if !unkept
+            && named.is_some_and(|named| (named.dev, named.ino) == (opened.dev(), opened.ino()))
+        {
             return Ok(Some(held));
         }
-        if held.relative == target.relative {
+        if !stage {
             return Err(stages::moved(&target.label));
         }
         drop(held);
@@ -1299,6 +1308,11 @@ impl FsOps {
         condition: TargetCondition,
     ) -> Result<KeptFile> {
         let (held, target) = self.take_held_basis(path, copy_id)?;
+        // An earlier attempt can have written these contents in place. They
+        // then match in this machine's cache even if they were not kept.
+        if let Some(written) = stages::get(stages::of(self.stage_scope, &target, copy_id, true))? {
+            check_written_file(&target.root, None, &written.file, &target.label)?;
+        }
         require_open_target(&held.file, &held.label, condition)?;
         // A content-identical file is kept only when the receiver can vouch
         // for changing its metadata in place; the copy replaces any other

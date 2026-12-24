@@ -193,8 +193,7 @@ impl FileWrites {
         if let Err(error) = close(file) {
             first.get_or_insert(error.raw_os_error().unwrap_or(libc::EIO));
         }
-        drop(first);
-        self.closed()
+        first.map_or(Ok(()), |error| Err(io::Error::from_raw_os_error(error)))
     }
 
     /// Hold a file with this `length`, declared `size` bytes long.

@@ -645,8 +645,9 @@ impl Workers {
                 if !streaming {
                     pending += 1;
                     if pending >= self.controls.pipeline {
-                        conn::ok(connection.recv()?, "write stream range")?;
+                        let reply = connection.recv()?;
                         pending -= 1;
+                        conn::ok(reply, "write stream range")?;
                     }
                 }
                 self.controls.add_bytes(job.len as u64);
@@ -1171,7 +1172,7 @@ pub(crate) async fn execute(
                     }
                 }
                 check.finish()?;
-                Ok::<_, anyhow::Error>(())
+                output.check_writes()
             };
             tokio::try_join!(feeder, writer)?;
             size

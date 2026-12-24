@@ -131,7 +131,9 @@ fn late_close_preserves_relayed_staged_copies() {
 }
 
 /// FUSE, SMB and others say only once that a write failed, to whatever closes a
-/// descriptor of the file next.
+/// descriptor of the file next. On macOS, closing a duplicate does not reach the
+/// filesystem, and syq does not ask it that way.
+#[cfg(target_os = "linux")]
 fn an_error_told_once_fails_the_copy(route: &str) {
     const RANGED: &str = concat!(
         "workers=4,copy-path=ranges,comparison-block-size=64K,",
@@ -172,11 +174,13 @@ fn an_error_told_once_fails_the_copy(route: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_error_told_once_fails_local_copies() {
     an_error_told_once_fails_the_copy("local");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_error_told_once_fails_uploads() {
     for route in ["push-tcp", "push-ssh"] {
@@ -184,6 +188,7 @@ fn an_error_told_once_fails_uploads() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_error_told_once_fails_downloads() {
     for route in ["pull-tcp", "pull-ssh"] {
@@ -191,6 +196,7 @@ fn an_error_told_once_fails_downloads() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_error_told_once_keeps_the_sources_of_a_move() {
     for args in [
@@ -226,6 +232,7 @@ fn an_error_told_once_keeps_the_sources_of_a_move() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_error_told_once_fails_a_streamed_upload() {
     for (size, options) in [
@@ -269,6 +276,74 @@ fn an_error_told_once_fails_a_streamed_upload() {
         assert!(!t.path("target").exists(), "{size} {options:?}");
         assert_output_ok(&copy(command.env_remove("SYQ_TEST_FAIL_FIRST_CLOSE")));
         assert!(read(&t.path("target")) == bytes, "{size} {options:?}");
+    }
+}
+
+/// What an attempt wrote in place matches when it is compared again, from this
+/// machine's cache, even if the filesystem did not keep it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_error_told_once_fails_a_retry_that_finds_its_own_writes() {
+    for options in [&["--in-place=new"], &["--in-place=update"]] {
+        let t = Tmp::new();
+        let bytes = vec![b'x'; 1 << 20];
+        write(&t.path("src/file"), &bytes);
+        fs::create_dir(t.path("dst")).unwrap();
+        let (ready, continuation) = (t.path("ready"), t.path("continue"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["mv", "--no-progress"])
+            .args(options)
+            .args(["--performance-tuning", "copy-path=ranges"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            .env("SYQ_TEST_FAIL_FIRST_CLOSE", "100")
+            .env("SYQ_TEST_SOURCE_RECHECK_READY_FILE", &ready)
+            .env("SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE", &continuation)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &ready, "source recheck before publication");
+        // Copied again, as its time changed.
+        set_mtime(&t.path("src/file"), 1_700_000_000);
+        release_confinement_barrier(&continuation);
+        let moved = child.wait_with_output().unwrap();
+        assert!(!moved.status.success(), "{options:?}: {moved:?}");
+        let errors = stderr_of(&moved);
+        assert!(errors.contains("retrying"), "{options:?}: {errors}");
+        assert!(
+            errors.contains("check destination writes"),
+            "{options:?}: {errors}"
+        );
+        assert!(read(&t.path("src/file")) == bytes, "{options:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_error_told_once_fails_an_output_file() {
+    let t = Tmp::new();
+    let rsh = fake_rsh(&t);
+    write(&t.path("file"), &vec![b'x'; 1 << 20]);
+    let server = ["--rsh", rsh.to_str().unwrap(), "--from", "server"];
+    for from in [&[][..], &server] {
+        let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+        copy.args(["cp", "--no-progress", "--syq-path"])
+            .arg(env!("CARGO_BIN_EXE_syq"))
+            .args(from)
+            .args([&t.s("file"), "--as-fd", "1"])
+            .env("FAKE_REMOTE_HOME", t.path("remote-home"))
+            .env("FAKE_REMOTE_BIN", t.path("remote-bin"))
+            .env("FAKE_RSH_LOG", t.path("rsh.log"))
+            .env("SYQ_TEST_FAIL_FIRST_CLOSE", "100")
+            .stdin(Stdio::null())
+            .stdout(File::create(t.path("output")).unwrap())
+            .stderr(Stdio::piped());
+        let copied = copy.start().unwrap().wait_with_output().unwrap();
+        assert!(!copied.status.success(), "{from:?}: {copied:?}");
+        assert!(
+            stderr_of(&copied).contains("check destination writes"),
+            "{from:?}: {copied:?}"
+        );
     }
 }
 

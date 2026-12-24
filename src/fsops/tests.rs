@@ -10294,6 +10294,7 @@ fn late_close_is_reported_before_identity_conditioned_publication() {
 /// descriptor of the file next. A connection that ends, or makes room for other
 /// files, is told instead of Finalize, which must fail all the same, also when
 /// it is sent again. What was written is not resumed.
+#[cfg(debug_assertions)]
 #[test]
 fn a_write_error_that_another_close_was_told_fails_the_file() {
     use crate::write_gate::FAIL_CLOSES;
