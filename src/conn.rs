@@ -1222,6 +1222,11 @@ fn spawn_opening_reader(
             let mut hello = r
                 .read_budgeted_with_start::<Response>()
                 .map(ReceivedResponse::from_frame);
+            // The time limit of a socket that is not open yet (`RemoteSpec::open_tcp`).
+            if matches!(&hello, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock) {
+                let late = "the server took too long to answer";
+                hello = Err(std::io::Error::other(late));
+            }
             // Make the same acceptance check as receive_hello before allowing the
             // background reader to allocate any ordinary data frame. This also
             // covers pooled sessions, whose Hello was sent by another process.
@@ -5098,8 +5103,9 @@ impl RemoteSpec {
             // A worker that begins to use it takes work that others could do.
             wanted.unanswered.then_some(UNANSWERED_FOR)
         };
-        let opening = limit.map(|time| udp::end_unless_dropped(&stream, time));
-        let opening = opening.transpose()?;
+        // The thread that reads the answer keeps to it, and then ends the connection.
+        stream.set_read_timeout(limit)?;
+        let answered = stream.try_clone()?;
         let conn_id = next_tcp_connection_id(&TCP_CONN_ID)?;
         (&stream).write_all(&conn_id.to_be_bytes())?;
         let ciphers = match &info.key {
@@ -5115,7 +5121,7 @@ impl RemoteSpec {
             udp,
             token: info.token.clone(),
             unanswered: (wanted.unanswered).then_some(Unopened::Tcp { turn, tested }),
-            opened: Box::new(|| opening.map_or(Ok(()), udp::Opening::has_opened)),
+            opened: Box::new(move || Ok(answered.set_read_timeout(None)?)),
             ..Transport::new(
                 stream.try_clone()?,
                 stream,

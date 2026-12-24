@@ -328,6 +328,33 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A server that has stopped reads nothing, so there is an end to what can be on
+    /// its way there.
+    #[test]
+    fn requests_that_wait_for_room_end_when_there_is_no_answer_in_time() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut conn = begun(&found(listener.local_addr().unwrap().port()));
+        let _stopped = listener.accept().unwrap();
+        let started = std::time::Instant::now();
+        let request = || Request::StatMany {
+            paths: vec![vec![b'x'; 1000]; 1000],
+            sources: None,
+            follow: false,
+        };
+        let error = loop {
+            if let Err(error) = conn.send(request()) {
+                break error;
+            }
+            assert!(started.elapsed() < 4 * udp::HELLO_WAIT);
+        };
+        assert!(started.elapsed() < 4 * udp::HELLO_WAIT);
+        assert!(
+            format!("{error:#}").contains("too long to answer"),
+            "{error:#}"
+        );
+        assert!(conn.unopened().is_some());
+    }
+
     /// However the worker finds out, and as often as it asks.
     #[test]
     fn a_connection_that_does_not_open_says_why() {
