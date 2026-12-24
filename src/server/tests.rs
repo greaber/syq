@@ -1683,7 +1683,9 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
         .unwrap();
     assert!(matches!(
         reader.read_msg::<Response>().unwrap(),
-        Response::Err(error) if error.contains("initialize source worker")
+        Response::EndpointError(error)
+            if error.io_kind == Some(crate::proto::WireIoKind::NotFound)
+                && error.message.contains("initialize source worker")
     ));
     server.join().unwrap();
 }
