@@ -2605,10 +2605,18 @@ pub(crate) enum WireResponse<Data> {
 pub(crate) struct FoundName {
     pub dev: u64,
     pub ino: u64,
-    /// Whether its directory lists this very name. This is known only where the
-    /// numbers do not tell: for a file with several links, and where each name can
-    /// have its own number.
-    pub listed: Option<bool>,
+    /// This is known only where the numbers do not tell whether names lead to one
+    /// entry: for a file with several links, and where each name can have its own.
+    pub place: Option<NamePlace>,
+}
+
+/// Where a name is.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NamePlace {
+    /// The device and inode of its directory.
+    pub directory: (u64, u64),
+    /// Whether that lists this very name, and not another that leads there too.
+    pub listed: bool,
 }
 
 /// Who a file the receiver creates in the destination belongs to.

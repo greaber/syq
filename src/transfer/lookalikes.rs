@@ -14,9 +14,10 @@ use crate::conn::Conn;
 use crate::output::display_name;
 use crate::progress::Progress;
 use crate::proto::{FoundName, PathBytes, Request, Response};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::{hash_map, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 
@@ -198,13 +199,16 @@ pub(crate) fn report_conflicts(
     progress: &Progress,
 ) -> Result<()> {
     let shown = |path: &[u8]| display_name(&join(root, path)).into_owned();
+    let failed = progress.errors.load(Relaxed) > 0;
     let mut found = found.into_iter();
     for look in looks {
         let entries: Vec<_> = found.by_ref().take(look.paths.len()).collect();
-        let conflict = look.one_entry(&entries);
-        let conflict = conflict.map_err(|path| anyhow!("{} is not there", shown(path)))?;
-        let Some((one, other)) = conflict else {
-            continue;
+        let (one, other) = match look.one_entry(&entries) {
+            Ok(Some(conflict)) => conflict,
+            Ok(None) => continue,
+            // That it was not copied has been said.
+            Err(_) if failed => continue,
+            Err(path) => bail!("{} is not there", shown(path)),
         };
         let [one, other] = [one, other].map(|at| {
             let path = [&look.paths[at][..], &look.beneath].concat();
@@ -644,13 +648,14 @@ impl Look {
         for (at, path) in self.paths.iter().enumerate() {
             let entry = found.get(at).copied().flatten().ok_or(&path[..])?;
             let other = entries.insert((entry.dev, entry.ino), (at, entry));
-            let conflict = match other {
-                // Two hard links are two entries, each with its name.
-                Some((other, first)) => {
-                    let listed = [first, entry].map(|entry| entry.listed == Some(true));
-                    listed != [true; 2] || name(other) == name(at)
-                }
-                None => entry.listed == Some(false),
+            let conflict = match (other, entry.place) {
+                (_, Some(place)) if !place.listed => true,
+                // Two hard links are two entries, each with its own name or directory.
+                (Some((other, first)), Some(place)) => first.place.is_none_or(|first| {
+                    first.directory == place.directory && name(other) == name(at)
+                }),
+                (other, None) => other.is_some(),
+                (None, _) => false,
             };
             if conflict {
                 let other = other.map_or(usize::from(at == 0), |(other, _)| other);
@@ -699,6 +704,7 @@ fn find_names(conn: &mut dyn Conn, mut paths: Vec<PathBytes>) -> Result<Vec<Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::NamePlace;
 
     /// What a move of `paths` looks at. Those that end with a slash are directories.
     fn looks(one_source: bool, batch: usize, paths: &[String]) -> Vec<Look> {
@@ -863,11 +869,15 @@ mod tests {
 
     #[test]
     fn two_names_are_one_entry_unless_a_directory_lists_both() {
-        let found = |ino, listed| {
+        let found = |ino, place| {
             let dev = 1;
-            Some(FoundName { dev, ino, listed })
+            Some(FoundName { dev, ino, place })
         };
-        let (yes, no) = (Some(true), Some(false));
+        let place = |inode, listed| {
+            let directory = (1, inode);
+            Some(NamePlace { directory, listed })
+        };
+        let (yes, no, elsewhere) = (place(2, true), place(2, false), place(3, true));
         let two = look(&["d/A", "d/a"], "", CASE, 0);
         let three = look(&["d/A", "d/a", "d/\u{ff21}"], "", None, 0);
         let folders = look(&["d/A/x", "d/a/x"], "", None, 0);
@@ -886,8 +896,9 @@ mod tests {
                 vec![found(5, None), found(6, None), found(6, None)],
                 Some((1, 2)),
             ),
-            // Both directories list it, but they can be one.
+            // Two directories that can be one.
             (&folders, vec![found(5, yes), found(5, yes)], Some((0, 1))),
+            (&folders, vec![found(5, yes), found(5, elsewhere)], None),
         ] {
             assert_eq!(look.one_entry(&found), Ok(conflict), "{found:?}");
         }

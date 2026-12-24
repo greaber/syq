@@ -1,7 +1,7 @@
 //! Whether names that look alike are entries of their own (`Request::FindNames`).
 
 use super::*;
-use crate::proto::FoundName;
+use crate::proto::{FoundName, NamePlace};
 
 /// What each of `paths` beneath `root` leads to. From `minimum` paths on, several
 /// threads look.
@@ -19,8 +19,8 @@ pub(crate) fn find_names(
         let name = slash.map_or(0, |at| at + 1);
         (slash.unwrap_or(0), name)
     };
-    // What to look for in directories, and whether it is there.
-    let mut wanted: HashMap<&[u8], HashMap<&[u8], bool>> = HashMap::new();
+    // What to look for in directories, and where it is.
+    let mut wanted: HashMap<&[u8], HashMap<&[u8], NamePlace>> = HashMap::new();
     for (path, entry) in paths.iter().zip(&found) {
         let Some(entry) = entry else { continue };
         let (parent, name) = split(path);
@@ -34,15 +34,24 @@ pub(crate) fn find_names(
         };
         if !trusted || entry.nlink > 1 && entry.kind != Kind::Dir {
             let names = wanted.entry(parent).or_default();
-            names.insert(&path[name..], false);
+            let unknown = NamePlace {
+                directory: (0, 0),
+                listed: false,
+            };
+            names.insert(&path[name..], unknown);
         }
     }
     for (directory, names) in &mut wanted {
-        root.visit_directory_names(&RelativePath::new(directory)?, |name| {
-            if let Some(listed) = names.get_mut(name) {
-                *listed = true;
+        let directory = root.open_directory(&RelativePath::new(directory)?)?;
+        let metadata = directory.metadata()?;
+        for place in names.values_mut() {
+            place.directory = (metadata.dev(), metadata.ino());
+        }
+        for name in root.read_open_directory(&directory)? {
+            if let Some(place) = names.get_mut(&name[..]) {
+                place.listed = true;
             }
-        })?;
+        }
     }
     let found = paths.iter().zip(found).map(|(path, entry)| {
         let (parent, name) = split(path);
@@ -50,7 +59,7 @@ pub(crate) fn find_names(
         entry.map(|entry| FoundName {
             dev: entry.dev,
             ino: entry.ino,
-            listed: names.and_then(|names| names.get(&path[name..])).copied(),
+            place: names.and_then(|names| names.get(&path[name..])).copied(),
         })
     });
     Ok(found.collect())
@@ -102,7 +111,12 @@ mod tests {
             for (at, found) in found.iter().enumerate().take(4) {
                 let found = found.unwrap();
                 assert_eq!(found.ino, inode(names[at]), "{}", names[at]);
-                assert_eq!(found.listed, listed[at], "{} {trusted}", names[at]);
+                let place = found.place;
+                let is_listed = place.map(|place| place.listed);
+                assert_eq!(is_listed, listed[at], "{} {trusted}", names[at]);
+                let parent = path(names[at]).parent().unwrap().metadata().unwrap();
+                let parent = (parent.dev(), parent.ino());
+                assert!(place.is_none_or(|place| place.directory == parent));
             }
             assert_eq!(found[4..], [None, None]);
         }
