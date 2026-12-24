@@ -82,6 +82,18 @@ fn windows_end_where_blocks_do() {
     assert_eq!(joined, missing);
 }
 
+/// A search that goes on for another one does not know what was inserted
+/// before.
+#[test]
+fn a_search_from_the_middle_looks_before_its_place() {
+    let begins = |from, size, old_size| Search::new(from, size, old_size, 1024).old.begins;
+    assert_eq!(begins(GIB, 2 * GIB + 5 * MIB, 2 * GIB), Some(GIB - 5 * MIB));
+    assert_eq!(begins(0, 2 * GIB + 5 * MIB, 2 * GIB), Some(0));
+    assert_eq!(begins(GIB, 2 * GIB, 2 * GIB + 5 * MIB), Some(GIB));
+    // Not all of what was inserted, if that is much.
+    assert_eq!(begins(3 * GIB, 6 * GIB, 4 * GIB), Some(3 * GIB - 256 * MIB));
+}
+
 #[test]
 fn pieces_go_in_requests_of_a_bounded_size() {
     let many: Vec<_> = (0..5000).map(|i| (i * 100, i * 100 + 50)).collect();

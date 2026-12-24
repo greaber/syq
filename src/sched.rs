@@ -3050,13 +3050,17 @@ impl Sched {
     }
 
     /// Add ranges of a file that has one in flight.
-    pub fn add_ranges(&self, idx: usize, ranges: &[(u64, u64)]) {
+    pub fn add_ranges(&self, idx: usize, ranges: &[(u64, u64)], split: Option<RangeSplit>) {
         if ranges.is_empty() {
             return;
         }
         let mut g = self.inner.lock().unwrap();
         *g.outstanding.get_mut(&idx).expect("a range in flight") += ranges.len() as u32;
         g.ranges.extend(idx, ranges);
+        if let Some(split) = split {
+            let splits = ranges.iter().map(|&(off, _)| ((idx, off), split));
+            g.ranges.splits.extend(splits);
+        }
         self.wake_takers(g, ranges.len());
     }
 

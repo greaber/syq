@@ -183,11 +183,17 @@ impl Search {
         let window = (size - from)
             .checked_next_power_of_two()
             .map_or(chunks::WINDOW, |n| n.clamp(LEAST_WINDOW, chunks::WINDOW));
-        let listing = || Listing {
+        let listing = |from| Listing {
             asked: from,
             known: from,
             begins: Some(from),
         };
+        // If this goes on with a search, something may have been inserted
+        // before, and shifted what is here.
+        let before = size
+            .saturating_sub(old_size)
+            .min(window * NEAR_WINDOWS as u64);
+        let old_from = from.min(old_size).saturating_sub(before) / UNIT * UNIT;
         Self {
             size,
             old_size,
@@ -195,8 +201,8 @@ impl Search {
             window,
             alone: false,
             clear: false,
-            new: listing(),
-            old: listing(),
+            new: listing(from),
+            old: listing(old_from),
             chunks: VecDeque::new(),
             table: Table::default(),
             shift: 0,
@@ -535,7 +541,8 @@ impl Worker {
                 handle.lock().unwrap().split = Some(RangeSplit::SEARCHED);
                 return Ok(());
             }
-            let end = search.window_end(start);
+            // A part of a window that is searched again ends where it does.
+            let end = search.window_end(start).min(stop);
             self.ask_for_lists(job, search, end)?;
             if search.new.known < end {
                 self.take_source(job, idx, search)?;
@@ -693,7 +700,7 @@ impl Worker {
                 self.take_next_destination(job, idx, search)?;
             }
         }
-        self.sched.add_ranges(idx, &long);
+        self.sched.add_ranges(idx, &long, None);
         search.unit(number).given = long;
         self.send_pieces(job, idx, search, number, &short)?;
         self.unit_done(search, number);
@@ -998,7 +1005,7 @@ impl Worker {
         for unit in search.units.drain(..) {
             self.undo_progress(idx, unit.sent);
             self.undo_reuse(idx, unit.reused);
-            self.sched.add_ranges(idx, &unit.own());
+            self.sched.add_ranges(idx, &unit.own(), None);
         }
     }
 
@@ -1037,9 +1044,24 @@ impl Worker {
             // Nobody knows whether there is a stage. Nothing was confirmed.
             handle.lock().unwrap().pos = from;
             search.units.clear();
-        } else {
-            self.redo_units(idx, search);
+            return;
         }
+        // Search again what these windows had not given to the other ranges.
+        let (mut searched, mut short) = (Vec::new(), Vec::new());
+        for unit in search.units.drain(..) {
+            self.undo_progress(idx, unit.sent);
+            self.undo_reuse(idx, unit.reused);
+            for (start, end) in unit.own() {
+                if end - start < LEAST_WINDOW {
+                    short.push((start, end));
+                } else {
+                    chunks::add_range(&mut searched, start, end);
+                }
+            }
+        }
+        self.sched
+            .add_ranges(idx, &searched, Some(RangeSplit::SEARCHED));
+        self.sched.add_ranges(idx, &short, None);
     }
 }
 

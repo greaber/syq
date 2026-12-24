@@ -1218,8 +1218,9 @@ fn an_earlier_partial_of_a_large_file_is_used_before_the_old_one() {
 fn a_connection_lost_during_the_search_costs_little() {
     let old = prng(300 << 20, 903);
     let mut source = [b"inserted", &old[..]].concat();
-    // Something for each kind of request.
+    // Something for each kind of request, and more than one chunk further on.
     source.splice(200 << 20..200 << 20, prng(3 << 20, 904));
+    source.splice(10 << 20..10 << 20, prng(400_000, 906));
     for (pull, request) in [
         (false, "list-chunks"),
         (false, "seed-moved"),
@@ -1240,8 +1241,8 @@ fn a_connection_lost_during_the_search_costs_little() {
             );
             assert!(marker.exists(), "{request} {pull}");
             let (sent, _) = copy.succeeded(&out, "results");
-            // The windows that were under way are sent.
-            assert!(sent < 280 << 20, "{request} {pull}: {sent}");
+            // Windows that were under way are searched again.
+            assert!(sent < 20 << 20, "{request} {pull}: {sent}");
         }
     }
     // A file that is settled in one window, and is not staged beforehand.
