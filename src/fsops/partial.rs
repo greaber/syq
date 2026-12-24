@@ -114,6 +114,8 @@ struct SourceHoles<'a> {
     /// gets room hole by hole, so that one that fails does not leave a file with more room
     /// than it is long.
     in_place: bool,
+    /// Holes that are shorter are read and written there (`sparse::least_hole`).
+    least: u64,
     /// There is no room to be had without writing: all is read and written.
     dense: bool,
 }
@@ -137,6 +139,12 @@ impl SourceHoles<'_> {
             }
             span => span.with_context(|| format!("find the data of {source}"))?,
         };
+        let span = match span {
+            crate::sparse::Span::Hole(end) if end - at < self.least => {
+                crate::sparse::Span::Data(end)
+            }
+            span => span,
+        };
         if let crate::sparse::Span::Hole(end) = span {
             #[cfg(debug_assertions)]
             test_race_barrier(
@@ -146,7 +154,8 @@ impl SourceHoles<'_> {
             )?;
             let has_room = if self.keep {
                 if self.in_place {
-                    crate::sparse::make_hole(output, at, end)
+                    crate::sparse::punch_limit(output)
+                        .and_then(|limit| crate::sparse::make_hole(output, at, end, limit))
                 } else {
                     Ok(true)
                 }
@@ -2388,6 +2397,11 @@ impl FsOps {
             spans: Default::default(),
             keep: keeps_holes,
             in_place: inplace,
+            least: if inplace && keeps_holes {
+                crate::sparse::least_hole(&d)
+            } else {
+                0
+            },
             dense,
         });
         while remaining > 0 && !userspace_fallback {
@@ -5983,6 +5997,11 @@ fn skip_nfs_preallocation(traits: FileSystemTraits) -> bool {
         return true;
     }
     traits.is_nfs
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn on_nfs(file: &File) -> bool {
+    opened_file_system(file).is_ok_and(|(_, traits)| skip_nfs_preallocation(traits))
 }
 
 #[cfg(target_os = "linux")]

@@ -436,7 +436,8 @@ impl CachedFile {
 
     /// Leave the holes of a source as holes from now on, where the filesystem can.
     pub(crate) fn keep_holes(&self) {
-        let _ = self.dense_holes.set(crate::sparse::HoleWrite::Keep);
+        self.dense_holes
+            .get_or_init(|| crate::sparse::HoleWrite::keep(&self.file));
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -600,6 +601,9 @@ impl CachedFile {
             }
             if cursor < len {
                 dirty += writer.gap(offset + cursor, len - cursor)?;
+                if matches!(hole_mode, crate::sparse::HoleWrite::Keep { .. }) {
+                    writer.reach(offset + len)?;
+                }
             }
             Ok(dirty)
         })
@@ -880,14 +884,20 @@ mod tests {
         });
         for old_len in [0, 1, offset, 150_000, offset + len, 400_000] {
             for parts in [&extents[..], &extents[..1], &extents[..0]] {
-                for errno in [None, Some(libc::EOPNOTSUPP), Some(libc::ENOSPC)] {
+                for (errno, least) in [
+                    (None, 0),
+                    (None, 150_000),
+                    (Some(libc::EOPNOTSUPP), 0),
+                    (Some(libc::ENOSPC), 0),
+                ] {
                     // A filesystem without holes, or without room to make one.
                     #[cfg(target_os = "linux")]
                     crate::fsops::FALLOCATE_ERRNO.set(errno);
                     let mut expected = vec![6; old_len];
                     std::fs::write(&path, &expected).unwrap();
                     let writer = CachedFile::new(File::options().write(true).open(&path).unwrap());
-                    writer.keep_holes();
+                    let keep = crate::sparse::HoleWrite::Keep { least };
+                    assert!(writer.dense_holes.set(keep).is_ok());
                     writer
                         .write_sparse_range_at(offset as u64, len as u64, parts, false, true, false)
                         .unwrap();
@@ -898,7 +908,11 @@ mod tests {
                         expected[start..start + part.data.len()].copy_from_slice(&part.data);
                     }
                     let actual = std::fs::read(&path).unwrap();
-                    assert!(actual == expected, "{old_len} {} {errno:?}", parts.len());
+                    assert!(
+                        actual == expected,
+                        "{old_len} {} {errno:?} {least}",
+                        parts.len()
+                    );
                 }
             }
         }

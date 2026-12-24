@@ -1151,6 +1151,46 @@ fn a_local_copy_without_room_for_holes_is_not_published() {
     }
 }
 
+/// On NFS a short hole takes longer than its zeros.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn only_long_holes_are_made_on_nfs() {
+    const MIB: u64 = 1 << 20;
+    let t = Tmp::new();
+    // Holes of 200 KiB up to 8 MiB, and long ones after that.
+    let pieces: Vec<_> = (0..32)
+        .map(|i| (i * MIB / 4, prng(50 << 10, i)))
+        .chain([(20 * MIB, prng(9000, 40))])
+        .collect();
+    let slices: Vec<_> = pieces.iter().map(|(at, data)| (*at, &data[..])).collect();
+    let expected = write_sparse_extents(&t.path("src"), 40 * MIB, &slices);
+    for ranges in [false, true] {
+        write(&t.path("dst"), &prng(30 << 20, 41));
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .args(["cp", "--no-progress", "--in-place=update"])
+            .args([&t.s("src"), "--as", &t.s("dst")])
+            // A clone has the holes anyway.
+            .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+            .env("SYQ_TEST_DESTINATION_NFS", "1")
+            .envs(ranges.then_some(("SYQ_TEST_COPY_LOCAL_EXDEV", "1")))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        let file = File::open(t.path("dst")).unwrap();
+        file.sync_all().unwrap();
+        assert!(read(&t.path("dst")) == expected, "ranges {ranges}");
+        let taken = file.metadata().unwrap().blocks() * 512;
+        // The kernel can share blocks instead, and holes with them.
+        let copies = ranges || !data_safety::clones_file_range(&t.0, 4096, 0);
+        if copies && tells_holes(&t.0) && reserves_room(&t.0) {
+            assert!(
+                (7 * MIB..10 * MIB).contains(&taken),
+                "ranges {ranges}: {taken} bytes"
+            );
+        }
+    }
+}
+
 /// An update in place writes zeros if there is no room to clear or make a hole, but a
 /// failed write, which the attempt may be the first to report, ends the copy.
 #[cfg(all(debug_assertions, target_os = "linux"))]

@@ -298,8 +298,11 @@ fn write_zeros_at(file: &File, mut offset: u64, mut remaining: u64) -> io::Resul
 #[derive(Clone, Copy)]
 pub(crate) enum HoleWrite {
     Punch,
-    /// A hole if the filesystem has them, or else zeros.
-    Keep,
+    /// A hole if the filesystem has them and it is not shorter than `least`, or else
+    /// zeros. At the end of a file, neither sets the length.
+    Keep {
+        least: u64,
+    },
     #[cfg(target_os = "linux")]
     AllocateZeros {
         xfs: bool,
@@ -329,7 +332,23 @@ fn xfs_write_zeros(len: u64, remainder: &mut u64) -> bool {
     }
 }
 
+/// How long a hole has to be to be made. NFS writes out the whole file before that and
+/// waits for the server's disk, so zeros take less time than a short one.
+pub(crate) fn least_hole(_file: &File) -> u64 {
+    #[cfg(target_os = "linux")]
+    if crate::fsops::on_nfs(_file) {
+        return 1 << 20;
+    }
+    0
+}
+
 impl HoleWrite {
+    pub(crate) fn keep(file: &File) -> Self {
+        Self::Keep {
+            least: least_hole(file),
+        }
+    }
+
     pub(crate) fn dense(_file: &File) -> Self {
         #[cfg(target_os = "linux")]
         if let Some(kind) = crate::fsops::zero_range_file_system(_file) {
@@ -344,6 +363,7 @@ impl HoleWrite {
         RangeWriter {
             file,
             mode: self,
+            limit: None,
             #[cfg(target_os = "linux")]
             remainder: XFS_TRANSITION / 2,
             #[cfg(target_os = "macos")]
@@ -376,6 +396,8 @@ fn before_request() {
 pub(crate) struct RangeWriter<'a> {
     file: &'a File,
     mode: HoleWrite,
+    /// `punch_limit`, once that is known.
+    limit: Option<u64>,
     #[cfg(target_os = "linux")]
     remainder: u64,
     #[cfg(target_os = "macos")]
@@ -468,17 +490,19 @@ impl RangeWriter<'_> {
                     result => result.map(|()| 0),
                 };
             }
-            HoleWrite::Keep => {
-                if make_hole(file, offset, end)? {
-                    if end > file.metadata()?.len() {
-                        // Unlike setting the length, this cannot cut off what another
-                        // worker writes further on.
-                        file.write_all_at(&[0], end - 1)?;
+            HoleWrite::Keep { least } => {
+                if len >= least {
+                    // The limit can only grow meanwhile, by what this request itself writes.
+                    let limit = match self.limit {
+                        Some(limit) => limit,
+                        None => *self.limit.insert(punch_limit(file)?),
+                    };
+                    if make_hole(file, offset, end, limit)? {
+                        return Ok(0);
                     }
-                    return Ok(0);
                 }
-                self.mode = HoleWrite::WriteZeros;
-                return self.gap(offset, len);
+                self.finish_write(write_zeros_at(file, offset, len))?;
+                return Ok(len);
             }
             HoleWrite::Punch => {}
         }
@@ -502,6 +526,15 @@ impl RangeWriter<'_> {
             self.finish_write(write_zeros_at(file, aligned_end, end - aligned_end))?;
         }
         Ok(len - (aligned_end - aligned_start))
+    }
+
+    /// See that the file reaches to `end`, which a hole there leaves open. Unlike setting the
+    /// length, this cannot cut off what another worker writes further on.
+    pub(crate) fn reach(&mut self, end: u64) -> io::Result<()> {
+        if end > self.file.metadata()?.len() {
+            self.file.write_all_at(&[0], end - 1)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn write_plan(&mut self, plan: &Planned<'_>) -> io::Result<u64> {
@@ -680,7 +713,7 @@ fn block_size(file: &File) -> io::Result<u64> {
 /// The first offset where a punch is unnecessary. The caller establishes
 /// the final length separately, including for a trailing hole.
 #[cfg(target_os = "linux")]
-fn punch_limit(file: &File) -> io::Result<u64> {
+pub(crate) fn punch_limit(file: &File) -> io::Result<u64> {
     // XFS speculatively allocates blocks beyond EOF on growth. A punch
     // there frees those unwritten extents without changing the length.
     let (_, traits) = crate::fsops::opened_file_system(file)?;
@@ -694,16 +727,16 @@ fn punch_limit(file: &File) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn punch_limit(_: &File) -> io::Result<u64> {
+pub(crate) fn punch_limit(_: &File) -> io::Result<u64> {
     // APFS accepts punches across and beyond EOF. Punch even fresh
     // ranges to clear delayed zero allocations.
     Ok(u64::MAX)
 }
 
-/// Make a hole of what the file has in `offset..end`, which then reads as zeros. Returns
-/// whether the filesystem could and had the room that even this can take.
-pub(crate) fn make_hole(file: &File, offset: u64, end: u64) -> io::Result<bool> {
-    let limit = punch_limit(file)?;
+/// Make a hole of what the file has in `offset..end`, which then reads as zeros. `limit` is
+/// its `punch_limit`. Returns whether the filesystem could and had the room that even this
+/// can take.
+pub(crate) fn make_hole(file: &File, offset: u64, end: u64, limit: u64) -> io::Result<bool> {
     if offset >= limit {
         return Ok(true);
     }
