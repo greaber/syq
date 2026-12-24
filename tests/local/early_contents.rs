@@ -332,6 +332,19 @@ fn a_copy_of_the_memory_itself_is_left_alone() {
         let copied = read(&t.path("cache/syq/last-listings"));
         assert_eq!(copied, b"theirs", "{all:?}");
     }
+    // Its directory is as it was copied as well, or is not there.
+    let cache = format!("{cache}/");
+    let from = format!("host:{tree}/");
+    let args = ["rsync", "-a", "--delete", "--syq-no-tcp", &*from, &*cache];
+    fs::set_permissions(t.path("src/syq"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_output_ok(&pull(&t, &args, &[]));
+    let mode = fs::metadata(t.path("cache/syq")).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    fs::remove_dir_all(t.path("src/syq")).unwrap();
+    write(&t.path("src/file"), b"file");
+    assert_output_ok(&pull(&t, &args, &[]));
+    assert!(t.path("cache/file").exists());
+    assert!(!t.path("cache/syq").exists());
 }
 
 /// Attributes count as well, which can be much larger than such files.

@@ -123,6 +123,22 @@ impl LastListing {
         if self.latest == Some(latest) {
             return;
         }
+        // The copy can have been of this file, or of a directory that holds it.
+        // `rsync` can have taken a name for that of the file itself.
+        let destination = self.destination.canonicalize().or_else(|error| {
+            let file = self.destination.parent().filter(|file| file.is_file());
+            file.map_or(Err(error), |file| file.canonicalize())
+        });
+        // As much of this path as there is.
+        let Some(directory) = self.directory.ancestors().find_map(|directory| {
+            let rest = self.directory.strip_prefix(directory).ok()?;
+            Some(directory.canonicalize().ok()?.join(rest))
+        }) else {
+            return;
+        };
+        if destination.map_or(true, |copied| directory.join(NAME).starts_with(copied)) {
+            return;
+        }
         let mut records = self.key.to_vec();
         records.extend(latest.0.to_le_bytes());
         records.extend(latest.1.to_le_bytes());
@@ -137,18 +153,6 @@ impl LastListing {
             .expect("it is in the cache directory");
         let _ = std::fs::create_dir_all(cache);
         let opened = open_private_dir(&self.directory, "cache directory", true, DirRule::Tighten);
-        // The copy can have been of this file, or of a directory that holds it.
-        // `rsync` can have taken a name for that of the file itself.
-        let destination = self.destination.canonicalize().or_else(|error| {
-            let file = self.destination.parent().filter(|file| file.is_file());
-            file.map_or(Err(error), |file| file.canonicalize())
-        });
-        let (Ok(directory), Ok(destination)) = (self.directory.canonicalize(), destination) else {
-            return;
-        };
-        if directory.join(NAME).starts_with(destination) {
-            return;
-        }
         if let Ok(Some(directory)) = opened {
             // Another copy may do this at the same time. The one of both that is
             // forgotten is noted the next time.
