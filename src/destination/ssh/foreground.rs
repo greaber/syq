@@ -770,9 +770,10 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"error");
     }
 
-    /// More than one round of the relay passes on, so that both that and the
-    /// last look at ssh's stderr find no room.
-    const SPEAKS: &str = "head -c 40000 /dev/zero >&2; echo > spoke";
+    /// The rest is more than the relay passes on in one round, so that its last
+    /// look at ssh's stderr finds no room either. Nothing waits for the rest: it
+    /// can be more than ssh's own pipe holds.
+    const SPEAKS: &str = "printf x >&2; head -c 40000 /dev/zero >&2 & printf x >&2; echo > spoke";
 
     #[test]
     fn a_revoked_session_ends_although_nobody_reads_its_stderr() {

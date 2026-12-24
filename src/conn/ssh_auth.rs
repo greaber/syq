@@ -208,9 +208,9 @@ mod tests {
         const NAME: &str =
             "conn::ssh_auth::tests::a_failed_login_is_judged_before_anybody_reads_its_messages";
         const CHILD: &str = "SYQ_TEST_JUDGES_LOGIN";
-        // More than is read at once, but no more than a pipe holds: an ssh that
-        // has more to say has not ended.
-        const LOGIN: &str = "i=0; while [ $i -lt 200 ]; do i=$((i+1)); \
+        // More than is read at once, but no more than the smallest pipe holds
+        // besides: an ssh that has more to say has not ended.
+        const LOGIN: &str = "i=0; while [ $i -lt 120 ]; do i=$((i+1)); \
             echo \"debug1: this line is long enough: $i\" >&2; done; \
             echo 'user@host: Permission denied (publickey).' >&2; exit 255";
         if std::env::var_os(CHILD).is_some() {
@@ -225,7 +225,8 @@ mod tests {
             captured.wanted.store(true, Relaxed);
             let shown = captured.shown.recv_timeout(Duration::from_secs(20));
             println!("judged {:?}", shown.unwrap().unwrap().failure);
-            // This comes after ssh's messages, all of them.
+            // From now on somebody reads ssh's messages, and this comes after them.
+            let _ = captured.shown.recv_timeout(Duration::from_secs(20));
             crate::output::diagnostic!("syq: no login");
             return;
         }
@@ -252,7 +253,7 @@ mod tests {
             reader.read_to_end(&mut passed_on).unwrap();
             assert!(child.wait().unwrap().success());
             let passed_on = String::from_utf8(passed_on.split_off(filled)).unwrap();
-            let expected: Vec<String> = (1..=200)
+            let expected: Vec<String> = (1..=120)
                 .map(|line| format!("debug1: this line is long enough: {line}"))
                 .chain(["user@host: Permission denied (publickey).".into()])
                 .chain(["syq: no login".into()])
