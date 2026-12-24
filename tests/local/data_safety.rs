@@ -1839,7 +1839,7 @@ fn inplace_local_copies_end_at_the_new_length() {
 
 /// Probe the same range and destination length that the copy will use.
 #[cfg(all(debug_assertions, target_os = "linux"))]
-fn clones_file_range(directory: &Path, length: u64, old_len: usize) -> bool {
+pub(super) fn clones_file_range(directory: &Path, length: u64, old_len: usize) -> bool {
     use std::os::fd::AsRawFd;
     write(&directory.join("probe-source"), &prng(INPLACE_NEW_LEN, 1));
     write(&directory.join("probe-destination"), &prng(old_len, 2));
@@ -1974,8 +1974,7 @@ fn an_older_file_on_zfs_is_settled_or_not_left_to_the_kernel() {
             assert_output_ok(&command.run().unwrap());
             let case = format!("{zfs}, clones {clones}");
             assert!(read(&t.path("dst/file")) == new, "{case}");
-            let mount = syq_rooted::fs_caps::file_system_of(&File::open(&t.0).unwrap()).unwrap();
-            if !clones && mount.magic() == libc::OVERLAYFS_SUPER_MAGIC as u32 {
+            if !clones && !holes_are_relied_on(&t.0) {
                 // There the blocks are not left to the kernel in any case.
                 continue;
             }

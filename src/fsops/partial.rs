@@ -99,6 +99,86 @@ pub(super) fn cross_fs_userspace_copy(
     }
 }
 
+/// Takes a whole-file copy past the holes of its source, which are neither read nor
+/// written as zeros.
+#[cfg(target_os = "linux")]
+struct SourceHoles<'a> {
+    source: &'a File,
+    source_label: &'a Path,
+    target_label: &'a Path,
+    size: u64,
+    spans: crate::sparse::Spans,
+    /// Holes stay holes. Otherwise the copy gets room for them.
+    keep: bool,
+    /// The copy is written at its final name. It gets room hole by hole, so that one that
+    /// fails does not leave a file with more room than it is long.
+    in_place: bool,
+    /// Up to here it then has old bytes, which a hole has to replace.
+    old_len: u64,
+    /// There is no room to be had without writing: all is read and written.
+    dense: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SourceHoles<'_> {
+    /// What is at `at`. A hole has been dealt with when this returns.
+    fn next(
+        &mut self,
+        at: u64,
+        output: &File,
+        pace: Option<&mut writeback::Local>,
+    ) -> Result<crate::sparse::Span> {
+        if self.dense {
+            return Ok(crate::sparse::Span::Data(self.size));
+        }
+        let source = self.source_label.display();
+        let span = match self.spans.at(self.source, at, self.size) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                bail!("source shortened while copying {source}")
+            }
+            span => span.with_context(|| format!("find the data of {source}"))?,
+        };
+        if let crate::sparse::Span::Hole(end) = span {
+            #[cfg(debug_assertions)]
+            test_race_barrier(
+                "SYQ_TEST_COPY_LOCAL_HOLE_READY_FILE",
+                "SYQ_TEST_COPY_LOCAL_HOLE_CONTINUE_FILE",
+                "local copy at a hole",
+            )?;
+            let has_room = if self.keep {
+                // Old bytes that end inside a block are cleared with all of it.
+                let old = end.min(self.old_len.next_multiple_of(4096));
+                let mut output = crate::sparse::HoleWrite::Punch.writer(output);
+                output.gap(at, old.saturating_sub(at)).map(|_| true)
+            } else if self.in_place {
+                match allocate(output, libc::FALLOC_FL_ZERO_RANGE, at, end - at) {
+                    // Zeros may still fit into the old blocks. But it can also have been
+                    // an earlier write that found no room, and that must not get lost.
+                    Err(error)
+                        if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) =>
+                    {
+                        writeback::check_written(output).map(|()| false)
+                    }
+                    cleared => cleared,
+                }
+            } else {
+                // It was reserved before the copy began.
+                Ok(true)
+            };
+            if !has_room.with_context(|| format!("write {}", self.target_label.display()))? {
+                self.dense = true;
+                return Ok(crate::sparse::Span::Data(self.size));
+            }
+            #[cfg(debug_assertions)]
+            record_test_event("SYQ_TEST_COPY_LOCAL_HOLES", format_args!("{at} {end}"))?;
+            if let Some(pace) = pace {
+                pace.skip(end - at);
+            }
+        }
+        Ok(span)
+    }
+}
+
 /// A single resolved source and this worker's reusable read state.
 struct SourceReader<'a> {
     cached: &'a mut CachedFile,
@@ -2229,8 +2309,11 @@ impl FsOps {
         let clone_records = clone_len < size
             && source_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC
             && destination_fs.file_system_type == fs_caps::ZFS_SUPER_MAGIC;
+        let has_holes =
+            crate::sparse::Spans::worthwhile(&s, source_fs.file_system_type, &source_metadata);
         let cloned = (local_read_ahead
             || self.sparse
+            || has_holes
             || clone_before_pacing
             || (clone_records && source_key == destination_key))
             && !userspace_fallback
@@ -2269,7 +2352,46 @@ impl FsOps {
         let mut remaining = if cloned { 0 } else { size };
         let mut previous_input = crate::read_ahead::Activity::sample();
         let settled = remaining > 0 && !userspace_fallback && crate::local_copy::settle(&s, &d);
+        // A clone has the holes already.
+        let has_holes = has_holes && !cloned;
+        // Otherwise a staged copy gets room for the whole file. That takes no longer than for
+        // one hole. Later XFS would count twice what is written by then, and also what it
+        // sets aside for a file that grows.
+        let keeps_holes = self.sparse;
+        let reserved = !has_holes
+            || keeps_holes
+            || inplace
+            || allocate(&d, libc::FALLOC_FL_KEEP_SIZE, 0, size)
+                .with_context(|| format!("write {}", target_label.display()))?;
+        let mut holes = has_holes.then(|| SourceHoles {
+            source: &s,
+            source_label: &source_label,
+            target_label: &target_label,
+            size,
+            spans: Default::default(),
+            keep: keeps_holes,
+            in_place: inplace,
+            old_len,
+            dense: !reserved,
+        });
         while remaining > 0 && !userspace_fallback {
+            let at = size - remaining;
+            let len = match &mut holes {
+                None => remaining,
+                // The kernel gets the start, data or not: if it refuses that, nothing is
+                // written yet.
+                Some(_) if at == 0 => size.min(crate::read_ahead::BLOCK),
+                Some(holes) => match holes.next(at, &d, pace.as_mut())? {
+                    crate::sparse::Span::Data(end) => end - at,
+                    crate::sparse::Span::Hole(end) => {
+                        remaining = size - end;
+                        source_offset = end as libc::off64_t;
+                        destination_offset = source_offset;
+                        progress.advance(end)?;
+                        continue;
+                    }
+                },
+            };
             // SAFETY: each offset is its own local that outlives the call, so
             // the kernel reads and advances the two through distinct pointers.
             let mut copy = || unsafe {
@@ -2284,13 +2406,13 @@ impl FsOps {
                         // last record in a separate call.
                         (clone_len - (size - remaining)) as usize
                     } else if pace.is_some() && source_fs.is_nfs && destination_fs.is_nfs {
-                        remaining.min(writeback::LOCAL_STEP) as usize
+                        len.min(writeback::LOCAL_STEP) as usize
                     } else if read_ahead.is_some() || pace.is_some() {
-                        remaining.min(crate::read_ahead::BLOCK) as usize
+                        len.min(crate::read_ahead::BLOCK) as usize
                     } else {
                         // Preserve server-side copy offload as one operation.
                         // Progress follows its successful return, like a clone.
-                        remaining as usize
+                        len as usize
                     },
                     0,
                 )
@@ -2393,10 +2515,6 @@ impl FsOps {
                 }
             }
             let mut prepared = preparation.range(&s, start..size);
-            let mut source = &s;
-            let mut destination: &File = &d;
-            source.seek(SeekFrom::Start(start))?;
-            destination.seek(SeekFrom::Start(start))?;
             let nfs_read = cross_fs && nfs_read;
             let mut remaining = size - start;
             let block = if nfs_read || cloned {
@@ -2406,12 +2524,24 @@ impl FsOps {
             };
             let mut buffer = vec![0u8; block];
             while remaining > 0 {
-                let want = remaining.min(buffer.len() as u64) as usize;
+                let at = size - remaining;
+                let len = match &mut holes {
+                    None => remaining,
+                    Some(holes) => match holes.next(at, &d, pace.as_mut())? {
+                        crate::sparse::Span::Data(end) => end - at,
+                        crate::sparse::Span::Hole(end) => {
+                            remaining = size - end;
+                            progress.advance(end)?;
+                            continue;
+                        }
+                    },
+                };
+                let want = len.min(buffer.len() as u64) as usize;
                 let before = prepared
                     .needs_observation()
                     .then(crate::read_ahead::Activity::sample);
-                let n = source
-                    .read(&mut buffer[..want])
+                let n = s
+                    .read_at(&mut buffer[..want], at)
                     .with_context(|| format!("read {}", source_label.display()))?;
                 if n == 0 {
                     bail!("source shortened while copying {}", source_label.display());
@@ -2421,10 +2551,9 @@ impl FsOps {
                 });
                 if self.sparse {
                     // Zeros over an in-place file's old bytes must clear them.
-                    let off = size - remaining;
-                    crate::sparse::write_at(&d, &buffer[..n], off, off < old_len)
+                    crate::sparse::write_at(&d, &buffer[..n], at, at < old_len)
                 } else {
-                    destination.write_all(&buffer[..n])
+                    d.write_all_at(&buffer[..n], at)
                 }
                 .with_context(|| format!("write {}", target_label.display()))?;
                 if let Some(p) = pace.as_mut() {
@@ -2450,6 +2579,11 @@ impl FsOps {
             if created_inplace {
                 ensure_copy_length(&d, size)?;
             }
+        }
+        // Nothing was written for a hole at the end. A longer file that is updated in place
+        // is cut later.
+        if has_holes && d.metadata()?.len() < size {
+            ensure_copy_length(&d, size)?;
         }
         if let Some(p) = pace {
             p.finish(&d)?;
@@ -5762,6 +5896,19 @@ pub(super) fn preallocate_new_file(f: &File, size: u64, traits: FileSystemTraits
 #[cfg(target_os = "linux")]
 pub(super) fn reserve_stream_space(file: &File, traits: FileSystemTraits, size: u64) -> Result<()> {
     preallocate(file, size, traits, true)
+}
+
+/// Have the filesystem allocate this part of a file without writing it. Returns
+/// whether it does that, so that what was not data there reads as zeros.
+#[cfg(target_os = "linux")]
+fn allocate(file: &File, mode: i32, offset: u64, len: u64) -> io::Result<bool> {
+    if zero_range_file_system(file).is_none() {
+        return Ok(false);
+    }
+    match fallocate_at(file, mode, offset as i64, len as i64) {
+        Err(error) if crate::sparse::extent_unsupported(&error) => Ok(false),
+        reserved => reserved.map(|()| true),
+    }
 }
 
 #[cfg(target_os = "linux")]
