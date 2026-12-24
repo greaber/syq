@@ -2927,8 +2927,8 @@ pub(crate) enum WireIoKind {
 pub(crate) enum NotCloned {
     /// This file cannot be read, or is no longer as the scan found it.
     ThisFile,
-    /// None can be cloned from its filesystem to the destination's.
-    AnyFile,
+    /// None from its device can be cloned to the destination.
+    ItsDevice,
 }
 
 /// Why the receiver will not change an existing file in place, and the copy

@@ -438,6 +438,7 @@ fn small_put(path: &Path, data: &[u8]) -> Request {
         condition: TargetCondition::Any,
         replaces: false,
         scanned: crate::proto::ScannedDestination::Unknown,
+        clone_of: None,
         expected_hash: None,
     }])
 }

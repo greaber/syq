@@ -389,7 +389,7 @@ impl std::fmt::Display for NotCloned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ThisFile => "the source could not be cloned",
-            Self::AnyFile => "no source can be cloned to this filesystem",
+            Self::ItsDevice => "nothing on the source's device can be cloned to this filesystem",
         })
     }
 }
@@ -404,11 +404,11 @@ pub(crate) fn not_cloned(error: &anyhow::Error) -> Option<NotCloned> {
     }
 }
 
-/// The devices between which an earlier file showed that nothing is cloned,
-/// as two btrfs filesystems.
-fn unclonable_devices() -> &'static Mutex<HashSet<(u64, u64)>> {
-    static PAIRS: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
-    PAIRS.get_or_init(|| Mutex::new(HashSet::new()))
+/// The devices of sources that an earlier file showed to be on another
+/// filesystem than the destination, as with two btrfs filesystems.
+fn unclonable_devices() -> &'static Mutex<HashSet<u64>> {
+    static DEVICES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    DEVICES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 /// Whether `error` is, or came from, data corrupted in transit, here or as

@@ -844,6 +844,8 @@ pub struct Opts {
     pub source_removals: Option<source_removal::SourceRemovals>,
     /// Small files are cloned as well (`Worker::clones_small`).
     pub clones_small_files: AtomicBool,
+    /// The devices of sources that cannot be cloned (`NotCloned::ItsDevice`).
+    pub unclonable_devices: Mutex<std::collections::HashSet<u64>>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
     pub moving: bool,
     /// The devices of a move's sources on which another inode number is another
@@ -4027,6 +4029,7 @@ fn run_transfer(
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
         clones_small_files: Default::default(),
+        unclonable_devices: Default::default(),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
         cards: Default::default(),

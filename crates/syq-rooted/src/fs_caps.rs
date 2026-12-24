@@ -1133,7 +1133,7 @@ fn mount_has_option(file: &File, key: FileSystemKey, option: &[u8]) -> bool {
 /// Whether another filesystem is mounted somewhere beneath `directory`, as
 /// far as can be seen.
 #[cfg(target_os = "linux")]
-pub fn has_mounts_beneath(directory: &File) -> bool {
+pub(crate) fn has_mounts_beneath(directory: &File) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let path = std::fs::read_link(crate::sys::proc_fd_path(directory));
     path.and_then(|path| {

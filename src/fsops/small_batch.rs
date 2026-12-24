@@ -2093,14 +2093,13 @@ impl FsOps {
     }
 
     /// With transfer integrity, check the contents a put carries. One that
-    /// carries none is refused where an earlier file could not be cloned.
+    /// carries none is refused if an earlier file from its device could not be
+    /// cloned.
     pub(super) fn check_put(&self, put: &SmallPut) -> Result<()> {
         if let Some(clone) = &put.clone_of {
-            let root = self.destination_root.as_ref();
-            let devices = root.map(|root| (clone.scanned.dev, root.identity().dev));
             let refused = unclonable_devices().lock().unwrap();
-            if devices.is_some_and(|devices| refused.contains(&devices)) {
-                return Err(NotCloned::AnyFile.into());
+            if refused.contains(&clone.scanned.dev) {
+                return Err(NotCloned::ItsDevice.into());
             }
             return Ok(());
         }
@@ -2652,11 +2651,11 @@ impl FsOps {
         };
         drop(copying);
         if refusal.raw_os_error() == Some(libc::EXDEV) {
-            // They are on different filesystems. Later files are refused before
-            // they are staged (`check_put`), so that the sender reads them and
-            // sees how long that takes.
-            let devices = (clone.scanned.dev, stage.created.dev());
-            unclonable_devices().lock().unwrap().insert(devices);
+            // They are on different filesystems. Later files from there are
+            // refused before they are staged (`check_put`), so that the sender
+            // reads them and sees how long that takes.
+            let mut refused = unclonable_devices().lock().unwrap();
+            refused.insert(clone.scanned.dev);
         }
         let mut data = vec![0; size as usize];
         source

@@ -699,6 +699,7 @@ fn pipeline_worker(
         itemize_root_name: Vec::new(),
         source_removals: None,
         clones_small_files: Default::default(),
+        unclonable_devices: Default::default(),
         moving: false,
         numbered_devices: Default::default(),
         cards: Default::default(),

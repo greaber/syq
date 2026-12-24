@@ -1491,12 +1491,12 @@ impl Worker {
                     }
                     let listed =
                         early_contents::take(&self.opts.listed_contents, &jobs[group.clone()]);
-                    // Another worker can find out meanwhile that nothing can be
+                    // Another worker can find out meanwhile that some cannot be
                     // cloned, so this is settled once for the group.
-                    let cloned: Vec<bool> = jobs[group.clone()]
-                        .iter()
-                        .map(|job| listed.is_empty() && self.clones_small(job))
-                        .collect();
+                    let mut cloned = self.clones_small(&jobs[group.clone()]);
+                    if !listed.is_empty() {
+                        cloned.fill(false);
+                    }
                     let mut requests = Vec::new();
                     for (i, job) in jobs[group.clone()].iter().enumerate() {
                         if listed.get(i).is_some_and(Option::is_some) || cloned[i] {
@@ -1764,20 +1764,23 @@ impl Worker {
             .is_some_and(|capacity| capacity.compact(self.gate.active(), self.id));
     }
 
-    /// Whether the receiver clones the small file `job` from its source,
-    /// instead of being sent its contents. Files too large for a batch are
+    /// Which of these small files the receiver clones from their sources,
+    /// instead of being sent their contents. Files too large for a batch are
     /// cloned by `CopyLocal`.
-    fn clones_small(&self, job: &WorkerJob) -> bool {
-        self.opts.clones_small_files.load(Relaxed)
-            && self
-                .opts
-                .copy_policy(self.bwlimit.is_some())
-                .file_operation(job.entry.size)
-                == crate::copy_policy::FileOperation::ReceiverCopy
-            && !job.inplace
-            && !job.not_cloned
-            // A clone keeps zeros that are allocated.
-            && !self.opts.sparse
+    fn clones_small(&self, jobs: &[WorkerJob]) -> Vec<bool> {
+        // A clone keeps zeros that are allocated.
+        if !self.opts.clones_small_files.load(Relaxed) || self.opts.sparse {
+            return vec![false; jobs.len()];
+        }
+        let policy = self.opts.copy_policy(self.bwlimit.is_some());
+        let unclonable = self.opts.unclonable_devices.lock().unwrap();
+        let clones = |job: &WorkerJob| {
+            policy.file_operation(job.entry.size) == crate::copy_policy::FileOperation::ReceiverCopy
+                && !job.inplace
+                && !job.not_cloned
+                && !unclonable.contains(&job.entry.dev)
+        };
+        jobs.iter().map(clones).collect()
     }
 
     /// How many small files to claim for one request.
@@ -1961,7 +1964,10 @@ impl Worker {
                         NotCloned::ThisFile => {
                             self.sched.jobs.lock().unwrap()[*idx].not_cloned = true;
                         }
-                        NotCloned::AnyFile => self.opts.clones_small_files.store(false, Relaxed),
+                        NotCloned::ItsDevice => {
+                            let mut unclonable = self.opts.unclonable_devices.lock().unwrap();
+                            unclonable.insert(j.entry.dev);
+                        }
                     }
                     self.sched.requeue(*idx);
                     continue;

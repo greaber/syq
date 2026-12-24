@@ -1718,13 +1718,10 @@ impl Sched {
                 })
                 .collect()
         };
-        let mut first = HashMap::new();
-        for &(directory, inode, _) in &files {
-            let first = first.entry(directory).or_insert(inode);
-            *first = inode.min(*first);
-        }
-        files.sort_by_key(|&(directory, inode, _)| (first[&directory], directory, inode));
-        for (idx, file) in batch.iter_mut().zip(files) {
+        files.sort_unstable();
+        let mut directories: Vec<_> = files.chunk_by(|a, b| a.0 == b.0).collect();
+        directories.sort_by_key(|files| files[0].1);
+        for (idx, file) in batch.iter_mut().zip(directories.into_iter().flatten()) {
             *idx = file.2;
         }
     }
