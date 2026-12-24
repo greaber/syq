@@ -1369,7 +1369,7 @@ async fn distant_small_objects_have_room_beside_a_few_larger_ones() {
         let workers = capped.object_workers(sizes()).unwrap();
         assert_eq!(
             (workers.limit(), capped.tuning.request_capacity()),
-            (60, 90)
+            (usual.min(60), usual.min(90))
         );
 
         let (fixed, _temp) = route_engine(route, &["--performance-tuning=s3-objects=8"]);

@@ -124,6 +124,40 @@ fn limits_follow_what_is_listed() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn later_pages_give_a_download_room_to_grow_in_small_steps() {
+    crate::raise_nofile();
+    let engine = download(&[]);
+    let round = std::time::Duration::from_millis(150);
+    engine.tuning.observe_control(round);
+    let (mut start, mut arriving, _directory) = start(&engine);
+    // Only one object matched on the first page. Start as for large files.
+    start.send(&engine, job(6 * MIB)).unwrap();
+    let first = arriving.jobs.try_recv().unwrap().0;
+    engine.object_workers([first.size].into_iter()).unwrap();
+    let requests = &engine.tuning.requests;
+    assert_eq!((requests.limit(), requests.capacity()), (32, 256));
+    for _ in 0..2_000 {
+        start.send(&engine, job(4096)).unwrap();
+    }
+    // Keep what was measured, doubling only as far as the original ceiling.
+    assert_eq!(requests.limit(), 32);
+    if start.room.unwrap() >= 1024 && crate::s3::tuning::initial_memory() >= 2 << 30 {
+        assert_eq!(requests.capacity(), 512);
+    }
+    for expected in [64, 128, 256, 288] {
+        let mut batch = Vec::new();
+        for _ in 0..requests.limit() {
+            batch.push(requests.acquire().await);
+        }
+        tokio::time::sleep(round).await;
+        for mut request in batch {
+            request.completed(4096);
+        }
+        assert_eq!(requests.limit(), expected.min(requests.capacity()));
+    }
+}
+
 #[test]
 fn larger_downloads_together_lower_the_ceiling_before_the_next_page() {
     crate::raise_nofile();
