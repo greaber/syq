@@ -10,7 +10,7 @@ fn fake_ssh(t: &Tmp, port: u16, config: &str) -> PathBuf {
         &ssh,
         format!(
             r#"#!/usr/bin/env python3
-import os, signal, socket, subprocess, sys
+import os, signal, socket, subprocess, sys, threading
 arguments = sys.argv[1:]
 prefix = 'ProxyCommand='
 commands = [argument[len(prefix):] for argument in arguments if argument.startswith(prefix)]
@@ -62,11 +62,25 @@ if commands:
     ours, theirs = socket.socketpair()
     helper = subprocess.Popen([os.environ['SHELL'], '-c', 'exec ' + commands[0]], stdin=theirs, stdout=theirs)
     theirs.close()
+    received = threading.Event()
+    def close_other_sockets():
+        while not received.is_set():
+            for end in socket.socketpair():
+                end.close()
+    if 'FAKE_OTHERS_CLOSE_SOCKETS' in os.environ:
+        threading.Thread(target=close_other_sockets, daemon=True).start()
     data, descriptors, _, _ = socket.recv_fds(ours, 1, 1)
+    received.set()
+    ours.close()
     if not descriptors:
         sys.exit('proxy dialer did not pass back a connection')
     assert helper.wait() == 0
     connection = socket.socket(fileno=descriptors[0])
+    try:
+        # The server says nothing here.
+        assert connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT), 'shut down'
+    except BlockingIOError:
+        pass
     nodelay = connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
     # On macOS, the option has another name, which older Pythons do not know.
     option = getattr(socket, 'TCP_KEEPIDLE', getattr(socket, 'TCP_KEEPALIVE', 0x10))
@@ -155,6 +169,23 @@ fn a_login_uses_the_connection_syq_opened_with_nagle_off() {
     let (_server, port) = listen();
     let log = copy(&t, &fake_ssh(&t, port, ""), &[]);
     assert_eq!(log[0], format!("syq connected to {port} nodelay True"));
+}
+
+/// macOS may shut down a connection on its way to ssh when a program closes a
+/// Unix socket, unless a process has it open.
+#[test]
+fn a_connection_reaches_ssh_while_other_programs_close_sockets() {
+    let t = Tmp::new();
+    let (_server, port) = listen();
+    let ssh = fake_ssh(&t, port, "");
+    for _ in 0..5 {
+        let log = copy(&t, &ssh, &[("FAKE_OTHERS_CLOSE_SOCKETS", "1")]);
+        let connected = format!("syq connected to {port} nodelay True");
+        assert_eq!(log[0], connected);
+        assert!(log.iter().all(|line| *line == connected), "{log:?}");
+        fs::remove_file(t.path("copy")).unwrap();
+        fs::remove_file(t.path("rsh.log")).unwrap();
+    }
 }
 
 #[test]
