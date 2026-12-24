@@ -576,8 +576,12 @@ S3 headers, tags and storage class.
 
 In local and SSH copies, the holes of a sparse file, such as a disk image, stay
 holes if its filesystem tells syq where they are and the destination's can have
-holes. Otherwise syq writes zeros. `--sparse` also turns runs of zeros in the data
-into holes. Then the destination filesystem must support holes, or the copy fails.
+holes. Otherwise syq writes zeros. Unless the source is on ext4 or XFS, syq also
+writes them for files of up to 64 MiB that go to or come from another machine, and a
+new file on another filesystem or machine needs room for its whole length at first.
+
+`--sparse` also turns runs of zeros in the data into holes, and needs room only for
+the rest. Then the destination filesystem must support holes, or the copy fails.
 
 ### Hard links, ACLs, and extended attributes
 

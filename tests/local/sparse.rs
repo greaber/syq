@@ -909,6 +909,16 @@ fn assert_holes_kept(t: &Tmp, path: &str, expected: &[u8], zeros: u64) {
     }
 }
 
+/// Whether what a file takes up tells syq how much of it are holes: on ext4 and XFS. Files
+/// from elsewhere keep theirs between machines if they are too large for a patch (64 MiB).
+#[cfg(debug_assertions)]
+fn counts_holes(_dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return tells_holes(_dir) && file_system_magic(_dir) != 0x9123_683e;
+    #[cfg(target_os = "macos")]
+    false
+}
+
 /// Holes also stay holes on the way to and from another machine, unless `syq rsync` fills
 /// them.
 #[cfg(debug_assertions)]
@@ -921,8 +931,8 @@ fn holes_stay_holes_between_machines() {
     let image = |path: &str, seed| {
         write_sparse_extents(
             &t.path(path),
-            40 * MIB + 77,
-            &[(5 * MIB + 5, &data), (30 * MIB, &prng(10, seed))],
+            70 * MIB + 77,
+            &[(5 * MIB + 5, &data), (60 * MIB, &prng(10, seed))],
         )
     };
     let small = |path: &str| write_sparse_extents(&t.path(path), MIB, &[(MIB / 2, &prng(100, 34))]);
@@ -962,7 +972,7 @@ fn holes_stay_holes_between_machines() {
         let expected = (image("src/image", 33), small("src/small"));
         let _ = fs::remove_dir_all(t.path("dst"));
         if has_old {
-            write(&t.path("dst/image"), &prng(50 * MIB as usize, 35));
+            write(&t.path("dst/image"), &prng(80 * MIB as usize, 35));
             write(&t.path("dst/small"), &prng(5000, 36));
         }
         run(command, options);
@@ -973,7 +983,11 @@ fn holes_stay_holes_between_machines() {
             continue;
         }
         assert_holes_kept(&t, "dst/image", &expected.0, zeros);
-        assert_holes_kept(&t, "dst/small", &expected.1, 0);
+        if counts_holes(&t.0) {
+            assert_holes_kept(&t, "dst/small", &expected.1, 0);
+        } else {
+            assert!(read(&t.path("dst/small")) == expected.1);
+        }
     }
     // A newer version of the source, of which most is at the destination already.
     let expected = image("src/image", 37);
@@ -1001,7 +1015,7 @@ fn a_copy_that_keeps_holes_needs_no_room_for_them() {
     t.expose_remote_syq();
     let len = 40 << 20;
     let expected = write_sparse_extents(&t.path("src/image"), len, &[(9 << 20, &prng(9000, 41))]);
-    let known = tells_holes(&t.0) && file_system_magic(&t.0) != 0x9123_683e;
+    let known = counts_holes(&t.0);
     for test in ["dry run", "no_space", "unsupported"] {
         for command in ["cp", "rsync"] {
             let name = format!("{command}, {test}");
