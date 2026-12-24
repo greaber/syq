@@ -48,6 +48,14 @@ fn refuse_privileged(message: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Whether this process may do more than its account's owner, group and mode
+/// bits allow, as far as it can tell.
+pub(crate) fn may_be_privileged() -> bool {
+    // SAFETY: this takes nothing and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    effective_capabilities().map_or(true, |capabilities| privileged(euid, capabilities))
+}
+
 pub(super) fn privileged(euid: u32, effective_capabilities: u64) -> bool {
     euid == 0 || effective_capabilities != 0
 }
