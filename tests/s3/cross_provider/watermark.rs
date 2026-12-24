@@ -551,7 +551,7 @@ fn a_database_that_cannot_be_written_does_not_hold_later_copies_to_its_key() {
         assert_eq!(run.resumed_after(), None, "{}", run.text());
         assert_eq!(run.starts(), [None]);
         assert_eq!(
-            run.text().matches("cannot use S3 recovery cache").count(),
+            run.text().matches("cannot use the recovery cache").count(),
             1,
             "{}",
             run.text()

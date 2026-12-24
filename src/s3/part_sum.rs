@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// The key of one record.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub(super) struct Key([u8; 16]);
+pub(crate) struct Key([u8; 16]);
 impl Key {
     /// None where it would not be used.
     pub fn random() -> Option<Self> {
@@ -56,7 +56,7 @@ fn fast() -> bool {
 
 /// How the parts of a record are checked.
 #[derive(Clone, Copy)]
-pub(super) struct PartCheck {
+pub(crate) struct PartCheck {
     key: Option<Key>,
     hash: HashAlgorithm,
 }
@@ -97,7 +97,7 @@ impl PartCheck {
 }
 
 /// The sum of one part, of which the bytes come in order.
-pub(super) enum PartSum {
+pub(crate) enum PartSum {
     Keyed(Box<Keyed>),
     Hash(HashAlgorithm, Hasher),
 }
@@ -117,7 +117,7 @@ impl PartSum {
 }
 
 /// Makes a tag of each piece of a part, and a hash of all tags.
-pub(super) struct Keyed {
+pub(crate) struct Keyed {
     key: LessSafeKey,
     /// The random nonce of the first piece, of 96 bits. Each piece has the next
     /// one, which is one of the ways in NIST SP 800-38D.
