@@ -66,8 +66,8 @@ const RAMP: f64 = 16.0;
 const GAINS: f64 = 1.5;
 /// The round trips that it takes to open one.
 const CONNECT: f64 = 6.0;
-/// How many of the last requests tell what is usual, unless so many that took over since
-/// are all slower.
+/// How many of the last requests tell what is usual, unless so many that took over since one
+/// was about as fast are all slower.
 const RECENT: usize = 32;
 const SOME: usize = 3;
 /// A path or a service can be so uneven that some request is always slow. So there is at most
@@ -99,6 +99,8 @@ pub(super) struct Relief {
     /// The bytes and speeds of the last requests, and the seconds until they were answered.
     speeds: VecDeque<(f64, f64)>,
     waits: VecDeque<(f64, f64)>,
+    /// When a request has last ended that was at least half as fast as usual.
+    fast: Option<Instant>,
     /// The bytes that may still be brought ahead of what is before them.
     ahead: Arc<Semaphore>,
     /// The bytes that came by requests which have ended. When all together were last
@@ -122,6 +124,7 @@ impl Default for Relief {
             idle: 0,
             speeds: VecDeque::new(),
             waits: VecDeque::new(),
+            fast: None,
             ahead: Arc::new(Semaphore::new(
                 AHEAD_IN_ALL.min(super::initial_memory() / OF_MEMORY) as usize,
             )),
@@ -438,10 +441,12 @@ fn median(of: &VecDeque<(f64, f64)>) -> Option<f64> {
     middle.map(|(_, number)| *number)
 }
 
-/// The `usual` speed, unless some that took over are all slower. Then the path is by now.
-fn by_now(usual: f64, stands: &[Stand]) -> f64 {
-    let speeds = stands.iter().filter(|stand| stand.flying.range == 0);
-    let speeds = speeds.filter(|stand| stand.told && stand.pace.speed > 0.0);
+/// The `usual` speed, unless some that took over since one was as `fast` are all slower. Then
+/// the path is by now. Those that were sent before may just get little of it.
+fn by_now(usual: f64, fast: Option<Instant>, stands: &[Stand]) -> f64 {
+    let took_over = stands.iter().filter(|stand| stand.flying.range == 0);
+    let since = took_over.filter(|stand| fast.is_none_or(|fast| stand.flying.sent > fast));
+    let speeds = since.filter(|stand| stand.told && stand.pace.speed > 0.0);
     let speeds = speeds.map(|stand| stand.pace.speed);
     match speeds.clone().max_by(f64::total_cmp) {
         Some(best) if speeds.count() >= SOME => usual.min(best),
@@ -465,6 +470,7 @@ impl Relief {
     pub fn restart(&mut self) {
         self.speeds.clear();
         self.waits.clear();
+        self.fast = None;
         (self.measured, self.speed, self.most) = (None, 0.0, 0.0);
     }
     /// The downloads in flight that each take a while: when they were sent, and their size.
@@ -515,7 +521,7 @@ impl Relief {
         let mut stands: Vec<_> = self.flights.values().filter_map(stands).collect();
         let unasked = self.unasked(left, free);
         self.ending = unasked == 0;
-        let Some(usual) = usual.map(|usual| by_now(usual, &stands)) else {
+        let Some(usual) = usual.map(|usual| by_now(usual, self.fast, &stands)) else {
             return Vec::new();
         };
         stands.sort_unstable_by(|a, b| b.alone.total_cmp(&a.alone));
@@ -614,7 +620,11 @@ impl Relief {
             if flying.size >= LEAST {
                 // All of a short one may come at once.
                 let bytes = progress.bytes as f64;
-                keep(&mut self.speeds, bytes, bytes / (took + round));
+                let speed = bytes / (took + round);
+                keep(&mut self.speeds, bytes, speed);
+                if median(&self.speeds).is_some_and(|usual| speed >= USEFUL * usual) {
+                    self.fast = Some(Instant::now());
+                }
             }
         }
         if self.ending {

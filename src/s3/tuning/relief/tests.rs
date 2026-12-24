@@ -484,6 +484,40 @@ async fn new_connections_help_if_all_are_slow() {
     assert_eq!(given, 3);
 }
 
+/// If all that took over are slow, the path is. Then each keeps half. But if another one was as
+/// fast as usual meanwhile, those just get little of the path, and keep next to nothing.
+#[tokio::test(start_paused = true)]
+async fn the_path_is_not_slow_if_another_request_is_fast() {
+    for fast in [false, true] {
+        let mut copy = Copy::new(16, 16 * 8 * MIB);
+        for _ in 0..3 {
+            copy.ask(8 * MIB, MIB / 10).await;
+        }
+        copy.with_idle(13).await;
+        copy.run(0.05).await;
+        let slow = copy.requests.iter_mut();
+        let given: Vec<_> = slow.flat_map(|slow| slow.given.drain(..)).collect();
+        assert_eq!(given.len(), 3);
+        let slow = given.into_iter().map(|piece| Request::takes(piece, MIB));
+        copy.requests.extend(slow);
+        if fast {
+            copy.left.fetch_add(2 * MIB, Relaxed);
+            copy.ask(2 * MIB, 40 * MIB).await;
+        }
+        copy.run(0.1).await;
+        for mut fast in copy.requests.drain(6..) {
+            assert_eq!(fast.bytes, 2 * MIB);
+            fast.permit.completed(2 * MIB);
+            copy.left.fetch_sub(2 * MIB, Relaxed);
+        }
+        copy.run(0.4).await;
+        for slow in &copy.requests[3..] {
+            let ahead = slow.given.last().unwrap().ahead.is_some();
+            assert_eq!(ahead, !fast);
+        }
+    }
+}
+
 /// The user may limit the requests for one object. Then another one replaces a request that
 /// crawls, and others stay.
 #[tokio::test(start_paused = true)]
