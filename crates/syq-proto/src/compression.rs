@@ -8,7 +8,8 @@
 //! how long a round trip takes, and links to distant machines are mostly slower
 //! than compression. So the channels to one start with Zstd for all but large
 //! files. They stop as soon as they get so much through together, or have so
-//! much to do, that LZ4 is the better choice.
+//! much to do, that LZ4 is the better choice. Listings go out before even that
+//! is known, and get Zstd wherever they go (`Content::Listing`).
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -256,7 +257,7 @@ impl Compressor {
         &self.link
     }
 
-    /// Whether the frames that follow are parts of large files.
+    /// What the frames that follow carry.
     pub fn set_content(&mut self, content: Content) {
         self.content = content;
     }

@@ -288,19 +288,37 @@ fn a_listing_is_compressed_well_before_anybody_knows_how_far_it_goes() {
         inode_metadata: None,
     };
     let entries = |count| vec![entry.clone(); count];
-    let codec = |message: &Response| {
-        let mut frame = Vec::new();
-        let mut writer = FrameWriter::with_preamble_written(&mut frame, true);
-        writer.write_msg(message).unwrap();
-        drop(writer);
-        frame[4]
+    let contents = SmallBlock {
+        source: None,
+        data: b"text that compresses\n".repeat(100),
+        hash: [0; 32],
     };
-    assert_eq!(codec(&Response::ScanBatch(entries(1000))), ZSTD);
+    let rows = entries(1000).into_iter().map(|entry| (entry, None));
     // Answers to questions that come later wait until that is known.
-    let found = entries(1000).into_iter().map(Some).collect();
-    assert_eq!(codec(&Response::Stats(found)), LZ4);
-    // Too little to compress.
-    assert_eq!(codec(&Response::ScanBatch(entries(1))), 0);
+    let answer = || Response::Stats(entries(1000).into_iter().map(Some).collect());
+    let mut frames = Vec::new();
+    let mut writer = FrameWriter::with_preamble_written(&mut frames, true);
+    for message in [
+        Response::ScanBatch(entries(1000)),
+        answer(),
+        Response::ScanContents(vec![(entry.path.clone(), contents)]),
+        answer(),
+        Response::TreeRows(rows.collect()),
+        answer(),
+        // Too little to compress.
+        Response::ScanBatch(entries(1)),
+    ] {
+        writer.write_owned(message).unwrap();
+    }
+    drop(writer);
+    let mut codecs = Vec::new();
+    let mut left = frames.as_slice();
+    while let Some((length, rest)) = left.split_first_chunk() {
+        let (frame, rest) = rest.split_at(u32::from_le_bytes(*length) as usize);
+        codecs.push(frame[0]);
+        left = rest;
+    }
+    assert_eq!(codecs, [ZSTD, LZ4, ZSTD, LZ4, ZSTD, LZ4, 0]);
 }
 
 #[test]
