@@ -1975,7 +1975,8 @@ fn an_older_file_on_zfs_is_settled_or_not_left_to_the_kernel() {
             let case = format!("{zfs}, clones {clones}");
             assert!(read(&t.path("dst/file")) == new, "{case}");
             let mount = syq_rooted::fs_caps::file_system_of(&File::open(&t.0).unwrap()).unwrap();
-            if !clones && mount.magic() == libc::OVERLAYFS_SUPER_MAGIC as u32 {
+            let unscanned = [libc::OVERLAYFS_SUPER_MAGIC as u32, libc::TMPFS_MAGIC as u32];
+            if !clones && unscanned.contains(&mount.magic()) {
                 // There the blocks are not left to the kernel in any case.
                 continue;
             }
