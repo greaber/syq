@@ -522,12 +522,19 @@ fn a_file_whose_early_read_failed_is_opened_again() {
             ..lstat_entry(name.as_bytes().to_vec(), &path(name)).unwrap()
         })
         .collect();
-    let files = worker.read_listed(&selections[0], &listed, 100).unwrap();
+    let wanted = |bytes| ContentsAhead {
+        bytes,
+        since: None,
+        largest: u64::MAX,
+    };
+    let files = worker
+        .read_listed(&selections[0], &listed, &wanted(100))
+        .unwrap();
     let names: Vec<_> = files.iter().map(|(path, _)| path.as_slice()).collect();
     assert_eq!(names, [b"whole"]);
     assert_eq!(files[0].1.data, b"whole");
     assert!(worker
-        .read_listed(&selections[0], &listed, 9)
+        .read_listed(&selections[0], &listed, &wanted(9))
         .unwrap()
         .is_empty());
     fs::write(path("new"), b"newer").unwrap();
@@ -542,6 +549,50 @@ fn a_file_whose_early_read_failed_is_opened_again() {
         panic!("{response:?}");
     };
     assert_eq!(blocks[0].as_ref().unwrap().data, b"newer");
+}
+
+/// A receiver that has made the same copy before gets what has changed since.
+/// Larger files and those that have not changed do not count against the limit.
+#[test]
+fn only_files_with_a_later_change_are_read_ahead() {
+    let directory = crate::test_support::tempdir().unwrap();
+    let selected = directory.path().join("source");
+    fs::create_dir(&selected).unwrap();
+    let changes = [
+        ("old", 10, 5),
+        ("last", 10, 6),
+        ("new", 11, 0),
+        ("large", 12, 0),
+    ];
+    let mut listed = Vec::new();
+    for (name, ctime, ctime_nsec) in changes {
+        let contents = if name == "large" { "12345678" } else { name };
+        fs::write(selected.join(name), contents).unwrap();
+        listed.push(Entry {
+            ctime,
+            ctime_nsec,
+            ..lstat_entry(name.as_bytes().to_vec(), &selected.join(name)).unwrap()
+        });
+    }
+    let (mut worker, selections, _control) = registered_source_worker(&[&selected]);
+    let mut read = |since, bytes, largest| {
+        let wanted = ContentsAhead {
+            bytes,
+            since,
+            largest,
+        };
+        let files = worker.read_listed(&selections[0], &listed, &wanted);
+        let names = files.unwrap().into_iter().map(|(path, _)| path);
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        read(Some((10, 5)), 100, 7),
+        [b"last".to_vec(), b"new".to_vec()]
+    );
+    assert_eq!(read(Some((10, 6)), 3, 7), [b"new".to_vec()]);
+    assert_eq!(read(Some((10, 6)), 3, 8), [] as [PathBytes; 0]);
+    assert_eq!(read(Some((12, 0)), 100, 8), [] as [PathBytes; 0]);
+    assert_eq!(read(None, 100, 8).len(), 4);
 }
 
 #[test]
