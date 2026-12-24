@@ -250,12 +250,11 @@ impl Engine {
     /// Have a few connections opened for the objects that a listing is about to show, none of
     /// which are here yet.
     pub(super) fn expect_downloads(&self) {
-        let limited = self.request_limits() != (None, None)
-            || self.object_limit().is_some()
-            || self.bandwidth.is_some();
         // The connections must not take descriptors that the files need.
-        if !limited && tuning::small_object_capacity(0).is_ok_and(|room| room >= ROOM_TO_SPARE) {
-            self.tuning.may_expect(EARLY);
+        let room = || tuning::small_object_capacity(0).unwrap_or(0);
+        if self.bandwidth.is_none() && room() >= ROOM_TO_SPARE {
+            let most = self.object_limit().unwrap_or(EARLY);
+            self.tuning.may_expect(EARLY.min(most));
         }
     }
     /// Whether the object that `find` gives for `source` needs nothing from it.

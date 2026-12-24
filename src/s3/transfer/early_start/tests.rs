@@ -280,8 +280,8 @@ fn a_directory_is_private_from_when_its_marker_is_listed() {
 }
 
 /// A download to a new place needs connections as soon as the listing shows what there is, so
-/// a few are opened meanwhile. Otherwise the objects may be here already, and the user may
-/// allow fewer.
+/// a few are opened meanwhile, if the user allows as many. Otherwise the objects may be here
+/// already.
 #[tokio::test]
 async fn connections_are_opened_while_the_source_is_listed() {
     // So that the open files leave room for them.
@@ -303,12 +303,15 @@ async fn connections_are_opened_while_the_source_is_listed() {
     assert_eq!(opened(true, &[]), 16);
     assert_eq!(opened(false, &[]), 0);
     for limit in [
-        "--performance-tuning=s3-requests=100",
-        "--resource-limits=s3-requests=100",
-        "--performance-tuning=s3-objects=100",
-        "--resource-limits=s3-objects=100",
-        "--resource-limits=bandwidth=1M",
+        "--performance-tuning=s3-requests=",
+        "--resource-limits=s3-requests=",
+        "--performance-tuning=s3-objects=",
+        "--resource-limits=s3-objects=",
     ] {
-        assert_eq!(opened(true, &[limit]), 0, "{limit}");
+        for (most, connections) in [(100, 16), (4, 4)] {
+            let limit = format!("{limit}{most}");
+            assert_eq!(opened(true, &[&limit]), connections, "{limit}");
+        }
     }
+    assert_eq!(opened(true, &["--resource-limits=bandwidth=1M"]), 0);
 }

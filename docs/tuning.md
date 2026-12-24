@@ -98,8 +98,8 @@ has an HTTP/1.1 connection of its own, also with services that offer HTTP/2.
 Idle connections don't count. An upload to a distant service opens some while
 it looks at what is there already, up to 256 for small files, so that it can
 then send many at once. A download of one source from a distant service to a new
-directory opens up to 16 while it lists the source, unless you limit requests,
-objects or bandwidth.
+directory opens up to 16 while it lists the source, or as many as the requests
+or objects that you allow. It opens none if you limit the bandwidth.
 
 So uploading thousands of small files can open thousands of connections at
 once. That takes CPU time and memory, and if the server can't accept them that

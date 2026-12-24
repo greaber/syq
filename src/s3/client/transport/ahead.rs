@@ -3,8 +3,8 @@
 //! Over HTTPS, a new connection takes two round trips before it can send a
 //! request. An upload starts by asking what is there already, and then sends many
 //! files at once, each on a connection of its own. A download first lists what there
-//! is to fetch. So those can be opened while it waits for the answers to its questions.
-//! That is only worth it if the service is some way off, which the first connection shows.
+//! is to fetch. So the connections can be opened while it waits for the answers to its
+//! questions. That is only worth it if the service is some way off, which the first one shows.
 //!
 //! On a slow path, those answers would wait behind the certificates that the service
 //! sends to each new connection. So all connections are opened at once, which takes
