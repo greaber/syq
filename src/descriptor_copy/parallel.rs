@@ -363,16 +363,18 @@ impl Workers {
         // If the first one worked, there may have been too many at once.
         let mut wait = conn::CONNECT_RETRY;
         for _ in 1..conn::CONNECT_ATTEMPTS {
-            let again = matches!(login, Login::Failed) && *first.lock().await == Some(true);
-            // If the trial is over, it may not even have tried.
-            if !again || is_over() {
+            if !matches!(login, Login::Failed) || *first.lock().await == Some(false) {
                 break;
             }
-            conn::tighten_connect_limit();
             tokio::select! {
                 () = self.has_ended() => return Ok(Joining::Unneeded),
                 () = tokio::time::sleep(wait) => wait *= 2,
             }
+            // Then it may not even have tried.
+            if is_over() {
+                break;
+            }
+            conn::tighten_connect_limit();
             login = self.log_in(id).await?;
         }
         Ok(match login {
