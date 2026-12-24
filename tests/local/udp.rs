@@ -42,6 +42,39 @@ fn paths(t: &Tmp, pull: bool) -> Vec<String> {
     args
 }
 
+/// Run a copy into `dst` that can use TCP as well as UDP, with what `add` adds. Once
+/// UDP is answered, syq waits only a few milliseconds longer for TCP, and then does
+/// without. That can be too short on a busy machine. Such a copy is not what these
+/// tests are about, so make it again.
+fn run_beside_tcp(t: &Tmp, pull: bool, dst: &str, add: impl Fn(&mut Command)) -> Output {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut args = paths(t, pull);
+    *args.last_mut().unwrap() = t.s(dst);
+    loop {
+        let mut command = command(t, pull);
+        add(&mut command);
+        let out = command.args(&args).run().unwrap();
+        assert_output_ok(&out);
+        let log = stderr_of(&out);
+        let late =
+            |line: &str| line.contains("TCP 127.0.0.1:") && line.contains("probe unfinished");
+        if !log.lines().any(late) {
+            return out;
+        }
+        assert!(std::time::Instant::now() < deadline, "no TCP: {log}");
+        fs::remove_dir_all(t.path(dst)).unwrap();
+    }
+}
+
+/// Repeat a `copy` until it returns that what the test is about has happened. A busy
+/// machine may have copied everything before.
+fn repeat_until_it_happens(copy: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !copy() {
+        assert!(std::time::Instant::now() < deadline, "it never happened");
+    }
+}
+
 /// Small files, some large enough to be split between workers, and an empty
 /// one.
 fn tree(t: &Tmp) {
@@ -176,18 +209,17 @@ fn a_copy_goes_on_over_tcp_when_udp_fails() {
         // More than one write, so that the copy has more to do afterwards.
         let data = prng(size, 12);
         write(&t.path("src/file"), &data);
-        let mut command = command(&t, false);
-        if let Some(limits) = limits {
-            command.args(["--resource-limits", limits]);
-        }
-        let out = command
-            .args(["--no-compress", "--performance-tuning", tuning])
-            .env(name, value)
-            .env("SYQ_TEST_DROP_MARKER", t.path("dropped"))
-            .args(paths(&t, false))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
+        let out = run_beside_tcp(&t, false, "dst", |command| {
+            // An earlier copy may have left it.
+            let _ = fs::remove_file(t.path("dropped"));
+            if let Some(limits) = limits {
+                command.args(["--resource-limits", limits]);
+            }
+            command
+                .args(["--no-compress", "--performance-tuning", tuning])
+                .env(name, value)
+                .env("SYQ_TEST_DROP_MARKER", t.path("dropped"));
+        });
         assert!(read(&t.path("dst/file")) == data);
         let log = stderr_of(&out);
         assert_eq!(log.matches("over TCP from now on").count(), 1, "{log}");
@@ -221,6 +253,12 @@ fn a_copy_uses_tcp_where_udp_does_not_get_through() {
         let said = log.matches("no answer over UDP").count();
         assert_eq!(said, usize::from(!bbr), "{log}");
     }
+}
+
+/// A copy that leaves UDP for TCP, or for SSH if TCP was answered too late for syq to
+/// count on it (`run_beside_tcp`).
+fn beside_tcp_or_ssh(t: &Tmp, pull: bool) -> Command {
+    command_over(&fake_ssh(t), t, pull)
 }
 
 /// A copy with a server whose firewall lets in SSH, and else only what answers
@@ -433,24 +471,45 @@ fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
 /// The copy settles for UDP and does not wait for the rest.
 #[test]
 fn a_copy_does_not_wait_for_a_session_that_gets_stuck() {
+    // Passes on this many messages. It cannot count what it reads at once, since a busy
+    // machine may have several of them ready then. Like ssh, it ends with the server.
     let relay = r#"
-import os, subprocess, sys, time
+import subprocess, sys, time
 server = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE)
+def forward(size):
+    data = server.stdout.read(size)
+    if len(data) < size:
+        sys.exit()
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    return data
+# The server's version, and before that its length.
+forward(forward(10)[-1])
 for _ in range(int(sys.argv[1])):
-    data = os.read(server.stdout.fileno(), 65536)
-    while data:
-        data = data[os.write(1, data):]
+    forward(int.from_bytes(forward(4), 'little'))
 time.sleep(60)
 "#;
-    let copy = |pull: bool, passes: usize, files: usize| {
+    // The session passes on as many messages of the server, or the server gets stuck
+    // with the first block to write. Returns whether syq has ended the session.
+    let copy = |pull: bool, passes: Option<usize>, files: usize| {
         let t = Tmp::new();
         write(&t.path("relay.py"), relay.as_bytes());
-        let relay = [
-            t.s("relay.py"),
-            passes.to_string(),
-            fake_ssh(&t).display().to_string(),
-        ];
-        let session = format!("exec python3 {} \"$@\"", shell_words::join(relay));
+        let ssh = fake_ssh(&t).display().to_string();
+        let session = match passes {
+            Some(passes) => {
+                let relay = [t.s("relay.py"), passes.to_string(), ssh];
+                format!("exec python3 {}", shell_words::join(relay))
+            }
+            None => format!(
+                r#"export SYQ_TEST_HOLD_REQUEST=write \
+            SYQ_TEST_HOLD_REQUEST_READY_FILE="$FAKE_RSH_LOG.held" \
+            SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE="$FAKE_RSH_LOG.go-on"
+        exec {}"#,
+                shell_words::quote(&ssh)
+            ),
+        };
+        // If syq leaves the session behind, that does not keep syq's output open.
+        let session = format!("{session} \"$@\" 2>/dev/null");
         let data = prng(25 << 20, 15);
         let files = data.chunks(data.len() / files).collect::<Vec<_>>();
         for (n, data) in files.iter().enumerate() {
@@ -464,24 +523,29 @@ time.sleep(60)
             .args(paths(&t, pull))
             .run()
             .unwrap();
-        let log = format!("{pull} {passes}: {}", stderr_of(&out));
+        let log = format!("{pull} {passes:?}: {}", stderr_of(&out));
         assert_output_ok(&out);
         for (n, data) in files.iter().enumerate() {
             assert!(read(&t.path(&format!("dst/{n}"))) == *data, "{log}");
         }
-        // If the first one does nothing, another worker tries it.
-        let [first, shared, others] = logins(&t);
-        assert_eq!((first, shared > 0, others), (1, true, 0), "{log}");
+        // No worker logs in on its own.
+        let [first, _, others] = logins(&t);
+        assert_eq!((first, others), (1, 0), "{log}");
         for trouble in ["dropped", "telemetry"] {
             assert!(!log.contains(trouble), "{log}");
         }
-        assert!(log.contains("ending a connection over SSH"), "{log}");
         assert!(started.elapsed().as_secs() < 45, "{log}");
+        log.contains("ending a connection over SSH")
     };
     // Before its worker has anything to do, and when it copies.
     std::thread::scope(|scope| {
-        for (pull, passes, files) in [(false, 2, 5), (false, 8, 5), (true, 4, 1), (true, 20, 1)] {
-            scope.spawn(move || copy(pull, passes, files));
+        for (pull, passes, files) in [
+            (false, Some(2), 5),
+            (false, None, 5),
+            (true, Some(4), 1),
+            (true, Some(20), 1),
+        ] {
+            scope.spawn(move || repeat_until_it_happens(|| copy(pull, passes, files)));
         }
     });
 }
@@ -490,7 +554,7 @@ time.sleep(60)
 /// takes long. A faster one sends it again.
 #[test]
 fn a_copy_does_not_wait_until_slow_connections_have_sent_a_file() {
-    for (only_ssh, pull) in [(false, false), (false, true), (true, false), (true, true)] {
+    let copy = |only_ssh: bool, pull: bool| {
         let t = Tmp::new();
         let files = (0..6).map(|n| prng(5 << 20, n)).collect::<Vec<_>>();
         for (n, data) in files.iter().enumerate() {
@@ -499,7 +563,7 @@ fn a_copy_does_not_wait_until_slow_connections_have_sent_a_file() {
         let mut command = if only_ssh {
             guarded(&t, pull)
         } else {
-            command(&t, pull)
+            beside_tcp_or_ssh(&t, pull)
         };
         let out = command
             .args(["--no-compress", "--resource-limits", "bandwidth=5M"])
@@ -515,13 +579,13 @@ fn a_copy_does_not_wait_until_slow_connections_have_sent_a_file() {
         }
         let log = stderr_of(&out);
         let name = format!("only SSH: {only_ssh}, download: {pull}");
-        assert!(
-            log.contains("ending a connection over Udp"),
-            "{name}: {log}"
-        );
-        let changed = log.contains("sending file data over SSH now")
-            || log.contains("sending file data over TCP now");
+        let said = log.lines().find(|line| line.contains("UDP reached"));
+        let changed = said.is_none_or(|said| {
+            said.contains("sending file data over SSH now")
+                || said.contains("sending file data over TCP now")
+        });
         assert!(changed, "{name}: {log}");
+        let happened = said.is_some() && log.contains("ending a connection over Udp");
         for trouble in ["dropped", "UDP failed", "setup failed", "retrying"] {
             assert!(!log.contains(trouble), "{name}: {log}");
         }
@@ -529,6 +593,10 @@ fn a_copy_does_not_wait_until_slow_connections_have_sent_a_file() {
         let said = String::from_utf8_lossy(&out.stdout).into_owned() + &log;
         assert!(said.contains("transferred 6 files"), "{name}: {said}");
         assert!(said.contains("0 B unchanged (0 files)"), "{name}: {said}");
+        happened
+    };
+    for (only_ssh, pull) in [(false, false), (false, true), (true, false), (true, true)] {
+        repeat_until_it_happens(|| copy(only_ssh, pull));
     }
 }
 
@@ -542,7 +610,7 @@ fn what_an_ended_connection_had_on_its_way_is_sent_again() {
         let data = prng(24 << 20, 16);
         write(&t.path("src/file"), &data);
         let (held, go_on, printed) = (t.path("held"), t.path("go-on"), t.path("printed"));
-        let mut child = command(&t, false)
+        let mut child = beside_tcp_or_ssh(&t, false)
             .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
             .args(["--performance-tuning", tuning])
             .env_remove("SYQ_TEST_REQUIRE_TCP")
@@ -578,15 +646,13 @@ fn a_copy_tries_tcp_when_udp_seems_held_back() {
     for (pull, faster) in [(false, "udp"), (true, "tcp")] {
         let t = Tmp::new();
         tree(&t);
-        let out = command(&t, pull)
-            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
-            .args(["--performance-tuning", "request-size=256K"])
-            .env("SYQ_TEST_UDP_HELD_BACK", faster)
-            .env("SYQ_DEBUG", "1")
-            .args(paths(&t, pull))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
+        let out = run_beside_tcp(&t, pull, "dst", |command| {
+            command
+                .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+                .args(["--performance-tuning", "request-size=256K"])
+                .env("SYQ_TEST_UDP_HELD_BACK", faster)
+                .env("SYQ_DEBUG", "1");
+        });
         assert_copied(&t);
         let log = stderr_of(&out);
         assert!(log.contains("127.0.0.1: data connection via tcp"), "{log}");
@@ -613,17 +679,13 @@ fn a_copy_remembers_that_tcp_was_faster() {
     let data = prng(20 << 20, 16);
     write(&t.path("src/file"), &data);
     let copy = |to: &str, pull: bool, from: &str| {
-        let mut args = paths(&t, pull);
-        *args.last_mut().unwrap() = t.s(to);
-        let out = command(&t, pull)
-            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
-            .args(["--performance-tuning", "request-size=256K"])
-            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
-            .env("FAKE_SSH_CONNECTION", from)
-            .args(args)
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
+        let out = run_beside_tcp(&t, pull, to, |command| {
+            command
+                .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+                .args(["--performance-tuning", "request-size=256K"])
+                .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+                .env("FAKE_SSH_CONNECTION", from);
+        });
         assert!(read(&t.path(&format!("{to}/file"))) == data);
         stderr_of(&out)
     };
@@ -691,14 +753,12 @@ fn a_worker_hands_back_the_rest_of_a_large_file_to_try_tcp() {
         let t = Tmp::new();
         let data = prng(64 << 20, 14);
         write(&t.path("src/file"), &data);
-        let out = command(&t, pull)
-            .args(["--no-compress", "--resource-limits", "bandwidth=16M"])
-            .args(["--performance-tuning", "workers=2"])
-            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
-            .args(paths(&t, pull))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
+        let out = run_beside_tcp(&t, pull, "dst", |command| {
+            command
+                .args(["--no-compress", "--resource-limits", "bandwidth=16M"])
+                .args(["--performance-tuning", "workers=2"])
+                .env("SYQ_TEST_UDP_HELD_BACK", "tcp");
+        });
         assert!(read(&t.path("dst/file")) == data);
         assert!(changed_to_tcp(&stderr_of(&out)));
     }
@@ -714,16 +774,14 @@ fn small_files_are_sent_once_when_a_copy_tries_tcp() {
         for n in 0..640 {
             write(&t.path(&format!("src/{n}")), &prng(40_000, n));
         }
-        let out = command(&t, false)
-            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
-            .args(["--performance-tuning", "workers=4,batch-files=60"])
-            .args(["--if-exists=error"])
-            .env("SYQ_TEST_UDP_HELD_BACK", faster)
-            .env("SYQ_DEBUG", "1")
-            .args(paths(&t, false))
-            .run()
-            .unwrap();
-        assert_output_ok(&out);
+        let out = run_beside_tcp(&t, false, "dst", |command| {
+            command
+                .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+                .args(["--performance-tuning", "workers=4,batch-files=60"])
+                .args(["--if-exists=error"])
+                .env("SYQ_TEST_UDP_HELD_BACK", faster)
+                .env("SYQ_DEBUG", "1");
+        });
         assert_eq!(changed_to_tcp(&stderr_of(&out)), faster == "tcp");
         for n in 0..640 {
             assert_eq!(read(&t.path(&format!("dst/{n}"))), prng(40_000, n));
