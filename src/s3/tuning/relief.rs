@@ -19,7 +19,7 @@
 //! then, and more and more of them would be by such requests. So each is replaced in its own
 //! after a while. That is not done sooner, since a new connection also gets little of a path
 //! that is full.
-use super::{overdue, Budget, Permit};
+use super::{overdue, Budget, Permit, State};
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
@@ -31,6 +31,8 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
+
+mod growth;
 
 /// All of a smaller request is there soon once it is answered, and says little about how
 /// fast its connection is.
@@ -109,6 +111,9 @@ pub(super) struct Relief {
     measured: Option<(Instant, u64)>,
     speed: f64,
     most: f64,
+    /// When the limit was last doubled for how much each connection moved, and how much that
+    /// was ([`growth`]).
+    grew: Option<(Instant, f64)>,
 }
 impl Default for Relief {
     fn default() -> Self {
@@ -132,6 +137,7 @@ impl Default for Relief {
             measured: None,
             speed: 0.0,
             most: 0.0,
+            grew: None,
         }
     }
 }
@@ -472,6 +478,7 @@ impl Relief {
         self.waits.clear();
         self.fast = None;
         (self.measured, self.speed, self.most) = (None, 0.0, 0.0);
+        self.grew = None;
     }
     /// The downloads in flight that each take a while: when they were sent, and their size.
     pub fn long(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
@@ -667,6 +674,7 @@ impl Budget {
                 relief.idle = relief.idle.saturating_sub(1);
             }
         }
+        self.grow_early(&mut guard, now, round.as_secs_f64(), left);
         drop(guard);
         spare.into_iter().for_each(Permit::unused);
         Some(round.clamp(overdue::OFTEN, overdue::SELDOM))

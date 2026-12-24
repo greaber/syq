@@ -1,5 +1,5 @@
 use super::*;
-use crate::s3::tuning::ControlSamples;
+use crate::s3::tuning::{ControlSamples, Policy};
 use futures_util::FutureExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -26,8 +26,11 @@ struct Request {
     helped: Option<Instant>,
 }
 impl Copy {
+    /// One whose limit stays.
     fn new(limit: usize, left: u64) -> Self {
-        Self::with(Budget::new(None, None), limit, left)
+        let copy = Self::with(Budget::new(None, None), limit, left);
+        copy.policy(|policy| policy.tried = true);
+        copy
     }
     fn with(budget: Budget, limit: usize, left: u64) -> Self {
         let budget = Arc::new(budget);
@@ -71,6 +74,10 @@ impl Copy {
     }
     fn active(&self) -> usize {
         self.budget.state.lock().unwrap().active
+    }
+    fn policy(&self, change: impl FnOnce(&mut Policy)) {
+        let mut state = self.budget.state.lock().unwrap();
+        change(&mut state.control.as_mut().unwrap().policy);
     }
 }
 impl Request {
@@ -626,6 +633,94 @@ async fn what_is_followed() {
         let flight = permit.flight(8 * MIB, 8 * MIB, false, false);
         assert_eq!(flight.is_some(), fixed.is_none() && !limited);
     }
+}
+
+/// Ask for `size` bytes with each free slot. Each moves what `speed` gives for its place.
+async fn fill(copy: &mut Copy, size: u64, speed: impl Fn(usize) -> u64) {
+    while copy.active() < copy.budget.limit() {
+        copy.ask(size, speed(copy.requests.len())).await;
+    }
+}
+/// A copy whose limit can grow, with much left.
+fn growing(limit: usize) -> Copy {
+    Copy::with(Budget::new(None, None), limit, 100_000 * MIB)
+}
+
+/// The first requests take 6 seconds here. It need not take that long to find that out.
+#[tokio::test(start_paused = true)]
+async fn twice_as_many_if_each_connection_is_limited_by_itself() {
+    let mut copy = growing(16);
+    fill(&mut copy, 64 * MIB, |_| 10 * MIB).await;
+    copy.run(0.25).await;
+    assert_eq!(copy.budget.limit(), 32);
+    // That holds, but it only shows once the new ones move something.
+    fill(&mut copy, 64 * MIB, |_| 10 * MIB).await;
+    copy.run(0.1).await;
+    assert_eq!(copy.budget.limit(), 32);
+    copy.run(0.15).await;
+    assert_eq!(copy.budget.limit(), 64);
+    // Now they share a path that is full.
+    fill(&mut copy, 64 * MIB, |_| 5 * MIB).await;
+    let all = copy.requests.iter_mut();
+    all.for_each(|request| request.speed = 5 * MIB);
+    copy.run(2.0).await;
+    assert_eq!(copy.budget.limit(), 64);
+}
+
+/// Connections that share a full path differ, and new ones may all be about to be faster.
+#[tokio::test(start_paused = true)]
+async fn the_limit_stays_as_long_as_that_is_not_sure() {
+    for case in [
+        "differ",
+        "rise",
+        "few",
+        "free slots",
+        "nearly done",
+        "undone",
+        "refused",
+    ] {
+        let limit = if case == "few" { 7 } else { 16 };
+        let mut copy = growing(limit);
+        let (mut size, mut seconds) = (64 * MIB, 3.0);
+        match case {
+            "undone" => copy.policy(|policy| policy.tried = true),
+            "refused" => copy.policy(Policy::refused),
+            "nearly done" => {
+                (size, seconds) = (2 * MIB, 0.23);
+                copy.left.store(40 * MIB, Relaxed);
+            }
+            "rise" => seconds = 0.3,
+            _ => {}
+        }
+        let speed = |place| match case {
+            "differ" => (2 + place as u64 % 8) * MIB,
+            "rise" => 100 << 10,
+            _ => 10 * MIB,
+        };
+        fill(&mut copy, size, speed).await;
+        if case == "free slots" {
+            copy.requests.truncate(12);
+        }
+        for _ in 0..(seconds / 0.02) as usize {
+            copy.run(0.02).await;
+            if case == "rise" {
+                let all = copy.requests.iter_mut();
+                all.for_each(|request| request.speed = request.speed * 4 / 3);
+            }
+        }
+        assert_eq!(copy.budget.limit(), limit, "{case}");
+    }
+}
+
+/// A copy that starts with many requests grows by small steps, since doubling so many could
+/// be too much for a path. This one has room for them.
+#[tokio::test(start_paused = true)]
+async fn many_requests_can_double_too() {
+    let mut copy = growing(16);
+    copy.budget.configure(100, 256, true);
+    fill(&mut copy, 64 * MIB, |_| 10 * MIB).await;
+    copy.run(0.25).await;
+    assert_eq!(copy.budget.limit(), 200);
 }
 
 /// Copy 256 parts of 8 MiB over a path of 1 GiB/s, 20 ms away, with 64 slots. One in eight

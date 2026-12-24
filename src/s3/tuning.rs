@@ -598,6 +598,8 @@ impl Point {
 pub(super) struct Policy {
     /// Growth is gradual, either by plan or after backoff.
     settled: bool,
+    /// Not only by plan: a change has been undone, or the service throttled.
+    tried: bool,
     /// If later pages lift the ceiling, double only up to the old one.
     double_to: Option<usize>,
     /// The service asked for fewer requests during this batch.
@@ -637,7 +639,7 @@ impl Policy {
                     // Little's law: the requests that carry the new rate at
                     // the old rate per request.
                     let needed = (before.in_flight * here.rate / before.rate).round() as usize;
-                    self.settled = true;
+                    (self.settled, self.tried) = (true, true);
                     self.down = true;
                     return self.change(here, needed.clamp(before.limit, limit - 1));
                 }
@@ -683,6 +685,7 @@ impl Policy {
     pub fn refused(&mut self) {
         *self = Self {
             settled: true,
+            tried: true,
             throttled: true,
             ..Self::default()
         };
@@ -873,6 +876,31 @@ impl State {
             control.window.start = None;
         }
         self.limit = after;
+    }
+    /// The limit after doubling it, unless something speaks against that. Each request moves so
+    /// much in a second.
+    fn doubled(&mut self, each: f64) -> usize {
+        let limit = self.limit;
+        let full = self.active >= limit - limit / 8 && self.pressure.is_none();
+        let Some(control) = self.control.as_mut().filter(|_| full) else {
+            return limit;
+        };
+        let policy = &mut control.policy;
+        let most = control.max.min(policy.double_to.unwrap_or(usize::MAX));
+        let after = (2 * limit).min(most);
+        if after <= limit || policy.tried || control.opening.is_some() {
+            return limit;
+        }
+        let in_flight = self.active as f64;
+        let rate = in_flight * each;
+        policy.change(
+            Point {
+                limit,
+                in_flight,
+                rate,
+            },
+            after,
+        )
     }
     /// Account for the time of a request sent at `started` that is given up.
     /// Its bytes count once they are there.
