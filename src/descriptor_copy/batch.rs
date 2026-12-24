@@ -14,7 +14,7 @@ const _: () = assert!(ITEMS * BYTES <= crate::proto::MAX_READ_BYTES as usize);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Item {
-    path: Vec<u8>,
+    pub(super) path: Vec<u8>,
     pub(super) admission: Option<u64>,
     root: Option<Vec<u8>>,
     follow: bool,
