@@ -558,6 +558,9 @@ fn file_name<S: serde::Serializer>(path: &str, serializer: S) -> Result<S::Ok, S
 pub(super) struct DestinationListing {
     prefixes: Vec<String>,
     keys: HashMap<String, u64>,
+    /// Whether pruning goes by it. What was listed only to save requests is
+    /// listed again for that, after the copy.
+    prunes: bool,
 }
 impl DestinationListing {
     fn covers(&self, key: &str) -> bool {
