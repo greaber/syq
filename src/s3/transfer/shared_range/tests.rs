@@ -39,6 +39,9 @@ impl Random {
     }
 }
 
+/// The ranges that were asked for.
+type Asked = Arc<Mutex<Vec<Range<u64>>>>;
+
 /// A service that is 20 ms away. Each connection moves 40 MiB in a second, but some move
 /// hardly anything.
 #[derive(Clone, Debug)]
@@ -46,8 +49,7 @@ struct Store {
     data: Bytes,
     random: Random,
     fault: &'static str,
-    /// The ranges that were asked for.
-    asked: Arc<Mutex<Vec<Range<u64>>>>,
+    asked: Asked,
 }
 struct Body {
     data: Bytes,
@@ -135,7 +137,7 @@ impl HttpConnector for Store {
 }
 
 /// A copy of the object, and what it holds and what is asked for.
-fn copy(seed: u64, fault: &'static str) -> (Engine, Object, Bytes, Arc<Mutex<Vec<Range<u64>>>>) {
+fn copy(seed: u64, fault: &'static str) -> (Engine, Object, Bytes, Asked) {
     let store = Store {
         data: data(),
         random: Random(Arc::new(Mutex::new(seed))),

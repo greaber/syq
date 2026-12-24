@@ -89,14 +89,14 @@ impl Request {
         } else {
             bytes
         };
-        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-        let (left, given) = self.flight.reads(&mut cx);
+        let cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        let (left, given) = self.flight.reads(&cx);
         self.given.extend(given);
         let bytes = bytes.min(left);
         if bytes > 0 {
             self.bytes += bytes;
             assert_eq!(self.flight.arrived(bytes as usize) as u64, bytes);
-            let (_, given) = self.flight.reads(&mut cx);
+            let (_, given) = self.flight.reads(&cx);
             self.given.extend(given);
         }
     }
@@ -288,15 +288,15 @@ async fn time_spent_on_the_disk_does_not_count() {
         copy.with_idle(15).await;
         copy.ask(3 * MIB, 0).await;
         let flight = &copy.requests[0].flight;
-        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        let cx = Context::from_waker(futures_util::task::noop_waker_ref());
         let mut given = false;
         // It moves a tenth of what the others did. One of both takes most of the time.
         for _ in 0..6 {
             if !disk {
-                given |= flight.reads(&mut cx).1.is_some();
+                given |= flight.reads(&cx).1.is_some();
             }
             tokio::time::sleep(Duration::from_millis(90)).await;
-            given |= flight.reads(&mut cx).1.is_some();
+            given |= flight.reads(&cx).1.is_some();
             tokio::time::sleep(Duration::from_millis(10)).await;
             flight.arrived((40 * MIB / 100) as usize);
         }
@@ -380,12 +380,12 @@ async fn what_was_given_away_meanwhile_does_not_count() {
     let mut copy = Copy::new(16, 8 * MIB);
     copy.ask(8 * MIB, 0).await;
     let flight = &copy.requests[0].flight;
-    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-    assert_eq!(flight.reads(&mut cx).0, 8 * MIB);
+    let cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    assert_eq!(flight.reads(&cx).0, 8 * MIB);
     flight.gives_away(1000);
     assert_eq!(flight.arrived(5000), 1000);
     assert_eq!(flight.arrived(5000), 0);
-    let (left, piece) = flight.reads(&mut cx);
+    let (left, piece) = flight.reads(&cx);
     assert_eq!((left, piece.unwrap().range), (0, 1000..8 * MIB));
     assert_eq!(flight.brought(), 1000);
 }
@@ -449,7 +449,8 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                     }
                 };
                 // As good as random, but the same each time.
-                let starved = ((self.asked.fetch_add(1, Relaxed) * 2_654_435_761) >> 7) % 8 == 0;
+                let nth = self.asked.fetch_add(1, Relaxed);
+                let starved = ((nth * 2_654_435_761) >> 7).is_multiple_of(8);
                 tokio::time::sleep(ANSWER).await;
                 self.sharing.fetch_add(usize::from(!starved), Relaxed);
                 let (mut bytes, mut left, mut others) = (0, size, Vec::new());
@@ -465,9 +466,9 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                     (bytes, left) = (bytes + moved, left - moved);
                     let Some(flight) = &flight else { continue };
                     flight.arrived(moved as usize);
-                    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+                    let cx = Context::from_waker(futures_util::task::noop_waker_ref());
                     let given;
-                    (left, given) = flight.reads(&mut cx);
+                    (left, given) = flight.reads(&cx);
                     others.extend(given.map(|piece| tokio::spawn(self.clone().bring(Err(piece)))));
                 }
                 self.sharing.fetch_sub(usize::from(!starved), Relaxed);
