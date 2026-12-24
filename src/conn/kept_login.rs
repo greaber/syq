@@ -49,18 +49,14 @@ const ANSWER: Duration = Duration::from_secs(20);
 
 /// [`ANSWER`], or less in a test in which none comes.
 pub(super) fn answer_time() -> Duration {
-    unanswered().unwrap_or(ANSWER)
-}
-
-/// The same for the session of a `SshConnection::Trial`.
-pub(super) fn trial_answer_time() -> Duration {
-    unanswered().unwrap_or(super::udp_or_tcp::OPENING)
-}
-
-fn unanswered() -> Option<Duration> {
-    let seconds = std::env::var("SYQ_TEST_ANSWER_SECONDS").ok();
-    let seconds = seconds.filter(|_| cfg!(debug_assertions))?;
-    seconds.parse().ok().map(Duration::from_secs)
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("SYQ_TEST_ANSWER_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    ANSWER
 }
 
 /// How long ending a login may take. It usually takes a few milliseconds, and
@@ -600,10 +596,9 @@ fn can_outlast_command(rsh: &[String], config: &str, variables: &[(String, Strin
         })
 }
 
-/// Reads what ssh prints. On another command's login, and for a session that the
-/// copy can do without, reading times out unless the first of it comes `by` then.
-/// To end that ssh would not end the output: OpenSSH gives the session's pipes to
-/// the process that has the login.
+/// Reads what ssh prints. On another command's login, reading times out unless
+/// the first of it comes `by` then. To end that ssh would not end the output:
+/// OpenSSH gives the session's pipes to the process that has the login.
 pub(super) struct Answer {
     pub(super) output: std::process::ChildStdout,
     /// Until something came.

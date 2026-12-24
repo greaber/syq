@@ -1445,6 +1445,7 @@ impl RemoteConn {
         // reap the process and allow the kernel to reuse its PID.
         self.approved_login.take();
         self.worker_setup.take();
+        self.udp.iter().for_each(|udp| udp.can_end(false));
         let detail = format!("{e:#}");
         let preamble = ConnectFailure::of(&e) == Some(ConnectFailure::Preamble);
         // Only `kept_login::Answer` has a time limit. This ssh would wait on.
@@ -2423,6 +2424,7 @@ impl Drop for RemoteConn {
         // Stop the setup watch before the child is reaped below, so that
         // its PID cannot be reused while registered.
         self.worker_setup.take();
+        self.udp.iter().for_each(|udp| udp.can_end(false));
         if !self.dead {
             let _ = self.w.write_msg(&Request::Shutdown);
         }
@@ -2553,6 +2555,8 @@ pub(crate) struct WorkerSetups {
     ended: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// The copy has returned, whether or not `ended` says so.
     closed: std::sync::atomic::AtomicBool,
+    /// What is left to do then, once nothing is under way.
+    at_end: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// The copy's round trip to its remote endpoint, once measured.
     round_trip: std::sync::OnceLock<std::time::Duration>,
     #[cfg(test)]
@@ -2569,9 +2573,19 @@ struct SetupState {
     /// Unreaped login processes and whether each leads its own process group;
     /// None for one that is about to start.
     logins: std::collections::HashMap<u64, Option<(libc::pid_t, bool)>>,
+    /// Which of them are only sessions on a login that is there. The server does
+    /// not mind when those end, so the copy does not wait for them.
+    sessions: std::collections::HashSet<u64>,
 }
 
 impl SetupState {
+    fn end_sessions(&self) {
+        let started = |id| self.logins.get(id).copied().flatten();
+        for (pid, group) in self.sessions.iter().filter_map(started) {
+            end_login(pid, group);
+        }
+    }
+
     fn end_logins(&self) {
         for &(pid, group) in self.logins.values().flatten() {
             end_login(pid, group);
@@ -2627,7 +2641,10 @@ impl WorkerSetups {
     /// The copy has ended, so the setups under way cannot be used: wake
     /// their waits, and end the logins that do not finish soon.
     pub(crate) fn cancel(self: &std::sync::Arc<Self>) {
-        self.end_slow_logins(&mut self.state.lock().unwrap());
+        let mut state = self.state.lock().unwrap();
+        state.end_sessions();
+        self.end_slow_logins(&mut state);
+        drop(state);
         self.wake.notify_all();
         // Taking the lock orders this wakeup after any waiter's check.
         drop(CONNECTS.lock().unwrap());
@@ -2676,6 +2693,13 @@ impl WorkerSetups {
         let under_way =
             |state: &mut SetupState| state.ending || state.logins.values().any(Option::is_none);
         drop(self.wake.wait_while(state, under_way).unwrap());
+        let at_end = std::mem::take(&mut *self.at_end.lock().unwrap());
+        at_end.into_iter().for_each(|end| end());
+    }
+
+    /// Do this once the copy has returned.
+    fn at_end(&self, end: impl FnOnce() + Send + 'static) {
+        self.at_end.lock().unwrap().push(Box::new(end));
     }
 
     /// Whether the copy has ended, as it says now.
@@ -2743,6 +2767,15 @@ impl SetupWatch {
         self.setups.wake.notify_all();
     }
 
+    /// The same for a session on a login that is there, which ends with the copy.
+    fn started_session(&self, pid: u32) {
+        self.setups.state.lock().unwrap().sessions.insert(self.id);
+        self.started(pid, false);
+        if self.setups.cancelled() {
+            self.setups.state.lock().unwrap().end_sessions();
+        }
+    }
+
     /// The connection is ready: from now on the copy keeps it, unless the
     /// copy ended first.
     fn finish(self) -> Result<()> {
@@ -2757,7 +2790,10 @@ impl SetupWatch {
 
 impl Drop for SetupWatch {
     fn drop(&mut self) {
-        self.setups.state.lock().unwrap().logins.remove(&self.id);
+        let mut state = self.setups.state.lock().unwrap();
+        state.logins.remove(&self.id);
+        state.sessions.remove(&self.id);
+        drop(state);
         self.setups.wake.notify_all();
     }
 }
@@ -4161,7 +4197,11 @@ impl RemoteSpec {
             *send_budget = pacing.as_ref().and_then(|p| p.source_budget.clone());
         }
         if let Some(setup) = &worker_setup {
-            setup.started(child.id(), independent_approved);
+            if ssh_connection == SshConnection::Trial {
+                setup.started_session(child.id());
+            } else {
+                setup.started(child.id(), independent_approved);
+            }
         }
         let output = child.stdout.take().unwrap();
         let input = child.stdin.take().unwrap();
@@ -4187,8 +4227,6 @@ impl RemoteSpec {
             }
         }
         let carried = std::sync::Arc::new(AtomicU64::new(0));
-        let trial = (ssh_connection == SshConnection::Trial)
-            .then(|| std::time::Instant::now() + kept_login::trial_answer_time());
         let transport = Transport {
             carried: carried.clone(),
             child: Some(child),
@@ -4206,7 +4244,7 @@ impl RemoteSpec {
                 counted(
                     kept_login::Answer {
                         output,
-                        by: answer_by.or(trial),
+                        by: answer_by,
                     },
                     &carried,
                 ),
@@ -4518,7 +4556,6 @@ impl RemoteSpec {
                             udp.ssh = ssh
                                 .filter(|ssh| ssh.direct)
                                 .map(|ssh| (ssh.hostname, ssh.port));
-                            udp.can_try_ssh = spec.can_share_login();
                             udp
                         });
                         (Ok(candidates), udp)

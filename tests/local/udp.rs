@@ -366,9 +366,29 @@ fn a_copy_tries_ssh_when_udp_seems_held_back() {
     }
 }
 
+/// The fake ssh, which does `session` instead of opening another one on the login.
+fn ssh_whose_other_session_is(t: &Tmp, session: &str) -> PathBuf {
+    let ssh = t.path("one-session/ssh");
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+    *ProxyCommand=false*)
+        echo "$*" >> "$FAKE_RSH_LOG"
+        echo unasked >&2
+        echo $$ > "$FAKE_RSH_LOG.session"
+        {session} ;;
+esac
+exec '{}' "$@"
+"#,
+        fake_ssh(t).display()
+    );
+    executable(&ssh, script.as_bytes());
+    ssh
+}
+
 /// If the server refuses the session, ssh would have to log in again to find out,
-/// for which it may need the user. If it does not get to it, even a copy with only
-/// one worker goes on soon.
+/// for which it may need the user. If the server never gets to it, not even a copy
+/// with only one worker waits for that.
 #[test]
 fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
     for (session, tuning) in [
@@ -378,23 +398,11 @@ fn a_copy_stays_with_udp_where_its_login_takes_no_other_session() {
     ] {
         let t = Tmp::new();
         tree(&t);
-        let ssh = t.path("one-session/ssh");
-        let script = format!(
-            r#"#!/bin/sh
-case "$*" in
-    *ProxyCommand=false*) echo "$*" >> "$FAKE_RSH_LOG"; echo unasked >&2; {session} ;;
-esac
-exec '{}' "$@"
-"#,
-            fake_ssh(&t).display()
-        );
-        executable(&ssh, script.as_bytes());
         let started = std::time::Instant::now();
-        let out = guarded_over(&ssh, &t, false)
+        let out = guarded_over(&ssh_whose_other_session_is(&t, session), &t, false)
             .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
             .args(["--performance-tuning", tuning])
             .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
-            .env("SYQ_TEST_ANSWER_SECONDS", "1")
             .args(paths(&t, false))
             .run()
             .unwrap();
@@ -407,6 +415,152 @@ exec '{}' "$@"
         );
         assert_eq!(logins(&t), [1, 1, 0], "{log}");
         assert!(started.elapsed().as_secs() < 40, "{log}");
+        // The session has ended as well.
+        let pid = fs::read_to_string(t.path("rsh.log.session")).unwrap();
+        let pid = pid.trim().parse::<libc::pid_t>().unwrap();
+        let is_there = || unsafe { libc::kill(pid, 0) } == 0;
+        while is_there() && started.elapsed().as_secs() < 45 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!is_there(), "{session}");
+    }
+}
+
+/// SSH gets nothing more through after a while, as where UDP takes all of a line.
+/// The copy settles for UDP and does not wait for the rest.
+#[test]
+fn a_copy_does_not_wait_for_a_session_that_gets_stuck() {
+    let relay = r#"
+import os, subprocess, sys, time
+server = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE)
+for _ in range(int(sys.argv[1])):
+    data = os.read(server.stdout.fileno(), 65536)
+    while data:
+        data = data[os.write(1, data):]
+time.sleep(60)
+"#;
+    let copy = |pull: bool, passes: usize, files: usize| {
+        let t = Tmp::new();
+        write(&t.path("relay.py"), relay.as_bytes());
+        let relay = [
+            t.s("relay.py"),
+            passes.to_string(),
+            fake_ssh(&t).display().to_string(),
+        ];
+        let session = format!("exec python3 {} \"$@\"", shell_words::join(relay));
+        let data = prng(25 << 20, 15);
+        let files = data.chunks(data.len() / files).collect::<Vec<_>>();
+        for (n, data) in files.iter().enumerate() {
+            write(&t.path(&format!("src/{n}")), data);
+        }
+        let started = std::time::Instant::now();
+        let out = guarded_over(&ssh_whose_other_session_is(&t, &session), &t, pull)
+            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+            .env("SYQ_TEST_UDP_HELD_BACK", "udp")
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        let log = format!("{pull} {passes}: {}", stderr_of(&out));
+        assert_output_ok(&out);
+        for (n, data) in files.iter().enumerate() {
+            assert!(read(&t.path(&format!("dst/{n}"))) == *data, "{log}");
+        }
+        let [first, _, others] = logins(&t);
+        assert_eq!((first, others), (1, 0), "{log}");
+        assert!(!log.contains("dropped"), "{log}");
+        assert!(started.elapsed().as_secs() < 45, "{log}");
+    };
+    // Before its worker has anything to do, before that knows what there is of a
+    // file already, and when it copies.
+    std::thread::scope(|scope| {
+        for (pull, passes, files) in [(false, 2, 5), (false, 4, 5), (true, 4, 1), (true, 20, 1)] {
+            scope.spawn(move || copy(pull, passes, files));
+        }
+    });
+}
+
+/// A file of this size goes in one piece, for which a connection that is held back
+/// takes long. A faster one sends it again.
+#[test]
+fn a_copy_does_not_wait_until_slow_connections_have_sent_a_file() {
+    for (only_ssh, pull) in [(false, false), (false, true), (true, false), (true, true)] {
+        let t = Tmp::new();
+        let files = (0..6).map(|n| prng(5 << 20, n)).collect::<Vec<_>>();
+        for (n, data) in files.iter().enumerate() {
+            write(&t.path(&format!("src/{n}")), data);
+        }
+        let mut command = if only_ssh {
+            guarded(&t, pull)
+        } else {
+            command(&t, pull)
+        };
+        let out = command
+            .args(["--no-compress", "--resource-limits", "bandwidth=5M"])
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+            .env("SYQ_DEBUG", "1")
+            .args(paths(&t, pull))
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        for (n, data) in files.iter().enumerate() {
+            assert!(read(&t.path(&format!("dst/{n}"))) == *data);
+        }
+        let log = stderr_of(&out);
+        let name = format!("only SSH: {only_ssh}, download: {pull}");
+        assert!(
+            log.contains("ending a connection over Udp"),
+            "{name}: {log}"
+        );
+        let changed = log.contains("sending file data over SSH now")
+            || log.contains("sending file data over TCP now");
+        assert!(changed, "{name}: {log}");
+        for trouble in ["dropped", "UDP failed", "setup failed", "retrying"] {
+            assert!(!log.contains(trouble), "{name}: {log}");
+        }
+        // None counts twice, or as one that was there before.
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &log;
+        assert!(said.contains("transferred 6 files"), "{name}: {said}");
+        assert!(said.contains("0 B unchanged (0 files)"), "{name}: {said}");
+    }
+}
+
+/// The receiver writes nothing more of what came over a connection that was ended.
+/// So all of that is sent again, also what was only on its way.
+#[test]
+fn what_an_ended_connection_had_on_its_way_is_sent_again() {
+    // With the first, nothing is acknowledged before the end of a range.
+    for tuning in ["workers=2,request-size=256K,split-min-size=4M", "workers=2"] {
+        let t = Tmp::new();
+        let data = prng(24 << 20, 16);
+        write(&t.path("src/file"), &data);
+        let (held, go_on, printed) = (t.path("held"), t.path("go-on"), t.path("printed"));
+        let mut child = command(&t, false)
+            .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+            .args(["--performance-tuning", tuning])
+            .env_remove("SYQ_TEST_REQUIRE_TCP")
+            .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+            .env("SYQ_DEBUG", "1")
+            .env("SYQ_TEST_HOLD_REQUEST", "write")
+            .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+            .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+            .args(paths(&t, false))
+            .stdout(Stdio::piped())
+            .stderr(File::create(&printed).unwrap())
+            .start()
+            .unwrap();
+        wait_for_confinement_marker(&mut child, &held, "a write");
+        let said = || fs::read_to_string(&printed).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !said().contains("ending a connection over Udp") {
+            assert!(std::time::Instant::now() < deadline, "{}", said());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        release_confinement_barrier(&go_on);
+        let out = wait_for_child_output(child, std::time::Duration::from_secs(60));
+        assert!(out.status.success(), "{}", said());
+        assert!(read(&t.path("dst/file")) == data, "{tuning}: {}", said());
+        assert!(!said().contains("dropped"), "{tuning}: {}", said());
     }
 }
 
@@ -490,6 +644,28 @@ fn small_files_are_sent_once_when_a_copy_tries_tcp() {
             assert_eq!(read(&t.path(&format!("dst/{n}"))), prng(40_000, n));
         }
     }
+}
+
+/// Their connections are not ended, however long that takes.
+#[test]
+fn slow_batches_of_small_files_are_sent_once() {
+    let t = Tmp::new();
+    for n in 0..240 {
+        write(&t.path(&format!("src/{n}")), &prng(40_000, n));
+    }
+    let out = command(&t, false)
+        .args(["--no-compress", "--resource-limits", "bandwidth=2M"])
+        .args(["--performance-tuning", "workers=4,batch-files=60"])
+        .args(["--if-exists=error"])
+        .env_remove("SYQ_TEST_REQUIRE_TCP")
+        .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+        .env("SYQ_DEBUG", "1")
+        .args(paths(&t, false))
+        .run()
+        .unwrap();
+    assert_output_ok(&out);
+    assert_same_tree(&t.path("src"), &t.path("dst"));
+    assert!(!stderr_of(&out).contains("ending a connection"));
 }
 
 /// A stream cannot go on over another connection.

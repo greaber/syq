@@ -431,6 +431,19 @@ impl Worker {
         self.replaceable().any(|conn| conn.is_outdated())
     }
 
+    /// Whether one of them was ended for that.
+    pub(super) fn was_ended(&self) -> bool {
+        self.replaceable().any(|conn| conn.was_ended())
+    }
+
+    /// Whether they can be ended from now on, since the worker can send all that it
+    /// has under way again. If that may include a file that must not exist yet, it
+    /// cannot, for that may be there already, and only the answer lost.
+    pub(super) fn can_end(&self, can: bool) {
+        let can = can && self.publications.is_empty();
+        self.replaceable().for_each(|conn| conn.can_end(can));
+    }
+
     pub(super) fn collect_transport_stats(&mut self) -> Vec<TcpPairStats> {
         let mut stats = Vec::new();
         if let Some(value) = self.src.transport_stats() {
@@ -493,7 +506,7 @@ impl Worker {
                 if item.is_none() && self.replaceable().any(|conn| conn.needs_work()) {
                     item = self.sched.take_part();
                     if item.is_none() {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        self.pause();
                         continue;
                     }
                 }
@@ -518,11 +531,26 @@ impl Worker {
             let Some(item) = self.take_own_login_before(item)? else {
                 return Ok(());
             };
+            if self.replaceable().any(|conn| conn.leaves_work()) {
+                self.sched.return_unstarted(item);
+                self.pause();
+                continue;
+            }
             self.work_on(item)?;
         }
     }
 
+    /// Look for work again in a moment. Like a worker that waits for work, this one
+    /// holds nothing meanwhile that the scan needs to go on.
+    pub(super) fn pause(&mut self) {
+        self.src.release_read_buffer();
+        self.job_access = None;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
     fn work_on(&mut self, item: Item) -> Result<()> {
+        // This may be a kind of work that says otherwise.
+        self.can_end(false);
         // Publishing alone carries next to nothing.
         let works = !matches!(item, Item::Finish { .. });
         self.replaceable().for_each(|conn| conn.works(works));
@@ -2314,6 +2342,7 @@ impl Worker {
         let opts = self.opts.clone();
         let mut upload_piece = None;
 
+        self.can_end(matches!(job.target_condition, TargetCondition::Any));
         let planned: Result<Plan> = (|| {
             if self.opts.protects_existing_contents() && job.dst_entry.is_some() {
                 anyhow::ensure!(
@@ -2649,6 +2678,7 @@ impl Worker {
             }
             Ok(Plan::Send(full()))
         })();
+        self.can_end(false);
 
         let plan = match planned {
             Ok(plan) => plan,
@@ -3697,6 +3727,25 @@ impl Worker {
     }
 
     pub(super) fn transfer_range(&mut self, h: &RangeHandle, credited: &mut u64) -> Result<()> {
+        self.can_end(true);
+        let mut acknowledged = false;
+        let result = self.transfer_range_somehow(h, credited, &mut acknowledged);
+        self.can_end(false);
+        if result.is_err() && self.was_ended() && !acknowledged {
+            // Some of what it has counted may not have reached the receiver.
+            let idx = h.lock().unwrap().idx;
+            self.undo_progress(idx, std::mem::take(credited));
+        }
+        result
+    }
+
+    /// This says whether the receiver has `acknowledged` what it counts.
+    fn transfer_range_somehow(
+        &mut self,
+        h: &RangeHandle,
+        credited: &mut u64,
+        acknowledged: &mut bool,
+    ) -> Result<()> {
         let bytes = {
             let range = h.lock().unwrap();
             range.end - range.pos
@@ -3759,6 +3808,7 @@ impl Worker {
         } else {
             1
         };
+        *acknowledged = true;
         let result =
             self.transfer_range_pipeline(&job, h, credited, block, read_window, write_window);
         #[cfg(debug_assertions)]
@@ -4483,6 +4533,10 @@ impl Worker {
     }
 
     pub(super) fn retry_credited_range(&self, handle: &RangeHandle, start: u64, credited: u64) {
+        if self.was_ended() {
+            // The receiver has written what it acknowledged, and keeps it.
+            return self.sched.retry_range(handle, start + credited);
+        }
         // Remove uncertain credit before making work visible to another worker.
         let idx = handle.lock().unwrap().idx;
         self.undo_progress(idx, credited);

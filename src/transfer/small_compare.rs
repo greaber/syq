@@ -1201,7 +1201,12 @@ impl Worker {
             .iter()
             .map(|stream| self.stream_state(stream, &jobs[stream.file]))
             .collect();
+        // Sent again, a new file replaces what may be there of it, whatever that is.
+        self.can_end(jobs.iter().all(|job| {
+            job.dst_entry.is_none() && matches!(job.target_condition, TargetCondition::Any)
+        }));
         let result = self.stream_each(batch, jobs, &mut streams, &mut states, outcomes, take_back);
+        self.can_end(false);
         // A patch that did not reach its end, as when its connection failed,
         // is compared again: its pieces no longer count.
         for (stream, state) in streams.iter().zip(&mut states) {

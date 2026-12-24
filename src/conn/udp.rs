@@ -15,7 +15,7 @@
 use super::udp_or_tcp::{this_worker, Comparison, Connection, Kind, Outcome, Times};
 use super::*;
 use std::net::UdpSocket;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use syq_proto::udp;
 
@@ -44,8 +44,6 @@ pub(super) struct UdpListener {
     /// The host that SSH connects to and its port, if this machine connects to
     /// it itself.
     pub(super) ssh: Option<(String, u16)>,
-    /// Whether the copy's login can take one more session (`SshConnection::Trial`).
-    pub(super) can_try_ssh: bool,
     /// A round trip over the control connection. One over the network alone
     /// takes no longer.
     round_trip: Duration,
@@ -155,10 +153,22 @@ pub(crate) struct UdpRoute {
     choice: Mutex<Choice>,
     /// Whether the other way is faster, or UDP fails.
     comparison: Comparison,
+    /// How to try SSH where TCP does not get through. None once the copy is over.
+    login: OnceLock<Mutex<Option<Login>>>,
+    /// The connection of the worker that is to try it.
+    over_ssh: Mutex<Option<RemoteConn>>,
     /// Why data goes the other way after all, until that was said.
     unsaid: Mutex<Option<Trouble>>,
     /// The congestion control of what the server sends over TCP, if known.
     pub(super) remote_congestion_control: Option<String>,
+}
+
+/// What it takes to open one more session on the copy's login, for a worker.
+struct Login {
+    spec: RemoteSpec,
+    compress: bool,
+    role: ConnectionRole,
+    setups: Arc<WorkerSetups>,
 }
 
 /// How data gets to the server without UDP.
@@ -249,6 +259,8 @@ impl UdpRoute {
             instead,
             choice: Mutex::new(choice),
             comparison,
+            login: OnceLock::new(),
+            over_ssh: Mutex::new(None),
             unsaid: Mutex::new(None),
             remote_congestion_control: None,
         }
@@ -325,19 +337,94 @@ impl UdpRoute {
                 );
             }
         };
-        let found = self.comparison.run(&mut opened, &times, decided, tell);
-        let Some(found) = found.filter(|found| found.faster == Kind::Udp) else {
+        let open = |_: &mut Instant| match self.instead {
+            Instead::Tcp(_) => true,
+            Instead::Ssh(_) => self.open_over_ssh(),
+        };
+        let found = self
+            .comparison
+            .run(&mut opened, &times, decided, open, tell);
+        if let Some(found) = found.filter(|found| found.faster == Kind::Udp) {
+            let [udp, tcp] = speeds(&found);
+            if found.told && tells {
+                crate::output::diagnostic!(
+                    "syq: {label}: {other} is down to {tcp}/s; sending file data over UDP again"
+                );
+            } else if debug {
+                crate::output::diagnostic!(
+                    "syq: {label}: UDP reached {udp}/s, and {other} {tcp}/s; staying with UDP"
+                );
+            }
+        }
+        self.comparison.see_off(&mut opened, &times);
+    }
+
+    /// Note how to try SSH, for which the copy's login has to take another session.
+    fn can_try_ssh(
+        self: &Arc<Self>,
+        spec: &RemoteSpec,
+        compress: bool,
+        role: &ConnectionRole,
+        setups: Option<&Arc<WorkerSetups>>,
+    ) {
+        let Some(setups) = setups.filter(|_| spec.can_share_login()) else {
             return;
         };
-        let [udp, tcp] = speeds(&found);
-        if found.told && tells {
-            crate::output::diagnostic!(
-                "syq: {label}: {other} is down to {tcp}/s; sending file data over UDP again"
-            );
-        } else if debug {
-            crate::output::diagnostic!(
-                "syq: {label}: UDP reached {udp}/s, and {other} {tcp}/s; staying with UDP"
-            );
+        self.login.get_or_init(|| {
+            // This would hold the login beyond the end of the copy, which does with it
+            // what is to be done then.
+            let udp = Arc::downgrade(self);
+            setups.at_end(move || {
+                if let Some(udp) = udp.upgrade() {
+                    let login = udp.login.get();
+                    drop(login.map(|login| login.lock().unwrap().take()));
+                    drop(udp.over_ssh.lock().unwrap().take());
+                }
+            });
+            Mutex::new(Some(Login {
+                spec: RemoteSpec {
+                    // This leads back here.
+                    tcp: Default::default(),
+                    ..spec.clone()
+                },
+                compress,
+                role: role.clone(),
+                setups: setups.clone(),
+            }))
+        });
+    }
+
+    /// Open a connection for the worker that is to try SSH. The copy goes on over
+    /// UDP meanwhile, so it does not matter how long the server takes.
+    fn open_over_ssh(&self) -> bool {
+        let Some(login) = self.login.get() else {
+            return false;
+        };
+        let login = login.lock().unwrap();
+        let Some(login) = login.as_ref() else {
+            return false;
+        };
+        let opened = login.spec.connect_once(
+            login.compress,
+            SshConnection::Trial,
+            login.role.clone(),
+            false,
+            Some(&login.setups),
+        );
+        match opened {
+            Ok(mut conn) => {
+                // The copy may end before a worker takes it.
+                conn.detach();
+                *self.over_ssh.lock().unwrap() = Some(conn);
+                true
+            }
+            Err(error) => {
+                if crate::output::debug() {
+                    let label = &self.listener.label;
+                    crate::output::diagnostic!("syq: {label}: cannot try SSH: {error:#}");
+                }
+                false
+            }
         }
     }
 
@@ -373,7 +460,7 @@ impl UdpRoute {
             let (copy, opened) = (Arc::downgrade(self), Instant::now());
             let round_trip = route.round_trip;
             // A copy with no login that it can share stays with UDP.
-            let can_try = matches!(self.instead, Instead::Tcp(_)) || self.listener.can_try_ssh;
+            let can_try = matches!(self.instead, Instead::Tcp(_)) || self.login.get().is_some();
             let held_back = move || {
                 let copy = Weak::upgrade(&copy);
                 if let Some(copy) = copy.filter(|copy| can_try && copy.comparison.begins()) {
@@ -480,21 +567,39 @@ impl Replaceable {
             DataSocket::Udp(_) => Kind::Udp,
             DataSocket::Tcp(_) => Kind::Tcp,
         };
+        let (label, ended) = (route.listener.label.clone(), socket.clone());
+        let end = move || {
+            note_end(&label, format_args!("{kind:?}"));
+            ended.abort();
+        };
         let socket = socket.clone();
         let delivered = move || match &socket {
             DataSocket::Udp(stream) => Some(stream.report().counters.bytes_delivered),
             DataSocket::Tcp(stream) => tcp_socket_info(stream)?.bytes_delivered,
         };
         let connection = (!matches!(role, ConnectionRole::StreamWorker { .. }))
-            .then(|| route.comparison.add(kind, delivered));
+            .then(|| (route.comparison).add_for(this_worker(), kind, delivered, end));
         Self { route, connection }
     }
 
-    /// One over SSH, which has `carried` this many bytes.
-    fn over_ssh(route: Arc<UdpRoute>, carried: Arc<AtomicU64>) -> Self {
+    /// One over the SSH session that `conn` has. Before that waits for its ssh, it has
+    /// to say that this cannot be ended any more.
+    fn over_ssh(route: Arc<UdpRoute>, conn: &RemoteConn) -> Self {
+        let carried = conn.observation.carried.clone();
         let carried = move || Some(carried.load(Ordering::Relaxed));
-        let connection = Some(route.comparison.add(Kind::Tcp, carried));
-        Self { route, connection }
+        let ssh = conn.child.as_ref().map(std::process::Child::id);
+        let label = route.listener.label.clone();
+        let end = move || {
+            note_end(&label, format_args!("SSH"));
+            if let Some(ssh) = ssh {
+                end_login(ssh as libc::pid_t, false);
+            }
+        };
+        let connection = (route.comparison).add_for(this_worker(), Kind::Tcp, carried, end);
+        Self {
+            route,
+            connection: Some(connection),
+        }
     }
 
     /// Whether its worker, which could replace it now, should do so.
@@ -517,6 +622,26 @@ impl Replaceable {
         connection.is_some_and(|connection| self.route.comparison.tries_alone(connection))
     }
 
+    /// Whether its worker leaves what it could do next to another.
+    pub(crate) fn leaves_work(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| self.route.comparison.leaves_work(connection))
+    }
+
+    /// From now on, what this carries can be sent again without anybody noticing, or
+    /// not any more. So it can be ended if its worker should replace it.
+    pub(crate) fn can_end(&self, can: bool) {
+        if let Some(connection) = &self.connection {
+            self.route.comparison.can_end(connection, can);
+        }
+    }
+
+    /// Whether that happened.
+    pub(crate) fn was_ended(&self) -> bool {
+        let connection = self.connection.as_ref();
+        connection.is_some_and(|connection| connection.was_ended())
+    }
+
     /// Its worker begins to work, or has nothing to do for now.
     pub(crate) fn works(&self, works: bool) {
         if let Some(connection) = &self.connection {
@@ -532,7 +657,18 @@ impl Replaceable {
 
     /// `error` ended it, which goes over UDP.
     pub(super) fn connection_failed(&self, error: &anyhow::Error) {
-        self.route.connection_failed(error);
+        if !self.was_ended() {
+            self.route.connection_failed(error);
+        }
+    }
+}
+
+/// Say that a connection is ended for its worker to replace it.
+fn note_end(label: &str, kind: std::fmt::Arguments) {
+    if crate::output::debug() {
+        crate::output::diagnostic!(
+            "syq: {label}: ending a connection over {kind} that takes long to finish"
+        );
     }
 }
 
@@ -666,7 +802,6 @@ impl RemoteSpec {
                     secret,
                     let_in,
                     ssh: None,
-                    can_try_ssh: false,
                     round_trip,
                     shortest: if forced().is_some() {
                         Duration::ZERO
@@ -756,21 +891,25 @@ impl RemoteSpec {
             return Ok(None);
         };
         if !udp.comparison.tries_tcp(this_worker()) {
+            udp.can_try_ssh(self, compress, role, setups);
             return Ok(None);
         }
-        // One sees how fast SSH is over the login that is there. Once it has shown
+        // One sees how fast SSH is, for which there is a connection. Once it has shown
         // that this may be faster, the others log in as they would without UDP.
-        let login = if udp.comparison.all_try_tcp() {
-            self.ssh_connection(true, false)
+        let opened = if udp.comparison.all_try_tcp() {
+            let login = self.ssh_connection(true, false);
+            connect_slot(setups)
+                .and_then(|_slot| self.connect_once(compress, login, role.clone(), false, setups))
         } else {
-            SshConnection::Trial
+            let opened = udp.over_ssh.lock().unwrap().take();
+            let Some(opened) = opened else {
+                return Ok(None);
+            };
+            Ok(opened)
         };
-        let opened = connect_slot(setups)
-            .and_then(|_slot| self.connect_once(compress, login, role.clone(), false, setups));
         match opened {
             Ok(mut conn) => {
-                let carried = conn.observation.carried.clone();
-                conn.udp = Some(Replaceable::over_ssh(udp.clone(), carried));
+                conn.udp = Some(Replaceable::over_ssh(udp.clone(), &conn));
                 Ok(Some(conn))
             }
             Err(_) if setups.is_some_and(|setups| setups.cancelled()) => Err(SetupCancelled.into()),
@@ -895,7 +1034,6 @@ mod tests {
                 secret: self.secret.clone(),
                 let_in: Vec::new(),
                 ssh: None,
-                can_try_ssh: false,
                 round_trip: Duration::from_millis(round_trip),
                 shortest: Duration::from_millis(shortest),
                 quiet: true,

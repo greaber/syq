@@ -5107,6 +5107,38 @@ fn closing_a_copys_setups_ends_a_login_left_behind() {
         .is_err_and(|error| error.is::<SetupCancelled>()));
 }
 
+/// The server does not mind when a session on a login that is there ends.
+#[test]
+fn closing_a_copys_setups_ends_a_session_at_once() {
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let session = setups.begin().unwrap();
+    session.started_session(child.id());
+    let (over, is_over) = std::sync::mpsc::channel();
+    setups.at_end(move || over.send(()).unwrap());
+    let opening = std::thread::spawn(move || {
+        // Nothing comes before it ends.
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        // Stop watching the process before reaping it.
+        drop(session);
+        child.wait().unwrap()
+    });
+    let started = std::time::Instant::now();
+    drop(CloseSetups(setups));
+    assert!(started.elapsed() < login_patience(std::time::Duration::ZERO));
+    is_over.try_recv().unwrap();
+    let status = opening.join().unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM)
+    );
+}
+
 #[test]
 fn route_probes_wait_a_few_ssh_round_trips_within_fixed_bounds() {
     let ms = std::time::Duration::from_millis;

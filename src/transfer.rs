@@ -4782,6 +4782,13 @@ fn run_transfer(
                             worker.dst.detach();
                             return Ok(());
                         }
+                        Err(_) if dropped && worker.was_ended() => {
+                            // Another kind of connection is faster. As below, let
+                            // go of what the receiver has first.
+                            drop(worker.dst);
+                            drop(worker.src);
+                            gate.mark_warming(id);
+                        }
                         Err(error) if dropped => {
                             // A lost source can leave an open destination
                             // stream. Release it before the reconnect delay

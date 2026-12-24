@@ -38,11 +38,11 @@ the login that the copy already has, so it asks you for nothing. Only if SSH the
 looks faster do the others log in as well, as they would without UDP. If the other
 way is faster, the whole copy changes over and says so. If the new way soon falls
 behind, as it can where packets are lost, the copy changes back. Over long
-distances all this can take ten seconds or more, and a minute or more if the files
-have a few megabytes each. Every copy starts anew, so if you see that message often
-for a server, use `--no-udp`, which keeps data off UDP from the start. Streams from
-`--src-fd` or to `--as-fd` don't change, and neither do copies whose login takes no
-second session, for example through a remote shell other than `ssh`.
+distances it can take ten to twenty seconds until a copy has changed over. Every
+copy starts anew, so if you see that message often for a server, use `--no-udp`,
+which keeps data off UDP from the start. Streams from `--src-fd` or to `--as-fd`
+don't change, and neither do copies whose login takes no second session, for
+example through a remote shell other than `ssh`.
 
 TCP can also be faster on servers with several fast network cards, of which UDP
 uses only one, and on fast routes without loss when the sender runs short of CPU

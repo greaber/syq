@@ -739,6 +739,19 @@ fn pipeline_worker(
     }
 }
 
+/// The planner waits with more files until no worker holds on to the ones before.
+#[test]
+fn a_worker_that_looks_for_work_again_holds_no_files() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.limit_jobs(1);
+    let unused = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &unused, &unused, true);
+    worker.job_access = sched.access_jobs();
+    assert!(worker.job_access.is_some());
+    worker.pause();
+    assert!(worker.job_access.is_none());
+}
+
 #[test]
 fn compact_group_limits_follow_active_workers_and_fit_in_place() {
     use crate::proto::{COMPACT_PATCH_BYTES, MAX_DIFFERING_FILE_BYTES};
