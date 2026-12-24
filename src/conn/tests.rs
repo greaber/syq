@@ -5194,6 +5194,33 @@ fn a_copy_does_not_wait_for_a_session_whose_output_stays_open() {
     }
 }
 
+/// The copy can seem to have ended just when its session is open.
+#[test]
+fn a_session_that_is_open_is_read_to_its_end() {
+    let setups = std::sync::Arc::new(WorkerSetups::default());
+    let is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opens = is_open.clone();
+    setups.set_ended(move || {
+        opens.store(true, Ordering::Release);
+        true
+    });
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "sleep 0.2; printf hello"])
+        .stdout(Stdio::piped())
+        .spawn_guarded()
+        .unwrap();
+    let copy = setups;
+    let mut answer = kept_login::Answer {
+        output: child.stdout.take().unwrap(),
+        by: None,
+        opening: Some(kept_login::Opening { copy, is_open }),
+    };
+    let mut said = String::new();
+    answer.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "hello");
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn a_connection_that_was_ended_sends_nothing_more() {
     let (mut conn, _replies, mut requests) = connection_with_peer();

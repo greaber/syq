@@ -622,13 +622,16 @@ impl Read for Answer {
             wait(&self.output, libc::POLLIN, by)?;
         }
         while let Some(Opening { copy, is_open }) = &self.opening {
+            let soon = std::time::Instant::now() + Duration::from_millis(50);
+            let waited = wait(&self.output, libc::POLLIN, soon);
+            // A copy can seem to have ended for a moment, and then use the session.
+            let gives_up = copy.cancelled();
             if is_open.load(Ordering::Acquire) {
                 self.opening = None;
                 break;
             }
-            let soon = std::time::Instant::now() + Duration::from_millis(50);
-            match wait(&self.output, libc::POLLIN, soon) {
-                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !copy.cancelled() => {}
+            match waited {
+                Err(late) if late.kind() == std::io::ErrorKind::TimedOut && !gives_up => {}
                 waited => {
                     waited?;
                     break;

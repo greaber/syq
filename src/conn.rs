@@ -4355,6 +4355,9 @@ impl RemoteSpec {
                 }
                 error
             })?;
+            if let Some(opening) = opening {
+                opening.is_open.store(true, Ordering::Release);
+            }
             if let Some(setup) = conn.worker_setup.take() {
                 if let Err(ended) = setup.finish() {
                     // Closing its pipes ends an authenticated login. The
@@ -4362,9 +4365,6 @@ impl RemoteSpec {
                     conn.detach();
                     return Err(ended);
                 }
-            }
-            if let Some(opening) = opening {
-                opening.is_open.store(true, Ordering::Release);
             }
             if let Some(login) = &conn.approved_login {
                 // SSH and the exact helper are authenticated. The original
