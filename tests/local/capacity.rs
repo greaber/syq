@@ -184,14 +184,18 @@ fn copy_local_disk_exdev_preserves_range_controls() {
 fn local_batch_stops_at_a_capacity_reply_before_starting_inplace_neighbours() {
     for limit in ["1M", "0"] {
         let t = Tmp::new();
-        // The first name leads the first group. The existing neighbour
-        // needs per-file preparation, which would truncate it in place.
-        write(&t.path("src/a-late-error"), &[1; 8192]);
-        write(&t.path("src/z-existing"), &[2; 4096]);
-        write(&t.path("dst/z-existing"), &[3; 16384]);
         for i in 0..384 {
             write(&t.path(&format!("src/f{i}")), &[4; 128]);
         }
+        // The first inode is in the first group. The existing neighbour
+        // needs per-file preparation, which would truncate it in place.
+        let first = (0..384)
+            .map(|i| t.path(&format!("src/f{i}")))
+            .min_by_key(|path| fs::metadata(path).unwrap().ino())
+            .unwrap();
+        fs::rename(first, t.path("src/a-late-error")).unwrap();
+        write(&t.path("src/z-existing"), &[2; 4096]);
+        write(&t.path("dst/z-existing"), &[3; 16384]);
         let out = compat_command()
             .args([
                 "-a",
