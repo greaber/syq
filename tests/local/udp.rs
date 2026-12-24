@@ -606,6 +606,59 @@ fn changed_to_tcp(log: &str) -> bool {
     said.contains("sending file data over TCP now")
 }
 
+/// For a day, copies to the same server then leave UDP out from the start.
+#[test]
+fn a_copy_remembers_that_tcp_was_faster() {
+    // Where TCP does not get through, SSH may be.
+    for (only_ssh, faster) in [(false, "TCP"), (true, "SSH")] {
+        let t = Tmp::new();
+        let data = prng(20 << 20, 16);
+        write(&t.path("src/file"), &data);
+        let copy = |to: &str| {
+            let mut command = if only_ssh {
+                guarded(&t, false)
+            } else {
+                command(&t, false)
+            };
+            let out = command
+                .args(["--no-compress", "--resource-limits", "bandwidth=8M"])
+                .args(["--performance-tuning", "request-size=256K"])
+                .env_remove("SYQ_TEST_REQUIRE_TCP")
+                .env("SYQ_TEST_UDP_HELD_BACK", "tcp")
+                .args(["--srcs-in".into(), t.s("src"), "--to".into()])
+                .args(["127.0.0.1".into(), "--into".into(), t.s(to)])
+                .run()
+                .unwrap();
+            assert_output_ok(&out);
+            assert!(read(&t.path(&format!("{to}/file"))) == data);
+            stderr_of(&out)
+        };
+        let changed = |log: &str| {
+            let now = format!("over {faster} now, and from the start for the next 24 hours");
+            assert!(
+                log.contains("UDP reached only") && log.contains(&now),
+                "{log}"
+            );
+        };
+        changed(&copy("first"));
+        let log = copy("second");
+        assert!(!log.contains("UDP reached"), "{log}");
+        let why = if only_ssh {
+            "UDP was slower than SSH within the last day"
+        } else {
+            "UDP: not tried, since it was slower within the last day"
+        };
+        assert!(log.contains(why), "{log}");
+        assert!(!log.contains("encrypted UDP"), "{log}");
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        for mark in fs::read_dir(t.path("cache/syq/slow-udp")).unwrap() {
+            let mark = fs::File::options().write(true).open(mark.unwrap().path());
+            mark.unwrap().set_modified(long_ago).unwrap();
+        }
+        changed(&copy("third"));
+    }
+}
+
 /// With two workers, each copies half of the file.
 #[test]
 fn a_worker_hands_back_the_rest_of_a_large_file_to_try_tcp() {

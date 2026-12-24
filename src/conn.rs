@@ -31,6 +31,8 @@ pub(crate) mod ssh_auth;
 pub(crate) use ssh_auth::{login_rejection, Failure as SshLoginFailure};
 mod blocked_port;
 mod kept_login;
+mod mark;
+mod slow_udp;
 pub(crate) use kept_login::{end as end_open_login, kept as login_kept};
 mod ssh_multiplexer;
 mod tcp_socket;
@@ -2968,6 +2970,8 @@ pub(crate) struct ProbedRoutes {
     pub(crate) unanswered_after: Option<std::time::Duration>,
     /// UDP was tried where TCP does not get through. An answer may still come.
     pub(crate) tried_udp: Option<udp::Awaited>,
+    /// It was not, since SSH was faster lately.
+    pub(crate) slow_udp: bool,
     pub(crate) udp: Option<UdpRoute>,
 }
 
@@ -3000,6 +3004,8 @@ pub(crate) struct NoTcpRoute {
     pub(crate) unanswered_after: Option<std::time::Duration>,
     /// UDP did not get through either.
     pub(crate) tried_udp: bool,
+    /// UDP was not tried, since SSH was faster lately.
+    pub(crate) slow_udp: bool,
 }
 
 impl std::fmt::Display for NoTcpRoute {
@@ -3009,9 +3015,13 @@ impl std::fmt::Display for NoTcpRoute {
                 f,
                 "no advertised data address answered within {:.2}s",
                 wait.as_secs_f64()
-            ),
-            None => f.write_str("no advertised data address is reachable"),
+            )?,
+            None => f.write_str("no advertised data address is reachable")?,
         }
+        if self.slow_udp {
+            f.write_str(", and UDP was slower than SSH within the last day")?;
+        }
+        Ok(())
     }
 }
 
@@ -4722,6 +4732,7 @@ impl RemoteSpec {
             candidates,
             unanswered_after,
             tried_udp,
+            slow_udp,
             udp,
         } = probe
             .join()
@@ -4743,6 +4754,7 @@ impl RemoteSpec {
             let no_route = NoTcpRoute {
                 unanswered_after,
                 tried_udp: tried_udp.as_ref().is_some_and(|udp| !udp.is_answered()),
+                slow_udp,
             };
             match unanswered_after {
                 Some(_) if !blocked.is_remembered() => blocked.did_not_answer(),
@@ -5189,7 +5201,7 @@ fn probe_candidates(
     let udp = udp.and_then(|mut listener| {
         // An answer that comes later than this copy waits is for the next one.
         let longest = wait.max(TCP_PROBE_CEILING);
-        let probes = listener.probe(resolved.iter().flatten().copied(), longest)?;
+        let choice = listener.probe(resolved.iter().flatten().copied(), longest)?;
         let asked = listener.at(resolved.iter().flatten().copied());
         // The other addresses of a name that SSH does not connect to are not.
         let ssh = listener.ssh.as_ref().map_or_else(Vec::new, |(host, port)| {
@@ -5198,11 +5210,11 @@ fn probe_candidates(
             let ssh = addresses.iter().map(|to| SocketAddr::new(to.ip(), *port));
             ssh.collect()
         });
-        Some((listener, probes, asked, ssh))
+        Some((listener, choice, asked, ssh))
     });
     let since = std::time::Instant::now();
     let over_udp = |tx: std::sync::mpsc::Sender<Found>| {
-        let Some((listener, probes, asked, _)) = &udp else {
+        let Some((listener, udp::Choice::Open(probes), asked, _)) = &udp else {
             return;
         };
         // TCP would have been answered as well by now, or nearly so.
@@ -5217,8 +5229,8 @@ fn probe_candidates(
         });
     };
     let (unanswered, accepted) = probe_resolved(&mut candidates, &resolved, wait, again, over_udp)?;
-    let mut tried_udp = None;
-    let udp = udp.and_then(|(listener, probes, asked, ssh)| {
+    let (mut tried_udp, mut slow_udp) = (None, false);
+    let udp = udp.and_then(|(listener, choice, asked, ssh)| {
         // UDP takes a path that TCP connections would take, so that these can
         // stand in for it.
         let chosen = select_tcp_candidates(candidates.clone());
@@ -5228,24 +5240,28 @@ fn probe_candidates(
             .flat_map(|(_, addresses)| addresses)
             .filter(|address| accepted.contains(address))
             .collect();
-        if addresses.is_empty() {
-            let shortest = listener.shortest();
-            let route = UdpRoute::without_tcp(listener, (&probes, since), &asked, ssh);
-            tried_udp = Some(udp::Awaited {
-                probes,
-                addresses: asked,
-                since,
-                shortest,
-            });
-            route
-        } else {
-            Some(UdpRoute::new(listener, probes, addresses))
+        if !addresses.is_empty() {
+            return Some(UdpRoute::new(listener, choice, addresses));
         }
+        let udp::Choice::Open(probes) = choice else {
+            slow_udp = true;
+            return None;
+        };
+        let shortest = listener.shortest();
+        let route = UdpRoute::without_tcp(listener, (&probes, since), &asked, ssh);
+        tried_udp = Some(udp::Awaited {
+            probes,
+            addresses: asked,
+            since,
+            shortest,
+        });
+        route
     });
     Ok(ProbedRoutes {
         candidates,
         unanswered_after: unanswered.then_some(wait),
         tried_udp,
+        slow_udp,
         udp,
     })
 }

@@ -5426,6 +5426,7 @@ fn a_blocked_data_port_is_remembered_until_an_address_answers() {
             candidates: vec![candidate],
             unanswered_after: (!answers).then_some(std::time::Duration::from_millis(200)),
             tried_udp: None,
+            slow_udp: false,
             udp: None,
         };
         spec.finish_tcp_setup(PendingTcpSetup {

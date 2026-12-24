@@ -13511,6 +13511,7 @@ fn the_tcp_fallback_notice_says_why_and_how_to_skip_trying() {
     let silent = crate::conn::NoTcpRoute {
         unanswered_after: Some(std::time::Duration::from_millis(250)),
         tried_udp: false,
+        slow_udp: false,
     };
     assert_eq!(
         no_tcp_route_notice("server", &silent, "--no-tcp", false),
@@ -13519,6 +13520,7 @@ fn the_tcp_fallback_notice_says_why_and_how_to_skip_trying() {
     let refused = crate::conn::NoTcpRoute {
         unanswered_after: None,
         tried_udp: false,
+        slow_udp: false,
     };
     assert_eq!(
         no_tcp_route_notice("server", &refused, "--syq-no-tcp", false),
@@ -13532,6 +13534,7 @@ fn the_tcp_fallback_notice_says_why_and_how_to_skip_trying() {
         let route = crate::conn::NoTcpRoute {
             unanswered_after,
             tried_udp: true,
+            slow_udp: false,
         };
         no_tcp_route_notice("server", &route, "--no-tcp", false)
     };

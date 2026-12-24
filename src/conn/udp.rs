@@ -12,6 +12,7 @@
 //! (`syq_proto::udp::let_in`). Where that works and TCP does not get through, the
 //! copy's data goes over UDP for as long as it can, and else over SSH.
 
+use super::slow_udp::SlowUdp;
 use super::udp_or_tcp::{this_worker, Comparison, Connection, Kind, Outcome, Times};
 use super::*;
 use std::net::UdpSocket;
@@ -49,6 +50,8 @@ pub(super) struct UdpListener {
     round_trip: Duration,
     /// The shortest round trip to use it for.
     shortest: Duration,
+    /// Whether something else was faster than UDP lately.
+    slow: SlowUdp,
     /// `-q`: do not say why data goes over TCP after all.
     quiet: bool,
     no_udp_option: &'static str,
@@ -58,18 +61,23 @@ pub(super) struct UdpListener {
 
 impl UdpListener {
     /// Ask at the server's `addresses` whether UDP gets through, unless they
-    /// are too near to use it.
+    /// are too near to use it, or something else was faster lately.
     pub(super) fn probe(
         &mut self,
         addresses: impl Iterator<Item = SocketAddr>,
         wait: Duration,
-    ) -> Option<Arc<udp::Probes>> {
+    ) -> Option<Choice> {
         if self.round_trip < self.shortest {
             return None;
         }
+        let addresses = self.at(addresses);
+        self.slow = SlowUdp::look_up(&self.label, self.ports, &addresses);
+        if self.slow.is_remembered() {
+            return Some(Choice::Slow);
+        }
         let let_in = std::mem::take(&mut self.let_in);
-        let probes = udp::Probes::start(self.at(addresses), &self.secret, wait, let_in);
-        probes.ok().map(Arc::new)
+        let probes = udp::Probes::start(addresses, &self.secret, wait, let_in).ok()?;
+        Some(Choice::Open(Arc::new(probes)))
     }
 
     /// How much longer an answer over UDP may take than one over TCP, which the
@@ -189,7 +197,7 @@ impl Instead {
     }
 }
 
-enum Choice {
+pub(super) enum Choice {
     /// No probe has been answered yet.
     Open(Arc<udp::Probes>),
     /// The first connection makes the client. Until then, the probes keep the way
@@ -201,6 +209,8 @@ enum Choice {
     ),
     /// It answers, but over a short path.
     Near(udp::Route),
+    /// Something else was faster lately.
+    Slow,
     Tcp,
 }
 
@@ -216,19 +226,15 @@ enum Trouble {
 }
 
 impl UdpRoute {
-    /// A route to the first of `addresses` that answers `probes`. They all
-    /// accept TCP connections.
-    pub(super) fn new(
-        listener: UdpListener,
-        probes: Arc<udp::Probes>,
-        addresses: Vec<SocketAddr>,
-    ) -> Self {
+    /// A route to the first of `addresses` that answers the probes, if those are
+    /// the `choice`. They all accept TCP connections.
+    pub(super) fn new(listener: UdpListener, choice: Choice, addresses: Vec<SocketAddr>) -> Self {
         let wait = if listener.answers_in_test() {
             HELLO_WAIT
         } else {
             listener.grace()
         };
-        let route = Self::with(listener, Instead::Tcp(addresses), Choice::Open(probes));
+        let route = Self::with(listener, Instead::Tcp(addresses), choice);
         route.choose(Instant::now() + wait, false);
         route
     }
@@ -307,6 +313,7 @@ impl UdpRoute {
                 let shortest = self.listener.shortest.as_millis();
                 format!("{}; used from {shortest} ms on", answered(route))
             }
+            Choice::Slow => "UDP: not tried, since it was slower within the last day".into(),
             Choice::Tcp => format!("UDP port {port}: no answer"),
         }
     }
@@ -330,10 +337,14 @@ impl UdpRoute {
         };
         let tell = |found: &Outcome| {
             let [udp, tcp] = speeds(found);
-            let option = self.listener.no_udp_option;
+            let later = if self.listener.slow.remember() {
+                ", and from the start for the next 24 hours".into()
+            } else {
+                format!(". {} skips trying UDP", self.listener.no_udp_option)
+            };
             if tells {
                 crate::output::diagnostic!(
-                    "syq: {label}: UDP reached only {udp}/s, and {other} {tcp}/s; sending file data over {other} now. {option} skips trying UDP"
+                    "syq: {label}: UDP reached only {udp}/s, and {other} {tcp}/s; sending file data over {other} now{later}"
                 );
             }
         };
@@ -346,6 +357,9 @@ impl UdpRoute {
             .run(&mut opened, &times, decided, open, tell);
         if let Some(found) = found.filter(|found| found.faster == Kind::Udp) {
             let [udp, tcp] = speeds(&found);
+            if found.told {
+                self.listener.slow.forget();
+            }
             if found.told && tells {
                 crate::output::diagnostic!(
                     "syq: {label}: {other} is down to {tcp}/s; sending file data over UDP again"
@@ -810,6 +824,7 @@ impl RemoteSpec {
                     } else {
                         LONG_ROUND_TRIP
                     },
+                    slow: SlowUdp::default(),
                     quiet: self.quiet,
                     no_udp_option: self.no_udp_option.unwrap_or_default(),
                     label: self.label(),
@@ -933,6 +948,7 @@ impl RemoteSpec {
     fn cannot_try(&self, udp: &UdpRoute, error: &anyhow::Error) {
         let (label, debug, other) = (self.label(), crate::output::debug(), udp.instead.name());
         let told = udp.comparison.tcp_failed(|| {
+            udp.listener.slow.forget();
             if debug || !udp.listener.quiet {
                 crate::output::diagnostic!(
                     "syq: {label}: sending file data over UDP again; a connection over {other} failed ({error:#})"
@@ -1036,6 +1052,7 @@ mod tests {
                 ssh: None,
                 round_trip: Duration::from_millis(round_trip),
                 shortest: Duration::from_millis(shortest),
+                slow: SlowUdp::default(),
                 quiet: true,
                 no_udp_option: "--no-udp",
                 label: "server".into(),
