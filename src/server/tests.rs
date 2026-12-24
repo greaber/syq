@@ -2683,15 +2683,19 @@ fn a_service_that_gets_a_signal_starts_no_further_batch() {
     let mut control = TestControl::new(tree.path(), Some(Arc::new(authority)));
     control.writer.write_msg(&removals(&[&[a], &[b]])).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !ready.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let wait_until = |what: &dyn Fn() -> bool| {
+        while !what() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until(&|| ready.exists());
     assert_eq!(unsafe { libc::raise(signal) }, 0);
     assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
     std::fs::write(&go_on, b"").unwrap();
     // The one under way is answered. The connection is still open here.
     assert_eq!(control.answer(), Ran(vec![true]));
+    wait_until(&|| control.server.is_finished() || !b.exists());
+    assert_eq!([a, b].map(|path| path.exists()), [false, true]);
     control.server.join().unwrap().unwrap();
-    assert_eq!(files.map(|path| path.exists()), [false, true]);
 }
