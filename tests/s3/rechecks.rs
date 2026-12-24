@@ -1741,11 +1741,14 @@ fn a_directory_whose_marker_expired_is_not_empty() {
     for i in 0..100 {
         std::fs::write(store.path(&format!("tree/{i:05}")), format!("other {i}")).unwrap();
     }
+    // Before a copy makes the marker again.
+    let refused = store.run(&[&args[..], &["--as-new", "backup"]].concat());
+    let text = output_text(&refused);
+    assert!(!refused.status.success(), "{text}");
+    assert!(text.contains("existence condition failed"), "{text}");
     // Only the marker is new.
     let kept = store.cp(&[&args[..], &["--as", "backup", "--if-exists=keep"]].concat());
     assert_eq!(asked(&kept, "PUT"), 1, "{kept:?}");
-    let refused = store.run(&[&args[..], &["--as-new", "backup"]].concat());
-    assert!(!refused.status.success(), "{}", output_text(&refused));
     let objects = store.state.objects.lock().unwrap();
     assert_eq!(objects["backup/00003"].bytes, b"contents 3");
 }

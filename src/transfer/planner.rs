@@ -67,6 +67,7 @@ pub(super) struct Planner<'a> {
     /// How large those requests are, kept across batches.
     pub(super) directory_pacing: super::directory_stream::Pacing,
     pub(super) source_partials: u64,
+    pub(super) latest_change: super::last_listing::LatestChange,
     pub(super) collision: bool,
     /// (dst path, meta, flags, depth, root condition) for directories,
     /// applied deepest-first at the end.
@@ -2326,6 +2327,9 @@ impl Planner<'_> {
         dst_root: &[u8],
         early: &mut Option<super::early_lookups::EarlyLookup>,
     ) -> Result<()> {
+        for entry in &batch {
+            self.latest_change.see(entry);
+        }
         let batch = if self.filters_scanned_entries() {
             let mut cached = early
                 .as_mut()

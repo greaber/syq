@@ -382,6 +382,9 @@ struct Group {
     files: Vec<usize>,
     /// Files sent to be read.
     reads: Vec<PendingRead>,
+    /// The replies to those of them that came with the listing, by position
+    /// (`early_contents::differing`). Only the others are requested.
+    early: Vec<Option<DifferingBlocks>>,
     /// Most file data the outstanding read can return.
     read_bytes: u64,
     /// Files sent to be published, and the bytes sent and reused.
@@ -864,8 +867,9 @@ impl Worker {
         type Pending = std::collections::VecDeque<(usize, Stage, std::time::Instant)>;
         let mut source = Pending::new();
         let mut destination = Pending::new();
-        // Files whose hashes came along with the preparation of the
-        // destination (`HashedAhead`): replies that wait for nothing.
+        // Replies that wait for nothing: to hashes, which came along with the
+        // preparation of the destination (`HashedAhead`), and to reads, of what
+        // came along with the listing (`early_contents`).
         let mut known = std::collections::VecDeque::new();
         let result = (|| -> Result<()> {
             loop {
@@ -909,7 +913,7 @@ impl Worker {
                     };
                     let ahead = self.opts.hashed_ahead.take(&jobs, &mut files);
                     if let Some((hashed, reply)) = ahead {
-                        known.push_back((groups.len(), reply));
+                        known.push_back((groups.len(), Stage::Hash, reply));
                         groups.push(Group {
                             files: hashed,
                             ..Default::default()
@@ -960,7 +964,7 @@ impl Worker {
                 // behind the hash replies of the groups issued before it,
                 // then counts its files at once rather than after a source
                 // reply whose patch may first wait for the bandwidth limit.
-                // After it go hashes that are known without a request, for
+                // After it go replies that are known without a request, for
                 // which there is nothing to wait. Next comes a source reply
                 // that has arrived, as an in-process source's has, so that
                 // the data it holds moves on at once; otherwise wait for the
@@ -994,8 +998,8 @@ impl Worker {
                 let (group, stage, response) = if let Some(response) = arrived {
                     let (group, stage, _) = destination.pop_front().expect("pending reply");
                     (group, stage, response)
-                } else if let Some((group, response)) = known.pop_front() {
-                    (group, Stage::Hash, response)
+                } else if let Some(known) = known.pop_front() {
+                    known
                 } else {
                     let from_source = match (source.front(), destination.front()) {
                         (Some(_), Some(_)) if self.src.reply_ready() => true,
@@ -1034,7 +1038,17 @@ impl Worker {
                     self.complete_settled(batch, files, &mut outcomes)?;
                 }
                 match next {
-                    Some((Stage::Read, request)) => waiting.push_back((group, request)),
+                    Some((stage @ Stage::Read, mut request)) => {
+                        let (listed, policy) = (&self.opts.listed_contents, self.opts.hash_policy);
+                        let early = early_contents::differing(listed, policy, &mut request);
+                        if !early.is_empty() && early.iter().all(Option::is_some) {
+                            let nothing_else = Response::DifferingBlocks(Vec::new());
+                            known.push_back((group, stage, nothing_else));
+                        } else {
+                            waiting.push_back((group, request));
+                        }
+                        groups[group].early = early;
+                    }
                     // A patch whose source was read as the copy was aborted
                     // is not sent: its files are left unfinished.
                     Some(_) if self.sched.is_aborted() => in_flight -= 1,
@@ -1047,8 +1061,13 @@ impl Worker {
                 }
             }
         })();
-        // Files whose reads were never sent were not compared.
-        for (group, _) in waiting {
+        // Files whose reads were never sent, or whose replies were not looked at,
+        // were not compared.
+        let unread = known
+            .into_iter()
+            .filter(|(_, stage, _)| matches!(stage, Stage::Read))
+            .map(|(group, ..)| group);
+        for group in waiting.into_iter().map(|(group, _)| group).chain(unread) {
             for read in &groups[group].reads {
                 outcomes[read.file] = None;
             }
@@ -1827,11 +1846,20 @@ impl Worker {
                 }))
             }
             Stage::Read => {
+                let early = std::mem::take(&mut group.early);
+                let requested = group.reads.len() - early.iter().flatten().count();
                 let differing = match ok(response, "read differing batch") {
                     Ok(Response::DifferingBlocks(differing))
-                        if differing.len() == group.reads.len() =>
+                        if differing.len() == requested && early.is_empty() =>
                     {
                         differing
+                    }
+                    Ok(Response::DifferingBlocks(differing)) if differing.len() == requested => {
+                        let mut differing = differing.into_iter();
+                        let merged = early.into_iter();
+                        merged
+                            .filter_map(|early| early.map(Ok).or_else(|| differing.next()))
+                            .collect()
                     }
                     Ok(other) => bail!("unexpected response {other:?}"),
                     Err(_) => return Ok(None),
