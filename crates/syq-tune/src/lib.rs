@@ -339,7 +339,8 @@ fn tuning_poll(sample: Duration) -> Duration {
     Duration::from_millis(250).min(sample)
 }
 
-fn sample_interval() -> Duration {
+/// `SAMPLE`, or what a test asks for.
+pub fn sample_interval() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(milliseconds) = std::env::var_os("SYQ_TEST_TUNE_SAMPLE_MS")
         .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
@@ -975,8 +976,9 @@ impl Policy {
     }
 
     /// Deletion can burn CPU spinning on filesystem locks without increasing
-    /// throughput. Retain a changed count only when it measurably improves
-    /// throughput; transfer policies keep their treatment of uncertain increases.
+    /// throughput, and a stream of many minutes would collect connections.
+    /// Retain a changed count only when it measurably improves throughput;
+    /// other transfers keep their treatment of uncertain increases.
     pub fn require_gain(mut self) -> Self {
         self.require_gain = true;
         self
