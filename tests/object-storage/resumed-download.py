@@ -243,9 +243,10 @@ def truncated(download):
     """As after a crash of the machine: the file ends sooner than its record says."""
     download.stop()
     [partial] = download.partials()
+    assert partial.stat().st_size > 2 * MIB
     os.truncate(partial, 2 * MIB)
     _, output = download.finish()
-    assert 'cannot reuse' not in output, output
+    assert 'Resuming' in output and 'cannot reuse' not in output, output
 
 
 def locked(download):

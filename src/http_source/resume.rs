@@ -302,6 +302,10 @@ impl Recovery {
         match sized
             .and_then(|()| seed_download_parts(&file, stage, sizes, &old.blocks, checks, check))
         {
+            Ok(blocks) if blocks.is_empty() => {
+                self.forget(&old);
+                return Ok(written);
+            }
             Ok(blocks) => {
                 (self.record.block, self.record.key) = (old.block, old.key);
                 self.record.blocks = blocks.into_iter().collect();
@@ -328,10 +332,6 @@ impl Recovery {
                 self.forget(&old);
                 return Ok(written);
             }
-        }
-        if self.record.blocks.is_empty() {
-            self.forget(&old);
-            return Ok(written);
         }
         for block in self.record.blocks.keys() {
             written.add(self.record.range(*block));
@@ -444,11 +444,18 @@ impl Recovery {
     /// Give back the room that was reserved in the stage for the rest. Where
     /// that cannot be done, it stays until the partial file is removed.
     pub fn trim(&self, stage: &File) {
+        if !self.keeps_stage() {
+            return;
+        }
         let mut kept = Written::default();
         for block in self.record.blocks.keys() {
             kept.add(self.record.range(*block));
         }
         for (start, end) in kept.missing(self.record.size) {
+            if end == self.record.size {
+                let _ = stage.set_len(start);
+                return;
+            }
             let mut writer = crate::sparse::HoleWrite::Punch.writer(stage);
             if writer.gap(start, end - start).is_err() {
                 return;
