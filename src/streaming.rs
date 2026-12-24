@@ -8,6 +8,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Compare a single reader's progress with progress on the same file
+/// over the lifetime of its stream.
+pub(crate) struct DownloadPace {
+    initial: u64,
+    most_workers: usize,
+    since: Instant,
+    warmup: Duration,
+}
+
+impl DownloadPace {
+    pub(crate) fn new(file_done: u64, workers: usize, latency: Duration) -> Self {
+        Self {
+            initial: file_done,
+            most_workers: workers.max(1),
+            since: Instant::now(),
+            warmup: latency.saturating_mul(2),
+        }
+    }
+
+    pub(crate) fn lagging(&mut self, file_done: u64, read: u64, workers: usize) -> bool {
+        // Adding workers speeds up the file even when every reader is
+        // healthy. Use the largest pool seen, even if it later shrinks.
+        self.most_workers = self.most_workers.max(workers);
+        file_done.saturating_sub(self.initial) > read.saturating_mul(2 * self.most_workers as u64)
+            && self.since.elapsed() >= self.warmup
+    }
+}
+
 /// Start the destination fence before draining the source, so independent
 /// remote round trips overlap. Always finish both boundaries, even if either
 /// one fails. Return destination send/join time without charging source drain
