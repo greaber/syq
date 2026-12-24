@@ -146,6 +146,7 @@ fn settings_that_do_not_arrive_do_not_end_the_copy() {
         "--integrity-checking=transfer=blake3",
         "--if-exists=error",
         "--if-exists=keep",
+        "--if-exists=error-if-different",
     ] {
         for way in [Down, Up] {
             for udp in [false, true] {

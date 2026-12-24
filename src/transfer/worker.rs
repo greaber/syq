@@ -283,7 +283,7 @@ impl Worker {
             if in_place {
                 self.src.wait_until_open()?;
             }
-            if in_place || self.opts.creates_once {
+            if in_place || self.opts.publishes_conditionally {
                 self.dst.wait_until_open()?;
             }
             self.settle_setup_latency();

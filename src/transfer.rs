@@ -822,9 +822,8 @@ pub struct Opts {
     pub update: bool,
     /// --ignore-existing: never touch a destination path that already exists.
     pub ignore_existing: bool,
-    /// Files are only created where there are none (`--if-exists=keep` or `error`,
-    /// `--as-new`). So they cannot be sent again if only the answer got lost.
-    pub creates_once: bool,
+    /// `Args::publishes_conditionally`
+    pub publishes_conditionally: bool,
     /// Native missing-only copies leave existing directory metadata alone.
     pub preserve_existing_directory_metadata: bool,
     /// --existing: never create a destination path that doesn't exist.
@@ -4097,10 +4096,7 @@ fn run_transfer(
         expressions: args.selection.expressions.clone(),
         update: args.update,
         ignore_existing: args.ignore_existing,
-        creates_once: args.ignore_existing
-            || args.protects_existing_contents()
-            || (args.native.target_existence == Existence::New
-                && args.native.placement == Placement::As),
+        publishes_conditionally: args.publishes_conditionally(),
         preserve_existing_directory_metadata: args.only_new_native_entries(),
         existing: args.existing,
         operator_symlink_policy: destination_operator_symlink_policy(&args, !dst_ep.is_remote()),

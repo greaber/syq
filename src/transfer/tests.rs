@@ -700,7 +700,7 @@ fn pipeline_worker(
         expressions: Default::default(),
         update: false,
         ignore_existing: false,
-        creates_once: false,
+        publishes_conditionally: false,
         preserve_existing_directory_metadata: false,
         existing: false,
         operator_symlink_policy: OperatorSymlinkPolicy::Refuse,
@@ -2458,7 +2458,7 @@ fn cancelled_range_drains_without_reporting_or_publishing_an_innocent_file() {
 /// What it does first may not be possible twice, or be of no use without the rest.
 #[test]
 fn a_worker_waits_until_its_connections_are_open_only_if_it_matters() {
-    // In place, update in place, and create only: whether it waits for either.
+    // In place, update in place, and on a condition: whether it waits for either.
     for (what, waits) in [
         ([false, false, false], (false, false)),
         ([true, false, false], (true, true)),
@@ -2476,7 +2476,11 @@ fn a_worker_waits_until_its_connections_are_open_only_if_it_matters() {
         sched.scan_done();
         let mut worker = pipeline_worker(&sched, &src, &dst, false);
         let opts = Arc::get_mut(&mut worker.opts).unwrap();
-        [opts.inplace, opts.inplace_update, opts.creates_once] = what;
+        [
+            opts.inplace,
+            opts.inplace_update,
+            opts.publishes_conditionally,
+        ] = what;
         worker.run(None).unwrap();
         let waited = |state: &Mutex<PipelineState>| state.lock().unwrap().waited_until_open;
         assert_eq!((waited(&src), waited(&dst)), waits, "{what:?}");
