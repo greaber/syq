@@ -1,14 +1,12 @@
-//! Per-channel transport compression. Near a peer, selection uses time spent
-//! writing wire bytes, not the content's compression ratio or time spent
-//! compressing it.
+//! Per-channel transport compression. Selection uses time spent writing wire
+//! bytes, not the content's compression ratio or time spent compressing it.
 //!
-//! Far from it, that time says little. Most of a small copy is written before
-//! the first byte arrives, and later writes seldom wait either: a connection
-//! has only a few requests on their way, which fit in its send buffer. So a
-//! slow link looks fast. What is known early is how long a round trip takes,
-//! and the links to distant machines are mostly slower than compression. There
-//! a channel starts with a stronger codec, and changes to a faster one once
-//! what gets through or its own work shows that it should.
+//! On a slow link that alone would find out too late, or never. Most of a small
+//! copy is written before the first byte arrives, and later writes seldom wait
+//! either: a connection has only a few requests on their way, which fit in its
+//! send buffer. What is known early is how long a round trip takes, and links to
+//! distant machines are mostly slower than compression. So a channel to one
+//! starts with a strong codec, and keeps it while little gets through.
 
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -23,8 +21,11 @@ const SAMPLE_TIME: Duration = Duration::from_millis(100);
 /// The shortest round trip that counts as far. Machines in one building or
 /// data center answer sooner, even over SSH.
 const FAR: Duration = Duration::from_millis(2);
-/// The most of its time that a far channel may spend on compressing. Beyond
-/// that a faster codec gets more through.
+/// The most that a slow channel gets through in a sample. Sooner than that, it
+/// is not slow.
+const SLOW_SAMPLE_BYTES: usize = 1 << 20;
+/// The most of its time that a slow channel spends on compressing. Beyond that
+/// a faster codec gets more through.
 const MOST_WORK: f64 = 0.6;
 
 /// How far the peer of some connections is, once one of them has found out.
@@ -69,16 +70,16 @@ impl Policy {
         }
     }
 
-    fn observe(&mut self, bytes: usize, elapsed: Duration) -> bool {
+    fn observe(&mut self, bytes: usize, elapsed: Duration) {
         if elapsed.is_zero() {
-            return false;
+            return;
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.elapsed = self.elapsed.saturating_add(elapsed);
         if self.bytes < MIN_SAMPLE_BYTES
             || (self.bytes < SAMPLE_BYTES && self.elapsed < SAMPLE_TIME)
         {
-            return false;
+            return;
         }
         let rate = self.bytes as f64 / self.elapsed.as_secs_f64() / (1 << 20) as f64;
         self.bytes = 0;
@@ -86,32 +87,30 @@ impl Policy {
         // Per-channel MiB/s thresholds with hysteresis. Favor Zstd on
         // intermediate-speed paths. Writes include encryption and receiver pressure;
         // this is an effective drain rate, not the physical interface speed.
-        let next = match self.mode {
+        self.mode = match self.mode {
             _ if rate < 6.0 => Mode::Zstd3,
             _ if rate > 200.0 => Mode::Lz4,
             Mode::Lz4 if rate < 150.0 => Mode::Zstd1,
             Mode::Zstd3 if rate > 10.0 => Mode::Zstd1,
             current => current,
         };
-        let changed = next != self.mode;
-        self.mode = next;
-        changed
     }
 }
 
-/// What a far channel sends with.
-struct FarPolicy {
-    mode: Mode,
+/// Whether a far channel is slow, by all that it sends in some time, pauses
+/// included.
+struct Slowness {
+    slow: bool,
     /// Since when `bytes` were sent and `work` was spent compressing them.
     since: Option<Instant>,
     bytes: usize,
     work: Duration,
 }
 
-impl FarPolicy {
+impl Slowness {
     fn new() -> Self {
         Self {
-            mode: Mode::Zstd3,
+            slow: true,
             since: None,
             bytes: 0,
             work: Duration::ZERO,
@@ -119,47 +118,32 @@ impl FarPolicy {
     }
 
     /// Take a frame of `bytes` into account that took `work` to compress and
-    /// was written by `now`. Whether the mode changed.
-    fn observe(&mut self, bytes: usize, work: Duration, now: Instant) -> bool {
+    /// was written by `now`.
+    fn observe(&mut self, bytes: usize, work: Duration, now: Instant) {
         self.bytes = self.bytes.saturating_add(bytes);
         self.work = self.work.saturating_add(work);
-        let since = *self
-            .since
-            .get_or_insert_with(|| now.checked_sub(work).unwrap_or(now));
-        let elapsed = now.saturating_duration_since(since);
-        if elapsed < SAMPLE_TIME {
-            return false;
+        let began = || now.checked_sub(work).unwrap_or(now);
+        let elapsed = now.saturating_duration_since(*self.since.get_or_insert_with(began));
+        if elapsed.is_zero() || (elapsed < SAMPLE_TIME && self.bytes <= SLOW_SAMPLE_BYTES) {
+            return;
         }
         let rate = self.bytes as f64 / elapsed.as_secs_f64() / (1 << 20) as f64;
         let work = self.work.as_secs_f64() / elapsed.as_secs_f64();
         (self.since, self.bytes, self.work) = (Some(now), 0, Duration::ZERO);
-        let next = Self::choose(self.mode, rate, work);
-        let changed = next != self.mode;
-        self.mode = next;
-        changed
-    }
-
-    /// The thresholds are those of `Policy`, but here `rate` is what got
-    /// through in MiB/s, pauses included, and `work` the share of the time
-    /// that compressing took.
-    fn choose(mode: Mode, rate: f64, work: f64) -> Mode {
-        // About how much more work the next stronger codec is, which has more
-        // to read for as many bytes sent.
-        let fits = |times: f64| work * times <= MOST_WORK;
-        match mode {
-            Mode::Zstd3 if work > MOST_WORK || rate > 10.0 => Mode::Zstd1,
-            Mode::Zstd1 if work > MOST_WORK || rate > 200.0 => Mode::Lz4,
-            Mode::Zstd1 if rate < 6.0 && fits(1.3) => Mode::Zstd3,
-            Mode::Lz4 if rate < 150.0 && fits(2.6) => Mode::Zstd1,
-            current => current,
-        }
+        self.slow = if self.slow {
+            rate <= 10.0 && work <= MOST_WORK
+        } else {
+            // The strong codec takes twice as long as LZ4, and has more to
+            // read for as many bytes sent.
+            rate < 6.0 && work * 3.5 <= MOST_WORK
+        };
     }
 }
 
 pub struct Compressor {
     policy: Policy,
     distance: Distance,
-    far: FarPolicy,
+    slowness: Slowness,
     /// How long the last frame took to compress.
     work: Duration,
     output: Vec<u8>,
@@ -182,7 +166,7 @@ impl Compressor {
         Self {
             policy: Policy::new(),
             distance,
-            far: FarPolicy::new(),
+            slowness: Slowness::new(),
             work: Duration::ZERO,
             output: Vec::new(),
             zstd: None,
@@ -194,8 +178,8 @@ impl Compressor {
     }
 
     fn mode(&self) -> Mode {
-        if self.distance.is_far() {
-            self.far.mode
+        if self.distance.is_far() && self.slowness.slow {
+            Mode::Zstd3
         } else {
             self.policy.mode
         }
@@ -275,14 +259,16 @@ impl Compressor {
         }
     }
 
-    /// The frame encoded last was written, in `elapsed`. Whether another codec
-    /// follows.
-    pub fn observe_write(&mut self, bytes: usize, elapsed: Duration) -> bool {
+    /// The frame encoded last was written.
+    pub fn sent(&mut self, bytes: usize) {
+        let work = std::mem::take(&mut self.work);
         if self.distance.is_far() {
-            let work = std::mem::take(&mut self.work);
-            return self.far.observe(bytes, work, Instant::now());
+            self.slowness.observe(bytes, work, Instant::now());
         }
-        self.policy.observe(bytes, elapsed)
+    }
+
+    pub fn observe_write(&mut self, bytes: usize, elapsed: Duration) {
+        self.policy.observe(bytes, elapsed);
     }
 
     pub fn name(&self) -> &'static str {
@@ -382,31 +368,30 @@ mod tests {
     }
 
     #[test]
-    fn a_far_channel_stays_with_the_stronger_codec_unless_it_or_the_work_is_in_the_way() {
-        use Mode::*;
-        for (mode, rate, work, next) in [
-            // A slow link, and one that carries more than the codec saves.
-            (Zstd3, 0.1, 0.01, Zstd3),
-            (Zstd3, 10.0, 0.5, Zstd3),
-            (Zstd3, 11.0, 0.1, Zstd1),
-            (Zstd1, 199.0, 0.1, Zstd1),
-            (Zstd1, 201.0, 0.1, Lz4),
-            // Compressing takes most of the time.
-            (Zstd3, 3.0, 0.7, Zstd1),
-            (Zstd1, 30.0, 0.7, Lz4),
-            // Back, if there is time for it, and with some hysteresis.
-            (Lz4, 100.0, 0.2, Zstd1),
-            (Lz4, 100.0, 0.3, Lz4),
-            (Lz4, 160.0, 0.1, Lz4),
-            (Zstd1, 5.0, 0.4, Zstd3),
-            (Zstd1, 5.0, 0.5, Zstd1),
-            (Zstd1, 8.0, 0.1, Zstd1),
+    fn a_far_channel_is_slow_while_little_gets_through_and_there_is_time_to_compress() {
+        // For a second each: MiB sent, the share of the time spent compressing.
+        let mut channel = Slowness::new();
+        let mut now = Instant::now();
+        channel.observe(0, Duration::ZERO, now);
+        for (mib, work, slow) in [
+            (0.1, 0.01, true),
+            (9.9, 0.5, true),
+            // It gets a lot through.
+            (10.5, 0.1, false),
+            (6.5, 0.1, false),
+            (5.5, 0.1, true),
+            // Compressing takes most of the time, and would again.
+            (3.0, 0.7, false),
+            (3.0, 0.2, false),
+            (3.0, 0.1, true),
         ] {
-            assert_eq!(
-                FarPolicy::choose(mode, rate, work),
-                next,
-                "{mode:?} {rate} {work}"
+            now += Duration::from_secs(1);
+            channel.observe(
+                (mib * 1048576.0) as usize,
+                Duration::from_secs_f64(work),
+                now,
             );
+            assert_eq!(channel.slow, slow, "{mib} MiB/s, {work}");
         }
     }
 
@@ -415,19 +400,19 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let work = Duration::from_millis(1);
-        // Each of 16 connections over 20 Mbit/s sends little, in writes that
+        // One of 16 connections over 20 Mbit/s sends little, in writes that
         // take no time.
-        let mut slow = FarPolicy::new();
+        let mut slow = Slowness::new();
         for i in 0..100 {
-            assert!(!slow.observe(30 << 10, work, at(i * 200)));
+            slow.observe(30 << 10, work, at(i * 200));
+            assert!(slow.slow);
         }
-        assert_eq!(slow.mode, Mode::Zstd3);
-        // 100 MiB/s, and compressing is the smaller part of it.
-        let mut fast = FarPolicy::new();
-        for i in 1..=30 {
-            fast.observe(1 << 20, 3 * work, at(i * 10));
-        }
-        assert_eq!(fast.mode, Mode::Zstd1);
+        // A fast one shows it long before a tenth of a second has passed.
+        let mut fast = Slowness::new();
+        fast.observe(800 << 10, 4 * work, at(5));
+        assert!(fast.slow);
+        fast.observe(800 << 10, 4 * work, at(10));
+        assert!(!fast.slow);
     }
 
     #[test]
