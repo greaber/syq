@@ -1038,7 +1038,7 @@ impl Engine {
             // copy, which may be uploads.
             let copies = matches!(output, DownloadSink::Writer(_) | DownloadSink::Memory(_));
             // The last retry of all is not to depend on others.
-            let helps = unhelped < shared_range::HELPS && attempt < self.options.retries;
+            let helps = unhelped < tuning::VAIN && attempt < self.options.retries;
             let flight = (copies && helps)
                 .then(|| {
                     let replaced = !self.all_for_one();
@@ -1061,8 +1061,9 @@ impl Engine {
             let mut checked = false;
             let result = async {
                 let mut recover = |done: u64, waited: Duration| {
-                    // One that others help need not start over.
-                    if flight.as_ref().is_some_and(|flight| flight.shares())
+                    // One that others help need not start over, and the service may want to
+                    // be left alone.
+                    if flight.as_ref().is_some_and(|flight| flight.goes_on())
                         || attempt != 0
                         || self.options.retries == 0
                         || done >= length
@@ -1269,7 +1270,13 @@ impl Engine {
             .await;
             // It is free already if others have brought the rest.
             slot = held.or_else(|| flight.as_ref()?.slot());
-            let failed_behind = flight.as_ref().and_then(|flight| flight.failed_behind());
+            let failed_behind = flight.as_ref().and_then(|flight| {
+                // Those that were to bring the rest may have got nothing for too long.
+                let stalled = |e: &anyhow::Error| e.is::<client::BodyStalled>();
+                let stalled = result.as_ref().is_err_and(stalled) && flight.waits_for_others();
+                let stalled = stalled.then_some((Duration::ZERO, true));
+                flight.failed_behind().or(stalled)
+            });
             match result {
                 Ok(()) => {
                     self.tuning.reads.completed(
@@ -1318,8 +1325,10 @@ impl Engine {
                         output.reset();
                     }
                     if let Some((delay, _)) = failed_behind {
-                        // This is not a retry, since its own request has not failed.
+                        // This is not a retry, since its own request has not failed. But the
+                        // rest of a range says nothing about whole ones.
                         unhelped += 1;
+                        sample = None;
                         slot = None;
                         self.unless_cancelled(tokio::time::sleep(delay)).await?;
                     } else {

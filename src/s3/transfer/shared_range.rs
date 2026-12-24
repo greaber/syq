@@ -8,7 +8,7 @@ use super::Permanent;
 use crate::s3::{
     client::{self, Object},
     retry,
-    tuning::{Flight, Permit, Piece},
+    tuning::{Flight, Permit, Piece, VAIN},
 };
 use anyhow::Result;
 use aws_sdk_s3::{operation::get_object::GetObjectOutput, primitives::ByteStream, Client};
@@ -39,8 +39,6 @@ use tokio::{
 /// for what is in front of it, or if it only continues that one.
 const AHEAD: usize = 4096;
 const IN_TURN: usize = 16;
-/// How often others may fail to help a request before it brings all by itself.
-pub(super) const HELPS: u32 = 3;
 
 /// What it takes to ask for a part of an object.
 pub(super) struct Source {
@@ -150,8 +148,11 @@ pub(super) fn check(
 
 /// What another request brings, and the room in memory for it if it runs ahead.
 struct Rest {
+    size: u64,
     chunks: mpsc::Receiver<Result<Bytes, Failure>>,
-    /// Whether some of that has been passed on.
+    /// The first one, if that came while it was not its turn.
+    first: Option<Bytes>,
+    /// Whether some of them have been passed on.
     begun: bool,
     _task: JoinSet<()>,
     _ahead: Option<OwnedSemaphorePermit>,
@@ -169,15 +170,18 @@ impl<E: Into<BoxError>> From<E> for Failure {
 }
 
 struct SharedRange {
-    /// What the first request brings, until it has brought all that it is still to bring.
+    /// What the first request brings. It goes on until the next one of the others has begun, so
+    /// that nobody waits for those.
     own: Option<SdkBody>,
     /// What all of it adds up to.
     sum: Option<Sum>,
     /// Where that begins in the object.
     start: u64,
     flight: Arc<Flight>,
-    /// What comes behind it, in order.
+    /// What comes behind it, in order, and how much of that the first request has brought as
+    /// well.
     rests: VecDeque<Rest>,
+    twice: u64,
     source: Arc<Source>,
 }
 
@@ -195,48 +199,90 @@ pub(super) fn shared(
         start,
         flight,
         rests: VecDeque::new(),
+        twice: 0,
         source,
     }))
 }
 
 impl SharedRange {
+    /// The first request ends here. The service may still send more on its connection, so
+    /// nobody else can use that.
+    fn ends(&mut self) {
+        self.own = None;
+        self.twice = self.flight.ends();
+    }
     fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, BoxError>>> {
-        loop {
-            let (left, given) = self.flight.reads(cx);
-            if left == 0 && (given.is_some() || !self.rests.is_empty()) {
-                // The service may still send more on this connection, so nobody else can use it.
-                // The object may have no more requests than this one, which ends here.
-                self.own = None;
-            }
+        while let Some(own) = &mut self.own {
+            let (beyond, given) = self.flight.reads(cx);
             if let Some(piece) = given {
                 let slot = piece.slot.is_none().then(|| self.flight.slot());
+                if piece.replaces() {
+                    self.ends();
+                }
                 let rest = ask(self.source.clone(), self.start, piece, slot.flatten());
                 self.rests.push_front(rest);
+                continue;
             }
-            let Some(own) = &mut self.own else {
-                break;
-            };
+            // Those behind that have begun already.
+            if let Some(rest) = self.rests.front_mut() {
+                let next = match rest.first {
+                    None => rest.chunks.poll_recv(cx),
+                    Some(_) => Poll::Pending,
+                };
+                let failed = match next {
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        rest.first = Some(chunk);
+                        self.flight.has_help();
+                        None
+                    }
+                    Poll::Ready(Some(Err(failure))) => Some(failure.delay),
+                    Poll::Ready(None) => Some(Duration::ZERO),
+                    Poll::Pending => None,
+                };
+                if beyond.is_some() && rest.first.is_some() {
+                    self.ends();
+                    break;
+                }
+                // It failed before it brought anything, or the first request was faster.
+                if failed.is_some() || beyond >= Some(rest.size) {
+                    self.flight.takes_back(rest.size, failed);
+                    self.rests.pop_front();
+                    continue;
+                }
+            }
             let Some(frame) = ready!(Pin::new(own).poll_frame(cx)) else {
                 return Poll::Ready(None);
             };
-            let Ok(mut chunk) = frame?.into_data() else {
-                continue;
-            };
-            chunk.truncate(self.flight.arrived(chunk.len()));
-            if !chunk.is_empty() {
+            if let Ok(chunk) = frame?.into_data() {
+                self.flight.arrived(chunk.len());
                 return Poll::Ready(Some(Ok(chunk)));
             }
         }
-        self.flight.frees();
         while let Some(rest) = self.rests.front_mut() {
-            match ready!(rest.chunks.poll_recv(cx)) {
-                Some(Ok(chunk)) => {
-                    rest.begun = true;
-                    return Poll::Ready(Some(Ok(chunk)));
+            let chunk = match rest.first.take() {
+                Some(chunk) => Some(Ok(chunk)),
+                None => ready!(rest.chunks.poll_recv(cx)),
+            };
+            match chunk {
+                Some(Ok(mut chunk)) => {
+                    let skipped = self.twice.min(chunk.len() as u64);
+                    self.twice -= skipped;
+                    let chunk = chunk.split_off(skipped as usize);
+                    rest.begun |= !chunk.is_empty();
+                    if rest.begun {
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
                 }
                 Some(Err(failure)) => {
                     let unsure = rest.begun || self.sum.is_some();
-                    self.flight.fails_behind(failure.delay, unsure);
+                    // Others may have been told to leave the service alone for longer.
+                    let others = self
+                        .rests
+                        .iter_mut()
+                        .flat_map(|rest| std::iter::from_fn(|| rest.chunks.try_recv().ok()));
+                    let delays = others.filter_map(|chunk| Some(chunk.err()?.delay));
+                    let delay = delays.fold(failure.delay, Duration::max);
+                    self.flight.fails_behind(delay, unsure);
                     return Poll::Ready(Some(Err(failure.error)));
                 }
                 None => _ = self.rests.pop_front(),
@@ -273,7 +319,7 @@ impl Body for SharedRange {
 /// Have another request bring `piece` of what is at `start` of the object and behind it, with
 /// its own `slot` or that of the piece.
 fn ask(source: Arc<Source>, start: u64, mut piece: Piece, slot: Option<Permit>) -> Rest {
-    let ahead = piece.ahead.take();
+    let (ahead, size) = (piece.ahead.take(), piece.range.end - piece.range.start);
     let (sender, chunks) = mpsc::channel(if ahead.is_some() { AHEAD } else { IN_TURN });
     let mut task = JoinSet::new();
     task.spawn(Box::pin(async move {
@@ -283,7 +329,9 @@ fn ask(source: Arc<Source>, start: u64, mut piece: Piece, slot: Option<Permit>) 
         }
     }));
     Rest {
+        size,
         chunks,
+        first: None,
         begun: false,
         _task: task,
         _ahead: ahead,
@@ -299,7 +347,7 @@ async fn bring(
 ) -> Result<(), Failure> {
     let mut slot = piece.slot.take().or(slot).ok_or("nobody has a slot")?;
     let mut range = start + piece.range.start..start + piece.range.end;
-    for _ in 0..HELPS {
+    for _ in 0..VAIN {
         let flight = Arc::new(piece.flight(&slot, range.end - range.start));
         let brought = fetch(&source, &mut range, slot, Some(&flight), sender).await;
         match flight.failed_behind() {
@@ -359,7 +407,9 @@ async fn fetch(
     match (slot, flight) {
         (Some(slot), flight) => {
             let bytes = range.end - start;
-            flight.inspect(|flight| _ = flight.arrived(bytes as usize));
+            if let Some(flight) = flight {
+                flight.arrived(bytes as usize);
+            }
             slot.completed(bytes);
         }
         (None, flight) => flight.into_iter().for_each(|flight| flight.frees()),

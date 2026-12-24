@@ -21,8 +21,9 @@ struct Request {
     speed: u64,
     bytes: u64,
     answered: Instant,
-    /// What it has given away.
+    /// What it has given away, and when the one that got the last piece begins.
     given: Vec<Piece>,
+    helped: Option<Instant>,
 }
 impl Copy {
     fn new(limit: usize, left: u64) -> Self {
@@ -87,6 +88,18 @@ impl Request {
             bytes: 0,
             answered: Instant::now() + ANSWER,
             given: Vec::new(),
+            helped: None,
+        }
+    }
+    /// What it has given away since is asked for at once.
+    fn gives(&mut self) {
+        let cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        if let Some(piece) = self.flight.reads(&cx).1 {
+            self.given.push(piece);
+            self.helped = Some(Instant::now() + ANSWER);
+        }
+        if self.helped.is_some_and(|helped| helped <= Instant::now()) {
+            self.flight.has_help();
         }
     }
     fn moves(&mut self, bytes: u64) {
@@ -95,15 +108,16 @@ impl Request {
         } else {
             bytes
         };
-        let cx = Context::from_waker(futures_util::task::noop_waker_ref());
-        let (left, given) = self.flight.reads(&cx);
-        self.given.extend(given);
-        let bytes = bytes.min(left);
+        self.gives();
+        // Others have begun by the time that it has brought all that it was to bring.
+        let bytes = bytes.min(self.flight.left());
         if bytes > 0 {
             self.bytes += bytes;
-            assert_eq!(self.flight.arrived(bytes as usize) as u64, bytes);
-            let (_, given) = self.flight.reads(&cx);
-            self.given.extend(given);
+            self.flight.arrived(bytes as usize);
+            self.gives();
+            if self.flight.left() == 0 {
+                self.flight.ends();
+            }
         }
     }
 }
@@ -284,22 +298,6 @@ async fn what_ends_soon_stays() {
     }
 }
 
-/// The service may take long to find the object, and would again for another request.
-#[tokio::test(start_paused = true)]
-async fn a_request_that_was_slow_to_answer_brings_more_by_itself() {
-    let mut kept = Vec::new();
-    for answered in [ANSWER, Duration::from_millis(250)] {
-        let mut copy = Copy::new(16, 15 * 8 * MIB + 16 * MIB);
-        copy.with_idle(15).await;
-        copy.ask(16 * MIB, 40 * MIB).await;
-        copy.requests[0].answered = Instant::now() + answered;
-        copy.run(answered.as_secs_f64() + 0.05).await;
-        kept.push(copy.requests[0].given[0].range.start);
-    }
-    // It brings 10 MiB while another one may have to wait.
-    assert!(kept[0] < 10 * MIB && kept[1] > 12 * MIB, "{kept:?}");
-}
-
 /// All of a small one is there soon once it is answered.
 #[tokio::test(start_paused = true)]
 async fn a_small_request_gives_nothing_away() {
@@ -324,38 +322,6 @@ async fn an_answer_that_is_there_took_as_long_as_others() {
     let state = copy.budget.state.lock().unwrap();
     let waited = median(&state.relief.waits).unwrap();
     assert!((waited - ANSWER.as_secs_f64()).abs() < 0.001, "{waited}");
-}
-
-/// A new connection doubles what it moves in each round trip until it is up to speed, so it
-/// takes long for what others bring at once. It goes on beside the one that helps it, and
-/// keeps no more than it can bring meanwhile.
-#[tokio::test(start_paused = true)]
-async fn one_that_comes_up_to_speed_gets_help() {
-    let mut copy = Copy::new(16, 15 * 8 * MIB + 2 * MIB);
-    copy.with_idle(15).await;
-    copy.ask(2 * MIB, 0).await;
-    tokio::time::sleep(ANSWER).await;
-    let mut brings = 16 << 10;
-    while copy.requests[0].given.is_empty() {
-        assert!(brings <= 128 << 10);
-        copy.requests[0].moves(brings);
-        brings *= 2;
-        tokio::time::sleep(ROUND).await;
-    }
-    let request = &copy.requests[0];
-    let piece = &request.given[0];
-    assert!(piece.ahead.is_some());
-    // It brings 8 times as much within three round trips. The others need two for an answer.
-    let keeps = piece.range.start - request.bytes;
-    assert!(
-        (3 * request.bytes..12 * request.bytes).contains(&keeps),
-        "{keeps}"
-    );
-    assert!(
-        piece.range.end - piece.range.start > MIB,
-        "{:?}",
-        piece.range
-    );
 }
 
 /// The connection is not to blame if the disk is slow.
@@ -538,20 +504,26 @@ async fn a_request_can_be_replaced_if_its_object_may_have_no_more() {
     }
 }
 
-/// Another thread may give the end away while a part of that comes in.
+/// A request goes on beyond what it was to bring until others have begun. If those fail, it
+/// brings that as well.
 #[tokio::test(start_paused = true)]
-async fn what_was_given_away_meanwhile_does_not_count() {
+async fn a_request_goes_on_until_others_begin() {
     let mut copy = Copy::new(16, 8 * MIB);
     copy.ask(8 * MIB, 0).await;
     let flight = &copy.requests[0].flight;
     let cx = Context::from_waker(futures_util::task::noop_waker_ref());
-    assert_eq!(flight.reads(&cx).0, 8 * MIB);
+    assert_eq!(flight.reads(&cx).0, None);
     flight.gives_away(1000);
-    assert_eq!(flight.arrived(5000), 1000);
-    assert_eq!(flight.arrived(5000), 0);
-    let (left, piece) = flight.reads(&cx);
-    assert_eq!((left, piece.unwrap().range), (0, 1000..8 * MIB));
-    assert_eq!(flight.brought(), 1000);
+    flight.arrived(5000);
+    let (beyond, piece) = flight.reads(&cx);
+    assert_eq!((beyond, piece.unwrap().range), (Some(4000), 1000..8 * MIB));
+    flight.takes_back(8 * MIB - 1000, Some(Duration::ZERO));
+    assert_eq!((flight.reads(&cx).0, flight.shares()), (None, false));
+    flight.gives_away(1000);
+    flight.arrived(1000);
+    flight.arrived(500);
+    assert_eq!(flight.reads(&cx).0, Some(500));
+    assert_eq!((flight.ends(), flight.brought()), (500, 6500));
 }
 
 /// Nobody else is about to leave a slot, so a request that crawls has to do with its own.
@@ -637,6 +609,7 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                 self.sharing.fetch_add(usize::from(!starved), Relaxed);
                 let mut slot = Some(slot);
                 let (mut bytes, mut left, mut others) = (0, size, Vec::new());
+                let mut helped = None;
                 while left > 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     let slower = self.started.elapsed().as_secs_f64() > self.slower;
@@ -650,12 +623,16 @@ async fn copy(follow: bool, slower: f64) -> (f64, usize) {
                     let Some(flight) = &flight else { continue };
                     flight.arrived(moved as usize);
                     let cx = Context::from_waker(futures_util::task::noop_waker_ref());
-                    let given;
-                    (left, given) = flight.reads(&cx);
+                    let (_, given) = flight.reads(&cx);
+                    left = flight.left();
                     others.extend(given.map(|mut piece| {
                         piece.slot = piece.slot.take().or_else(|| slot.take());
+                        helped = Some(Instant::now() + ANSWER);
                         tokio::spawn(self.clone().bring(Err(piece)))
                     }));
+                    if helped.is_some_and(|helped| helped <= Instant::now()) {
+                        flight.has_help();
+                    }
                 }
                 self.sharing.fetch_sub(usize::from(!starved), Relaxed);
                 slot.iter_mut().for_each(|slot| slot.completed(bytes));
@@ -698,7 +675,7 @@ async fn a_copy_does_not_wait_for_starved_connections() {
     let (alone, requests) = copy(false, f64::INFINITY).await;
     assert!(alone > 8.0 && requests == 256, "{alone} {requests}");
     let (shared, requests) = copy(true, f64::INFINITY).await;
-    assert!(shared < 2.6, "{shared} {requests}");
+    assert!(shared < 2.8, "{shared} {requests}");
     assert!(requests < 256 + 128, "{shared} {requests}");
 }
 

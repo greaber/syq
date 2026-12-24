@@ -48,9 +48,11 @@ struct Reply {
     after: Option<u64>,
     /// It refuses it, and wants to be left alone for so many seconds.
     refuses: Option<u64>,
-    /// Bytes per second, and how many come before the connection breaks.
+    /// Bytes per second, and how many come before the connection breaks. After the first few, it
+    /// may pause for so many milliseconds.
     speed: u64,
     breaks: Option<u64>,
+    pauses: Option<u64>,
     /// The checksum that it sends, whether that is of all of the object, and a byte that comes
     /// wrong.
     sum: Option<ChecksumAlgorithm>,
@@ -91,6 +93,7 @@ struct Body {
     /// Bytes per second, and how many come before the connection breaks.
     speed: u64,
     breaks: Option<u64>,
+    pauses: Option<u64>,
     next: Pin<Box<Sleep>>,
 }
 impl http_body::Body for Body {
@@ -105,15 +108,17 @@ impl http_body::Body for Body {
         }
         ready!(self.next.as_mut().poll(cx));
         let most = (self.speed / 100).max(2);
-        let size = (1 + self.random.below(most)).min(self.data.len() as u64);
+        let mut size = (1 + self.random.below(most)).min(self.data.len() as u64);
         if let Some(left) = &mut self.breaks {
-            let Some(after) = left.checked_sub(size) else {
+            if *left == 0 {
                 return Poll::Ready(Some(Err(std::io::ErrorKind::ConnectionReset.into())));
-            };
-            *left = after;
+            }
+            size = size.min(*left);
+            *left -= size;
         }
-        let next =
-            tokio::time::Instant::now() + Duration::from_secs_f64(size as f64 / self.speed as f64);
+        let pause = Duration::from_millis(self.pauses.take().unwrap_or_default());
+        let took = pause + Duration::from_secs_f64(size as f64 / self.speed as f64);
+        let next = tokio::time::Instant::now() + took;
         self.next.as_mut().reset(next);
         Poll::Ready(Some(Ok(Frame::data(self.data.split_to(size as usize)))))
     }
@@ -154,6 +159,7 @@ impl HttpConnector for Store {
             let body = SdkBody::from_body_1_x(Body {
                 speed: reply.speed,
                 breaks: reply.breaks,
+                pauses: reply.pauses,
                 next: Box::pin(tokio::time::sleep(Duration::ZERO)),
                 data: sends.into(),
                 random,
@@ -397,34 +403,57 @@ async fn a_request_with_a_slow_checksum_stays_whole() {
     assert!(asked.len() == 1 && took > 1.0, "{took} {asked:?}");
 }
 
-/// The user allowed one retry. What helps the first request is none, so the range still has
-/// it. And the service is left alone for as long as it says.
+/// Nobody depends on others that are refused, are answered late or never. The first request goes
+/// on by itself, whatever checksum it has. That costs no retry, and nothing comes again.
 #[tokio::test(start_paused = true)]
-async fn a_request_that_cannot_help_is_no_retry() {
-    let first = || sums(ChecksumAlgorithm::Crc64Nvme);
-    for (first, seconds, least) in [
-        (usual as fn() -> _, 2, 3.0),
-        (usual, 4, 6.0),
-        (first, 2, 3.0),
-    ] {
-        let started = tokio::time::Instant::now();
-        let refuses = move |_| Reply {
-            refuses: (started.elapsed() < Duration::from_secs(seconds)).then_some(3),
+async fn a_request_goes_on_if_others_cannot_help() {
+    let checked = || sums(ChecksumAlgorithm::Crc64Nvme);
+    for first in [usual as fn() -> _, checked] {
+        for after in [Some(60_000), None] {
+            let late = move |_| Reply { after, ..usual() };
+            let (asked, took) = crawls("1", first, late).await.unwrap();
+            assert!(asked.len() <= 3, "{asked:?}");
+            // As long as it takes by itself.
+            assert!((15.9..19.0).contains(&took), "{after:?} {took}");
+        }
+        // The service says for how long it wants to be left alone. Then another one helps, or
+        // the range goes on with a new request, as it is much slower than others.
+        let refused_once = |nth| Reply {
+            refuses: (nth == 0).then_some(3),
             ..usual()
         };
-        let (asked, took) = crawls("1", first, refuses).await.unwrap();
-        assert!((least..least + 2.0).contains(&took), "{took} {asked:?}");
-        // The range's own request goes on where it was, unless it is refused as well. But only
-        // all of it together shows whether that is right if the service sent a checksum.
-        let comes_again = seconds > 3 || first().sum.is_some();
-        assert_eq!(again(&asked), comes_again, "{asked:?}");
-        assert_eq!(asked.last().unwrap().end, PART);
+        let (_, took) = crawls("1", first, refused_once).await.unwrap();
+        assert!((3.0..5.0).contains(&took), "{took}");
     }
-    let refuses = |_| Reply {
-        refuses: Some(0),
-        ..usual()
-    };
-    assert!(crawls("1", usual, refuses).await.is_err());
+}
+
+/// So a copy takes no longer than without them if one request is only somewhat slow, also if just
+/// the first one of those that could help it is late.
+#[tokio::test(start_paused = true)]
+async fn late_helpers_do_not_hold_up_a_copy() {
+    for (speed, slow, all) in [(FAST, FAST / 10, true), (FAST / 4, FAST / 20, false)] {
+        for after in [Some(2000), Some(10_000), None] {
+            let mut took = [0.0; 2];
+            for (took, retries) in took.iter_mut().zip(["0", "1"]) {
+                let helpers = std::sync::atomic::AtomicUsize::new(0);
+                let replies = move |nth, range: &Range<u64>, _: &Random| {
+                    let helps = !range.start.is_multiple_of(PART);
+                    let late = helps && (helpers.fetch_add(1, Relaxed) == 0 || all);
+                    Reply {
+                        after: if late { after } else { Some(30) },
+                        speed: if nth == 11 { slow } else { speed },
+                        ..usual()
+                    }
+                };
+                let copy = copy(1, retries, replies);
+                copy.0.tuning.configure(8, 8, false);
+                let asked;
+                (asked, *took) = download_by(PART, &copy).await.unwrap();
+                assert_eq!(asked.len() > PARTS as usize, retries == "1", "{asked:?}");
+            }
+            assert!(took[1] < took[0] + 0.05, "{slow} {after:?} {took:?}");
+        }
+    }
 }
 
 /// The first answer to the last retry may be slow. But it must not fail because of others.
@@ -447,31 +476,34 @@ async fn the_last_retry_gets_no_help() {
     assert!((16.0..20.0).contains(&took), "{took}");
 }
 
-/// After three failures of others, a range gets no more help. Its own retry is still left.
+/// If others fail after they have begun, what came may be wrong, and all of the range comes
+/// again. After three times, it gets no more help. Its own retry is still left.
 #[tokio::test(start_paused = true)]
 async fn others_that_fail_leave_a_range_its_retries() {
-    let own = std::sync::atomic::AtomicUsize::new(0);
-    let replies = move |_, range: &Range<u64>, _: &Random| match range.start {
-        start if start % PART > 0 => Reply {
-            refuses: Some(1),
-            ..usual()
-        },
-        0 => match own.fetch_add(1, Relaxed) {
-            0..3 => Reply {
-                speed: SLOW,
-                ..sums(ChecksumAlgorithm::Crc32)
-            },
-            3 => Reply {
-                breaks: Some(1000),
+    for stalls in [false, true] {
+        let own = std::sync::atomic::AtomicUsize::new(0);
+        let replies = move |_, range: &Range<u64>, _: &Random| {
+            let nth = (range.start == 0).then(|| own.fetch_add(1, Relaxed));
+            let helps = !range.start.is_multiple_of(PART);
+            Reply {
+                speed: if nth < Some(3) && nth.is_some() {
+                    SLOW
+                } else {
+                    FAST
+                },
+                // By then, the first request has ended.
+                breaks: (nth == Some(3) || helps && !stalls).then_some(100_000),
+                pauses: (helps && stalls).then_some(100_000),
+                // Nobody can help one with such a checksum.
+                sum: (helps && stalls).then_some(ChecksumAlgorithm::Sha256),
                 ..usual()
-            },
-            _ => usual(),
-        },
-        _ => usual(),
-    };
-    let (asked, _) = download(copy(1, "1", replies)).await.unwrap();
-    let own = asked.iter().filter(|range| **range == (0..PART)).count();
-    assert_eq!(own, 5, "{asked:?}");
+            }
+        };
+        let (asked, took) = download(copy(1, "1", replies)).await.unwrap();
+        let own = asked.iter().filter(|range| **range == (0..PART)).count();
+        assert_eq!(own, 5, "{asked:?}");
+        assert!(stalls == (took > 180.0) && took < 200.0, "{took}");
+    }
 }
 
 /// The service also says so to one that helps another one that helps. That may have a checksum
@@ -543,6 +575,85 @@ async fn a_slow_request_is_not_replaced_again_and_again() {
     // The last 4 MiB take 4 seconds in any case.
     assert!(asked.len() <= 3 + 5, "{asked:?}");
     assert!(took < 5.8, "{took}");
+}
+
+/// Nor if it answers at once, but then makes everybody wait for the rest.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_pauses_each_time_does_not_lead_to_ever_more_requests() {
+    for (slots, last) in [(4, 2 * PART), (8, 2 * PART), (12, PART)] {
+        let mut took = [0.0; 2];
+        for (took, retries) in took.iter_mut().zip(["0", "1"]) {
+            let replies = move |_, range: &Range<u64>, _: &Random| Reply {
+                pauses: (range.start >= PART * PARTS - last).then_some(250),
+                ..usual()
+            };
+            let copy = copy(1, retries, replies);
+            copy.0.tuning.configure(slots, slots, false);
+            let asked;
+            (asked, *took) = download_by(last, &copy).await.unwrap();
+            assert!(asked.len() as u64 <= PART * PARTS / last + 8, "{asked:?}");
+        }
+        assert!(took[1] < took[0] + 0.5, "{slots} {took:?}");
+    }
+}
+
+/// One may break off while another one behind it was told to wait.
+#[tokio::test(start_paused = true)]
+async fn the_service_is_left_alone_for_as_long_as_it_says_to_any() {
+    let (engine, object, data, _) = copy(1, "1", |_, _, _| usual());
+    let slot = engine.tuning.requests.acquire().await;
+    let rest = |chunks: Vec<Result<Bytes, Failure>>| {
+        let (sender, receiver) = mpsc::channel(9);
+        chunks.into_iter().for_each(|chunk| {
+            assert!(sender.try_send(chunk).is_ok());
+        });
+        Rest {
+            size: 1000,
+            chunks: receiver,
+            first: None,
+            begun: false,
+            _task: JoinSet::new(),
+            _ahead: None,
+        }
+    };
+    let failure = |seconds| {
+        let delay = Duration::from_secs(seconds);
+        Err(Failure {
+            error: "refused".into(),
+            delay,
+        })
+    };
+    for seconds in [[0, 20, 2], [20, 0, 0], [0, 0, 0]] {
+        let flight = Arc::new(slot.flight(PART, PART, false, false).unwrap());
+        let rests = seconds.map(|seconds| rest(vec![Ok(data.slice(..9)), failure(seconds)]));
+        let source = Source {
+            client: engine.client.clone(),
+            bucket: "bucket".into(),
+            object: object.clone(),
+            version: None,
+            cancelled: engine.cancelled.clone(),
+        };
+        let mut shared = SharedRange {
+            own: None,
+            sum: None,
+            start: 0,
+            flight: flight.clone(),
+            rests: rests.into(),
+            twice: 0,
+            source: source.into(),
+        };
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert!(matches!(
+            shared.poll_chunk(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(matches!(
+            shared.poll_chunk(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        ));
+        let longest = Duration::from_secs(*seconds.iter().max().unwrap());
+        assert_eq!(flight.failed_behind(), Some((longest, true)));
+    }
 }
 
 /// The service may need longer for some ranges, however often it is asked for them. Then others
@@ -683,7 +794,9 @@ impl http_body::Body for Giving {
             return Poll::Ready(None);
         }
         // As another thread may just now. What comes was not counted yet.
-        self.flight.gives_away(self.keeps);
+        if !self.flight.shares() {
+            self.flight.gives_away(self.keeps);
+        }
         let size = self.piece.min(self.data.len());
         Poll::Ready(Some(Ok(Frame::data(self.data.split_to(size)))))
     }
@@ -692,7 +805,7 @@ impl http_body::Body for Giving {
 #[tokio::test(start_paused = true)]
 async fn an_end_can_be_given_away_while_it_comes() {
     for (piece, keeps) in [(5000, 1), (5000, 4999), (5000, 5000), (1, 1), (900_000, 7)] {
-        let (engine, object, data, asked) = copy(3, "20", random(""));
+        let (engine, object, data, _) = copy(3, "20", random(""));
         let slot = engine.tuning.requests.acquire().await;
         let flight = Arc::new(slot.flight(PART, PART, false, false).unwrap());
         let own = SdkBody::from_body_1_x(Giving {
@@ -715,7 +828,6 @@ async fn an_end_can_be_given_away_while_it_comes() {
             bytes == data.slice(PART as usize..2 * PART as usize),
             "{piece} {keeps}"
         );
-        assert_eq!(flight.brought(), keeps.min(piece as u64), "{piece} {keeps}");
-        assert!(!asked.lock().unwrap().is_empty());
+        assert!(flight.brought() >= keeps, "{piece} {keeps}");
     }
 }

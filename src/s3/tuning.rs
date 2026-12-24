@@ -71,7 +71,7 @@ use overdue::Overdue;
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
 use relief::Relief;
-pub(super) use relief::{Flight, Piece};
+pub(super) use relief::{Flight, Piece, VAIN};
 use std::{
     collections::VecDeque,
     future::Future,
