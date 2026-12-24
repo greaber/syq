@@ -228,10 +228,37 @@ stricthostkeychecking accept-new",
         let output = command.capture_output().unwrap();
         assert_output_ok(&output);
         assert_eq!(fs::read(self.t.path("copy")).unwrap(), b"payload");
+        self.logged()
+    }
+
+    fn logged(&self) -> Vec<String> {
         let log = self.t.path("ssh.log");
         let lines = fs::read_to_string(&log).unwrap_or_default();
         let _ = fs::remove_file(log);
         lines.lines().map(|line| line.trim().to_owned()).collect()
+    }
+
+    /// Starts a copy from or to a pipe.
+    fn piped(&self, place: &[&str]) -> std::process::Child {
+        fs::create_dir_all(self.t.runtime()).unwrap();
+        let mut command = self.syq(&["cp", "--no-tcp", "--no-progress"]);
+        command
+            .args(["--syq-path", env!("CARGO_BIN_EXE_syq")])
+            .args(place)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        // Whatever the test runner ignores, these end it.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        command.spawn_guarded().unwrap()
     }
 
     fn rsh(&self, command: &str) -> Vec<String> {
@@ -259,6 +286,61 @@ fn commands_in_a_loop_share_one_login() {
         assert_eq!(left.len(), 1, "{left:?}");
         assert!(logins.ends_with(&left[0]), "{left:?}");
         assert_eq!(fs::read_dir(logins).unwrap().count(), 1);
+    }
+}
+
+/// A copy from a pipe, or to one, takes over the login of any other copy, and
+/// leaves it to the next. Its data goes over another session.
+#[test]
+fn copies_from_and_to_pipes_share_that_login() {
+    let server = Server::new();
+    let (source, target) = (server.t.s("source"), server.t.s("copy"));
+    write(&server.t.path("source"), b"payload");
+    let upload = || {
+        let _ = fs::remove_file(&target);
+        let mut syq = server.piped(&["--src-fd", "0", "--to", "server", "--as", &target]);
+        syq.stdin.take().unwrap().write_all(b"payload").unwrap();
+        assert_output_ok(&syq.wait_with_output().unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        server.logged()
+    };
+    let download = || {
+        let syq = server.piped(&["--from", "server", &source, "--as-fd", "1"]);
+        let output = syq.wait_with_output().unwrap();
+        assert_output_ok(&output);
+        assert_eq!(output.stdout, b"payload");
+        server.logged()
+    };
+    assert_eq!(upload(), [KEPT, "joins"]);
+    assert_eq!(upload(), ["joins"; 2]);
+    assert_eq!(download(), ["joins"; 2]);
+    assert_eq!(server.copy(|_| ()), ["joins"]);
+    assert_eq!(download(), ["joins"; 2]);
+}
+
+/// Its workers can still use the login then.
+#[test]
+fn an_interrupted_copy_from_a_pipe_ends_its_login() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let server = Server::new();
+        assert_eq!(server.copy(|_| ()), [KEPT]);
+        let target = server.t.s("copy");
+        let mut syq = server.piped(&["--src-fd", "0", "--to", "server", "--as", &target]);
+        let mut pipe = syq.stdin.take().unwrap();
+        pipe.write_all(b"payload").unwrap();
+        // Both sessions have begun, and the producer goes on.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let log = server.t.path("ssh.log");
+        while fs::read_to_string(&log).map_or(0, |log| log.lines().count()) < 2 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        unsafe { libc::kill(-(syq.id() as i32), signal) };
+        let output = syq.wait_with_output().unwrap();
+        drop(pipe);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(server.logged(), ["joins", "joins", "is told to end"]);
+        assert_eq!(server.copy(|_| ()), [KEPT]);
     }
 }
 

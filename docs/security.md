@@ -500,7 +500,7 @@ forward ports or name a file by a relative path. To close another connection
 with its command, add `--rsh 'ssh -o ControlPersist=no'` if the command takes
 `--rsh`. Each of its data connections over SSH then logs in separately.
 
-An upload from a pipe can end while more of its logins are under way, also
+A copy from or to a pipe can end while more of its logins are under way, also
 through a jump host. Each of these connections closes as soon as it has logged
 in. Nothing can use it, and it forwards nothing.
 

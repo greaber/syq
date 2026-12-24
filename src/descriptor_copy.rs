@@ -135,8 +135,10 @@ pub(crate) fn run(mut args: Args) -> Result<i32> {
     let result = runtime.block_on(async {
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, term) = &mut *signals;
+        let mut hang_up = crate::process::signals::hang_up()?;
         tokio::select! {
             result = parallel::run(args, plan, controls.clone(), cancelled.clone()) => result,
+            _ = hang_up.recv() => Err(anyhow::anyhow!("descriptor copy cancelled")),
             _ = sigint.recv() => { Err(anyhow::anyhow!("descriptor copy cancelled")) },
             _ = term.recv() => Err(anyhow::anyhow!("descriptor copy cancelled")),
         }

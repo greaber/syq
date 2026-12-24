@@ -227,6 +227,7 @@ fn run_callback_phase(
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
         let mut signals = crate::process::signals::interrupt_and_terminate()?;
         let (sigint, term) = &mut *signals;
+        let mut hang_up = crate::process::signals::hang_up()?;
         let entries = stream::iter(entries)
             .map(|entry| run_callback(args, entry, &shared, &progress, cancelled.clone()))
             .buffer_unordered(args.streams.concurrency);
@@ -235,6 +236,7 @@ fn run_callback_phase(
             tokio::select! {
                 _ = sigint.recv() => {},
                 _ = term.recv() => {},
+                _ = hang_up.recv() => {},
             }
         };
         tokio::pin!(signal);
