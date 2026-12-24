@@ -1442,16 +1442,16 @@ fn open_found(
     label: &[u8],
     found: Identity,
 ) -> Result<Option<Arc<DirectoryJob>>> {
+    let goes = !parent.partials_only || is_cleanable_directory(name.to_bytes());
+    if !goes {
+        parent.descendant_kept.store(true, Ordering::SeqCst);
+    }
     let directory = match open_directory_at(&parent.directory, &name) {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     require_same_identity(found, identity_from_file(&directory)?, "directory")?;
-    let goes = !parent.partials_only || is_cleanable_directory(name.to_bytes());
-    if !goes {
-        parent.descendant_kept.store(true, Ordering::SeqCst);
-    }
     let above = parent.removal.as_ref().map(|above| above.identity.dev);
     let renumbers = if above == Some(found.dev) {
         parent.renumbers().into()

@@ -296,9 +296,13 @@ fn copy_into_one_directory(t: &Tmp) -> Command {
 /// Hold such a copy while it has temporary files in directories of their own.
 #[cfg(target_os = "linux")]
 fn hold_with_stage_directories(t: &Tmp) -> (Child, PathBuf) {
+    hold_command_with_stage_directories(t, copy_into_one_directory(t))
+}
+
+#[cfg(target_os = "linux")]
+fn hold_command_with_stage_directories(t: &Tmp, mut command: Command) -> (Child, PathBuf) {
     small_tree(t, 600);
     let (ready, continuation) = (t.path("staged"), t.path("continue"));
-    let mut command = copy_into_one_directory(t);
     command
         .env("SYQ_TEST_SMALL_STAGE_READY_FILE", &ready)
         .env("SYQ_TEST_SMALL_STAGE_CONTINUE_FILE", &continuation)
@@ -319,6 +323,22 @@ fn hold_with_stage_directories(t: &Tmp) -> (Child, PathBuf) {
     // may allow only a few open files.
     assert!(most <= 8, "{most} files at a time");
     (child, continuation)
+}
+
+/// A mount can show another owner for the files that a copy makes.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_that_show_another_owner_are_staged_in_directories_of_their_own() {
+    let t = Tmp::new();
+    let mut command = copy_into_one_directory(&t);
+    let other = unsafe { libc::geteuid() } + 1;
+    command.env("SYQ_TEST_OWN_UID", other.to_string());
+    let (child, continuation) = hold_command_with_stage_directories(&t, command);
+    release_confinement_barrier(&continuation);
+    let (status, stderr, _) = finish(child, Duration::from_secs(60));
+    assert!(status.success(), "{stderr}");
+    assert!(stage_directories(&t.path("dst/many")).is_empty());
+    assert_published_intact(&t);
 }
 
 /// Another program can put something into such a directory. The copy says so

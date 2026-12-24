@@ -94,8 +94,9 @@ struct OwnDirectory {
 }
 
 impl OwnDirectory {
-    /// Create one beside `target`.
-    fn create(target: &RootedTarget, apart: sidecars::Apart<'static>) -> Result<Self> {
+    /// Create one beside `target`, unless it would have an access list that
+    /// tells for whom (`Root::create_private_directory`).
+    fn create(target: &RootedTarget, apart: sidecars::Apart<'static>) -> Result<Option<Self>> {
         let mut random = [0; 10];
         getrandom::fill(&mut random).context("name a temporary directory")?;
         // A partial name without any of a file's (`is_stage_directory_name`).
@@ -104,16 +105,19 @@ impl OwnDirectory {
             [] => suffix.clone().into_bytes(),
             parent => [parent, suffix.as_bytes()].join(&b'/'),
         };
-        let directory = (target.root).create_private_directory(&RelativePath::new(&path)?)?;
+        let created = (target.root).create_private_directory(&RelativePath::new(&path)?)?;
+        let Some(directory) = created else {
+            return Ok(None);
+        };
         #[cfg(test)]
         CREATED.set(CREATED.get() + 1);
-        Ok(Self {
+        Ok(Some(Self {
             directory,
             path,
             label: target.label.with_file_name(&suffix),
             suffix,
             _apart: apart,
-        })
+        }))
     }
 
     /// What the `index`th file of a request is called in it.
@@ -148,7 +152,8 @@ impl FsOps {
             && under_way.others >= OTHERS
             && !self.stages_beside
             && !self.restricted_destination()
-            && run.iter().all(|&(index, _)| is_new(&puts[index]));
+            && run.iter().all(|&(index, _)| is_new(&puts[index]))
+            && self.small_writer_pool().is_some();
         let Some((_, first)) = run.first().filter(|_| worth_it) else {
             return run;
         };
@@ -162,7 +167,8 @@ impl FsOps {
             Err(anyhow!("not on this filesystem"))
         };
         let own = match created {
-            Ok(own) => own,
+            Ok(Some(own)) => own,
+            Ok(None) => return run,
             Err(error) => {
                 self.stage_beside(&format!("{error:#}"));
                 return run;
@@ -172,9 +178,7 @@ impl FsOps {
             self.uncache_rooted(&root, &target.relative);
         }
         let (this, own) = (&*self, &own);
-        let Some(pool) = this.small_writer_pool() else {
-            return run;
-        };
+        let pool = this.small_writer_pool().expect("it is there");
         let writing = this
             .operation
             .span(crate::transfer_observations::Stage::DestinationWrite);
@@ -188,12 +192,14 @@ impl FsOps {
         let mut clock = TurnClock(Some((Instant::now(), Default::default())));
         let (mut linked, mut left) = (0, Vec::new());
         pool.in_place_scope(|scope| {
-            let _turn = root.mutation_turn(&path).ok();
+            // A run that is to stop only cleans up, without waiting.
+            let goes_on = || !sidecars::stopping();
+            let _turn = goes_on().then(|| root.mutation_turn(&path).ok());
             clock.lap(|turns| &mut turns.waited);
             // As it is now, like for any publication.
-            let siblings = root.sibling_directory(&path).ok();
+            let siblings = (goes_on().then(|| root.sibling_directory(&path).ok())).flatten();
             for (index, target, staged) in staged {
-                let siblings = siblings.as_ref().filter(|_| !sidecars::stopping());
+                let siblings = siblings.as_ref().filter(|_| goes_on());
                 let is_linked = staged.as_ref().zip(siblings).is_some_and(|(staged, to)| {
                     let (_, leaf) = target.relative.leaf().expect("the name of a file");
                     own.directory.link(&staged.0, to, leaf).is_ok()
@@ -262,7 +268,6 @@ impl FsOps {
             anyhow::Ok((partial, own.directory.create_file(name.as_bytes(), mode)?))
         };
         let Ok((partial, (file, created))) = create() else {
-            own.remove_file(index);
             return (target, None);
         };
         let stage = SmallStage {

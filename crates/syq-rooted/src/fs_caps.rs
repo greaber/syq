@@ -258,8 +258,8 @@ pub struct TypeFacts {
     /// New files are staged beside their names on this network filesystem,
     /// never in a directory of their own to be linked from there
     /// (`Root::stages_apart`). CephFS keeps an inode with its first name,
-    /// so its server moves each one later when that name goes, and how SMB
-    /// servers link a file that is still open was not tested.
+    /// so its server moves each one later when that name goes, and with SMB
+    /// servers it was not tested.
     pub stages_beside: bool,
     /// Closing a descriptor reports no write error here, so a written file
     /// need not be checked by closing a duplicate of its descriptor

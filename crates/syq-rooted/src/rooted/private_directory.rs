@@ -4,11 +4,11 @@
 //! that was created here, whatever its name leads to by then. The directory
 //! is removed when it is dropped, by when it has to be empty.
 use super::{
-    component_cstring, known_created_owner, open_directory_at, own_uid, unlink_at, RelativePath,
-    Root, SiblingDirectory,
+    component_cstring, created_owner, open_directory_at, own_uid, unlink_at, RelativePath, Root,
+    SiblingDirectory,
 };
 use crate::sys::{open_at, proc_fd_path, retry_zero};
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use std::ffi::CString;
 use std::fs::{File, Metadata};
 use std::io;
@@ -32,22 +32,25 @@ struct Entry {
 
 impl Root {
     /// Create the missing directory `path` for this account alone. This fails
-    /// on a filesystem whose permissions do not keep others out. It also fails
-    /// if new entries beside it get something of an access list, since what is
+    /// on a filesystem whose permissions do not keep others out. None if new
+    /// entries beside it get something of an access list, since what is
     /// created in this directory may not get the same.
-    pub fn create_private_directory(&self, path: &RelativePath) -> Result<PrivateDirectory> {
+    pub fn create_private_directory(
+        &self,
+        path: &RelativePath,
+    ) -> Result<Option<PrivateDirectory>> {
         let found = self.resolve_parent(path)?;
-        ensure!(
-            !crate::inode_metadata::passes_on_acl(found.directory())?,
-            "new entries of the directory inherit an access list"
-        );
+        if crate::inode_metadata::passes_on_acl(found.directory())? {
+            return Ok(None);
+        }
         let parent = found.directory().try_clone()?;
         found.create_directory(0o700)?;
-        PrivateDirectory::open(Entry {
+        let entry = Entry {
             parent,
             name: found.leaf.clone(),
             label: path.label(),
-        })
+        };
+        PrivateDirectory::open(entry).map(Some)
     }
 }
 
@@ -55,10 +58,11 @@ impl PrivateDirectory {
     fn open(entry: Entry) -> Result<Self> {
         let directory = open_directory_at(&entry.parent, entry.name.as_bytes())?;
         let metadata = directory.metadata()?;
-        // Whoever can write to the parent can have put another one there.
+        // Whoever can write to the parent can have put another one there. A
+        // mount can show another owner for everything that is ours.
         let owner = metadata.uid();
         ensure!(
-            owner == own_uid() || Some(owner) == known_created_owner(metadata.dev()),
+            owner == own_uid() || Some(owner) == created_owner(&directory, metadata.dev()),
             "a new directory belongs to somebody else"
         );
         ensure!(
@@ -80,14 +84,17 @@ impl PrivateDirectory {
             libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC;
         let name = component_cstring(name);
         let file = open_at(self.directory.as_raw_fd(), &name, flags, mode & 0o777)?;
-        let created = file.metadata()?;
-        ensure!(
+        let as_asked = |created: &Metadata| {
             created.is_file()
                 && (created.nlink(), created.len()) == (1, 0)
                 && created.uid() == self.owner
-                && created.mode() & 0o7777 & !mode == 0,
-            "a new file is not as it was asked for"
-        );
+                && created.mode() & 0o7777 & !mode == 0
+        };
+        let Some(created) = file.metadata().ok().filter(as_asked) else {
+            drop(file);
+            let _ = unlink_at(self.directory.as_raw_fd(), &name, 0);
+            bail!("a new file is not as it was asked for");
+        };
         Ok((file, created))
     }
 
@@ -161,6 +168,7 @@ mod tests {
         let root = Root::open(tree.path()).unwrap();
         let own = root
             .create_private_directory(&relative("many/own"))
+            .unwrap()
             .unwrap();
         let mode = |name: &str| fs::metadata(path(name)).unwrap().mode() & 0o777;
         assert_eq!(mode("many/own"), 0o700);
@@ -222,7 +230,8 @@ mod tests {
     fn a_directory_that_is_not_empty_yet_goes_a_little_later() {
         let tree = crate::test_support::tempdir().unwrap();
         let root = Root::open(tree.path()).unwrap();
-        let own = root.create_private_directory(&relative("own")).unwrap();
+        let own = root.create_private_directory(&relative("own"));
+        let own = own.unwrap().unwrap();
         // As if a file that was removed there were still open.
         let hidden = tree.path().join("own/.fuse_hidden");
         fs::write(&hidden, b"").unwrap();
@@ -244,6 +253,7 @@ mod tests {
         let root = Root::open(tree.path()).unwrap();
         let own = root
             .create_private_directory(&relative("many/own"))
+            .unwrap()
             .unwrap();
         let (mut file, _) = own.create_file(b"staged", 0o600).unwrap();
         file.write_all(b"new").unwrap();
