@@ -80,7 +80,6 @@ fn hello_ok() -> Response {
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: None,
-        number: None,
     }
 }
 
@@ -1458,7 +1457,6 @@ fn hello_carries_destination_initialization_before_readiness() {
                 platform: crate::identity::platform(),
                 supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
                 ssh_worker_ticket: None,
-                number: None,
             })
             .unwrap();
     });

@@ -308,6 +308,7 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
                 destination: None,
                 copy_sources: Vec::new(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -611,6 +612,7 @@ struct TestWorker {
 
 impl TestWorker {
     fn new(authority: &Arc<crate::restricted::RestrictedAuthority>, gate: &Arc<Gate>) -> Self {
+        static NUMBERS: AtomicU32 = AtomicU32::new(1);
         let (socket, served) = tcp_test_pair();
         let (authority, gate) = (authority.clone(), gate.clone());
         let server = std::thread::spawn(move || {
@@ -626,15 +628,18 @@ impl TestWorker {
         });
         let mut reader = FrameReader::new(socket.try_clone().unwrap());
         let mut writer = FrameWriter::new(socket, true);
-        writer.write_msg(&tcp_test_hello(b"")).unwrap();
-        let hello = reader.read_msg::<Response>().unwrap();
-        let Response::HelloOk { number, .. } = hello else {
-            panic!("{hello:?}");
-        };
+        let its_number = NUMBERS.fetch_add(1, Ordering::Relaxed).into();
+        let mut hello = tcp_test_hello(b"");
+        if let Request::Hello { number, .. } = &mut hello {
+            *number = Some(its_number);
+        }
+        writer.write_msg(&hello).unwrap();
+        let answer = reader.read_msg::<Response>().unwrap();
+        assert!(matches!(answer, Response::HelloOk { .. }), "{answer:?}");
         Self {
             reader,
             writer,
-            number: number.unwrap(),
+            number: its_number,
             server,
         }
     }
@@ -845,6 +850,7 @@ fn a_restricted_connection_with_a_streamed_patch_open_carries_nothing_else() {
                     destination: None,
                     copy_sources: Vec::new(),
                 },
+                number: None,
             })
             .unwrap();
         (socket, reader, writer)
@@ -1242,6 +1248,7 @@ fn a_read_stream_does_not_hold_room_its_stop_needs() {
                 roots: vec![source],
                 send_budget: None,
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1382,6 +1389,7 @@ fn tcp_server_joins_request_reader_on_shutdown() {
                 roots: vec![source],
                 send_budget: None,
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1625,6 +1633,7 @@ fn rejected_destination_ticket_is_not_acknowledged_as_ready() {
                 }),
                 copy_sources: Vec::new(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1701,6 +1710,7 @@ fn rejected_source_ticket_is_not_acknowledged_as_ready() {
                 roots: vec![source],
                 send_budget: None,
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1721,6 +1731,7 @@ fn tcp_test_hello(token: &[u8]) -> Request {
             destination: None,
             copy_sources: Vec::new(),
         },
+        number: None,
     }
 }
 
@@ -1817,6 +1828,7 @@ fn a_refused_tcp_connection_ends_in_order() {
         debug: false,
         token: b"refused".to_vec(),
         role: ConnectionRole::Control,
+        number: None,
     };
     requests.write_msg(&hello).unwrap();
     let serving = {
@@ -2089,6 +2101,7 @@ fn authenticated_worker(port: u16, token: &[u8]) -> std::result::Result<TcpStrea
             destination: None,
             copy_sources: Vec::new(),
         },
+        number: None,
     })?;
     match reader.read_msg::<Response>()? {
         Response::HelloOk { .. } => Ok(socket),
@@ -2234,6 +2247,7 @@ fn stream_worker_rebinds_only_live_files_from_its_original_session() {
                 ticket: read.clone(),
                 settings: Settings::default(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -2427,6 +2441,7 @@ fn a_receiver_ends_after_the_workers_handed_to_it_report_their_end() {
                 }),
                 copy_sources: Vec::new(),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -2515,6 +2530,7 @@ fn a_scan_without_a_registered_source_or_destination_root_is_refused() {
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -2643,6 +2659,7 @@ fn changes_that_follow_files_are_only_made_if_these_were_written() {
         debug: false,
         token: Vec::new(),
         role: ConnectionRole::Control,
+        number: None,
     });
     assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
     let selected = ask(Request::CheckOperatorDirectory {
@@ -2799,6 +2816,7 @@ impl TestControl {
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
+            number: None,
         });
         assert!(matches!(hello, Response::HelloOk { .. }), "{hello:?}");
         control
@@ -3047,6 +3065,7 @@ fn a_client_that_is_far_gets_its_replies_in_a_stronger_codec() {
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
+            number: None,
         })
         .unwrap();
     let hello = FrameReader::new(client.try_clone().unwrap()).read_msg::<Response>();

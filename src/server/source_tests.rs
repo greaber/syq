@@ -39,6 +39,7 @@ impl Channel {
             debug: false,
             token: Vec::new(),
             role,
+            number: None,
         })
     }
 
@@ -140,6 +141,7 @@ fn restricted_controls_report_only_requested_capacity_after_authorization() {
             debug: false,
             token: Vec::new(),
             role: ConnectionRole::Control,
+            number: None,
         });
         assert!(matches!(hello, Response::HelloOk { .. }));
         assert!(matches!(
@@ -298,6 +300,7 @@ fn a_restricted_receiver_checks_each_of_several_scans() {
         debug: false,
         token: Vec::new(),
         role: ConnectionRole::Control,
+        number: None,
     });
     assert!(matches!(hello, Response::HelloOk { .. }));
     let path = |name: &str| dir.path().join(name).as_os_str().as_bytes().to_vec();
@@ -504,6 +507,7 @@ fn tree_reads_require_an_ordinary_control() {
         debug: false,
         token: Vec::new(),
         role: ConnectionRole::Control,
+        number: None,
     });
     assert!(matches!(hello, Response::HelloOk { .. }));
     assert!(
@@ -1045,6 +1049,7 @@ fn approved_source_tcp_requires_encryption_and_keeps_workers_read_only() {
                 roots,
                 send_budget: Some(budget),
             },
+            number: None,
         })
         .unwrap();
     assert!(matches!(
@@ -1211,6 +1216,7 @@ fn approved_source_control_disconnect_revokes_tcp_while_control_response_is_busy
             debug: false,
             token,
             role: role.clone(),
+            number: None,
         })
         .unwrap();
     assert!(matches!(

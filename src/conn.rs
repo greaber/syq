@@ -3716,7 +3716,7 @@ impl RemoteSpec {
         let mut args = vec!["--server".to_owned()];
         if self.runs_this_build() {
             args.push("--hello".into());
-            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control);
+            let hello = hello_request(true, false, Vec::new(), ConnectionRole::Control, None);
             args.push(encoded_hello(true, hello)?);
         }
         Ok(crate::session_pool::PoolEndpoint {
@@ -4164,7 +4164,13 @@ impl RemoteSpec {
             server_args.push("--hello".into());
             server_args.push(encoded_hello(
                 compress,
-                hello_request(compress, crate::output::debug(), Vec::new(), role.clone()),
+                hello_request(
+                    compress,
+                    crate::output::debug(),
+                    Vec::new(),
+                    role.clone(),
+                    None,
+                ),
             )?);
         }
         // An enrolled receiver reads its admission frame before anything
@@ -5269,6 +5275,10 @@ impl RemoteSpec {
         };
         let udp = (transport.udp.zip(transport.data_socket.as_ref()))
             .map(|(udp, socket)| Replaceable::new(udp, socket, &role));
+        let mut given_up = given_up::Membership::new(&self.given_up);
+        if matches!(role, ConnectionRole::DestinationWorker { .. }) {
+            given_up.set_number(Some(given_up::next_number()));
+        }
         let conn = RemoteConn {
             batch_receipts,
             transport_stop: transport.pacing.as_ref().map(|p| p.scheduler.clone()),
@@ -5284,7 +5294,7 @@ impl RemoteSpec {
             reader: Some(reader),
             label: transport.label,
             dead: false,
-            given_up: given_up::Membership::new(&self.given_up),
+            given_up,
             rpc_observation: None,
             write_stream: None,
             peer: None,
@@ -6083,12 +6093,14 @@ pub(crate) fn hello_request(
     debug: bool,
     token: Vec<u8>,
     role: ConnectionRole,
+    number: Option<u64>,
 ) -> Request {
     Request::Hello {
         compress,
         debug,
         token,
         role,
+        number,
     }
 }
 
@@ -6116,7 +6128,7 @@ fn hello(
     role: ConnectionRole,
 ) -> Result<RemoteConn> {
     let worker = !matches!(role, ConnectionRole::Control);
-    conn.send(hello_request(compress, crate::output::debug(), token, role))?;
+    conn.send_hello(compress, token, role)?;
     receive_hello(conn, worker)
 }
 
@@ -6127,6 +6139,12 @@ fn receive_hello(mut conn: RemoteConn, worker: bool) -> Result<RemoteConn> {
 }
 
 impl RemoteConn {
+    fn send_hello(&mut self, compress: bool, token: Vec<u8>, role: ConnectionRole) -> Result<()> {
+        let number = self.given_up.number();
+        let debug = crate::output::debug();
+        self.send(hello_request(compress, debug, token, role, number))
+    }
+
     /// The `answer` to the Hello.
     fn take_hello(&mut self, answer: Result<Response>, worker: bool) -> Result<()> {
         match answer {
@@ -6135,9 +6153,7 @@ impl RemoteConn {
                 platform,
                 supports_confined_socket_nodes,
                 ssh_worker_ticket,
-                number,
             }) => {
-                self.given_up.set_number(number);
                 self.peer = Some(PeerInfo {
                     descriptors,
                     platform,
@@ -6470,6 +6486,7 @@ impl Endpoint {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn connect_with_copy_capabilities(
         &self,
         compress: bool,
@@ -6557,7 +6574,10 @@ impl Endpoint {
                         return Ok(Box::new(conn));
                     }
                     let wanted = Wanted {
-                        unanswered: wanted.unanswered && may_be_unanswered(&info),
+                        // The answer of a process on this machine takes no time.
+                        unanswered: wanted.unanswered
+                            && !spec.local_process
+                            && may_be_unanswered(&info),
                         ..wanted
                     };
                     match spec.connect_data(&info, wanted) {

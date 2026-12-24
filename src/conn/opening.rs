@@ -1,7 +1,7 @@
 //! Data connections that are used before the server has said that they are open.
 //!
-//! The answer to a connection's Hello takes a round trip. A worker that downloads
-//! does not wait for it: what it asks for follows the Hello at once. By then the
+//! The answer to a connection's Hello takes a round trip. A copy's worker does not
+//! wait for it: what it asks for, or sends, follows the Hello at once. By then the
 //! path is known to work, from the probes. So that the server does not accept the
 //! connection is rare, but it can happen, and then
 //!
@@ -12,7 +12,9 @@
 //! - the next connection goes another way, or the copy fails, as if the worker had
 //!   waited (`Endpoint::failed_to_open`).
 //!
-//! All that such a worker asks of the server is to read, which can be repeated.
+//! What such a worker asked for can still be on its way to the server then. Reading
+//! can be repeated. Of what a receiver would change, it does nothing any more once
+//! others have named the connection to it (`given_up`).
 
 use super::*;
 use std::sync::Arc;
@@ -56,7 +58,7 @@ pub(super) fn begin(
     role: ConnectionRole,
     unopened: Unopened,
 ) -> Result<RemoteConn> {
-    conn.send(hello_request(compress, crate::output::debug(), token, role))?;
+    conn.send_hello(compress, token, role)?;
     conn.deferred.pending.push_back(Deferred::Hello);
     conn.deferred.hello = Some(unopened);
     Ok(conn)
@@ -147,21 +149,17 @@ impl RemoteSpec {
 }
 
 impl Endpoint {
-    /// [`Self::connect_with_sources`] for a worker that goes on if the connection
-    /// turns out not to work (`Conn::unopened`).
+    /// A connection for a worker that goes on if it turns out not to work
+    /// (`Conn::unopened`).
     /// `turn` is as [`Self::failed_to_open`] said, if that was asked before.
-    pub(crate) fn connect_source_worker(
+    pub(crate) fn connect_worker(
         &self,
         compress: bool,
-        roots: Vec<RegisteredSourceRoot>,
+        role: ConnectionRole,
         first_worker: bool,
         turn: Option<usize>,
         setups: &Arc<WorkerSetups>,
     ) -> Result<Box<dyn Conn>> {
-        let role = ConnectionRole::SourceWorker {
-            roots,
-            send_budget: None,
-        };
         let wanted = Wanted {
             compress,
             role,

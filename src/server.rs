@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 mod given_up;
+pub(crate) use given_up::forget as forget_connections;
 mod interfaces;
 mod udp;
 use interfaces::{local_addrs, BoundFamilies};
@@ -1213,6 +1214,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
 
     let debug;
     let role;
+    let number;
     // Held for the life of the connection; dropping it releases the worker
     // permit even when a later request fails.
     let _permit: Option<ConnectionPermit>;
@@ -1224,8 +1226,10 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             debug: d,
             token,
             role: requested_role,
+            number: its_number,
         } => {
             debug = d;
+            number = its_number;
             if let Some(t) = &expect_token {
                 if !bool::from(token.ct_eq(t)) {
                     bail!("bad token on data connection");
@@ -1262,8 +1266,8 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
             };
             role = requested_role;
             #[cfg(debug_assertions)]
-            if !over_ssh {
-                refuse_data_connection_for_test(&role, &mut w)?;
+            if data_socket.is_some() {
+                refuse_data_connection_for_test(&mut w)?;
             }
             w.compress = compress;
         }
@@ -1306,8 +1310,9 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
     if let Some(authority) = &authority {
         authority.configure_session(&mut ops);
     }
-    worker = matches!(&role, ConnectionRole::DestinationWorker { .. })
-        .then(|| given_up::Worker::new(&ops));
+    worker = number
+        .map(|number| given_up::Worker::new(&ops, number))
+        .transpose()?;
     let stop = ops.stop();
     // The copy, or this process, is about to end.
     let ending = {
@@ -1446,7 +1451,6 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         platform: crate::identity::platform(),
         supports_confined_socket_nodes: crate::identity::supports_confined_socket_nodes(),
         ssh_worker_ticket: if is_control { ssh_worker_ticket } else { None },
-        number: worker.as_ref().map(given_up::Worker::number),
     })?;
 
     if let Some(pending) = handshake_pending {
@@ -1554,7 +1558,7 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
         };
         // It only holds back this copy's own workers, so it needs no authority.
         if let Request::GaveUp(numbers) = &req {
-            given_up::give_up(ops.stage_scope(), numbers);
+            given_up::give_up(ops.stage_scope(), numbers)?;
             continue;
         }
         // Nor does this, which only changes how the copy's replies are sent.
@@ -2564,19 +2568,16 @@ fn tcp_listen(
     Ok((port, families, effective_congestion_control))
 }
 
-/// Tests have the first data connections of a download end instead of an answer
+/// Tests have the first data connections to another machine end instead of an answer
 /// to their Hello, or refused: `ends 2`, `refuses 1`.
 #[cfg(debug_assertions)]
-fn refuse_data_connection_for_test<W: Write>(
-    role: &ConnectionRole,
-    w: &mut FrameWriter<W>,
-) -> Result<()> {
+fn refuse_data_connection_for_test<W: Write>(w: &mut FrameWriter<W>) -> Result<()> {
     static SEEN: AtomicU32 = AtomicU32::new(0);
     let wanted = std::env::var("SYQ_TEST_DATA_HELLO").unwrap_or_default();
     let Some((what, count)) = wanted.split_once(' ') else {
         return Ok(());
     };
-    if !matches!(role, ConnectionRole::SourceWorker { .. })
+    if std::env::args().any(|argument| argument == "--local-receiver")
         || SEEN.fetch_add(1, Relaxed) >= count.parse()?
     {
         return Ok(());

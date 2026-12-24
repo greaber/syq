@@ -417,6 +417,7 @@ mod tests {
                 debug: false,
                 token: Vec::new(),
                 role,
+                number: None,
             })?;
             Ok((channel, hello))
         }

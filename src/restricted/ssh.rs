@@ -259,6 +259,7 @@ mod tests {
             debug: false,
             token: Vec::new(),
             role,
+            number: None,
         })?;
         let mut reader = FrameReader::new(output);
         match reader.read_msg::<Response>()? {
