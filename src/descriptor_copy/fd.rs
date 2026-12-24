@@ -271,10 +271,19 @@ impl Descriptor {
         policy: super::metadata::Policy,
         source: Option<crate::proto::Meta>,
     ) -> Result<()> {
+        self.check_writes()?;
         if self.metadata.is_some() {
             policy.apply(&self.file, source)?;
         }
         Ok(())
+    }
+    /// Fail if the output is a file and its filesystem did not keep what was
+    /// written, as far as closing a descriptor says so.
+    pub(crate) fn check_writes(&self) -> Result<()> {
+        if self.metadata.is_none() {
+            return Ok(());
+        }
+        crate::fsops::check_destination_writes(&self.file, std::path::Path::new("output"))
     }
     fn check_cancelled(&self) -> Result<()> {
         if self.cancelled.load(Relaxed) {

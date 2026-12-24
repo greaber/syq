@@ -6,6 +6,7 @@
 //! On Linux FAT and exFAT, small puts instead finish one file before
 //! staging the next to limit temporary directory entries.
 use super::*;
+use crate::write_gate::HeldFile;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -143,7 +144,7 @@ pub(super) struct SmallStage {
     target: RootedTarget,
     partial: RelativePath,
     label: PathBuf,
-    file: File,
+    file: HeldFile,
     /// Made as a clone of the file its patch replaces, as macOS clones.
     cloned: bool,
     /// Read right after the sidecar was opened, when an NFS client answers
@@ -1470,7 +1471,7 @@ impl FsOps {
             )));
         }
         self.uncache_rooted(&target.root, &target.relative);
-        self.write_patch_in_place(&target, &file, opened.dev(), patch)
+        self.write_patch_in_place(&target, &file.into(), opened.dev(), patch)
             .map(Updated::InPlace)
             .map_err(failed(false, true))
     }
@@ -1484,7 +1485,7 @@ impl FsOps {
     fn write_patch_in_place(
         &self,
         target: &RootedTarget,
-        file: &File,
+        file: &HeldFile,
         dev: u64,
         patch: &SmallPatch,
     ) -> Result<Option<(u64, u64)>> {
@@ -2470,7 +2471,7 @@ impl FsOps {
                     target,
                     partial,
                     label,
-                    file,
+                    file: file.into(),
                     cloned: true,
                     created,
                     replaced: None,

@@ -4580,6 +4580,7 @@ impl Engine {
         // earlier run's progress for the next.
         let (mut record, file) =
             self.new_download_state(root, &job.path, &object, part_size, &state, donor.is_none())?;
+        let file = Arc::new(file);
         let mut seeded = std::collections::BTreeSet::new();
         // The earlier partial's bytes go only into a partial no one else
         // can read them in, as they could not there (`fsops::SeedAccess`);
@@ -4613,7 +4614,7 @@ impl Engine {
             record.part_key = old.part_key.or(record.part_key);
             let (parts, checks) = (old.parts.clone(), (old.part_check(), record.part_check()));
             let downloaded = recorded_bytes(&parts, size, part_size);
-            let output = file.try_clone()?;
+            let output = file.clone();
             let copied = tokio::task::spawn_blocking(move || {
                 seed_download_parts(&donor, &output, (size, part_size), &parts, checks, &|| {
                     Ok(())
@@ -4704,7 +4705,6 @@ impl Engine {
             )),
             _ => error,
         };
-        let file = Arc::new(file);
         let allocation = file.clone();
         let allocated =
             tokio::task::spawn_blocking(move || super::writer::allocate(&allocation, size))

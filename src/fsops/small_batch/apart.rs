@@ -563,7 +563,7 @@ impl FsOps {
             target,
             partial,
             label: own.label.join(name),
-            file,
+            file: file.into(),
             cloned: false,
             created,
             replaced: None,

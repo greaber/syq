@@ -730,6 +730,7 @@ impl Root {
         #[cfg(debug_assertions)]
         if [
             "SYQ_TEST_FAIL_WRITER_CLOSE",
+            "SYQ_TEST_FAIL_FIRST_CLOSE",
             "SYQ_TEST_CONSERVATIVE_FILESYSTEM",
         ]
         .iter()

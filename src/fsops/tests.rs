@@ -617,16 +617,8 @@ fn small_batch_reads_sparse_sources_without_seeking_extents() {
     assert_eq!(blocks[0].as_ref().unwrap().data, fs::read(&path).unwrap());
     // pread leaves the newly opened descriptor at zero; an extent scan
     // through the isolated data block would leave it at the following hole.
-    assert_eq!(
-        ops.fds
-            .values()
-            .next()
-            .unwrap()
-            .file()
-            .stream_position()
-            .unwrap(),
-        0
-    );
+    let mut cached: &File = ops.fds.values().next().unwrap().file();
+    assert_eq!(cached.stream_position().unwrap(), 0);
 }
 
 #[test]
@@ -4914,7 +4906,7 @@ fn rooted_descriptor_cache_distinguishes_roots_with_the_same_relative_name() {
     };
     for (root, path) in [(&first_root, &first), (&second_root, &second)] {
         let file = File::options().write(true).open(path.join("same")).unwrap();
-        stages::hold(held(root), &relative, &file, None, false, u64::MAX).unwrap();
+        stages::hold(held(root), &relative, file.into(), None, false, u64::MAX).unwrap();
     }
 
     let first_inode = operations
@@ -5436,7 +5428,7 @@ fn seed_basis_hashes_retry_bytes_without_rewriting_them() {
         .write(true)
         .open(&partial)
         .unwrap();
-    stages::hold(held, &relative, &file, None, true, u64::MAX).unwrap();
+    stages::hold(held, &relative, file.into(), None, true, u64::MAX).unwrap();
     // Retried bytes are compared with source block hashes, independently
     // of the hash used to check transported payloads.
     ops.set_hash_policy(crate::hashing::HashPolicy {
@@ -5928,14 +5920,14 @@ fn open_held_or_new(
     label: &Path,
     mode: u32,
     widest: Option<u32>,
-) -> Result<(File, OpenedPartial)> {
+) -> Result<(crate::write_gate::HeldFile, OpenedPartial)> {
     let root = held.root;
     if let HeldStage::Reused(file, len) = ops.reuse_held_stage(held, relative, label, widest)? {
         return Ok((file, OpenedPartial::Reused(len)));
     }
     let policy = StagePolicy::new(Sidecar::Partial).mode(mode);
     let (file, created) = ops.create_stage_file(root, relative, label, policy)?;
-    Ok((file, OpenedPartial::Created(created)))
+    Ok((file.into(), OpenedPartial::Created(created)))
 }
 
 #[test]
@@ -6077,9 +6069,8 @@ fn one_connections_probe_does_not_decide_for_another() {
             copy_id: &copy_id,
             inplace: false,
         };
-        stages::hold(held, &relative, &file, None, true, u64::MAX).unwrap();
         // Held open, its inode number cannot be given to a replacement.
-        file
+        stages::hold(held, &relative, file.into(), None, true, u64::MAX).unwrap()
     };
     FORCED_MODE.set(Some(0o755));
     let mut first = destination_ops(temporary.path());
@@ -6163,7 +6154,7 @@ fn a_held_stage_that_is_not_resumed_is_replaced_owner_only() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     let held = File::options().read(true).write(true).open(&path).unwrap();
     let held_for = stages::of(0, &target, &copy_id, false);
-    stages::hold(held_for, &relative, &held, None, true, u64::MAX).unwrap();
+    let held = stages::hold(held_for, &relative, held.into(), None, true, u64::MAX).unwrap();
     let policy = StagePolicy::new(Sidecar::Partial)
         .mode(0o644)
         .keeps_owner_access()
@@ -10299,6 +10290,112 @@ fn late_close_is_reported_before_identity_conditioned_publication() {
     }
 }
 
+/// A filesystem can say only once that a write failed, to whatever closes a
+/// descriptor of the file next. A connection that ends, or makes room for other
+/// files, is told instead of Finalize, which must fail all the same, also when
+/// it is sent again. What was written is not resumed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_write_error_that_another_close_was_told_fails_the_file() {
+    use crate::write_gate::FAIL_CLOSES;
+    let meta = Meta {
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        mtime: 1_500_000_000,
+        mtime_nsec: 0,
+        inode_metadata: None,
+    };
+    let data = b"new contents";
+    for (inplace, told) in [
+        (false, "a connection"),
+        (false, "the cache"),
+        (true, "a connection"),
+    ] {
+        let context = format!("inplace={inplace}, told {told}");
+        let directory = crate::test_support::tempdir().unwrap();
+        let connect = || {
+            let mut ops = destination_ops(directory.path());
+            ops.set_hash_policy(crate::hashing::HashPolicy::default());
+            #[cfg(target_os = "linux")]
+            ops.destination_root
+                .as_ref()
+                .unwrap()
+                .assume_quiet_close_for_test(false);
+            ops
+        };
+        let copy_id = [85; 16];
+        let target = || PartialTarget {
+            path: b"target",
+            id: &copy_id,
+        };
+        let write = |ops: &mut FsOps, attempt| {
+            let prepared = ops
+                .prepare(
+                    target(),
+                    PrepareOptions {
+                        size: data.len() as u64,
+                        inplace,
+                        mode: 0o600,
+                        attempt,
+                        create_if_missing: true,
+                        group: None,
+                        update: None,
+                    },
+                )
+                .unwrap();
+            let old = prepared.has_candidates.then(|| {
+                let seeded = ops.seed_basis(target(), data.len() as u64, 1 << 16, None, attempt);
+                seeded.unwrap().hashes
+            });
+            assert_eq!(prepared.partial_size, None, "{context}: resumed");
+            assert!(old.is_none_or(|old| old.is_empty()), "{context}: resumed");
+            ops.write_range(target(), inplace, attempt, 0, content_digest(data), data)
+                .unwrap();
+        };
+        let finalize = |ops: &mut FsOps| {
+            ops.finalize(
+                b"target",
+                inplace,
+                &copy_id,
+                &meta,
+                flags::TIMES,
+                TargetCondition::Absent,
+            )
+        };
+        let mut writer = connect();
+        let mut other = connect();
+        write(&mut writer, 0);
+        FAIL_CLOSES.set(1);
+        if told == "the cache" {
+            while !writer.fds.is_empty() {
+                let oldest = writer.fd_order.remove(0);
+                writer.fds.remove(&oldest);
+            }
+        }
+        drop(writer);
+        assert_eq!(FAIL_CLOSES.get(), 0, "{context}");
+        for _ in 0..2 {
+            let error = finalize(&mut other).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("check destination writes"),
+                "{context}: {error:#}"
+            );
+        }
+        if inplace {
+            continue;
+        }
+        assert!(!directory.path().join("target").exists(), "{context}");
+        write(&mut other, 1);
+        finalize(&mut other).unwrap();
+        assert_eq!(
+            fs::read(directory.path().join("target")).unwrap(),
+            data,
+            "{context}"
+        );
+    }
+}
+
 /// A written file is checked by closing a duplicate of its descriptor
 /// wherever a close can report a write error, and not on a root's own
 /// filesystem when its close reports none. A file on another device, or one
@@ -10384,7 +10481,8 @@ fn written_files_are_checked_at_close_only_where_a_close_reports() {
     let directory = crate::test_support::tempdir().unwrap();
     let root = Root::open(directory.path()).unwrap();
     root.assume_quiet_close_for_test(true);
-    let file = File::create(directory.path().join("file")).unwrap();
+    let file: crate::write_gate::HeldFile =
+        File::create(directory.path().join("file")).unwrap().into();
     let dev = file.metadata().unwrap().dev();
     let label = Path::new("file");
     super::partial::check_written_file(&root, Some(dev), &file, label).unwrap();
