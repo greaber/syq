@@ -101,6 +101,64 @@ impl SourceExtents {
     }
 }
 
+/// What a copy finds at a place in its source, and where that ends.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Span {
+    Data(u64),
+    Hole(u64),
+}
+
+/// The data and holes of a source that is copied from its start to its end.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct Spans {
+    extents: SourceExtents,
+    /// The data that was found up to `end`.
+    data: std::collections::VecDeque<(u64, u64)>,
+    end: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Spans {
+    /// Look ahead this far at a time. A source that changes meanwhile is then
+    /// seen much as one that is read.
+    const WINDOW: u64 = 64 << 20;
+
+    /// Whether to look for holes in a file. The kernel itself knows them for these
+    /// filesystems, also while data is not written out yet. A network filesystem
+    /// or FUSE relies on others for that. OpenZFS before 2.1.14 and 2.2.2 can take
+    /// data for a hole that was written just before (openzfs/zfs#15526).
+    pub(crate) fn worthwhile(kind: u32, metadata: &std::fs::Metadata) -> bool {
+        use syq_rooted::fs_caps::{BTRFS_SUPER_MAGIC, XFS_SUPER_MAGIC};
+        const EXT4: u32 = libc::EXT4_SUPER_MAGIC as u32;
+        const TMPFS: u32 = libc::TMPFS_MAGIC as u32;
+        matches!(kind, EXT4 | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS)
+            && metadata.blocks().saturating_mul(512) < metadata.len()
+    }
+
+    /// What is at `pos` in a source of `size` bytes. `pos` never goes back.
+    pub(crate) fn at(&mut self, file: &File, pos: u64, size: u64) -> io::Result<Span> {
+        debug_assert!(pos < size);
+        if pos >= self.end {
+            self.end = size.min(pos.saturating_add(Self::WINDOW));
+            let data = match self.extents.scan(file, pos, self.end)? {
+                ExtentScan::Sparse(data) => data,
+                ExtentScan::Dense | ExtentScan::Unsupported => vec![(pos, self.end)],
+            };
+            self.data = data.into();
+        }
+        while self.data.front().is_some_and(|&(_, stop)| stop <= pos) {
+            self.data.pop_front();
+        }
+        Ok(match self.data.front() {
+            Some(&(start, stop)) if start <= pos => Span::Data(stop),
+            Some(&(start, _)) => Span::Hole(start),
+            None => Span::Hole(self.end),
+        })
+    }
+}
+
 /// Keep the largest holes. Each joined span will be read in full, so a
 /// plan that drops a gap can only read more source bytes.
 fn join_short_gaps(extents: &mut Vec<(u64, u64)>, limit: usize) {
@@ -643,6 +701,60 @@ fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_source_is_data_and_holes_in_turn() {
+        const MIB: u64 = 1 << 20;
+        let directory = crate::test_support::tempdir().unwrap();
+        let path = directory.path().join("source");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        let size = 3 * Spans::WINDOW + 10;
+        file.set_len(size).unwrap();
+        for at in [2 * MIB, Spans::WINDOW - MIB, 2 * Spans::WINDOW + MIB] {
+            file.write_all_at(&vec![1; 2 << 20], at).unwrap();
+        }
+        file.sync_all().unwrap();
+        let metadata = file.metadata().unwrap();
+        let kind = syq_rooted::fs_caps::file_system_of(&file).unwrap().magic();
+        // The filesystem decides whether there are holes at all, and where they end.
+        assert!(!Spans::worthwhile(0, &metadata));
+        let mut spans = Spans::default();
+        let (mut at, mut data) = (0, 0);
+        while at < size {
+            let end = match spans.at(&file, at, size).unwrap() {
+                Span::Data(end) => {
+                    data += end - at;
+                    end
+                }
+                Span::Hole(end) => {
+                    let mut hole = vec![9; (end - at) as usize];
+                    file.read_exact_at(&mut hole, at).unwrap();
+                    assert!(hole.iter().all(|byte| *byte == 0), "{at}..{end}");
+                    end
+                }
+            };
+            assert!(at < end && end <= size);
+            // Asking again, or within it, gives the same.
+            let again = spans.at(&file, end - 1, size).unwrap();
+            assert!(matches!(again, Span::Data(e) | Span::Hole(e) if e == end));
+            at = end;
+        }
+        assert!(data >= 6 * MIB);
+        if Spans::worthwhile(kind, &metadata) {
+            assert!(data < 8 * MIB, "{data} bytes on {kind:#x}");
+        }
+        // A source that ends before it should.
+        file.set_len(size - MIB).unwrap();
+        let end = Spans::default().at(&file, size - 8192, size);
+        let sees_holes = metadata.blocks() * 512 < size;
+        assert_eq!(end.is_err(), sees_holes, "{end:?}");
+    }
 
     fn write_hole_at(file: &File, offset: u64, len: u64, mode: HoleWrite) -> io::Result<u64> {
         mode.writer(file).gap(offset, len)

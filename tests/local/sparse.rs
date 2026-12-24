@@ -777,3 +777,158 @@ fn sparse_in_place_update_overwrites_nonzero_data_over_wire() {
         }
     }
 }
+
+/// A copy on one machine reads and writes only the data of a file with holes. What
+/// it leaves is the same as if it had read all of it: without `--sparse`, a file with
+/// room for its holes.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn local_copies_skip_the_holes_of_their_source() {
+    const MIB: u64 = 1 << 20;
+    let t = Tmp::new();
+    // Holes at the start, in the middle, across the 64 MiB that are looked at
+    // together, and at the end, which is not at the end of a block.
+    let total = 150 * MIB + 77;
+    let extents: [(u64, Vec<u8>); 4] = [
+        (3 * MIB + 5, prng(70_000, 1)),
+        (
+            9 * MIB,
+            [prng(4096, 2), vec![0; 1 << 20], prng(9000, 3)].concat(),
+        ),
+        (63 * MIB, prng(2 << 20, 4)),
+        (140 * MIB + 4095, prng(2, 5)),
+    ];
+    let slices: Vec<_> = extents.iter().map(|(at, data)| (*at, &data[..])).collect();
+    let expected = write_sparse_extents(&t.path("src"), total, &slices);
+    let kind = file_system_magic(&t.0);
+    // ext4, XFS, btrfs and tmpfs.
+    let known = [0xef53, 0x5846_5342, 0x9123_683e, 0x0102_1994].contains(&kind);
+    let zfs = kind == 0x2fc1_2fc1;
+    let mut runs = 0;
+    for sparse in [false, true] {
+        for refuse_kernel_copy in [false, true] {
+            for old in [None, Some(MIB as usize), Some(total as usize + 5000)] {
+                runs += 1;
+                let name = format!("{sparse} {refuse_kernel_copy} {old:?}");
+                let (destination, events) = (t.path("dst"), t.path(&format!("events{runs}")));
+                let _ = fs::remove_file(&destination);
+                if let Some(old) = old {
+                    write(&destination, &prng(old, 6));
+                }
+                let mut copy = Command::new(env!("CARGO_BIN_EXE_syq"));
+                copy.args(["cp", "--no-progress", &t.s("src"), "--as", &t.s("dst")])
+                    // A clone has the holes anyway.
+                    .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+                    .env("SYQ_TEST_COPY_LOCAL_HOLES", &events);
+                if old.is_some() {
+                    copy.arg("--in-place=update");
+                }
+                if sparse {
+                    copy.arg("--sparse");
+                }
+                if refuse_kernel_copy {
+                    copy.env("SYQ_TEST_COPY_LOCAL_EXDEV", "1");
+                }
+                let out = copy.run().unwrap();
+                assert_output_ok(&out);
+                assert!(read(&destination) == expected, "{name}");
+                fs::File::open(&destination).unwrap().sync_all().unwrap();
+                let allocated = fs::metadata(&destination).unwrap().blocks() * 512;
+                if !zfs {
+                    let sparse_now = allocated < total / 4;
+                    assert_eq!(sparse_now, sparse, "{name}: {allocated} bytes");
+                    // XFS clones what the kernel copies at the start, a hole here.
+                    let room = sparse || allocated >= total - MIB;
+                    assert!(room, "{name}: {allocated} bytes");
+                }
+                let skipped: u64 = fs::read_to_string(&events)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|line| {
+                        let ends: Vec<u64> = line.split(' ').map(|n| n.parse().unwrap()).collect();
+                        ends[1] - ends[0]
+                    })
+                    .sum();
+                // Without `--sparse`, files that the kernel does not copy go in ranges.
+                if known && (sparse || !refuse_kernel_copy) {
+                    assert!(skipped > 140 * MIB, "{name}: {skipped} bytes on {kind:#x}");
+                }
+            }
+        }
+    }
+}
+
+/// What a copy on one machine found out about the holes of its source can be out of date
+/// when it gets there.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_source_whose_holes_change_during_a_local_copy_loses_nothing() {
+    use std::os::unix::fs::FileExt;
+    const MIB: u64 = 1 << 20;
+    for sparse in [false, true] {
+        for shrink in [false, true] {
+            let t = Tmp::new();
+            let mut expected = write_sparse_extents(
+                &t.path("src"),
+                48 * MIB,
+                &[(0, &prng(2 << 20, 11)), (40 * MIB, &prng(5000, 12))],
+            );
+            let (ready, resume) = (t.path("ready"), t.path("continue"));
+            let (source, destination) = (t.s("src"), t.s("dst"));
+            let mut args = vec!["cp", "--no-progress", &source, "--as", &destination];
+            args.extend(sparse.then_some("--sparse"));
+            // The first barrier is in the kernel copy, the other one in that by syq.
+            let (reached, go) = if sparse {
+                (
+                    "SYQ_TEST_COPY_LOCAL_WRITTEN_FILE",
+                    "SYQ_TEST_COPY_LOCAL_CONTINUE_FILE",
+                )
+            } else {
+                ("SYQ_TEST_OVERLAP_READY", "SYQ_TEST_OVERLAP_CONTINUE")
+            };
+            let mut child = Command::new(env!("CARGO_BIN_EXE_syq"))
+                .args(&args)
+                .env("SYQ_TEST_LOCAL_READ_AHEAD", "1")
+                .env(reached, &ready)
+                .env(go, &resume)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .start()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !ready.exists()
+                && child.try_wait().unwrap().is_none()
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Not every filesystem copies this way.
+            let paused = ready.exists();
+            if paused {
+                let file = OpenOptions::new().write(true).open(t.path("src")).unwrap();
+                if shrink {
+                    file.set_len(30 * MIB).unwrap();
+                    expected.truncate(30 << 20);
+                } else {
+                    let late = prng(70_000, 13);
+                    file.write_all_at(&late, 20 * MIB + 3).unwrap();
+                    expected[(20 << 20) + 3..][..late.len()].copy_from_slice(&late);
+                }
+            }
+            write(&resume, b"continue");
+            let out = child.wait_with_output().unwrap();
+            let name = format!("sparse {sparse}, shrink {shrink}, paused {paused}: {out:?}");
+            if paused && shrink {
+                assert_eq!(out.status.code(), Some(23), "{name}");
+                assert!(
+                    stderr_of(&out).contains("source shortened while copying"),
+                    "{name}"
+                );
+                assert!(!t.path("dst").exists(), "{name}");
+            } else {
+                assert_output_ok(&out);
+                assert!(read(&t.path("dst")) == expected, "{name}");
+            }
+        }
+    }
+}

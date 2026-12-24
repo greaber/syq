@@ -552,17 +552,8 @@ fn live_group_members(group: i32) -> Option<String> {
 fn earlier_partials_removable(dir: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
-        let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-        // SAFETY: statfs writes only into the local structure.
-        assert_eq!(
-            unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) },
-            0
-        );
-        let kind = unsafe { stats.assume_init() }.f_type as u32;
         matches!(
-            kind,
+            file_system_magic(dir),
             0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x2fc1_2fc1
         )
     }
@@ -571,6 +562,20 @@ fn earlier_partials_removable(dir: &Path) -> bool {
         let _ = dir;
         false
     }
+}
+
+/// What `statfs` calls the filesystem of `dir`.
+#[cfg(target_os = "linux")]
+fn file_system_magic(dir: &Path) -> u32 {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: statfs writes only into the local structure.
+    assert_eq!(
+        unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) },
+        0
+    );
+    unsafe { stats.assume_init() }.f_type as u32
 }
 
 /// Check what a rerun that published the file left of the partial an earlier
