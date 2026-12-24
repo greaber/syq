@@ -135,19 +135,19 @@ fn larger_downloads_together_lower_the_ceiling_before_the_next_page() {
     for _ in 0..10_000 {
         start.send(&engine, job(4096)).unwrap();
     }
-    start.send(&engine, job(100 * MIB)).unwrap();
+    start.send(&engine, job(120 * MIB)).unwrap();
     let requests = &engine.tuning.requests;
     let room = start.room.unwrap();
-    let expected = if crate::s3::tuning::initial_memory() < 2 << 30 {
+    let expected = if room < 1024 || crate::s3::tuning::initial_memory() < 2 << 30 {
         256
     } else {
-        room.clamp(256, 1024)
+        512
     };
     assert_eq!(requests.capacity(), expected);
     requests.set_limit(expected);
     // Neither a new page nor a new largest object. Together they no
-    // longer fit beside 1,024 small objects.
-    start.send(&engine, job(100 * MIB)).unwrap();
+    // longer fit beside 512 small objects.
+    start.send(&engine, job(120 * MIB)).unwrap();
     assert_eq!(requests.capacity(), 256);
     assert_eq!(requests.limit(), 256);
     assert_eq!(requests.objects(), Some(256));

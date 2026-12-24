@@ -245,6 +245,11 @@ impl Opening {
             back: None,
         }
     }
+    /// Whether a batch that might grow past the usual start should instead
+    /// keep the smaller opening, including while its cost is still unknown.
+    pub(super) fn starts_below_usual(mut self, cost: Option<Cost>) -> bool {
+        self.next(self.began, (LEAST, self.began, FAR_SMALL_REQUESTS), cost) < FAR_SMALL_REQUESTS
+    }
     fn kind(&mut self, checks: bool) -> &mut Kind {
         match checks {
             true => &mut self.checks,

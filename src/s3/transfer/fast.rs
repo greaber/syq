@@ -21,7 +21,7 @@ const FIRST_TRIP: u64 = 14_600;
 pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;
 /// Give a mixed batch room to grow, leaving most of the payload budget for
 /// the larger files even when they all come together.
-const MIXED_OBJECTS: usize = 1024;
+const MIXED_OBJECTS: usize = 512;
 
 /// About how many files of `average` size are sent at once at first if the service is
 /// some way off.
@@ -256,47 +256,62 @@ impl Engine {
     /// independent of the order in which the objects are admitted. Copies
     /// inside a service have no payload here, but can grow the same way.
     fn small_neighbors(&self, mix: &Mix, room: impl FnOnce() -> Option<usize>) -> Option<usize> {
-        let route = &self.options.route;
         // A short copy ends before the new connections can pay for their
         // setup. Server copies can have a check and a copy per object, and
         // often start with just the first page of a listing.
-        let rounds = if route.is_server_copy() { 3 } else { 6 };
+        let rounds = match self.options.route {
+            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => 3,
+            Route::Upload | Route::Download
+                if mix.largest >= SMALL_UPLOAD && mix.fits_small_batch() =>
+            {
+                6
+            }
+            _ => return None,
+        };
         if mix.count <= rounds * PARTS_IN_PROGRESS as u64
             || !self.tuning.far()
-            || self.tuning.tigris()
             || self.bandwidth.is_some()
             || self.authorization.is_some()
+            // A mapping can name small objects that have since grown.
+            || self.args.mapping.input.is_some()
             || self.args.transfer.tuning_options.is_some_and(|options| {
                 options.s3_object_workers.is_some() || options.s3_requests.is_some()
             })
+            || self.object_limit().is_some_and(|n| n < MIXED_OBJECTS)
+            || self.request_limits().1.is_some_and(|n| n < MIXED_OBJECTS)
         {
             return None;
         }
-        match route {
-            Route::ServerCopy { .. } if mix.largest <= SMALL_PAYLOAD => {}
-            Route::Upload | Route::Download
-                if mix.largest >= SMALL_UPLOAD && mix.fits_small_batch() => {}
-            _ => return None,
+        // Keep the connection-aware start if it suggests fewer than 256.
+        let average = mix.bytes / mix.count;
+        if self.options.route == Route::Upload
+            && mix.largest == SMALL_UPLOAD
+            && average <= FIRST_TRIP
+            && self.tuning.opens_fewer(mix.count as usize, average)
+        {
+            return None;
         }
-        // Leave room for connections and tasks as well as payloads. Keep
-        // the usual ceiling where the payload budget alone takes an eighth.
+        // The payload budget may take up to an eighth of memory. Leave
+        // extra descriptors for connections that finish opening after a
+        // request has already taken a pooled one.
         if self.tuning.upload_buffer_bytes < tuning::UPLOAD_BUFFER_BYTES
             || tuning::initial_memory() < 8 * tuning::UPLOAD_BUFFER_BYTES
+            || room()? < 2 * MIXED_OBJECTS
         {
             return None;
         }
-        let most = self
-            .object_limit()
-            .unwrap_or(MIXED_OBJECTS)
-            .min(self.request_limits().1.unwrap_or(MIXED_OBJECTS))
-            .min(MIXED_OBJECTS);
-        room()
-            .map(|n| n.min(most))
-            .filter(|&n| n > PARTS_IN_PROGRESS)
+        Some(MIXED_OBJECTS)
     }
 
     pub(super) fn object_workers(&self, sizes: impl Iterator<Item = u64>) -> Result<Concurrency> {
         self.batch_workers(sizes, |_| Some(Listed::Unknown))
+    }
+
+    pub(super) fn comparison_workers(
+        &self,
+        sizes: impl Iterator<Item = u64>,
+    ) -> Result<Concurrency> {
+        self.plan_batch(sizes, |_| Some(Listed::Unknown), 0, false)
     }
 
     pub(super) fn batch_workers(
@@ -304,7 +319,7 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
     ) -> Result<Concurrency> {
-        self.plan_batch(sizes, listed, 0)
+        self.plan_batch(sizes, listed, 0, true)
     }
 
     /// Plan the workers of a small batch with a fixed count before deleting. A
@@ -353,7 +368,7 @@ impl Engine {
         } else {
             deletes.min(limit.maximum).saturating_sub(workers)
         };
-        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve)
+        self.plan_batch(prepared, |_| Some(Listed::Unknown), reserve, true)
             .map(Some)
     }
 
@@ -362,6 +377,7 @@ impl Engine {
         sizes: impl Iterator<Item = u64>,
         listed: impl Fn(usize) -> Option<Listed>,
         reserve: usize,
+        copying: bool,
     ) -> Result<Concurrency> {
         let mut mix = Mix::default();
         let mut empty = 0u64;
@@ -453,9 +469,13 @@ impl Engine {
                 Ok(capacity.unwrap_or(256))
             }
         };
-        let neighbors = self.small_neighbors(&mix, || {
-            tuning::small_object_capacity_reserving(0, reserve).ok()
-        });
+        let neighbors = if copying {
+            self.small_neighbors(&mix, || {
+                tuning::small_object_capacity_reserving(0, reserve).ok()
+            })
+        } else {
+            None
+        };
         let capacity = if let Some(room) = neighbors {
             room
         } else if !single_request || route.is_server_copy() {
@@ -520,8 +540,10 @@ impl Engine {
         };
         let medium = self.medium_from_afar(&mix);
         let (initial, gradual) = if neighbors.is_some() {
-            // Measure the first doubling before going past the usual 256.
-            (PARTS_IN_PROGRESS / 2, false)
+            // A request can reuse a connection while the one it started
+            // finishes opening in the background. Increase by an eighth
+            // at a time to avoid opening several times as many as pay.
+            tuning::small_object_requests(true)
         } else if medium {
             // Doubling so many would be too much at once for some paths.
             (tuning::FAR_REQUESTS, true)

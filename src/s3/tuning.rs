@@ -398,6 +398,13 @@ impl Tuning {
         let requests = requests.min(self.request_capacity());
         self.control.ahead.expect(requests);
     }
+    /// Keep a slower start that the connections opened ahead already suggest.
+    pub fn opens_fewer(&self, files: usize, size: u64) -> bool {
+        let ahead = &self.control.ahead;
+        ahead
+            .tells()
+            .is_some_and(|round| Opening::new(files, size, round).starts_below_usual(ahead.cost()))
+    }
     /// Start a batch of `files` tiny uploads of `size` bytes on average, whose memory
     /// and descriptors allow `ceiling` requests in flight at once. Returns whether
     /// the connections that were opened ahead tell how many of these pay.

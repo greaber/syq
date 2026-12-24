@@ -1319,8 +1319,8 @@ async fn far_small_downloads_start_at_256_requests_within_their_ceiling() {
     assert_eq!(fixed.tuning.request_limit(), 128);
 }
 
-#[test]
-fn distant_small_objects_have_room_beside_a_few_larger_ones() {
+#[tokio::test(start_paused = true)]
+async fn distant_small_objects_have_room_beside_a_few_larger_ones() {
     crate::raise_nofile();
     const MIB: u64 = 1 << 20;
     for (route, other) in [
@@ -1343,18 +1343,23 @@ fn distant_small_objects_have_room_beside_a_few_larger_ones() {
                 .opened(256, round, Duration::from_micros(80));
         }
         let room = tuning::small_object_capacity(0).unwrap();
-        let expected = if tuning::initial_memory() < 2 << 30 {
-            256
+        let usual = if route == "upload" && other == MIB {
+            room.min(256)
         } else {
-            room.clamp(256, 1024)
+            256
+        };
+        let expected = if room < 1024 || tuning::initial_memory() < 2 << 30 {
+            usual
+        } else {
+            512
         };
         let workers = engine.object_workers(sizes()).unwrap();
         assert_eq!(workers.objects, expected, "{route} {other}");
         assert_eq!(engine.tuning.request_capacity(), expected);
-        assert_eq!(
-            engine.tuning.request_limit(),
-            if expected > 256 { 128 } else { 256 }
-        );
+        assert_eq!(engine.tuning.request_limit(), usual);
+        if expected > 256 {
+            assert!(engine.tuning.requests.gradual());
+        }
         engine.tuning.requests.set_limit(expected);
         assert_eq!(workers.limit(), expected);
 
@@ -1370,8 +1375,51 @@ fn distant_small_objects_have_room_beside_a_few_larger_ones() {
         let (fixed, _temp) = route_engine(route, &["--performance-tuning=s3-objects=8"]);
         fixed.tuning.observe_control(Duration::from_millis(150));
         assert_eq!(fixed.object_workers(sizes()).unwrap().limit(), 8);
-        assert_eq!(fixed.tuning.request_capacity(), 256);
+        assert_eq!(fixed.tuning.request_capacity(), usual);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn distant_mixed_copies_keep_a_slower_measured_opening() {
+    crate::raise_nofile();
+    let (engine, _temp) = route_engine("upload", &[]);
+    let round = Duration::from_millis(100);
+    engine.tuning.observe_control(round);
+    engine
+        .tuning
+        .ahead()
+        .opened(256, round, Duration::from_millis(4));
+    let sizes = std::iter::repeat_n(4096, 10_000).chain([1 << 20]);
+    engine.object_workers(sizes).unwrap();
+    assert_eq!(engine.tuning.request_limit(), 32);
+    assert!(engine.tuning.request_capacity() <= 256);
+}
+
+#[test]
+fn distant_mixed_copies_need_headroom_and_known_sizes() {
+    crate::raise_nofile();
+    let far = Duration::from_millis(150);
+    let sizes = || std::iter::repeat_n(4096, 10_000);
+    let (limited, _temp) = route_engine("copy", &["--resource-limits=s3-requests=257"]);
+    limited.tuning.observe_control(far);
+    assert_eq!(limited.object_workers(sizes()).unwrap().objects, 256);
+
+    // A mapped size can be out of date. Even a batch of small declared
+    // sizes can turn out to need multipart copies.
+    let (mut mapped, _temp) = route_engine("copy", &[]);
+    Arc::make_mut(&mut mapped.args).mapping.input =
+        Some(crate::mapping::MappingInput::Path(b"map".to_vec()));
+    mapped.tuning.observe_control(far);
+    assert_eq!(mapped.object_workers(sizes()).unwrap().objects, 256);
+    assert_eq!(mapped.part_workers(), 256);
+
+    let (comparison, _temp) = route_engine("download", &[]);
+    comparison.tuning.observe_control(far);
+    let planned = comparison
+        .comparison_workers(sizes().chain([1 << 20]))
+        .unwrap();
+    assert_eq!(planned.objects, 256);
+    assert_eq!(comparison.tuning.request_capacity(), 256);
 }
 
 /// Ten thousand tiny objects on a distant service. Each copy needs two
@@ -1423,7 +1471,7 @@ async fn server_copies_grow_only_as_far_as_more_requests_pay() {
         if spacing.is_zero() {
             // With 256 requests this takes over 12 seconds.
             assert!(
-                requests.capacity() < 1024 || elapsed < Duration::from_secs(6),
+                requests.capacity() < 512 || elapsed <= Duration::from_secs(8),
                 "{elapsed:?}"
             );
         } else {
