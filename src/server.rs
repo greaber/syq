@@ -2253,6 +2253,12 @@ fn serve<R: Read + Send + 'static, W: Write>(r: R, w: W, session: ServeSession) 
                     }
                 } else {
                     let mut execute = |ops: &mut FsOps| {
+                        #[cfg(target_os = "linux")]
+                        if let Request::ReadSmallBatch(reads) = &other {
+                            if crate::fsops::disks_take_turns() {
+                                ops.read_ahead_in_turn(reads);
+                            }
+                        }
                         ops.handle_with_copy_progress(&mut other, &mut |bytes| {
                             stop.check()?;
                             w.write_msg(&Response::CopyLocalProgress(bytes))?;

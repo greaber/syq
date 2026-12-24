@@ -1440,6 +1440,8 @@ impl Worker {
         )>::new();
         let mut writes = std::collections::VecDeque::<(Vec<usize>, std::time::Instant)>::new();
         let mut files_sent = 0;
+        #[cfg(target_os = "linux")]
+        let mut read_ahead = false;
         let result = (|| -> Result<()> {
             'issuing: loop {
                 // A retired worker finishes its issued groups, but leaves the
@@ -1497,17 +1499,18 @@ impl Worker {
                         .iter()
                         .map(|job| listed.is_empty() && self.clones_small(job))
                         .collect();
+                    let small_read = |job: &WorkerJob| SmallRead {
+                        path: job.src(),
+                        source: self.source_reference(job),
+                        attempt: job.attempt,
+                        len: job.entry.size as u32,
+                    };
                     let mut requests = Vec::new();
                     for (i, job) in jobs[group.clone()].iter().enumerate() {
                         if listed.get(i).is_some_and(Option::is_some) || cloned[i] {
                             continue;
                         }
-                        requests.push(SmallRead {
-                            path: job.src(),
-                            source: self.source_reference(job),
-                            attempt: job.attempt,
-                            len: job.entry.size as u32,
-                        });
+                        requests.push(small_read(job));
                     }
                     // A failure that ended the pacing leaves the group
                     // unissued: a remote source would send it at the cap.
@@ -1516,6 +1519,19 @@ impl Worker {
                     }
                     let count = requests.len();
                     let mut portion = None;
+                    // All that is left of the batch and not only this group, as other
+                    // workers have the disk after that.
+                    #[cfg(target_os = "linux")]
+                    if self.opts.same_host
+                        && count > 0
+                        && !read_ahead
+                        && crate::fsops::disks_take_turns()
+                    {
+                        let rest: Vec<_> = jobs[group.start..].iter().map(small_read).collect();
+                        self.src.read_ahead_in_turn(&rest);
+                        read_ahead = true;
+                        started = std::time::Instant::now();
+                    }
                     if count > 0 {
                         // The reply to one ends after some of the files, which
                         // have to be the first of the group.

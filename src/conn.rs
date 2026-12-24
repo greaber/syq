@@ -292,6 +292,9 @@ pub trait Conn: Send {
     /// long after it began. Its reply then holds the files read by then. Only
     /// a local connection, which reads while the request is sent, does this.
     fn limit_small_read(&mut self, _limit: Option<std::time::Duration>) {}
+    /// Small files that this connection reads next, in this order. Only a local one
+    /// prepares anything (`FsOps::read_ahead_in_turn`).
+    fn read_ahead_in_turn(&mut self, _reads: &[SmallRead]) {}
     /// Keep a local tree scan to one small group of entries ahead.
     fn set_scan_batches(&mut self, _batches: crate::scan::Batching) {}
     /// Start the unfiltered scan of the one source that a request before

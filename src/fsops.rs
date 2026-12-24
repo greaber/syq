@@ -36,6 +36,10 @@ use std::time::{Duration, Instant};
 mod ahead;
 mod apply;
 mod basis_copy;
+#[cfg(target_os = "linux")]
+mod disk_turns;
+#[cfg(target_os = "linux")]
+pub(crate) use disk_turns::disks_take_turns;
 mod partial_index;
 pub(crate) use partial_index::PartialDirectories;
 pub(crate) mod snapshots;

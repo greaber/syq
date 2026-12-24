@@ -2879,6 +2879,8 @@ impl FsOps {
             bail!("small-file batch requests {total} bytes, exceeding the {MAX_READ_BYTES}-byte protocol limit");
         }
         let mut blocks = Vec::with_capacity(reads.len());
+        #[cfg(target_os = "linux")]
+        let mut reading = disk_turns::Reading::begin();
         for read in reads {
             // Tests give each file the delay of distant storage.
             #[cfg(debug_assertions)]
@@ -2900,6 +2902,8 @@ impl FsOps {
                     .map(|(data, hash)| convert(self, read, data, hash))
                     .map_err(|error| wire_error(&error)),
             );
+            #[cfg(target_os = "linux")]
+            reading.read(|| self.source_device(read.source()));
             if limit.is_some_and(|(started, limit)| started.elapsed() >= limit) {
                 break;
             }
