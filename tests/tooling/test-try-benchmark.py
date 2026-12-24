@@ -899,24 +899,6 @@ def _signal_pid(pid, signum):
         return False
 
 
-def _session_of(pid):
-    try:
-        return os.getsid(pid)
-    except (ProcessLookupError, PermissionError):
-        return None
-
-
-def session_members(sessions):
-    """The processes, other than zombies, in these sessions, each with its session."""
-    # A signal from the terminal must not cut the list short.
-    listing = subprocess.run(['ps', '-A', '-o', 'pid=,stat='], stdout=subprocess.PIPE,
-                             text=True, check=True, start_new_session=True)
-    processes = (line.split(None, 1) for line in listing.stdout.splitlines())
-    found = ((int(pid), _session_of(int(pid))) for pid, state in processes
-             if not state.startswith('Z'))
-    return [(pid, session) for pid, session in found if session in sessions]
-
-
 def run_worker(args, module=None):
     report_path = os.environ.get('_SYQ_TRY_BENCHMARK_REPORT')
     if not report_path:
@@ -1005,42 +987,6 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                     active_ids.discard(target_id)
                     signaled.pop(target_id, None)
 
-    def reap(proc):
-        """The status of a worker if it has ended.
-
-        Its number can be somebody else's from then on, and a signal can come at
-        any time, so that is not passed on to it any more.
-        """
-        active_ids.discard(proc.pid)
-        status = proc.poll()
-        if status is None:
-            active_ids.add(proc.pid)
-            notify_workers()
-        return status
-
-    def reap_stopped():
-        """Reap the workers that have ended, and return what the others have left.
-
-        The benchmark script gives each copy a process group of its own, which
-        can outlive the script and its worker. So a worker with a session of its
-        own has ended only when nothing is left in that. Reaping it later also
-        means that nobody else can have the number of the session meanwhile.
-        """
-        left = session_members({proc.pid for proc, *_ in running}) if own_sessions else []
-        busy = {session for _, session in left}
-        for entry in running[:]:
-            if entry[0].pid not in busy and reap(entry[0]) is not None:
-                running.remove(entry)
-        return left
-
-    def kill_stopped():
-        for pid, session in reap_stopped():
-            # The process may have ended since, and its number be another's.
-            if _session_of(pid) == session:
-                _signal_pid(pid, signal.SIGKILL)
-        for proc, *_ in running:
-            signal_target(proc.pid, signal.SIGKILL)
-
     def receive(signum, frame):
         nonlocal shutdown_deadline, escalated, post_kill_deadline
         received.append(signum)
@@ -1070,7 +1016,7 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
     with tempfile.TemporaryDirectory(prefix='syq-bench-') as work:
         work_dir = Path(work)
         try:
-            while running or (waiting and not received):
+            while running or (waiting and not received) or (received and active_ids):
                 progressed = False
                 while waiting and len(running) < workers and not received:
                     batch = waiting.pop(0)
@@ -1102,30 +1048,16 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                     if received:
                         notify_workers()
 
-                if received:
-                    now = time.monotonic()
-                    if not escalated and now >= shutdown_deadline:
-                        escalated = True
-                        post_kill_deadline = now + POST_KILL_WAIT_SECONDS
-                    if escalated:
-                        kill_stopped()
-                        if now >= post_kill_deadline:
-                            break
-                    else:
-                        reap_stopped()
-                    if running:
-                        time.sleep(0.05)
-                    continue
-
                 for entry in running[:]:
-                    if received:
-                        break
                     proc, batch, log_path, report_path, worker_tmp = entry
-                    status = reap(proc)
+                    status = proc.poll()
                     if status is None:
                         continue
                     running.remove(entry)
                     progressed = True
+                    if not received or not own_sessions:
+                        active_ids.discard(proc.pid)
+                        signaled.pop(proc.pid, None)
                     output = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
                     log_path.unlink(missing_ok=True)
                     report = None
@@ -1135,7 +1067,10 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                         except ValueError:
                             report = None
                         report_path.unlink(missing_ok=True)
-                    shutil.rmtree(worker_tmp, ignore_errors=True)
+                    if not received:
+                        shutil.rmtree(worker_tmp, ignore_errors=True)
+                    if received:
+                        continue
                     if report is None:
                         worker_failures.append((batch, status, output))
                         print('E' * len(batch), end='', file=sys.stderr, flush=True)
@@ -1166,27 +1101,58 @@ def run_parallel(verbosity=1, max_workers=None, module=None, script_path=None,
                                      - len(report['unexpected_successes']))
                         print('.' * passed + chars, end='', file=sys.stderr, flush=True)
 
-                if not progressed and (running or waiting):
+                running_pids = {proc.pid for proc, *_ in running}
+                if received:
+                    now = time.monotonic()
+                    if not escalated and shutdown_deadline is not None and now >= shutdown_deadline:
+                        escalated = True
+                        post_kill_deadline = now + POST_KILL_WAIT_SECONDS
+                        notify_workers()
+                    for target_id in list(active_ids):
+                        if target_id not in running_pids and not signal_target(target_id, 0):
+                            active_ids.discard(target_id)
+                            signaled.pop(target_id, None)
+                    if escalated and not running_pids and post_kill_deadline is not None and now >= post_kill_deadline:
+                        break
+
+                if not progressed and (
+                        running or (waiting and not received) or (received and active_ids)):
                     time.sleep(0.05)
         finally:
-            if running and not escalated:
-                for proc, *_ in running:
-                    signal_target(proc.pid, signal.SIGTERM)
-                deadline = time.monotonic() + grace
-                while running and time.monotonic() < deadline:
-                    reap_stopped()
-                    time.sleep(0.05)
-            deadline = time.monotonic() + 5
-            while running and time.monotonic() < deadline:
-                kill_stopped()
-                time.sleep(0.05)
-            left = reap_stopped() if running else []
+            if running or active_ids:
+                targets = set(active_ids) | {proc.pid for proc, *_ in running}
+                if escalated:
+                    for target_id in list(targets):
+                        signal_target(target_id, signal.SIGKILL)
+                    for proc, *_ in running:
+                        proc.wait()
+                else:
+                    for target_id in list(targets):
+                        if not signal_target(target_id, signal.SIGTERM):
+                            targets.discard(target_id)
+                    deadline = time.monotonic() + grace
+                    remaining = [proc for proc, *_ in running]
+                    while remaining or targets:
+                        for proc in remaining[:]:
+                            if proc.poll() is not None:
+                                remaining.remove(proc)
+                        targets = {tid for tid in targets if signal_target(tid, 0)}
+                        if not remaining and not targets:
+                            break
+                        if time.monotonic() >= deadline:
+                            for target_id in list(targets):
+                                signal_target(target_id, signal.SIGKILL)
+                            for proc in remaining:
+                                proc.wait()
+                            kill_end = time.monotonic() + POST_KILL_WAIT_SECONDS
+                            while targets and time.monotonic() < kill_end:
+                                targets = {tid for tid in targets if signal_target(tid, 0)}
+                                if targets:
+                                    time.sleep(0.05)
+                            break
+                        time.sleep(0.05)
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
-            if running:
-                # The directory may be in use, so removing it can fail as well.
-                workers = [proc.pid for proc, *_ in running]
-                raise RuntimeError(f'workers {workers} go on although killed, with {left}')
 
     if received:
         raise SystemExit(128 + received[0])
