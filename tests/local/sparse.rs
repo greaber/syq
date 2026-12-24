@@ -722,6 +722,9 @@ fn sparse_in_place_update_overwrites_nonzero_data_over_wire() {
         (false, "locality"),
     ] {
         let dst = t.path("dst/file");
+        // A new one each time: XFS reserves blocks beyond the end of a file that
+        // is written again and again, and counts them for some minutes.
+        let _ = fs::remove_file(&dst);
         write(&dst, &vec![0x5au8; total_len as usize]);
         fs::File::open(&dst).unwrap().sync_all().unwrap();
         let before_ino = fs::metadata(&dst).unwrap().ino();
