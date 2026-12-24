@@ -1957,61 +1957,43 @@ fn a_source_replaced_by_a_symlink_fails_instead_of_being_copied_again() {
     }
 }
 
-/// A staged file whose Finalize the receiver refuses because it no longer
-/// holds the file counts as copied once its sidecar is gone and both ends
-/// hold the same contents. A sidecar still there keeps the refusal.
+/// A Finalize that fails fails the file, whatever the destination holds: it
+/// can have had the same contents before, and lack the metadata. The receiver
+/// itself remembers what it published, should its reply get lost.
 #[test]
-fn a_refused_finalize_whose_sidecar_is_gone_is_verified_by_contents() {
-    for sidecar_left in [false, true] {
-        let sched = Arc::new(Sched::new(512, 8192));
-        sched.push_file(pipeline_job(b"a", 512));
-        sched.scan_done();
-        let src = Arc::new(Mutex::new(PipelineState::default()));
-        let dst = Arc::new(Mutex::new(PipelineState::default()));
-        let mut worker = pipeline_worker(&sched, &src, &dst, false);
-        let results = capture_results(&worker);
-        assert!(matches!(sched.next(), Item::File(0)));
-        let job = worker.job(0);
-        job.done().store(job.entry.size, Relaxed);
-        sched.ranges_ready(0, vec![]);
-        let hash = Response::FileHash {
-            size: 512,
-            hash: content_digest(&[7; 512]),
-        };
-        src.lock().unwrap().replies.extend([
-            Response::Stats(vec![Some(job.entry.to_entry())]),
-            hash.clone(),
-        ]);
-        dst.lock().unwrap().replies.extend([
-            Response::Err("a is not open in this receiver".into()),
-            Response::PartialSize(sidecar_left.then_some(512)),
-            hash,
-        ]);
-        worker
-            .publish(0, None)
-            .and_then(|()| worker.settle_publications(true))
-            .unwrap();
-        let destination = dst.lock().unwrap();
-        if sidecar_left {
-            assert!(sched.is_failed(0));
-            assert_eq!(worker.progress.errors.load(Relaxed), 1);
-            let results = captured_results(results);
-            assert!(results.contains("not open in this receiver"), "{results}");
-            assert_eq!(destination.requests.len(), 2);
-            assert_eq!(worker.progress.files_done.load(Relaxed), 0);
-        } else {
-            assert!(matches!(
-                destination.requests[..],
-                [
-                    Request::Finalize { .. },
-                    Request::ProbePartial { .. },
-                    Request::FileHash { .. }
-                ]
-            ));
-            assert!(destination.replies.is_empty());
-            assert_eq!(worker.progress.files_done.load(Relaxed), 1);
-        }
-    }
+fn a_finalize_that_fails_is_not_verified_by_contents() {
+    let sched = Arc::new(Sched::new(512, 8192));
+    sched.push_file(pipeline_job(b"a", 512));
+    sched.scan_done();
+    let src = Arc::new(Mutex::new(PipelineState::default()));
+    let dst = Arc::new(Mutex::new(PipelineState::default()));
+    let mut worker = pipeline_worker(&sched, &src, &dst, false);
+    let results = capture_results(&worker);
+    assert!(matches!(sched.next(), Item::File(0)));
+    let job = worker.job(0);
+    job.done().store(job.entry.size, Relaxed);
+    sched.ranges_ready(0, vec![]);
+    src.lock()
+        .unwrap()
+        .replies
+        .push_back(Response::Stats(vec![Some(job.entry.to_entry())]));
+    dst.lock()
+        .unwrap()
+        .replies
+        .push_back(Response::Err("a is not open in this receiver".into()));
+    worker
+        .publish(0, None)
+        .and_then(|()| worker.settle_publications(true))
+        .unwrap();
+    assert!(sched.is_failed(0));
+    assert_eq!(worker.progress.errors.load(Relaxed), 1);
+    assert_eq!(worker.progress.files_done.load(Relaxed), 0);
+    let results = captured_results(results);
+    assert!(results.contains("not open in this receiver"), "{results}");
+    assert!(matches!(
+        dst.lock().unwrap().requests[..],
+        [Request::Finalize { .. }]
+    ));
 }
 
 type PublicationFixture = (

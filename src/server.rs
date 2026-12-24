@@ -2428,6 +2428,11 @@ pub(crate) fn bind_data_listeners(
         } else {
             &[Domain::IPV4, Domain::IPV6]
         };
+        // The fake SSH server also tests IPv6 arrival addresses. Bind both
+        // families to loopback there, leaving a local copy IPv4-only.
+        #[cfg(debug_assertions)]
+        let loopback_only =
+            loopback_only || std::env::var_os("SYQ_TEST_TCP_LOOPBACK_ONLY").is_some();
         for &domain in domains {
             let bound = (|| -> std::io::Result<TcpListener> {
                 let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
@@ -2444,7 +2449,12 @@ pub(crate) fn bind_data_listeners(
                     (ip, port).into()
                 } else {
                     socket.set_only_v6(true)?;
-                    (Ipv6Addr::UNSPECIFIED, port).into()
+                    let ip = if loopback_only {
+                        Ipv6Addr::LOCALHOST
+                    } else {
+                        Ipv6Addr::UNSPECIFIED
+                    };
+                    (ip, port).into()
                 };
                 socket.bind(&SockAddr::from(address))?;
                 socket.listen(128)?;
@@ -2501,8 +2511,6 @@ fn tcp_listen(
             })
             .transpose()?
     };
-    #[cfg(debug_assertions)]
-    let loopback_only = loopback_only || std::env::var_os("SYQ_TEST_TCP_LOOPBACK_ONLY").is_some();
     let (port, listeners) = bind_data_listeners(lo, hi, loopback_only)?;
     // Passive connections inherit the listener's congestion controller. Set
     // and verify it on every listener before advertising the port so even

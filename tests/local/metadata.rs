@@ -620,7 +620,7 @@ fn new_remote_entries_use_the_receivers_umask() {
             "--srcs-in",
             &t.s("src"),
             "--to",
-            "fixture",
+            "127.0.0.1",
             "--into",
             &t.s("dst"),
         ]);
@@ -2758,7 +2758,7 @@ fn new_destination_directories_follow_the_umask() {
                 .arg("--srcs-in")
                 .arg(t.path("src"));
             if name == "remote" {
-                command.args(["--to", "fixture"]);
+                command.args(["--to", "127.0.0.1"]);
             }
             command.arg("--into").arg(&root);
         }

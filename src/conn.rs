@@ -5622,6 +5622,12 @@ fn probe_address(
     wait: std::time::Duration,
     again: bool,
 ) -> (ProbeAnswer, Option<socket2::Socket>) {
+    // Simulate a silent firewall without sending packets to an example address.
+    #[cfg(debug_assertions)]
+    if address.ip().is_loopback() && std::env::var_os("SYQ_TEST_TCP_UNANSWERED").is_some() {
+        std::thread::sleep(wait);
+        return (ProbeAnswer::NoAnswer, None);
+    }
     probe_with(wait, again, || begin_to_connect(address))
 }
 

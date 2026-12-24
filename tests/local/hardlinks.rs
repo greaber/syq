@@ -724,7 +724,7 @@ fn hardlink_mixed_hashes_cross_transports_and_recover_lost_publication_reply() {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
                 command.arg("cp");
                 if pull {
-                    command.args(["--from", "fake"]);
+                    command.args(["--from", "127.0.0.1"]);
                 }
                 command.args([
                     "--if-exists=update",
@@ -745,7 +745,7 @@ fn hardlink_mixed_hashes_cross_transports_and_recover_lost_publication_reply() {
                     "--no-progress",
                 ]);
                 if !pull {
-                    command.args(["--to", "fake"]);
+                    command.args(["--to", "127.0.0.1"]);
                 }
                 if !tcp {
                     command.arg("--no-tcp");

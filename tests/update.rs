@@ -3,6 +3,9 @@
 //!
 //! The fixtures select the release artifact for the current Linux or macOS
 //! host so the same update contract is exercised on every release platform.
+//! Only run scenarios requiring a simulated release, signing key or download
+//! with debug assertions. Otherwise syq ignores those overrides and can use
+//! the public release site. Offline validation works in either profile.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[allow(dead_code)]
@@ -95,6 +98,7 @@ fn sign_release_document(mut document: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec_pretty(&document).unwrap()
 }
 
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 impl UpdateFixture {
     fn new(release_version: &str, executable_identity: &str) -> Self {
         let replacement = format!(
@@ -327,6 +331,7 @@ fn next_release_version() -> String {
     version.to_string()
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn malformed_adjacent_receipt_names_its_path_and_shadows_legacy_receipt() {
     let version = next_release_version();
@@ -351,6 +356,7 @@ fn malformed_adjacent_receipt_names_its_path_and_shadows_legacy_receipt() {
 /// the time the update has installed: the switch that follows runs the file
 /// the update wrote. Here the receipt names a symlink, which the release's
 /// own program retargets while the update checks it.
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_runs_the_installed_file_not_the_receipts_spelling_of_it() {
     let release_version = next_release_version();
@@ -385,6 +391,7 @@ fn self_update_runs_the_installed_file_not_the_receipts_spelling_of_it() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn signed_self_update_replaces_only_the_receipted_copy() {
     let release_version = next_release_version();
@@ -415,6 +422,7 @@ fn signed_self_update_replaces_only_the_receipted_copy() {
 
 /// Two updates can overlap, and the one that finishes last may carry the
 /// older release: it must leave the newer one the other installed.
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_leaves_a_newer_release_another_update_installed_meanwhile() {
     use std::os::unix::fs::OpenOptionsExt;
@@ -483,6 +491,7 @@ fn self_update_leaves_a_newer_release_another_update_installed_meanwhile() {
     assert_eq!(fixture.receipt()["version"], env!("CARGO_PKG_VERSION"));
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn signed_self_update_prefers_the_zstd_archive() {
     let release_version = next_release_version();
@@ -501,6 +510,7 @@ fn signed_self_update_prefers_the_zstd_archive() {
     assert_eq!(fixture.receipt()["version"], release_version);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_uses_gzip_when_the_zstd_listing_fails_verification() {
     let release_version = next_release_version();
@@ -524,6 +534,7 @@ fn self_update_uses_gzip_when_the_zstd_listing_fails_verification() {
     assert_eq!(fs::read(&fixture.installed).unwrap(), fixture.replacement);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_rejects_a_tampered_zstd_archive_without_changing_install() {
     let release_version = next_release_version();
@@ -537,6 +548,7 @@ fn self_update_rejects_a_tampered_zstd_archive_without_changing_install() {
     fixture.assert_original_unchanged();
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_rejects_a_same_size_tampered_archive_without_changing_install() {
     for zstd in [true, false] {
@@ -562,6 +574,7 @@ fn self_update_rejects_a_same_size_tampered_archive_without_changing_install() {
 
 /// A signed zstd listing whose archive unpacks to another binary than the
 /// main manifest signs is refused before anything runs it.
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_rejects_a_zstd_archive_of_another_binary() {
     let release_version = next_release_version();
@@ -579,6 +592,7 @@ fn self_update_rejects_a_zstd_archive_of_another_binary() {
     fixture.assert_original_unchanged();
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_rejects_a_tampered_signed_manifest_without_changing_install() {
     let release_version = next_release_version();
@@ -595,6 +609,7 @@ fn self_update_rejects_a_tampered_signed_manifest_without_changing_install() {
     fixture.assert_original_unchanged();
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_rejects_a_tampered_archive_without_changing_install() {
     let release_version = next_release_version();
@@ -614,6 +629,7 @@ fn self_update_rejects_a_tampered_archive_without_changing_install() {
     fixture.assert_original_unchanged();
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_rejects_an_executable_with_the_wrong_build_identity() {
     let release_version = next_release_version();
@@ -625,6 +641,7 @@ fn self_update_rejects_an_executable_with_the_wrong_build_identity() {
     fixture.assert_original_unchanged();
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_refuses_a_signed_downgrade() {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
@@ -690,6 +707,7 @@ fn assert_python_refusal(fixture: &UpdateFixture, executable: &Path, what: &str)
     assert_eq!(fs::read(executable).unwrap(), fixture.original, "{what}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_refuses_a_python_package_despite_a_stale_receipt() {
     let version = next_release_version();
@@ -752,6 +770,7 @@ fn self_update_refuses_python_environments_and_links_into_them() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn receipt_is_bound_to_the_exact_installed_executable() {
     let release_version = next_release_version();
@@ -787,6 +806,7 @@ fn source_install_cannot_create_or_use_a_standalone_receipt_implicitly() {
     assert_eq!(fs::read(&fixture.installed).unwrap(), fixture.original);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn remote_command_registration_enables_signed_update_without_changing_helper() {
     let release_version = next_release_version();
@@ -817,6 +837,7 @@ fn remote_command_registration_enables_signed_update_without_changing_helper() {
     assert_eq!(fs::read(&fixture.installed).unwrap(), fixture.original);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn remote_install_is_independent_of_other_standalone_installations() {
     let release_version = next_release_version();
@@ -843,6 +864,7 @@ fn remote_install_is_independent_of_other_standalone_installations() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn remote_install_reports_receipt_failure_without_removing_the_command() {
     let release_version = next_release_version();
@@ -885,6 +907,7 @@ fn remote_install_reports_receipt_failure_without_removing_the_command() {
 // Produced by the published, checksum-verified v0.5.2 Linux x86-64 executable.
 // Preserve the old bytes on disk; only rebind its binary path to this disposable
 // installation. This must not use the current receipt writer.
+#[cfg(debug_assertions)]
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn self_update_accepts_the_released_v052_receipt() {
@@ -905,6 +928,7 @@ fn self_update_accepts_the_released_v052_receipt() {
 
 /// With nothing newer to install, self-update still moves the receipt from
 /// before 0.6.0 beside the executable, and from then on reads only that one.
+#[cfg(debug_assertions)]
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn self_update_moves_the_released_v052_receipt_beside_the_executable() {
@@ -934,6 +958,7 @@ fn self_update_moves_the_released_v052_receipt_beside_the_executable() {
     assert_eq!(fixture.receipt(), receipt);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn self_update_reads_a_legacy_receipt_only_as_a_private_file() {
     let version = next_release_version();
@@ -1017,6 +1042,7 @@ fn self_update_ignores_a_receipt_under_a_relative_config_home() {
     assert_eq!(fs::read(&planted).unwrap(), saved);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn registration_needs_no_config_and_does_not_change_bin_permissions() {
     let version = next_release_version();
@@ -1039,6 +1065,7 @@ fn registration_needs_no_config_and_does_not_change_bin_permissions() {
     assert_eq!(fixture.receipt()["provider"], "standalone");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn remote_install_preserves_deleted_command_until_its_receipt_is_removed() {
     let version = next_release_version();
@@ -1077,6 +1104,7 @@ fn remote_install_preserves_deleted_command_until_its_receipt_is_removed() {
     assert!(other_bin.join("syq").is_dir());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn legacy_receipt_preserves_deleted_command_and_is_bound_to_its_path() {
     for custom_config in [false, true] {
@@ -1138,6 +1166,7 @@ fn legacy_receipt_preserves_deleted_command_and_is_bound_to_its_path() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn custom_build_does_not_inherit_upstream_update_ownership() {
     let version = next_release_version();
@@ -1165,6 +1194,7 @@ fn custom_build_does_not_inherit_upstream_update_ownership() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_downloads_exact_release_and_reuses_it_offline() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1187,6 +1217,7 @@ fn use_version_downloads_exact_release_and_reuses_it_offline() {
 /// A release with zstd archives is downloaded from zstd and stored with only
 /// its main manifest, which is what releases before zstd archives read when
 /// they share the store.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_downloads_a_zstd_release_and_stores_its_main_manifest() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1211,6 +1242,7 @@ fn use_version_downloads_a_zstd_release_and_stores_its_main_manifest() {
 
 /// One release download is one HTTPS connection: the manifest, the zstd
 /// listing, and the archive share its TLS session.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_downloads_a_release_over_one_connection() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1260,6 +1292,7 @@ fn use_version_downloads_a_release_over_one_connection() {
 /// An access control list on the store that passes write access on to what
 /// is created there gives none to the store itself, but the release stored
 /// in it takes that access, so it is refused before it runs.
+#[cfg(debug_assertions)]
 #[test]
 #[cfg(target_os = "macos")]
 fn use_version_refuses_a_release_that_takes_an_acl_from_the_store() {
@@ -1283,6 +1316,7 @@ fn use_version_refuses_a_release_that_takes_an_acl_from_the_store() {
     assert!(output.stdout.is_empty(), "the stored release ran");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_preserves_closed_standard_streams_for_descriptor_checks() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1335,6 +1369,7 @@ fn use_version_preserves_closed_standard_streams_for_descriptor_checks() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_preserves_raw_arguments_environment_input_and_exit_status() {
     use std::os::unix::ffi::OsStringExt;
@@ -1344,13 +1379,17 @@ fn use_version_preserves_raw_arguments_environment_input_and_exit_status() {
         b"#!/bin/sh\ncase \"$1\" in\n--version) echo 'syq 0.7.0'; exit ;;\n--build-identity) echo 'v0.7.0'; exit ;;\nesac\nprintf '%s\\0' \"$@\"\nprintf '%s\\0' \"$SYQ_CP_OPTIONS\"\ncat\nexit 23\n",
     );
     // Populate the binary store, then invoke it without any download fixtures.
-    let _ = fixture.command_at_args(&fixture.installed, &["--use-version=0.7.0"]);
+    assert_success(
+        &fixture.command_at_args(&fixture.installed, &["--use-version=0.7.0", "--version"]),
+    );
     fs::remove_dir_all(fixture.temp.path("fixtures")).unwrap();
     let raw = std::ffi::OsString::from_vec(b"name-\xff".to_vec());
     let mut child = Command::new(&fixture.installed)
         .args(["--version-is", env!("CARGO_PKG_VERSION")])
         .args(["--use-version=0.7.0", "cp", "--future-option", "two words"])
         .arg(raw)
+        // A cache miss must fail locally even if the cached-release path regresses.
+        .env("SYQ_TEST_FIXTURES", fixture.temp.path("fixtures"))
         .env("SYQ_TEST_RELEASE_BUILD", "1")
         .env("SYQ_CP_OPTIONS", "--future-environment-option")
         .env("HOME", &fixture.home)
@@ -1375,6 +1414,7 @@ fn use_version_preserves_raw_arguments_environment_input_and_exit_status() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_rejects_wrong_release_and_corrupt_cached_manifest() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1397,6 +1437,7 @@ fn use_version_rejects_wrong_release_and_corrupt_cached_manifest() {
     assert_failure_contains(&out, "signature verification failed");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_starts_a_stored_release_directly_and_downloads_it_again_when_removed() {
     use std::os::unix::process::CommandExt as _;
@@ -1438,6 +1479,7 @@ fn use_version_starts_a_stored_release_directly_and_downloads_it_again_when_remo
 /// A stored release that someone else could change is refused, not verified
 /// and run: whoever could change it could change it again between a check and
 /// the `exec`. Deleting what the message names lets syq install it again.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_refuses_a_stored_release_others_could_change() {
     for case in [
@@ -1512,6 +1554,7 @@ fn use_version_refuses_a_stored_release_others_could_change() {
 
 /// The store root alone may be a symbolic link, for example to a larger disk.
 /// The directory it leads to must be private like the store itself.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_follows_a_linked_store_root_and_checks_its_target() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1570,6 +1613,7 @@ fn use_version_follows_a_linked_store_root_and_checks_its_target() {
 /// A store that belongs to someone else, as when root runs syq with another
 /// user's HOME, is refused with its owner's name rather than an offer to
 /// delete it, which would let the store be recreated with the wrong owner.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_names_the_owner_of_another_users_store() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1599,6 +1643,7 @@ fn use_version_names_the_owner_of_another_users_store() {
 /// Syq never creates a store under a home directory that belongs to another
 /// user, as root running with that user's HOME would, and refuses before
 /// downloading anything.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_does_not_create_a_store_in_another_users_home() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1627,6 +1672,7 @@ fn use_version_does_not_create_a_store_in_another_users_home() {
 /// showing another owner is not refused: the owner means nothing there. A
 /// release is installed, verified on every run, and installed again when its
 /// executable is removed.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_installs_under_a_home_whose_filesystem_fixes_owners() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1654,6 +1700,7 @@ fn use_version_installs_under_a_home_whose_filesystem_fixes_owners() {
 /// Where the filesystem fixes owners and modes when it is mounted (FAT, exFAT,
 /// NTFS, SMB), they cannot show that only this user can change a release, so
 /// it is verified in full on every run instead of being refused.
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_verifies_on_every_run_where_the_filesystem_fixes_owners() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1685,6 +1732,7 @@ fn use_version_verifies_on_every_run_where_the_filesystem_fixes_owners() {
     assert_eq!(fs::read(&stored).unwrap(), release);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_verifies_a_stored_executable_that_has_no_manifest() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1713,6 +1761,7 @@ fn use_version_verifies_a_stored_executable_that_has_no_manifest() {
     assert!(manifest.is_file());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_verifies_a_download_before_storing_it() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1735,6 +1784,7 @@ fn use_version_verifies_a_download_before_storing_it() {
     assert!(stored.is_empty(), "{stored:?}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_stores_releases_under_home_whatever_the_xdg_variables() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1782,6 +1832,7 @@ fn use_version_ignores_a_relative_home() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_rejects_a_signed_executable_with_wrong_identity() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0+dev.other");
@@ -1811,6 +1862,7 @@ fn use_version_rejects_misplaced_root_selection_before_early_exit() {
     assert!(!fixture.home.join(".local").exists());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn use_version_failed_manifest_fetch_does_not_create_store_directories() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1820,6 +1872,7 @@ fn use_version_failed_manifest_fetch_does_not_create_store_directories() {
     assert!(!fixture.home.join(".local").exists());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn release_flag_without_a_key_still_cannot_register_for_self_update() {
     if option_env!("SYQ_RELEASE_PUBLIC_KEY").is_some() {
@@ -1852,6 +1905,7 @@ fn use_version_invalid_selection_diagnostics_end_with_a_newline() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn version_is_checks_numeric_expressions_before_early_exit() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1926,6 +1980,7 @@ fn version_is_rejects_invalid_expressions_and_prefixes() {
     assert!(!fixture.temp.path("cache").exists());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn version_is_is_consumed_before_selecting_an_older_release_in_either_order() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -1950,6 +2005,7 @@ fn version_is_is_consumed_before_selecting_an_older_release_in_either_order() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn version_is_failure_precedes_downloads_updates_environment_and_copying() {
     let fixture = UpdateFixture::new("0.7.0", "v0.7.0");
@@ -2020,6 +2076,7 @@ fn version_is_rejects_development_builds_even_with_release_helpers() {
     assert!(!fixture.home.join(".local").exists());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn version_is_allows_a_matching_copy_and_preserves_flag_like_filenames() {
     let temp = test_support::tempdir().unwrap();

@@ -1548,12 +1548,6 @@ pub(crate) enum WireRequest<Data> {
         /// Fail on unreadable entries instead of treating them as absent.
         strict_metadata: bool,
     },
-    /// Return the size of this invocation's partial, if it is a regular file.
-    /// The planner has already statted the final path.
-    ProbePartial {
-        path: PathBytes,
-        copy_id: CopyId,
-    },
     /// Inspect and, when requested, create/adjust the write target for `path`.
     /// Returns Prepared with the private size observed before adjustment and
     /// whether donor discovery deferred creation to SeedBasis. A
@@ -2513,7 +2507,6 @@ pub(crate) enum WireResponse<Data> {
     AppliedInTurns(Vec<ApplyResult>, DirectoryTurns),
     NotApplied,
     BasisKept(KeptFile),
-    PartialSize(Option<u64>),
     Hashes(Vec<ContentDigest>),
     HeldHashes {
         hashes: Vec<ContentDigest>,

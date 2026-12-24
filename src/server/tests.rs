@@ -801,9 +801,10 @@ fn a_request_that_was_cut_short_gets_no_answer() {
 fn a_worker_that_waits_to_reply_holds_nobody_up() {
     let root = crate::test_support::tempdir().unwrap();
     let authority = Arc::new(crate::restricted::tests::tcp_test_authority(root.path()));
-    let probe = |name: &str| Request::ProbePartial {
-        path: root.path().join(name).as_os_str().as_bytes().to_vec(),
-        copy_id: CopyId::default(),
+    let probe = |name: &str| Request::StatMany {
+        paths: vec![root.path().join(name).as_os_str().as_bytes().to_vec()],
+        sources: None,
+        follow: false,
     };
     let mut other = TestWorker::new(&authority, &Arc::default());
     // The authority is for the target alone.

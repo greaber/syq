@@ -3,7 +3,11 @@ use super::{
     shared_range::{Answer, Source},
     *,
 };
-use crate::s3::{admission::Concurrency, tuning, writer};
+use crate::s3::{
+    admission::Concurrency,
+    tuning::{self, FIRST_TRIP},
+    writer,
+};
 
 /// Maximum file size for the small-upload worker calculation.
 const SMALL_UPLOAD: u64 = 1 << 20;
@@ -17,8 +21,6 @@ pub(super) const PARTS_IN_PROGRESS: usize = 256;
 /// Requests in flight when a batch starts with objects in parts, or with
 /// small objects on a near endpoint.
 const MULTIPART_REQUESTS: usize = tuning::OBJECT_PARTS;
-/// The bytes that a new connection usually sends in its first round trip.
-const FIRST_TRIP: u64 = 14_600;
 
 /// One small payload for each of the 4,096 objects the usual budget can hold.
 pub(super) const SMALL_PAYLOAD: u64 = 64 << 10;

@@ -53,6 +53,29 @@ behavior reach both suites). Neither runs in `cargo test` or in `ci.yml` after a
 merge, without the real-SSH benchmark suite. Nightly and full manual `ci.yml`
 runs include everything.
 
+## Random copies (`scripts/random-copies.py`)
+
+Runs random copies, moves and prunings in private namespaces, disturbs many of
+them (signals, failing system calls, cut connections, full disks, sources that
+change), and compares what is left with a model of its own. Use it when a
+change touches how files are written, published, resumed or removed, for a few
+minutes on the routes concerned:
+
+```bash
+cargo build --locked
+scripts/random-copies.py --seconds 300 --routes local,push-tcp,pull-ssh
+scripts/random-copies.py --seconds 300 --routes local --mounts --faults full,any
+scripts/random-copies.py --routes signed-tcp,push-real-ssh   # with a real sshd
+scripts/random-copies.py --seed N [the same options] -v      # one case again
+```
+
+`--help` explains routes and faults. Look into every case it calls wrong: the
+model covers only what it knows, so some are its own mistakes, and fixing
+those keeps it useful. Injected errors can also be unlike any real one, such
+as a lookup that finds nothing where there is a file. CI runs only the checks
+of the tester itself. A fault strikes at a certain time or
+call, so on a busy machine a case may need several tries to fail again.
+
 ## The `dispatched-checks` merge gate
 
 Branch protection requires `dispatched-checks`. Failed checks dispatched on
