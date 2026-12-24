@@ -373,9 +373,28 @@ fn parts_from_slow_storage_are_read_ahead_of_their_requests() {
         let output = upload_from(true, temp.path(), &store, &args);
         let text = output_text(&output);
         succeeds(output);
+        // Each arrived whole once, and the refused one twice.
         let parts = 2 * files.len() + 1;
         assert_eq!(parts_sent(&store).len(), parts, "{requests}");
-        assert_eq!(text.matches("part_read_ahead").count(), parts, "{text}");
+        let report = text
+            .lines()
+            .find_map(|line| line.strip_prefix("S3_DIAGNOSTICS "))
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_str(report).unwrap();
+        let count = |phase: &str, bytes: usize| {
+            let events = report["events"].as_array().unwrap().iter();
+            events
+                .filter(|event| event["phase"] == phase && event["bytes"] == bytes)
+                .count()
+        };
+        // The refused one is a short one.
+        assert_eq!(count("part_read_ahead", 1000), files.len() + 1, "{text}");
+        // On a slow machine, a long one can take so long that syq begins it anew,
+        // and reads it ahead again for that.
+        let again = count("request_overdue", PART) + count("request_late", PART);
+        let expected = files.len()..=files.len() + again;
+        let long = count("part_read_ahead", PART);
+        assert!(expected.contains(&long), "{long} {expected:?} {text}");
         for (name, data) in &files {
             assert_stored(&store, name, data);
         }

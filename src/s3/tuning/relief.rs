@@ -19,7 +19,7 @@
 //! then, and more and more of them would be by such requests. So each is replaced in its own
 //! after a while. That is not done sooner, since a new connection also gets little of a path
 //! that is full.
-use super::{overdue, Budget, Permit};
+use super::{overdue, Budget, Permit, Sample, State, REQUEST_CREDIT};
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
@@ -31,6 +31,8 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
+
+mod growth;
 
 /// All of a smaller request is there soon once it is answered, and says little about how
 /// fast its connection is.
@@ -64,10 +66,12 @@ const CHANCE: f64 = 3.0;
 /// more in the second half of the time above is still about to.
 const RAMP: f64 = 16.0;
 const GAINS: f64 = 1.5;
-/// The round trips that it takes to open one.
+/// The round trips that it takes to open one. It may have so many packets under way at first,
+/// and twice as many after each further round trip.
 const CONNECT: f64 = 6.0;
-/// How many of the last requests tell what is usual, unless so many that took over since
-/// are all slower.
+const FIRST: f64 = 10.0;
+/// How many of the last requests tell what is usual, unless so many that took over since one
+/// was about as fast are all slower.
 const RECENT: usize = 32;
 const SOME: usize = 3;
 /// A path or a service can be so uneven that some request is always slow. So there is at most
@@ -99,6 +103,8 @@ pub(super) struct Relief {
     /// The bytes and speeds of the last requests, and the seconds until they were answered.
     speeds: VecDeque<(f64, f64)>,
     waits: VecDeque<(f64, f64)>,
+    /// When one has last ended that was at least half as fast as usual.
+    fast: Option<Instant>,
     /// The bytes that may still be brought ahead of what is before them.
     ahead: Arc<Semaphore>,
     /// The bytes that came by requests which have ended. When all together were last
@@ -122,6 +128,7 @@ impl Default for Relief {
             idle: 0,
             speeds: VecDeque::new(),
             waits: VecDeque::new(),
+            fast: None,
             ahead: Arc::new(Semaphore::new(
                 AHEAD_IN_ALL.min(super::initial_memory() / OF_MEMORY) as usize,
             )),
@@ -438,10 +445,16 @@ fn median(of: &VecDeque<(f64, f64)>) -> Option<f64> {
     middle.map(|(_, number)| *number)
 }
 
-/// The `usual` speed, unless some that took over are all slower. Then the path is by now.
-fn by_now(usual: f64, stands: &[Stand]) -> f64 {
-    let speeds = stands.iter().filter(|stand| stand.flying.range == 0);
-    let speeds = speeds.filter(|stand| stand.told && stand.pace.speed > 0.0);
+/// The round trips in which a new connection comes up to this `speed`.
+fn rises(speed: f64, round: f64) -> f64 {
+    (speed * round / (FIRST * PACKET)).max(1.0).log2()
+}
+/// The `usual` speed, unless some that took over since one was as `fast` are all slower. Then
+/// the path is by now. Those that were sent before may just get little of it.
+fn by_now(usual: f64, fast: Option<Instant>, stands: &[Stand]) -> f64 {
+    let took_over = stands.iter().filter(|stand| stand.flying.range == 0);
+    let since = took_over.filter(|stand| fast.is_none_or(|fast| stand.flying.sent > fast));
+    let speeds = since.filter(|stand| stand.told && stand.pace.speed > 0.0);
     let speeds = speeds.map(|stand| stand.pace.speed);
     match speeds.clone().max_by(f64::total_cmp) {
         Some(best) if speeds.count() >= SOME => usual.min(best),
@@ -465,6 +478,7 @@ impl Relief {
     pub fn restart(&mut self) {
         self.speeds.clear();
         self.waits.clear();
+        self.fast = None;
         (self.measured, self.speed, self.most) = (None, 0.0, 0.0);
     }
     /// The downloads in flight that each take a while: when they were sent, and their size.
@@ -515,7 +529,7 @@ impl Relief {
         let mut stands: Vec<_> = self.flights.values().filter_map(stands).collect();
         let unasked = self.unasked(left, free);
         self.ending = unasked == 0;
-        let Some(usual) = usual.map(|usual| by_now(usual, &stands)) else {
+        let Some(usual) = usual.map(|usual| by_now(usual, self.fast, &stands)) else {
             return Vec::new();
         };
         stands.sort_unstable_by(|a, b| b.alone.total_cmp(&a.alone));
@@ -526,7 +540,9 @@ impl Relief {
             let soon = all.max(delay) + worth;
             Other { delay, worth, soon }
         };
-        let (idle, new) = (other(wait), other(wait + CONNECT * round));
+        // Until it comes up to speed, a new one moves what takes two round trips then.
+        let opens = CONNECT + (rises(usual, round) - 2.0).max(0.0);
+        let (idle, new) = (other(wait), other(wait + opens * round));
         if self.ending {
             self.help(stands, usual, (idle, new), used)
         } else {
@@ -606,7 +622,8 @@ impl Relief {
         self.came += progress.bytes;
         // Another one can use its connection, unless something is still under way on it.
         self.idle += usize::from(progress.bytes == flying.size);
-        let took = progress.took(Instant::now());
+        let now = Instant::now();
+        let took = progress.took(now);
         if let Some(took) = took.filter(|_| progress.bytes >= progress.until) {
             let began = progress.began.unwrap_or(flying.sent);
             let wait = began.saturating_duration_since(flying.sent);
@@ -614,7 +631,12 @@ impl Relief {
             if flying.size >= LEAST {
                 // All of a short one may come at once.
                 let bytes = progress.bytes as f64;
-                keep(&mut self.speeds, bytes, bytes / (took + round));
+                let speed = bytes / (took + round);
+                keep(&mut self.speeds, bytes, speed);
+                if median(&self.speeds).is_some_and(|usual| speed >= USEFUL * usual) {
+                    // Others may have brought the rest of its range since.
+                    self.fast = self.fast.max(progress.over.or(Some(now)));
+                }
             }
         }
         if self.ending {
@@ -657,6 +679,7 @@ impl Budget {
                 relief.idle = relief.idle.saturating_sub(1);
             }
         }
+        self.grow_early(&mut guard, now, round.as_secs_f64(), left);
         drop(guard);
         spare.into_iter().for_each(Permit::unused);
         Some(round.clamp(overdue::OFTEN, overdue::SELDOM))
