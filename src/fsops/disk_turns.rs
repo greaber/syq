@@ -8,16 +8,18 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-/// Files that wait for the disk together.
-const TOGETHER: usize = 128;
-/// A read that takes this long was not one from the cache.
-const FROM_DISK: Duration = Duration::from_millis(1);
-/// So many of those tell what the disk is like.
+/// Files that the disk is asked for at once, about as many as it is told of.
+const TOGETHER: usize = 64;
+/// So many reads from a disk tell what it is like.
 const SAMPLES: u32 = 16;
-/// A disk that spends this long on each file, one after the other, has to seek: one with
-/// 7200 rpm takes 2 ms or more, however many wait. A dozen of them, or a virtual disk
-/// that serves eight at a time, take less than half as long as this.
+/// A read that took less was from the cache.
+const FROM_DISK: Duration = Duration::from_millis(1);
+/// If a disk spends this long on each file, one after the other, it has to seek: one with
+/// 7200 rpm takes 1.5 ms if the files are neighbors and up to 6 ms otherwise.
 const SEEKING: Duration = Duration::from_millis(1);
+/// Each reader then waits longer than this. Virtual disks take up to 5 ms for a file,
+/// but then for many at once, which few readers do not show.
+const WAITING: Duration = Duration::from_millis(8);
 
 /// Whether any disk has turns.
 static TURNS: AtomicBool = AtomicBool::new(false);
@@ -25,7 +27,7 @@ static TURNS: AtomicBool = AtomicBool::new(false);
 static READERS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
-struct Disk {
+pub(super) struct Disk {
     /// Reads from the disk, and their time by how many went on at once.
     seen: Mutex<(u32, Duration)>,
     seeks: AtomicBool,
@@ -65,23 +67,25 @@ impl Reading {
         Self(Instant::now())
     }
 
-    /// A file was read, from `device` if that has to be known.
-    pub(super) fn read(&mut self, device: impl FnOnce() -> Option<u64>) {
+    /// How long the file took that was just read, if it came from a disk.
+    pub(super) fn from_disk(&mut self) -> Option<Duration> {
         let now = Instant::now();
         let took = now - std::mem::replace(&mut self.0, now);
-        if took < FROM_DISK || TURNS.load(Relaxed) {
-            return;
-        }
-        let Some(disk) = device().and_then(disk) else {
-            return;
-        };
-        let mut seen = disk.seen.lock().unwrap();
+        (took >= FROM_DISK && !TURNS.load(Relaxed)).then_some(took)
+    }
+}
+
+impl Disk {
+    /// A read took so long while others went on.
+    fn read(&self, took: Duration, readers: usize) {
+        let mut seen = self.seen.lock().unwrap();
         seen.0 += 1;
-        seen.1 += took / READERS.load(Relaxed).max(1) as u32;
+        if took >= WAITING {
+            seen.1 += took / readers.max(1) as u32;
+        }
         if seen.0 == SAMPLES {
             if seen.1 / SAMPLES >= SEEKING {
-                disk.seeks.store(true, Relaxed);
-                TURNS.store(true, Relaxed);
+                self.seeks.store(true, Relaxed);
             }
             *seen = Default::default();
         }
@@ -108,60 +112,69 @@ fn cached(file: &File, len: u32) -> bool {
 }
 
 impl FsOps {
-    pub(super) fn source_device(&self, source: Option<&RegisteredPath>) -> Option<u64> {
-        let (_, target) = self.source_content_target(source).ok()??;
-        let file = open_registered_source(&target, self.inode_preservation.open_noatime);
-        Some(file.ok()?.metadata().ok()?.dev())
+    /// A small file took so long to read. Its disk is looked up once for each worker.
+    pub(super) fn read_from_disk(&mut self, source: Option<&RegisteredPath>, took: Duration) {
+        let look_up = || {
+            let (_, target) = self.source_content_target(source).ok()??;
+            let noatime = self.inode_preservation.open_noatime;
+            let file = open_registered_source(&target, noatime).ok()?;
+            disk(file.metadata().ok()?.dev())
+        };
+        let disk = self.source_disk.unwrap_or_else(look_up);
+        self.source_disk = Some(disk);
+        if let Some(disk) = disk {
+            disk.read(took, READERS.load(Relaxed));
+            if disk.seeks.load(Relaxed) {
+                TURNS.store(true, Relaxed);
+            }
+        }
     }
 
     /// Have the kernel read these files into the page cache, in a turn, if they are on a
     /// disk that has to seek. They are in the order to read them in. This is only a
-    /// help: reading them reports what goes wrong.
-    pub(crate) fn read_ahead_in_turn(&self, reads: &[SmallRead]) {
-        let mut turn = None;
-        let mut waiting = VecDeque::new();
+    /// help: reading them reports what goes wrong. Stop once it is `needless`.
+    pub(crate) fn read_ahead_in_turn(&self, reads: &[SmallRead], needless: &dyn Fn() -> bool) {
+        let open_uncached = |read: &SmallRead| {
+            let (_, target) = self.source_content_target(read.source.as_ref()).ok()??;
+            let noatime = self.inode_preservation.open_noatime;
+            let file = open_registered_source(&target, noatime).ok()?;
+            (!cached(&file, read.len)).then_some((file, read.len))
+        };
         let wait = |(file, len): (File, u32)| {
             let _ = file.read_at(&mut [0], u64::from(len) - 1);
         };
-        for reads in reads.chunks(TOGETHER) {
-            let files: Vec<_> = reads
-                .iter()
-                .filter(|read| read.len != 0)
-                .filter_map(|read| {
-                    let (_, target) = self.source_content_target(read.source.as_ref()).ok()??;
-                    let noatime = self.inode_preservation.open_noatime;
-                    let file = open_registered_source(&target, noatime).ok()?;
-                    (!cached(&file, read.len)).then_some((file, read.len))
-                })
-                .collect();
-            let Some((first, _)) = files.first() else {
+        // Without a turn nothing is kept open, as many can wait for theirs.
+        let mut reads = reads.iter().filter(|read| read.len != 0);
+        let Some((first, _)) = reads.clone().find_map(open_uncached) else {
+            return;
+        };
+        let device = first.metadata().ok().map(|metadata| metadata.dev());
+        drop(first);
+        let Some(disk) = device
+            .and_then(disk)
+            .filter(|disk| disk.seeks.load(Relaxed))
+        else {
+            return;
+        };
+        let _turn = disk.turn.lock().unwrap_or_else(|error| error.into_inner());
+        let mut waiting = VecDeque::new();
+        while let Some(read) = reads.next().filter(|_| !needless()) {
+            let Some((file, len)) = open_uncached(read) else {
                 continue;
             };
-            if turn.is_none() {
-                let device = first.metadata().ok().map(|metadata| metadata.dev());
-                let disk = device.and_then(disk);
-                let Some(disk) = disk.filter(|disk| disk.seeks.load(Relaxed)) else {
-                    return;
-                };
-                turn = Some(disk.turn.lock().unwrap_or_else(|error| error.into_inner()));
-                if self.stop.is_set() {
-                    return;
-                }
+            // SAFETY: a live descriptor, and advice only.
+            unsafe {
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    0,
+                    libc::off_t::from(len),
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            };
+            waiting.push_back((file, len));
+            if waiting.len() == TOGETHER {
+                waiting.pop_front().map(wait);
             }
-            for (file, len) in &files {
-                // SAFETY: a live descriptor, and advice only.
-                unsafe {
-                    libc::posix_fadvise(
-                        file.as_raw_fd(),
-                        0,
-                        libc::off_t::from(*len),
-                        libc::POSIX_FADV_WILLNEED,
-                    )
-                };
-            }
-            waiting.extend(files);
-            let done = waiting.len().saturating_sub(TOGETHER);
-            waiting.drain(..done).for_each(wait);
         }
         waiting.into_iter().for_each(wait);
     }

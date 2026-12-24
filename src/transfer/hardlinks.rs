@@ -1359,7 +1359,7 @@ fn record_question(what: &str, request: &Request, unanswered: usize) {
 }
 
 /// How many requests can await their replies on `conn`.
-fn requests_in_flight(conn: &dyn Conn) -> usize {
+pub(super) fn requests_in_flight(conn: &dyn Conn) -> usize {
     let most = super::directory_stream::REQUESTS_IN_FLIGHT;
     conn.reply_queue().map_or(1, |replies| replies.min(most))
 }

@@ -296,8 +296,8 @@ impl Conn for LocalConn {
         self.ops.small_read_limit = limit;
     }
     #[cfg(target_os = "linux")]
-    fn read_ahead_in_turn(&mut self, reads: &[SmallRead]) {
-        self.ops.read_ahead_in_turn(reads);
+    fn read_ahead_in_turn(&mut self, reads: &[SmallRead], needless: &dyn Fn() -> bool) {
+        self.ops.read_ahead_in_turn(reads, needless);
     }
     fn set_scan_batches(&mut self, batches: crate::scan::Batching) {
         self.batches = batches;

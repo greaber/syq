@@ -1277,7 +1277,7 @@ fn mv_fails_before_copying_when_part_of_a_source_cannot_be_listed() {
 
 /// The process IDs of `parent`'s children.
 #[cfg(all(debug_assertions, target_os = "linux"))]
-fn children_of(parent: u32) -> Vec<u32> {
+pub(super) fn children_of(parent: u32) -> Vec<u32> {
     let mut children = Vec::new();
     for entry in fs::read_dir("/proc").unwrap().flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {

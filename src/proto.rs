@@ -1370,14 +1370,17 @@ pub(crate) enum WireRequest<Data> {
         send_rate: Option<u64>,
     },
     /// Also accept data connections over UDP (`syq_proto::udp`), at the
-    /// addresses the reply to `TcpListen` gives. `secret` seals every packet;
-    /// the other fields are as for `TcpListen`. Signed copies may not.
+    /// addresses the reply to `TcpListen` gives. `secret` seals every packet.
+    /// The client is going to ask for the listener from its `client_port`, which
+    /// the server has its own firewall let in. The other fields are as for
+    /// `TcpListen`. Signed copies may not.
     UdpListen {
         secret: Vec<u8>,
         token: Vec<u8>,
         port_lo: u16,
         port_hi: u16,
         send_rate: Option<u64>,
+        client_port: Option<u16>,
     },
     /// `ignore`: gitignore-style patterns relative to `root` (see scan.rs).
     /// `report_ignored`: also send the paths the patterns pruned (ScanIgnored).
@@ -1524,6 +1527,13 @@ pub(crate) enum WireRequest<Data> {
     ApplyAfterFiles {
         ops: Vec<Op>,
     },
+    /// `Apply` each of these in turn. Each is authorized, run and answered like
+    /// one sent once the one before it was answered. So if one fails in a way
+    /// that ends the copy's changes, the rest, and those of the next requests of
+    /// this kind, are answered with `NotApplied`. If the connection is lost, or
+    /// a signal ends the receiver or the service that it belongs to, it starts
+    /// no more of them.
+    Applies(Vec<Vec<Op>>),
     /// Inspect an existing destination batch in one turn. Leaf stats are
     /// returned only when every directory is still a directory, so callers
     /// can preserve parent-before-child replacement.
@@ -2335,6 +2345,24 @@ impl Request {
         )
     }
 
+    /// Whether this is about a part of a file and does the same if a worker sends it
+    /// again over another connection, because it got no answer over this one. A patch
+    /// does if it is a new file that may replace what is there.
+    pub(crate) fn can_be_repeated(&self) -> bool {
+        self.allowed_on_source_worker()
+            || matches!(
+                self,
+                Request::WriteRange { .. }
+                    | Request::WriteSparseRange { .. }
+                    | Request::WriteStreamFence
+                    | Request::HashWindow { .. }
+                    | Request::ReuseComparedRange { .. }
+                    | Request::PatchBegin { .. }
+                    | Request::PatchData { .. }
+                    | Request::PatchEnd { .. }
+            )
+    }
+
     pub(crate) fn writes_small_files(&self) -> bool {
         matches!(
             self,
@@ -2417,6 +2445,9 @@ pub(crate) type Response = WireResponse<Payload>;
 pub struct DirectoryTurns {
     pub waited: std::time::Duration,
     pub held: std::time::Duration,
+    /// It staged new files in a directory of its own, to hold theirs for
+    /// only one change each.
+    pub apart: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2927,8 +2958,8 @@ pub(crate) enum WireIoKind {
 pub(crate) enum NotCloned {
     /// This file cannot be read, or is no longer as the scan found it.
     ThisFile,
-    /// None can be cloned from its filesystem to the destination's.
-    AnyFile,
+    /// None from its device can be cloned to the destination.
+    ItsDevice,
 }
 
 /// Why the receiver will not change an existing file in place, and the copy
@@ -3203,6 +3234,9 @@ impl SizeHint for Request {
             }
             Request::Apply { ops } | Request::ApplyAfterFiles { ops } => {
                 ops.iter().map(Op::size_hint).sum::<usize>() + 16
+            }
+            Request::Applies(requests) => {
+                requests.iter().flatten().map(Op::size_hint).sum::<usize>() + 16
             }
             Request::NativeFind(options) => {
                 options.paths.iter().map(|p| p.len() + 16).sum::<usize>()

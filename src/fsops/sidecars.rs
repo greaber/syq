@@ -9,6 +9,9 @@
 //! name only while it still holds that inode as a singly linked regular
 //! file, so it never touches a published file, a file that has replaced the
 //! sidecar at its name, or another run's partial. Nothing scans directories.
+//! What a run of small files stages in a directory of its own is not
+//! registered (`small_batch::apart`). The run removes it, and a sweep waits
+//! for that.
 //!
 //! Only a process that serves one copy, and so can sweep, registers its
 //! sidecars. There, each thread registers in a shard of its own, where its
@@ -112,6 +115,8 @@ pub(super) struct Registry {
     entries: [Padded<Mutex<Entries>>; SHARDS],
     /// Sweeps run one at a time; a later one finds what an earlier left.
     sweeping: Mutex<()>,
+    /// How many `Apart` there are.
+    apart: AtomicUsize,
 }
 
 /// This thread's shard.
@@ -191,6 +196,7 @@ impl Registry {
             entries: [const { Padded(Mutex::new(HashMap::with_hasher(BuildHasherDefault::new()))) };
                 SHARDS],
             sweeping: Mutex::new(()),
+            apart: AtomicUsize::new(0),
         }
     }
 
@@ -243,6 +249,20 @@ impl Registry {
         Ok(creation)
     }
 
+    /// Begin a run that stages in a directory of its own, as one of `most` at
+    /// a time. None once a sweep has begun, or where this process does not
+    /// sweep, so that nobody would wait for the run.
+    #[cfg(target_os = "linux")]
+    fn begin_apart(&self, most: usize) -> Option<Apart<'_>> {
+        if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        // Paired with the sweep as in `begin`.
+        let others = self.apart.fetch_add(1, SeqCst);
+        let apart = Apart(self);
+        (others < most && !self.closed.load(SeqCst)).then_some(apart)
+    }
+
     /// A sidecar is usually published by the thread that created it. One
     /// that is not, such as a partial another range worker finishes, is
     /// looked for in the other shards.
@@ -276,8 +296,9 @@ impl Registry {
 
     /// Stop creating sidecars and remove those registered: stages, and
     /// partials too short to resume when `partials` is set. Other partials
-    /// stay registered for a later sweep that includes them. Removal stops
-    /// at `deadline`.
+    /// stay registered for a later sweep that includes them. Runs with a
+    /// directory of their own notice (`stopping`) and remove it. Removal and
+    /// waiting stop at `deadline`.
     pub(super) fn sweep(&self, partials: bool, deadline: Instant) -> Swept {
         let _one = self.sweeping.lock().unwrap_or_else(PoisonError::into_inner);
         self.closed.store(true, SeqCst);
@@ -302,7 +323,12 @@ impl Registry {
                 EntryRoot::Held(root) => Some(Arc::clone(root)),
             }
         };
-        remove_all(&entries, &roots, deadline)
+        let mut swept = remove_all(&entries, &roots, deadline);
+        while self.apart.load(SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        swept.left += self.apart.load(SeqCst);
+        swept
     }
 
     #[cfg(test)]
@@ -397,6 +423,31 @@ fn remove(root: &Root, entry: &Entry, (dev, ino): (u64, u64)) -> Result<Removal>
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Removal::Gone),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Held by a run that stages in a directory of its own, from before that is
+/// there until it is gone with everything in it.
+#[cfg(target_os = "linux")]
+pub(super) struct Apart<'a>(&'a Registry);
+
+#[cfg(target_os = "linux")]
+impl Drop for Apart<'_> {
+    fn drop(&mut self) {
+        self.0.apart.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Begin a run that stages in a directory of its own; see
+/// `Registry::begin_apart`.
+#[cfg(target_os = "linux")]
+pub(super) fn begin_apart(most: usize) -> Option<Apart<'static>> {
+    SIDECARS.begin_apart(most)
+}
+
+/// Whether a sweep has begun, so that this receiver is to stop.
+#[cfg(target_os = "linux")]
+pub(super) fn stopping() -> bool {
+    SIDECARS.closed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Begin creating a sidecar; see `Registry::begin`.
@@ -619,6 +670,32 @@ mod tests {
             assert_eq!(sweep.join().unwrap().removed, 1);
         });
         assert!(!directory.path().join(".late.syq-tmp.x").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sweep_waits_for_runs_with_a_directory_of_their_own() {
+        let registry = tracking();
+        let (first, second) = (registry.begin_apart(2), registry.begin_apart(2));
+        assert!(first.is_some() && registry.begin_apart(2).is_none());
+        drop(second);
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| registry.sweep(true, far()));
+            while !registry.closed.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!sweep.is_finished(), "sweep did not wait for the run");
+            drop(first);
+            assert_eq!(sweep.join().unwrap(), Swept::default());
+        });
+        // None begins afterwards, and one that takes too long is left.
+        assert!(registry.begin_apart(2).is_none());
+        let registry = tracking();
+        let _run = registry.begin_apart(1).unwrap();
+        assert_eq!(registry.sweep(true, Instant::now()).left, 1);
+        // Nobody would wait for one in a process that does not sweep.
+        assert!(Registry::new().begin_apart(1).is_none());
     }
 
     #[test]

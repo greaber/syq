@@ -341,35 +341,49 @@ pub(super) struct PruneWalk<'a> {
 }
 
 impl<'a> PruneWalk<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         seen: &'a std::collections::HashMap<PathBytes, Claim>,
         root: &[u8],
         sorted: Option<&[&'a PathBytes]>,
     ) -> Self {
+        let mut walk = Self::unindexed(seen);
+        walk.index(root, sorted);
+        walk
+    }
+
+    /// One whose first entry has not come yet, which needs the `index`.
+    fn unindexed(seen: &'a std::collections::HashMap<PathBytes, Claim>) -> Self {
         Self {
             seen,
-            unmatched: match sorted {
-                Some(paths) => {
-                    let mut prefix = root.to_vec();
-                    if !prefix.ends_with(b"/") {
-                        prefix.push(b'/');
-                    }
-                    let start = paths.partition_point(|path| path.as_slice() < prefix.as_slice());
-                    paths[start..]
-                        .iter()
-                        .copied()
-                        .take_while(|path| path.starts_with(&prefix))
-                        .collect()
-                }
-                None => seen
-                    .keys()
-                    .filter(|path| path_is_inside(path, root))
-                    .collect(),
-            },
+            unmatched: Default::default(),
             entries: Vec::new(),
             shielded: Default::default(),
             recovery_parents: Default::default(),
         }
+    }
+
+    fn index(&mut self, root: &[u8], sorted: Option<&[&'a PathBytes]>) {
+        #[cfg(debug_assertions)]
+        let _ = crate::fsops::record_test_event("SYQ_TEST_PRUNE_INDEXES", format_args!("index"));
+        self.unmatched = match sorted {
+            Some(paths) => {
+                let mut prefix = root.to_vec();
+                if !prefix.ends_with(b"/") {
+                    prefix.push(b'/');
+                }
+                let start = paths.partition_point(|path| path.as_slice() < prefix.as_slice());
+                paths[start..]
+                    .iter()
+                    .copied()
+                    .take_while(|path| path.starts_with(&prefix))
+                    .collect()
+            }
+            None => {
+                let claims = self.seen.keys();
+                claims.filter(|path| path_is_inside(path, root)).collect()
+            }
+        };
     }
 
     pub(super) fn push(&mut self, mut entry: Entry, root: &[u8], nested: &[PathBytes]) {
@@ -446,18 +460,30 @@ struct DeleteWalk<'a> {
     /// The other such directories inside it. They have walks of their own.
     nested: Vec<PathBytes>,
     walk: PruneWalk<'a>,
+    /// With what to index the walk once something is beneath the root: that
+    /// takes time and memory for each path that the sources claim there.
+    index: Option<SortedClaims<'a>>,
     /// Destination directories that hold an ignored path, so must stay.
     protected: std::collections::HashSet<PathBytes>,
     /// Each walk warning with the directory its walk started from.
     warnings: Vec<(PathBytes, crate::proto::ScanWarning)>,
 }
 
+/// The claimed paths in order, if there are many roots.
+type SortedClaims<'a> = Option<&'a [&'a PathBytes]>;
+
 impl<'a> DeleteWalk<'a> {
-    fn new(root: &PathBytes, roots: &[PathBytes], walk: PruneWalk<'a>) -> Self {
+    fn new(
+        root: &PathBytes,
+        roots: &[PathBytes],
+        seen: &'a std::collections::HashMap<PathBytes, Claim>,
+        sorted: SortedClaims<'a>,
+    ) -> Self {
         Self {
             root: root.clone(),
             nested: roots_inside(roots, root),
-            walk,
+            walk: PruneWalk::unindexed(seen),
+            index: Some(sorted),
             protected: Default::default(),
             warnings: Vec::new(),
         }
@@ -479,6 +505,7 @@ impl<'a> DeleteWalk<'a> {
             root,
             nested,
             walk,
+            index,
             protected,
             warnings,
         } = self;
@@ -493,6 +520,11 @@ impl<'a> DeleteWalk<'a> {
             ignore,
             true,
             &mut |batch: Vec<Entry>| {
+                if batch.iter().any(|entry| !entry.path.is_empty()) {
+                    if let Some(sorted) = index.take() {
+                        walk.index(root, sorted);
+                    }
+                }
                 for mut entry in batch {
                     if base != root {
                         // Its own entry came from the walk above.
@@ -893,15 +925,27 @@ struct DirectoryTime {
     mtime: (i64, u32),
 }
 
+/// A destination entry to remove: its full path and record kind.
+type Removal = (PathBytes, &'static str);
+
+/// Entries that the receiver removes, and then reports, together.
+const REMOVALS_PER_BATCH: usize = 1000;
+/// Entries that one request removes. A few requests are on their way at once
+/// (`requests_in_flight`): enough to keep a fast receiver busy while an answer
+/// comes from far away. If the copy is interrupted, all of these can still be
+/// removed, which docs/commands/cp.md ("Pruning") puts at 16,000.
+const REMOVALS_PER_REQUEST: usize = 4000;
+const _: () = assert!(REMOVALS_PER_REQUEST * super::directory_stream::REQUESTS_IN_FLIGHT == 16_000);
+
 /// What --delete found on the destination that the source doesn't have.
 #[derive(Default)]
 pub(super) struct Deletes {
     /// After pruning, only the parents of successful deletions remain.
     original_times: std::collections::HashMap<PathBytes, DirectoryTime>,
-    /// Full path and record kind. Only format names when displaying them.
-    pub(super) leaves: Vec<(PathBytes, &'static str)>,
+    /// Only format names when displaying them.
+    pub(super) leaves: Vec<Removal>,
     /// Directories by depth, removed deepest-first once they are empty.
-    pub(super) dirs: std::collections::BTreeMap<usize, Vec<(PathBytes, &'static str)>>,
+    pub(super) dirs: std::collections::BTreeMap<usize, Vec<Removal>>,
     /// Owned destination-only directories without owner write or search
     /// permission that these removals need; widened only once they run.
     pub(super) access: Vec<(PathBytes, TargetCondition)>,
@@ -1028,17 +1072,28 @@ impl Planner<'_> {
         if std::env::var_os("SYQ_TEST_DIRECTORY_METADATA_READY_FILE").is_some() {
             return None;
         }
-        // Pruning changes directories once the files are there, and a root that
-        // has to be looked at again is (`assert_mutation_root`).
+        // Pruning changes directories once the files are there.
         if self.opts.delete
             || self.deferred.is_empty()
             || self.deferred.len() > directories_per_request()
-            || !(self.mutation_root_condition == TargetCondition::Any || self.root_is_held)
         {
             return None;
         }
         let mut metadata = one_change_each(self.deferred.clone());
         metadata.retain(|(_, _, flags, _, _)| *flags != 0);
+        // A root that has to be looked at again is (`assert_mutation_root`).
+        // If only its own metadata is left, the receiver does that as it sets
+        // it, where inode numbers last (`fsops::set_meta_rooted`).
+        if !(self.mutation_root_condition == TargetCondition::Any || self.root_is_held) {
+            match metadata.as_mut_slice() {
+                [(path, .., condition)]
+                    if *path == self.dst_root && self.numbered_device.is_some() =>
+                {
+                    *condition = self.mutation_root_condition;
+                }
+                _ => return None,
+            }
+        }
         // `syq mv` can have to look at files there again (`tell_of_doubtful_files`).
         let searchable = |(_, meta, flags, ..): &DirectoryMetadata| {
             flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || meta.mode & 0o100 != 0
@@ -6181,30 +6236,44 @@ impl Planner<'_> {
                 // If one fails, those before it are still judged, in order:
                 // finding that one leads back into a source ends the copy.
                 let mut there = Vec::with_capacity(group.len());
+                let mut asked = None;
                 // Not there yet (a dry run into a new destination): nothing to delete.
-                match stat_many(&mut *self.dst, group.to_vec(), false) {
-                    Ok(found) => {
-                        let found = group.iter().zip(found);
-                        there.extend(found.filter_map(|(root, entry)| entry.map(|_| root)));
+                match group {
+                    // On another machine, its walk needn't wait for the answer.
+                    [root] if self.opts.dst_remote => {
+                        asked = Some(self.dst.send_pending(Request::StatMany {
+                            paths: vec![root.clone()],
+                            sources: None,
+                            follow: false,
+                        })?);
+                        there.push(root);
                     }
-                    Err(error) if group.len() == 1 || self.dst.is_dead() => return Err(error),
-                    Err(_) => {
-                        for root in group {
-                            match stat_one(&mut *self.dst, root, false) {
-                                Ok(entry) => there.extend(entry.map(|_| root)),
-                                Err(error) => {
-                                    failure = Some(error);
-                                    break;
+                    _ => match stat_many(&mut *self.dst, group.to_vec(), false) {
+                        Ok(found) => {
+                            let found = group.iter().zip(found);
+                            there.extend(found.filter_map(|(root, entry)| entry.map(|_| root)));
+                        }
+                        Err(error) if group.len() == 1 || self.dst.is_dead() => return Err(error),
+                        Err(_) => {
+                            for root in group {
+                                match stat_one(&mut *self.dst, root, false) {
+                                    Ok(entry) => there.extend(entry.map(|_| root)),
+                                    Err(error) => {
+                                        failure = Some(error);
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
+                    },
                 }
-                let scans = there.iter().map(|&root| (root.clone(), None));
-                self.dst.queue_scans(scans.collect(), (&ignore, true))?;
+                if asked.is_none() {
+                    let scans = there.iter().map(|&root| (root.clone(), None));
+                    self.dst.queue_scans(scans.collect(), (&ignore, true))?;
+                }
                 for root in there {
-                    let walk = PruneWalk::new(self.dst_seen.full(), root, sorted_claims.as_deref());
-                    let mut walk = DeleteWalk::new(root, &roots, walk);
+                    let seen = self.dst_seen.full();
+                    let mut walk = DeleteWalk::new(root, &roots, seen, sorted_claims.as_deref());
                     let times = save_times.then_some(&mut *original_times);
                     let scanned = walk.scan(
                         &mut *self.dst,
@@ -6214,10 +6283,16 @@ impl Planner<'_> {
                         &mut source_paths,
                         times,
                     );
-                    if let Err(error) = scanned {
-                        if self.dst.is_dead() {
-                            return Err(error);
+                    if scanned.is_err() && self.dst.is_dead() {
+                        return scanned;
+                    }
+                    if let Some(asked) = asked.take() {
+                        let found = stat_reply(self.dst.take_reply(asked)?)?;
+                        if found.iter().all(Option::is_none) {
+                            break;
                         }
+                    }
+                    if let Err(error) = scanned {
                         failure = Some(error);
                         break;
                     }
@@ -6278,9 +6353,8 @@ impl Planner<'_> {
                     });
                     widened
                 } else {
-                    let walk =
-                        PruneWalk::new(self.dst_seen.full(), &root, sorted_claims.as_deref());
-                    found_beneath = DeleteWalk::new(&root, &roots, walk);
+                    let seen = self.dst_seen.full();
+                    found_beneath = DeleteWalk::new(&root, &roots, seen, sorted_claims.as_deref());
                     vec![root.clone()]
                 };
                 for base in bases {
@@ -6408,9 +6482,13 @@ impl Planner<'_> {
                     .rsplit(|&c| c == b'/')
                     .next()
                     .unwrap_or(entry_path);
-                if entry_kind == Kind::File
-                    && crate::fsops::is_resumable_partial_name(OsStr::from_bytes(name))
-                {
+                let name = OsStr::from_bytes(name);
+                let is_leftover = match entry_kind {
+                    Kind::File => crate::fsops::is_resumable_partial_name(name),
+                    Kind::Dir => crate::fsops::is_stage_directory_name(name),
+                    _ => false,
+                };
+                if is_leftover {
                     let shown = self.opts.display_target(&full);
                     if self.opts.verbose > 0 {
                         self.progress.eprintln(&format!(
@@ -6421,6 +6499,9 @@ impl Planner<'_> {
                         partial_parents
                             .entry(prefix.to_vec())
                             .or_insert_with(|| shown.clone());
+                    }
+                    if entry_kind == Kind::Dir {
+                        shielded.insert(full);
                     }
                 } else {
                     if entry_kind == Kind::Dir {
@@ -6618,6 +6699,9 @@ impl Planner<'_> {
         let mut access = std::mem::take(&mut self.deletes.access);
         let planned = leaves.len() as u64 + dirs.values().map(|v| v.len() as u64).sum::<u64>();
         self.progress.deletions_planned.store(planned, Relaxed);
+        if planned == 0 {
+            return Ok(0);
+        }
         if let Some(max) = opts.max_delete {
             if planned > max {
                 let count = count_label(planned, "deletion", "deletions");
@@ -6677,105 +6761,200 @@ impl Planner<'_> {
             // Removing an entry takes owner write and search.
             self.widen_directories(access, 0o300)?;
         }
-        let mut n = 0u64;
-        let mut run = |me: &mut Self,
-                       items: &[(PathBytes, &'static str)],
-                       remove_directories: bool|
-         -> Result<()> {
-            for (path, ..) in items {
-                me.note_directory_change(path, true);
-            }
-            for chunk in reply_sized_slices(items, 1000, |(path, ..)| {
-                crate::proto::failed_path_hint(path)
-            }) {
-                if opts.dry_run {
-                    for (p, kind) in chunk {
-                        n += 1;
-                        me.progress.deletions_completed.fetch_add(1, Relaxed);
-                        if let Some(dst_rel) = strip_dst_root(p, &me.dst_root) {
-                            me.emit_trace("delete", dst_rel, kind, None, "destination_only");
-                        }
-                        me.print_deletion(p, remove_directories, false);
+        let by_parent = |items| crate::deletion::spread(items, |(path, _): &Removal| path);
+        let mut levels = vec![(by_parent(leaves), false)];
+        levels.extend(
+            dirs.into_values()
+                .rev()
+                .map(|items| (by_parent(items), true)),
+        );
+        if opts.dry_run {
+            for (items, directories) in &levels {
+                self.note_removals(items);
+                for (path, kind) in items {
+                    self.progress.deletions_completed.fetch_add(1, Relaxed);
+                    if let Some(dst_rel) = strip_dst_root(path, &self.dst_root) {
+                        self.emit_trace("delete", dst_rel, kind, None, "destination_only");
                     }
-                    continue;
-                }
-                let ops: Vec<Op> = chunk
-                    .iter()
-                    .map(|(p, _)| {
-                        if remove_directories {
-                            Op::Rmdir { path: p.clone() }
-                        } else {
-                            // Never Remove: that recurses into a directory
-                            // that appeared here since the walk.
-                            Op::Unlink { path: p.clone() }
-                        }
-                    })
-                    .collect();
-                let errs = me.apply(ops)?;
-                for ((p, kind), err) in chunk.iter().zip(errs) {
-                    let os_kind = err.as_ref().and_then(wire_os_kind);
-                    let message = err.as_ref().map(|e| opts.wire_error_message_at(e, p));
-                    if let Some(message) = &message {
-                        me.progress.entry_error_classified(
-                            &format!("syq: delete {}: {message}", opts.display_target(p)),
-                            Some("io"),
-                            os_kind,
-                            Some((
-                                destination_entry(p, &me.dst_root),
-                                crate::results::ReceiverListing::Listed,
-                            )),
-                        );
-                    } else {
-                        n += 1;
-                        if !original_times.is_empty() {
-                            let parent = parent_path(p);
-                            if let Some(time) = original_times.remove(&parent) {
-                                me.deletes.original_times.insert(parent, time);
-                            }
-                        }
-                        if remove_directories {
-                            me.directory_restorations.remove(p);
-                        }
-                        me.progress.deletions_completed.fetch_add(1, Relaxed);
-                        me.print_deletion(p, remove_directories, false);
-                    }
-                    if let Some(results) = me.progress.results_writer() {
-                        let Some(dst_rel) = strip_dst_root(p, &me.dst_root) else {
-                            continue;
-                        };
-                        let failed = err.is_some();
-                        results.emit_operation_listed(
-                            &crate::results::OperationRecord {
-                                action: "delete",
-                                dst: dst_rel,
-                                src: None,
-                                kind,
-                                disposition: if failed { "failed" } else { "succeeded" },
-                                bytes: None,
-                                attempts: None,
-                                retryable: failed.then_some("unknown"),
-                                class: failed.then_some("io"),
-                                os_kind,
-                                message: message.as_deref(),
-                            },
-                            None,
-                            // The receiver lists its failures itself.
-                            crate::results::ReceiverListing::Listed,
-                        );
-                    }
+                    self.print_deletion(path, *directories, false);
                 }
             }
-            Ok(())
-        };
-        run(
-            self,
-            &crate::deletion::spread(leaves, |item| &item.0),
-            false,
-        )?;
-        for (_, items) in dirs.into_iter().rev() {
-            run(self, &crate::deletion::spread(items, |item| &item.0), true)?;
+            return Ok(planned);
         }
-        Ok(n)
+        self.remove_levels(&levels, &mut original_times)
+    }
+
+    fn note_removals(&mut self, items: &[Removal]) {
+        for (path, ..) in items {
+            self.note_directory_change(path, true);
+        }
+    }
+
+    /// Remove each level's entries, directories if it says so, before those of
+    /// the next. Which ones is settled, and the receiver finishes one batch
+    /// before it starts the next, so the batches needn't wait for each other's
+    /// replies. They are reported in order, as if they did. Returns how many
+    /// entries were removed.
+    fn remove_levels(
+        &mut self,
+        levels: &[(Vec<Removal>, bool)],
+        original_times: &mut std::collections::HashMap<PathBytes, DirectoryTime>,
+    ) -> Result<u64> {
+        self.withdraw_early_lookups();
+        // On this machine there is hardly anything to wait for, and an
+        // interruption should leave little on its way.
+        let most = if self.opts.dst_remote {
+            super::hardlinks::requests_in_flight(&*self.dst)
+        } else {
+            1
+        };
+        let batches = levels.iter().enumerate().flat_map(|(level, (items, _))| {
+            let hint = |(path, _): &Removal| crate::proto::failed_path_hint(path);
+            reply_sized_slices(items, REMOVALS_PER_BATCH, hint).map(move |items| (level, items))
+        });
+        let mut batches = batches.peekable();
+        let mut in_flight = std::collections::VecDeque::new();
+        let mut unanswered = 0;
+        let mut noted = None;
+        let mut failure = None;
+        let mut removed = 0;
+        loop {
+            while failure.is_none() && unanswered < most {
+                let request = next_removals(&mut batches, most > 1);
+                if request.is_empty() {
+                    break;
+                }
+                #[cfg(debug_assertions)]
+                crate::fsops::record_test_event(
+                    "SYQ_TEST_REMOVAL_REQUESTS",
+                    format_args!(
+                        "{} {} {unanswered}",
+                        request.len(),
+                        request.iter().map(|(_, items)| items.len()).sum::<usize>()
+                    ),
+                )?;
+                let applies = request.iter().map(|&(level, items)| {
+                    let paths = items.iter().map(|(path, _)| path.clone());
+                    if levels[level].1 {
+                        paths.map(|path| Op::Rmdir { path }).collect()
+                    } else {
+                        // Never Remove: that recurses into a directory
+                        // that appeared here since the walk.
+                        paths.map(|path| Op::Unlink { path }).collect()
+                    }
+                });
+                match self.dst.send_applies(applies.collect()) {
+                    Ok(replies) => {
+                        unanswered += 1;
+                        let last = replies.len() - 1;
+                        let sent = replies.into_iter().zip(request).enumerate();
+                        in_flight.extend(sent.map(|(i, (reply, batch))| (reply, batch, i == last)));
+                    }
+                    // What was sent before may have been answered.
+                    Err(error) => failure = Some(error),
+                }
+            }
+            let Some((reply, (level, items), last)) = in_flight.pop_front() else {
+                return failure.map_or(Ok(removed), Err);
+            };
+            let (whole_level, directories) = &levels[level];
+            if noted.replace(level) != Some(level) {
+                self.note_removals(whole_level);
+            }
+            let mut refused = false;
+            let errors = self.dst.take_reply(reply).and_then(|response| {
+                refused = matches!(response, Response::Err(_) | Response::EndpointError(_));
+                self.applied(response, items.len())
+            });
+            let errors = match errors {
+                Ok(errors) => errors,
+                Err(error) => {
+                    // The receiver went no further (`Request::Applies`). What
+                    // comes next needs a connection without these replies.
+                    let unapplied = |reply| {
+                        let reply = self.dst.take_reply(reply);
+                        matches!(
+                            reply,
+                            Ok(Response::NotApplied
+                                | Response::Err(_)
+                                | Response::EndpointError(_))
+                        )
+                    };
+                    let mut rest = in_flight.into_iter().map(|(reply, ..)| reply);
+                    let in_step = refused && rest.all(unapplied);
+                    if !in_step && !self.dst.is_dead() {
+                        self.dst.abandon();
+                    }
+                    return Err(failure.unwrap_or(error));
+                }
+            };
+            unanswered -= usize::from(last);
+            for (removal, error) in items.iter().zip(errors) {
+                removed += u64::from(error.is_none());
+                self.removal_answered(removal, *directories, error, original_times);
+            }
+        }
+    }
+
+    /// Report one removal, which failed with `error` if that is given.
+    fn removal_answered(
+        &mut self,
+        (path, kind): &Removal,
+        directory: bool,
+        error: Option<WireError>,
+        original_times: &mut std::collections::HashMap<PathBytes, DirectoryTime>,
+    ) {
+        let opts = self.opts;
+        let os_kind = error.as_ref().and_then(wire_os_kind);
+        let message = error.map(|error| opts.wire_error_message_at(&error, path));
+        if let Some(message) = &message {
+            self.progress.entry_error_classified(
+                &format!("syq: delete {}: {message}", opts.display_target(path)),
+                Some("io"),
+                os_kind,
+                Some((
+                    destination_entry(path, &self.dst_root),
+                    crate::results::ReceiverListing::Listed,
+                )),
+            );
+        } else {
+            if !original_times.is_empty() {
+                let parent = parent_path(path);
+                if let Some(time) = original_times.remove(&parent) {
+                    self.deletes.original_times.insert(parent, time);
+                }
+            }
+            if directory {
+                self.directory_restorations.remove(path);
+            }
+            self.progress.deletions_completed.fetch_add(1, Relaxed);
+            self.print_deletion(path, directory, false);
+        }
+        let Some(results) = self.progress.results_writer() else {
+            return;
+        };
+        let Some(dst_rel) = strip_dst_root(path, &self.dst_root) else {
+            return;
+        };
+        let failed = message.is_some();
+        results.emit_operation_listed(
+            &crate::results::OperationRecord {
+                action: "delete",
+                dst: dst_rel,
+                src: None,
+                kind,
+                disposition: if failed { "failed" } else { "succeeded" },
+                bytes: None,
+                attempts: None,
+                retryable: failed.then_some("unknown"),
+                class: failed.then_some("io"),
+                os_kind,
+                message: message.as_deref(),
+            },
+            None,
+            // The receiver lists its failures itself.
+            crate::results::ReceiverListing::Listed,
+        );
     }
 
     /// Destination stats for a fresh tree: every descendant is absent. The
@@ -7647,7 +7826,10 @@ impl Planner<'_> {
             return Ok(());
         }
         let quiet = std::mem::replace(&mut self.restorations_attempted, true);
-        self.assert_mutation_root()?;
+        let behind_files = self.applied_behind_files().filter(|_| !aborted);
+        if behind_files.is_none() {
+            self.assert_mutation_root()?;
+        }
         let mut d = if aborted {
             Vec::new()
         } else {
@@ -7722,9 +7904,7 @@ impl Planner<'_> {
         let mut in_flight = std::collections::VecDeque::new();
         if !aborted {
             // It is one request then.
-            let early = self
-                .applied_behind_files()
-                .or_else(|| self.applied_ahead(&d));
+            let early = behind_files.or_else(|| self.applied_ahead(&d));
             if let Some(response) = early {
                 if let Some((directories, _)) = requests.next() {
                     in_flight.push_back((crate::conn::PendingReply::Ready(response), directories));
@@ -8080,6 +8260,27 @@ fn reply_sized_slices<T>(
         items = rest;
         Some(part)
     })
+}
+
+/// The batches, each with its level, that the next request removes: one, or as
+/// many `together` as `REMOVALS_PER_REQUEST` and the size of a request allow.
+fn next_removals<'a>(
+    batches: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a [Removal])>>,
+    together: bool,
+) -> Vec<(usize, &'a [Removal])> {
+    let mut request = Vec::new();
+    let (mut entries, mut bytes) = (0, 0);
+    while let Some(batch) = batches.next_if(|(_, items)| {
+        entries += items.len();
+        bytes += items.iter().map(|(path, _)| path.len() + 64).sum::<usize>();
+        request.is_empty()
+            || together
+                && entries <= REMOVALS_PER_REQUEST
+                && bytes <= crate::proto::METADATA_BATCH_BYTES
+    }) {
+        request.push(batch);
+    }
+    request
 }
 
 /// `reply_sized_slices` for items to send, moved rather than copied.

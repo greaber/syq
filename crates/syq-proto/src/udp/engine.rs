@@ -19,12 +19,15 @@ pub(super) const LARGEST_SEGMENT: usize = 1472;
 pub(super) enum Received {
     /// It was not sealed by the peer, or repeats one that was.
     Ignored,
-    /// It concerns the connection in this slot.
-    Known(usize),
+    /// It concerns the connection in this slot, and says where the peer is if
+    /// this is true ([`Connection::is_looked_for`]).
+    Known(usize, bool),
     /// It opened a new connection, now in this slot.
     Opened(usize),
     /// It asks whether this server can be reached. This is the answer.
     Probe(Vec<u8>),
+    /// It asks to let in what its sender sends from this port.
+    LetIn(u16),
 }
 
 /// The most threads that share one end's connections.
@@ -234,6 +237,13 @@ impl Engine {
             .map_or_else(Counters::default, Connection::counters)
     }
 
+    /// Whether something that was sent on this connection is known to have
+    /// arrived.
+    pub(super) fn is_confirmed(&self, slot: usize) -> bool {
+        let connection = self.connections[slot].as_ref();
+        connection.is_some_and(Connection::is_confirmed)
+    }
+
     /// When the other end last sent anything on this connection, and when data
     /// last got through to it.
     pub(super) fn heard_at(&self, slot: usize) -> (Time, Time) {
@@ -280,7 +290,7 @@ impl Engine {
         };
         let accepting = self.side == Side::Server && self.thread == 0;
         if id == packet::NO_CONNECTION && accepting {
-            return self.answer_probe(datagram);
+            return self.answer(datagram);
         }
         let known = self.slots.get(&id).copied();
         if known.is_none() && (!accepting || self.used.contains(&id)) {
@@ -296,6 +306,7 @@ impl Engine {
             self.open(now, id)
         });
         let connection = self.connections[slot].as_mut().expect("an open connection");
+        let from_peer = connection.is_looked_for(number);
         self.pause |= matches!(packet, Packet::Data { after, .. } if after != After::More);
         if let Err(broken) = connection.receive(now, arrival, number, packet, &common.path) {
             self.failed.push((slot, broken));
@@ -309,21 +320,24 @@ impl Engine {
         // Timers are looked at once for all that has arrived.
         self.attention = 0;
         if known.is_some() {
-            Received::Known(slot)
+            Received::Known(slot, from_peer)
         } else {
             Received::Opened(slot)
         }
     }
 
-    fn answer_probe(&mut self, datagram: &mut [u8]) -> Received {
+    /// What a server does with a packet that belongs to no connection.
+    fn answer(&mut self, datagram: &mut [u8]) -> Received {
         let length = datagram.len();
-        let packet = self.common.keys.open(datagram).and_then(packet::parse);
-        let (Side::Server, Some(Packet::Probe { sent })) = (self.side, packet) else {
-            return Received::Ignored;
-        };
-        self.probes += 1;
         let keys = &self.common.keys;
-        Received::Probe(packet::probe(keys, self.probes, sent, true, length))
+        match keys.open(datagram).and_then(packet::parse) {
+            Some(Packet::Probe { sent }) => {
+                self.probes += 1;
+                Received::Probe(packet::probe(keys, self.probes, sent, true, length))
+            }
+            Some(Packet::LetIn { port }) => Received::LetIn(port),
+            _ => Received::Ignored,
+        }
     }
 
     /// Fill `out` with the next packets to send, all for the connection whose
@@ -542,6 +556,39 @@ mod tests {
         assert_eq!(server.receive(2, 2, &mut packet), Received::Ignored);
     }
 
+    #[test]
+    fn a_server_looks_for_a_client_until_an_answer_gets_there() {
+        let mut client = Engine::new(Side::Client, &[3; 32], 0, None, SMALL_SEGMENT);
+        let mut server = Engine::new(Side::Server, &[3; 32], 0, None, SMALL_SEGMENT);
+        client.open(0, 7);
+        let ask = |client: &mut Engine, now| {
+            client.connection(0).write(b"hello".to_vec());
+            let mut packet = Vec::new();
+            assert!(client.transmit(now, &mut packet).is_some());
+            packet
+        };
+        let first = ask(&mut client, 0);
+        let second = ask(&mut client, MILLISECOND);
+        let arrives = |server: &mut Engine, packet: &[u8]| {
+            server.receive(2 * MILLISECOND, 2 * MILLISECOND, &mut packet.to_vec())
+        };
+        assert_eq!(arrives(&mut server, &first), Received::Opened(0));
+        // Anyone can repeat an old packet.
+        assert_eq!(arrives(&mut server, &first), Received::Known(0, false));
+        assert_eq!(arrives(&mut server, &second), Received::Known(0, true));
+        assert_eq!(arrives(&mut server, &second), Received::Known(0, false));
+        // Until the client says that an answer has arrived, it may be elsewhere.
+        let mut answer = Vec::new();
+        server.connection(0).write(b"hello".to_vec());
+        while server.transmit(3 * MILLISECOND, &mut answer).is_some() {
+            client.receive(4 * MILLISECOND, 4 * MILLISECOND, &mut answer);
+        }
+        let third = ask(&mut client, SECOND);
+        assert_eq!(arrives(&mut server, &third), Received::Known(0, true));
+        let fourth = ask(&mut client, 2 * SECOND);
+        assert_eq!(arrives(&mut server, &fourth), Received::Known(0, false));
+    }
+
     const SECOND: Time = 1000 * MILLISECOND;
 
     /// A client and a server, and the packets under way between them.
@@ -568,6 +615,17 @@ mod tests {
         /// Pass packets for `time`. Those of a connection take `delay` of its
         /// id. What the server sends is lost while `lost` says so.
         fn run(&mut self, time: Time, delay: fn(u32) -> Time, lost: impl Fn(Time) -> bool) {
+            self.pass(time, delay, |end, now| end == 0 || !lost(now));
+        }
+
+        /// The same with packets that only get through if this one that an end
+        /// sends `passes`.
+        fn pass(
+            &mut self,
+            time: Time,
+            delay: fn(u32) -> Time,
+            mut passes: impl FnMut(usize, Time) -> bool,
+        ) {
             let until = self.now + time;
             let mut out = Vec::new();
             while self.now < until {
@@ -575,7 +633,7 @@ mod tests {
                     while self.engines[end].transmit(self.now, &mut out).is_some() {
                         for datagram in out.chunks(self.engines[end].sent_segment()) {
                             let id = packet::header(datagram).unwrap().0;
-                            if end == 0 || !lost(self.now) {
+                            if passes(end, self.now) {
                                 let at = std::cmp::Reverse(self.now + delay(id));
                                 self.under_way.push((at, 1 - end, datagram.to_vec()));
                             }
@@ -623,6 +681,44 @@ mod tests {
         ends.write(1, 0, 6);
         ends.run(40 * SECOND, delay, |_| true);
         assert!(!ends.engines[1].take_failed().is_empty());
+    }
+
+    #[test]
+    fn a_connection_outlasts_what_the_firewall_remembers() {
+        // It lets in what the client sends for as long as something passed in
+        // the last half minute. What the server sends always gets out.
+        let mut ends = Ends::new(20 * MILLISECOND);
+        let delay = |_| 10 * MILLISECOND;
+        ends.engines[0].open(0, 7);
+        ends.write(0, 0, 8);
+        let mut passed = 0;
+        let mut firewall = |end: usize, now: Time, down: std::ops::Range<Time>| {
+            let passes = !down.contains(&now) && (end == 1 || now < passed + 30 * SECOND);
+            if passes {
+                passed = now;
+            }
+            passes
+        };
+        // Being idle is no reason to forget it.
+        ends.pass(300 * SECOND, delay, |end, now| firewall(end, now, 0..0));
+        let arrived = |ends: &mut Ends| ends.engines[1].connection(0).taken();
+        ends.write(0, 0, 100);
+        ends.pass(SECOND, delay, |end, now| firewall(end, now, 0..0));
+        assert_eq!(arrived(&mut ends), 108);
+        // The network is down for two minutes, while the client has more.
+        ends.write(0, 0, 100);
+        let down = ends.now..ends.now + 120 * SECOND;
+        let until = down.clone();
+        ends.pass(120 * SECOND, delay, |end, now| {
+            firewall(end, now, until.clone())
+        });
+        assert_eq!(arrived(&mut ends), 108);
+        ends.pass(2 * SECOND, delay, |end, now| {
+            firewall(end, now, down.clone())
+        });
+        assert_eq!(arrived(&mut ends), 208);
+        assert!(ends.engines[0].take_failed().is_empty());
+        assert!(ends.engines[1].take_failed().is_empty());
     }
 
     #[test]

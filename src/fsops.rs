@@ -393,7 +393,7 @@ impl std::fmt::Display for NotCloned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ThisFile => "the source could not be cloned",
-            Self::AnyFile => "no source can be cloned to this filesystem",
+            Self::ItsDevice => "nothing on the source's device can be cloned to this filesystem",
         })
     }
 }
@@ -408,11 +408,11 @@ pub(crate) fn not_cloned(error: &anyhow::Error) -> Option<NotCloned> {
     }
 }
 
-/// The devices between which an earlier file showed that nothing is cloned,
-/// as two btrfs filesystems.
-fn unclonable_devices() -> &'static Mutex<HashSet<(u64, u64)>> {
-    static PAIRS: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
-    PAIRS.get_or_init(|| Mutex::new(HashSet::new()))
+/// The devices of sources that an earlier file showed to be on another
+/// filesystem than the destination, as with two btrfs filesystems.
+fn unclonable_devices() -> &'static Mutex<HashSet<u64>> {
+    static DEVICES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    DEVICES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 /// Whether `error` is, or came from, data corrupted in transit, here or as
@@ -884,6 +884,9 @@ pub struct FsOps {
     comparison_window: Option<ComparisonWindow>,
     /// How long the next small-file read may take (`Conn::limit_small_read`).
     pub(crate) small_read_limit: Option<std::time::Duration>,
+    /// The disk that small sources are on, once one was slow, if it can have turns.
+    #[cfg(target_os = "linux")]
+    source_disk: Option<Option<&'static disk_turns::Disk>>,
     /// Scratch space for range reads and block comparisons on this connection.
     /// A served range can give its allocation back once sent (`reuse_read_buffer`).
     read_buffer: Option<Vec<u8>>,
@@ -1376,6 +1379,8 @@ impl FsOps {
             finalize_repeated: false,
             comparison_window: None,
             small_read_limit: None,
+            #[cfg(target_os = "linux")]
+            source_disk: None,
             read_buffer: None,
             compress_ranges: false,
             fixed_wide_mode_devices: HashMap::new(),
@@ -3322,7 +3327,9 @@ impl FsOps {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies require a separate unrestricted control session")
             }
-            Request::ApplyAfterFiles { .. } => bail!("it is an `Apply` by the time it is run"),
+            Request::ApplyAfterFiles { .. } | Request::Applies(_) => {
+                bail!("it is an `Apply` by the time it is run")
+            }
             Request::Scans { .. } | Request::ScanRegistered { .. } => {
                 bail!("a scan is mapped as a single one of a known source")
             }

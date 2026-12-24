@@ -290,8 +290,8 @@ fn cloning_copy(t: &Tmp, destination: &str, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_syq"));
     command
         .args(["cp", "--no-progress", "--srcs-in", &t.s("src")])
-        .args(["--into", destination])
         .args(args)
+        .args(["--into", destination])
         .env("SYQ_TEST_CLONE_SMALL_FILES", "1")
         .env("SYQ_TEST_SMALL_CLONES", t.path("clones"))
         .env("SYQ_TEST_SOURCE_READ_EVENTS", t.path("reads"));
@@ -412,22 +412,29 @@ fn small_files_the_receiver_cannot_take_from_the_source_are_read() {
         let args = ["--transfer-strategy=aligned-block", "--results", &results];
         let mut command = cloning_copy(&t, &destination, &args);
         if !clone {
-            command.env_remove("SYQ_TEST_CLONE_SMALL_FILES");
+            command.env("SYQ_TEST_CLONE_SMALL_FILES", "0");
         }
         let out = command.run().unwrap();
+        assert_eq!(taken_and_read(&t)[0] > 0, clone);
         assert_eq!(out.status.success(), readable);
         let mut names: Vec<_> = fs::read_dir(&destination)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         names.sort();
-        let record = fs::read_to_string(&results).unwrap();
-        let record = record.lines().find(|line| line.contains("file250"));
-        let mut record: serde_json::Value = serde_json::from_str(record.unwrap()).unwrap();
-        record.as_object_mut().unwrap().retain(|name, _| {
+        let records = fs::read_to_string(&results).unwrap();
+        let mut records: Vec<serde_json::Value> = records
+            .lines()
+            .filter(|line| line.contains("file250"))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|record: &serde_json::Value| record["type"] == "operation_result")
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["attempts"], 1, "{records:?}");
+        records[0].as_object_mut().unwrap().retain(|name, _| {
             ["disposition", "attempts", "message", "class", "retryable"].contains(&&name[..])
         });
-        (names, record)
+        (names, records)
     });
     assert_eq!(reports[0], reports[1]);
 }
@@ -463,7 +470,8 @@ fn a_directory_replaced_while_its_files_are_cloned_is_copied_as_it_is_then() {
 }
 
 /// Nothing is cloned to another filesystem, so the first such file ends that
-/// for all, and the sender sees how long reads take.
+/// for all from its device, and the sender sees how long reads take. Those from
+/// elsewhere are still cloned.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
 fn small_files_are_read_after_one_was_on_another_filesystem() {
@@ -475,19 +483,26 @@ fn small_files_are_read_after_one_was_on_another_filesystem() {
         return;
     }
     let destination = tempfile::tempdir_in(other).unwrap();
+    let near = tempfile::tempdir_in(other).unwrap();
     for i in 0..1000 {
         write(&t.path(&format!("src/file{i:03}")), &prng(4096, i as u64));
+        let near = near.path().join(format!("near{i:03}"));
+        write(&near, &prng(4096, 1000 + i as u64));
     }
     let into = destination.path().to_str().unwrap();
-    let out = cloning_copy(&t, into, &["--performance-tuning=workers=1"])
-        .run()
-        .unwrap();
-    assert_output_ok(&out);
-    assert_same_files(&t.path("src"), destination.path());
+    let near = near.path().to_str().unwrap();
+    let args = ["--performance-tuning=workers=1", "--srcs-in", near];
+    assert_output_ok(&cloning_copy(&t, into, &args).run().unwrap());
+    for i in 0..1000 {
+        for (name, seed) in [("file", i), ("near", 1000 + i)] {
+            let copied = fs::read(destination.path().join(format!("{name}{i:03}"))).unwrap();
+            assert!(copied == prng(4096, seed as u64), "{name}{i:03}");
+        }
+    }
     let [taken, read] = taken_and_read(&t);
-    assert_eq!(taken + read, 1000);
-    // Those that were staged together with the first.
-    assert!((1..=64).contains(&taken), "{taken}");
+    assert_eq!(taken + read, 2000);
+    // Of those from the other filesystem, the ones staged with the first.
+    assert!((1001..=1064).contains(&taken), "{taken}");
 }
 
 /// Files of a directory that are taken in their order all fit into a batch.

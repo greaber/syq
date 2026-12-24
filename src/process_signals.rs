@@ -15,6 +15,7 @@ static OPERATION_CANCELLED: AtomicBool = AtomicBool::new(false);
 static OPERATION_HUNG_UP: AtomicBool = AtomicBool::new(false);
 static OPERATION_ENDS_ITS_LOGIN: AtomicBool = AtomicBool::new(false);
 static OPERATION_COMPLETE: AtomicBool = AtomicBool::new(false);
+static SERVICE_IS_ENDING: AtomicBool = AtomicBool::new(false);
 
 /// This process runs an operation that cancels gracefully on SIGINT and
 /// SIGTERM (`interrupt_and_terminate`), such as a descriptor copy: nothing
@@ -67,6 +68,18 @@ pub(crate) fn operation_has_failed() -> bool {
 /// Whether one of them is about to end this process as if it had no listener.
 pub(super) fn operation_is_ending() -> bool {
     OPERATION_ENDS_ITS_LOGIN.load(Ordering::Relaxed) && operation_is_cancelled()
+}
+
+/// The service that this process runs got one of them
+/// (`service::Server::stop_on_signals`). A signal handler can call this.
+pub(crate) fn mark_service_is_ending() {
+    SERVICE_IS_ENDING.store(true, Ordering::SeqCst);
+}
+
+/// Whether `mark_service_is_ending` was called. The process ends once the
+/// service has closed its connections, which it does itself.
+pub(crate) fn service_is_ending() -> bool {
+    SERVICE_IS_ENDING.load(Ordering::SeqCst)
 }
 
 struct State {

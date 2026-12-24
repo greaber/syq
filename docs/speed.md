@@ -113,9 +113,10 @@ directory works like any local path.
 Remote copies send file data over encrypted TCP on a port in `47600–47699`
 when the server's port is reachable, and through SSH otherwise. When a round
 trip takes 8 ms or more, they use encrypted UDP on a port in the same range where
-it gets through; see
+it gets through, which it often does even if
+[only SSH is open](server-tuning.md#when-only-ssh-is-open); see
 [Make TCP and UDP reachable](server-tuning.md#make-tcp-and-udp-reachable).
-`--no-tcp` uses SSH without trying the others, `--no-udp` keeps data on TCP,
+`--no-tcp` uses SSH without trying the others, `--no-udp` keeps data off UDP,
 `--tcp-ports LO-HI` chooses another port range, and on Linux
 `--tcp-congestion ALGO` selects a congestion control algorithm for TCP.
 `--no-tcp-encryption` turns off encryption and authentication of the data; use

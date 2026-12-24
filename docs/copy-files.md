@@ -134,7 +134,9 @@ part of the path. If syq rejects a login or host name, use an
 [SSH alias](commands/cp.md#ssh-names).
 
 Syq sends file data over encrypted TCP when it can, or over encrypted UDP to
-distant servers. If a copy falls back to SSH, see
+distant servers, often even if
+[only SSH is open](server-tuning.md#when-only-ssh-is-open) there. If a copy falls
+back to SSH, see
 [TCP and UDP access](server-tuning.md#make-tcp-and-udp-reachable).
 
 Other routes use the same options:
@@ -347,8 +349,8 @@ Ignored paths are kept.
 To free space first, use `--prune-before`. It removes extras after syq has
 listed the source but before copying. If the copy then fails, the extras stay
 deleted. `--max-delete` applies as with `--prune`. See
-[Pruning](commands/cp.md#pruning) for restrictions and files kept for
-recovery.
+[Pruning](commands/cp.md#pruning) for restrictions, what can still be deleted
+after an interruption, and files kept for recovery.
 
 ## Select files by metadata
 

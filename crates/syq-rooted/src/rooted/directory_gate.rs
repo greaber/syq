@@ -221,6 +221,12 @@ pub(super) fn turn(root: RootIdentity, parents: &[u8], network: bool) -> Turn {
     enter(acquire_on(root, parents, network))
 }
 
+/// While this is held, nothing that this thread does waits for a turn.
+#[cfg(any(target_os = "linux", test))]
+pub fn without_turns() -> Turn {
+    enter(Permit(None))
+}
+
 fn enter(permit: Permit) -> Turn {
     TURNS.with(|turns| turns.set(turns.get() + 1));
     Turn {
