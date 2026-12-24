@@ -231,10 +231,10 @@ fn rerun_removes_the_partial_a_killed_copy_left() {
 #[test]
 fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
     const SAVED: &str = ".y.syq-tmp.aaaaaaaaaaaaaaaa";
-    // The command, where the source named as a partial is, what it is copied
-    // to, if it is, and where an earlier copy's partial is.
+    // The command, where the source that is or could be named as a partial is,
+    // what it is copied to, if it is, and where an earlier copy's partial is.
     type Case<'a> = (&'a [&'a str], &'a str, Option<&'a str>, &'a str);
-    let cases: [Case; 8] = [
+    let cases: [Case; 9] = [
         (&["cp", SAVED, "--as", "y"], SAVED, Some("y"), "."),
         (
             &["cp", "--follow-src", "link", "--as", "y"],
@@ -282,6 +282,14 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
             "dst/.y.syq-tmp.aaaaaaaaaaaaaaaa",
             None,
             "dst",
+        ),
+        // Here none is, but until the sources have been read, only the overlap
+        // says that one could be.
+        (
+            &["cp", "--srcs-in", "sub/sub", "--into", "."],
+            "sub/sub/z",
+            Some("z"),
+            ".",
         ),
         // Only the name says that the copy writes it.
         (
@@ -337,6 +345,43 @@ fn a_copy_removes_no_partial_that_can_be_one_of_its_sources() {
                 "{context}"
             );
         }
+    }
+}
+
+/// These copies follow a link, or copy from below the directory they write to,
+/// but no source can be beside what they write: earlier partials go.
+#[test]
+fn a_copy_that_writes_beside_no_source_removes_partials() {
+    for (command, left) in [
+        (&["cp", "--follow-src", "link", "--as", "dst/y"][..], "dst"),
+        (
+            &["cp", "--follow-src", "linked", "--into", "dst"],
+            "dst/linked",
+        ),
+        (&["cp", "a/project", "--into", "."], "project"),
+        (&["rsync", "-aR", "a/project/y", "dst/"], "dst/a/project"),
+    ] {
+        let t = Tmp::new();
+        let data = prng(2 * 1024 * 1024, 31);
+        write(&t.path("a/project/y"), &data);
+        std::os::unix::fs::symlink("a/project/y", t.path("link")).unwrap();
+        std::os::unix::fs::symlink("a/project", t.path("linked")).unwrap();
+        let left = t.path(left).join(".y.syq-tmp.bbbbbbbbbbbbbbbb");
+        write(&left, &data[..1 << 20]);
+        let out = Command::new(env!("CARGO_BIN_EXE_syq"))
+            .current_dir(&t.0)
+            .args(command)
+            .arg("--no-progress")
+            .run()
+            .unwrap();
+        assert_output_ok(&out);
+        assert!(read(&left.with_file_name("y")) == data, "{command:?}");
+        assert_earlier_partial_removed_where_possible(&left);
+        assert_eq!(
+            stderr_of(&out).contains("in case another copy is writing it"),
+            left.exists(),
+            "{command:?}: {out:?}"
+        );
     }
 }
 

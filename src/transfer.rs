@@ -5876,20 +5876,22 @@ fn run_transfer(
     // so attempt it only for local paths or matching SSH endpoints.
     let same_machine = (!srcs[0].is_remote() && !dst.is_remote())
         || (srcs[0].is_remote() && dst.is_remote() && srcs[0].same_host(dst));
+    // A source can be beside a file the copy writes, and be named as its
+    // partial. The names of sources given one by one are known, those of links
+    // too. The check below finds directories that overlap. The planner looks at
+    // every name, but can come to one only when others have been copied.
+    if source_roots
+        .get()
+        .expect("source roots registered")
+        .iter()
+        .any(|root| is_partial_name(OsStr::from_bytes(split_name(root.selection.relative()).1)))
+    {
+        progress.partials_may_be_payload.store(true, Relaxed);
+    }
     let mut prune_overlap_unsearchable = false;
     let mut source_directories = (opts.delete && same_machine).then(SourceDirectories::default);
     if same_machine {
         let roots = source_roots.get().expect("source roots registered");
-        // A source can be beside a file the copy writes, and be named as its
-        // partial: where the check below finds that they overlap, and where a
-        // source is a link to a file in any place. The planner finds the
-        // others by name.
-        if roots
-            .iter()
-            .any(|root| root.followed_link.is_some() && !root.selection.relative().is_empty())
-        {
-            progress.partials_may_be_payload.store(true, Relaxed);
-        }
         let mut source_checks = Vec::new();
         let mut ancestry_checks = Vec::new();
         let may_prune = opts.delete
@@ -6013,15 +6015,22 @@ fn run_transfer(
             // The source's own effective paths check recursion; its relation
             // to the copied directory roots together decides whether pruning
             // could remove it.
+            // One directory copied under its own name is all that is written
+            // to the container, and -R writes only the paths it keeps.
+            let written = usize::from(srcs.len() == 1 && suffixes > 1);
+            if !args.relative
+                && relations.relations[written..]
+                    .iter()
+                    .any(|relation| *relation != DirectoryRelation::Separate)
+            {
+                progress.partials_may_be_payload.store(true, Relaxed);
+            }
             let relations = relations
                 .relations
                 .into_iter()
                 .map(|relation| (relation, false))
                 .chain([(relations.shared, true)]);
             for (relation, checks_prune) in relations {
-                if relation != DirectoryRelation::Separate {
-                    progress.partials_may_be_payload.store(true, Relaxed);
-                }
                 match relation {
                     DirectoryRelation::Separate => {}
                     DirectoryRelation::SourceUnsearchable => {
@@ -8887,6 +8896,12 @@ fn earlier_partials_notice(
     format!(
         "syq: {files} had {partials} from an earlier copy, left in place in case another copy is writing {them}; once none is, remove leftover partials{command}"
     )
+}
+
+/// The directory of `path`, with its slash, and its last component.
+fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
+    let name = path.iter().rposition(|byte| *byte == b'/');
+    path.split_at(name.map_or(0, |separator| separator + 1))
 }
 
 fn parent_path(path: &[u8]) -> PathBytes {

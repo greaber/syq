@@ -2403,10 +2403,7 @@ impl Planner<'_> {
         }
         // Before any of these files is queued. A mapping can give a file named
         // as a partial another name, or another file such a name.
-        let named_as_partial = |path: &[u8]| {
-            let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
-            is_partial_name(OsStr::from_bytes(name))
-        };
+        let named_as_partial = |path: &[u8]| is_partial_name(OsStr::from_bytes(split_name(path).1));
         if mapped
             .others
             .iter()
