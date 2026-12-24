@@ -4610,6 +4610,10 @@ impl FsOps {
                 )))
             }
             Request::Apply { ops } => {
+                #[cfg(debug_assertions)]
+                if let Some(response) = apply::spoiled_for_test(ops) {
+                    return response;
+                }
                 #[cfg(target_os = "macos")]
                 match self.clone_staging.flush() {
                     Ok(()) => Ok(Response::Applied(self.apply(ops))),
@@ -5078,6 +5082,7 @@ impl FsOps {
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }
             | Request::ApplyAfterFiles { .. }
+            | Request::Applies(_)
             | Request::StopReadStream => Err(anyhow!("unexpected request")),
         };
         let mut response = r.unwrap_or_else(|error| Response::EndpointError(wire_error(&error)));

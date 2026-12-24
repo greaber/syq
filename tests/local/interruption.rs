@@ -798,3 +798,53 @@ fn interrupted_cross_fs_writer_leaves_a_resumable_prefix() {
         assert_eq!(summary["bytes_unchanged"], 1 << 20, "{summary}");
     }
 }
+
+/// The receiver on a server has more removals to do when it gets a signal
+/// itself, as when the server shuts down. While it cleans up it starts none of
+/// them, although its client still waits for them.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn a_receiver_that_is_told_to_end_removes_nothing_more() {
+    let t = Tmp::new();
+    write(&t.path("src/many/kept"), b"kept");
+    write(&t.path("dst/many/kept"), b"kept");
+    for i in 0..3_500 {
+        write(&t.path(&format!("dst/extra/{i}")), b"");
+    }
+    let (held, go_on, sweeping) = (t.path("held"), t.path("go-on"), t.path("sweeping"));
+    let mut command = remote_copy(&t, "push-ssh", "workers=1");
+    // The shell that starts the receiver says which process it is.
+    let shell = t.path("fake-rsh");
+    let quiet = t.path("quiet-rsh");
+    fs::rename(&shell, &quiet).unwrap();
+    let tells = format!(
+        "#!/bin/sh\necho $$ >> '{}'\nexec '{}' \"$@\"\n",
+        t.s("pids"),
+        quiet.display()
+    );
+    executable(&shell, tells.as_bytes());
+    command
+        .arg("--prune")
+        .env("SYQ_TEST_HOLD_REQUEST", "apply")
+        .env("SYQ_TEST_HOLD_REQUEST_READY_FILE", &held)
+        .env("SYQ_TEST_HOLD_REQUEST_CONTINUE_FILE", &go_on)
+        .env("SYQ_TEST_SIDECAR_SWEEP_READY_FILE", &sweeping)
+        .env("SYQ_TEST_SIDECAR_SWEEP_CONTINUE_FILE", t.path("never"))
+        .env("SYQ_TEST_TERMINATION_CAP_MS", "3000");
+    let mut child = start_job(&mut command);
+    wait_for_confinement_marker(&mut child, &held, "the first removals");
+    let shells = fs::read_to_string(t.path("pids")).unwrap();
+    for shell in shells.lines().map(|pid| pid.parse().unwrap()) {
+        let mut receiver = shell;
+        while let Some(&child) = super::mv::children_of(receiver).first() {
+            receiver = child;
+        }
+        assert_eq!(unsafe { libc::kill(receiver as i32, libc::SIGTERM) }, 0);
+    }
+    wait_until("the receiver's cleanup", || sweeping.exists());
+    fs::write(&go_on, b"").unwrap();
+    let (status, stderr, _) = finish(child, Duration::from_secs(30));
+    assert!(!status.success(), "{stderr}");
+    let left = fs::read_dir(t.path("dst/extra")).unwrap().count();
+    assert_eq!(left, 2_500, "{stderr}");
+}
