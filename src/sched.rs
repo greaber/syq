@@ -1495,6 +1495,8 @@ pub struct Sched {
     read_in_portions: AtomicBool,
     /// Whether `Inner::files` spreads workers over directories.
     spreads: AtomicBool,
+    /// Workers read a batch in the order of its files' inodes (`read_by_inode`).
+    by_inode: AtomicBool,
     /// And whether the source of those files is read in no time.
     reads_fast: AtomicBool,
     /// Files larger than this size count as large work in mixed copies.
@@ -1671,6 +1673,17 @@ impl Sched {
 
     /// Whether requests wait for a slow destination alone, which writes and
     /// closes several files at once.
+    /// Read each batch of small files in the order of their inode numbers,
+    /// which is mostly that of their data on disk: disks read ahead, and hard
+    /// drives need not go back and forth. A network mount gains nothing.
+    pub fn read_by_inode(&self) {
+        self.by_inode.store(true, Relaxed);
+    }
+
+    pub fn reads_by_inode(&self) -> bool {
+        self.by_inode.load(Relaxed)
+    }
+
     /// Take the files of a directory that are no larger than `limit` in the
     /// order in which they are planned, and not by their size. Files created
     /// one after another are often neighbors on disk as well, where reading
@@ -1915,6 +1928,7 @@ impl Sched {
             slow_batch_reads: OnceLock::new(),
             read_in_portions: AtomicBool::new(false),
             spreads: AtomicBool::new(false),
+            by_inode: AtomicBool::new(false),
             reads_fast: AtomicBool::new(false),
             small_file_limit: AtomicU64::new(u64::MAX),
             mixed_small_limit: AtomicU64::new(u64::MAX),

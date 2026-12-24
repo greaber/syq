@@ -4345,10 +4345,6 @@ fn run_transfer(
     };
     let opts = Arc::new(opts);
     let sched = Arc::new(Sched::new(block, opts.tuning.split_min_size(block)));
-    if opts.same_host {
-        // Copying each of them takes about as long.
-        sched.keep_small_files_in_order(LOCAL_FAST_FILE_BYTES);
-    }
     sched.watch_worker_setups();
     let _close_setups = crate::conn::CloseSetups(sched.worker_setups().clone());
 
@@ -6833,9 +6829,16 @@ fn run_transfer(
     }
     // A remote receiver's workers wait for the link too, which its turns do
     // not show, and files written in place take none.
+    let source_on_disk = source_filesystem.as_ref().is_some_and(|fs| !fs.network);
     if network_destination && opts.same_host && !opts.inplace {
-        let reads_fast = source_filesystem.as_ref().is_some_and(|fs| !fs.network);
-        sched.spread_over_directories(streaming_batch_limit, reads_fast);
+        sched.spread_over_directories(streaming_batch_limit, source_on_disk);
+    }
+    if source_on_disk {
+        sched.read_by_inode();
+        if opts.same_host {
+            // Copying each of them takes about as long.
+            sched.keep_small_files_in_order(LOCAL_FAST_FILE_BYTES);
+        }
     }
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);

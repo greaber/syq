@@ -1813,13 +1813,12 @@ impl Worker {
         )?;
         let mut jobs: Vec<WorkerJob> = {
             let all = self.sched.jobs.lock().unwrap();
-            // The queue scatters files. Read them in the order of their inode
-            // numbers, which is mostly that of their data on disk: disks read
-            // ahead, and hard drives need not go back and forth.
-            batch.sort_by_cached_key(|&i| {
-                let source = &all[i].entry;
-                (source.dev, source.ino)
-            });
+            if self.sched.reads_by_inode() {
+                batch.sort_by_cached_key(|&i| {
+                    let source = &all[i].entry;
+                    (source.dev, source.ino)
+                });
+            }
             batch.iter().map(|&i| all.snapshot(i)).collect()
         };
         self.benchmark.small_batches += 1;

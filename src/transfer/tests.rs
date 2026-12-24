@@ -3200,6 +3200,7 @@ fn a_small_source_read_failure_cannot_report_a_destination_policy_skip() {
 #[test]
 fn a_batch_reads_its_files_in_the_order_of_their_inodes() {
     let sched = Arc::new(Sched::new(4096, 8192));
+    sched.read_by_inode();
     let inodes = [(1, 5), (1, 3), (0, 9), (1, 1), (0, 2)];
     for (dev, ino) in inodes {
         let mut job = pipeline_job(format!("{dev}-{ino}").as_bytes(), 512);
