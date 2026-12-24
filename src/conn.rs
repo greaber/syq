@@ -236,13 +236,18 @@ pub trait Conn: Send {
     fn reply_arrived(&self, pending: &PendingReply) -> bool {
         matches!(pending, PendingReply::Ready(_))
     }
-    /// True once the transport has failed (remote process gone).
     /// Set if this connection was used before the server had answered its Hello,
     /// and has failed without that. With the reason if nobody has seen it, since
     /// something else failed first. `Endpoint::failed_to_open` takes these.
     fn unopened(&mut self) -> Option<(Unopened, Option<anyhow::Error>)> {
         None
     }
+    /// Wait until the server has answered the Hello, for a worker that does
+    /// something next that is of no use without this connection.
+    fn wait_until_open(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// True once the transport has failed (remote process gone).
     fn is_dead(&self) -> bool {
         false
     }
@@ -1182,16 +1187,19 @@ fn spawn_observed_reader(
     bytes: Option<usize>,
     observation: std::sync::Arc<crate::transfer_observations::RemoteSample>,
 ) -> Result<ObservedReader> {
-    spawn_opening_reader(input, replies, bytes, observation, || Ok(()))
+    spawn_opening_reader(input, replies, bytes, observation, || Ok(()), None)
 }
 
-/// The same for a connection that asks `opened` once its Hello is accepted.
+/// The same for a connection that asks `opened` once its Hello is accepted. If it
+/// is not, this ends the `socket`, as the server may read nothing more that is
+/// being sent to it.
 fn spawn_opening_reader(
     input: Box<dyn Read + Send>,
     replies: usize,
     bytes: Option<usize>,
     observation: std::sync::Arc<crate::transfer_observations::RemoteSample>,
     opened: impl FnOnce() -> Result<()> + Send + 'static,
+    socket: Option<DataSocket>,
 ) -> Result<ObservedReader> {
     let (tx, rx) = std::sync::mpsc::sync_channel(replies);
     let queued = bytes.map(replies::QueuedBytes::new);
@@ -1227,8 +1235,12 @@ fn spawn_opening_reader(
                 }
             }
             if !send(hello) || !accepted {
+                if let Some(socket) = socket {
+                    socket.abort();
+                }
                 return;
             }
+            drop(socket);
             r.set_limit(MAX_FRAME);
             loop {
                 let msg = r
@@ -1453,6 +1465,8 @@ impl RemoteConn {
 
     /// Note that `error` ended this connection.
     fn lost(&mut self, error: &anyhow::Error) {
+        // It can end for another reason first, and because this copy gave it up.
+        let is_known = self.dead || self.given_up.is_given_up();
         self.die();
         // Stopping the copy cuts its connections short as well.
         let stop = self.transport_stop.as_ref();
@@ -1460,7 +1474,7 @@ impl RemoteConn {
         let Some(DataSocket::Udp(stream)) = &self.data_socket else {
             return;
         };
-        if let Some(udp) = self.udp.as_ref().filter(|_| !stopped) {
+        if let Some(udp) = self.udp.as_ref().filter(|_| !stopped && !is_known) {
             if stream.report().counters.packets_received == 0 {
                 // This error would blame a server that speaks another protocol.
                 udp.connection_failed(&anyhow!("a new connection got no answer"));
@@ -1831,6 +1845,8 @@ impl Conn for RemoteConn {
                 Err(error) if self.udp.as_ref().is_some_and(Replaceable::was_ended) => {
                     return Err(error);
                 }
+                // That says nothing about the next connection.
+                Err(error) if self.deferred.hello.is_some() => return Err(error),
                 Err(error) => {
                     // Lost framing cannot be ignored. Let the normal connection
                     // recovery reopen it, without repeating the subscription.
@@ -2063,6 +2079,9 @@ impl Conn for RemoteConn {
     fn unopened(&mut self) -> Option<(Unopened, Option<anyhow::Error>)> {
         let unopened = self.deferred.hello.filter(|_| self.dead)?;
         Some((unopened, self.deferred.refused.take()))
+    }
+    fn wait_until_open(&mut self) -> Result<()> {
+        self.read_hello(true).map(|_| ())
     }
     fn is_dead(&self) -> bool {
         self.dead
@@ -5226,6 +5245,7 @@ impl RemoteSpec {
                 reply_bytes(&role),
                 observation.clone(),
                 transport.opened,
+                transport.data_socket.clone(),
             )?;
             anyhow::Ok((output, reader))
         })();

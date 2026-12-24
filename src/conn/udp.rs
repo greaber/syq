@@ -1221,6 +1221,57 @@ mod tests {
         assert!(probed.tested.take("127.0.0.1").is_some());
     }
 
+    /// A server that has stopped reads nothing, so there is an end to what can be
+    /// on its way there.
+    #[test]
+    fn requests_that_wait_for_room_end_with_a_connection_that_does_not_open() {
+        let server = Server::start(true);
+        let probed = server.probed(&["127.0.0.1"], server.listener(20, 0));
+        let mut route = probed.udp.unwrap();
+        route.listener.quiet = true;
+        let info = TcpInfo {
+            pacing: None,
+            reverse: None,
+            addrs: vec!["127.0.0.1".into()],
+            port: server.port,
+            key: None,
+            token: Vec::new(),
+            congestion_control: None,
+            failed: false,
+            failure: None,
+            next: Default::default(),
+            tested: Default::default(),
+            udp: Some(Arc::new(route)),
+        };
+        let wanted = Wanted {
+            compress: false,
+            role: ConnectionRole::SourceWorker {
+                roots: Vec::new(),
+                send_budget: None,
+            },
+            unanswered: true,
+            turn: None,
+        };
+        let spec = RemoteSpec::local_receiver(false);
+        let mut conn = spec.connect_data(&info, wanted).unwrap().unwrap();
+        let started = Instant::now();
+        let names = || vec![vec![b'x'; 1000]; 4000];
+        let error = loop {
+            let request = Request::StatMany {
+                paths: names(),
+                sources: None,
+                follow: false,
+            };
+            if let Err(error) = conn.send(request) {
+                break error;
+            }
+            assert!(started.elapsed() < 4 * HELLO_WAIT);
+        };
+        assert!(started.elapsed() < 4 * HELLO_WAIT, "{error:#}");
+        assert_eq!(conn.unopened().unwrap().0, Unopened::Udp);
+        assert!(!info.udp.unwrap().works());
+    }
+
     /// Its worker waits with a TCP connection at hand. The others do not.
     #[test]
     fn one_worker_waits_for_an_answer_over_udp() {

@@ -147,6 +147,51 @@ fn a_download_fails_with_the_reason_why_its_connection_was_refused() {
     }
 }
 
+/// The server's reason is about one connection, not about UDP.
+#[test]
+fn a_refused_connection_does_not_rule_out_udp() {
+    for _ in 0..8 {
+        let t = Tmp::new();
+        tree(&t);
+        let output = pull(&t, true, "refuses 3", &["--resource-limits", "workers=6"]);
+        let log = stderr_of(&output);
+        assert!(!log.contains(NO_UDP), "{log}");
+        assert!(
+            output.status.success() || log.contains("no room for it"),
+            "{log}"
+        );
+    }
+}
+
+/// Such a file has its whole size at once, and would keep it.
+#[test]
+fn a_refused_download_creates_no_file_in_place() {
+    for udp in [false, true] {
+        for _ in 0..4 {
+            let t = Tmp::new();
+            write(&t.path("src/large"), &prng(15_000_000, 7));
+            let more = ["--in-place=new", "--resource-limits", "workers=1"];
+            let output = pull(&t, udp, "refuses 1000", &more);
+            assert!(!output.status.success(), "{output:?}");
+            assert!(!t.path("dst/large").exists(), "{output:?}");
+        }
+    }
+}
+
+#[test]
+fn statistics_go_on_after_a_connection_that_did_not_open() {
+    for udp in [false, true] {
+        let t = Tmp::new();
+        tree(&t);
+        let more = ["--stats", "--resource-limits", "workers=2"];
+        let output = pull(&t, udp, "ends 1", &more);
+        assert_output_ok(&output);
+        assert_copied(&t);
+        let log = stderr_of(&output);
+        assert!(!log.contains("telemetry"), "{log}");
+    }
+}
+
 /// A server that sends a long read stream takes only what ends that. All that it
 /// has to know, such as how far away it is, it hears before.
 #[test]
