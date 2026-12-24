@@ -51,6 +51,7 @@ use tokio::{net::TcpStream, time::Instant};
 use tower_service::Service;
 
 mod ahead;
+mod pool;
 use ahead::Turn;
 pub(in crate::s3) use ahead::{Ahead, Cost};
 
@@ -160,19 +161,31 @@ impl HttpConnector for Transport {
         };
         let connection = capture_connection(&mut request);
         if let Some(capture) = request.extensions().get::<CaptureSmithyConnection>() {
+            let connection = connection.clone();
             capture.set_connection_retriever(move || metadata(&connection));
         }
-        self.ahead.asked(request.uri());
-        let pool = if super::super::tuning::is_second_try() {
-            &self.fresh
+        // A copy can prune through this client too. Keep deletion
+        // requests on the usual pool without making them wait.
+        let reuse = self.ahead.asked(request.uri()).filter(|_| {
+            matches!(
+                *request.method(),
+                http::Method::GET | http::Method::HEAD | http::Method::PUT
+            )
+        });
+        let (pool, reuse) = if super::super::tuning::is_second_try() {
+            (&self.fresh, None)
         } else if APART.try_with(|()| ()).is_ok() {
-            &self.apart
+            (&self.apart, None)
         } else {
-            &self.usual
+            (&self.usual, reuse)
         };
         let response = pool.request(request);
         HttpConnectorFuture::new(async move {
-            let response = response.await.map_err(classify)?;
+            let response = match reuse {
+                Some(wait) => wait.request(connection, response).await,
+                None => response.await,
+            }
+            .map_err(classify)?;
             // Its connection is free once the task that runs it has noticed. The next
             // request would open another one before that.
             if response.body().is_end_stream() {
@@ -311,6 +324,7 @@ impl Service<http::Uri> for Connect {
     }
     fn call(&mut self, uri: http::Uri) -> Self::Future {
         let (ahead, kept) = (self.ahead.take(&uri), self.ahead.kept);
+        let started = ahead.is_some();
         let (tcp, https) = (self.tcp.clone(), self.https.clone());
         let connect = async move {
             if let Some(ahead) = ahead {
@@ -323,7 +337,7 @@ impl Service<http::Uri> for Connect {
             }
             connect_to(uri, tcp, https).await
         };
-        within_time(connect)
+        within_time(pool::open(connect, started))
     }
 }
 /// Whether the service has kept its end of a `stream` open that was not used yet. It
