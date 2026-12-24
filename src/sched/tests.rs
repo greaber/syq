@@ -2559,6 +2559,39 @@ fn small_files_of_a_directory_can_be_kept_in_planning_order() {
 }
 
 #[test]
+fn files_kept_in_order_are_taken_from_all_directories_alike() {
+    let sched = Sched::new(4 << 20, 32 << 20);
+    sched.keep_small_files_in_order(1000);
+    // One directory has as many files as the other four together.
+    let files = [("a", 64), ("b", 16), ("c", 16), ("d", 16), ("e", 16)];
+    for (directory, count) in files {
+        for i in 0..count {
+            let path = format!("{directory}/{i:02}");
+            sched.push_file(test_job(path.as_bytes(), 10 + i));
+        }
+    }
+    sched.scan_done();
+    let mut taken = [0; 5];
+    for part in 1..=4 {
+        for _ in 0..32 {
+            let Item::File(idx) = sched.next() else {
+                panic!("files are left");
+            };
+            let directory = if idx < 64 { 0 } else { idx / 16 - 3 };
+            let first = [0, 64, 80, 96, 112][directory];
+            assert_eq!(idx, first + taken[directory], "in planning order");
+            taken[directory] += 1;
+        }
+        let places = sched.inner.lock().unwrap().files.places.len();
+        assert_eq!(places, if part == 4 { 0 } else { files.len() });
+        // A quarter of the files is a quarter of each directory.
+        for (taken, (_, count)) in taken.iter().zip(files) {
+            assert!(taken.abs_diff(count as usize * part / 4) <= 1, "{taken}");
+        }
+    }
+}
+
+#[test]
 fn small_batches_keep_siblings_and_requeue_preserves_directory() {
     let sched = Sched::new(64, 128);
     for parent in ["a", "b", "c"] {

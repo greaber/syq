@@ -1111,6 +1111,8 @@ struct FileQueue {
     places: BTreeSet<(Place, usize)>,
     directories: HashMap<PathBytes, usize>,
     groups: Vec<BinaryHeap<Queued>>,
+    /// How many files each directory has had.
+    registered: Vec<u32>,
     group_of: Vec<usize>,
     /// Files up to this size are taken in planning order within a directory.
     in_order: Option<u64>,
@@ -1128,17 +1130,31 @@ impl FileQueue {
             None => {
                 let group = self.groups.len();
                 self.groups.push(BinaryHeap::new());
+                self.registered.push(0);
                 self.directories.insert(parent.to_vec(), group);
                 group
             }
         };
         self.group_of.resize(self.group_of.len().max(idx + 1), 0);
         self.group_of[idx] = group;
+        self.change(group, |queue| queue.registered[group] += 1);
     }
 
     fn place(&self, group: usize) -> Option<Place> {
         let files = &self.groups[group];
-        let head = files.peek()?.item();
+        let first = files.peek()?;
+        let head = if first.size & Queued::IN_ORDER == 0 {
+            first.item()
+        } else {
+            // The scattered indices of other files spread workers evenly over
+            // directories. For these, take equal parts of every directory.
+            let all = u64::from(self.registered[group]).max(1);
+            let taken = all.saturating_sub(files.len() as u64);
+            let part = (taken << 32) / all;
+            let scattered = (group as u32).reverse_bits();
+            let order = FileOrder((part << 32) as usize | scattered as usize);
+            (0, Reverse(order))
+        };
         // Without a `Spread` all are equal.
         let rank = self.spread.as_ref().map_or(0, |spread| {
             if head.0 > spread.batched {
