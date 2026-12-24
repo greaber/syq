@@ -201,8 +201,8 @@ and can adjust the count on uploads.
 `--performance-tuning workers=N` fixes it and bypasses history. To turn
 history off, set `SYQ_TUNING_CACHE` to an empty value.
 
-With automatic tuning, a small copy between this machine and a server
-usually opens no further connections. One worker copies the files over the
+With automatic tuning, a small copy between two machines usually opens no
+further connections. One worker copies the files over the
 connection that planned the copy, and `--stats` reports no data connections.
 Small means up to 128 files, of which up to 16 replace existing ones, with a
 few hundred KiB of data at most, and less when uploading over TCP. Copies from

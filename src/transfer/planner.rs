@@ -1028,17 +1028,28 @@ impl Planner<'_> {
         if std::env::var_os("SYQ_TEST_DIRECTORY_METADATA_READY_FILE").is_some() {
             return None;
         }
-        // Pruning changes directories once the files are there, and a root that
-        // has to be looked at again is (`assert_mutation_root`).
+        // Pruning changes directories once the files are there.
         if self.opts.delete
             || self.deferred.is_empty()
             || self.deferred.len() > directories_per_request()
-            || !(self.mutation_root_condition == TargetCondition::Any || self.root_is_held)
         {
             return None;
         }
         let mut metadata = one_change_each(self.deferred.clone());
         metadata.retain(|(_, _, flags, _, _)| *flags != 0);
+        // A root that has to be looked at again is (`assert_mutation_root`).
+        // If only its own metadata is left, the receiver does that as it sets
+        // it, where inode numbers last (`fsops::set_meta_rooted`).
+        if !(self.mutation_root_condition == TargetCondition::Any || self.root_is_held) {
+            match metadata.as_mut_slice() {
+                [(path, .., condition)]
+                    if *path == self.dst_root && self.numbered_device.is_some() =>
+                {
+                    *condition = self.mutation_root_condition;
+                }
+                _ => return None,
+            }
+        }
         // `syq mv` can have to look at files there again (`tell_of_doubtful_files`).
         let searchable = |(_, meta, flags, ..): &DirectoryMetadata| {
             flags & (flags::MODE | flags::RECEIVER_MODE) == 0 || meta.mode & 0o100 != 0
@@ -7647,7 +7658,10 @@ impl Planner<'_> {
             return Ok(());
         }
         let quiet = std::mem::replace(&mut self.restorations_attempted, true);
-        self.assert_mutation_root()?;
+        let behind_files = self.applied_behind_files().filter(|_| !aborted);
+        if behind_files.is_none() {
+            self.assert_mutation_root()?;
+        }
         let mut d = if aborted {
             Vec::new()
         } else {
@@ -7722,9 +7736,7 @@ impl Planner<'_> {
         let mut in_flight = std::collections::VecDeque::new();
         if !aborted {
             // It is one request then.
-            let early = self
-                .applied_behind_files()
-                .or_else(|| self.applied_ahead(&d));
+            let early = behind_files.or_else(|| self.applied_ahead(&d));
             if let Some(response) = early {
                 if let Some((directories, _)) = requests.next() {
                     in_flight.push_back((crate::conn::PendingReply::Ready(response), directories));

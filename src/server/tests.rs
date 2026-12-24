@@ -370,6 +370,217 @@ fn streaming_fence_survives_revocation_without_authorizing_more_writes() {
     assert!(!target.exists(), "revoked writes must not publish the file");
 }
 
+/// The coordinator's end of one connection to a restricted receiver.
+struct RestrictedPeer {
+    reader: FrameReader<TcpStream>,
+    writer: FrameWriter<TcpStream>,
+    /// The receiver's signed results, which come ahead of its replies.
+    results: Vec<Vec<u8>>,
+}
+
+impl RestrictedPeer {
+    /// Connect as the copy's control, as over SSH, or as one of its workers.
+    fn connect(authority: &Arc<crate::restricted::RestrictedAuthority>, control: bool) -> Self {
+        let (socket, served) = tcp_test_pair();
+        let authority = authority.clone();
+        std::thread::spawn(move || {
+            serve(
+                served.try_clone().unwrap(),
+                served.try_clone().unwrap(),
+                ServeSession {
+                    data_socket: (!control).then(|| served.into()),
+                    over_ssh: control,
+                    checker: Some(Checker::Destination(authority)),
+                    ..ServeSession::new(DescriptorSessionSlot::default())
+                },
+            )
+        });
+        let mut peer = Self {
+            reader: FrameReader::new(socket.try_clone().unwrap()),
+            writer: FrameWriter::new(socket, true),
+            results: Vec::new(),
+        };
+        let mut hello = tcp_test_hello(b"");
+        if let (true, Request::Hello { role, .. }) = (control, &mut hello) {
+            *role = ConnectionRole::Control;
+        }
+        assert!(matches!(peer.ask(hello), Response::HelloOk { .. }));
+        peer
+    }
+
+    fn ask(&mut self, request: Request) -> Response {
+        self.writer.write_msg(&request).unwrap();
+        loop {
+            match self.reader.read_msg().unwrap() {
+                Response::DestinationResults(frame) => self.results.push(frame),
+                reply => return reply,
+            }
+        }
+    }
+}
+
+fn small_put(path: &Path, data: &[u8]) -> Request {
+    Request::PutSmallBatch(vec![SmallPut {
+        path: path.as_os_str().as_bytes().to_vec(),
+        copy_id: [1; 16],
+        data: data.to_vec(),
+        hash: fsops::content_digest(data),
+        meta: Meta {
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1_600_000_000,
+            mtime_nsec: 0,
+            inode_metadata: None,
+        },
+        flags: flags::RECEIVER_MODE | flags::TIMES,
+        inplace: false,
+        condition: TargetCondition::Any,
+        replaces: false,
+        scanned: crate::proto::ScannedDestination::Unknown,
+        expected_hash: None,
+    }])
+}
+
+/// A small copy between two servers sends its files over the connection that
+/// planned it. A restricted receiver holds them there to all that it holds a
+/// data connection to, and reports the same of them.
+#[test]
+fn a_restricted_control_connection_is_held_to_what_a_worker_is() {
+    let run = |control: bool| {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("beside"), b"kept").unwrap();
+        // Ten bytes in two files.
+        let (authority, mut reader) =
+            crate::restricted::tests::recorded_test_authority(&root, 10, 2);
+        let authority = Arc::new(authority);
+        let mut peer = RestrictedPeer::connect(&authority, control);
+        let mut answers = Vec::new();
+        let mut put =
+            |peer: &mut RestrictedPeer, name: &str, data: &[u8], refusal: Option<&str>| {
+                let answer = peer.ask(small_put(&root.join(name), data));
+                match (&answer, refusal) {
+                    (Response::Applied(files), None) => {
+                        assert!(matches!(files[..], [Ok(_)]), "{name}: {files:?}")
+                    }
+                    (Response::Err(error), Some(refusal)) => {
+                        assert!(error.contains(refusal), "{name}: {error}")
+                    }
+                    _ => panic!("control={control} {name}: {answer:?}"),
+                }
+                let shown = format!("{answer:?}");
+                answers.push(shown.replace(root.to_str().unwrap(), "ROOT"));
+            };
+        // Outside the destination, or under a name like it.
+        put(&mut peer, "beside", b"x", Some("outside"));
+        put(&mut peer, "target2", b"x", Some("outside"));
+        put(
+            &mut peer,
+            "target/../beside",
+            b"x",
+            Some("noncanonical path"),
+        );
+        // Too large, then too large for what is left, then one file too many.
+        put(&mut peer, "target/large", b"eleven byte", Some("limit"));
+        put(&mut peer, "target/first", b"12345678", None);
+        put(&mut peer, "target/second", b"123", Some("total-byte limit"));
+        put(&mut peer, "target/second", b"12", None);
+        put(&mut peer, "target/third", b"", Some("entry limit"));
+        // Nothing after the copy has ended, or after it is cut off.
+        let sent = std::mem::take(&mut peer.results);
+        let results = crate::restricted::tests::finish_results_after(&authority, &mut reader, sent);
+        put(
+            &mut peer,
+            "target/first",
+            b"",
+            Some("its results have ended"),
+        );
+        authority.close_control();
+        put(&mut peer, "target/first", b"", Some("closed or expired"));
+
+        let read = |name: &str| std::fs::read(root.join(name)).unwrap();
+        assert_eq!(read("beside"), b"kept");
+        assert_eq!(read("target/first"), b"12345678");
+        assert_eq!(read("target/second"), b"12");
+        let mut found: Vec<_> = [&root, &root.join("target")]
+            .into_iter()
+            .flat_map(|directory| std::fs::read_dir(directory).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["beside", "first", "second", "target"]);
+        let totals = &results.totals;
+        assert_eq!(
+            (totals.files_transferred, totals.bytes_transferred),
+            (2, 10)
+        );
+        assert_eq!((totals.failed, totals.refused), (0, 6));
+        (answers, results.changes(), format!("{totals:?}"))
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// The final metadata of a new destination directory goes behind its last
+/// files, for the directory that the copy created: not for another that has
+/// taken its name, and not once a file was refused.
+#[test]
+fn metadata_behind_files_is_for_the_directory_that_the_copy_created() {
+    use std::os::unix::fs::MetadataExt;
+    for (replaced, refused) in [(false, false), (true, false), (false, true)] {
+        let temporary = crate::test_support::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let created = std::fs::metadata(&target).unwrap();
+        let (authority, mut reader) =
+            crate::restricted::tests::recorded_test_authority(&root, 10, 2);
+        let authority = Arc::new(authority);
+        let mut peer = RestrictedPeer::connect(&authority, true);
+        if replaced {
+            std::fs::rename(&target, root.join("moved")).unwrap();
+            std::fs::create_dir(&target).unwrap();
+        }
+        let data: &[u8] = if refused { b"eleven byte" } else { b"new" };
+        let answer = peer.ask(small_put(&target.join("file"), data));
+        assert_eq!(matches!(answer, Response::Err(_)), refused, "{answer:?}");
+        let answer = peer.ask(Request::ApplyAfterFiles {
+            ops: vec![Op::SetMeta {
+                path: target.as_os_str().as_bytes().to_vec(),
+                meta: Meta {
+                    mode: 0,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 1_500_000_000,
+                    mtime_nsec: 0,
+                    inode_metadata: None,
+                },
+                flags: flags::TIMES,
+                condition: TargetCondition::Matches {
+                    dev: created.dev(),
+                    ino: created.ino(),
+                },
+                directory: true,
+            }],
+        });
+        match &answer {
+            Response::NotApplied => assert!(refused),
+            Response::Applied(changes) => {
+                assert!(!refused);
+                assert_eq!(matches!(changes[..], [Err(_)]), replaced, "{changes:?}");
+            }
+            _ => panic!("{answer:?}"),
+        }
+        let set = std::fs::metadata(&target).unwrap().mtime() == 1_500_000_000;
+        assert_eq!(set, !replaced && !refused);
+        let results =
+            crate::restricted::tests::finish_results_after(&authority, &mut reader, peer.results);
+        assert_eq!(results.totals.failed, u64::from(replaced));
+        assert_eq!(results.totals.refused, u64::from(refused));
+    }
+}
+
 /// What a server writes waits while `shut` is locked.
 #[derive(Default)]
 struct Gate {
