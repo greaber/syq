@@ -4024,6 +4024,9 @@ impl RestrictedAuthority {
                 if puts.iter().any(|put| put.inplace) {
                     self.require_publication_mode(true, "small-file publication")?;
                 }
+                if puts.iter().any(|put| put.clone_of.is_some()) {
+                    bail!("a restricted receiver reads no source files");
+                }
                 for (index, put) in puts.iter_mut().enumerate() {
                     // As for `Prepare`, the receiver looks for itself
                     // unless it knows (`constrain_publication`).
@@ -4155,7 +4158,9 @@ impl RestrictedAuthority {
             Request::DescriptorCopy(_) | Request::BindStream(_) => {
                 bail!("descriptor copies are not valid on a restricted receiver")
             }
-            Request::ApplyAfterFiles { .. } => bail!("it is an `Apply` by the time it is run"),
+            Request::ApplyAfterFiles { .. } | Request::Applies(_) => {
+                bail!("it is an `Apply` by the time it is run")
+            }
             Request::Hello { .. } => bail!("unexpected second receiver handshake"),
             Request::DestinationResults { .. } | Request::FinishDestinationResults => {
                 if !over_ssh {

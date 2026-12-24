@@ -585,7 +585,7 @@ impl Worker {
                     let names = jobs.destination_names(i);
                     let job = &mut jobs[i];
                     job.recompared = job.recompared.saturating_add(1);
-                    job.compared = job.recompared > names;
+                    job.compared = u32::from(job.recompared) > names || job.recompared == u16::MAX;
                     drop(jobs);
                     self.sched.requeue(i);
                 }
@@ -1201,7 +1201,12 @@ impl Worker {
             .iter()
             .map(|stream| self.stream_state(stream, &jobs[stream.file]))
             .collect();
+        // Sent again, a new file replaces what may be there of it, whatever that is.
+        self.can_end(jobs.iter().all(|job| {
+            job.dst_entry.is_none() && matches!(job.target_condition, TargetCondition::Any)
+        }));
         let result = self.stream_each(batch, jobs, &mut streams, &mut states, outcomes, take_back);
+        self.can_end(false);
         // A patch that did not reach its end, as when its connection failed,
         // is compared again: its pieces no longer count.
         for (stream, state) in streams.iter().zip(&mut states) {

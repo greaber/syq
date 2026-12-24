@@ -1,4 +1,5 @@
 use super::*;
+use crate::write_gate::HeldFile;
 use std::borrow::Cow;
 
 /// Bytes of a source a grouped comparison reads at once, rounded down to
@@ -410,8 +411,8 @@ impl FsOps {
     /// still leads to it, or the stage it writes instead because the name
     /// already held a file (`create_inplace_output`). When the new file is no
     /// longer at its name, the file fails: nothing is written to what is
-    /// there now. A stage no longer at its own name is let go, and a new one
-    /// is made, as for any stage.
+    /// there now. A stage no longer at its own name, or that failed to keep what
+    /// was written, is let go, and a new one is made, as for any stage.
     fn held_inplace(&self, target: &RootedTarget, copy_id: &CopyId) -> Result<Option<stages::Got>> {
         let held_for = stages::of(self.stage_scope, target, copy_id, true);
         let Some(held) = stages::get(held_for)? else {
@@ -419,10 +420,19 @@ impl FsOps {
         };
         let opened = held.file.metadata()?;
         let named = target.root.metadata_optional(&held.relative)?;
-        if named.is_some_and(|named| (named.dev, named.ino) == (opened.dev(), opened.ino())) {
+        let stage = held.relative != target.relative;
+        // As in `reuse_held_stage`.
+        let unkept = stage
+            && held
+                .file
+                .writes()
+                .is_some_and(|writes| writes.closed().is_err());
+        if !unkept
+            && named.is_some_and(|named| (named.dev, named.ino) == (opened.dev(), opened.ino()))
+        {
             return Ok(Some(held));
         }
-        if held.relative == target.relative {
+        if !stage {
             return Err(stages::moved(&target.label));
         }
         drop(held);
@@ -460,10 +470,10 @@ impl FsOps {
             return Ok(Some(InplaceOutput::Held(held)));
         }
         if let Some(update) = update {
-            if let Some((file, in_use)) =
+            if let Some(file) =
                 self.open_inplace_update(target, copy_id, update, compared, declared)?
             {
-                return Ok(Some(InplaceOutput::Updated(file, in_use)));
+                return Ok(Some(InplaceOutput::Updated(file)));
             }
             if update.only.is_some() {
                 return Err(condition_not_met(format!(
@@ -509,19 +519,15 @@ impl FsOps {
             Ok(file) => {
                 let created = file.metadata()?;
                 note_created_owner(&created);
-                let in_use = stages::hold(
+                let file = stages::hold(
                     held_for,
                     &target.relative,
-                    &file,
+                    file.into(),
                     Some(created),
                     true,
                     declared,
                 )?;
-                return Ok(InplaceOutput::Created {
-                    file,
-                    in_use,
-                    stage: None,
-                });
+                return Ok(InplaceOutput::Created { file, stage: None });
             }
             Err(error) if !error_is_kind(&error, io::ErrorKind::AlreadyExists) => {
                 return Err(error);
@@ -530,17 +536,17 @@ impl FsOps {
         }
         // The stage is private until finalize gives it its final mode.
         let stage = self.open_stage(target, copy_id, StagePolicy::new(Sidecar::Partial))?;
-        let in_use = stages::hold(
+        let opened = stage.metadata()?;
+        let file = stages::hold(
             held_for,
             &stage.relative,
-            &stage.file,
-            Some(stage.metadata()?),
+            stage.file,
+            Some(opened),
             true,
             declared,
         )?;
         Ok(InplaceOutput::Created {
-            file: stage.file,
-            in_use,
+            file,
             stage: Some(stage.relative),
         })
     }
@@ -561,7 +567,7 @@ impl FsOps {
         update: &InPlaceUpdate,
         compared: Option<&HeldBasis>,
         declared: u64,
-    ) -> Result<Option<(File, crate::write_gate::InUse)>> {
+    ) -> Result<Option<HeldFile>> {
         let Some((file, opened)) = self.open_to_update(target, &update.meta, update.flags)? else {
             return Ok(None);
         };
@@ -608,19 +614,19 @@ impl FsOps {
         }
         #[cfg(target_os = "macos")]
         let sparse_growth = self.sparse && opened.len() < declared;
-        let in_use = stages::hold(
+        let file = stages::hold(
             stages::of(self.stage_scope, target, copy_id, true),
             &target.relative,
-            &file,
+            file.into(),
             Some(opened),
             false,
             declared,
         )?;
         #[cfg(target_os = "macos")]
-        if sparse_growth {
-            in_use.growing();
+        if let Some(writes) = file.writes().filter(|_| sparse_growth) {
+            writes.growing();
         }
-        Ok(Some((file, in_use)))
+        Ok(Some(file))
     }
 
     /// For `--in-place=update`: open the existing regular file at `target`
@@ -728,7 +734,7 @@ impl FsOps {
     /// resume, with its length. A sidecar this receiver does not hold is
     /// never written: whoever could rename a file into its place could have
     /// chosen it, and a chmod does not stop someone who opened it while its
-    /// mode was wider. A held one whose group or other bits exceed `widest`,
+    /// mode was wider. Nor is one that failed to keep what was written. A held one whose group or other bits exceed `widest`,
     /// the mode this attempt would create it in, is removed instead, and one
     /// someone renamed away is let go. `None` for `widest` leaves that check
     /// to the Prepare that came first in the attempt.
@@ -755,6 +761,8 @@ impl FsOps {
             stages::take(held);
         } else if !self.reusable_partial_permissions(&file)?
             || self.wider_than(opened.mode(), opened.dev(), widest)
+            // What was written may read back right from this machine's cache.
+            || file.writes().is_some_and(|writes| writes.closed().is_err())
         {
             stages::take(held);
             drop(file);
@@ -810,7 +818,7 @@ impl FsOps {
                 }
                 let (file, created) =
                     self.create_stage_file(&target.root, relative, label, create)?;
-                Ok((file, OpenedPartial::Created(created), inspected))
+                Ok((file.into(), OpenedPartial::Created(created), inspected))
             })?;
         if let Some(identity) = opened.identity() {
             creation.register(&target.root, &relative, identity, policy.kind);
@@ -845,7 +853,7 @@ impl FsOps {
         };
         let stage = self.open_stage(&target, &copy_id, StagePolicy::new(Sidecar::Stage))?;
         let created = stage.metadata()?;
-        Ok((stage.relative, stage.file, created))
+        Ok((stage.relative, stage.file.into_file(), created))
     }
 
     /// Create a new stage at `relative` as `policy` says, with its metadata
@@ -1068,7 +1076,7 @@ impl FsOps {
                 create_if_missing.then_some((mode, group)),
                 size,
             )?;
-            let (file, in_use) = match output {
+            let file = match output {
                 None => return Ok(Preparation::default()),
                 Some(InplaceOutput::Held(held)) => {
                     if looks_only {
@@ -1080,28 +1088,22 @@ impl FsOps {
                         })?;
                     }
                     #[cfg(target_os = "macos")]
-                    if !held.created {
-                        // A failed Finalize can have returned this file to
-                        // the registry with a fresh use token.
+                    if let Some(writes) = held.file.writes().filter(|_| !held.created) {
                         if self.sparse && held.file.metadata()?.len() < size {
-                            held.in_use.growing();
+                            writes.growing();
                         }
                         if size != held.declared {
-                            held.in_use.redeclare();
+                            writes.redeclare();
                         }
                     }
                     stages::declare(stages::of(self.stage_scope, &target, copy_id, true), size);
-                    (held.file, held.in_use)
+                    held.file
                 }
                 // Prepare can run ahead of another file's failure. Keep the
                 // old bytes and length until writes arrive. The declared
                 // size still bounds every range, including on a retry.
-                Some(InplaceOutput::Updated(file, in_use)) => (file, in_use),
-                Some(InplaceOutput::Created {
-                    file,
-                    in_use,
-                    stage,
-                }) => {
+                Some(InplaceOutput::Updated(file)) => file,
+                Some(InplaceOutput::Created { file, stage }) => {
                     if stage.is_some() {
                         self.preallocate_new_partial(&file, size)?;
                     } else {
@@ -1115,14 +1117,14 @@ impl FsOps {
                             "in-place file created",
                         )?;
                     }
-                    (file, in_use)
+                    file
                 }
             };
             self.cache_entry(
                 target.location(),
                 attempt,
                 false,
-                CachedFile::held(file, in_use, size),
+                CachedFile::held(file, size),
             );
             return Ok(Preparation::default());
         }
@@ -1205,10 +1207,10 @@ impl FsOps {
             "SYQ_TEST_PARTIAL_CONTINUE_FILE",
             "partial-ready",
         )?;
-        let in_use = stages::hold(
+        let file = stages::hold(
             stages::of(self.stage_scope, &target, copy_id, false),
             &relative,
-            &file,
+            file,
             created.clone(),
             true,
             size,
@@ -1217,12 +1219,7 @@ impl FsOps {
             root: target.root.identity(),
             relative,
         };
-        self.cache_entry(
-            location,
-            attempt,
-            true,
-            CachedFile::held(file, in_use, size),
-        );
+        self.cache_entry(location, attempt, true, CachedFile::held(file, size));
         Ok(Preparation {
             partial_size: basis_size,
             has_candidates: false,
@@ -1386,6 +1383,11 @@ impl FsOps {
         condition: TargetCondition,
     ) -> Result<KeptFile> {
         let (held, target) = self.take_held_basis(path, copy_id)?;
+        // An earlier attempt can have written these contents in place. They
+        // then match in this machine's cache even if they were not kept.
+        if let Some(written) = stages::get(stages::of(self.stage_scope, &target, copy_id, true))? {
+            check_written_file(&target.root, None, &written.file, &target.label)?;
+        }
         require_open_target(&held.file, &held.label, condition)?;
         // A content-identical file is kept only when the receiver can vouch
         // for changing its metadata in place; the copy replaces any other
@@ -1735,20 +1737,15 @@ impl FsOps {
                 declared.declare(len);
             }
             drop(seeding);
-            let in_use = stages::hold(
+            let output = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, false),
                 &relative,
-                &output,
+                output,
                 None,
                 true,
                 len,
             )?;
-            self.cache_entry(
-                location,
-                attempt,
-                true,
-                CachedFile::held(output, in_use, len),
-            );
+            self.cache_entry(location, attempt, true, CachedFile::held(output, len));
             return Ok((
                 SeededBasis {
                     hashes: Vec::new(),
@@ -1794,10 +1791,10 @@ impl FsOps {
         // Freshly allocated zeros are not old copy data worth scanning.
         // Retry bytes are read through the held sidecar's own descriptor.
         let own = input.is_none() && basis_size.unwrap_or(0) > 0;
-        let reader = if cloned {
+        let reader: Option<&File> = if cloned {
             Some(&output)
         } else {
-            input.as_ref().or(own.then_some(&output))
+            input.as_ref().or(own.then_some(&*output))
         };
         // Seeding from another file can write most of a large replacement.
         // Clones and checks of the stage's own bytes do not issue writes.
@@ -1863,20 +1860,15 @@ impl FsOps {
         if let Some(mut pending) = copied {
             pending.finish(&output)?;
         }
-        let in_use = stages::hold(
+        let output = stages::hold(
             stages::of(self.stage_scope, &target, copy_id, false),
             &relative,
-            &output,
+            output,
             None,
             true,
             len,
         )?;
-        self.cache_entry(
-            location,
-            attempt,
-            true,
-            CachedFile::held(output, in_use, len),
-        );
+        self.cache_entry(location, attempt, true, CachedFile::held(output, len));
         Ok((
             SeededBasis {
                 hashes,
@@ -1941,7 +1933,7 @@ impl FsOps {
             stages::hold(
                 stages::of(self.stage_scope, target, copy_id, false),
                 &relative,
-                &clone,
+                clone.into(),
                 None,
                 true,
                 cloned,
@@ -2204,11 +2196,11 @@ impl FsOps {
                     let stage = (held.relative != target.relative).then_some(held.relative);
                     (held.file, false, stage)
                 }
-                InplaceOutput::Updated(file, _) => {
+                InplaceOutput::Updated(file) => {
                     created_inplace = false;
                     (file, false, None)
                 }
-                InplaceOutput::Created { file, stage, .. } => (file, true, stage),
+                InplaceOutput::Created { file, stage } => (file, true, stage),
             };
             if let Some(stage) = stage {
                 target_label = stages::label(&target, &stage);
@@ -2600,28 +2592,23 @@ impl FsOps {
             // Keep it for the immediately following Finalize: reopening the
             // completed file for writing would fail. Finalize removes every
             // attempt for this path, so CopyLocal needs no wire attempt field.
-            let in_use = stages::hold(
+            let d = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, true),
                 &target_relative,
-                &d,
+                d,
                 None,
                 created_inplace,
                 size,
             )?;
-            self.cache_entry(
-                target.location(),
-                0,
-                false,
-                CachedFile::held(d, in_use, size),
-            );
+            self.cache_entry(target.location(), 0, false, CachedFile::held(d, size));
         } else {
             // Finalize takes the held duplicate. Collect errors on this
             // descriptor now: closing it flushes, as an NFS client does at
             // every close, and reports what the writes left.
-            stages::hold(
+            let d = stages::hold(
                 stages::of(self.stage_scope, &target, copy_id, false),
                 &target_relative,
-                &d,
+                d,
                 None,
                 true,
                 size,
@@ -2703,7 +2690,7 @@ impl FsOps {
                 stages::hold(
                     stages::of(self.stage_scope, &target, copy_id, false),
                     &partial,
-                    &clone,
+                    clone.into(),
                     None,
                     true,
                     size,
@@ -3115,7 +3102,7 @@ impl FsOps {
         // read as soon as it is created, costs an NFS client nothing and
         // serves the metadata step and the identity.
         let file = match self.create_new_inplace_file(&rooted.root, &rooted.relative, mode, true) {
-            Ok(file) => file,
+            Ok(file) => HeldFile::from(file),
             Err(error) if error_is_kind(&error, io::ErrorKind::AlreadyExists) => return Ok(None),
             Err(error) => {
                 return Err(error.context(format!("create {}", rooted.label.display())));
@@ -3163,14 +3150,15 @@ impl FsOps {
             path: &put.path,
             id: &put.copy_id,
         };
-        let data = &put.data;
-        let hash = put.hash;
         let mut meta = Cow::Borrowed(&put.meta);
         let mut flags = put.flags;
         let inplace = put.inplace;
-        self.check_payload(data, hash)?;
+        self.check_put(put)?;
         if inplace && put.expected_hash.is_some() {
             bail!("a file with an expected hash is staged, not written in place");
+        }
+        if inplace && put.clone_of.is_some() {
+            bail!("a clone is staged, not written in place");
         }
         let rooted = self.destination_mutation_target(target.path)?;
         self.uncache_rooted(&rooted.root, &rooted.relative);
@@ -3258,9 +3246,10 @@ impl FsOps {
                 .2
             } else {
                 let location = target.location();
-                self.cached_clone(location, attempt, false)?
-                    .map(Ok)
-                    .unwrap_or_else(|| target.root.open_regular_read(&target.relative))?
+                match self.cached_clone(location, attempt, false)? {
+                    Some(file) => file,
+                    None => target.root.open_regular_read(&target.relative)?.into(),
+                }
             };
             return self.hash_file_blocks(&file, off, block, len);
         }
@@ -3269,10 +3258,10 @@ impl FsOps {
             bail!("{UNROOTED_MUTATION}");
         }
         let p = resolve(target.path);
-        let f = self
-            .cached_clone(FileLocation::Path(p.clone()), attempt, false)?
-            .map(Ok)
-            .unwrap_or_else(|| open_existing_regular(&p, false))?;
+        let f = match self.cached_clone(FileLocation::Path(p.clone()), attempt, false)? {
+            Some(file) => file,
+            None => open_existing_regular(&p, false)?.into(),
+        };
         crate::inode_metadata::prepare_read(&f, self.inode_preservation.open_noatime);
         self.hash_file_blocks(&f, off, block, len)
     }
@@ -4731,6 +4720,10 @@ impl FsOps {
                 )))
             }
             Request::Apply { ops } => {
+                #[cfg(debug_assertions)]
+                if let Some(response) = apply::spoiled_for_test(ops) {
+                    return response;
+                }
                 #[cfg(target_os = "macos")]
                 match self.clone_staging.flush() {
                     Ok(()) => Ok(Response::Applied(self.apply(ops))),
@@ -5199,6 +5192,7 @@ impl FsOps {
             | Request::MappingChunk { .. }
             | Request::CreateSendBudget { .. }
             | Request::ApplyAfterFiles { .. }
+            | Request::Applies(_)
             | Request::StopReadStream => Err(anyhow!("unexpected request")),
         };
         let mut response = r.unwrap_or_else(|error| Response::EndpointError(wire_error(&error)));
@@ -6029,7 +6023,8 @@ pub(super) fn timespec(sec: i64, nsec: u32) -> libc::timespec {
     }
 }
 
-/// `check_destination_writes` for a file written beneath `root`, wherever a
+/// `check_destination_writes` for a file this receiver wrote beneath `root`,
+/// with what closing any of its descriptors reported before, wherever a
 /// close may report a write error. On a local Linux filesystem whose close
 /// reports none, the check would cost each file two system calls that take
 /// the lock on the process's descriptor table, which the threads of a
@@ -6039,21 +6034,29 @@ pub(super) fn timespec(sec: i64, nsec: u32) -> libc::timespec {
 pub(super) fn check_written_file(
     root: &Root,
     dev: Option<u64>,
-    file: &File,
+    file: &HeldFile,
     label: &Path,
 ) -> Result<()> {
     if dev.is_some_and(|dev| !root.close_reports_writes_on(dev)) {
         return Ok(());
     }
-    check_destination_writes(file, label)
+    #[cfg(target_os = "macos")]
+    {
+        check_destination_writes(file, label)?;
+        file.writes()
+            .map_or(Ok(()), |writes| writes.closed())
+            .with_context(|| format!("check destination writes {}", label.display()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    close_writer(duplicate_writer(|| file.try_clone(), label)?, label)
 }
 
 /// Collect pending write errors before metadata changes and publication, while
 /// keeping the original inode pinned. Linux NFS, SMB and FUSE flush on a
 /// duplicate close. macOS closes duplicates without calling the filesystem,
 /// so flush NFS/SMB explicitly there. This is not a general crash-durability
-/// guarantee and does not collect every error reported on other workers'
-/// cached handles.
+/// guarantee. A close elsewhere can already have been told of the error: where
+/// several descriptors of the file were open, use `check_written_file`.
 pub(crate) fn check_destination_writes(file: &File, label: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -6074,33 +6077,29 @@ pub(crate) fn check_destination_writes(file: &File, label: &Path) -> Result<()> 
         check().with_context(|| format!("check destination writes {}", label.display()))
     }
     #[cfg(not(target_os = "macos"))]
-    {
-        let writer = file
-            .try_clone()
-            .with_context(|| format!("duplicate destination writer {}", label.display()))?;
-        close_writer(writer, label)
-    }
+    close_writer(duplicate_writer(|| file.try_clone(), label)?.into(), label)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn duplicate_writer<F>(duplicate: impl FnOnce() -> io::Result<F>, label: &Path) -> Result<F> {
+    duplicate().with_context(|| format!("duplicate destination writer {}", label.display()))
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
 thread_local! {
-    /// How many duplicate descriptors this thread closed to check writes.
+    /// How many descriptors this thread closed to check writes.
     pub(super) static WRITER_CLOSES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
+/// Close a descriptor of a written file and fail with the first error that
+/// closing one of them ever reported.
 #[cfg(not(target_os = "macos"))]
-fn close_writer(file: File, label: &Path) -> Result<()> {
-    use std::os::fd::IntoRawFd;
+fn close_writer(file: HeldFile, label: &Path) -> Result<()> {
     #[cfg(test)]
     WRITER_CLOSES.set(WRITER_CLOSES.get() + 1);
     let check = || -> io::Result<()> {
-        let fd = file.into_raw_fd();
-        // SAFETY: into_raw_fd transfers ownership. Close exactly once: retrying
-        // an interrupted close can close a descriptor reused by another thread.
-        if unsafe { libc::close(fd) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        file.close()?;
         #[cfg(debug_assertions)]
         fail_writer_close_for_test(label)?;
         Ok(())
@@ -6612,7 +6611,7 @@ impl StagePolicy {
 /// What `FsOps::reuse_held_stage` found.
 pub(super) enum HeldStage {
     /// The held stage, to resume, and its length.
-    Reused(File, u64),
+    Reused(HeldFile, u64),
     /// A held stage it would not resume, let go and, if still at its name,
     /// removed.
     LetGo,
@@ -6624,12 +6623,11 @@ pub(super) enum InplaceOutput {
     /// The file this copy already holds for the request.
     Held(stages::Got),
     /// The existing file, updated where it is (`--in-place=update`).
-    Updated(File, crate::write_gate::InUse),
+    Updated(HeldFile),
     /// A new file at the target's name, or, when the name held a file, a
     /// new stage beside it at `stage`.
     Created {
-        file: File,
-        in_use: crate::write_gate::InUse,
+        file: HeldFile,
         stage: Option<RelativePath>,
     },
 }
@@ -6640,7 +6638,7 @@ pub(super) struct Stage {
     pub(super) relative: RelativePath,
     /// Its name as shown.
     pub(super) label: PathBuf,
-    pub(super) file: File,
+    pub(super) file: HeldFile,
     pub(super) opened: OpenedPartial,
 }
 

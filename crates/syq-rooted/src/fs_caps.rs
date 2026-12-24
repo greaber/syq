@@ -255,6 +255,16 @@ pub struct TypeFacts {
     pub direct_io_tested: bool,
     /// Replacing files is bounded per filesystem (`Root::replacement_turn`).
     pub bounds_replacement: bool,
+    /// All directories keep their entries in one tree, so that changes to
+    /// different directories wait for each other as those to one directory do
+    /// (`Root::mutation_turn`).
+    pub one_tree: bool,
+    /// New files are staged beside their names on this network filesystem,
+    /// never in a directory of their own to be linked from there
+    /// (`Root::stages_apart`). CephFS keeps an inode with its first name,
+    /// so its server moves each one later when that name goes, and with SMB
+    /// servers it was not tested.
+    pub stages_beside: bool,
     /// Closing a descriptor reports no write error here, so a written file
     /// need not be checked by closing a duplicate of its descriptor
     /// (`Root::close_reports_writes_on`). `close` returns only what the
@@ -286,6 +296,8 @@ pub const UNKNOWN_TYPE: TypeFacts = TypeFacts {
     measured_local_source: false,
     direct_io_tested: false,
     bounds_replacement: true,
+    one_tree: false,
+    stages_beside: false,
     quiet_close: false,
 };
 
@@ -323,6 +335,7 @@ const NETWORK_WITHOUT_RENAME_FLAGS: TypeFacts = TypeFacts {
 #[cfg(target_os = "linux")]
 const SMB_TYPE: TypeFacts = TypeFacts {
     network: true,
+    stages_beside: true,
     owners: Owners::Fixed,
     renames: Renames::RefuseUnsupported {
         atomic_no_replace: false,
@@ -396,6 +409,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
     TypeFacts {
         magic: BTRFS_SUPER_MAGIC,
         kind: "btrfs",
+        one_tree: true,
         quiet_close: true,
         ..LOCAL_TYPE
     },
@@ -480,6 +494,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
     TypeFacts {
         magic: CEPH_SUPER_MAGIC,
         kind: "ceph",
+        stages_beside: true,
         links: Links::TrustedWithout(b"ino32"),
         ..NETWORK_WITHOUT_RENAME_FLAGS
     },
@@ -496,6 +511,7 @@ const KNOWN_TYPES: [TypeFacts; 31] = [
     TypeFacts {
         magic: libc::SMB_SUPER_MAGIC as u32,
         network: true,
+        stages_beside: true,
         owners: Owners::Fixed,
         ..UNKNOWN_TYPE
     },
@@ -1124,6 +1140,36 @@ fn mount_has_option(file: &File, key: FileSystemKey, option: &[u8]) -> bool {
         })
 }
 
+/// Whether another filesystem is mounted somewhere beneath `directory`, as
+/// far as can be seen.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_mounts_beneath(directory: &File) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::fs::read_link(crate::sys::proc_fd_path(directory));
+    path.and_then(|path| {
+        let mounts = std::fs::read("/proc/self/mountinfo")?;
+        Ok(any_mounted_beneath(&mounts, path.as_os_str().as_bytes()))
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn any_mounted_beneath(mounts: &[u8], directory: &[u8]) -> bool {
+    // The file writes these bytes of a path in octal.
+    let mut above = Vec::with_capacity(directory.len() + 1);
+    for &byte in directory.strip_suffix(b"/").unwrap_or(directory) {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' => above.extend(format!("\\{byte:03o}").bytes()),
+            _ => above.push(byte),
+        }
+    }
+    above.push(b'/');
+    mounts.split(|byte| *byte == b'\n').any(|line| {
+        let mounted_at = line.split(|byte| *byte == b' ').nth(4);
+        mounted_at.is_some_and(|path| path.len() > above.len() && path.starts_with(&above))
+    })
+}
+
 /// The superblock options of one mount in `/proc/self/mountinfo`.
 #[cfg(target_os = "linux")]
 fn super_options(mounts: &[u8], mount: u64) -> Option<&[u8]> {
@@ -1407,6 +1453,7 @@ mod tests {
             let facts = type_facts(magic);
             let bit = |value: bool| u8::from(value);
             let read = profile_of_type(facts, |_| false);
+            assert_eq!(facts.one_tree, kind == "btrfs", "{kind}");
             // What a coordinator takes a source of this kind for.
             assert_eq!(
                 kind_numbers_files(facts.kind),
@@ -1477,6 +1524,16 @@ mod tests {
             .map(|facts| facts.kind)
             .collect();
         assert_eq!(trusted, ["ext", "xfs", "btrfs", "tmpfs", "zfs"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_files_are_staged_apart_only_on_nfs_and_fuse() {
+        let apart = |facts: &&TypeFacts| facts.network && !facts.stages_beside;
+        let types: Vec<_> = (KNOWN_TYPES.iter().filter(apart))
+            .map(|facts| facts.magic)
+            .collect();
+        assert_eq!(types, [NFS_SUPER_MAGIC, FUSE_SUPER_MAGIC]);
     }
 
     #[cfg(target_os = "linux")]
@@ -1553,6 +1610,26 @@ mod tests {
         assert!(kind_has_two_second_mtimes("msdos"));
         for kind in ["exfat", "ext", "apfs", "hfs", "other", "nfs"] {
             assert!(!kind_has_two_second_mtimes(kind), "{kind}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounts_beneath_a_directory_are_found_by_their_paths() {
+        let mounts = b"22 1 0:20 / / rw - btrfs /dev/sda2 rw\n\
+            30 22 0:21 / /srv/back\\040up/nfs rw shared:1 - nfs4 host:/ rw\n\
+            31 22 0:22 / /srv/other rw - ext4 /dev/sdb1 rw\n";
+        for (directory, beneath) in [
+            ("/", true),
+            ("/srv", true),
+            ("/srv/back up", true),
+            ("/srv/back", false),
+            ("/srv/back up/nfs", false),
+            ("/srv/other", false),
+            ("/home", false),
+        ] {
+            let found = any_mounted_beneath(mounts, directory.as_bytes());
+            assert_eq!(found, beneath, "{directory}");
         }
     }
 

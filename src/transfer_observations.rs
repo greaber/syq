@@ -345,8 +345,17 @@ pub(crate) struct RemoteSample {
     pub latest: Mutex<Option<(Instant, ServerSnapshot)>>,
     first: Mutex<Option<ServerSnapshot>>,
     pub final_tcp: Mutex<Option<crate::proto::TcpSocketStats>>,
+    /// How many bytes went through the connection's ssh, if it has one.
+    pub carried: Arc<std::sync::atomic::AtomicU64>,
 }
 impl RemoteSample {
+    pub(crate) fn of(carried: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            carried,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn update(&self, snapshot: ServerSnapshot) {
         if snapshot.valid() {
             self.first

@@ -1486,6 +1486,20 @@ fn meet_concurrent_set_meta_for_test(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The answer to a request with an operation on a path that ends with SUFFIX,
+/// which is then not run: `SYQ_TEST_SPOIL_APPLY="refuse SUFFIX"` for a failure
+/// of all of it, and `misanswer SUFFIX` for an answer that doesn't fit.
+#[cfg(debug_assertions)]
+pub(super) fn spoiled_for_test(ops: &[Op]) -> Option<Response> {
+    let spoil = std::env::var("SYQ_TEST_SPOIL_APPLY").ok()?;
+    let (how, suffix) = spoil.split_once(' ')?;
+    let named = |op: &Op| op_path(op).ends_with(suffix.as_bytes());
+    ops.iter().any(named).then(|| match how {
+        "refuse" => Response::EndpointError(wire_error(&anyhow::anyhow!("injected refusal"))),
+        _ => Response::Ok,
+    })
+}
+
 #[cfg(debug_assertions)]
 pub(super) fn fail_apply_capacity_for_test(p: &Path) -> Result<()> {
     if let Some(pat) = std::env::var_os("SYQ_TEST_FAIL_APPLY_ENOSPC") {

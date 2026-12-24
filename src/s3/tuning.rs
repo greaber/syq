@@ -25,11 +25,15 @@
 //!   that says nothing about the limit (`apart`). Refused requests go first. If
 //!   the service accepts none of them, a new one goes from time to time, as it
 //!   may accept that one.
-//! - A long request that would hold the copy up goes again (`overdue`), with
-//!   one fewer in flight from then on.
+//! - A long upload that would hold the copy up goes again (`overdue`), with
+//!   one fewer in flight from then on. At the end of a download, free slots take
+//!   over from the requests that would (`relief`).
+//! - It doubles before the window ends if most connections of a download move about as
+//!   much and go on so (`relief::growth`).
 //! - The limit no longer grows once the last long requests will soon have a slot
 //!   anyway. They end sooner on connections that are up to speed than on new
-//!   ones.
+//!   ones. Early doubling knows how fast these are, and needs enough that nobody
+//!   has asked for yet to keep new ones busy.
 //! - Uploads and checks of tiny files at a distant service have as many requests in
 //!   flight as can be sent while a usual one waits for its answer (`opening`), instead
 //!   of all this.
@@ -65,10 +69,12 @@ use super::{Options, Route};
 use apart::Apart;
 use early::Early;
 use opening::Opening;
+pub(super) use overdue::is_second_try;
 use overdue::Overdue;
-pub(super) use overdue::{is_second_try, Attempt};
 pub(super) use peers::Peers;
 use pressure::{Change, Next, Pressure};
+use relief::Relief;
+pub(super) use relief::{Flight, Piece, VAIN};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -89,6 +95,7 @@ mod opening;
 mod overdue;
 mod peers;
 mod pressure;
+mod relief;
 
 /// Requests in flight when a batch starts, unless planning chooses another
 /// start or the user fixed the count.
@@ -381,7 +388,7 @@ impl Tuning {
     pub fn tigris(&self) -> bool {
         self.tigris
     }
-    /// Send long requests again that hold the copy up. `left` returns the bytes
+    /// Do not let the copy wait for a few slow requests. `left` returns the bytes
     /// and the files that it still has to move.
     pub fn follow_requests(&self, left: impl Fn() -> (u64, u64) + Send + Sync + 'static) {
         self.requests.follow(self.control.clone(), left);
@@ -590,7 +597,7 @@ impl Point {
 }
 
 /// The decisions, apart from the accounting that measures each window.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Policy {
     /// Growth is gradual, either by plan or after backoff.
     settled: bool,
@@ -842,8 +849,9 @@ struct State {
     early: Early<Arc<Turn>>,
     /// What `Budget::room` holds.
     room: usize,
-    /// The long requests in flight.
+    /// The long uploads in flight, and the downloads.
     overdue: Overdue,
+    relief: Relief,
 }
 impl State {
     fn advance(&mut self, now: Instant) {
@@ -868,6 +876,32 @@ impl State {
             control.window.start = None;
         }
         self.limit = after;
+    }
+    /// Whether the limit would double at the end of the window, if that shows that it pays.
+    fn doubles(&self) -> bool {
+        let control = self.control.as_ref();
+        let doubles = |Control { policy, max, .. }: &Control| {
+            !policy.settled && self.limit < policy.double_to.map_or(*max, |most| most.min(*max))
+        };
+        let control = control.filter(|control| control.opening.is_none());
+        self.pressure.is_none() && control.is_some_and(doubles)
+    }
+    /// Raise the limit before the window ends, if the requests in flight already show what it
+    /// will measure, and that pays. Returns whether it did. Any other decision takes a window.
+    fn raise(&mut self, sample: Sample, response: Duration, now: Instant) -> bool {
+        let Some(control) = &mut self.control else {
+            return false;
+        };
+        let mut policy = control.policy;
+        let after = policy.observe(self.limit, control.max, sample);
+        let raises = after > self.limit;
+        if raises {
+            control.policy = policy;
+            // The next one waits as long for these requests as after any other change.
+            control.window.response = response;
+            self.changed(after, now);
+        }
+        raises
     }
     /// Account for the time of a request sent at `started` that is given up.
     /// Its bytes count once they are there.
@@ -911,7 +945,8 @@ impl State {
         window.response = response;
         let slots = (self.active, limit);
         let budget = &permit.turn.budget;
-        let max = if budget.too_late(&self.overdue, slots, response, now) {
+        let long: Vec<_> = self.overdue.long().chain(self.relief.long()).collect();
+        let max = if budget.too_late(&long, slots, response, now) {
             limit
         } else {
             control.max
@@ -1425,6 +1460,7 @@ impl Budget {
                 apart: Apart::new(most, now),
                 early: Early::default(),
                 overdue: Overdue::default(),
+                relief: Relief::default(),
             }),
             changed: Notify::new(),
             room: watch::Sender::new(limit),
@@ -1486,6 +1522,7 @@ impl Budget {
         state.apart.restart(max, now);
         state.early.restart();
         state.overdue.restart();
+        state.relief.restart();
         state.changed(initial.clamp(1, max), now);
         // Requests may be waiting for a pause to end, whatever the limit was.
         self.publish(&mut state, 0, now);
@@ -1562,6 +1599,10 @@ impl Budget {
             self.changed.notify_one();
         }
     }
+    #[cfg(test)]
+    pub fn in_flight(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
     pub fn limit(&self) -> usize {
         self.state.lock().unwrap().limit
     }
@@ -1592,7 +1633,7 @@ impl Budget {
         self.room.subscribe()
     }
     pub async fn acquire(self: &Arc<Self>) -> Permit {
-        let place = loop {
+        let permit = loop {
             let ready = self.changed.notified();
             tokio::pin!(ready);
             ready.as_mut().enable();
@@ -1601,32 +1642,38 @@ impl Budget {
                 let now = Instant::now();
                 state.advance(now);
                 if state.admits(now) {
-                    let mut place = Place {
-                        status: Status::Sent,
-                        generation: 0,
-                        since: now,
-                        accepted: false,
-                        refusals: 0,
-                        apart: None,
-                        kind: Default::default(),
-                        before: Default::default(),
-                        progress: now,
-                        retries: self.retries,
-                        skipped: 0,
-                        early: false,
-                        saved: Duration::ZERO,
-                        until: now,
-                        spent: Duration::ZERO,
-                        shared: None,
-                    };
-                    state.send(&mut place, now);
+                    let permit = self.admit(&mut state, now);
                     self.pass_on(&state, now);
-                    break place;
+                    break permit;
                 }
             }
             ready.await;
         };
-        let permit = Permit {
+        permit.turn.enter_shared().await;
+        permit
+    }
+    /// Take a free slot for a new request.
+    fn admit(self: &Arc<Self>, state: &mut State, now: Instant) -> Permit {
+        let mut place = Place {
+            status: Status::Sent,
+            generation: 0,
+            since: now,
+            accepted: false,
+            refusals: 0,
+            apart: None,
+            kind: Default::default(),
+            before: Default::default(),
+            progress: now,
+            retries: self.retries,
+            skipped: 0,
+            early: false,
+            saved: Duration::ZERO,
+            until: now,
+            spent: Duration::ZERO,
+            shared: None,
+        };
+        state.send(&mut place, now);
+        Permit {
             turn: Arc::new(Turn {
                 budget: self.clone(),
                 place: Mutex::new(place),
@@ -1634,9 +1681,7 @@ impl Budget {
             }),
             unused: false,
             bytes: 0,
-        };
-        permit.turn.enter_shared().await;
-        permit
+        }
     }
     /// The service refused `turn`'s request, and asked it to `wait` that long,
     /// if at all. The request leaves its slot at once.

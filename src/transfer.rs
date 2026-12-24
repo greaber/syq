@@ -842,6 +842,10 @@ pub struct Opts {
     /// `syq rsync --remove-source-files`: the source files this copy
     /// settled, removed once it finishes.
     pub source_removals: Option<source_removal::SourceRemovals>,
+    /// Small files are cloned as well (`Worker::clones_small`).
+    pub clones_small_files: AtomicBool,
+    /// The devices of sources that cannot be cloned (`NotCloned::ItsDevice`).
+    pub unclonable_devices: Mutex<std::collections::HashSet<u64>>,
     /// This copy belongs to a `syq mv`, which then removes what it copied.
     pub moving: bool,
     /// The devices of a move's sources on which another inode number is another
@@ -3113,7 +3117,8 @@ fn first_tcp_fallback_notice(label: &str) -> bool {
 }
 
 /// Say plainly that file data goes over SSH because no data address accepted
-/// a TCP connection, and how to skip trying when TCP never works there.
+/// a TCP connection or answered over UDP, and how to skip trying when that
+/// never works there.
 fn no_tcp_route_notice(
     label: &str,
     route: &crate::conn::NoTcpRoute,
@@ -3125,13 +3130,18 @@ fn no_tcp_route_notice(
     } else {
         "sending file data over SSH instead"
     };
+    let (tried, failed, never) = if route.tried_udp {
+        ("TCP or UDP", "TCP and UDP", "neither ever works")
+    } else {
+        ("TCP", "TCP connections", "TCP never works")
+    };
     match route.unanswered_after {
         Some(wait) => format!(
-            "{label}: no answer over TCP within {:.2}s; {sending}, which can be slower. If TCP never works with this host, {no_tcp} skips the wait",
+            "{label}: no answer over {tried} within {:.2}s; {sending}, which can be slower. If {never} with this host, {no_tcp} skips the wait",
             wait.as_secs_f64()
         ),
         None => format!(
-            "{label}: TCP connections did not get through; {sending}, which can be slower. If TCP never works with this host, {no_tcp} skips trying it"
+            "{label}: {failed} did not get through; {sending}, which can be slower. If {never} with this host, {no_tcp} skips trying"
         ),
     }
 }
@@ -3374,7 +3384,7 @@ pub(crate) fn wire_os_kind(error: &WireError) -> Option<&'static str> {
         WireIoKind::NoSpace => "no_space",
         WireIoKind::QuotaExceeded => "quota_exceeded",
         WireIoKind::ReadOnly => "read_only",
-        WireIoKind::Other | WireIoKind::ReplaceRequired(_) => "other",
+        WireIoKind::Other | WireIoKind::ReplaceRequired(_) | WireIoKind::NotCloned(_) => "other",
     })
 }
 
@@ -4024,6 +4034,8 @@ fn run_transfer(
         itemize: args.itemize_changes > 0 && !args.quiet,
         itemize_root_name: srcs.first().map(Location::basename).unwrap_or_default(),
         source_removals: (args.remove_source_files && !args.dry_run).then(Default::default),
+        clones_small_files: Default::default(),
+        unclonable_devices: Default::default(),
         moving: args.copy_policy.moving,
         numbered_devices: Default::default(),
         cards: Default::default(),
@@ -4256,12 +4268,19 @@ fn run_transfer(
     // to the syq that started this coordinator, from before any change.
     let destination_results = crate::destination::reports_results(&args);
     if destination_results {
-        ok(
-            dst_ctl.call(Request::DestinationResults {
-                records: args.output.relay_results,
-            })?,
-            "start the destination's results",
-        )?;
+        let start = Request::DestinationResults {
+            records: args.output.relay_results,
+        };
+        let what = "start the destination's results";
+        // The receiver goes on after it refused this, and would change things
+        // that nobody hears of. So only what looks may follow at once: the
+        // reply to the lookup of the destination then tells of the refusal.
+        // The offer of a small copy and `all` change something before that.
+        if small_copy_candidate || widens_destination_container(&opts) {
+            ok(dst_ctl.call(start)?, what)?;
+        } else {
+            dst_ctl.send_expecting_ok(start, what)?;
+        }
     }
     let planning = progress.clock.planning.begin();
     let clone_claim_workers = match &early_sources {
@@ -4694,6 +4713,7 @@ fn run_transfer(
                         cached_clone_staging: false,
                         fast_batch_files,
                         one_request: false,
+                        staged_apart: false,
                         answered: std::time::Instant::now(),
                         batch_budget: WorkBudget::default(),
                         sharing: None,
@@ -4780,6 +4800,13 @@ fn run_transfer(
                             worker.src.detach();
                             worker.dst.detach();
                             return Ok(());
+                        }
+                        Err(_) if dropped && worker.was_ended() => {
+                            // Another kind of connection is faster. As below, let
+                            // go of what the receiver has first.
+                            drop(worker.dst);
+                            drop(worker.src);
+                            gate.mark_warming(id);
                         }
                         Err(error) if dropped => {
                             // A lost source can leave an open destination
@@ -5146,7 +5173,7 @@ fn run_transfer(
         }
     }
     drop(setup);
-    let mut planning = Some(progress.clock.planning.begin());
+    let planning = Some(progress.clock.planning.begin());
     // One spelling for the destination root: every derived key — claims,
     // delete roots, destination-walk paths, receiver-computed sidecar names —
     // flows from this, and the receiver rebuilds paths through `Path`, which
@@ -5353,6 +5380,16 @@ fn run_transfer(
         );
         Some((names, ahead))
     };
+    // A restricted receiver finds the directory to inspect by itself, whatever
+    // the lookup below says of the destination, so both take one round trip.
+    let requested_filesystem = (args.receiver.restricted_grant.is_some() && !args.existing)
+        .then(|| {
+            dst_ctl.send_pending(Request::DestinationFilesystemInfo {
+                check_empty: true,
+                target: None,
+            })
+        })
+        .transpose()?;
     let (dst_root, mut dst_root_entry) = if expand_exact_home {
         let (entry, canonical) = stat_and_canonicalize(&mut *dst_ctl, &operator_dst_root)?;
         (canonical.as_os_str().as_bytes().to_vec(), entry)
@@ -5877,9 +5914,8 @@ fn run_transfer(
                 exact_capacity_target.clone(),
             )?,
         }
-    } else if !use_operator_anchor && !args.existing {
-        // A restricted receiver inspects the directory it approved itself.
-        destination_filesystem_info(&mut *dst_ctl, dst_entry_is_dir, None)?
+    } else if let Some(requested) = requested_filesystem {
+        filesystem_info_reply(dst_ctl.take_reply(requested)?)?
     } else {
         None
     };
@@ -5901,6 +5937,22 @@ fn run_transfer(
     let numbers = |it: &&FilesystemHint| crate::fsops::kind_numbers_files(&it.kind);
     if let Some(filesystem) = destination_filesystem.as_ref().filter(numbers) {
         let _ = opts.numbered_destination.set(filesystem.device);
+    }
+    // On btrfs a clone takes no longer than writing even the smallest file,
+    // and its contents need not be read. On XFS a clone takes longer than
+    // copying what is in the page cache.
+    let on_btrfs = |it: Option<&FilesystemHint>| it.is_some_and(|it| it.kind == "btrfs");
+    let clones_small = on_btrfs(destination_filesystem.as_ref())
+        && (source_roots.get().into_iter().flatten())
+            .all(|root| on_btrfs(root.filesystem.as_ref()));
+    #[cfg(debug_assertions)]
+    let clones_small = match std::env::var("SYQ_TEST_CLONE_SMALL_FILES").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => clones_small,
+    };
+    if clones_small {
+        opts.clones_small_files.store(true, Relaxed);
     }
     if opts.moving && opts.same_host {
         let sources = source_roots.get().into_iter().flatten();
@@ -6207,35 +6259,6 @@ fn run_transfer(
         );
     }
 
-    // Settle restricted transport setup before destination creation: where
-    // TCP fails, an enrolled receiver attaches SSH workers to the copy it
-    // already authorized, on the same route.
-    if pending_tcp_setups
-        .iter()
-        .any(|(spec, _)| spec.restricted_grant.is_some())
-    {
-        drop(planning.take());
-        let setup = progress.clock.setup.begin();
-        for (spec, pending) in std::mem::take(&mut pending_tcp_setups) {
-            let result = spec.finish_tcp_setup(pending);
-            if let Some(span) = spec.diagnostics().tcp_probe_time {
-                progress.clock.setup.record(span);
-            }
-            if let Err(error) = result {
-                handle_tcp_setup_error(
-                    &args,
-                    &spec,
-                    tcp_ports.expect("pending TCP setup has a port range"),
-                    error,
-                    &sched,
-                    &progress,
-                )?;
-            }
-        }
-        drop(setup);
-        planning = Some(progress.clock.planning.begin());
-    }
-
     // Missing directories are created only when the copy may write at all:
     // never in a dry run, and never under --existing, which updates existing
     // files and creates nothing. With several sources, wait until the
@@ -6376,8 +6399,7 @@ fn run_transfer(
     let remote_root_initially_missing = dst.is_remote() && dst_initially_missing;
     // Buffered planning performs no destination mutations and starts no
     // workers. Let route probes overlap that scan, while preserving the early
-    // worker startup used for initially missing destination trees. Restricted
-    // receivers already settled their probes before destination creation.
+    // worker startup used for initially missing destination trees.
     // Detached copies keep their readiness notification ahead of the scan.
     let routes_pending =
         std::env::var_os("SYQ_INTERNAL_DETACH_READY").is_none() && !pending_tcp_setups.is_empty();
@@ -6668,7 +6690,9 @@ fn run_transfer(
     let may_copy_on_control = autotune
         && opts.src_remote != opts.dst_remote
         && !opts.restricted_source
-        && !opts.restricted_receiver
+        // A restricted receiver checks these one file at a time
+        // (`Worker::verifies_in_batch`), which several workers overlap.
+        && (!opts.restricted_receiver || opts.mapping_expected_hashes.is_empty())
         && !opts.dry_run
         && !opts.inplace
         && !opts.sparse
@@ -6815,9 +6839,17 @@ fn run_transfer(
     }
     // A remote receiver's workers wait for the link too, which its turns do
     // not show, and files written in place take none.
+    let source_on_disk = source_filesystem.as_ref().is_some_and(|fs| !fs.network);
     if network_destination && opts.same_host && !opts.inplace {
-        let reads_fast = source_filesystem.as_ref().is_some_and(|fs| !fs.network);
-        sched.spread_over_directories(streaming_batch_limit, reads_fast);
+        sched.spread_over_directories(streaming_batch_limit, source_on_disk);
+    }
+    if source_on_disk {
+        sched.read_by_inode();
+        if opts.same_host {
+            // Copying each of them takes about as long, and each fits a batch.
+            let limit = streaming_batch_limit.min(LOCAL_FAST_FILE_BYTES);
+            sched.keep_small_files_in_order(limit);
+        }
     }
     let retired_mixed = std::cell::Cell::new(false);
     let earlier_in_retired = std::cell::Cell::new(0usize);
@@ -8352,11 +8384,21 @@ fn mkdir_root(
         mode,
         condition,
     }];
-    match ok(conn.call(Request::Apply { ops })?, "mkdir")? {
+    // The receiver looks at the directory right after it made it. The replies
+    // are taken in that order, so that each failure is told as what it is.
+    let made = conn.send_pending(Request::Apply { ops })?;
+    let found = conn.send_pending(Request::StatMany {
+        paths: vec![dst_root.to_vec()],
+        sources: None,
+        follow: false,
+    });
+    match ok(conn.take_reply(made)?, "mkdir")? {
         Response::Applied(errs) => mkdir_apply_result(errs)?,
         other => bail!("unexpected response {other:?}"),
     }
-    stat_one(conn, dst_root, false)?
+    stat_reply(conn.take_reply(found?)?)?
+        .pop()
+        .flatten()
         .filter(|entry| entry.kind == Kind::Dir)
         .with_context(|| format!("created target {shown} is not a directory"))
 }
@@ -8736,10 +8778,14 @@ fn destination_filesystem_info(
     check_empty: bool,
     target: Option<DestinationFilesystemTarget>,
 ) -> Result<Option<DestinationFilesystemInfo>> {
-    match conn.call(Request::DestinationFilesystemInfo {
+    filesystem_info_reply(conn.call(Request::DestinationFilesystemInfo {
         check_empty,
         target,
-    })? {
+    })?)
+}
+
+fn filesystem_info_reply(response: Response) -> Result<Option<DestinationFilesystemInfo>> {
+    match response {
         Response::DestinationFilesystemInfo(info) => Ok(Some(info)),
         // Not every filesystem or receiver topology can expose meaningful
         // capacity. Absence of the optimization must not block the copy.

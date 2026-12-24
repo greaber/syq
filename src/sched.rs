@@ -60,6 +60,18 @@ pub struct SourceFile {
     pub inode_metadata: Option<Box<crate::inode_metadata::InodeMetadata>>,
 }
 
+impl SourceFile {
+    pub(crate) fn fingerprint(&self) -> crate::proto::FileFingerprint {
+        crate::proto::FileFingerprint {
+            dev: self.dev,
+            ino: self.ino,
+            len: self.size,
+            ctime: self.ctime,
+            ctime_nsec: self.ctime_nsec,
+        }
+    }
+}
+
 impl From<Entry> for SourceFile {
     fn from(entry: Entry) -> Self {
         Self {
@@ -315,7 +327,7 @@ pub struct FileJobData {
     /// How many times a grouped patch of this file found its destination no
     /// longer met the patch's target condition, and the file was compared
     /// again.
-    pub recompared: u32,
+    pub recompared: u16,
     /// The file's source and destination paths (`FileJobData::src` and
     /// the other accessors).
     pub paths: JobPaths,
@@ -335,6 +347,9 @@ pub struct FileJobData {
     /// An earlier attempt wrote this file at its final name, but the
     /// source changed before the receiver could finish its metadata.
     pub wrote_in_place: bool,
+    /// The receiver could not clone this small file (`NotCloned::ThisFile`),
+    /// so the copy reads and sends it.
+    pub not_cloned: bool,
     /// Under `--in-place=update`, why this existing file is replaced
     /// rather than updated in place, for the copy's summary.
     pub in_place_refusal: Option<crate::proto::ReplaceReason>,
@@ -953,6 +968,43 @@ impl FileOrder {
     }
 }
 
+/// A file in the queue of its directory: the largest first, unless it is to
+/// be taken in planning order (`Sched::keep_small_files_in_order`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Queued {
+    /// With `IN_ORDER`, which no size reaches.
+    size: u64,
+    idx: usize,
+}
+
+impl Queued {
+    const IN_ORDER: u64 = 1 << 63;
+
+    fn size(&self) -> u64 {
+        self.size & !Self::IN_ORDER
+    }
+
+    fn item(&self) -> (u64, Reverse<FileOrder>) {
+        (self.size(), Reverse(FileOrder::new(self.idx)))
+    }
+}
+
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let priority = |it: &Self| match it.size & Self::IN_ORDER {
+            0 => (it.size, Reverse(it.idx.reverse_bits())),
+            _ => (0, Reverse(it.idx)),
+        };
+        priority(self).cmp(&priority(other))
+    }
+}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The place of a directory in the queue: workers take files from the one
 /// with the greatest rank, and among equals from the one with the largest
 /// file.
@@ -1014,6 +1066,12 @@ impl Spread {
     /// A batch of small files holds its directory for about this long, so
     /// that other workers soon get their turn there.
     const BATCH: Duration = Duration::from_millis(16);
+    /// The workers for one directory while nothing is known but that the
+    /// source is read in no time.
+    const AT_FIRST: usize = 8;
+    /// With so many workers for a directory, the receiver can stage the files
+    /// of new requests apart (`fsops::small_batch`).
+    const APART: usize = 4;
 
     fn workers_in(&self, directory: usize) -> usize {
         let inside = self.inside.values();
@@ -1032,8 +1090,9 @@ impl Spread {
     /// While a worker reads, writes and closes files, others can hold its
     /// directory. While directories still come, leave the workers that
     /// overlap only a little for those. Afterwards they have nothing better to
-    /// do: let in any number at first, and more than would do if all took
-    /// turns perfectly once that number is known.
+    /// do: let in several at first, or any number if they may wait for the
+    /// source, and more than would do if all took turns perfectly once that
+    /// number is known.
     fn count(&mut self) {
         let (busy, held) = (self.busy.as_secs_f64(), self.held.as_secs_f64());
         // Holding a directory is part of the time, but clocks can say less.
@@ -1045,12 +1104,26 @@ impl Spread {
         self.most = if self.planning {
             needed as usize
         } else if self.files == 0.0 {
-            usize::MAX
+            if self.held.is_zero() {
+                usize::MAX
+            } else {
+                Self::AT_FIRST
+            }
         } else {
             (3.0 * needed).ceil() as usize
         };
         let batch = Self::BATCH.as_secs_f64() * self.files / held;
         self.batch = (needed < 1.5).then_some((batch as usize).clamp(8, 64));
+    }
+
+    /// The files of a request to `directory`. If the receiver stages those
+    /// `apart`, it creates a directory for each request, which pays for more
+    /// of them. It may as long as enough workers fill the same directory.
+    fn batch_in(&self, directory: usize, apart: bool) -> Option<usize> {
+        if apart && self.workers_in(directory) >= Self::APART {
+            return Some(self.batch.unwrap_or(16).max(16));
+        }
+        self.batch
     }
 }
 
@@ -1061,8 +1134,12 @@ impl Spread {
 struct FileQueue {
     places: BTreeSet<(Place, usize)>,
     directories: HashMap<PathBytes, usize>,
-    groups: Vec<BinaryHeap<(u64, Reverse<FileOrder>)>>,
+    groups: Vec<BinaryHeap<Queued>>,
+    /// How many files each directory has had.
+    registered: Vec<u32>,
     group_of: Vec<usize>,
+    /// Files up to this size are taken in planning order within a directory.
+    in_order: Option<u64>,
     spread: Option<Spread>,
     count: usize,
     bytes: u64,
@@ -1077,17 +1154,31 @@ impl FileQueue {
             None => {
                 let group = self.groups.len();
                 self.groups.push(BinaryHeap::new());
+                self.registered.push(0);
                 self.directories.insert(parent.to_vec(), group);
                 group
             }
         };
         self.group_of.resize(self.group_of.len().max(idx + 1), 0);
         self.group_of[idx] = group;
+        self.change(group, |queue| queue.registered[group] += 1);
     }
 
     fn place(&self, group: usize) -> Option<Place> {
         let files = &self.groups[group];
-        let head = *files.peek()?;
+        let first = files.peek()?;
+        let head = if first.size & Queued::IN_ORDER == 0 {
+            first.item()
+        } else {
+            // The scattered indices of other files spread workers evenly over
+            // directories. For these, take equal parts of every directory.
+            let all = u64::from(self.registered[group]).max(1);
+            let taken = all.saturating_sub(files.len() as u64);
+            let part = (taken << 32) / all;
+            let scattered = (group as u32).reverse_bits();
+            let order = FileOrder((part << 32) as usize | scattered as usize);
+            (0, Reverse(order))
+        };
         // Without a `Spread` all are equal.
         let rank = self.spread.as_ref().map_or(0, |spread| {
             if head.0 > spread.batched {
@@ -1118,13 +1209,20 @@ impl FileQueue {
 
     fn push(&mut self, item: (u64, Reverse<FileOrder>)) {
         let group = self.group_of[item.1 .0.index()];
-        self.change(group, |queue| queue.groups[group].push(item));
+        let in_order = self.in_order.is_some_and(|limit| item.0 <= limit);
+        let queued = Queued {
+            size: item.0 | if in_order { Queued::IN_ORDER } else { 0 },
+            idx: item.1 .0.index(),
+        };
+        self.change(group, |queue| queue.groups[group].push(queued));
         self.bytes += item.0;
         self.count += 1;
     }
 
     fn pop_group(&mut self, group: usize) -> Option<(u64, Reverse<FileOrder>)> {
-        let item = self.change(group, |queue| queue.groups[group].pop())?;
+        let item = self
+            .change(group, |queue| queue.groups[group].pop())?
+            .item();
         self.bytes -= item.0;
         self.count -= 1;
         Some(item)
@@ -1437,6 +1535,8 @@ pub struct Sched {
     read_in_portions: AtomicBool,
     /// Whether `Inner::files` spreads workers over directories.
     spreads: AtomicBool,
+    /// Workers read a batch in the order of its files' inodes (`read_by_inode`).
+    by_inode: AtomicBool,
     /// And whether the source of those files is read in no time.
     reads_fast: AtomicBool,
     /// Files larger than this size count as large work in mixed copies.
@@ -1611,6 +1711,52 @@ impl Sched {
         self.spreads.store(true, Relaxed);
     }
 
+    /// Read each batch of small files in the order of their inode numbers,
+    /// which is mostly that of their data on disk: disks read ahead, and hard
+    /// drives need not go back and forth. A network mount gains nothing.
+    pub fn read_by_inode(&self) {
+        self.by_inode.store(true, Relaxed);
+    }
+
+    /// Put a batch in the order to read it in (`read_by_inode`). The files for
+    /// one directory stay together, as the receiver creates and publishes
+    /// those that follow each other at once.
+    pub fn order_reads(&self, batch: &mut [usize]) {
+        if !self.by_inode.load(Relaxed) {
+            return;
+        }
+        let directories: Vec<usize> = {
+            let g = self.inner.lock().unwrap();
+            batch.iter().map(|&idx| g.files.group_of[idx]).collect()
+        };
+        let mut files: Vec<_> = {
+            let jobs = self.jobs.lock().unwrap();
+            let files = batch.iter().zip(directories);
+            files
+                .map(|(&idx, directory)| {
+                    let source = &jobs[idx].entry;
+                    (directory, (source.dev, source.ino), idx)
+                })
+                .collect()
+        };
+        files.sort_unstable();
+        let mut directories: Vec<_> = files.chunk_by(|a, b| a.0 == b.0).collect();
+        directories.sort_by_key(|files| files[0].1);
+        for (idx, file) in batch.iter_mut().zip(directories.into_iter().flatten()) {
+            *idx = file.2;
+        }
+    }
+
+    /// Take the files of a directory that are no larger than `limit` in the
+    /// order in which they are planned, and not by their size. Files created
+    /// one after another are often neighbors on disk as well, where reading
+    /// ahead then finds them.
+    pub fn keep_small_files_in_order(&self, limit: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        debug_assert!(inner.files.is_empty());
+        inner.files.in_order = Some(limit);
+    }
+
     /// Whether requests wait for a slow destination alone, which writes and
     /// closes several files at once.
     pub fn fills_requests(&self) -> bool {
@@ -1625,15 +1771,19 @@ impl Sched {
     /// where one of several `active` workers keeps a directory busy. Few
     /// files, so that others soon get their turn. If there is room for only
     /// one, together with the directory's last few files, which would
-    /// otherwise need a batch of their own.
-    pub fn directory_batch(&self, first: usize, active: usize) -> Option<usize> {
+    /// otherwise need a batch of their own. More files if the receiver staged
+    /// those of the worker's last request `apart` (`fsops::small_batch`), but
+    /// not where requests wait for a slow source.
+    pub fn directory_batch(&self, first: usize, active: usize, apart: bool) -> Option<usize> {
         if !self.spreads_over_directories() {
             return None;
         }
+        let apart = apart && self.fills_requests();
         let mut g = self.inner.lock().unwrap();
-        let left = 1 + g.files.groups[g.files.group_of[first]].len();
+        let directory = g.files.group_of[first];
+        let left = 1 + g.files.groups[directory].len();
         let spread = g.files.spread.as_mut()?;
-        let batch = spread.batch.filter(|_| active > 1)?;
+        let batch = spread.batch_in(directory, apart).filter(|_| active > 1)?;
         if let Some(inside) = spread.inside.get_mut(&first) {
             inside.small = true;
         }
@@ -1765,7 +1915,10 @@ impl Sched {
         debug_assert!(g.fast_groups.is_empty() && g.outstanding.is_empty());
         // Copies to a network filesystem keep their jobs (`limit_jobs`).
         debug_assert!(g.files.spread.is_none());
-        g.files = FileQueue::default();
+        g.files = FileQueue {
+            in_order: g.files.in_order,
+            ..FileQueue::default()
+        };
         g.failed.clear();
         g.unannounced_files = 0;
         drop(g);
@@ -1847,6 +2000,7 @@ impl Sched {
             slow_batch_reads: OnceLock::new(),
             read_in_portions: AtomicBool::new(false),
             spreads: AtomicBool::new(false),
+            by_inode: AtomicBool::new(false),
             reads_fast: AtomicBool::new(false),
             small_file_limit: AtomicU64::new(u64::MAX),
             mixed_small_limit: AtomicU64::new(u64::MAX),
@@ -2034,9 +2188,15 @@ impl Sched {
     /// block boundary, leaving each part at least its policy's minimum. None
     /// when it is too short to split.
     fn split_point(&self, range: &RangeState) -> Option<u64> {
+        self.split_point_down_to(u64::MAX, range)
+    }
+
+    /// The same, for parts of `least` or more if that is less.
+    fn split_point_down_to(&self, least: u64, range: &RangeState) -> Option<u64> {
         let (block, minimum) = range
             .split
             .map_or((self.block, self.min_split), |s| (s.block, s.minimum));
+        let minimum = minimum.min(least);
         let rem = range.end.checked_sub(range.pos)?;
         if rem < minimum.saturating_mul(2) {
             return None;
@@ -3192,19 +3352,32 @@ impl Sched {
     /// once locked to split. An owner only moves forward, so a range that no
     /// longer splits never splits again, and the search ends.
     fn steal(&self, g: &mut Inner) -> Option<RangeHandle> {
+        self.steal_down_to(u64::MAX, g)
+    }
+
+    /// Steal for a worker that must not be idle, even what is too short to split
+    /// for others.
+    pub fn take_part(&self) -> Option<Item> {
+        let mut g = self.inner.lock().unwrap();
+        self.steal_down_to(self.block, &mut g).map(Item::Range)
+    }
+
+    fn steal_down_to(&self, least: u64, g: &mut Inner) -> Option<RangeHandle> {
         loop {
             let mut best: Option<(u64, usize)> = None;
             for (i, h) in g.inflight.iter().enumerate() {
                 let r = h.lock().unwrap();
                 let rem = r.end.saturating_sub(r.pos);
-                if best.is_none_or(|(b, _)| rem > b) && self.split_point(&r).is_some() {
+                if best.is_none_or(|(b, _)| rem > b)
+                    && self.split_point_down_to(least, &r).is_some()
+                {
                     best = Some((rem, i));
                 }
             }
             let (_, i) = best?;
             let victim = g.inflight[i].clone();
             let mut r = victim.lock().unwrap();
-            let Some(split) = self.split_point(&r) else {
+            let Some(split) = self.split_point_down_to(least, &r) else {
                 continue;
             };
             let (idx, old_end, policy) = (r.idx, r.end, r.split);
@@ -3315,7 +3488,7 @@ impl Sched {
             let Some(&head) = files.groups[selected].peek() else {
                 break;
             };
-            if head.0 > max_size || head.0 > max_bytes - bytes {
+            if head.size() > max_size || head.size() > max_bytes - bytes {
                 break;
             }
             // This lock excludes other queue users for the entire batch.
@@ -3323,14 +3496,14 @@ impl Sched {
             files.change(selected, |files| {
                 let heap = &mut files.groups[selected];
                 while out.len() < max_n {
-                    let Some(&(size, _)) = heap.peek() else {
+                    let Some(next) = heap.peek() else {
                         break;
                     };
+                    let (size, idx) = (next.size(), next.idx);
                     if size > max_size || size > max_bytes - bytes {
                         break;
                     }
-                    let (_, Reverse(order)) = heap.pop().unwrap();
-                    let idx = order.index();
+                    heap.pop();
                     bytes += size;
                     out.push(idx);
                     if size > small_limit {

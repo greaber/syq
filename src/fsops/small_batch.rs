@@ -6,10 +6,32 @@
 //! On Linux FAT and exFAT, small puts instead finish one file before
 //! staging the next to limit temporary directory entries.
 use super::*;
+use crate::write_gate::HeldFile;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+mod apart;
+/// Elsewhere runs stage all files beside their names.
+#[cfg(not(target_os = "linux"))]
+mod apart {
+    use super::*;
+
+    pub(super) struct Run;
+
+    impl Run {
+        pub(super) fn begin(_: &Root, _: &RelativePath) -> Self {
+            Self
+        }
+
+        pub(super) fn step(&self) -> Option<()> {
+            None
+        }
+
+        pub(super) fn note(&self, _: usize) {}
+    }
+}
 mod stream;
 pub(super) use stream::PatchStream;
 
@@ -122,7 +144,7 @@ pub(super) struct SmallStage {
     target: RootedTarget,
     partial: RelativePath,
     label: PathBuf,
-    file: File,
+    file: HeldFile,
     /// Made as a clone of the file its patch replaces, as macOS clones.
     cloned: bool,
     /// Read right after the sidecar was opened, when an NFS client answers
@@ -240,7 +262,7 @@ fn map_writes<T: Send, R: Send>(
     each: impl Fn(T) -> R + Sync + Send,
 ) -> Vec<R> {
     use rayon::prelude::*;
-    match pool {
+    match pool.filter(|_| !items.is_empty()) {
         Some(pool) => pool.install(|| items.into_par_iter().map(each).collect()),
         None => items.into_iter().map(each).collect(),
     }
@@ -1449,7 +1471,7 @@ impl FsOps {
             )));
         }
         self.uncache_rooted(&target.root, &target.relative);
-        self.write_patch_in_place(&target, &file, opened.dev(), patch)
+        self.write_patch_in_place(&target, &file.into(), opened.dev(), patch)
             .map(Updated::InPlace)
             .map_err(failed(false, true))
     }
@@ -1463,7 +1485,7 @@ impl FsOps {
     fn write_patch_in_place(
         &self,
         target: &RootedTarget,
-        file: &File,
+        file: &HeldFile,
         dev: u64,
         patch: &SmallPatch,
     ) -> Result<Option<(u64, u64)>> {
@@ -1589,6 +1611,7 @@ impl FsOps {
             condition: patch.condition,
             replaces: true,
             scanned,
+            clone_of: None,
             expected_hash: patch.expected_hash.clone(),
         };
         let reused = patch.len - patch.data.len() as u64;
@@ -2091,8 +2114,22 @@ impl FsOps {
         results
     }
 
+    /// With transfer integrity, check the contents a put carries. One that
+    /// carries none is refused if an earlier file from its device could not be
+    /// cloned.
+    pub(super) fn check_put(&self, put: &SmallPut) -> Result<()> {
+        if let Some(clone) = &put.clone_of {
+            let refused = unclonable_devices().lock().unwrap();
+            if refused.contains(&clone.scanned.dev) {
+                return Err(NotCloned::ItsDevice.into());
+            }
+            return Ok(());
+        }
+        self.check_payload(&put.data, put.hash)
+    }
+
     fn small_target(&mut self, put: &SmallPut) -> Result<RootedTarget> {
-        self.check_payload(&put.data, put.hash)?;
+        self.check_put(put)?;
         self.destination_mutation_target(&put.path)
     }
 
@@ -2146,6 +2183,16 @@ impl FsOps {
             return;
         };
         let (root, directory) = (first.root.clone(), first.relative.clone());
+        let under_way = apart::Run::begin(&root, &directory);
+        #[cfg(target_os = "linux")]
+        let run = if built || !sources.is_empty() {
+            run
+        } else {
+            self.put_run_apart(puts, run, &under_way, results)
+        };
+        if run.is_empty() {
+            return;
+        }
         // Keep the gate across the run, but take separate turns for creation
         // and publication so that file writes never occupy a slot.
         #[cfg(target_os = "macos")]
@@ -2182,6 +2229,7 @@ impl FsOps {
                     Err(std::io::Error::from_raw_os_error(libc::EMFILE).into())
                 } else {
                     let mode = staged_file_mode(&puts[index].meta, puts[index].flags);
+                    let _step = under_way.step();
                     self.create_stage(
                         &puts[index],
                         source(index),
@@ -2247,15 +2295,7 @@ impl FsOps {
         let network = stages.first().is_some_and(|(_, stage)| {
             stages.len() > 1 && on_network_file_system(&stage.file, stage.created.dev())
         });
-        let pool = network
-            .then(|| {
-                self.small_writers
-                    .get_or_init(|| {
-                        crate::resources::optional_pool("syq-small-write", PARALLEL_WRITES)
-                    })
-                    .as_ref()
-            })
-            .flatten();
+        let pool = network.then(|| self.small_writer_pool()).flatten();
         let written: Vec<Result<()>> = if network {
             let writing = self
                 .operation
@@ -2263,6 +2303,7 @@ impl FsOps {
             let bytes = AtomicU64::new(0);
             let this = &*self;
             let written = map_writes(pool, stages.iter().collect(), |(index, stage)| {
+                let _step = under_way.step();
                 this.write_small_stage(&puts[*index], source(*index), stage, Some(&bytes))
             });
             writing.bytes(bytes.into_inner());
@@ -2280,6 +2321,26 @@ impl FsOps {
             |(index, _)| match written.next().expect("one result per stage") {
                 Ok(()) => true,
                 Err(error) => {
+                    results[*index] = Err(wire_error(&error));
+                    false
+                }
+            },
+        );
+        let rechecked = self.recheck_clones(stages.iter().map(|(index, _)| &puts[*index]));
+        let mut rechecked = match rechecked {
+            Ok(rechecked) => rechecked.into_iter(),
+            Err(error) => {
+                for (index, _) in stages {
+                    results[index] = Err(wire_error(&error));
+                }
+                return;
+            }
+        };
+        stages.retain(
+            |(index, stage)| match rechecked.next().expect("one result per stage") {
+                Ok(()) => true,
+                Err(error) => {
+                    stream::discard_stage(stage);
                     results[*index] = Err(wire_error(&error));
                     false
                 }
@@ -2314,6 +2375,7 @@ impl FsOps {
                 None
             };
             for (index, stage) in stages {
+                let _step = under_way.step();
                 match stage.publish(
                     puts[index].condition,
                     self.publication_permissions(),
@@ -2325,14 +2387,11 @@ impl FsOps {
             }
         }
         clock.lap(|turns| &mut turns.held);
-        if let Some((_, turns)) = clock.0 {
-            let all = self.directory_turns.get_or_insert_default();
-            all.waited += turns.waited;
-            all.held += turns.held;
-        }
+        under_way.note(published.len());
         // Closing a file is a round trip on NFS too, so on a network
         // filesystem the files are finished and closed on threads as well.
         let finish = |(index, stage, staged): (usize, SmallStage, PublishedStage)| {
+            let _step = under_way.step();
             let result = self
                 .finish_small_stage(&puts[index], stage, staged)
                 .map_err(|error| wire_error(&error));
@@ -2342,6 +2401,7 @@ impl FsOps {
         for (index, result) in finished {
             results[index] = result;
         }
+        self.note_turns(clock);
         drop(burst);
         if !retry.is_empty() {
             // Other workers must publish and close their existing bursts too.
@@ -2357,6 +2417,24 @@ impl FsOps {
                     replaced(index),
                 )
                 .map_err(|error| wire_error(&error));
+        }
+    }
+
+    /// The threads that the files of a run are written on, on a network
+    /// filesystem.
+    fn small_writer_pool(&self) -> Option<&rayon::ThreadPool> {
+        self.small_writers
+            .get_or_init(|| crate::resources::optional_pool("syq-small-write", PARALLEL_WRITES))
+            .as_ref()
+    }
+
+    /// Add what `clock` shows to the turns of the batch.
+    fn note_turns(&mut self, clock: TurnClock) {
+        if let Some((_, turns)) = clock.0 {
+            let all = self.directory_turns.get_or_insert_default();
+            all.waited += turns.waited;
+            all.held += turns.held;
+            all.apart |= turns.apart;
         }
     }
 
@@ -2428,7 +2506,7 @@ impl FsOps {
                     target,
                     partial,
                     label,
-                    file,
+                    file: file.into(),
                     cloned: true,
                     created,
                     replaced: None,
@@ -2543,6 +2621,9 @@ impl FsOps {
         )?;
         if let Some(source) = source {
             self.write_patch_stage(source, stage, unobserved)?;
+        } else if let Some(clone) = &put.clone_of {
+            self.clone_small_contents(stage, clone, unobserved)
+                .inspect_err(|_| stream::discard_stage(stage))?;
         } else {
             self.write_small_contents(stage, &put.data, unobserved)?;
         }
@@ -2566,6 +2647,101 @@ impl FsOps {
             crate::rooted::Root::prepare_link_from(&stage.file);
         }
         Ok(())
+    }
+
+    /// Clone the source file into a new stage, or copy it where the
+    /// filesystem cannot clone it. Whatever is wrong with the source, the
+    /// copy finds out when it reads the file as usual. Its path is checked
+    /// again before publication (`recheck_clones`).
+    fn clone_small_contents(
+        &self,
+        stage: &SmallStage,
+        clone: &CloneOf,
+        unobserved: Option<&AtomicU64>,
+    ) -> Result<()> {
+        let source = self
+            .registered_source_target(&clone.source)
+            .and_then(|target| {
+                open_registered_source(&target, self.inode_preservation.open_noatime)
+            })
+            .and_then(|file| {
+                let now = fingerprint(&file.metadata()?);
+                anyhow::ensure!(now == clone.scanned, "the source changed");
+                Ok(file)
+            })
+            .context(NotCloned::ThisFile)?;
+        let size = clone.scanned.len;
+        let copying = unobserved.is_none().then(|| {
+            self.operation
+                .span(crate::transfer_observations::Stage::FilesystemCopy)
+        });
+        #[cfg(target_os = "linux")]
+        let cloned = crate::local_copy::clone_whole(&source, &stage.file, size);
+        #[cfg(not(target_os = "linux"))]
+        let cloned: io::Result<()> = Err(io::ErrorKind::Unsupported.into());
+        #[cfg(debug_assertions)]
+        record_test_event(
+            "SYQ_TEST_SMALL_CLONES",
+            format_args!("{} {size}", if cloned.is_ok() { "clone" } else { "copy" }),
+        )?;
+        let Err(refusal) = cloned else {
+            if let Some(copying) = copying {
+                copying.bytes(size);
+            } else if let Some(total) = unobserved {
+                total.fetch_add(size, Ordering::Relaxed);
+            }
+            return Ok(());
+        };
+        drop(copying);
+        if refusal.raw_os_error() == Some(libc::EXDEV) {
+            // They are on different filesystems. Later files from there are
+            // refused before they are staged (`check_put`), so that the sender
+            // reads them and sees how long that takes.
+            let mut refused = unclonable_devices().lock().unwrap();
+            refused.insert(clone.scanned.dev);
+        }
+        let mut data = vec![0; size as usize];
+        source
+            .read_exact_at(&mut data, 0)
+            .context(NotCloned::ThisFile)?;
+        self.write_small_contents(stage, &data, unobserved)
+    }
+
+    /// Look the sources of cloned files up again by their paths, as those of
+    /// files that were read are once all of a group have been (`recheck_small_sources`).
+    /// An open file does not show that its directory is another one now.
+    fn recheck_clones<'a>(
+        &self,
+        puts: impl Iterator<Item = &'a SmallPut> + Clone,
+    ) -> Result<Vec<Result<()>>> {
+        #[cfg(debug_assertions)]
+        if puts.clone().any(|put| put.clone_of.is_some()) {
+            test_race_barrier(
+                "SYQ_TEST_SOURCE_RECHECK_READY_FILE",
+                "SYQ_TEST_SOURCE_RECHECK_CONTINUE_FILE",
+                "small-file source recheck before publication",
+            )?;
+        }
+        let mut parent = None;
+        let recheck = |put: &SmallPut| {
+            let Some(clone) = &put.clone_of else {
+                return Ok(());
+            };
+            let now = self
+                .registered_source_handle(&clone.source)
+                .and_then(|handle| stat_registered(handle, &mut parent, &clone.source))
+                .context(NotCloned::ThisFile)?;
+            let unchanged = now.is_some_and(|now| {
+                now.kind == Kind::File
+                    && (now.mtime, now.mtime_nsec) == clone.mtime
+                    && crate::sched::SourceFile::from(now).fingerprint() == clone.scanned
+            });
+            if !unchanged {
+                return Err(anyhow::anyhow!("the source changed").context(NotCloned::ThisFile));
+            }
+            Ok(())
+        };
+        Ok(puts.map(recheck).collect())
     }
 
     pub(super) fn write_small_contents(
@@ -2611,6 +2787,9 @@ impl FsOps {
         put: &SmallPut,
         stage: &SmallStage,
     ) -> Result<PublishedStage> {
+        for rechecked in self.recheck_clones(std::iter::once(put))? {
+            rechecked.inspect_err(|_| stream::discard_stage(stage))?;
+        }
         stage.publish(put.condition, self.publication_permissions(), None)
     }
 
@@ -2700,6 +2879,7 @@ mod tests {
             condition: TargetCondition::Any,
             replaces: false,
             scanned: ScannedDestination::Unknown,
+            clone_of: None,
             expected_hash: None,
         }
     }

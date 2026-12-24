@@ -1109,6 +1109,39 @@ pub fn inherited_acl(directory: &File) -> Result<Inherited> {
     }
 }
 
+/// Whether new entries of `directory` get something of its access list. On an
+/// NFSv4 mount that is a request to the server.
+#[cfg(target_os = "linux")]
+pub fn passes_on_acl(directory: &File) -> Result<bool> {
+    let read = |name| platform::get(directory, name);
+    Ok(read(b"system.posix_acl_default")?.is_some()
+        || read(b"system.nfs4_acl")?.is_some_and(|acl| nfs4_acl_passes_on(&acl)))
+}
+
+/// Whether an NFSv4 access list, as `system.nfs4_acl` holds it, has entries
+/// for new files or directories. One that ends early may have.
+#[cfg(target_os = "linux")]
+fn nfs4_acl_passes_on(acl: &[u8]) -> bool {
+    const FILE_INHERIT: u32 = 1;
+    const DIRECTORY_INHERIT: u32 = 2;
+    fn word(acl: &mut &[u8]) -> Option<u32> {
+        let (word, rest) = acl.split_first_chunk()?;
+        *acl = rest;
+        Some(u32::from_be_bytes(*word))
+    }
+    let passes_on = |mut acl: &[u8]| {
+        for _ in 0..word(&mut acl)? {
+            let [_kind, flags, _mask, who] = std::array::from_fn(|_| word(&mut acl));
+            if flags? & (FILE_INHERIT | DIRECTORY_INHERIT) != 0 {
+                return Some(true);
+            }
+            acl = acl.get(who?.checked_next_multiple_of(4)? as usize..)?;
+        }
+        Some(false)
+    };
+    passes_on(acl).unwrap_or(true)
+}
+
 /// Whether `file`'s ACL differs from the one it ends with, so that one of
 /// them may let in someone the other keeps out: the ACL the copy gives it
 /// (`metadata` selecting ACLs), or else the one a new file there inherits
@@ -1477,6 +1510,36 @@ pub fn validate_acl_platforms(source: &str, destination: &str) -> Result<()> {
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_access_list_passes_something_on_if_new_entries_inherit_some_of_it() {
+        // Entries of an NFSv4 list: kind, flags, permissions and who.
+        let list = |entries: &[(u32, &str)]| {
+            let mut list = (entries.len() as u32).to_be_bytes().to_vec();
+            for &(flags, who) in entries {
+                for word in [0, flags, 0x1f, who.len() as u32] {
+                    list.extend(word.to_be_bytes());
+                }
+                list.extend(who.as_bytes());
+                list.resize(list.len().next_multiple_of(4), 0);
+            }
+            list
+        };
+        let plain = [(0, "OWNER@"), (0x40, "GROUP@"), (0, "EVERYONE@")];
+        assert!(!nfs4_acl_passes_on(&list(&plain)));
+        assert!(!nfs4_acl_passes_on(&list(&[])));
+        for flags in [1, 2, 0x4b] {
+            let entries = [plain[0], plain[1], (flags, "someone@example.org"), plain[2]];
+            assert!(nfs4_acl_passes_on(&list(&entries)), "{flags}");
+        }
+        // Nothing is concluded from half a list.
+        let whole = list(&plain);
+        for end in 0..whole.len() {
+            assert!(nfs4_acl_passes_on(&whole[..end]), "{end}");
+        }
+    }
+
     #[test]
     fn acl_models_match_across_architectures_but_not_operating_systems() {
         assert!(validate_acl_platforms("linux-x86_64", "linux-aarch64").is_ok());

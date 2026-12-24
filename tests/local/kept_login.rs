@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 /// Stands in for OpenSSH: prints a configuration for `-G`, stays in the
 /// background after a login with `ControlPersist`, and logs what each ssh
 /// does. A control connection gets a byte for a session, unless the file
-/// `answers` says otherwise. The remote command runs here.
+/// `answers` says otherwise. With the file `stays`, a login ends by itself only
+/// two minutes later, when any test is over. The remote command runs here.
 const SSH: &str = r#"#!/usr/bin/env python3
 import os, signal, socket, struct, subprocess, sys, time
 # As OpenSSH does.
@@ -108,8 +109,9 @@ elif master == 'yes':
             try:
                 connection = listener.accept()[0]
             except TimeoutError:
+                later = 120 if os.path.exists(root + '/stays') else 0
                 # The test may have ended before.
-                if time.monotonic() > until or not os.path.exists(root + '/config'):
+                if time.monotonic() > until + later or not os.path.exists(root + '/config'):
                     os._exit(0)
                 continue
             except OSError:
@@ -256,21 +258,25 @@ stricthostkeychecking accept-new",
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        // Whatever the test runner ignores, these end it.
-        unsafe {
-            command.pre_exec(|| {
-                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                    libc::signal(signal, libc::SIG_DFL);
-                }
-                Ok(())
-            });
-        }
-        command.spawn_guarded().unwrap()
+        ends_on_signals(&mut command).spawn_guarded().unwrap()
     }
 
     fn rsh(&self, command: &str) -> Vec<String> {
         self.copy(|syq| {
             syq.args(["--rsh", command]);
+        })
+    }
+}
+
+/// Whatever the test runner ignores, these end the command.
+fn ends_on_signals(command: &mut Command) -> &mut Command {
+    // SAFETY: signal is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            Ok(())
         })
     }
 }
@@ -522,6 +528,9 @@ fn copy_keeping_sessions(server: &Server, name: &str, seconds: &str, extra: &[&s
 #[test]
 fn a_session_that_waits_ends_with_its_login() {
     let server = Server::new();
+    // However long the process takes to start, it finds the login, and is what
+    // ends it.
+    write(&server.t.path("stays"), b"");
     copy_keeping_sessions(&server, "first", "2", &[]);
     wait_for_more_sessions(&server, 0);
     let log = server.t.path("ssh.log");
@@ -545,29 +554,29 @@ fn a_session_that_waits_ends_with_its_login() {
 #[test]
 fn an_interrupted_command_ends_the_login_of_a_session_that_waited() {
     let server = Server::new();
-    remote_syq(&server, r#": >"$root/hanging"; exec sleep 20"#);
+    remote_syq(&server, &greets(&server, "holds"));
     let program = ["--syq-path", &server.t.s("remote-syq")];
     copy_keeping_sessions(&server, "first", "60", &program);
     wait_for("the session", Duration::from_secs(30), || {
-        server.t.path("hanging").exists()
+        server.t.path("greeted").exists()
     });
-    let mut syq = keeping_sessions(&server, "second", "60", &program)
-        .stdout(Stdio::null())
+    let mut syq = keeping_sessions(&server, "second", "60", &program);
+    syq.stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn_guarded()
-        .unwrap();
-    // It has the login by then. macOS keeps those of other tests there as well.
-    let logins = directory(&server).join("logins");
-    if cfg!(target_os = "linux") {
-        wait_for("the login to be taken", Duration::from_secs(30), || {
-            fs::read_dir(&logins).unwrap().count() == 0
-        });
-    }
-    std::thread::sleep(Duration::from_millis(500));
+        .process_group(0);
+    let mut syq = ends_on_signals(&mut syq).spawn_guarded().unwrap();
+    wait_for("the session to be taken", Duration::from_secs(30), || {
+        sessions(&server).1 == 1
+    });
     unsafe { libc::kill(-(syq.id() as i32), libc::SIGINT) };
-    assert!(!syq.wait().unwrap().success());
-    let log = fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    // By itself, it would end as well, once no answer has come for long enough.
+    assert_eq!(syq.wait().unwrap().signal(), Some(libc::SIGINT));
+    // It has been told by now, but may not have logged that yet.
+    let log = || fs::read_to_string(server.t.path("ssh.log")).unwrap();
+    wait_for("the end of the login", Duration::from_secs(30), || {
+        log().contains("is told to end")
+    });
+    let log = log();
     assert_eq!(log.matches("logs in").count(), 1, "{log}");
     assert_eq!(log.lines().last().unwrap().trim(), "is told to end");
 }

@@ -6,10 +6,17 @@ use syq_proto::udp;
 /// Listen for data connections over UDP until the session ends. Returns the
 /// port: the first of `ports` that is free, which is the TCP listener's own
 /// number unless another program has it.
+///
+/// Many servers are behind a firewall that lets in little more than SSH. But it
+/// lets in what answers something that this machine has sent. So this sends
+/// something to the client first, at its `client_port` and the address that its
+/// SSH connection comes from.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn listen(
     secret: &[u8],
     token: Vec<u8>,
     ports: (u16, u16),
+    client_port: Option<u16>,
     loopback_only: bool,
     debug: bool,
     send_rate: Option<u64>,
@@ -29,6 +36,13 @@ pub(super) fn listen(
     let loopback_only = loopback_only || std::env::var_os("SYQ_TEST_TCP_LOOPBACK_ONLY").is_some();
     let (port, listeners) = udp::bind(ports.0, ports.1, loopback_only)
         .with_context(|| format!("no free UDP port in {}-{}", ports.0, ports.1))?;
+    #[cfg(debug_assertions)]
+    protect_for_test(port);
+    if let Some((client_port, (client, here))) = client_port.zip(super::interfaces::ssh_addresses())
+    {
+        // Without a firewall in the way, nothing depends on this.
+        let _ = udp::let_in(&listeners, (client, client_port).into(), Some(here));
+    }
     let live = Arc::new(AtomicU32::new(0));
     let ended = descriptor_session.clone();
     let accept = move |stream: udp::Stream| {
@@ -55,6 +69,19 @@ pub(super) fn listen(
     udp::serve(listeners, secret, accept, move || ended.is_closed())
         .context("start the UDP listener")?;
     Ok(port)
+}
+
+/// Tests of a firewall: for how many milliseconds it remembers whom it let in,
+/// and optionally how many ports it does not let in, as if a router at the
+/// client's end had changed them.
+#[cfg(debug_assertions)]
+fn protect_for_test(port: u16) {
+    let Ok(firewall) = std::env::var("SYQ_TEST_UDP_FIREWALL") else {
+        return;
+    };
+    let mut numbers = firewall.split(',').map(|number| number.parse().unwrap());
+    let remembers = Duration::from_millis(numbers.next().unwrap());
+    udp::protect_for_test(port, remembers, numbers.next().unwrap_or(0) as usize);
 }
 
 fn serve_connection(

@@ -598,7 +598,8 @@ impl SshMultiplexer {
 
     pub(super) fn set_reuse_for_workers(&self, reuse: bool) {
         // A persistent master is shared across runs; worker data channels
-        // must never ride it (MaxSessions contention, shared cipher stream).
+        // must not ride it (MaxSessions contention, shared cipher stream).
+        // Only a single one does, to try SSH where data goes over UDP.
         if self.persistent {
             return;
         }
